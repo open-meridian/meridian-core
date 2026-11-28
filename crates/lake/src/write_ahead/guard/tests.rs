@@ -204,10 +204,11 @@ async fn a_stream_over_its_rate_whose_lake_then_stalls_is_said_stuck_full_since_
 }
 
 /// The reverse: stuck full with the lake behind, then the lake catches up
-/// while the stream stays at its byte bound. It is at its rate limit from
-/// that look, since that look, and stuck full no longer; each state is
-/// said with one time since for as long as it lasts, so the dashboard
-/// files each once.
+/// while the stream stays at its byte bound. It is said stuck full until
+/// every look for STUCK_AFTER found the lake keeping up, then at its rate
+/// limit, since the first of those looks, and stuck full no longer; each
+/// state is said with one time since for as long as it lasts, so the
+/// dashboard files each once.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_stream_whose_lake_catches_up_at_its_byte_bound_passes_to_its_rate_limit_once() {
     let now = 1_700_000_000 * S;
@@ -227,7 +228,20 @@ async fn a_stuck_stream_whose_lake_catches_up_at_its_byte_bound_passes_to_its_ra
         times.insert(("stuck", meridian_bus::write_ahead::stuck_since(&said)));
     }
     let caught_up = |s: i64| standing(1, 4_000, 256 * MIB - 5_000, wall(s), 500);
-    for s in [45, 50, 55] {
+    for s in [45, 50, 55, 60, 65, 70] {
+        let said = full
+            .looked(
+                at(s),
+                &caught_up(s as i64),
+                4_001,
+                &bounds(),
+                wall(s as i64),
+            )
+            .expect("stuck full, held");
+        assert!(said.starts_with(STUCK_FULL), "{said}");
+        times.insert(("stuck", meridian_bus::write_ahead::stuck_since(&said)));
+    }
+    for s in [75, 80, 85] {
         let said = full
             .looked(
                 at(s),
@@ -248,6 +262,97 @@ async fn a_stuck_stream_whose_lake_catches_up_at_its_byte_bound_passes_to_its_ra
         times.into_iter().collect::<Vec<_>>(),
         vec![("limited", Some(wall(45))), ("stuck", Some(wall(0)))],
         "each state one spell, with its own time since"
+    );
+}
+
+/// A lake whose lag hovers at the bound -- the oldest write it has not
+/// recorded STUCK_AFTER old at one look, younger at the next -- is not
+/// passed between the two states at each crossing. The stream passes to
+/// stuck full at once, at the first look that finds the lake behind, and
+/// back to its rate limit only once every look for STUCK_AFTER found the
+/// lake keeping up: one stuck spell with one time since, however often the
+/// lag crosses, so the dashboard files one notice pair and not many. Below
+/// both bounds it clears at once.
+#[tokio::test(start_paused = true)]
+async fn a_lag_crossing_the_bound_back_and_forth_is_one_stuck_spell_not_one_at_each_crossing() {
+    let now = 1_700_000_000 * S;
+    let mut full = Full::new(STUCK_AFTER, MIB);
+    let start = tokio::time::Instant::now();
+    let at = |s: i64| start + Duration::from_secs(s as u64);
+    let wall = |s: i64| now + s * S;
+    // At its byte bound at every look, the write at the lake's place
+    // `lag_s` old.
+    let stream = |s: i64, lag_s: i64| {
+        standing(1, 4_000, 256 * MIB - 5_000, wall(s), 500).from_place(901, wall(s - lag_s))
+    };
+    let mut spells = Vec::new();
+    let mut look = |full: &mut Full, s: i64, lag_s: i64| {
+        let said = full.looked(at(s), &stream(s, lag_s), 901, &bounds(), wall(s));
+        if let Some(said) = &said {
+            let spell = if said.starts_with(STUCK_FULL) {
+                ("stuck", meridian_bus::write_ahead::stuck_since(said))
+            } else {
+                assert!(said.starts_with(RATE_LIMITED), "{said}");
+                (
+                    "limited",
+                    meridian_bus::write_ahead::rate_limited_since(said),
+                )
+            };
+            if spells.last() != Some(&spell) {
+                spells.push(spell);
+            }
+        }
+        said
+    };
+    // The lake keeping up for 30 s: at its rate limit.
+    for s in (0..=30).step_by(5) {
+        look(&mut full, s, 1);
+    }
+    // Its lag crosses the bound at every look for two minutes: 29 s, 31 s,
+    // 29 s ... Stuck full from the first look that finds it behind.
+    for s in (35..=150).step_by(5) {
+        let lag_s = if (s / 5) % 2 == 0 { 31 } else { 29 };
+        let said = look(&mut full, s, lag_s).expect("said at its byte bound");
+        if s == 40 {
+            assert!(
+                said.starts_with(&format!("{STUCK_FULL} for 0s")),
+                "stuck full at once: {said}"
+            );
+        }
+        if s >= 40 {
+            assert_eq!(
+                meridian_bus::write_ahead::stuck_since(&said),
+                Some(wall(40)),
+                "at {s} s, the lag {lag_s} s: one stuck spell: {said}"
+            );
+        }
+    }
+    // The lake keeping up at every look from 155 s: stuck full is said
+    // until every look for STUCK_AFTER found it so, then its rate limit,
+    // since the first of those looks.
+    for s in (155..=180).step_by(5) {
+        let said = look(&mut full, s, 1).expect("said at its byte bound");
+        assert!(said.starts_with(STUCK_FULL), "held at {s} s: {said}");
+    }
+    let said = look(&mut full, 185, 1).expect("said at its byte bound");
+    assert!(
+        said.starts_with(&format!("{RATE_LIMITED} for 30s")),
+        "{said}"
+    );
+    assert_eq!(
+        spells,
+        vec![
+            ("limited", Some(wall(0))),
+            ("stuck", Some(wall(40))),
+            ("limited", Some(wall(155))),
+        ],
+        "one spell of each, however often the lag crossed"
+    );
+    // Below both bounds: said no longer, at once.
+    let room = standing(3_000, 4_000, 200 * MIB, wall(190), 60);
+    assert_eq!(
+        full.looked(at(190), &room, 4_001, &bounds(), wall(190)),
+        None
     );
 }
 

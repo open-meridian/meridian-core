@@ -24,6 +24,12 @@
 //!   defaults.
 //!   INTERIM(v32): this state, and the bound on the ha write rate, go when v32.2 takes the stream off the lake's write path.
 //!
+//! A stream passes from its rate limit to stuck full at the first look
+//! that finds the lake behind, and from stuck full back to its rate limit
+//! only once every look for [`STUCK_AFTER`] found the lake keeping up: a
+//! lake whose lag hovers at the bound is one stuck spell, not one at each
+//! crossing ([`Full::looked`]).
+//!
 //! The dashboard files each as a standing notice and its clearing. The
 //! bounds are the stream's own, as its leader says them at that look,
 //! never the chart's: a stream kept as it was made is judged as it was
@@ -296,9 +302,12 @@ pub struct Full {
     largest_write: u64,
     /// Since when every look found the stream at a bound.
     since: Option<tokio::time::Instant>,
-    /// Since when every look found it stuck -- at its age bound, or at its
-    /// byte bound with the lake behind -- and the wall clock then.
+    /// Since when it is stuck -- at its age bound, or at its byte bound
+    /// with the lake behind -- and the wall clock then. Kept, once said,
+    /// until every look for the bound found the lake keeping up.
     stuck: Option<(tokio::time::Instant, i64)>,
+    /// Whether the stuck spell was said: only one that was is held.
+    stuck_said: bool,
     /// Since when every look found it at its byte bound with the lake
     /// keeping up, and the wall clock then: its own, never the stuck
     /// spell's, so each names its own event for the dashboard's judge.
@@ -315,6 +324,7 @@ impl Full {
             largest_write,
             since: None,
             stuck: None,
+            stuck_said: false,
             limited: None,
             behind: None,
         }
@@ -328,8 +338,16 @@ impl Full {
     /// byte bound with the lake behind; the rate-limit words
     /// ([`Standing::rate_limited_words`]) where it is at its byte bound
     /// with the lake keeping up. One or the other, each for how long and
-    /// since when its own condition has held at every look. None while it
-    /// is below both bounds.
+    /// since when its own condition has held. None while it is below both
+    /// bounds, at once.
+    ///
+    /// Stuck full is said at the first look that finds it so. Once said,
+    /// it passes to the rate-limit words only when every look for the
+    /// bound found the lake keeping up, and is said until then, with its
+    /// figures as they are at each look: a lake whose lag crosses
+    /// [`STUCK_AFTER`] back and forth is one stuck spell, not a new spell
+    /// of each state at every crossing. The rate-limit spell is then dated
+    /// from the first of those looks.
     ///
     /// A stream with no age bound never frees room, so at its byte bound
     /// it is stuck full. Where its write at the lake's place was not read
@@ -356,11 +374,21 @@ impl Full {
         let said = at.duration_since(*self.since.get_or_insert(at)) >= self.after;
         if by_age || self.behind.unwrap_or(true) || bounds.max_age.is_zero() {
             self.limited = None;
+            self.stuck_said |= said;
             let (since, since_ns) = *self.stuck.get_or_insert((at, now_ns));
             said.then(|| standing.words(bounds, next, now_ns, at.duration_since(since), since_ns))
         } else {
-            self.stuck = None;
             let (since, since_ns) = *self.limited.get_or_insert((at, now_ns));
+            // A stuck spell that was said is held until the lake has kept
+            // up at every look for the bound.
+            if let Some((stuck, stuck_ns)) = self
+                .stuck
+                .filter(|_| self.stuck_said && at.duration_since(since) < self.after)
+            {
+                let stuck_for = at.duration_since(stuck);
+                return Some(standing.words(bounds, next, now_ns, stuck_for, stuck_ns));
+            }
+            (self.stuck, self.stuck_said) = (None, false);
             said.then(|| {
                 standing.rate_limited_words(bounds, next, at.duration_since(since), since_ns)
             })
