@@ -1840,6 +1840,50 @@ async fn bring_to_bounds(
     }
 }
 
+/// One look of the guard's at the stream, the lake's place `next`: how it
+/// stands, its own bounds, and whether the answer names a leader for it
+/// ([`guard::has_leader`]). Taken from the lake's place
+/// ([`from_place`]): once the stream has dropped or the lake recorded its
+/// oldest, the age held to its bound is the write's at the place. That
+/// write is not read from a stream with no leader: the look says nothing
+/// of the stream's bounds, and such a stream is unlikely to answer the
+/// read, which would hold the look for its request's timeout. The
+/// broker's words where it refused the look, or did not answer it.
+async fn look(
+    context: &jetstream::Context,
+    next: u64,
+) -> Result<(guard::Standing, stream::Config, bool), String> {
+    let mut stream = context
+        .get_stream(STREAM)
+        .await
+        .map_err(|failed| failed.to_string())?;
+    let (state, held, leader) = stream
+        .info()
+        .await
+        .map(|info| {
+            (
+                info.state.clone(),
+                info.config.clone(),
+                guard::has_leader(info.cluster.as_ref()),
+            )
+        })
+        .map_err(|failed| failed.to_string())?;
+    let standing = guard::Standing::of(&state);
+    if !leader {
+        return Ok((standing, held, leader));
+    }
+    // Its write at the place not read, it is judged by its bytes alone at
+    // this look.
+    let standing = match from_place(&stream, standing, next).await {
+        Ok(standing) => standing,
+        Err(failed) => {
+            tracing::debug!(%failed, next, "the write at the lake's place was not read");
+            standing
+        }
+    };
+    Ok((standing, held, leader))
+}
+
 /// A task ended when this is dropped: the guard ends with its writer.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -1902,37 +1946,7 @@ async fn guard_forever(
         } else {
             mine
         };
-        // The stream, and from the lake's place: once the stream has
-        // dropped or the lake recorded its oldest, the age held to its
-        // bound is the write's at the place.
-        let looked = async {
-            let mut stream = context
-                .get_stream(STREAM)
-                .await
-                .map_err(|failed| failed.to_string())?;
-            let (state, held, leader) = stream
-                .info()
-                .await
-                .map(|info| {
-                    (
-                        info.state.clone(),
-                        info.config.clone(),
-                        guard::has_leader(info.cluster.as_ref()),
-                    )
-                })
-                .map_err(|failed| failed.to_string())?;
-            // Its write at the place not read, it is judged by its bytes
-            // alone at this look.
-            let standing = guard::Standing::of(&state);
-            let standing = match from_place(&stream, standing, next).await {
-                Ok(standing) => standing,
-                Err(failed) => {
-                    tracing::debug!(%failed, next, "the write at the lake's place was not read");
-                    standing
-                }
-            };
-            Ok::<_, String>((standing, held, leader))
-        };
+        let looked = look(&context, next);
         let was = (stuck.is_some(), refusal.is_some());
         // Which of its two states the stream was said in: stuck full, or
         // at its rate limit.
