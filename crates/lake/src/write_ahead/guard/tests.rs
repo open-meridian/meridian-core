@@ -1002,13 +1002,13 @@ fn stuck_full_and_refused_are_said_together_stuck_first() {
 }
 
 /// A spell is dated from when its first refused or unanswered look was
-/// sent, not from when that look returned (the consensus of 2026-11-28,
-/// part 2 (B)): the broker stopped answering by then, and an unanswered
-/// look returns only at its request's 5 s timeout. Looks sent at 0, 10 and
-/// 20 s, each timing out 5 s on: at the third's return, 25 s, nothing; the
-/// fourth, sent at 30 s, is said at its return, 35 s after the first was
-/// sent, since then, in those words. A look returning 30 s after the first
-/// was sent says it then: dated from the first's return, a look later.
+/// sent, not from when that look returned: the broker stopped answering by
+/// then, and an unanswered look returns only at its request's 5 s
+/// timeout. Looks sent at 0, 10 and 20 s, each timing out 5 s on: at the
+/// third's return, 25 s, nothing; the fourth, sent at 30 s, is said at its
+/// return, 35 s after the first was sent, since then, in those words. A
+/// look returning 30 s after the first was sent says it then: dated from
+/// the first's return, a look later.
 #[tokio::test(start_paused = true)]
 async fn a_spell_is_dated_from_when_its_first_look_was_sent() {
     let now = 1_700_000_000 * S;
