@@ -1693,6 +1693,13 @@ test-broker: network runtime-image tests-image
 # write after it, naming its own, is answered. Under the tests credential,
 # which may publish anywhere, so the refusal proven is the lake's own and not
 # the broker's.
+#
+# Last, the lake's guard on a stream that has lost its quorum: a look at the
+# lake's stream kept on all three servers names its leader; then two of the
+# three are stopped, and the guard's looks at the one left -- answered from
+# what it holds, no leader named, no write taken -- are said refused after
+# the guard's bound. Last because it leaves two servers stopped; the next run
+# makes all three afresh.
 test-jetstream: network runtime-image tests-image
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
@@ -1727,7 +1734,23 @@ test-jetstream: network runtime-image tests-image
 		     tail -40 .test-jetstream.log >&2; exit 1; }
 	@grep -q 'a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the lake's lost-stream test did not run (.test-jetstream.log)" >&2; exit 1; }
-	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, and a stream deleted under the writer is made again after its bound with its loss marked"
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-leader-named tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_three_servers_names_its_leader \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_look_at_a_stream_on_three_servers_names_its_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the guard's leader-named test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) --profile tests stop jetstream-b jetstream-c >/dev/null 2>&1 \
+		|| { echo "test-jetstream FAILED: two of the three JetStream servers were not stopped" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-lost-quorum tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact --nocapture write_ahead::guard::tests::a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the guard's lost-quorum test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, and a stream left on one server of three is said refused after the guard's bound"
 
 # Signing in against a real directory. Its own target rather than part of
 # `test`, for the reason `test-broker` is: it needs a server standing up, and

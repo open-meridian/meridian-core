@@ -1213,3 +1213,189 @@ async fn a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until
         "a write was taken {taken_after:?} after the first, before any reached the age bound"
     );
 }
+
+/// The broker at MERIDIAN_TEST_JETSTREAM_URL, connected as the runtime
+/// connects, so a credential in the URL is presented.
+async fn real_broker() -> async_nats::jetstream::Context {
+    let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
+    let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
+    async_nats::jetstream::new(client)
+}
+
+/// The wall clock, ns since the epoch.
+fn wall_ns() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_nanos()).unwrap()
+}
+
+/// The lake's stream made afresh on `replicas` servers, as the lake makes
+/// it, three writes in it; then one look of the guard's at it
+/// ([`crate::write_ahead::look`]). The look is answered, names a leader
+/// for the stream and finds the three writes, and the guard's memory of
+/// its looks says nothing of it. The stream is left standing.
+async fn a_look_at_a_stream_made_on(replicas: usize) -> async_nats::jetstream::Context {
+    use meridian_bus::write_ahead::{subject, STREAM};
+    let context = real_broker().await;
+    let _ = context.delete_stream(STREAM).await;
+    let made = Bounds {
+        max_age: Duration::from_secs(600),
+        max_bytes: 64 << 20,
+        replicas,
+    };
+    context
+        .create_stream(crate::write_ahead::stream_config(&made))
+        .await
+        .unwrap();
+    for n in 1..=3u8 {
+        context
+            .publish(subject("coinbase-1", "daily"), vec![n; 100].into())
+            .await
+            .unwrap()
+            .await
+            .expect("a healthy stream takes a write");
+    }
+    let (sent, sent_ns) = (tokio::time::Instant::now(), wall_ns());
+    let (standing, held, leader) = crate::write_ahead::look(&context, 1)
+        .await
+        .expect("a healthy stream's look is answered");
+    assert!(
+        leader,
+        "a healthy stream on {replicas} server(s) names its leader"
+    );
+    assert_eq!((standing.last, held.num_replicas), (3, replicas));
+    let mut refused = Refused::new(REFUSED_AFTER);
+    assert_eq!(
+        refused.answered_look(
+            sent,
+            sent_ns,
+            tokio::time::Instant::now(),
+            standing.last,
+            leader
+        ),
+        None
+    );
+    context
+}
+
+/// On a real broker of one server, a look at the lake's stream names its
+/// leader ([`has_leader`]): a look at a healthy stream is never counted
+/// with those refused.
+///
+/// Run by hand, with JetStream on: `docker run --rm -d -p 14333:4222
+/// nats:2.10.29-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
+/// nats://localhost:14333 cargo test -p meridian-lake --lib
+/// a_look_at_a_stream_on_one_server_names_its_leader -- --ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+async fn a_look_at_a_stream_on_one_server_names_its_leader() {
+    let context = a_look_at_a_stream_made_on(1).await;
+    context
+        .delete_stream(meridian_bus::write_ahead::STREAM)
+        .await
+        .unwrap();
+}
+
+/// On three real servers, a look at the lake's stream kept on all three,
+/// every server up, names its leader: the answer says the stream's
+/// cluster, its leader in it and its two other servers.
+///
+/// Run by `make test-jetstream`, on its three servers. It leaves the
+/// stream standing for the test after it, which the target runs once it
+/// has stopped two of the servers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a JetStream cluster of three: MERIDIAN_TEST_JETSTREAM_URL"]
+async fn a_look_at_a_stream_on_three_servers_names_its_leader() {
+    let context = a_look_at_a_stream_made_on(3).await;
+    let mut stream = context
+        .get_stream(meridian_bus::write_ahead::STREAM)
+        .await
+        .unwrap();
+    let cluster = stream.info().await.unwrap().cluster.clone();
+    let cluster = cluster.expect("a stream on three servers says its cluster");
+    assert!(has_leader(Some(&cluster)), "{cluster:?}");
+    assert_eq!(cluster.replicas.len(), 2, "{cluster:?}");
+}
+
+/// The lake's stream kept on three real servers, two of them stopped: the
+/// one left has no quorum, takes no write, and goes on answering the
+/// guard's looks from what it holds, its leader named for some seconds
+/// more and then none. The guard's own looks, taken every [`LOOK_EVERY`]
+/// and counted as the guard counts them, are said refused once every look
+/// for [`REFUSED_AFTER`] was answered so, or not answered -- with the
+/// words of a look answered with no leader named.
+///
+/// Run by `make test-jetstream`, after
+/// `a_look_at_a_stream_on_three_servers_names_its_leader` has made the
+/// stream and the target has stopped two of the three servers, the one at
+/// MERIDIAN_TEST_JETSTREAM_URL left running.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a JetStream cluster of three, two stopped: MERIDIAN_TEST_JETSTREAM_URL"]
+async fn a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound() {
+    use meridian_bus::write_ahead::subject;
+    let context = real_broker().await;
+    let mut refused = Refused::new(REFUSED_AFTER);
+    let began = tokio::time::Instant::now();
+    // The looks as they went, for the test's output: when, and what of it.
+    let mut looks = Vec::new();
+    let said = loop {
+        let (sent, sent_ns) = (tokio::time::Instant::now(), wall_ns());
+        let looked = crate::write_ahead::look(&context, 1).await;
+        let returned = tokio::time::Instant::now();
+        let words = match &looked {
+            Err(failed) => refused.refused_look(sent, sent_ns, returned, failed),
+            Ok((standing, _, leader)) => {
+                refused.answered_look(sent, sent_ns, returned, standing.last, *leader)
+            }
+        };
+        looks.push(format!(
+            "{:>5.1}s {}",
+            sent.duration_since(began).as_secs_f64(),
+            match &looked {
+                Err(failed) => format!("not answered: {failed}"),
+                Ok((standing, _, true)) => format!("a leader named, last {}", standing.last),
+                Ok((standing, _, false)) => format!("no leader named, last {}", standing.last),
+            }
+        ));
+        if let Some(words) = words {
+            break words;
+        }
+        // The stream's leader is named for some seconds after its quorum is
+        // lost, then every look for the bound counts: said well within
+        // three of the bound, or never.
+        assert!(
+            began.elapsed() < REFUSED_AFTER * 3,
+            "not said refused in {:?}; the looks:\n{}",
+            began.elapsed(),
+            looks.join("\n")
+        );
+        tokio::time::sleep(LOOK_EVERY).await;
+    };
+    eprintln!(
+        "said after {:?}: {said}\nthe looks:\n{}",
+        began.elapsed(),
+        looks.join("\n")
+    );
+    assert!(said.starts_with(REFUSED), "{said}");
+    assert!(
+        said.ends_with(&format!("; the last: {NO_LEADER}")),
+        "said at a look answered with no leader named: {said}\n{}",
+        looks.join("\n")
+    );
+    assert!(
+        began.elapsed() >= REFUSED_AFTER,
+        "never before the bound: {:?}",
+        began.elapsed()
+    );
+    // And the stream takes no write.
+    let write = context
+        .publish(subject("coinbase-1", "daily"), vec![4u8; 100].into())
+        .await
+        .unwrap()
+        .await;
+    assert!(
+        write.is_err(),
+        "a stream with no leader took a write: {write:?}"
+    );
+}
