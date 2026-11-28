@@ -752,6 +752,74 @@ fn the_rows_carrying_a_value_as_reported_are_counted_per_dataset() {
     assert_eq!(store.unconverted_counts().unwrap().get(&empty), None);
 }
 
+/// A serving session never compiles a statement (`jit` off, beside its
+/// statement_timeout; the resilience spec's section 10a). Found on the
+/// development deployment, 2026-11-28: one dataset's 44,700 rows as reported
+/// priced this count's plan past the database's `jit_above_cost`, the plan
+/// held every month table the lake keeps (about 1,530), and compiling it --
+/// 18,356 functions, which no statement_timeout interrupts -- took 25 to 35
+/// s against the session's 5 s, every time, where the count itself took 0.2
+/// s. No listing of the datasets was answered.
+///
+/// Here one month's rows as reported price the plan past the database's own
+/// `jit_above_cost`, no threshold set: a session as the database gives it
+/// plans to compile it, and the lake's, a serving component's, does not.
+/// Its count is answered within the statement_timeout either way with one
+/// month table to compile for; it is the plan that says what a lake with
+/// its every month would do.
+#[test]
+fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
+    const ROWS: usize = 20_000;
+    meridian_changes::serving::serve_as("lake", Some(256 * 1024 * 1024));
+    let (url, store) = isolated("never_compiled");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    for batch in 0..ROWS / 2_000 {
+        let rows = (0..2_000)
+            .map(|row| {
+                let key = format!("as-reported-{batch}-{row}");
+                let mut reported = close(&dataset, &key, &subject, "2026-10-13", 10);
+                reported.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+                    scheme: "coinbase".into(),
+                    code: "X".into(),
+                    text: "a value as reported".into(),
+                }];
+                reported
+            })
+            .collect();
+        store.record(&dataset, rows, 1_000).unwrap();
+    }
+
+    let (statement, plan) = store.unconverted_counts_planned().unwrap();
+    // The fixture does what it is for: the database's own session, with no
+    // option of ours, plans to compile this statement.
+    let mut plain = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let as_given: Vec<String> = plain
+        .query(&format!("EXPLAIN {statement}"), &[])
+        .unwrap()
+        .iter()
+        .map(|line| line.get(0))
+        .collect();
+    assert!(
+        as_given.iter().any(|line| line.trim() == "JIT:"),
+        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session as \
+         the database gives it, so this test proves nothing: {as_given:#?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.trim() == "JIT:"),
+        "the lake's own session plans to compile the count: {plan:#?}"
+    );
+
+    let began = std::time::Instant::now();
+    let counted = store.unconverted_counts().unwrap();
+    let took = began.elapsed();
+    assert_eq!(counted.get(&dataset), Some(&(ROWS as u64)));
+    assert!(
+        took < meridian_changes::serving::STATEMENT_TIMEOUT,
+        "counted within the session's statement_timeout, not in {took:?}"
+    );
+}
+
 /// Ruling 1006 (c): the rows carrying a value as reported and those flagged
 /// on a closed day are counted in force -- a row key once, at the version a
 /// default read serves -- as the quality counts are; a re-check of a
