@@ -877,6 +877,115 @@ async fn a_stream_with_no_leader_for_less_than_the_bound_says_nothing() {
     assert!(look(65, false).is_some());
 }
 
+/// Servers losing their quorum answer some looks and not others: a look
+/// not answered and a look answered with no leader named are one spell,
+/// dated from when the first of them was sent, whichever it was, and said
+/// once every look for the bound was one or the other, with the last
+/// look's words.
+#[tokio::test(start_paused = true)]
+async fn unanswered_and_leaderless_looks_alternating_are_one_spell_from_the_first() {
+    let now = 1_700_000_000 * S;
+    let start = tokio::time::Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let timeout = 5;
+    let mut refused = Refused::new(REFUSED_AFTER);
+    assert_eq!(refused.answered_look(at(0), now, at(0), 481, true), None);
+    // Sent at 5 s and not answered, returning at its timeout; sent at 15 s
+    // and answered at once, no leader named; and so on, turn about.
+    let mut look = |sent: u64, unanswered: bool| {
+        let sent_ns = now + sent as i64 * S;
+        if unanswered {
+            refused.refused_look(at(sent), sent_ns, at(sent + timeout), "timed out")
+        } else {
+            refused.answered_look(at(sent), sent_ns, at(sent), 481, false)
+        }
+    };
+    assert_eq!(look(5, true), None, "returned at 10 s");
+    assert_eq!(look(15, false), None);
+    assert_eq!(look(20, true), None, "returned at 25 s");
+    assert_eq!(look(30, false), None, "25 s since the first was sent");
+    let said = look(35, false).expect("every look for 30 s unanswered or leaderless");
+    assert_eq!(
+        said,
+        format!(
+            "{}: every look the lake's guard took at the stream was refused or not answered; \
+             the last: answered with no leader named for the stream, which takes no write \
+             without one",
+            meridian_bus::write_ahead::refused_for(30, now + 5 * S)
+        )
+    );
+    // The next not answered: the same spell, its words that look's.
+    let said = look(40, true).expect("still said");
+    assert_eq!(
+        said,
+        format!(
+            "{}: every look the lake's guard took at the stream was refused or not answered; \
+             the last: timed out",
+            meridian_bus::write_ahead::refused_for(40, now + 5 * S)
+        )
+    );
+    // Begun by a look answered with no leader, the spell is dated from it.
+    let mut leaderless_first = Refused::new(REFUSED_AFTER);
+    assert_eq!(
+        leaderless_first.answered_look(at(0), now, at(0), 481, false),
+        None
+    );
+    for sent in [5, 15] {
+        assert_eq!(
+            leaderless_first.refused_look(
+                at(sent),
+                now + sent as i64 * S,
+                at(sent + timeout),
+                "timed out"
+            ),
+            None,
+            "the look sent at {sent} s"
+        );
+    }
+    let said = leaderless_first
+        .answered_look(at(30), now + 30 * S, at(30), 481, false)
+        .expect("30 s since the first, answered with no leader");
+    assert_eq!(meridian_bus::write_ahead::refused_since(&said), Some(now));
+    assert!(said.contains("for 30s"), "{said}");
+}
+
+/// Said while the stream had no leader, then a leader named and no write
+/// accepted yet: the words whole, as the member says them and a person
+/// reads them, are true of the broker then. Every look of the spell was
+/// refused or not answered; the last of them was answered with no leader
+/// named; the broker answers again; no write has been accepted since. A
+/// write accepted, they are said no longer.
+#[tokio::test(start_paused = true)]
+async fn said_with_no_leader_then_a_leader_named_and_no_write_the_words_read_true() {
+    let now = 1_700_000_000 * S;
+    let start = tokio::time::Instant::now();
+    let mut refused = Refused::new(REFUSED_AFTER);
+    let mut look = |s: u64, last: u64, leader: bool| {
+        let sent = start + Duration::from_secs(s);
+        refused.answered_look(sent, now + s as i64 * S, sent, last, leader)
+    };
+    assert_eq!(look(0, 481, true), None);
+    for s in [5, 10, 15, 20, 25, 30] {
+        assert_eq!(look(s, 481, false), None, "{s} s");
+    }
+    assert!(look(35, 481, false).is_some(), "said at the bound");
+    let said = look(40, 481, true).expect("a leader named, no write accepted since");
+    assert_eq!(
+        said,
+        format!(
+            "{}: every look the lake's guard took at the stream was refused or not answered; \
+             the last: answered with no leader named for the stream, which takes no write \
+             without one; the broker answers again, no write accepted since",
+            meridian_bus::write_ahead::refused_for(35, now + 5 * S)
+        )
+    );
+    assert_eq!(
+        meridian_bus::write_ahead::refused_since(&said),
+        Some(now + 5 * S)
+    );
+    assert_eq!(look(45, 482, true), None, "a write accepted: cleared");
+}
+
 /// Both said at once -- a stream stuck full, its broker then refusing the
 /// looks -- the stuck-full words first, as the dashboard reads them, and
 /// the refusal's after them, each read back.
