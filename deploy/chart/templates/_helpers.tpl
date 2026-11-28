@@ -311,7 +311,7 @@ or GB. Nothing where JetStream does not run. Takes the chart.
 {{- $w := .Values.lake.writeAhead | default dict }}
 {{- $age := toString ($w.maxAge | default "10m") }}
 {{- if not (regexMatch "^[1-9][0-9]*(s|m|h)$" $age) }}
-{{- fail (printf "lake.writeAhead.maxAge is %v; a whole number above 0 of seconds, minutes or hours, as 30s, 10m or 1h: how long the lake's write-ahead stream holds a write the lake has not recorded" $age) }}
+{{- fail (printf "lake.writeAhead.maxAge is %v; a whole number above 0 of seconds, minutes or hours, as 30s, 10m or 1h: how long the lake's write-ahead stream holds a write, whether or not the lake has recorded it" $age) }}
 {{- end }}
 - name: MERIDIAN_LAKE_WRITE_AHEAD_MAX_AGE
   value: {{ $age | quote }}
