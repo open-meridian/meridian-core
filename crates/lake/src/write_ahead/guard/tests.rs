@@ -838,9 +838,14 @@ async fn thirty_seconds_of_looks_answered_by_a_stream_with_no_leader_are_said_re
         Some(now + 15 * S),
         "since the first look answered with no leader: {said}"
     );
-    for part in ["for 30s", "no leader"] {
-        assert!(said.contains(part), "{part} in {said}");
-    }
+    assert!(said.contains("for 30s"), "{said}");
+    assert!(
+        said.ends_with(
+            "; the last: answered with no leader named for the stream, which takes no write \
+             without one"
+        ),
+        "{said}"
+    );
     assert!(!said.contains("disk"), "nothing inferred: {said}");
     assert!(look(50, 481, false).is_some_and(|said| said.contains("for 35s")));
     // The servers back, a leader named, no write accepted yet: still said.

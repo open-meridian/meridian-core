@@ -516,7 +516,7 @@ impl Refused {
 /// What is said of a look answered for a stream with no leader, where the
 /// broker's own words are said of a look it refused ([`Refused`]).
 pub const NO_LEADER: &str =
-    "the stream has no leader among the broker's servers, so no write to it is answered";
+    "answered with no leader named for the stream, which takes no write without one";
 
 /// Whether a look's answer names a leader for the stream. A stream on one
 /// server has no cluster to say (`cluster` none) and is its own leader. A
