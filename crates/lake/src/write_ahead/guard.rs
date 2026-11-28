@@ -439,10 +439,10 @@ impl Refused {
     /// A look sent at `sent`, the wall clock `sent_ns` then, that the broker
     /// had refused, or not answered, by `returned`; `why` what was said of
     /// it. A spell is dated from when its first such look was sent, not
-    /// from when it returned (the consensus of 2026-11-28, part 2 (B)): the
-    /// broker had stopped answering by then, and an unanswered look returns
-    /// only at its request's timeout. The words it is said with once every
-    /// look from then for the bound was, as this one returns; none before.
+    /// from when it returned: the broker had stopped answering by then, and
+    /// an unanswered look returns only at its request's timeout. The words
+    /// it is said with once every look from then for the bound was, as this
+    /// one returns; none before.
     pub fn refused_look(
         &mut self,
         sent: tokio::time::Instant,
