@@ -1859,9 +1859,10 @@ impl Drop for AbortOnDrop {
 /// the chart's,
 /// which the stream does not hold where it was kept as it was (`kept`, the
 /// refusal [`bring_to_bounds`] gave, which the member says for as long as
-/// this writer runs). A look the broker does not answer changes nothing
-/// said of the stream's bounds. Every look for [`guard::REFUSED_AFTER`]
-/// refused or not answered, the member says that, its own state, until a
+/// this writer runs). A look the broker does not answer, or answers for a
+/// stream with no leader ([`guard::has_leader`]), changes nothing said of
+/// the stream's bounds. Every look for [`guard::REFUSED_AFTER`] refused,
+/// not answered or answered so, the member says that, its own state, until a
 /// look finds a write accepted again ([`guard::Refused`]; INTERIM(v32), the
 /// proposal of 2026-11-27, A1): after the stuck-full words where both are
 /// said.
@@ -1949,14 +1950,17 @@ async fn guard_forever(
                     tracing::warn!(stream = STREAM, "{words}");
                 }
             }
-            Ok((standing, held, leader)) => {
-                refusal = refused.answered_look(
-                    sent,
-                    sent_ns,
-                    tokio::time::Instant::now(),
-                    standing.last,
-                    leader,
-                );
+            // Answered for a stream with no leader: as a look not answered.
+            Ok((standing, _, false)) => {
+                let returned = tokio::time::Instant::now();
+                refusal = refused.answered_look(sent, sent_ns, returned, standing.last, false);
+                if let (Some(words), false) = (&refusal, was.1) {
+                    tracing::warn!(stream = STREAM, "{words}");
+                }
+            }
+            Ok((standing, held, _)) => {
+                let returned = tokio::time::Instant::now();
+                refusal = refused.answered_look(sent, sent_ns, returned, standing.last, true);
                 if refusal.is_none() && was.1 {
                     tracing::info!(
                         stream = STREAM,

@@ -38,12 +38,15 @@
 //! **Refused or not answered** (INTERIM(v32), the proposal of 2026-11-27,
 //! A1: v32 takes the stream off the lake's write path and this guard with
 //! it). A look the broker refuses, or does not answer, says nothing of the
-//! stream's bounds; but where every look for [`REFUSED_AFTER`] was refused
-//! or unanswered, the writer's member says so in its report, degraded, as
+//! stream's bounds, and nor does one answered for a stream with no leader
+//! ([`has_leader`]): servers without their quorum answer from what one of
+//! them holds, and the stream takes no write. Where every look for
+//! [`REFUSED_AFTER`] was refused, unanswered or answered so, the writer's
+//! member says so in its report, degraded, as
 //! its own state ([`REFUSED`]), apart from stuck full: the broker refuses
 //! the lake's write-ahead writes, or does not answer them, with its last
-//! words. Never on one refusal: a look answered within the bound ends the
-//! spell unsaid. Said, it stands until a write is accepted again -- a look
+//! words. Never on one refusal: a look answered within the bound, the
+//! stream's leader named, ends the spell unsaid. Said, it stands until a write is accepted again -- a look
 //! finds the stream's last write past where the last answered look found
 //! it ([`Refused`]). Why the broker refuses is not inferred here.
 //!
@@ -472,7 +475,10 @@ impl Refused {
     /// A look sent at `sent`, the wall clock `sent_ns` then, that the broker
     /// had answered by `returned`: the stream's last write `last`, and
     /// `leader`, whether the answer names a leader for the stream
-    /// ([`has_leader`]).
+    /// ([`has_leader`]). With one, a look answered ([`Self::answered`]).
+    /// With none the stream takes no write, whatever answered for it: the
+    /// look counts with those refused or not answered
+    /// ([`Self::refused_look`]), [`NO_LEADER`] what is said of it.
     pub fn answered_look(
         &mut self,
         sent: tokio::time::Instant,
@@ -481,8 +487,11 @@ impl Refused {
         last: u64,
         leader: bool,
     ) -> Option<String> {
-        let _ = (sent, sent_ns, leader);
-        self.answered(returned, last)
+        if leader {
+            self.answered(returned, last)
+        } else {
+            self.refused_look(sent, sent_ns, returned, NO_LEADER)
+        }
     }
 
     /// Its words at `at`: [`REFUSED`], for how long and since when, then
@@ -503,6 +512,11 @@ impl Refused {
         )
     }
 }
+
+/// What is said of a look answered for a stream with no leader, where the
+/// broker's own words are said of a look it refused ([`Refused`]).
+pub const NO_LEADER: &str =
+    "the stream has no leader among the broker's servers, so no write to it is answered";
 
 /// Whether a look's answer names a leader for the stream. A stream on one
 /// server has no cluster to say (`cluster` none) and is its own leader. A
