@@ -469,6 +469,22 @@ impl Refused {
         Some(self.words(at, true))
     }
 
+    /// A look sent at `sent`, the wall clock `sent_ns` then, that the broker
+    /// had answered by `returned`: the stream's last write `last`, and
+    /// `leader`, whether the answer names a leader for the stream
+    /// ([`has_leader`]).
+    pub fn answered_look(
+        &mut self,
+        sent: tokio::time::Instant,
+        sent_ns: i64,
+        returned: tokio::time::Instant,
+        last: u64,
+        leader: bool,
+    ) -> Option<String> {
+        let _ = (sent, sent_ns, leader);
+        self.answered(returned, last)
+    }
+
     /// Its words at `at`: [`REFUSED`], for how long and since when, then
     /// what the broker last said; `answering` where it answers again with
     /// no write accepted since.
@@ -486,6 +502,22 @@ impl Refused {
             self.why
         )
     }
+}
+
+/// Whether a look's answer names a leader for the stream. A stream on one
+/// server has no cluster to say (`cluster` none) and is its own leader. A
+/// stream kept on several whose servers have lost their quorum is still
+/// answered for by a server that holds it, from what that server holds,
+/// with no leader named (seen on a real broker, three servers with two
+/// stopped: answered at every look, its leader named for 10 s and then
+/// none, no write to it answered meanwhile).
+pub fn has_leader(cluster: Option<&stream::ClusterInfo>) -> bool {
+    cluster.is_none_or(|cluster| {
+        cluster
+            .leader
+            .as_deref()
+            .is_some_and(|name| !name.is_empty())
+    })
 }
 
 /// Whether bringing the stream as it stands to `bounds` would drop a write

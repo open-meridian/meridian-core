@@ -783,6 +783,95 @@ async fn the_state_clears_once_a_write_is_accepted_again() {
     assert_eq!(refused.answered(at(100), 4), None);
 }
 
+/// The stream's cluster as a look's answer says it, its leader `leader`.
+fn cluster(leader: Option<&str>) -> stream::ClusterInfo {
+    stream::ClusterInfo {
+        name: Some("broker".into()),
+        raft_group: None,
+        leader: leader.map(str::to_string),
+        leader_since: None,
+        system_account: false,
+        traffic_account: None,
+        replicas: Vec::new(),
+    }
+}
+
+/// A look's answer names a leader for the stream, or none: a stream on one
+/// server says no cluster and is its own leader.
+#[test]
+fn a_looks_answer_names_the_streams_leader_or_none() {
+    assert!(has_leader(None), "one server: no cluster to say");
+    assert!(has_leader(Some(&cluster(Some("broker-1")))));
+    assert!(!has_leader(Some(&cluster(None))));
+    assert!(!has_leader(Some(&cluster(Some("")))));
+}
+
+/// The broker's disk full, two of its three servers' JetStream off and the
+/// third left without a quorum (failover-repeat's broker-disk-full, seen
+/// twice): the third answers every look from what it holds -- its leader
+/// named for some seconds more, then none -- while no write to the stream
+/// is answered. 30 s of looks answered so, with no leader, are said as 30 s
+/// of looks refused are, since the first of them was sent; not a look
+/// before. Said, it stands while the stream has no leader, and once it has
+/// one until a write is accepted.
+#[tokio::test(start_paused = true)]
+async fn thirty_seconds_of_looks_answered_by_a_stream_with_no_leader_are_said_refused() {
+    let now = 1_700_000_000 * S;
+    let start = tokio::time::Instant::now();
+    let mut refused = Refused::new(REFUSED_AFTER);
+    let mut look = |s: u64, last: u64, leader: bool| {
+        let sent = start + Duration::from_secs(s);
+        refused.answered_look(sent, now + s as i64 * S, sent, last, leader)
+    };
+    // Before the fault, and the servers' quorum lost: its leader still named.
+    for s in [0, 5, 10] {
+        assert_eq!(look(s, 481, true), None, "{s} s: a leader named");
+    }
+    for s in [15, 20, 25, 30, 35, 40] {
+        assert_eq!(look(s, 481, false), None, "{s} s: not yet the bound");
+    }
+    let said = look(45, 481, false).expect("no leader at every look for 30 s");
+    assert!(said.starts_with(REFUSED), "{said}");
+    assert!(!said.contains(STUCK_FULL), "{said}");
+    assert_eq!(
+        meridian_bus::write_ahead::refused_since(&said),
+        Some(now + 15 * S),
+        "since the first look answered with no leader: {said}"
+    );
+    for part in ["for 30s", "no leader"] {
+        assert!(said.contains(part), "{part} in {said}");
+    }
+    assert!(!said.contains("disk"), "nothing inferred: {said}");
+    assert!(look(50, 481, false).is_some_and(|said| said.contains("for 35s")));
+    // The servers back, a leader named, no write accepted yet: still said.
+    assert!(look(55, 481, true).is_some_and(|said| said.starts_with(REFUSED)));
+    assert_eq!(look(60, 482, true), None, "a write accepted: cleared");
+    assert_eq!(look(65, 482, true), None);
+}
+
+/// A stream between leaders -- an election, a server restarting -- has none
+/// for seconds: a leader named again within the bound, nothing is said, and
+/// the bound counts from the next look with none.
+#[tokio::test(start_paused = true)]
+async fn a_stream_with_no_leader_for_less_than_the_bound_says_nothing() {
+    let now = 1_700_000_000 * S;
+    let start = tokio::time::Instant::now();
+    let mut refused = Refused::new(REFUSED_AFTER);
+    let mut look = |s: u64, leader: bool| {
+        let sent = start + Duration::from_secs(s);
+        refused.answered_look(sent, now + s as i64 * S, sent, 481, leader)
+    };
+    assert_eq!(look(0, true), None);
+    for s in [5, 10, 15, 20, 25] {
+        assert_eq!(look(s, false), None, "{s} s");
+    }
+    assert_eq!(look(30, true), None, "a leader within the bound");
+    for s in [35, 40, 45, 50, 55, 60] {
+        assert_eq!(look(s, false), None, "{s} s: counted from 35 s");
+    }
+    assert!(look(65, false).is_some());
+}
+
 /// Both said at once -- a stream stuck full, its broker then refusing the
 /// looks -- the stuck-full words first, as the dashboard reads them, and
 /// the refusal's after them, each read back.

@@ -1909,10 +1909,16 @@ async fn guard_forever(
                 .get_stream(STREAM)
                 .await
                 .map_err(|failed| failed.to_string())?;
-            let (state, held) = stream
+            let (state, held, leader) = stream
                 .info()
                 .await
-                .map(|info| (info.state.clone(), info.config.clone()))
+                .map(|info| {
+                    (
+                        info.state.clone(),
+                        info.config.clone(),
+                        guard::has_leader(info.cluster.as_ref()),
+                    )
+                })
                 .map_err(|failed| failed.to_string())?;
             // Its write at the place not read, it is judged by its bytes
             // alone at this look.
@@ -1924,7 +1930,7 @@ async fn guard_forever(
                     standing
                 }
             };
-            Ok::<_, String>((standing, held))
+            Ok::<_, String>((standing, held, leader))
         };
         let was = (stuck.is_some(), refusal.is_some());
         // Which of its two states the stream was said in: stuck full, or
@@ -1943,8 +1949,14 @@ async fn guard_forever(
                     tracing::warn!(stream = STREAM, "{words}");
                 }
             }
-            Ok((standing, held)) => {
-                refusal = refused.answered(tokio::time::Instant::now(), standing.last);
+            Ok((standing, held, leader)) => {
+                refusal = refused.answered_look(
+                    sent,
+                    sent_ns,
+                    tokio::time::Instant::now(),
+                    standing.last,
+                    leader,
+                );
                 if refusal.is_none() && was.1 {
                     tracing::info!(
                         stream = STREAM,
