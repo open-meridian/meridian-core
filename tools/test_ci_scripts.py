@@ -30,6 +30,7 @@ of `make e2e-harness-check`.
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -463,6 +464,24 @@ esac
         said = [line for line in done.stderr.splitlines() if line.startswith("    line ")]
         self.assertEqual((len(said), said[-1].strip()), (200, "line 250 of k3d-c-agent-1"))
         self.assertNotIn("node-state: k3d-c-server-0", done.stderr)
+
+    def test_every_image_the_chart_takes_from_docker_hub_is_handed_to_the_cluster(self):
+        # A node that pulls one itself is refused by Docker Hub's rate limit
+        # as often as the runner's address has been; handed over, the pull
+        # is the host's, once, tried again, and said where it fails.
+        root = os.path.dirname(TOOLS)
+        with open(os.path.join(root, "deploy", "chart", "values.yaml")) as f:
+            named = set(re.findall(r"^ +image: ([^\s/]+:[^\s/]+)$", f.read(), re.M))
+        self.assertTrue({"nats", "registry", "postgres"} <= {image.split(":")[0] for image in named}, named)
+        with open(os.path.join(root, "Makefile")) as f:
+            makefile = f.read()
+        handed = re.search(r"^E2E_CHART_IMAGES := (.*)$", makefile, re.M)
+        self.assertIsNotNone(handed, "the Makefile names no E2E_CHART_IMAGES")
+        self.assertEqual(set(handed.group(1).split()), named)
+        loads = [line for line in makefile.splitlines() if "$(E2E_IMAGE_LOAD) " in line]
+        self.assertEqual(len(loads), 3, loads)
+        for line in loads:
+            self.assertIn("$(E2E_CHART_IMAGES)", line)
 
     def test_the_watchdog_s_evidence_says_every_node_container(self):
         with open(os.path.join(TOOLS, "ci-watchdog.sh")) as f:

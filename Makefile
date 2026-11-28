@@ -801,7 +801,7 @@ e2e-cluster: network runtime-image analytics-image
 	@# backup and failover runs hand it: a node pulling it from Docker Hub
 	@# itself was refused for the rate limit, 429 for six minutes, and the
 	@# database never came (PR CI 43648472142, k3s v1.33.13).
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) postgres:16-alpine $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) $(E2E_CHART_IMAGES) $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
 	# A pod calls the platform host.docker.internal, so the platform has to
 	# admit that name and expect it as the audience a deployment signs for.
 	# Django refuses an unlisted Host before any view runs, which is a 400 with
@@ -1128,6 +1128,18 @@ E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message
 	  docker exec "$$node" crictl images 2>&1 | sed 's/^/    /'; \
 	done
 
+# The images the chart takes from Docker Hub, as its values pin them: the
+# brought database's, the broker's and the plugin registry's. Each cluster
+# run hands them to every node (E2E_IMAGE_LOAD) with the images built here,
+# so no node pulls one itself: the host pulls each once, tries again where
+# Docker Hub's rate limit refuses it, and stops the run saying so where it
+# still does. PR CI 46182498533's ha failover run had the database's handed
+# over and not the other two: every node's pull of the broker's and the
+# registry's was refused, 429, for five minutes, no broker server started,
+# and the run ended in its wait for the servers to form. Held to the chart's
+# values by tools/test_ci_scripts.py.
+E2E_CHART_IMAGES := postgres:16-alpine nats:2.10.29-alpine registry:2.8.3
+
 E2E_K3D_PULLS_END = kill $$(cat .e2e-k3d-pulls.pid 2>/dev/null) 2>/dev/null; rm -f .e2e-k3d-pulls.pid
 
 e2e-cluster-k3d:
@@ -1234,7 +1246,7 @@ e2e-cluster-backup: backup-cli-image $(if $(E2E_BACKUP_RUNTIME),,runtime-image a
 	@echo "e2e-cluster-backup: building the backup image, and the database's with pgBackRest for its WAL archive"
 	@$(DOCKER) build -q -t $(E2E_BACKUP_IMAGE) deploy/backup >/dev/null
 	@$(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_BACKUP_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_BACKUP_IMAGE) $(E2E_POSTGRES_IMAGE) postgres:16-alpine,:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_BACKUP_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_BACKUP_IMAGE) $(E2E_POSTGRES_IMAGE) $(E2E_CHART_IMAGES),:)
 	@kubectl delete namespace $(E2E_BACKUP_NAMESPACE) --ignore-not-found --wait >/dev/null 2>&1
 	@rm -f .e2e-backup-claims.jsonl .e2e-backup-figures.jsonl
 	@E2E_NAMESPACE=$(E2E_BACKUP_NAMESPACE) E2E_IMAGE=$(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) \
@@ -1368,7 +1380,7 @@ e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-imag
 	case "$$ctx" in k3d-*|kind-*) ;; \
 	*) echo "e2e-cluster-failover: the kube context is '$$ctx', which is not a k3d or kind cluster's. It stops, pauses and cuts nodes: run it on a cluster made for it, make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-failover" >&2; exit 1;; esac
 	@$(if $(filter tolerant,$(PROFILE)),:,echo "e2e-cluster-failover: building the database's image under Patroni" && $(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null)
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) postgres:16-alpine $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(INTEROP_IMAGE)),:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_CHART_IMAGES) $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(INTEROP_IMAGE)),:)
 	@kubectl delete namespace $(E2E_FAILOVER_NAMESPACE) --ignore-not-found --wait >/dev/null 2>&1
 	@rm -f .e2e-failover-claims.jsonl .e2e-failover-figures.jsonl .e2e-failover-history.edn .e2e-failover-book.log .e2e-elle-*.log .e2e-said-*.log .e2e-shards-*.log
 	@E2E_NAMESPACE=$(E2E_FAILOVER_NAMESPACE) E2E_INTEROP_IMAGE=$(INTEROP_IMAGE) E2E_IMAGE=$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) \
@@ -1693,6 +1705,13 @@ test-broker: network runtime-image tests-image
 # write after it, naming its own, is answered. Under the tests credential,
 # which may publish anywhere, so the refusal proven is the lake's own and not
 # the broker's.
+#
+# Last, the lake's guard on a stream that has lost its quorum: a look at the
+# lake's stream kept on all three servers names its leader; then two of the
+# three are stopped, and the guard's looks at the one left -- answered from
+# what it holds, no leader named, no write taken -- are said refused after
+# the guard's bound. Last because it leaves two servers stopped; the next run
+# makes all three afresh.
 test-jetstream: network runtime-image tests-image
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
@@ -1727,7 +1746,23 @@ test-jetstream: network runtime-image tests-image
 		     tail -40 .test-jetstream.log >&2; exit 1; }
 	@grep -q 'a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the lake's lost-stream test did not run (.test-jetstream.log)" >&2; exit 1; }
-	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, and a stream deleted under the writer is made again after its bound with its loss marked"
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-leader-named tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_three_servers_names_its_leader \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_look_at_a_stream_on_three_servers_names_its_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the guard's leader-named test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) --profile tests stop jetstream-b jetstream-c >/dev/null 2>&1 \
+		|| { echo "test-jetstream FAILED: two of the three JetStream servers were not stopped" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-lost-quorum tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact --nocapture write_ahead::guard::tests::a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the guard's lost-quorum test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, and a stream left on one server of three is said refused after the guard's bound"
 
 # Signing in against a real directory. Its own target rather than part of
 # `test`, for the reason `test-broker` is: it needs a server standing up, and

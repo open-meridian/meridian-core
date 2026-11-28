@@ -38,12 +38,15 @@
 //! **Refused or not answered** (INTERIM(v32), the proposal of 2026-11-27,
 //! A1: v32 takes the stream off the lake's write path and this guard with
 //! it). A look the broker refuses, or does not answer, says nothing of the
-//! stream's bounds; but where every look for [`REFUSED_AFTER`] was refused
-//! or unanswered, the writer's member says so in its report, degraded, as
+//! stream's bounds, and nor does one answered for a stream with no leader
+//! ([`has_leader`]): servers without their quorum answer from what one of
+//! them holds, and the stream takes no write. Where every look for
+//! [`REFUSED_AFTER`] was refused, unanswered or answered so, the writer's
+//! member says so in its report, degraded, as
 //! its own state ([`REFUSED`]), apart from stuck full: the broker refuses
 //! the lake's write-ahead writes, or does not answer them, with its last
-//! words. Never on one refusal: a look answered within the bound ends the
-//! spell unsaid. Said, it stands until a write is accepted again -- a look
+//! words. Never on one refusal: a look answered within the bound, the
+//! stream's leader named, ends the spell unsaid. Said, it stands until a write is accepted again -- a look
 //! finds the stream's last write past where the last answered look found
 //! it ([`Refused`]). Why the broker refuses is not inferred here.
 //!
@@ -436,10 +439,10 @@ impl Refused {
     /// A look sent at `sent`, the wall clock `sent_ns` then, that the broker
     /// had refused, or not answered, by `returned`; `why` what was said of
     /// it. A spell is dated from when its first such look was sent, not
-    /// from when it returned (the consensus of 2026-11-28, part 2 (B)): the
-    /// broker had stopped answering by then, and an unanswered look returns
-    /// only at its request's timeout. The words it is said with once every
-    /// look from then for the bound was, as this one returns; none before.
+    /// from when it returned: the broker had stopped answering by then, and
+    /// an unanswered look returns only at its request's timeout. The words
+    /// it is said with once every look from then for the bound was, as this
+    /// one returns; none before.
     pub fn refused_look(
         &mut self,
         sent: tokio::time::Instant,
@@ -469,6 +472,28 @@ impl Refused {
         Some(self.words(at, true))
     }
 
+    /// A look sent at `sent`, the wall clock `sent_ns` then, that the broker
+    /// had answered by `returned`: the stream's last write `last`, and
+    /// `leader`, whether the answer names a leader for the stream
+    /// ([`has_leader`]). With one, a look answered ([`Self::answered`]).
+    /// With none the stream takes no write, whatever answered for it: the
+    /// look counts with those refused or not answered
+    /// ([`Self::refused_look`]), [`NO_LEADER`] what is said of it.
+    pub fn answered_look(
+        &mut self,
+        sent: tokio::time::Instant,
+        sent_ns: i64,
+        returned: tokio::time::Instant,
+        last: u64,
+        leader: bool,
+    ) -> Option<String> {
+        if leader {
+            self.answered(returned, last)
+        } else {
+            self.refused_look(sent, sent_ns, returned, NO_LEADER)
+        }
+    }
+
     /// Its words at `at`: [`REFUSED`], for how long and since when, then
     /// what the broker last said; `answering` where it answers again with
     /// no write accepted since.
@@ -486,6 +511,27 @@ impl Refused {
             self.why
         )
     }
+}
+
+/// What is said of a look answered for a stream with no leader, where the
+/// broker's own words are said of a look it refused ([`Refused`]).
+pub const NO_LEADER: &str =
+    "answered with no leader named for the stream, which takes no write without one";
+
+/// Whether a look's answer names a leader for the stream. A stream on one
+/// server has no cluster to say (`cluster` none) and is its own leader. A
+/// stream kept on several whose servers have lost their quorum is still
+/// answered for by a server that holds it, from what that server holds,
+/// with no leader named (seen on a real broker, three servers with two
+/// stopped: answered at every look, its leader named for 10 s and then
+/// none, no write to it answered meanwhile).
+pub fn has_leader(cluster: Option<&stream::ClusterInfo>) -> bool {
+    cluster.is_none_or(|cluster| {
+        cluster
+            .leader
+            .as_deref()
+            .is_some_and(|name| !name.is_empty())
+    })
 }
 
 /// Whether bringing the stream as it stands to `bounds` would drop a write
