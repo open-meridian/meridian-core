@@ -24,6 +24,14 @@
 //!   Migrations run on their own login, without it.
 //! - **`work_mem`**, sized from the component's budget ([`work_mem_kib`]):
 //!   a sort or a hash past it spills to disk rather than growing.
+//! - **`jit` off** (on its login by `ALTER ROLE ... SET` too): no serving
+//!   statement is compiled. A compile is not interrupted, so a plan priced
+//!   past the database's `jit_above_cost` ran as long as its compile took,
+//!   whatever its `statement_timeout`: on the development deployment
+//!   (2026-11-28) a count over the lake's every month table compiled 18,356
+//!   functions for 25 to 35 s under the 5 s bound, each time it was asked,
+//!   where the count itself took 0.2 s. A statement bounded at 5 s has
+//!   nothing to gain from one.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -103,7 +111,7 @@ pub fn serving() -> Option<&'static Serving> {
 /// The startup options a serving session carries, beside any the URL names.
 pub fn options(serving: &Serving, named: Option<&str>) -> String {
     let ours = format!(
-        "-c statement_timeout={} -c work_mem={}kB",
+        "-c statement_timeout={} -c work_mem={}kB -c jit=off",
         STATEMENT_TIMEOUT.as_millis(),
         serving.work_mem_kib
     );
@@ -224,9 +232,10 @@ pub fn unbounded(transaction: &mut postgres::Transaction<'_>) -> Result<(), post
 /// brings, as its superuser on `client`: each a login with the serving
 /// role's password, a member of the serving role (whose grants it
 /// inherits), let into `database`, and the serving session's
-/// `statement_timeout` set on it. Idempotent: a login already there has its
-/// password and its setting set again. `serving_role` and `database` are
-/// identifiers the caller has checked.
+/// `statement_timeout` and `jit` off set on it. Idempotent: a login already
+/// there has its password and its settings set again, so one made before a
+/// setting was is given it by the next migration. `serving_role` and
+/// `database` are identifiers the caller has checked.
 pub fn ensure_logins(
     client: &mut postgres::Client,
     serving_role: &str,
@@ -252,7 +261,8 @@ pub fn ensure_logins(
             .batch_execute(&format!(
                 "{made}; GRANT {serving_role} TO {login}; \
                  GRANT CONNECT ON DATABASE {database} TO {login}; \
-                 ALTER ROLE {login} SET statement_timeout = '{}s'",
+                 ALTER ROLE {login} SET statement_timeout = '{}s'; \
+                 ALTER ROLE {login} SET jit = off",
                 STATEMENT_TIMEOUT.as_secs()
             ))
             .map_err(|failed| format!("{login} could not be made: {}", described(&failed)))?;
@@ -280,14 +290,15 @@ pub fn missing_logins(client: &mut postgres::Client) -> Result<Vec<String>, Stri
 
 /// The SQL that makes the components' logins on a database somebody else
 /// runs, for its administrator: each a member of the serving role, with its
-/// password, and the serving session's bound on it.
+/// password, and the serving session's bounds on it.
 pub fn logins_sql(missing: &[String]) -> String {
     missing
         .iter()
         .map(|login| {
             format!(
                 "CREATE ROLE {login} LOGIN PASSWORD '<the serving role''s password>' IN ROLE {SERVING_ROLE}; \
-                 ALTER ROLE {login} SET statement_timeout = '{}s';",
+                 ALTER ROLE {login} SET statement_timeout = '{}s'; \
+                 ALTER ROLE {login} SET jit = off;",
                 STATEMENT_TIMEOUT.as_secs()
             )
         })
