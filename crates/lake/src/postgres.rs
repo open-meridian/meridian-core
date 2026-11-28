@@ -820,6 +820,22 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// [`Store::unconverted_counts`]' statement and the plan one of this
+    /// store's own sessions gives it, a line each: for the test that a
+    /// serving session never compiles it.
+    #[doc(hidden)]
+    pub fn unconverted_counts_planned(&self) -> Result<(String, Vec<String>)> {
+        let mut conn = self.conn()?;
+        let statement = unconverted_counts_statement(self.superseded(&mut *conn)?);
+        let plan = conn
+            .query(&format!("EXPLAIN {statement}"), &[])
+            .map_err(unavailable)?
+            .iter()
+            .map(|line| line.get(0))
+            .collect();
+        Ok((statement, plan))
+    }
+
     /// The head a batch would number `partition` from, taken in a
     /// transaction of its own and let go: for the tests of what
     /// [`Self::head`] refuses, and as what.
@@ -1639,6 +1655,18 @@ const SUPERSEDED_NOW: &str = "NOT EXISTS (
     SELECT 1 FROM lake_latest l
      WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
        AND l.force_version = r.version)";
+
+/// The count of each dataset's rows carrying a value as reported and in
+/// force ([`Store::unconverted_counts`]), `superseded` being [`SUPERSEDED`]
+/// or [`SUPERSEDED_NOW`]. It names no range and no month, so its plan holds
+/// every month table the lake keeps.
+fn unconverted_counts_statement(superseded: &str) -> String {
+    format!(
+        "SELECT r.dataset, count(*) FROM lake_row r
+          WHERE r.unconverted AND NOT {superseded}
+          GROUP BY r.dataset"
+    )
+}
 
 /// How many rows a backfill of `latest_key` and `quality` reads at a time.
 const BACKFILL_BATCH: i64 = 2000;
@@ -4477,14 +4505,7 @@ impl Store for PostgresStore {
         let mut conn = self.conn()?;
         let superseded = self.superseded(&mut *conn)?;
         Ok(conn
-            .query(
-                &format!(
-                    "SELECT r.dataset, count(*) FROM lake_row r
-                      WHERE r.unconverted AND NOT {superseded}
-                      GROUP BY r.dataset"
-                ),
-                &[],
-            )
+            .query(&unconverted_counts_statement(superseded), &[])
             .map_err(unavailable)?
             .iter()
             .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))

@@ -318,19 +318,20 @@ mod tests {
         assert_eq!(serving.login, "meridian_lake");
         assert_eq!(
             options(&serving, None),
-            "-c statement_timeout=5000 -c work_mem=2048kB"
+            "-c statement_timeout=5000 -c work_mem=2048kB -c jit=off"
         );
         assert_eq!(
             options(&serving, Some("-c synchronous_commit=local")),
-            "-c synchronous_commit=local -c statement_timeout=5000 -c work_mem=2048kB"
+            "-c synchronous_commit=local -c statement_timeout=5000 -c work_mem=2048kB -c jit=off"
         );
     }
 
     #[test]
-    fn the_sql_for_a_missing_login_makes_it_a_member_with_its_bound() {
+    fn the_sql_for_a_missing_login_makes_it_a_member_with_its_bounds() {
         let said = logins_sql(&["meridian_lake".into()]);
         assert!(said.contains("CREATE ROLE meridian_lake LOGIN"));
         assert!(said.contains("IN ROLE meridian_app"));
         assert!(said.contains("ALTER ROLE meridian_lake SET statement_timeout = '5s'"));
+        assert!(said.contains("ALTER ROLE meridian_lake SET jit = off"));
     }
 }

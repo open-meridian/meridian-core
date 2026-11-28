@@ -34,7 +34,7 @@ fn connect(url: &str) -> Result<postgres::Client, String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_query_is_cancelled_with_its_components_own_refusal_and_the_others_answer() {
     meridian_changes::serving::serve_as("lake", Some(256 * 1024 * 1024));
-    let (timeout, work_mem) = tokio::task::block_in_place(|| {
+    let (timeout, work_mem, jit) = tokio::task::block_in_place(|| {
         let mut session = connect(&base_url()).unwrap();
         let mut said = |name: &str| -> String {
             session
@@ -42,10 +42,13 @@ async fn a_long_query_is_cancelled_with_its_components_own_refusal_and_the_other
                 .unwrap()
                 .get(0)
         };
-        (said("statement_timeout"), said("work_mem"))
+        (said("statement_timeout"), said("work_mem"), said("jit"))
     });
     assert_eq!(timeout, "5s");
     assert_eq!(work_mem, "4MB");
+    // Never compiled: a compile is not interrupted, so it would outrun the
+    // statement_timeout that bounds the statement.
+    assert_eq!(jit, "off");
 
     let bus = Arc::new(Bus::single(
         "tests-1",
@@ -115,8 +118,8 @@ async fn a_long_query_is_cancelled_with_its_components_own_refusal_and_the_other
 
 /// A serving component given the serving role's URL connects as its own
 /// login once it is made -- a member of the serving role, its password, the
-/// serving session's statement_timeout on it -- and the preflight names
-/// none missing.
+/// serving session's statement_timeout and `jit` off on it, whatever
+/// options its session starts with -- and the preflight names none missing.
 #[test]
 fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
     let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls)
@@ -165,4 +168,17 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
     assert_eq!(row.get::<_, String>(0), "meridian_bor");
     assert!(row.get::<_, bool>(1));
     assert_eq!(row.get::<_, String>(2), "5s");
+
+    // The login's own settings, on a session that names no options: what a
+    // login made before `jit` was set on it is given by the next migration.
+    let plain = url.replacen("meridian_app", "meridian_bor", 1);
+    let mut session = postgres::Client::connect(&plain, postgres::NoTls).unwrap();
+    let row = session
+        .query_one(
+            "SELECT current_setting('statement_timeout'), current_setting('jit')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "5s");
+    assert_eq!(row.get::<_, String>(1), "off");
 }
