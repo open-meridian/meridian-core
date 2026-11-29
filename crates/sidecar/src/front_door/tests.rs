@@ -30,7 +30,7 @@ fn now_ns() -> i64 {
 const NOW: i64 = 1_790_000_000 * SECOND;
 
 fn key() -> SigningKey {
-    SigningKey::generate(&mut rand::rngs::OsRng)
+    SigningKey::from_bytes(&rand::random())
 }
 
 fn claims(assertion_id: &str) -> CallerClaims {

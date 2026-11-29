@@ -43,10 +43,13 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # every other dependency a customer inherits.
 # Its defaults, with aws-lc-rs where they name ring: one TLS provider in the
 # tree, or rustls cannot choose and panics at the first handshake that does
-# not name one (see ldap3 below).
+# not name one (see ldap3 below). Without `nkeys`: core connects by password
+# and never by NKey, credentials file or JWT (the accounts are the broker's
+# configuration file's, spike-nats-accounts 2026-11-28), and nkeys 0.4 holds
+# ed25519-dalek 2, whose curve25519-dalek 4 has RUSTSEC-2026-0620 and no fix.
 async-nats = { version = "0.47", default-features = false, features = [
   "server_2_10", "server_2_11", "server_2_12", "service", "aws-lc-rs",
-  "jetstream", "nkeys", "crypto", "object-store", "kv", "websockets", "nuid",
+  "jetstream", "crypto", "object-store", "kv", "websockets", "nuid",
 ] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tonic = "0.13"
@@ -57,7 +60,7 @@ axum = "0.8"
 # itself, over the reqwest client above rather than its own. No SAML: a firm
 # whose single sign-on speaks only SAML puts a maintained broker in front of
 # their deployment and is then an ordinary provider (decisions/018).
-openidconnect = { version = "4", default-features = false }
+openidconnect = { version = "4.1", default-features = false }
 # LDAP for the dashboard's other sign-in route, bound directly rather than
 # brokered by an identity server we run (decisions/018). Pure Rust, and in the
 # same place as the client above: a protocol translated at the boundary, which
@@ -88,18 +91,20 @@ serde_json = "1"
 # Signing the assertion a deployment presents on every request. Implementing
 # Ed25519 by hand would be the wrong kind of independence; this is the reference
 # implementation of the standard.
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
+# 3, on curve25519-dalek 5.1 (RUSTSEC-2026-0620). Keys come from 32 bytes of
+# the operating system's randomness, so no rand_core of its own is needed.
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 base64 = "0.22"
 ring = "0.17"
 # Seals a credential to the first-run Job, so the broker and everything else
 # on the bus see ciphertext (spec/installation-and-first-run, ruling 4).
 # RFC 9180, and a pure-Rust implementation.
-hpke = { version = "0.12", default-features = false, features = ["x25519", "alloc"] }
+hpke = { version = "0.14", default-features = false, features = ["x25519", "alloc", "chacha", "getrandom"] }
 # Seals a secret plugin setting before the configuration store writes it, with
 # a key only the conductor holds (spec/deployment-dashboard-and-access,
 # requirement 35 as amended 2026-09-28). XChaCha20-Poly1305, whose nonce is
-# long enough to draw at random for every write. Pure Rust, and already in the
-# tree through hpke above, so naming it adds no dependency.
+# long enough to draw at random for every write. Pure Rust; hpke 0.14 brings
+# its 0.11 beside this 0.10.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 rand = "0.8"
 bcrypt = "0.17"

@@ -825,7 +825,7 @@ fn reading(accounts: &[&str]) -> Held {
 /// A sidecar holding the dashboard's key, and a street store that keeps whom
 /// each row was recorded for.
 async fn for_people() -> (Sidecar, SigningKey, Arc<Mutex<Vec<String>>>) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -883,7 +883,7 @@ async fn a_command_sent_for_a_person_who_may_write_the_account_is_stamped_with_t
 /// nobody.
 #[tokio::test]
 async fn a_person_through_a_client_is_stamped_with_their_delegation() {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -990,7 +990,7 @@ async fn a_person_is_refused_an_account_they_may_only_read_or_not_reach_at_all()
 #[tokio::test]
 async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
     let (sidecar, _, subjects) = for_people().await;
-    let stranger = SigningKey::generate(&mut rand::rngs::OsRng);
+    let stranger = SigningKey::from_bytes(&rand::random());
     let refused = sidecar
         .record_holding(Request::new(for_person(
             "ext-1",
@@ -1002,7 +1002,7 @@ async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
 
     // Nor does a sidecar given no keys vouch for anybody.
     let (keyless, _, _) = registered(&["custody"]).await;
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let refused = keyless
         .record_holding(Request::new(for_person(
             "ext-1",
@@ -1079,7 +1079,7 @@ type Heard = Arc<Mutex<Vec<(LinkExternalAccountRequest, String)>>>;
 /// and a conductor that links as asked -- making ACC-NEW for a new account's
 /// name -- and answers the accounts it holds, keeping whom each was for.
 async fn linking(reported: &[&str]) -> (Sidecar, SigningKey, Heard, Arc<Mutex<Vec<String>>>) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -1261,7 +1261,7 @@ async fn a_link_is_refused_without_a_deployment_admins_assertion() {
     }
     // One the dashboard did not sign is not an admin's however it reads.
     let forged = signed(
-        &SigningKey::generate(&mut rand::rngs::OsRng),
+        &SigningKey::from_bytes(&rand::random()),
         Held::default(),
         true,
     );
@@ -2021,7 +2021,7 @@ async fn holding_roles(
     Arc<Mutex<Vec<RecordHoldingRequest>>>,
     Heard,
 ) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -2529,7 +2529,7 @@ fn service_account(key: &SigningKey, access: Held, level: AccessLevel) -> Caller
 
 #[tokio::test]
 async fn a_service_accounts_command_is_admitted_as_a_persons_and_stamped_with_its_kind_and_owner() {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,

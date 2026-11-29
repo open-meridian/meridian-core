@@ -146,7 +146,7 @@ async fn harness_full(
     let plugin_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, plugin).await.unwrap() });
 
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let bus = Arc::new(Bus::single(
         INSTANCE,
         Arc::new(MemoryBackend::new()),
@@ -825,7 +825,7 @@ async fn a_request_leaves_the_dashboard_carrying_the_assertion_and_nothing_it_ar
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, recorder).await.unwrap() });
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let (app, session) = dashboard(&[INSTANCE], at, key.clone(), None, None);
     let h = Harness {
         app,

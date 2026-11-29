@@ -283,6 +283,60 @@ mod tests {
         );
     }
 
+    // Recorded from main (429700f7, ed25519-dalek 2.2.0) before the move to
+    // ed25519-dalek 3 for RUSTSEC-2026-0620: the same key must give the same
+    // bytes, and what verified before must verify after.
+    const FIXED_SEED: [u8; 32] = [7; 32];
+    const FIXED_MESSAGE: &[u8] = b"meridian: the same key signs the same bytes";
+    const FIXED_SIGNATURE: &str = "a2fdbc606ee82f106daefe5ab94bb2d484fe5123b917473a24323c50f2f353514561adc4db9dabadbd51415576b110eeb0c59b8c3eda2fd99975b29637b1ae0d";
+    const FIXED_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\n-----END PUBLIC KEY-----\n";
+    const FIXED_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH\ngSEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\n-----END PRIVATE KEY-----\n";
+
+    fn fixed_key() -> DeploymentKey {
+        DeploymentKey {
+            signing: SigningKey::from_bytes(&FIXED_SEED),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn a_fixed_key_signs_a_fixed_message_to_the_same_bytes() {
+        let key = fixed_key();
+        let signature = key.signing.sign(FIXED_MESSAGE);
+        assert_eq!(hex(&signature.to_bytes()), FIXED_SIGNATURE);
+        key.verifying_key()
+            .verify(FIXED_MESSAGE, &signature)
+            .expect("it verifies against its own public half");
+    }
+
+    #[test]
+    fn a_fixed_keys_pems_are_the_same_bytes_and_read_back() {
+        use ed25519_dalek::pkcs8::DecodePublicKey;
+
+        let key = fixed_key();
+        assert_eq!(key.public_key_pem().unwrap(), FIXED_PUBLIC_PEM);
+        assert_eq!(key.private_key_pem().unwrap(), FIXED_PRIVATE_PEM);
+
+        let read = DeploymentKey::from_pkcs8_pem(FIXED_PRIVATE_PEM).unwrap();
+        assert_eq!(read.signing.to_bytes(), FIXED_SEED);
+        assert_eq!(read.verifying_key(), key.verifying_key());
+        assert_eq!(
+            VerifyingKey::from_public_key_pem(FIXED_PUBLIC_PEM).unwrap(),
+            key.verifying_key()
+        );
+        let bytes: [u8; 64] = (0..64)
+            .map(|i| u8::from_str_radix(&FIXED_SIGNATURE[2 * i..2 * i + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        read.verifying_key()
+            .verify(FIXED_MESSAGE, &ed25519_dalek::Signature::from_bytes(&bytes))
+            .expect("the recorded signature verifies under the key read back");
+    }
+
     #[test]
     fn a_key_never_prints_itself() {
         // A key that prints itself ends up in a log.
