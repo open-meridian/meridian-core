@@ -333,10 +333,7 @@ mod tests {
             .try_into()
             .unwrap();
         read.verifying_key()
-            .verify(
-                FIXED_MESSAGE,
-                &ed25519_dalek::Signature::from_bytes(&bytes),
-            )
+            .verify(FIXED_MESSAGE, &ed25519_dalek::Signature::from_bytes(&bytes))
             .expect("the recorded signature verifies under the key read back");
     }
 

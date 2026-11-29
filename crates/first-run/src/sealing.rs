@@ -218,9 +218,17 @@ mod tests {
     #[test]
     fn a_fixed_job_seals_and_opens_its_own() {
         let job = fixed_job();
-        let sealed = seal(&job.public_key(), &job.key_id, "ldap.bind_password", b"hunter2").unwrap();
+        let sealed = seal(
+            &job.public_key(),
+            &job.key_id,
+            "ldap.bind_password",
+            b"hunter2",
+        )
+        .unwrap();
         assert_eq!(job.open(&sealed, "ldap.bind_password").unwrap(), b"hunter2");
-        assert!(job.open(&sealed, "runtime_database.serving.password").is_err());
+        assert!(job
+            .open(&sealed, "runtime_database.serving.password")
+            .is_err());
     }
 
     #[test]
