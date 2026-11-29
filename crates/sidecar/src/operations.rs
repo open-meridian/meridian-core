@@ -18,433 +18,241 @@ use crate::service::Sidecar;
 
 #[tonic::async_trait]
 impl plugin::plugin_operations_server::PluginOperations for Sidecar {
-    /// W2.8: `platform.custody.{instance}.event.external-accounts` (stable).
-    async fn report_external_accounts(
+    /// W11.23: `platform.book.command.accept-execution` (stable).
+    async fn accept_execution(
         &self,
-        request: Request<plugin::ReportExternalAccountsParams>,
-    ) -> Result<Response<plugin::Published>, Status> {
-        let message: domain::ExternalAccountsEvent = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.accounts.iter().enumerate() {
-            self.known(&format!("accounts[{i0}].account_kind"), held0.account_kind, domain::AccountKind::try_from(held0.account_kind).is_ok())?;
-        }
-        self.publish_typed("platform.custody.{instance}.event.external-accounts", "meridian.v1.ExternalAccountsEvent", message).await
-    }
-
-    /// W2.1: `platform.custody.{instance}.event.sync-status` (stable).
-    async fn report_sync_status(
-        &self,
-        request: Request<plugin::ReportSyncStatusParams>,
-    ) -> Result<Response<plugin::Published>, Status> {
-        let mut message: domain::SyncStatusEvent = self.as_domain(request.into_inner())?;
-        self.known("state", message.state, domain::SyncState::try_from(message.state).is_ok())?;
-        message.account_id = self.linked_account_if_any(&message.external_account_id).await?;
-        self.publish_typed("platform.custody.{instance}.event.sync-status", "meridian.v1.SyncStatusEvent", message).await
-    }
-
-    /// W2.2: `platform.street.command.record-statement` (stable).
-    async fn record_holdings_statement(
-        &self,
-        request: Request<plugin::RecordHoldingsStatementParams>,
-    ) -> Result<Response<plugin::RecordHoldingsStatementResult>, Status> {
+        request: Request<plugin::AcceptExecutionParams>,
+    ) -> Result<Response<plugin::AcceptExecutionResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::RecordHoldingsStatementRequest = self.as_domain(params)?;
-        self.exact_money("buying_power", message.buying_power.as_ref())?;
-        self.exact_money("margin_requirement", message.margin_requirement.as_ref())?;
-        self.exact_money("maintenance_excess", message.maintenance_excess.as_ref())?;
-        for (i0, held0) in message.figures.iter().enumerate() {
-            self.exact_money(&format!("figures[{i0}].buying_power"), held0.buying_power.as_ref())?;
-            self.exact_money(&format!("figures[{i0}].margin_requirement"), held0.margin_requirement.as_ref())?;
-            self.exact_money(&format!("figures[{i0}].maintenance_excess"), held0.maintenance_excess.as_ref())?;
-            self.exact_money(&format!("figures[{i0}].initial_margin"), held0.initial_margin.as_ref())?;
-            self.exact_money(&format!("figures[{i0}].variation_margin"), held0.variation_margin.as_ref())?;
-            self.exact_money(&format!("figures[{i0}].net_liquidation"), held0.net_liquidation.as_ref())?;
-            for (i1, held1) in held0.collateral.iter().enumerate() {
-                self.known(&format!("figures[{i0}].collateral[{i1}].direction"), held1.direction, domain::CollateralDirection::try_from(held1.direction).is_ok())?;
-                self.exact(&format!("figures[{i0}].collateral[{i1}].quantity"), held1.quantity.as_ref())?;
-                self.exact_money(&format!("figures[{i0}].collateral[{i1}].value"), held1.value.as_ref())?;
-                self.exact(&format!("figures[{i0}].collateral[{i1}].haircut"), held1.haircut.as_ref())?;
-                self.exact_money(&format!("figures[{i0}].collateral[{i1}].value_after_haircut"), held1.value_after_haircut.as_ref())?;
+        let message: domain::AcceptExecutionRequest = self.as_domain(params)?;
+        let account = None;
+        self.command_typed("platform.book.command.accept-execution", "meridian.v1.AcceptExecutionRequest", message, account, acting_for).await
+    }
+
+    /// W11.34: `platform.book.command.acknowledge-alert` (preview).
+    async fn acknowledge_alert(
+        &self,
+        request: Request<plugin::AcknowledgeAlertParams>,
+    ) -> Result<Response<plugin::AcknowledgeAlertResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::AcknowledgeAlertRequest = self.as_domain(params)?;
+        let account = None;
+        self.command_typed("platform.book.command.acknowledge-alert", "meridian.v1.AcknowledgeAlertRequest", message, account, acting_for).await
+    }
+
+    /// W11.14: `platform.book.command.acknowledge-flag` (stable).
+    async fn acknowledge_flag(
+        &self,
+        request: Request<plugin::AcknowledgeFlagParams>,
+    ) -> Result<Response<plugin::AcknowledgeFlagResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::AcknowledgeFlagRequest = self.as_domain(params)?;
+        self.known("condition", message.condition, domain::OrderCondition::try_from(message.condition).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.acknowledge-flag", "meridian.v1.AcknowledgeFlagRequest", message, account, acting_for).await
+    }
+
+    /// W12.3: `platform.analytics.command.answer-price-batch` (preview).
+    async fn answer_price_batch(
+        &self,
+        request: Request<plugin::AnswerPriceBatchParams>,
+    ) -> Result<Response<plugin::AnswerPriceBatchResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::PriceBatchReply = self.as_domain(params)?;
+        for (i0, held0) in message.values.iter().enumerate() {
+            if let Some(held1) = held0.scenario_key.as_ref() {
+                self.known(&format!("values[{i0}].scenario_key.kind"), held1.kind, domain::ScenarioKind::try_from(held1.kind).is_ok())?;
             }
+            self.exact_money(&format!("values[{i0}].value_per_unit"), held0.value_per_unit.as_ref())?;
         }
-        for (i0, held0) in message.provenance.iter().enumerate() {
-            self.known(&format!("provenance[{i0}].kind"), held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
-            if let Some(held1) = held0.date_basis.as_ref() {
-                if let Some(held2) = held1.rule.as_ref() {
-                    self.known(&format!("provenance[{i0}].date_basis.rule.kind"), held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
-                }
+        for (i0, held0) in message.sensitivities.iter().enumerate() {
+            if let Some(held1) = held0.scenario_key.as_ref() {
+                self.known(&format!("sensitivities[{i0}].scenario_key.kind"), held1.kind, domain::ScenarioKind::try_from(held1.kind).is_ok())?;
             }
+            self.exact(&format!("sensitivities[{i0}].value"), held0.value.as_ref())?;
         }
-        message.account_id = self.linked_account("meridian.v1.RecordHoldingsStatementRequest", &message.external_account_id).await?;
-        for stamped0 in message.figures.iter_mut() {
-            for stamped1 in stamped0.collateral.iter_mut() {
-                for stamped2 in stamped1.unresolved_identifiers.iter_mut() {
-                    stamped2.valid_from_ns = Default::default();
-                    stamped2.valid_until_ns = Default::default();
-                }
+        message.pricing_instance_id = self.instance_id().to_string();
+        let account = None;
+        self.command_typed("platform.analytics.command.answer-price-batch", "meridian.v1.PriceBatchReply", message, account, acting_for).await
+    }
+
+    /// W11.27: `platform.book.command.book-order` (preview).
+    async fn book_order(
+        &self,
+        request: Request<plugin::BookOrderParams>,
+    ) -> Result<Response<plugin::BookOrderResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::BookOrderRequest = self.as_domain(params)?;
+        for (i0, held0) in message.allocations.iter().enumerate() {
+            self.exact(&format!("allocations[{i0}].quantity"), held0.quantity.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].average_price"), held0.average_price.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].gross_amount"), held0.gross_amount.as_ref())?;
+            for (i1, held1) in held0.fees.iter().enumerate() {
+                self.known(&format!("allocations[{i0}].fees[{i1}].kind"), held1.kind, domain::FeeKind::try_from(held1.kind).is_ok())?;
+                self.exact_money(&format!("allocations[{i0}].fees[{i1}].amount"), held1.amount.as_ref())?;
             }
+            self.exact_money(&format!("allocations[{i0}].net_amount"), held0.net_amount.as_ref())?;
+            self.known(&format!("allocations[{i0}].error_cause"), held0.error_cause, domain::ErrorCause::try_from(held0.error_cause).is_ok())?;
+            for (i1, held1) in held0.give_up_answers.iter().enumerate() {
+                self.known(&format!("allocations[{i0}].give_up_answers[{i1}].answer"), held1.answer, domain::GiveUpAnswer::try_from(held1.answer).is_ok())?;
+            }
+            self.exact_money(&format!("allocations[{i0}].accrued_interest"), held0.accrued_interest.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].markup"), held0.markup.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].prevailing_market_price"), held0.prevailing_market_price.as_ref())?;
+            self.known(&format!("allocations[{i0}].prevailing_market_price_basis"), held0.prevailing_market_price_basis, domain::PrevailingMarketPriceBasis::try_from(held0.prevailing_market_price_basis).is_ok())?;
+            self.known(&format!("allocations[{i0}].capacity"), held0.capacity, domain::Capacity::try_from(held0.capacity).is_ok())?;
+            self.known(&format!("allocations[{i0}].execution_time_precision"), held0.execution_time_precision, domain::TimePrecision::try_from(held0.execution_time_precision).is_ok())?;
         }
+        let account = None;
+        self.command_typed("platform.book.command.book-order", "meridian.v1.BookOrderRequest", message, account, acting_for).await
+    }
+
+    /// W9.7: `platform.book.command.close-breaks-as-cleared` (stable).
+    async fn close_breaks_as_cleared(
+        &self,
+        request: Request<plugin::CloseBreaksAsClearedParams>,
+    ) -> Result<Response<plugin::CloseBreaksAsClearedResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::CloseBreaksAsClearedRequest = self.as_domain(params)?;
         let account = Some(message.account_id.clone());
-        self.command_typed("platform.street.command.record-statement", "meridian.v1.RecordHoldingsStatementRequest", message, account, acting_for).await
+        self.command_typed("platform.book.command.close-breaks-as-cleared", "meridian.v1.CloseBreaksAsClearedRequest", message, account, acting_for).await
     }
 
-    /// W2.3: `platform.street.command.record-holding` (stable).
-    async fn record_holding(
+    /// W3.20: `platform.reference.query.compute-date` (preview).
+    async fn compute_date(
         &self,
-        request: Request<plugin::RecordHoldingParams>,
-    ) -> Result<Response<plugin::RecordHoldingResult>, Status> {
+        request: Request<plugin::ComputeDateParams>,
+    ) -> Result<Response<plugin::ComputeDateResult>, Status> {
+        let message: domain::ComputeDateRequest = self.as_domain(request.into_inner())?;
+        if let Some(domain::compute_date_request::Inputs::Tenor(held0)) = message.inputs.as_ref() {
+            if let Some(held1) = held0.tenor.as_ref() {
+                self.known("tenor.tenor.unit", held1.unit, domain::TenorUnit::try_from(held1.unit).is_ok())?;
+            }
+        }
+        if let Some(domain::compute_date_request::Inputs::Roll(held0)) = message.inputs.as_ref() {
+            self.known("roll.convention", held0.convention, domain::BusinessDayConvention::try_from(held0.convention).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.reference.query.compute-date", "meridian.v1.ComputeDateRequest", message, account, None).await
+    }
+
+    /// W11.29: `platform.book.command.correct-booking` (preview).
+    async fn correct_booking(
+        &self,
+        request: Request<plugin::CorrectBookingParams>,
+    ) -> Result<Response<plugin::CorrectBookingResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::RecordHoldingRequest = self.as_domain(params)?;
+        let message: domain::CorrectBookingRequest = self.as_domain(params)?;
+        for (i0, held0) in message.allocations.iter().enumerate() {
+            self.exact(&format!("allocations[{i0}].quantity"), held0.quantity.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].average_price"), held0.average_price.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].gross_amount"), held0.gross_amount.as_ref())?;
+            for (i1, held1) in held0.fees.iter().enumerate() {
+                self.known(&format!("allocations[{i0}].fees[{i1}].kind"), held1.kind, domain::FeeKind::try_from(held1.kind).is_ok())?;
+                self.exact_money(&format!("allocations[{i0}].fees[{i1}].amount"), held1.amount.as_ref())?;
+            }
+            self.exact_money(&format!("allocations[{i0}].net_amount"), held0.net_amount.as_ref())?;
+            self.known(&format!("allocations[{i0}].error_cause"), held0.error_cause, domain::ErrorCause::try_from(held0.error_cause).is_ok())?;
+            for (i1, held1) in held0.give_up_answers.iter().enumerate() {
+                self.known(&format!("allocations[{i0}].give_up_answers[{i1}].answer"), held1.answer, domain::GiveUpAnswer::try_from(held1.answer).is_ok())?;
+            }
+            self.exact_money(&format!("allocations[{i0}].accrued_interest"), held0.accrued_interest.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].markup"), held0.markup.as_ref())?;
+            self.exact_money(&format!("allocations[{i0}].prevailing_market_price"), held0.prevailing_market_price.as_ref())?;
+            self.known(&format!("allocations[{i0}].prevailing_market_price_basis"), held0.prevailing_market_price_basis, domain::PrevailingMarketPriceBasis::try_from(held0.prevailing_market_price_basis).is_ok())?;
+            self.known(&format!("allocations[{i0}].capacity"), held0.capacity, domain::Capacity::try_from(held0.capacity).is_ok())?;
+            self.known(&format!("allocations[{i0}].execution_time_precision"), held0.execution_time_precision, domain::TimePrecision::try_from(held0.execution_time_precision).is_ok())?;
+        }
+        self.known("kind", message.kind, domain::BookingCorrectionKind::try_from(message.kind).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.correct-booking", "meridian.v1.CorrectBookingRequest", message, account, acting_for).await
+    }
+
+    /// W11.8: `platform.book.command.create-placement` (stable).
+    async fn create_placement(
+        &self,
+        request: Request<plugin::CreatePlacementParams>,
+    ) -> Result<Response<plugin::CreatePlacementResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::CreatePlacementRequest = self.as_domain(params)?;
         self.exact("quantity", message.quantity.as_ref())?;
-        self.exact_money("market_value", message.market_value.as_ref())?;
-        self.exact("settle_date_quantity", message.settle_date_quantity.as_ref())?;
-        self.exact_money("cost_basis", message.cost_basis.as_ref())?;
-        for (i0, held0) in message.lots.iter().enumerate() {
-            self.exact(&format!("lots[{i0}].quantity"), held0.quantity.as_ref())?;
-            self.exact_money(&format!("lots[{i0}].cost"), held0.cost.as_ref())?;
+        self.exact_money("limit_price", message.limit_price.as_ref())?;
+        if let Some(held0) = message.strategy.as_ref() {
+            self.known("strategy.kind", held0.kind, domain::StrategyKind::try_from(held0.kind).is_ok())?;
+            self.exact("strategy.participation", held0.participation.as_ref())?;
+            self.known("strategy.urgency", held0.urgency, domain::Urgency::try_from(held0.urgency).is_ok())?;
+            self.exact("strategy.max_participation", held0.max_participation.as_ref())?;
+            self.exact_money("strategy.price_limit", held0.price_limit.as_ref())?;
         }
-        self.exact_money("margin_requirement", message.margin_requirement.as_ref())?;
-        self.exact_money("average_cost", message.average_cost.as_ref())?;
-        self.exact("available_quantity", message.available_quantity.as_ref())?;
-        self.exact("not_available_quantity", message.not_available_quantity.as_ref())?;
-        for (i0, held0) in message.encumbrances.iter().enumerate() {
-            self.known(&format!("encumbrances[{i0}].kind"), held0.kind, domain::EncumbranceKind::try_from(held0.kind).is_ok())?;
-            self.exact(&format!("encumbrances[{i0}].quantity"), held0.quantity.as_ref())?;
-        }
-        for (i0, held0) in message.provenance.iter().enumerate() {
-            self.known(&format!("provenance[{i0}].kind"), held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
-            if let Some(held1) = held0.date_basis.as_ref() {
-                if let Some(held2) = held1.rule.as_ref() {
-                    self.known(&format!("provenance[{i0}].date_basis.rule.kind"), held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
-                }
-            }
-        }
-        for (i0, held0) in message.pending.iter().enumerate() {
-            self.exact(&format!("pending[{i0}].quantity"), held0.quantity.as_ref())?;
-        }
-        self.known("side", message.side, domain::HoldingSide::try_from(message.side).is_ok())?;
-        self.known("available_basis", message.available_basis, domain::AvailableBasis::try_from(message.available_basis).is_ok())?;
-        message.account_id = self.linked_account("meridian.v1.RecordHoldingRequest", &message.external_account_id).await?;
-        for stamped0 in message.unresolved_identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.street.command.record-holding", "meridian.v1.RecordHoldingRequest", message, account, acting_for).await
-    }
-
-    /// W2.7: `platform.street.query.list-custodial-positions` (stable).
-    async fn list_custodial_positions(
-        &self,
-        request: Request<plugin::ListCustodialPositionsParams>,
-    ) -> Result<Response<plugin::ListCustodialPositionsResult>, Status> {
-        let message: domain::ListCustodialPositionsRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.street.query.list-custodial-positions", "meridian.v1.ListCustodialPositionsRequest", message, account, None).await
-    }
-
-    /// W2.9: `platform.street.query.list-statements` (stable).
-    async fn list_statements(
-        &self,
-        request: Request<plugin::ListStatementsParams>,
-    ) -> Result<Response<plugin::ListStatementsResult>, Status> {
-        let message: domain::ListStatementsRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.street.query.list-statements", "meridian.v1.ListStatementsRequest", message, account, None).await
-    }
-
-    /// W2.10: `platform.street.command.record-activity` (preview).
-    async fn record_activity(
-        &self,
-        request: Request<plugin::RecordActivityParams>,
-    ) -> Result<Response<plugin::RecordActivityResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordActivityRequest = self.as_domain(params)?;
-        if let Some(held0) = message.activity.as_ref() {
-            self.known("activity.kind", held0.kind, domain::ActivityKind::try_from(held0.kind).is_ok())?;
-            self.exact("activity.units", held0.units.as_ref())?;
-            self.exact_money("activity.price", held0.price.as_ref())?;
-            self.exact_money("activity.amount", held0.amount.as_ref())?;
-            for (i1, held1) in held0.provenance.iter().enumerate() {
-                self.known(&format!("activity.provenance[{i1}].kind"), held1.kind, meridian_pb::v1::ProvenanceKind::try_from(held1.kind).is_ok())?;
-                if let Some(held2) = held1.date_basis.as_ref() {
-                    if let Some(held3) = held2.rule.as_ref() {
-                        self.known(&format!("activity.provenance[{i1}].date_basis.rule.kind"), held3.kind, meridian_pb::v1::DateRuleKind::try_from(held3.kind).is_ok())?;
-                    }
-                }
-            }
-        }
-        message.account_id = self.linked_account("meridian.v1.RecordActivityRequest", &message.external_account_id).await?;
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.street.command.record-activity", "meridian.v1.RecordActivityRequest", message, account, acting_for).await
-    }
-
-    /// W2.11: `platform.street.query.list-activities` (preview).
-    async fn list_activities(
-        &self,
-        request: Request<plugin::ListActivitiesParams>,
-    ) -> Result<Response<plugin::ListActivitiesResult>, Status> {
-        let message: domain::ListActivitiesRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.street.query.list-activities", "meridian.v1.ListActivitiesRequest", message, account, None).await
-    }
-
-    /// W2.15: `platform.street.command.re-resolve-activity` (preview).
-    async fn re_resolve_activity(
-        &self,
-        request: Request<plugin::ReResolveActivityParams>,
-    ) -> Result<Response<plugin::ReResolveActivityResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::ReResolveActivityRequest = self.as_domain(params)?;
-        if let Some(held0) = message.provenance.as_ref() {
-            self.known("provenance.kind", held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
-            if let Some(held1) = held0.date_basis.as_ref() {
-                if let Some(held2) = held1.rule.as_ref() {
-                    self.known("provenance.date_basis.rule.kind", held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
-                }
-            }
-        }
-        message.account_id = self.linked_account("meridian.v1.ReResolveActivityRequest", &message.external_account_id).await?;
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.street.command.re-resolve-activity", "meridian.v1.ReResolveActivityRequest", message, account, acting_for).await
-    }
-
-    /// W2.14: `platform.street.query.list-sync-statuses` (preview).
-    async fn list_sync_statuses(
-        &self,
-        request: Request<plugin::ListSyncStatusesParams>,
-    ) -> Result<Response<plugin::ListSyncStatusesResult>, Status> {
-        let message: domain::ListSyncStatusesRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.street.query.list-sync-statuses", "meridian.v1.ListSyncStatusesRequest", message, account, None).await
-    }
-
-    /// W3.1: `platform.reference.query.resolve-identifier` (stable).
-    async fn resolve_identifier(
-        &self,
-        request: Request<plugin::ResolveIdentifierParams>,
-    ) -> Result<Response<plugin::ResolveIdentifierResult>, Status> {
-        let mut message: domain::ResolveIdentifierRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.provenance.iter().enumerate() {
-            self.known(&format!("provenance[{i0}].kind"), held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
-            if let Some(held1) = held0.date_basis.as_ref() {
-                if let Some(held2) = held1.rule.as_ref() {
-                    self.known(&format!("provenance[{i0}].date_basis.rule.kind"), held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
-                }
-            }
-        }
-        if let Some(held0) = message.stated_binary_event_contract.as_ref() {
-            self.exact_money("stated_binary_event_contract.payout", held0.payout.as_ref())?;
-            if let Some(held1) = held0.floor.as_ref() {
-                self.exact("stated_binary_event_contract.floor.value", held1.value.as_ref())?;
-            }
-            if let Some(held1) = held0.cap.as_ref() {
-                self.exact("stated_binary_event_contract.cap.value", held1.value.as_ref())?;
-            }
-        }
-        self.known("stated_asset_class", message.stated_asset_class, domain::AssetClass::try_from(message.stated_asset_class).is_ok())?;
-        self.known("stated_instrument_type", message.stated_instrument_type, domain::InstrumentType::try_from(message.stated_instrument_type).is_ok())?;
-        for stamped0 in message.identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
+        self.known("time_in_force", message.time_in_force, domain::TimeInForce::try_from(message.time_in_force).is_ok())?;
+        self.known("route_type", message.route_type, domain::RouteType::try_from(message.route_type).is_ok())?;
+        self.known("placement_type", message.placement_type, domain::PlacementType::try_from(message.placement_type).is_ok())?;
+        self.known("agreed_precision", message.agreed_precision, domain::TimePrecision::try_from(message.agreed_precision).is_ok())?;
+        message.ems_instance_id = self.instance_id().to_string();
         let account = None;
-        self.call_typed("platform.reference.query.resolve-identifier", "meridian.v1.ResolveIdentifierRequest", message, account, None).await
+        self.command_typed("platform.book.command.create-placement", "meridian.v1.CreatePlacementRequest", message, account, acting_for).await
     }
 
-    /// W3.2: `platform.reference.event.instrument-missing` (stable).
-    async fn report_missing_instrument(
+    /// W11.5: `platform.book.command.decide-approval` (stable).
+    async fn decide_approval(
         &self,
-        request: Request<plugin::ReportMissingInstrumentParams>,
-    ) -> Result<Response<plugin::Published>, Status> {
-        let mut message: domain::MissingInstrumentDetectedEvent = self.as_domain(request.into_inner())?;
-        self.known("asset_class", message.asset_class, domain::AssetClass::try_from(message.asset_class).is_ok())?;
-        self.known("reason", message.reason, domain::MissReason::try_from(message.reason).is_ok())?;
-        message.publisher_instance_id = self.instance_id().to_string();
-        for stamped0 in message.identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        self.publish_typed("platform.reference.event.instrument-missing", "meridian.v1.MissingInstrumentDetectedEvent", message).await
-    }
-
-    /// W3.6: `platform.reference.query.resolve-instrument` (stable).
-    async fn resolve_instrument(
-        &self,
-        request: Request<plugin::ResolveInstrumentParams>,
-    ) -> Result<Response<plugin::ResolveInstrumentResult>, Status> {
-        let message: domain::ResolveInstrumentRequest = self.as_domain(request.into_inner())?;
+        request: Request<plugin::DecideApprovalParams>,
+    ) -> Result<Response<plugin::DecideApprovalResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::DecideApprovalRequest = self.as_domain(params)?;
+        self.known("decision", message.decision, domain::ApprovalDecision::try_from(message.decision).is_ok())?;
         let account = None;
-        self.call_typed("platform.reference.query.resolve-instrument", "meridian.v1.ResolveInstrumentRequest", message, account, None).await
+        self.command_typed("platform.book.command.decide-approval", "meridian.v1.DecideApprovalRequest", message, account, acting_for).await
     }
 
-    /// W6.4: `platform.config.command.link-external-account` (stable).
-    async fn link_external_account(
+    /// W10.7: `platform.lake.command.decline-want` (preview).
+    async fn decline_want(
         &self,
-        request: Request<plugin::LinkExternalAccountParams>,
-    ) -> Result<Response<plugin::LinkExternalAccountResult>, Status> {
+        request: Request<plugin::DeclineWantParams>,
+    ) -> Result<Response<plugin::DeclineWantResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::LinkExternalAccountRequest = self.as_domain(params)?;
-        message.plugin_instance_id = self.instance_id().to_string();
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.config.command.link-external-account", "meridian.v1.LinkExternalAccountRequest", message, account, acting_for).await
-    }
-
-    /// W6.4: `platform.config.query.accounts` (stable).
-    async fn read_accounts_for_linking(
-        &self,
-        request: Request<plugin::ReadAccountsForLinkingParams>,
-    ) -> Result<Response<plugin::ReadAccountsForLinkingResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::AccountsRequest = self.as_domain(params)?;
+        let message: domain::DeclineWantRequest = self.as_domain(params)?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        self.known("reason", message.reason, domain::UnansweredReason::try_from(message.reason).is_ok())?;
         let account = None;
-        self.call_typed("platform.config.query.accounts", "meridian.v1.AccountsRequest", message, account, acting_for).await
+        self.command_typed("platform.lake.command.decline-want", "meridian.v1.DeclineWantRequest", message, account, acting_for).await
     }
 
-    /// W9.1: `platform.book.command.record-opening-balance` (stable).
-    async fn record_opening_balance(
+    /// W11.24: `platform.book.command.dont-know-execution` (stable).
+    async fn dont_know_execution(
         &self,
-        request: Request<plugin::RecordOpeningBalanceParams>,
-    ) -> Result<Response<plugin::RecordOpeningBalanceResult>, Status> {
+        request: Request<plugin::DontKnowExecutionParams>,
+    ) -> Result<Response<plugin::DontKnowExecutionResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let message: domain::RecordOpeningBalanceRequest = self.as_domain(params)?;
-        for (i0, held0) in message.sources.iter().enumerate() {
-            self.known(&format!("sources[{i0}].kind"), held0.kind, domain::OpeningSourceKind::try_from(held0.kind).is_ok())?;
-            self.known(&format!("sources[{i0}].basis"), held0.basis, domain::PositionBasis::try_from(held0.basis).is_ok())?;
-        }
-        for (i0, held0) in message.positions.iter().enumerate() {
-            self.known(&format!("positions[{i0}].side"), held0.side, domain::HoldingSide::try_from(held0.side).is_ok())?;
-            self.exact(&format!("positions[{i0}].trade_date_quantity"), held0.trade_date_quantity.as_ref())?;
-            self.exact(&format!("positions[{i0}].settled_quantity"), held0.settled_quantity.as_ref())?;
-            for (i1, held1) in held0.pending.iter().enumerate() {
-                self.exact(&format!("positions[{i0}].pending[{i1}].quantity"), held1.quantity.as_ref())?;
-            }
-            for (i1, held1) in held0.lots.iter().enumerate() {
-                self.exact(&format!("positions[{i0}].lots[{i1}].quantity"), held1.quantity.as_ref())?;
-                if let Some(held2) = held1.terms.as_ref() {
-                    self.exact_money(&format!("positions[{i0}].lots[{i1}].terms.unit_cost"), held2.unit_cost.as_ref())?;
-                    self.exact_money(&format!("positions[{i0}].lots[{i1}].terms.cost"), held2.cost.as_ref())?;
-                    self.known(&format!("positions[{i0}].lots[{i1}].terms.source"), held2.source, domain::LotSource::try_from(held2.source).is_ok())?;
-                }
-            }
-        }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.record-opening-balance", "meridian.v1.RecordOpeningBalanceRequest", message, account, acting_for).await
+        let message: domain::DontKnowExecutionRequest = self.as_domain(params)?;
+        self.known("reason", message.reason, domain::DkReason::try_from(message.reason).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.dont-know-execution", "meridian.v1.DontKnowExecutionRequest", message, account, acting_for).await
     }
 
-    /// W9.4: `platform.book.command.record-break` (stable).
-    async fn record_break(
+    /// W11.28: `platform.book.command.hand-off-booking` (preview).
+    async fn hand_off_booking(
         &self,
-        request: Request<plugin::RecordBreakParams>,
-    ) -> Result<Response<plugin::RecordBreakResult>, Status> {
+        request: Request<plugin::HandOffBookingParams>,
+    ) -> Result<Response<plugin::HandOffBookingResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::RecordBreakRequest = self.as_domain(params)?;
-        if let Some(domain::record_break_request::Subject::Position(held0)) = message.subject.as_ref() {
-            self.known("position.side", held0.side, domain::HoldingSide::try_from(held0.side).is_ok())?;
-        }
-        for (i0, held0) in message.differences.iter().enumerate() {
-            if let Some(held1) = held0.book.as_ref() {
-                if let Some(domain::break_value::Value::Quantity(held2)) = held1.value.as_ref() {
-                    self.exact(&format!("differences[{i0}].book.quantity"), Some(held2))?;
-                }
-                if let Some(domain::break_value::Value::Amount(held2)) = held1.value.as_ref() {
-                    self.exact_money(&format!("differences[{i0}].book.amount"), Some(held2))?;
-                }
-            }
-            if let Some(held1) = held0.street.as_ref() {
-                if let Some(domain::break_value::Value::Quantity(held2)) = held1.value.as_ref() {
-                    self.exact(&format!("differences[{i0}].street.quantity"), Some(held2))?;
-                }
-                if let Some(domain::break_value::Value::Amount(held2)) = held1.value.as_ref() {
-                    self.exact_money(&format!("differences[{i0}].street.amount"), Some(held2))?;
-                }
-            }
-        }
-        for (i0, held0) in message.candidate_causes.iter().enumerate() {
-            self.known(&format!("candidate_causes[{i0}].category"), held0.category, domain::BreakCauseCategory::try_from(held0.category).is_ok())?;
-            if let Some(domain::break_cause::Item::PendingSettlement(held1)) = held0.item.as_ref() {
-                self.known(&format!("candidate_causes[{i0}].pending_settlement.side"), held1.side, domain::HoldingSide::try_from(held1.side).is_ok())?;
-            }
-            if let Some(domain::break_cause::Item::DateCheck(held1)) = held0.item.as_ref() {
-                self.known(&format!("candidate_causes[{i0}].date_check.reason"), held1.reason, domain::DateCheckReason::try_from(held1.reason).is_ok())?;
-            }
-        }
-        self.known("category", message.category, domain::BreakCategory::try_from(message.category).is_ok())?;
-        for stamped0 in message.unresolved_identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.record-break", "meridian.v1.RecordBreakRequest", message, account, acting_for).await
-    }
-
-    /// W9.5: `platform.book.command.record-account-figures` (stable).
-    async fn record_account_figures(
-        &self,
-        request: Request<plugin::RecordAccountFiguresParams>,
-    ) -> Result<Response<plugin::RecordAccountFiguresResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordAccountFiguresRequest = self.as_domain(params)?;
-        for (i0, held0) in message.agreements.iter().enumerate() {
-            if let Some(held1) = held0.figures.as_ref() {
-                self.exact_money(&format!("agreements[{i0}].figures.buying_power"), held1.buying_power.as_ref())?;
-                self.exact_money(&format!("agreements[{i0}].figures.margin_requirement"), held1.margin_requirement.as_ref())?;
-                self.exact_money(&format!("agreements[{i0}].figures.maintenance_excess"), held1.maintenance_excess.as_ref())?;
-                self.exact_money(&format!("agreements[{i0}].figures.initial_margin"), held1.initial_margin.as_ref())?;
-                self.exact_money(&format!("agreements[{i0}].figures.variation_margin"), held1.variation_margin.as_ref())?;
-                self.exact_money(&format!("agreements[{i0}].figures.net_liquidation"), held1.net_liquidation.as_ref())?;
-                for (i2, held2) in held1.collateral.iter().enumerate() {
-                    self.known(&format!("agreements[{i0}].figures.collateral[{i2}].direction"), held2.direction, domain::CollateralDirection::try_from(held2.direction).is_ok())?;
-                    self.exact(&format!("agreements[{i0}].figures.collateral[{i2}].quantity"), held2.quantity.as_ref())?;
-                    self.exact_money(&format!("agreements[{i0}].figures.collateral[{i2}].value"), held2.value.as_ref())?;
-                    self.exact(&format!("agreements[{i0}].figures.collateral[{i2}].haircut"), held2.haircut.as_ref())?;
-                    self.exact_money(&format!("agreements[{i0}].figures.collateral[{i2}].value_after_haircut"), held2.value_after_haircut.as_ref())?;
-                }
-            }
-            for (i1, held1) in held0.position_values.iter().enumerate() {
-                self.known(&format!("agreements[{i0}].position_values[{i1}].side"), held1.side, domain::HoldingSide::try_from(held1.side).is_ok())?;
-                self.exact_money(&format!("agreements[{i0}].position_values[{i1}].market_value"), held1.market_value.as_ref())?;
-                self.exact_money(&format!("agreements[{i0}].position_values[{i1}].margin_requirement"), held1.margin_requirement.as_ref())?;
-            }
-        }
-        for stamped0 in message.agreements.iter_mut() {
-            let stamped1 = stamped0.figures.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.collateral.iter_mut() {
-                for stamped3 in stamped2.unresolved_identifiers.iter_mut() {
-                    stamped3.valid_from_ns = Default::default();
-                    stamped3.valid_until_ns = Default::default();
-                }
-            }
-        }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.record-account-figures", "meridian.v1.RecordAccountFiguresRequest", message, account, acting_for).await
-    }
-
-    /// W9.15: `platform.book.command.record-encumbrances` (stable).
-    async fn record_encumbrances(
-        &self,
-        request: Request<plugin::RecordEncumbrancesParams>,
-    ) -> Result<Response<plugin::RecordEncumbrancesResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RecordEncumbrancesRequest = self.as_domain(params)?;
-        for (i0, held0) in message.positions.iter().enumerate() {
-            self.known(&format!("positions[{i0}].side"), held0.side, domain::HoldingSide::try_from(held0.side).is_ok())?;
-            for (i1, held1) in held0.encumbrances.iter().enumerate() {
-                self.known(&format!("positions[{i0}].encumbrances[{i1}].kind"), held1.kind, domain::EncumbranceKind::try_from(held1.kind).is_ok())?;
-                self.exact(&format!("positions[{i0}].encumbrances[{i1}].quantity"), held1.quantity.as_ref())?;
-            }
-        }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.record-encumbrances", "meridian.v1.RecordEncumbrancesRequest", message, account, acting_for).await
+        let message: domain::HandOffBookingRequest = self.as_domain(params)?;
+        let account = None;
+        self.command_typed("platform.book.command.hand-off-booking", "meridian.v1.HandOffBookingRequest", message, account, acting_for).await
     }
 
     /// W9.6: `platform.book.command.handle-break` (stable).
@@ -468,58 +276,83 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.handle-break", "meridian.v1.HandleBreakRequest", message, account, acting_for).await
     }
 
-    /// W9.7: `platform.book.command.resolve-break` (stable).
-    async fn resolve_break(
+    /// W6.4: `platform.config.command.link-external-account` (stable).
+    async fn link_external_account(
         &self,
-        request: Request<plugin::ResolveBreakParams>,
-    ) -> Result<Response<plugin::ResolveBreakResult>, Status> {
+        request: Request<plugin::LinkExternalAccountParams>,
+    ) -> Result<Response<plugin::LinkExternalAccountResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let message: domain::ResolveBreakRequest = self.as_domain(params)?;
-        if let Some(domain::resolve_break_request::Resolution::Adjustment(held0)) = message.resolution.as_ref() {
-            for (i1, held1) in held0.lines.iter().enumerate() {
-                self.known(&format!("adjustment.lines[{i1}].side"), held1.side, domain::HoldingSide::try_from(held1.side).is_ok())?;
-                self.known(&format!("adjustment.lines[{i1}].bucket"), held1.bucket, domain::SettlementBucket::try_from(held1.bucket).is_ok())?;
-                self.exact(&format!("adjustment.lines[{i1}].quantity"), held1.quantity.as_ref())?;
-                if let Some(held2) = held1.opens_lot.as_ref() {
-                    self.exact_money(&format!("adjustment.lines[{i1}].opens_lot.unit_cost"), held2.unit_cost.as_ref())?;
-                    self.exact_money(&format!("adjustment.lines[{i1}].opens_lot.cost"), held2.cost.as_ref())?;
-                    self.known(&format!("adjustment.lines[{i1}].opens_lot.source"), held2.source, domain::LotSource::try_from(held2.source).is_ok())?;
-                }
-            }
-            for (i1, held1) in held0.basis_adjustments.iter().enumerate() {
-                if let Some(domain::basis_adjustment::Cost::CostChange(held2)) = held1.cost.as_ref() {
-                    self.exact_money(&format!("adjustment.basis_adjustments[{i1}].cost_change"), Some(held2))?;
-                }
-                if let Some(domain::basis_adjustment::Cost::StatedCost(held2)) = held1.cost.as_ref() {
-                    self.exact_money(&format!("adjustment.basis_adjustments[{i1}].stated_cost"), Some(held2))?;
-                }
-            }
+        let mut message: domain::LinkExternalAccountRequest = self.as_domain(params)?;
+        message.plugin_instance_id = self.instance_id().to_string();
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.config.command.link-external-account", "meridian.v1.LinkExternalAccountRequest", message, account, acting_for).await
+    }
+
+    /// W9.14: `platform.book.query.list-account-attributes` (stable).
+    async fn list_account_attributes(
+        &self,
+        request: Request<plugin::ListAccountAttributesParams>,
+    ) -> Result<Response<plugin::ListAccountAttributesResult>, Status> {
+        let message: domain::ListAccountAttributesRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-account-attributes", "meridian.v1.ListAccountAttributesRequest", message, account, None).await
+    }
+
+    /// W9.12: `platform.book.query.list-account-figures` (stable).
+    async fn list_account_figures(
+        &self,
+        request: Request<plugin::ListAccountFiguresParams>,
+    ) -> Result<Response<plugin::ListAccountFiguresResult>, Status> {
+        let message: domain::ListAccountFiguresRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-account-figures", "meridian.v1.ListAccountFiguresRequest", message, account, None).await
+    }
+
+    /// W2.11: `platform.street.query.list-activities` (preview).
+    async fn list_activities(
+        &self,
+        request: Request<plugin::ListActivitiesParams>,
+    ) -> Result<Response<plugin::ListActivitiesResult>, Status> {
+        let message: domain::ListActivitiesRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.street.query.list-activities", "meridian.v1.ListActivitiesRequest", message, account, None).await
+    }
+
+    /// W11.35: `platform.book.query.list-alerts` (preview).
+    async fn list_alerts(
+        &self,
+        request: Request<plugin::ListAlertsParams>,
+    ) -> Result<Response<plugin::ListAlertsResult>, Status> {
+        let message: domain::ListAlertsRequest = self.as_domain(request.into_inner())?;
+        self.known("state", message.state, domain::AlertState::try_from(message.state).is_ok())?;
+        self.known("kind", message.kind, domain::AlertKind::try_from(message.kind).is_ok())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-alerts", "meridian.v1.ListAlertsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-bars` (preview).
+    async fn list_bars(
+        &self,
+        request: Request<plugin::ListBarsParams>,
+    ) -> Result<Response<plugin::ListBarsResult>, Status> {
+        let message: domain::ListBarsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
         }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.resolve-break", "meridian.v1.ResolveBreakRequest", message, account, acting_for).await
+        let account = None;
+        self.call_typed("platform.lake.query.list-bars", "meridian.v1.ListBarsRequest", message, account, None).await
     }
 
-    /// W9.7: `platform.book.command.close-breaks-as-cleared` (stable).
-    async fn close_breaks_as_cleared(
+    /// W11.31: `platform.book.query.list-bookings` (preview).
+    async fn list_bookings(
         &self,
-        request: Request<plugin::CloseBreaksAsClearedParams>,
-    ) -> Result<Response<plugin::CloseBreaksAsClearedResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::CloseBreaksAsClearedRequest = self.as_domain(params)?;
+        request: Request<plugin::ListBookingsParams>,
+    ) -> Result<Response<plugin::ListBookingsResult>, Status> {
+        let message: domain::ListBookingsRequest = self.as_domain(request.into_inner())?;
+        self.known("state", message.state, domain::BookingState::try_from(message.state).is_ok())?;
         let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.close-breaks-as-cleared", "meridian.v1.CloseBreaksAsClearedRequest", message, account, acting_for).await
-    }
-
-    /// W9.10: `platform.book.query.list-positions` (stable).
-    async fn list_positions(
-        &self,
-        request: Request<plugin::ListPositionsParams>,
-    ) -> Result<Response<plugin::ListPositionsResult>, Status> {
-        let message: domain::ListPositionsRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-positions", "meridian.v1.ListPositionsRequest", message, account, None).await
+        self.call_typed("platform.book.query.list-bookings", "meridian.v1.ListBookingsRequest", message, account, None).await
     }
 
     /// W9.11: `platform.book.query.list-breaks` (stable).
@@ -535,24 +368,503 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.book.query.list-breaks", "meridian.v1.ListBreaksRequest", message, account, None).await
     }
 
-    /// W9.12: `platform.book.query.list-account-figures` (stable).
-    async fn list_account_figures(
+    /// W10.6: `platform.lake.query.list-corporate-actions` (preview).
+    async fn list_corporate_actions(
         &self,
-        request: Request<plugin::ListAccountFiguresParams>,
-    ) -> Result<Response<plugin::ListAccountFiguresResult>, Status> {
-        let message: domain::ListAccountFiguresRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-account-figures", "meridian.v1.ListAccountFiguresRequest", message, account, None).await
+        request: Request<plugin::ListCorporateActionsParams>,
+    ) -> Result<Response<plugin::ListCorporateActionsResult>, Status> {
+        let message: domain::ListCorporateActionsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::CorporateActionKind::try_from(value).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-corporate-actions", "meridian.v1.ListCorporateActionsRequest", message, account, None).await
     }
 
-    /// W9.14: `platform.book.query.list-account-attributes` (stable).
-    async fn list_account_attributes(
+    /// W2.7: `platform.street.query.list-custodial-positions` (stable).
+    async fn list_custodial_positions(
         &self,
-        request: Request<plugin::ListAccountAttributesParams>,
-    ) -> Result<Response<plugin::ListAccountAttributesResult>, Status> {
-        let message: domain::ListAccountAttributesRequest = self.as_domain(request.into_inner())?;
+        request: Request<plugin::ListCustodialPositionsParams>,
+    ) -> Result<Response<plugin::ListCustodialPositionsResult>, Status> {
+        let message: domain::ListCustodialPositionsRequest = self.as_domain(request.into_inner())?;
         let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-account-attributes", "meridian.v1.ListAccountAttributesRequest", message, account, None).await
+        self.call_typed("platform.street.query.list-custodial-positions", "meridian.v1.ListCustodialPositionsRequest", message, account, None).await
+    }
+
+    /// W10.9: `platform.lake.query.list-datasets` (preview).
+    async fn list_datasets(
+        &self,
+        request: Request<plugin::ListDatasetsParams>,
+    ) -> Result<Response<plugin::ListDatasetsResult>, Status> {
+        let message: domain::ListDatasetsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.lake.query.list-datasets", "meridian.v1.ListDatasetsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-derived-series` (preview).
+    async fn list_derived_series(
+        &self,
+        request: Request<plugin::ListDerivedSeriesParams>,
+    ) -> Result<Response<plugin::ListDerivedSeriesResult>, Status> {
+        let message: domain::ListDerivedSeriesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-derived-series", "meridian.v1.ListDerivedSeriesRequest", message, account, None).await
+    }
+
+    /// W3.30: `platform.reference.query.list-event-groups` (preview).
+    async fn list_event_groups(
+        &self,
+        request: Request<plugin::ListEventGroupsParams>,
+    ) -> Result<Response<plugin::ListEventGroupsResult>, Status> {
+        let message: domain::ListEventGroupsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.reference.query.list-event-groups", "meridian.v1.ListEventGroupsRequest", message, account, None).await
+    }
+
+    /// W10.11: `platform.lake.query.list-execution-costs` (preview).
+    async fn list_execution_costs(
+        &self,
+        request: Request<plugin::ListExecutionCostsParams>,
+    ) -> Result<Response<plugin::ListExecutionCostsResult>, Status> {
+        let message: domain::ListExecutionCostsRequest = self.as_domain(request.into_inner())?;
+        for &value in &message.benchmarks {
+            self.known("benchmarks", value, domain::TcaBenchmark::try_from(value).is_ok())?;
+        }
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.lake.query.list-execution-costs", "meridian.v1.ListExecutionCostsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-expirations` (preview).
+    async fn list_expirations(
+        &self,
+        request: Request<plugin::ListExpirationsParams>,
+    ) -> Result<Response<plugin::ListExpirationsResult>, Status> {
+        let message: domain::ListExpirationsRequest = self.as_domain(request.into_inner())?;
+        self.known("instrument_type", message.instrument_type, domain::InstrumentType::try_from(message.instrument_type).is_ok())?;
+        let account = None;
+        self.call_typed("platform.lake.query.list-expirations", "meridian.v1.ListExpirationsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-factors` (preview).
+    async fn list_factors(
+        &self,
+        request: Request<plugin::ListFactorsParams>,
+    ) -> Result<Response<plugin::ListFactorsResult>, Status> {
+        let message: domain::ListFactorsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-factors", "meridian.v1.ListFactorsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-filings` (preview).
+    async fn list_filings(
+        &self,
+        request: Request<plugin::ListFilingsParams>,
+    ) -> Result<Response<plugin::ListFilingsResult>, Status> {
+        let message: domain::ListFilingsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::FilingKind::try_from(value).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-filings", "meridian.v1.ListFilingsRequest", message, account, None).await
+    }
+
+    /// W12.4: `platform.analytics.query.list-finished-jobs` (preview).
+    async fn list_finished_jobs(
+        &self,
+        request: Request<plugin::ListFinishedJobsParams>,
+    ) -> Result<Response<plugin::ListFinishedJobsResult>, Status> {
+        let message: domain::ListFinishedJobsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.analytics.query.list-finished-jobs", "meridian.v1.ListFinishedJobsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-holdings` (preview).
+    async fn list_holdings(
+        &self,
+        request: Request<plugin::ListHoldingsParams>,
+    ) -> Result<Response<plugin::ListHoldingsResult>, Status> {
+        let message: domain::ListHoldingsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::HoldingsReportKind::try_from(value).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-holdings", "meridian.v1.ListHoldingsRequest", message, account, None).await
+    }
+
+    /// W9.19: `platform.book.query.list-lifecycle-events` (preview).
+    async fn list_lifecycle_events(
+        &self,
+        request: Request<plugin::ListLifecycleEventsParams>,
+    ) -> Result<Response<plugin::ListLifecycleEventsResult>, Status> {
+        let message: domain::ListLifecycleEventsRequest = self.as_domain(request.into_inner())?;
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::LifecycleEventKind::try_from(value).is_ok())?;
+        }
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-lifecycle-events", "meridian.v1.ListLifecycleEventsRequest", message, account, None).await
+    }
+
+    /// W11.18: `platform.book.query.list-locates` (stable).
+    async fn list_locates(
+        &self,
+        request: Request<plugin::ListLocatesParams>,
+    ) -> Result<Response<plugin::ListLocatesResult>, Status> {
+        let message: domain::ListLocatesRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-locates", "meridian.v1.ListLocatesRequest", message, account, None).await
+    }
+
+    /// W12.1: `platform.analytics.query.list-measure-definitions` (preview).
+    async fn list_measure_definitions(
+        &self,
+        request: Request<plugin::ListMeasureDefinitionsParams>,
+    ) -> Result<Response<plugin::ListMeasureDefinitionsResult>, Status> {
+        let message: domain::ListMeasureDefinitionsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.analytics.query.list-measure-definitions", "meridian.v1.ListMeasureDefinitionsRequest", message, account, None).await
+    }
+
+    /// W11.17: `platform.book.query.list-orders` (stable).
+    async fn list_orders(
+        &self,
+        request: Request<plugin::ListOrdersParams>,
+    ) -> Result<Response<plugin::ListOrdersResult>, Status> {
+        let message: domain::ListOrdersRequest = self.as_domain(request.into_inner())?;
+        self.known("execution_state", message.execution_state, domain::ExecutionState::try_from(message.execution_state).is_ok())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-orders", "meridian.v1.ListOrdersRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-outcomes` (preview).
+    async fn list_outcomes(
+        &self,
+        request: Request<plugin::ListOutcomesParams>,
+    ) -> Result<Response<plugin::ListOutcomesResult>, Status> {
+        let message: domain::ListOutcomesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-outcomes", "meridian.v1.ListOutcomesRequest", message, account, None).await
+    }
+
+    /// W9.10: `platform.book.query.list-positions` (stable).
+    async fn list_positions(
+        &self,
+        request: Request<plugin::ListPositionsParams>,
+    ) -> Result<Response<plugin::ListPositionsResult>, Status> {
+        let message: domain::ListPositionsRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.list-positions", "meridian.v1.ListPositionsRequest", message, account, None).await
+    }
+
+    /// W12.3: `platform.analytics.query.list-price-batches` (preview).
+    async fn list_price_batches(
+        &self,
+        request: Request<plugin::ListPriceBatchesParams>,
+    ) -> Result<Response<plugin::ListPriceBatchesResult>, Status> {
+        let message: domain::ListPriceBatchesRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.analytics.query.list-price-batches", "meridian.v1.ListPriceBatchesRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-prices` (preview).
+    async fn list_prices(
+        &self,
+        request: Request<plugin::ListPricesParams>,
+    ) -> Result<Response<plugin::ListPricesResult>, Status> {
+        let message: domain::ListPricesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::PriceKind::try_from(value).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-prices", "meridian.v1.ListPricesRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-quotes` (preview).
+    async fn list_quotes(
+        &self,
+        request: Request<plugin::ListQuotesParams>,
+    ) -> Result<Response<plugin::ListQuotesResult>, Status> {
+        let mut message: domain::ListQuotesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for stamped0 in message.series_keys.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-quotes", "meridian.v1.ListQuotesRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-rates` (preview).
+    async fn list_rates(
+        &self,
+        request: Request<plugin::ListRatesParams>,
+    ) -> Result<Response<plugin::ListRatesResult>, Status> {
+        let message: domain::ListRatesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for (i0, held0) in message.tenors.iter().enumerate() {
+            self.known(&format!("tenors[{i0}].unit"), held0.unit, domain::TenorUnit::try_from(held0.unit).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::RateKind::try_from(value).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-rates", "meridian.v1.ListRatesRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-rating-actions` (preview).
+    async fn list_rating_actions(
+        &self,
+        request: Request<plugin::ListRatingActionsParams>,
+    ) -> Result<Response<plugin::ListRatingActionsResult>, Status> {
+        let message: domain::ListRatingActionsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::RatingActionKind::try_from(value).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-rating-actions", "meridian.v1.ListRatingActionsRequest", message, account, None).await
+    }
+
+    /// W3.22: `platform.reference.query.list-replacements` (preview).
+    async fn list_replacements(
+        &self,
+        request: Request<plugin::ListReplacementsParams>,
+    ) -> Result<Response<plugin::ListReplacementsResult>, Status> {
+        let message: domain::ListReplacementsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.reference.query.list-replacements", "meridian.v1.ListReplacementsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-reported-facts` (preview).
+    async fn list_reported_facts(
+        &self,
+        request: Request<plugin::ListReportedFactsParams>,
+    ) -> Result<Response<plugin::ListReportedFactsResult>, Status> {
+        let message: domain::ListReportedFactsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-reported-facts", "meridian.v1.ListReportedFactsRequest", message, account, None).await
+    }
+
+    /// W12.8: `platform.lake.query.list-scenarios` (preview).
+    async fn list_scenarios(
+        &self,
+        request: Request<plugin::ListScenariosParams>,
+    ) -> Result<Response<plugin::ListScenariosResult>, Status> {
+        let message: domain::ListScenariosRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.lake.query.list-scenarios", "meridian.v1.ListScenariosRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-series` (preview).
+    async fn list_series(
+        &self,
+        request: Request<plugin::ListSeriesParams>,
+    ) -> Result<Response<plugin::ListSeriesResult>, Status> {
+        let mut message: domain::ListSeriesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        self.known("instrument_type", message.instrument_type, domain::InstrumentType::try_from(message.instrument_type).is_ok())?;
+        for stamped0 in message.series_keys.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-series", "meridian.v1.ListSeriesRequest", message, account, None).await
+    }
+
+    /// W10.2: `platform.lake.query.list-source-priorities` (preview).
+    async fn list_source_priorities(
+        &self,
+        request: Request<plugin::ListSourcePrioritiesParams>,
+    ) -> Result<Response<plugin::ListSourcePrioritiesResult>, Status> {
+        let message: domain::ListSourcePrioritiesRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.lake.query.list-source-priorities", "meridian.v1.ListSourcePrioritiesRequest", message, account, None).await
+    }
+
+    /// W2.9: `platform.street.query.list-statements` (stable).
+    async fn list_statements(
+        &self,
+        request: Request<plugin::ListStatementsParams>,
+    ) -> Result<Response<plugin::ListStatementsResult>, Status> {
+        let message: domain::ListStatementsRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.street.query.list-statements", "meridian.v1.ListStatementsRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-statistics` (preview).
+    async fn list_statistics(
+        &self,
+        request: Request<plugin::ListStatisticsParams>,
+    ) -> Result<Response<plugin::ListStatisticsResult>, Status> {
+        let mut message: domain::ListStatisticsRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for &value in &message.kinds {
+            self.known("kinds", value, domain::StatisticKind::try_from(value).is_ok())?;
+        }
+        for stamped0 in message.series_keys.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-statistics", "meridian.v1.ListStatisticsRequest", message, account, None).await
+    }
+
+    /// W2.14: `platform.street.query.list-sync-statuses` (preview).
+    async fn list_sync_statuses(
+        &self,
+        request: Request<plugin::ListSyncStatusesParams>,
+    ) -> Result<Response<plugin::ListSyncStatusesResult>, Status> {
+        let message: domain::ListSyncStatusesRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.street.query.list-sync-statuses", "meridian.v1.ListSyncStatusesRequest", message, account, None).await
+    }
+
+    /// W3.24: `platform.reference.query.list-templates` (preview).
+    async fn list_templates(
+        &self,
+        request: Request<plugin::ListTemplatesParams>,
+    ) -> Result<Response<plugin::ListTemplatesResult>, Status> {
+        let message: domain::ListTemplatesRequest = self.as_domain(request.into_inner())?;
+        self.known("asset_class", message.asset_class, domain::AssetClass::try_from(message.asset_class).is_ok())?;
+        let account = None;
+        self.call_typed("platform.reference.query.list-templates", "meridian.v1.ListTemplatesRequest", message, account, None).await
+    }
+
+    /// W10.6: `platform.lake.query.list-trades` (preview).
+    async fn list_trades(
+        &self,
+        request: Request<plugin::ListTradesParams>,
+    ) -> Result<Response<plugin::ListTradesResult>, Status> {
+        let mut message: domain::ListTradesRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        }
+        for stamped0 in message.series_keys.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        let account = None;
+        self.call_typed("platform.lake.query.list-trades", "meridian.v1.ListTradesRequest", message, account, None).await
+    }
+
+    /// W11.16: `platform.book.query.list-trading-instructions` (stable).
+    async fn list_trading_instructions(
+        &self,
+        request: Request<plugin::ListTradingInstructionsParams>,
+    ) -> Result<Response<plugin::ListTradingInstructionsResult>, Status> {
+        let message: domain::ListTradingInstructionsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.book.query.list-trading-instructions", "meridian.v1.ListTradingInstructionsRequest", message, account, None).await
+    }
+
+    /// W11.22: `platform.config.command.map-venue-account` (stable).
+    async fn map_venue_account(
+        &self,
+        request: Request<plugin::MapVenueAccountParams>,
+    ) -> Result<Response<plugin::MapVenueAccountResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::MapVenueAccountRequest = self.as_domain(params)?;
+        message.ems_instance_id = self.instance_id().to_string();
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.config.command.map-venue-account", "meridian.v1.MapVenueAccountRequest", message, account, acting_for).await
+    }
+
+    /// W3.23: `platform.reference.command.offer-template-fields` (preview).
+    async fn offer_template_fields(
+        &self,
+        request: Request<plugin::OfferTemplateFieldsParams>,
+    ) -> Result<Response<plugin::OfferTemplateFieldsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::OfferTemplateFieldsRequest = self.as_domain(params)?;
+        for (i0, held0) in message.fields.iter().enumerate() {
+            if let Some(held1) = held0.provenance.as_ref() {
+                self.known(&format!("fields[{i0}].provenance.kind"), held1.kind, meridian_pb::v1::ProvenanceKind::try_from(held1.kind).is_ok())?;
+                if let Some(held2) = held1.date_basis.as_ref() {
+                    if let Some(held3) = held2.rule.as_ref() {
+                        self.known(&format!("fields[{i0}].provenance.date_basis.rule.kind"), held3.kind, meridian_pb::v1::DateRuleKind::try_from(held3.kind).is_ok())?;
+                    }
+                }
+            }
+        }
+        let account = None;
+        self.command_typed("platform.reference.command.offer-template-fields", "meridian.v1.OfferTemplateFieldsRequest", message, account, acting_for).await
+    }
+
+    /// W11.41: `platform.book.command.pick-placement-quote` (preview).
+    async fn pick_placement_quote(
+        &self,
+        request: Request<plugin::PickPlacementQuoteParams>,
+    ) -> Result<Response<plugin::PickPlacementQuoteResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::PickPlacementQuoteRequest = self.as_domain(params)?;
+        let account = None;
+        self.command_typed("platform.book.command.pick-placement-quote", "meridian.v1.PickPlacementQuoteRequest", message, account, acting_for).await
+    }
+
+    /// W9.17: `platform.book.command.propose-lifecycle-events` (preview).
+    async fn propose_lifecycle_events(
+        &self,
+        request: Request<plugin::ProposeLifecycleEventsParams>,
+    ) -> Result<Response<plugin::ProposeLifecycleEventsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ProposeLifecycleEventsRequest = self.as_domain(params)?;
+        for (i0, held0) in message.events.iter().enumerate() {
+            self.known(&format!("events[{i0}].kind"), held0.kind, domain::LifecycleEventKind::try_from(held0.kind).is_ok())?;
+            self.known(&format!("events[{i0}].state"), held0.state, domain::LifecycleEventState::try_from(held0.state).is_ok())?;
+            self.exact(&format!("events[{i0}].quantity"), held0.quantity.as_ref())?;
+            for (i1, held1) in held0.deliveries.iter().enumerate() {
+                self.exact(&format!("events[{i0}].deliveries[{i1}].quantity"), held1.quantity.as_ref())?;
+                self.exact_money(&format!("events[{i0}].deliveries[{i1}].price"), held1.price.as_ref())?;
+            }
+            self.exact_money(&format!("events[{i0}].cash"), held0.cash.as_ref())?;
+            self.exact_money(&format!("events[{i0}].settlement_price"), held0.settlement_price.as_ref())?;
+            self.exact_money(&format!("events[{i0}].proposal_basis"), held0.proposal_basis.as_ref())?;
+            self.known(&format!("events[{i0}].redemption_kind"), held0.redemption_kind, domain::RedemptionEventKind::try_from(held0.redemption_kind).is_ok())?;
+            self.exact(&format!("events[{i0}].redemption_price"), held0.redemption_price.as_ref())?;
+            self.exact(&format!("events[{i0}].factor"), held0.factor.as_ref())?;
+            self.exact(&format!("events[{i0}].prior_factor"), held0.prior_factor.as_ref())?;
+            self.exact(&format!("events[{i0}].face_change"), held0.face_change.as_ref())?;
+            self.exact_money(&format!("events[{i0}].cost_change"), held0.cost_change.as_ref())?;
+        }
+        let account = None;
+        self.command_typed("platform.book.command.propose-lifecycle-events", "meridian.v1.ProposeLifecycleEventsRequest", message, account, acting_for).await
     }
 
     /// W11.1: `platform.book.command.propose-order` (stable).
@@ -625,569 +937,18 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.propose-order", "meridian.v1.ProposeOrderRequest", message, account, acting_for).await
     }
 
-    /// W11.2: `platform.book.command.record-order` (stable).
-    async fn record_order(
+    /// W10.10: `platform.lake.query.query-lake` (preview).
+    async fn query_lake(
         &self,
-        request: Request<plugin::RecordOrderParams>,
-    ) -> Result<Response<plugin::RecordOrderResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RecordOrderRequest = self.as_domain(params)?;
-        self.exact("quantity", message.quantity.as_ref())?;
-        self.exact_money("limit_price", message.limit_price.as_ref())?;
-        self.known("side", message.side, domain::Side::try_from(message.side).is_ok())?;
-        self.known("order_type", message.order_type, domain::OrderType::try_from(message.order_type).is_ok())?;
-        self.known("time_in_force", message.time_in_force, domain::TimeInForce::try_from(message.time_in_force).is_ok())?;
-        self.known("origin", message.origin, domain::OrderOrigin::try_from(message.origin).is_ok())?;
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.record-order", "meridian.v1.RecordOrderRequest", message, account, acting_for).await
-    }
-
-    /// W11.3: `platform.book.command.request-order-change` (stable).
-    async fn request_order_change(
-        &self,
-        request: Request<plugin::RequestOrderChangeParams>,
-    ) -> Result<Response<plugin::RequestOrderChangeResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RequestOrderChangeRequest = self.as_domain(params)?;
-        if let Some(held0) = message.change.as_ref() {
-            self.known("change.kind", held0.kind, domain::OrderChangeKind::try_from(held0.kind).is_ok())?;
-            self.exact("change.quantity", held0.quantity.as_ref())?;
-            self.exact_money("change.limit_price", held0.limit_price.as_ref())?;
-            self.known("change.time_in_force", held0.time_in_force, domain::TimeInForce::try_from(held0.time_in_force).is_ok())?;
-            if let Some(held1) = held0.allocation_instruction.as_ref() {
-                for (i2, held2) in held1.lines.iter().enumerate() {
-                    self.exact(&format!("change.allocation_instruction.lines[{i2}].quantity"), held2.quantity.as_ref())?;
-                    self.exact(&format!("change.allocation_instruction.lines[{i2}].weight"), held2.weight.as_ref())?;
-                }
-            }
-            for (i1, &value) in held0.execution_instructions.iter().enumerate() {
-                self.known(&format!("change.execution_instructions[{i1}]"), value, domain::ExecutionInstruction::try_from(value).is_ok())?;
-            }
+        request: Request<plugin::QueryLakeParams>,
+    ) -> Result<Response<plugin::QueryLakeResult>, Status> {
+        let mut message: domain::QueryLakeRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.subjects.iter().enumerate() {
+            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
         }
+        message.instance_id = self.instance_id().to_string();
         let account = None;
-        self.command_typed("platform.book.command.request-order-change", "meridian.v1.RequestOrderChangeRequest", message, account, acting_for).await
-    }
-
-    /// W11.4: `platform.book.command.record-check` (stable).
-    async fn record_check(
-        &self,
-        request: Request<plugin::RecordCheckParams>,
-    ) -> Result<Response<plugin::RecordCheckResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RecordCheckRequest = self.as_domain(params)?;
-        self.known("verdict", message.verdict, domain::CheckVerdict::try_from(message.verdict).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.record-check", "meridian.v1.RecordCheckRequest", message, account, acting_for).await
-    }
-
-    /// W11.5: `platform.book.command.decide-approval` (stable).
-    async fn decide_approval(
-        &self,
-        request: Request<plugin::DecideApprovalParams>,
-    ) -> Result<Response<plugin::DecideApprovalResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::DecideApprovalRequest = self.as_domain(params)?;
-        self.known("decision", message.decision, domain::ApprovalDecision::try_from(message.decision).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.decide-approval", "meridian.v1.DecideApprovalRequest", message, account, acting_for).await
-    }
-
-    /// W11.6: `platform.book.command.release-order` (stable).
-    async fn release_order(
-        &self,
-        request: Request<plugin::ReleaseOrderParams>,
-    ) -> Result<Response<plugin::ReleaseOrderResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReleaseOrderRequest = self.as_domain(params)?;
-        let account = None;
-        self.command_typed("platform.book.command.release-order", "meridian.v1.ReleaseOrderRequest", message, account, acting_for).await
-    }
-
-    /// W11.7: `platform.book.command.set-working-condition` (stable).
-    async fn set_working_condition(
-        &self,
-        request: Request<plugin::SetWorkingConditionParams>,
-    ) -> Result<Response<plugin::SetWorkingConditionResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::SetWorkingConditionRequest = self.as_domain(params)?;
-        self.known("condition", message.condition, domain::OrderCondition::try_from(message.condition).is_ok())?;
-        self.known("hold_cause", message.hold_cause, domain::HoldCause::try_from(message.hold_cause).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.set-working-condition", "meridian.v1.SetWorkingConditionRequest", message, account, acting_for).await
-    }
-
-    /// W11.8: `platform.book.command.create-placement` (stable).
-    async fn create_placement(
-        &self,
-        request: Request<plugin::CreatePlacementParams>,
-    ) -> Result<Response<plugin::CreatePlacementResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::CreatePlacementRequest = self.as_domain(params)?;
-        self.exact("quantity", message.quantity.as_ref())?;
-        self.exact_money("limit_price", message.limit_price.as_ref())?;
-        if let Some(held0) = message.strategy.as_ref() {
-            self.known("strategy.kind", held0.kind, domain::StrategyKind::try_from(held0.kind).is_ok())?;
-            self.exact("strategy.participation", held0.participation.as_ref())?;
-            self.known("strategy.urgency", held0.urgency, domain::Urgency::try_from(held0.urgency).is_ok())?;
-            self.exact("strategy.max_participation", held0.max_participation.as_ref())?;
-            self.exact_money("strategy.price_limit", held0.price_limit.as_ref())?;
-        }
-        self.known("time_in_force", message.time_in_force, domain::TimeInForce::try_from(message.time_in_force).is_ok())?;
-        self.known("route_type", message.route_type, domain::RouteType::try_from(message.route_type).is_ok())?;
-        self.known("placement_type", message.placement_type, domain::PlacementType::try_from(message.placement_type).is_ok())?;
-        self.known("agreed_precision", message.agreed_precision, domain::TimePrecision::try_from(message.agreed_precision).is_ok())?;
-        message.ems_instance_id = self.instance_id().to_string();
-        let account = None;
-        self.command_typed("platform.book.command.create-placement", "meridian.v1.CreatePlacementRequest", message, account, acting_for).await
-    }
-
-    /// W11.9: `platform.book.command.request-placement-change` (stable).
-    async fn request_placement_change(
-        &self,
-        request: Request<plugin::RequestPlacementChangeParams>,
-    ) -> Result<Response<plugin::RequestPlacementChangeResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RequestPlacementChangeRequest = self.as_domain(params)?;
-        if let Some(held0) = message.change.as_ref() {
-            self.known("change.kind", held0.kind, domain::PlacementChangeKind::try_from(held0.kind).is_ok())?;
-            self.exact("change.quantity", held0.quantity.as_ref())?;
-            self.exact_money("change.limit_price", held0.limit_price.as_ref())?;
-            self.known("change.time_in_force", held0.time_in_force, domain::TimeInForce::try_from(held0.time_in_force).is_ok())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.request-placement-change", "meridian.v1.RequestPlacementChangeRequest", message, account, acting_for).await
-    }
-
-    /// W11.10: `platform.book.command.report-placement` (stable).
-    async fn report_placement(
-        &self,
-        request: Request<plugin::ReportPlacementParams>,
-    ) -> Result<Response<plugin::ReportPlacementResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReportPlacementRequest = self.as_domain(params)?;
-        self.exact("quantity", message.quantity.as_ref())?;
-        self.exact_money("limit_price", message.limit_price.as_ref())?;
-        self.known("event", message.event, domain::PlacementEvent::try_from(message.event).is_ok())?;
-        self.known("routed_precision", message.routed_precision, domain::TimePrecision::try_from(message.routed_precision).is_ok())?;
-        self.known("rejection_reason", message.rejection_reason, domain::RejectionReason::try_from(message.rejection_reason).is_ok())?;
-        self.known("unknown_reason", message.unknown_reason, domain::UnknownReason::try_from(message.unknown_reason).is_ok())?;
-        self.known("restatement_reason", message.restatement_reason, domain::RestatementReason::try_from(message.restatement_reason).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.report-placement", "meridian.v1.ReportPlacementRequest", message, account, acting_for).await
-    }
-
-    /// W11.11: `platform.book.command.report-execution` (stable).
-    async fn report_execution(
-        &self,
-        request: Request<plugin::ReportExecutionParams>,
-    ) -> Result<Response<plugin::ReportExecutionResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::ReportExecutionRequest = self.as_domain(params)?;
-        self.exact("quantity", message.quantity.as_ref())?;
-        self.exact_money("price", message.price.as_ref())?;
-        if let Some(held0) = message.finality.as_ref() {
-            self.known("finality.level", held0.level, domain::FinalityLevel::try_from(held0.level).is_ok())?;
-        }
-        if let Some(held0) = message.settlement_date_basis.as_ref() {
-            if let Some(held1) = held0.rule.as_ref() {
-                self.known("settlement_date_basis.rule.kind", held1.kind, meridian_pb::v1::DateRuleKind::try_from(held1.kind).is_ok())?;
-            }
-        }
-        for (i0, held0) in message.fees.iter().enumerate() {
-            self.known(&format!("fees[{i0}].kind"), held0.kind, domain::FeeKind::try_from(held0.kind).is_ok())?;
-            self.exact_money(&format!("fees[{i0}].amount"), held0.amount.as_ref())?;
-        }
-        if let Some(held0) = message.counterparty.as_ref() {
-            self.known("counterparty.party_role", held0.party_role, domain::PartyRole::try_from(held0.party_role).is_ok())?;
-        }
-        if let Some(held0) = message.r#yield.as_ref() {
-            if let Some(held1) = held0.value.as_ref() {
-                self.exact("yield.value.value", held1.value.as_ref())?;
-                self.known("yield.value.unit", held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-            if let Some(held1) = held0.convention.as_ref() {
-                self.known("yield.convention.day_count", held1.day_count, domain::DayCount::try_from(held1.day_count).is_ok())?;
-                self.known("yield.convention.compounding", held1.compounding, domain::Compounding::try_from(held1.compounding).is_ok())?;
-            }
-            self.known("yield.kind", held0.kind, domain::YieldKind::try_from(held0.kind).is_ok())?;
-        }
-        self.exact("factor_used", message.factor_used.as_ref())?;
-        for (i0, held0) in message.parties.iter().enumerate() {
-            self.known(&format!("parties[{i0}].party_role"), held0.party_role, domain::PartyRole::try_from(held0.party_role).is_ok())?;
-        }
-        self.known("kind", message.kind, domain::ExecutionKind::try_from(message.kind).is_ok())?;
-        self.known("source", message.source, domain::ExecutionSource::try_from(message.source).is_ok())?;
-        self.known("liquidity_indicator", message.liquidity_indicator, domain::LiquidityIndicator::try_from(message.liquidity_indicator).is_ok())?;
-        self.known("side", message.side, domain::Side::try_from(message.side).is_ok())?;
-        self.known("cross_rate_source", message.cross_rate_source, domain::CrossRateSource::try_from(message.cross_rate_source).is_ok())?;
-        self.known("multi_leg_reporting_type", message.multi_leg_reporting_type, domain::MultiLegReportingType::try_from(message.multi_leg_reporting_type).is_ok())?;
-        self.known("price_basis", message.price_basis, domain::PriceBasis::try_from(message.price_basis).is_ok())?;
-        self.known("trade_time_precision", message.trade_time_precision, domain::TimePrecision::try_from(message.trade_time_precision).is_ok())?;
-        self.known("contra_party_type", message.contra_party_type, domain::ContraPartyType::try_from(message.contra_party_type).is_ok())?;
-        self.known("capacity", message.capacity, domain::Capacity::try_from(message.capacity).is_ok())?;
-        self.known("treasury_trade_modifier", message.treasury_trade_modifier, domain::TreasuryTradeModifier::try_from(message.treasury_trade_modifier).is_ok())?;
-        message.account_id = self.venue_mapped_account("meridian.v1.ReportExecutionRequest", &message.venue_account_code, &message.account_id).await?;
-        let stamped0 = message.counterparty.get_or_insert_with(Default::default);
-        for stamped1 in stamped0.identifiers.iter_mut() {
-            stamped1.valid_from_ns = Default::default();
-            stamped1.valid_until_ns = Default::default();
-        }
-        for stamped0 in message.parties.iter_mut() {
-            for stamped1 in stamped0.identifiers.iter_mut() {
-                stamped1.valid_from_ns = Default::default();
-                stamped1.valid_until_ns = Default::default();
-            }
-        }
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.report-execution", "meridian.v1.ReportExecutionRequest", message, account, acting_for).await
-    }
-
-    /// W11.12: `platform.book.command.report-charge` (stable).
-    async fn report_charge(
-        &self,
-        request: Request<plugin::ReportChargeParams>,
-    ) -> Result<Response<plugin::ReportChargeResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReportChargeRequest = self.as_domain(params)?;
-        if let Some(held0) = message.fee.as_ref() {
-            self.known("fee.kind", held0.kind, domain::FeeKind::try_from(held0.kind).is_ok())?;
-            self.exact_money("fee.amount", held0.amount.as_ref())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.report-charge", "meridian.v1.ReportChargeRequest", message, account, acting_for).await
-    }
-
-    /// W11.14: `platform.book.command.acknowledge-flag` (stable).
-    async fn acknowledge_flag(
-        &self,
-        request: Request<plugin::AcknowledgeFlagParams>,
-    ) -> Result<Response<plugin::AcknowledgeFlagResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::AcknowledgeFlagRequest = self.as_domain(params)?;
-        self.known("condition", message.condition, domain::OrderCondition::try_from(message.condition).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.acknowledge-flag", "meridian.v1.AcknowledgeFlagRequest", message, account, acting_for).await
-    }
-
-    /// W11.16: `platform.book.query.list-trading-instructions` (stable).
-    async fn list_trading_instructions(
-        &self,
-        request: Request<plugin::ListTradingInstructionsParams>,
-    ) -> Result<Response<plugin::ListTradingInstructionsResult>, Status> {
-        let message: domain::ListTradingInstructionsRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.book.query.list-trading-instructions", "meridian.v1.ListTradingInstructionsRequest", message, account, None).await
-    }
-
-    /// W11.17: `platform.book.query.list-orders` (stable).
-    async fn list_orders(
-        &self,
-        request: Request<plugin::ListOrdersParams>,
-    ) -> Result<Response<plugin::ListOrdersResult>, Status> {
-        let message: domain::ListOrdersRequest = self.as_domain(request.into_inner())?;
-        self.known("execution_state", message.execution_state, domain::ExecutionState::try_from(message.execution_state).is_ok())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-orders", "meridian.v1.ListOrdersRequest", message, account, None).await
-    }
-
-    /// W11.17: `platform.book.query.order-history` (stable).
-    async fn read_order_history(
-        &self,
-        request: Request<plugin::ReadOrderHistoryParams>,
-    ) -> Result<Response<plugin::ReadOrderHistoryResult>, Status> {
-        let message: domain::OrderHistoryRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.order-history", "meridian.v1.OrderHistoryRequest", message, account, None).await
-    }
-
-    /// W11.18: `platform.book.command.record-locate` (stable).
-    async fn record_locate(
-        &self,
-        request: Request<plugin::RecordLocateParams>,
-    ) -> Result<Response<plugin::RecordLocateResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordLocateRequest = self.as_domain(params)?;
-        self.exact("quantity_requested", message.quantity_requested.as_ref())?;
-        if let Some(held0) = message.answer.as_ref() {
-            self.exact("answer.quantity_approved", held0.quantity_approved.as_ref())?;
-            self.exact("answer.rate", held0.rate.as_ref())?;
-        }
-        message.account_id = self.venue_mapped_account("meridian.v1.RecordLocateRequest", &message.venue_account_code, &message.account_id).await?;
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.record-locate", "meridian.v1.RecordLocateRequest", message, account, acting_for).await
-    }
-
-    /// W11.18: `platform.book.query.list-locates` (stable).
-    async fn list_locates(
-        &self,
-        request: Request<plugin::ListLocatesParams>,
-    ) -> Result<Response<plugin::ListLocatesResult>, Status> {
-        let message: domain::ListLocatesRequest = self.as_domain(request.into_inner())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-locates", "meridian.v1.ListLocatesRequest", message, account, None).await
-    }
-
-    /// W11.19: `platform.book.command.record-locate-use` (stable).
-    async fn record_locate_use(
-        &self,
-        request: Request<plugin::RecordLocateUseParams>,
-    ) -> Result<Response<plugin::RecordLocateUseResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RecordLocateUseRequest = self.as_domain(params)?;
-        if let Some(held0) = message.r#use.as_ref() {
-            self.known("use.kind", held0.kind, domain::LocateUseKind::try_from(held0.kind).is_ok())?;
-            self.exact("use.quantity", held0.quantity.as_ref())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.record-locate-use", "meridian.v1.RecordLocateUseRequest", message, account, acting_for).await
-    }
-
-    /// W11.20: `platform.config.event.venue-catalogue` (stable).
-    async fn report_venue_catalogue(
-        &self,
-        request: Request<plugin::ReportVenueCatalogueParams>,
-    ) -> Result<Response<plugin::Published>, Status> {
-        let mut message: domain::VenueCatalogueEvent = self.as_domain(request.into_inner())?;
-        if let Some(held0) = message.catalogue.as_ref() {
-            for (i1, held1) in held0.order_types.iter().enumerate() {
-                self.known(&format!("catalogue.order_types[{i1}].order_type"), held1.order_type, domain::OrderType::try_from(held1.order_type).is_ok())?;
-                for (i2, &value) in held1.times_in_force.iter().enumerate() {
-                    self.known(&format!("catalogue.order_types[{i1}].times_in_force[{i2}]"), value, domain::TimeInForce::try_from(value).is_ok())?;
-                }
-            }
-            for (i1, held1) in held0.strategies.iter().enumerate() {
-                self.known(&format!("catalogue.strategies[{i1}].kind"), held1.kind, domain::StrategyKind::try_from(held1.kind).is_ok())?;
-                for (i2, held2) in held1.parameters.iter().enumerate() {
-                    self.known(&format!("catalogue.strategies[{i1}].parameters[{i2}].type"), held2.r#type, domain::StrategyParameterType::try_from(held2.r#type).is_ok())?;
-                }
-            }
-            for (i1, held1) in held0.eligibility.iter().enumerate() {
-                self.known(&format!("catalogue.eligibility[{i1}].borrow_status"), held1.borrow_status, domain::BorrowStatus::try_from(held1.borrow_status).is_ok())?;
-            }
-            self.known("catalogue.execution_acknowledgement", held0.execution_acknowledgement, domain::ExecutionAcknowledgement::try_from(held0.execution_acknowledgement).is_ok())?;
-            for (i1, &value) in held0.placement_types.iter().enumerate() {
-                self.known(&format!("catalogue.placement_types[{i1}]"), value, domain::PlacementType::try_from(value).is_ok())?;
-            }
-        }
-        message.publisher_instance_id = self.instance_id().to_string();
-        self.publish_typed("platform.config.event.venue-catalogue", "meridian.v1.VenueCatalogueEvent", message).await
-    }
-
-    /// W11.20: `platform.config.query.venue-catalogue` (stable).
-    async fn read_venue_catalogue(
-        &self,
-        request: Request<plugin::ReadVenueCatalogueParams>,
-    ) -> Result<Response<plugin::ReadVenueCatalogueResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReadVenueCatalogueRequest = self.as_domain(params)?;
-        let account = None;
-        self.call_typed("platform.config.query.venue-catalogue", "meridian.v1.ReadVenueCatalogueRequest", message, account, acting_for).await
-    }
-
-    /// W11.22: `platform.config.command.map-venue-account` (stable).
-    async fn map_venue_account(
-        &self,
-        request: Request<plugin::MapVenueAccountParams>,
-    ) -> Result<Response<plugin::MapVenueAccountResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::MapVenueAccountRequest = self.as_domain(params)?;
-        message.ems_instance_id = self.instance_id().to_string();
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.config.command.map-venue-account", "meridian.v1.MapVenueAccountRequest", message, account, acting_for).await
-    }
-
-    /// W11.23: `platform.book.command.accept-execution` (stable).
-    async fn accept_execution(
-        &self,
-        request: Request<plugin::AcceptExecutionParams>,
-    ) -> Result<Response<plugin::AcceptExecutionResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::AcceptExecutionRequest = self.as_domain(params)?;
-        let account = None;
-        self.command_typed("platform.book.command.accept-execution", "meridian.v1.AcceptExecutionRequest", message, account, acting_for).await
-    }
-
-    /// W11.24: `platform.book.command.dont-know-execution` (stable).
-    async fn dont_know_execution(
-        &self,
-        request: Request<plugin::DontKnowExecutionParams>,
-    ) -> Result<Response<plugin::DontKnowExecutionResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::DontKnowExecutionRequest = self.as_domain(params)?;
-        self.known("reason", message.reason, domain::DkReason::try_from(message.reason).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.dont-know-execution", "meridian.v1.DontKnowExecutionRequest", message, account, acting_for).await
-    }
-
-    /// W11.25: `platform.book.command.report-value-date-roll` (preview).
-    async fn report_value_date_roll(
-        &self,
-        request: Request<plugin::ReportValueDateRollParams>,
-    ) -> Result<Response<plugin::ReportValueDateRollResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::ReportValueDateRollRequest = self.as_domain(params)?;
-        if let Some(held0) = message.value_date_basis.as_ref() {
-            if let Some(held1) = held0.rule.as_ref() {
-                self.known("value_date_basis.rule.kind", held1.kind, meridian_pb::v1::DateRuleKind::try_from(held1.kind).is_ok())?;
-            }
-        }
-        message.account_id = self.venue_mapped_account("meridian.v1.ReportValueDateRollRequest", &message.venue_account_code, &message.account_id).await?;
-        let account = Some(message.account_id.clone());
-        self.command_typed("platform.book.command.report-value-date-roll", "meridian.v1.ReportValueDateRollRequest", message, account, acting_for).await
-    }
-
-    /// W11.26: `platform.book.command.set-allocation-instruction` (preview).
-    async fn set_allocation_instruction(
-        &self,
-        request: Request<plugin::SetAllocationInstructionParams>,
-    ) -> Result<Response<plugin::SetAllocationInstructionResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::SetAllocationInstructionRequest = self.as_domain(params)?;
-        if let Some(held0) = message.allocation_instruction.as_ref() {
-            for (i1, held1) in held0.lines.iter().enumerate() {
-                self.exact(&format!("allocation_instruction.lines[{i1}].quantity"), held1.quantity.as_ref())?;
-                self.exact(&format!("allocation_instruction.lines[{i1}].weight"), held1.weight.as_ref())?;
-            }
-        }
-        let account = None;
-        self.command_typed("platform.book.command.set-allocation-instruction", "meridian.v1.SetAllocationInstructionRequest", message, account, acting_for).await
-    }
-
-    /// W11.27: `platform.book.command.book-order` (preview).
-    async fn book_order(
-        &self,
-        request: Request<plugin::BookOrderParams>,
-    ) -> Result<Response<plugin::BookOrderResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::BookOrderRequest = self.as_domain(params)?;
-        for (i0, held0) in message.allocations.iter().enumerate() {
-            self.exact(&format!("allocations[{i0}].quantity"), held0.quantity.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].average_price"), held0.average_price.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].gross_amount"), held0.gross_amount.as_ref())?;
-            for (i1, held1) in held0.fees.iter().enumerate() {
-                self.known(&format!("allocations[{i0}].fees[{i1}].kind"), held1.kind, domain::FeeKind::try_from(held1.kind).is_ok())?;
-                self.exact_money(&format!("allocations[{i0}].fees[{i1}].amount"), held1.amount.as_ref())?;
-            }
-            self.exact_money(&format!("allocations[{i0}].net_amount"), held0.net_amount.as_ref())?;
-            self.known(&format!("allocations[{i0}].error_cause"), held0.error_cause, domain::ErrorCause::try_from(held0.error_cause).is_ok())?;
-            for (i1, held1) in held0.give_up_answers.iter().enumerate() {
-                self.known(&format!("allocations[{i0}].give_up_answers[{i1}].answer"), held1.answer, domain::GiveUpAnswer::try_from(held1.answer).is_ok())?;
-            }
-            self.exact_money(&format!("allocations[{i0}].accrued_interest"), held0.accrued_interest.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].markup"), held0.markup.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].prevailing_market_price"), held0.prevailing_market_price.as_ref())?;
-            self.known(&format!("allocations[{i0}].prevailing_market_price_basis"), held0.prevailing_market_price_basis, domain::PrevailingMarketPriceBasis::try_from(held0.prevailing_market_price_basis).is_ok())?;
-            self.known(&format!("allocations[{i0}].capacity"), held0.capacity, domain::Capacity::try_from(held0.capacity).is_ok())?;
-            self.known(&format!("allocations[{i0}].execution_time_precision"), held0.execution_time_precision, domain::TimePrecision::try_from(held0.execution_time_precision).is_ok())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.book-order", "meridian.v1.BookOrderRequest", message, account, acting_for).await
-    }
-
-    /// W11.28: `platform.book.command.hand-off-booking` (preview).
-    async fn hand_off_booking(
-        &self,
-        request: Request<plugin::HandOffBookingParams>,
-    ) -> Result<Response<plugin::HandOffBookingResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::HandOffBookingRequest = self.as_domain(params)?;
-        let account = None;
-        self.command_typed("platform.book.command.hand-off-booking", "meridian.v1.HandOffBookingRequest", message, account, acting_for).await
-    }
-
-    /// W11.29: `platform.book.command.correct-booking` (preview).
-    async fn correct_booking(
-        &self,
-        request: Request<plugin::CorrectBookingParams>,
-    ) -> Result<Response<plugin::CorrectBookingResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::CorrectBookingRequest = self.as_domain(params)?;
-        for (i0, held0) in message.allocations.iter().enumerate() {
-            self.exact(&format!("allocations[{i0}].quantity"), held0.quantity.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].average_price"), held0.average_price.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].gross_amount"), held0.gross_amount.as_ref())?;
-            for (i1, held1) in held0.fees.iter().enumerate() {
-                self.known(&format!("allocations[{i0}].fees[{i1}].kind"), held1.kind, domain::FeeKind::try_from(held1.kind).is_ok())?;
-                self.exact_money(&format!("allocations[{i0}].fees[{i1}].amount"), held1.amount.as_ref())?;
-            }
-            self.exact_money(&format!("allocations[{i0}].net_amount"), held0.net_amount.as_ref())?;
-            self.known(&format!("allocations[{i0}].error_cause"), held0.error_cause, domain::ErrorCause::try_from(held0.error_cause).is_ok())?;
-            for (i1, held1) in held0.give_up_answers.iter().enumerate() {
-                self.known(&format!("allocations[{i0}].give_up_answers[{i1}].answer"), held1.answer, domain::GiveUpAnswer::try_from(held1.answer).is_ok())?;
-            }
-            self.exact_money(&format!("allocations[{i0}].accrued_interest"), held0.accrued_interest.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].markup"), held0.markup.as_ref())?;
-            self.exact_money(&format!("allocations[{i0}].prevailing_market_price"), held0.prevailing_market_price.as_ref())?;
-            self.known(&format!("allocations[{i0}].prevailing_market_price_basis"), held0.prevailing_market_price_basis, domain::PrevailingMarketPriceBasis::try_from(held0.prevailing_market_price_basis).is_ok())?;
-            self.known(&format!("allocations[{i0}].capacity"), held0.capacity, domain::Capacity::try_from(held0.capacity).is_ok())?;
-            self.known(&format!("allocations[{i0}].execution_time_precision"), held0.execution_time_precision, domain::TimePrecision::try_from(held0.execution_time_precision).is_ok())?;
-        }
-        self.known("kind", message.kind, domain::BookingCorrectionKind::try_from(message.kind).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.correct-booking", "meridian.v1.CorrectBookingRequest", message, account, acting_for).await
-    }
-
-    /// W11.31: `platform.book.query.list-bookings` (preview).
-    async fn list_bookings(
-        &self,
-        request: Request<plugin::ListBookingsParams>,
-    ) -> Result<Response<plugin::ListBookingsResult>, Status> {
-        let message: domain::ListBookingsRequest = self.as_domain(request.into_inner())?;
-        self.known("state", message.state, domain::BookingState::try_from(message.state).is_ok())?;
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-bookings", "meridian.v1.ListBookingsRequest", message, account, None).await
-    }
-
-    /// W11.32: `platform.book.command.report-give-up` (preview).
-    async fn report_give_up(
-        &self,
-        request: Request<plugin::ReportGiveUpParams>,
-    ) -> Result<Response<plugin::ReportGiveUpResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReportGiveUpRequest = self.as_domain(params)?;
-        self.known("answer", message.answer, domain::GiveUpAnswer::try_from(message.answer).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.report-give-up", "meridian.v1.ReportGiveUpRequest", message, account, acting_for).await
-    }
-
-    /// W11.33: `platform.book.command.record-sleeve-cross` (preview).
-    async fn record_sleeve_cross(
-        &self,
-        request: Request<plugin::RecordSleeveCrossParams>,
-    ) -> Result<Response<plugin::RecordSleeveCrossResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RecordSleeveCrossRequest = self.as_domain(params)?;
-        if let Some(held0) = message.sleeve_cross.as_ref() {
-            self.exact("sleeve_cross.quantity", held0.quantity.as_ref())?;
-            self.exact_money("sleeve_cross.cross_price", held0.cross_price.as_ref())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.record-sleeve-cross", "meridian.v1.RecordSleeveCrossRequest", message, account, acting_for).await
+        self.call_typed("platform.lake.query.query-lake", "meridian.v1.QueryLakeRequest", message, account, None).await
     }
 
     /// W11.34: `platform.book.command.raise-alert` (preview).
@@ -1208,67 +969,47 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.raise-alert", "meridian.v1.RaiseAlertRequest", message, account, acting_for).await
     }
 
-    /// W11.34: `platform.book.command.acknowledge-alert` (preview).
-    async fn acknowledge_alert(
+    /// W2.15: `platform.street.command.re-resolve-activity` (preview).
+    async fn re_resolve_activity(
         &self,
-        request: Request<plugin::AcknowledgeAlertParams>,
-    ) -> Result<Response<plugin::AcknowledgeAlertResult>, Status> {
+        request: Request<plugin::ReResolveActivityParams>,
+    ) -> Result<Response<plugin::ReResolveActivityResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let message: domain::AcknowledgeAlertRequest = self.as_domain(params)?;
-        let account = None;
-        self.command_typed("platform.book.command.acknowledge-alert", "meridian.v1.AcknowledgeAlertRequest", message, account, acting_for).await
-    }
-
-    /// W11.35: `platform.book.query.list-alerts` (preview).
-    async fn list_alerts(
-        &self,
-        request: Request<plugin::ListAlertsParams>,
-    ) -> Result<Response<plugin::ListAlertsResult>, Status> {
-        let message: domain::ListAlertsRequest = self.as_domain(request.into_inner())?;
-        self.known("state", message.state, domain::AlertState::try_from(message.state).is_ok())?;
-        self.known("kind", message.kind, domain::AlertKind::try_from(message.kind).is_ok())?;
+        let mut message: domain::ReResolveActivityRequest = self.as_domain(params)?;
+        if let Some(held0) = message.provenance.as_ref() {
+            self.known("provenance.kind", held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
+            if let Some(held1) = held0.date_basis.as_ref() {
+                if let Some(held2) = held1.rule.as_ref() {
+                    self.known("provenance.date_basis.rule.kind", held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
+                }
+            }
+        }
+        message.account_id = self.linked_account("meridian.v1.ReResolveActivityRequest", &message.external_account_id).await?;
         let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-alerts", "meridian.v1.ListAlertsRequest", message, account, None).await
+        self.command_typed("platform.street.command.re-resolve-activity", "meridian.v1.ReResolveActivityRequest", message, account, acting_for).await
     }
 
-    /// W11.37: `platform.book.query.read-local-record-orders` (preview).
-    async fn read_local_record_orders(
+    /// W6.4: `platform.config.query.accounts` (stable).
+    async fn read_accounts_for_linking(
         &self,
-        request: Request<plugin::ReadLocalRecordOrdersParams>,
-    ) -> Result<Response<plugin::ReadLocalRecordOrdersResult>, Status> {
-        let message: domain::ReadLocalRecordOrdersRequest = self.as_domain(request.into_inner())?;
+        request: Request<plugin::ReadAccountsForLinkingParams>,
+    ) -> Result<Response<plugin::ReadAccountsForLinkingResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::AccountsRequest = self.as_domain(params)?;
         let account = None;
-        self.call_typed("platform.book.query.read-local-record-orders", "meridian.v1.ReadLocalRecordOrdersRequest", message, account, None).await
+        self.call_typed("platform.config.query.accounts", "meridian.v1.AccountsRequest", message, account, acting_for).await
     }
 
-    /// W3.14: `platform.reference.query.resolve-venue` (preview).
-    async fn resolve_venue(
+    /// W11.39: `platform.book.query.read-agent-orders-demo-only` (preview).
+    async fn read_agent_orders_demo_only(
         &self,
-        request: Request<plugin::ResolveVenueParams>,
-    ) -> Result<Response<plugin::ResolveVenueResult>, Status> {
-        let mut message: domain::ResolveVenueRequest = self.as_domain(request.into_inner())?;
-        for stamped0 in message.identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
+        request: Request<plugin::ReadAgentOrdersDemoOnlyParams>,
+    ) -> Result<Response<plugin::ReadAgentOrdersDemoOnlyResult>, Status> {
+        let message: domain::ReadAgentOrdersDemoOnlyRequest = self.as_domain(request.into_inner())?;
         let account = None;
-        self.call_typed("platform.reference.query.resolve-venue", "meridian.v1.ResolveVenueRequest", message, account, None).await
-    }
-
-    /// W3.15: `platform.reference.event.venue-missing` (preview).
-    async fn report_missing_venue(
-        &self,
-        request: Request<plugin::ReportMissingVenueParams>,
-    ) -> Result<Response<plugin::Published>, Status> {
-        let mut message: domain::MissingVenueDetectedEvent = self.as_domain(request.into_inner())?;
-        self.known("reason", message.reason, domain::MissReason::try_from(message.reason).is_ok())?;
-        message.publisher_instance_id = self.instance_id().to_string();
-        for stamped0 in message.identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        self.publish_typed("platform.reference.event.venue-missing", "meridian.v1.MissingVenueDetectedEvent", message).await
+        self.call_typed("platform.book.query.read-agent-orders-demo-only", "meridian.v1.ReadAgentOrdersDemoOnlyRequest", message, account, None).await
     }
 
     /// W3.19: `platform.reference.query.read-calendar` (preview).
@@ -1281,65 +1022,44 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.reference.query.read-calendar", "meridian.v1.ReadCalendarRequest", message, account, None).await
     }
 
-    /// W3.20: `platform.reference.query.compute-date` (preview).
-    async fn compute_date(
+    /// W12.4: `platform.analytics.query.read-job-answer` (preview).
+    async fn read_job_answer(
         &self,
-        request: Request<plugin::ComputeDateParams>,
-    ) -> Result<Response<plugin::ComputeDateResult>, Status> {
-        let message: domain::ComputeDateRequest = self.as_domain(request.into_inner())?;
-        if let Some(domain::compute_date_request::Inputs::Tenor(held0)) = message.inputs.as_ref() {
-            if let Some(held1) = held0.tenor.as_ref() {
-                self.known("tenor.tenor.unit", held1.unit, domain::TenorUnit::try_from(held1.unit).is_ok())?;
-            }
-        }
-        if let Some(domain::compute_date_request::Inputs::Roll(held0)) = message.inputs.as_ref() {
-            self.known("roll.convention", held0.convention, domain::BusinessDayConvention::try_from(held0.convention).is_ok())?;
-        }
+        request: Request<plugin::ReadJobAnswerParams>,
+    ) -> Result<Response<plugin::ReadJobAnswerResult>, Status> {
+        let message: domain::ReadJobAnswerRequest = self.as_domain(request.into_inner())?;
         let account = None;
-        self.call_typed("platform.reference.query.compute-date", "meridian.v1.ComputeDateRequest", message, account, None).await
+        self.call_typed("platform.analytics.query.read-job-answer", "meridian.v1.ReadJobAnswerRequest", message, account, None).await
     }
 
-    /// W3.22: `platform.reference.query.list-replacements` (preview).
-    async fn list_replacements(
+    /// W11.37: `platform.book.query.read-local-record-orders` (preview).
+    async fn read_local_record_orders(
         &self,
-        request: Request<plugin::ListReplacementsParams>,
-    ) -> Result<Response<plugin::ListReplacementsResult>, Status> {
-        let message: domain::ListReplacementsRequest = self.as_domain(request.into_inner())?;
+        request: Request<plugin::ReadLocalRecordOrdersParams>,
+    ) -> Result<Response<plugin::ReadLocalRecordOrdersResult>, Status> {
+        let message: domain::ReadLocalRecordOrdersRequest = self.as_domain(request.into_inner())?;
         let account = None;
-        self.call_typed("platform.reference.query.list-replacements", "meridian.v1.ListReplacementsRequest", message, account, None).await
+        self.call_typed("platform.book.query.read-local-record-orders", "meridian.v1.ReadLocalRecordOrdersRequest", message, account, None).await
     }
 
-    /// W3.23: `platform.reference.command.offer-template-fields` (preview).
-    async fn offer_template_fields(
+    /// W11.17: `platform.book.query.order-history` (stable).
+    async fn read_order_history(
         &self,
-        request: Request<plugin::OfferTemplateFieldsParams>,
-    ) -> Result<Response<plugin::OfferTemplateFieldsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::OfferTemplateFieldsRequest = self.as_domain(params)?;
-        for (i0, held0) in message.fields.iter().enumerate() {
-            if let Some(held1) = held0.provenance.as_ref() {
-                self.known(&format!("fields[{i0}].provenance.kind"), held1.kind, meridian_pb::v1::ProvenanceKind::try_from(held1.kind).is_ok())?;
-                if let Some(held2) = held1.date_basis.as_ref() {
-                    if let Some(held3) = held2.rule.as_ref() {
-                        self.known(&format!("fields[{i0}].provenance.date_basis.rule.kind"), held3.kind, meridian_pb::v1::DateRuleKind::try_from(held3.kind).is_ok())?;
-                    }
-                }
-            }
-        }
-        let account = None;
-        self.command_typed("platform.reference.command.offer-template-fields", "meridian.v1.OfferTemplateFieldsRequest", message, account, acting_for).await
+        request: Request<plugin::ReadOrderHistoryParams>,
+    ) -> Result<Response<plugin::ReadOrderHistoryResult>, Status> {
+        let message: domain::OrderHistoryRequest = self.as_domain(request.into_inner())?;
+        let account = Some(message.account_id.clone());
+        self.call_typed("platform.book.query.order-history", "meridian.v1.OrderHistoryRequest", message, account, None).await
     }
 
-    /// W3.24: `platform.reference.query.list-templates` (preview).
-    async fn list_templates(
+    /// W6.38: `platform.config.query.read-stale-reference-actions-permitted` (preview).
+    async fn read_stale_reference_actions_permitted(
         &self,
-        request: Request<plugin::ListTemplatesParams>,
-    ) -> Result<Response<plugin::ListTemplatesResult>, Status> {
-        let message: domain::ListTemplatesRequest = self.as_domain(request.into_inner())?;
-        self.known("asset_class", message.asset_class, domain::AssetClass::try_from(message.asset_class).is_ok())?;
+        request: Request<plugin::ReadStaleReferenceActionsPermittedParams>,
+    ) -> Result<Response<plugin::ReadStaleReferenceActionsPermittedResult>, Status> {
+        let message: domain::ReadStaleReferenceActionsPermittedRequest = self.as_domain(request.into_inner())?;
         let account = None;
-        self.call_typed("platform.reference.query.list-templates", "meridian.v1.ListTemplatesRequest", message, account, None).await
+        self.call_typed("platform.config.query.read-stale-reference-actions-permitted", "meridian.v1.ReadStaleReferenceActionsPermittedRequest", message, account, None).await
     }
 
     /// W3.24: `platform.reference.query.read-template` (preview).
@@ -1352,14 +1072,890 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.reference.query.read-template", "meridian.v1.ReadTemplateRequest", message, account, None).await
     }
 
-    /// W10.2: `platform.lake.query.list-source-priorities` (preview).
-    async fn list_source_priorities(
+    /// W11.20: `platform.config.query.venue-catalogue` (stable).
+    async fn read_venue_catalogue(
         &self,
-        request: Request<plugin::ListSourcePrioritiesParams>,
-    ) -> Result<Response<plugin::ListSourcePrioritiesResult>, Status> {
-        let message: domain::ListSourcePrioritiesRequest = self.as_domain(request.into_inner())?;
+        request: Request<plugin::ReadVenueCatalogueParams>,
+    ) -> Result<Response<plugin::ReadVenueCatalogueResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ReadVenueCatalogueRequest = self.as_domain(params)?;
         let account = None;
-        self.call_typed("platform.lake.query.list-source-priorities", "meridian.v1.ListSourcePrioritiesRequest", message, account, None).await
+        self.call_typed("platform.config.query.venue-catalogue", "meridian.v1.ReadVenueCatalogueRequest", message, account, acting_for).await
+    }
+
+    /// W9.5: `platform.book.command.record-account-figures` (stable).
+    async fn record_account_figures(
+        &self,
+        request: Request<plugin::RecordAccountFiguresParams>,
+    ) -> Result<Response<plugin::RecordAccountFiguresResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordAccountFiguresRequest = self.as_domain(params)?;
+        for (i0, held0) in message.agreements.iter().enumerate() {
+            if let Some(held1) = held0.figures.as_ref() {
+                self.exact_money(&format!("agreements[{i0}].figures.buying_power"), held1.buying_power.as_ref())?;
+                self.exact_money(&format!("agreements[{i0}].figures.margin_requirement"), held1.margin_requirement.as_ref())?;
+                self.exact_money(&format!("agreements[{i0}].figures.maintenance_excess"), held1.maintenance_excess.as_ref())?;
+                self.exact_money(&format!("agreements[{i0}].figures.initial_margin"), held1.initial_margin.as_ref())?;
+                self.exact_money(&format!("agreements[{i0}].figures.variation_margin"), held1.variation_margin.as_ref())?;
+                self.exact_money(&format!("agreements[{i0}].figures.net_liquidation"), held1.net_liquidation.as_ref())?;
+                for (i2, held2) in held1.collateral.iter().enumerate() {
+                    self.known(&format!("agreements[{i0}].figures.collateral[{i2}].direction"), held2.direction, domain::CollateralDirection::try_from(held2.direction).is_ok())?;
+                    self.exact(&format!("agreements[{i0}].figures.collateral[{i2}].quantity"), held2.quantity.as_ref())?;
+                    self.exact_money(&format!("agreements[{i0}].figures.collateral[{i2}].value"), held2.value.as_ref())?;
+                    self.exact(&format!("agreements[{i0}].figures.collateral[{i2}].haircut"), held2.haircut.as_ref())?;
+                    self.exact_money(&format!("agreements[{i0}].figures.collateral[{i2}].value_after_haircut"), held2.value_after_haircut.as_ref())?;
+                }
+            }
+            for (i1, held1) in held0.position_values.iter().enumerate() {
+                self.known(&format!("agreements[{i0}].position_values[{i1}].side"), held1.side, domain::HoldingSide::try_from(held1.side).is_ok())?;
+                self.exact_money(&format!("agreements[{i0}].position_values[{i1}].market_value"), held1.market_value.as_ref())?;
+                self.exact_money(&format!("agreements[{i0}].position_values[{i1}].margin_requirement"), held1.margin_requirement.as_ref())?;
+            }
+        }
+        for stamped0 in message.agreements.iter_mut() {
+            let stamped1 = stamped0.figures.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.collateral.iter_mut() {
+                for stamped3 in stamped2.unresolved_identifiers.iter_mut() {
+                    stamped3.valid_from_ns = Default::default();
+                    stamped3.valid_until_ns = Default::default();
+                }
+            }
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.record-account-figures", "meridian.v1.RecordAccountFiguresRequest", message, account, acting_for).await
+    }
+
+    /// W2.10: `platform.street.command.record-activity` (preview).
+    async fn record_activity(
+        &self,
+        request: Request<plugin::RecordActivityParams>,
+    ) -> Result<Response<plugin::RecordActivityResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordActivityRequest = self.as_domain(params)?;
+        if let Some(held0) = message.activity.as_ref() {
+            self.known("activity.kind", held0.kind, domain::ActivityKind::try_from(held0.kind).is_ok())?;
+            self.exact("activity.units", held0.units.as_ref())?;
+            self.exact_money("activity.price", held0.price.as_ref())?;
+            self.exact_money("activity.amount", held0.amount.as_ref())?;
+            for (i1, held1) in held0.provenance.iter().enumerate() {
+                self.known(&format!("activity.provenance[{i1}].kind"), held1.kind, meridian_pb::v1::ProvenanceKind::try_from(held1.kind).is_ok())?;
+                if let Some(held2) = held1.date_basis.as_ref() {
+                    if let Some(held3) = held2.rule.as_ref() {
+                        self.known(&format!("activity.provenance[{i1}].date_basis.rule.kind"), held3.kind, meridian_pb::v1::DateRuleKind::try_from(held3.kind).is_ok())?;
+                    }
+                }
+            }
+        }
+        message.account_id = self.linked_account("meridian.v1.RecordActivityRequest", &message.external_account_id).await?;
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.street.command.record-activity", "meridian.v1.RecordActivityRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-bars` (preview).
+    async fn record_bars(
+        &self,
+        request: Request<plugin::RecordBarsParams>,
+    ) -> Result<Response<plugin::RecordBarsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordBarsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_BARS_REQUEST_BARS_COUNT;
+        if !bound.admits(message.bars.len()) {
+            let refusal = format!(
+                "bars holds {} rows; a batch is {} to {}",
+                message.bars.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.bars.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("bars[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("bars[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("bars[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("bars[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("bars[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.exact_money(&format!("bars[{i0}].open"), held0.open.as_ref())?;
+            self.exact_money(&format!("bars[{i0}].high"), held0.high.as_ref())?;
+            self.exact_money(&format!("bars[{i0}].low"), held0.low.as_ref())?;
+            self.exact_money(&format!("bars[{i0}].close"), held0.close.as_ref())?;
+            self.exact(&format!("bars[{i0}].volume"), held0.volume.as_ref())?;
+            self.exact_money(&format!("bars[{i0}].vwap"), held0.vwap.as_ref())?;
+        }
+        for stamped0 in message.bars.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.bars.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.bars.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-bars", "meridian.v1.RecordBarsRequest", message, account, acting_for).await
+    }
+
+    /// W9.4: `platform.book.command.record-break` (stable).
+    async fn record_break(
+        &self,
+        request: Request<plugin::RecordBreakParams>,
+    ) -> Result<Response<plugin::RecordBreakResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordBreakRequest = self.as_domain(params)?;
+        if let Some(domain::record_break_request::Subject::Position(held0)) = message.subject.as_ref() {
+            self.known("position.side", held0.side, domain::HoldingSide::try_from(held0.side).is_ok())?;
+        }
+        for (i0, held0) in message.differences.iter().enumerate() {
+            if let Some(held1) = held0.book.as_ref() {
+                if let Some(domain::break_value::Value::Quantity(held2)) = held1.value.as_ref() {
+                    self.exact(&format!("differences[{i0}].book.quantity"), Some(held2))?;
+                }
+                if let Some(domain::break_value::Value::Amount(held2)) = held1.value.as_ref() {
+                    self.exact_money(&format!("differences[{i0}].book.amount"), Some(held2))?;
+                }
+            }
+            if let Some(held1) = held0.street.as_ref() {
+                if let Some(domain::break_value::Value::Quantity(held2)) = held1.value.as_ref() {
+                    self.exact(&format!("differences[{i0}].street.quantity"), Some(held2))?;
+                }
+                if let Some(domain::break_value::Value::Amount(held2)) = held1.value.as_ref() {
+                    self.exact_money(&format!("differences[{i0}].street.amount"), Some(held2))?;
+                }
+            }
+        }
+        for (i0, held0) in message.candidate_causes.iter().enumerate() {
+            self.known(&format!("candidate_causes[{i0}].category"), held0.category, domain::BreakCauseCategory::try_from(held0.category).is_ok())?;
+            if let Some(domain::break_cause::Item::PendingSettlement(held1)) = held0.item.as_ref() {
+                self.known(&format!("candidate_causes[{i0}].pending_settlement.side"), held1.side, domain::HoldingSide::try_from(held1.side).is_ok())?;
+            }
+            if let Some(domain::break_cause::Item::DateCheck(held1)) = held0.item.as_ref() {
+                self.known(&format!("candidate_causes[{i0}].date_check.reason"), held1.reason, domain::DateCheckReason::try_from(held1.reason).is_ok())?;
+            }
+        }
+        self.known("category", message.category, domain::BreakCategory::try_from(message.category).is_ok())?;
+        for stamped0 in message.unresolved_identifiers.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.record-break", "meridian.v1.RecordBreakRequest", message, account, acting_for).await
+    }
+
+    /// W11.4: `platform.book.command.record-check` (stable).
+    async fn record_check(
+        &self,
+        request: Request<plugin::RecordCheckParams>,
+    ) -> Result<Response<plugin::RecordCheckResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordCheckRequest = self.as_domain(params)?;
+        self.known("verdict", message.verdict, domain::CheckVerdict::try_from(message.verdict).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.record-check", "meridian.v1.RecordCheckRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-corporate-actions` (preview).
+    async fn record_corporate_actions(
+        &self,
+        request: Request<plugin::RecordCorporateActionsParams>,
+    ) -> Result<Response<plugin::RecordCorporateActionsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordCorporateActionsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_CORPORATE_ACTIONS_REQUEST_ACTIONS_COUNT;
+        if !bound.admits(message.actions.len()) {
+            let refusal = format!(
+                "actions holds {} rows; a batch is {} to {}",
+                message.actions.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.actions.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("actions[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("actions[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("actions[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("actions[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("actions[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("actions[{i0}].kind"), held0.kind, domain::CorporateActionKind::try_from(held0.kind).is_ok())?;
+            self.exact_money(&format!("actions[{i0}].amount_per_share"), held0.amount_per_share.as_ref())?;
+            if let Some(held1) = held0.rule.as_ref() {
+                self.known(&format!("actions[{i0}].rule.refresh"), held1.refresh, domain::Refresh::try_from(held1.refresh).is_ok())?;
+            }
+        }
+        for stamped0 in message.actions.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.actions.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.actions.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-corporate-actions", "meridian.v1.RecordCorporateActionsRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-derived-series` (preview).
+    async fn record_derived_series(
+        &self,
+        request: Request<plugin::RecordDerivedSeriesParams>,
+    ) -> Result<Response<plugin::RecordDerivedSeriesResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordDerivedSeriesRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_DERIVED_SERIES_REQUEST_VALUES_COUNT;
+        if !bound.admits(message.values.len()) {
+            let refusal = format!(
+                "values holds {} rows; a batch is {} to {}",
+                message.values.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.values.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("values[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("values[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("values[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("values[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("values[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            if let Some(held1) = held0.value.as_ref() {
+                self.exact(&format!("values[{i0}].value.value"), held1.value.as_ref())?;
+                self.known(&format!("values[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+            if let Some(held1) = held0.rule.as_ref() {
+                self.known(&format!("values[{i0}].rule.refresh"), held1.refresh, domain::Refresh::try_from(held1.refresh).is_ok())?;
+            }
+            self.exact_money(&format!("values[{i0}].money_value"), held0.money_value.as_ref())?;
+        }
+        for stamped0 in message.values.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.values.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.values.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-derived-series", "meridian.v1.RecordDerivedSeriesRequest", message, account, acting_for).await
+    }
+
+    /// W9.15: `platform.book.command.record-encumbrances` (stable).
+    async fn record_encumbrances(
+        &self,
+        request: Request<plugin::RecordEncumbrancesParams>,
+    ) -> Result<Response<plugin::RecordEncumbrancesResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordEncumbrancesRequest = self.as_domain(params)?;
+        for (i0, held0) in message.positions.iter().enumerate() {
+            self.known(&format!("positions[{i0}].side"), held0.side, domain::HoldingSide::try_from(held0.side).is_ok())?;
+            for (i1, held1) in held0.encumbrances.iter().enumerate() {
+                self.known(&format!("positions[{i0}].encumbrances[{i1}].kind"), held1.kind, domain::EncumbranceKind::try_from(held1.kind).is_ok())?;
+                self.exact(&format!("positions[{i0}].encumbrances[{i1}].quantity"), held1.quantity.as_ref())?;
+            }
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.record-encumbrances", "meridian.v1.RecordEncumbrancesRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-factors` (preview).
+    async fn record_factors(
+        &self,
+        request: Request<plugin::RecordFactorsParams>,
+    ) -> Result<Response<plugin::RecordFactorsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordFactorsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_FACTORS_REQUEST_FACTORS_COUNT;
+        if !bound.admits(message.factors.len()) {
+            let refusal = format!(
+                "factors holds {} rows; a batch is {} to {}",
+                message.factors.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.factors.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("factors[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("factors[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("factors[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("factors[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("factors[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.exact(&format!("factors[{i0}].factor"), held0.factor.as_ref())?;
+            self.exact(&format!("factors[{i0}].coupon_rate"), held0.coupon_rate.as_ref())?;
+            self.exact(&format!("factors[{i0}].wac"), held0.wac.as_ref())?;
+        }
+        for stamped0 in message.factors.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.factors.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.factors.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-factors", "meridian.v1.RecordFactorsRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-filings` (preview).
+    async fn record_filings(
+        &self,
+        request: Request<plugin::RecordFilingsParams>,
+    ) -> Result<Response<plugin::RecordFilingsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordFilingsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_FILINGS_REQUEST_FILINGS_COUNT;
+        if !bound.admits(message.filings.len()) {
+            let refusal = format!(
+                "filings holds {} rows; a batch is {} to {}",
+                message.filings.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.filings.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("filings[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("filings[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("filings[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("filings[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("filings[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("filings[{i0}].kind"), held0.kind, domain::FilingKind::try_from(held0.kind).is_ok())?;
+        }
+        for stamped0 in message.filings.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.filings.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.filings.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-filings", "meridian.v1.RecordFilingsRequest", message, account, acting_for).await
+    }
+
+    /// W2.3: `platform.street.command.record-holding` (stable).
+    async fn record_holding(
+        &self,
+        request: Request<plugin::RecordHoldingParams>,
+    ) -> Result<Response<plugin::RecordHoldingResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordHoldingRequest = self.as_domain(params)?;
+        self.exact("quantity", message.quantity.as_ref())?;
+        self.exact_money("market_value", message.market_value.as_ref())?;
+        self.exact("settle_date_quantity", message.settle_date_quantity.as_ref())?;
+        self.exact_money("cost_basis", message.cost_basis.as_ref())?;
+        for (i0, held0) in message.lots.iter().enumerate() {
+            self.exact(&format!("lots[{i0}].quantity"), held0.quantity.as_ref())?;
+            self.exact_money(&format!("lots[{i0}].cost"), held0.cost.as_ref())?;
+        }
+        self.exact_money("margin_requirement", message.margin_requirement.as_ref())?;
+        self.exact_money("average_cost", message.average_cost.as_ref())?;
+        self.exact("available_quantity", message.available_quantity.as_ref())?;
+        self.exact("not_available_quantity", message.not_available_quantity.as_ref())?;
+        for (i0, held0) in message.encumbrances.iter().enumerate() {
+            self.known(&format!("encumbrances[{i0}].kind"), held0.kind, domain::EncumbranceKind::try_from(held0.kind).is_ok())?;
+            self.exact(&format!("encumbrances[{i0}].quantity"), held0.quantity.as_ref())?;
+        }
+        for (i0, held0) in message.provenance.iter().enumerate() {
+            self.known(&format!("provenance[{i0}].kind"), held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
+            if let Some(held1) = held0.date_basis.as_ref() {
+                if let Some(held2) = held1.rule.as_ref() {
+                    self.known(&format!("provenance[{i0}].date_basis.rule.kind"), held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
+                }
+            }
+        }
+        for (i0, held0) in message.pending.iter().enumerate() {
+            self.exact(&format!("pending[{i0}].quantity"), held0.quantity.as_ref())?;
+        }
+        self.known("side", message.side, domain::HoldingSide::try_from(message.side).is_ok())?;
+        self.known("available_basis", message.available_basis, domain::AvailableBasis::try_from(message.available_basis).is_ok())?;
+        message.account_id = self.linked_account("meridian.v1.RecordHoldingRequest", &message.external_account_id).await?;
+        for stamped0 in message.unresolved_identifiers.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.street.command.record-holding", "meridian.v1.RecordHoldingRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-holdings` (preview).
+    async fn record_holdings(
+        &self,
+        request: Request<plugin::RecordHoldingsParams>,
+    ) -> Result<Response<plugin::RecordHoldingsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordHoldingsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_HOLDINGS_REQUEST_HOLDINGS_COUNT;
+        if !bound.admits(message.holdings.len()) {
+            let refusal = format!(
+                "holdings holds {} rows; a batch is {} to {}",
+                message.holdings.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.holdings.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("holdings[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("holdings[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("holdings[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("holdings[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("holdings[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            if let Some(held1) = held0.quantity.as_ref() {
+                self.exact(&format!("holdings[{i0}].quantity.value"), held1.value.as_ref())?;
+                self.known(&format!("holdings[{i0}].quantity.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+            self.exact_money(&format!("holdings[{i0}].market_value"), held0.market_value.as_ref())?;
+            if let Some(held1) = held0.percent_of_class.as_ref() {
+                self.exact(&format!("holdings[{i0}].percent_of_class.value"), held1.value.as_ref())?;
+                self.known(&format!("holdings[{i0}].percent_of_class.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+        }
+        for stamped0 in message.holdings.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.holdings.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.holdings.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-holdings", "meridian.v1.RecordHoldingsRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-holdings-reports` (preview).
+    async fn record_holdings_reports(
+        &self,
+        request: Request<plugin::RecordHoldingsReportsParams>,
+    ) -> Result<Response<plugin::RecordHoldingsReportsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordHoldingsReportsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_HOLDINGS_REPORTS_REQUEST_REPORTS_COUNT;
+        if !bound.admits(message.reports.len()) {
+            let refusal = format!(
+                "reports holds {} rows; a batch is {} to {}",
+                message.reports.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.reports.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("reports[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("reports[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("reports[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("reports[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("reports[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("reports[{i0}].kind"), held0.kind, domain::HoldingsReportKind::try_from(held0.kind).is_ok())?;
+        }
+        for stamped0 in message.reports.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.reports.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.reports.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-holdings-reports", "meridian.v1.RecordHoldingsReportsRequest", message, account, acting_for).await
+    }
+
+    /// W2.2: `platform.street.command.record-statement` (stable).
+    async fn record_holdings_statement(
+        &self,
+        request: Request<plugin::RecordHoldingsStatementParams>,
+    ) -> Result<Response<plugin::RecordHoldingsStatementResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordHoldingsStatementRequest = self.as_domain(params)?;
+        self.exact_money("buying_power", message.buying_power.as_ref())?;
+        self.exact_money("margin_requirement", message.margin_requirement.as_ref())?;
+        self.exact_money("maintenance_excess", message.maintenance_excess.as_ref())?;
+        for (i0, held0) in message.figures.iter().enumerate() {
+            self.exact_money(&format!("figures[{i0}].buying_power"), held0.buying_power.as_ref())?;
+            self.exact_money(&format!("figures[{i0}].margin_requirement"), held0.margin_requirement.as_ref())?;
+            self.exact_money(&format!("figures[{i0}].maintenance_excess"), held0.maintenance_excess.as_ref())?;
+            self.exact_money(&format!("figures[{i0}].initial_margin"), held0.initial_margin.as_ref())?;
+            self.exact_money(&format!("figures[{i0}].variation_margin"), held0.variation_margin.as_ref())?;
+            self.exact_money(&format!("figures[{i0}].net_liquidation"), held0.net_liquidation.as_ref())?;
+            for (i1, held1) in held0.collateral.iter().enumerate() {
+                self.known(&format!("figures[{i0}].collateral[{i1}].direction"), held1.direction, domain::CollateralDirection::try_from(held1.direction).is_ok())?;
+                self.exact(&format!("figures[{i0}].collateral[{i1}].quantity"), held1.quantity.as_ref())?;
+                self.exact_money(&format!("figures[{i0}].collateral[{i1}].value"), held1.value.as_ref())?;
+                self.exact(&format!("figures[{i0}].collateral[{i1}].haircut"), held1.haircut.as_ref())?;
+                self.exact_money(&format!("figures[{i0}].collateral[{i1}].value_after_haircut"), held1.value_after_haircut.as_ref())?;
+            }
+        }
+        for (i0, held0) in message.provenance.iter().enumerate() {
+            self.known(&format!("provenance[{i0}].kind"), held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
+            if let Some(held1) = held0.date_basis.as_ref() {
+                if let Some(held2) = held1.rule.as_ref() {
+                    self.known(&format!("provenance[{i0}].date_basis.rule.kind"), held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
+                }
+            }
+        }
+        message.account_id = self.linked_account("meridian.v1.RecordHoldingsStatementRequest", &message.external_account_id).await?;
+        for stamped0 in message.figures.iter_mut() {
+            for stamped1 in stamped0.collateral.iter_mut() {
+                for stamped2 in stamped1.unresolved_identifiers.iter_mut() {
+                    stamped2.valid_from_ns = Default::default();
+                    stamped2.valid_until_ns = Default::default();
+                }
+            }
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.street.command.record-statement", "meridian.v1.RecordHoldingsStatementRequest", message, account, acting_for).await
+    }
+
+    /// W9.16: `platform.book.command.record-lifecycle-event` (preview).
+    async fn record_lifecycle_event(
+        &self,
+        request: Request<plugin::RecordLifecycleEventParams>,
+    ) -> Result<Response<plugin::RecordLifecycleEventResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordLifecycleEventRequest = self.as_domain(params)?;
+        if let Some(held0) = message.event.as_ref() {
+            self.known("event.kind", held0.kind, domain::LifecycleEventKind::try_from(held0.kind).is_ok())?;
+            self.known("event.state", held0.state, domain::LifecycleEventState::try_from(held0.state).is_ok())?;
+            self.exact("event.quantity", held0.quantity.as_ref())?;
+            for (i1, held1) in held0.deliveries.iter().enumerate() {
+                self.exact(&format!("event.deliveries[{i1}].quantity"), held1.quantity.as_ref())?;
+                self.exact_money(&format!("event.deliveries[{i1}].price"), held1.price.as_ref())?;
+            }
+            self.exact_money("event.cash", held0.cash.as_ref())?;
+            self.exact_money("event.settlement_price", held0.settlement_price.as_ref())?;
+            self.exact_money("event.proposal_basis", held0.proposal_basis.as_ref())?;
+            self.known("event.redemption_kind", held0.redemption_kind, domain::RedemptionEventKind::try_from(held0.redemption_kind).is_ok())?;
+            self.exact("event.redemption_price", held0.redemption_price.as_ref())?;
+            self.exact("event.factor", held0.factor.as_ref())?;
+            self.exact("event.prior_factor", held0.prior_factor.as_ref())?;
+            self.exact("event.face_change", held0.face_change.as_ref())?;
+            self.exact_money("event.cost_change", held0.cost_change.as_ref())?;
+        }
+        let account = None;
+        self.command_typed("platform.book.command.record-lifecycle-event", "meridian.v1.RecordLifecycleEventRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-liveness` (preview).
+    async fn record_liveness(
+        &self,
+        request: Request<plugin::RecordLivenessParams>,
+    ) -> Result<Response<plugin::RecordLivenessResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordLivenessRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_LIVENESS_REQUEST_LIVENESS_COUNT;
+        if !bound.admits(message.liveness.len()) {
+            let refusal = format!(
+                "liveness holds {} rows; a batch is {} to {}",
+                message.liveness.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for stamped0 in message.liveness.iter_mut() {
+            stamped0.instance = self.instance_id().to_string();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-liveness", "meridian.v1.RecordLivenessRequest", message, account, acting_for).await
+    }
+
+    /// W11.18: `platform.book.command.record-locate` (stable).
+    async fn record_locate(
+        &self,
+        request: Request<plugin::RecordLocateParams>,
+    ) -> Result<Response<plugin::RecordLocateResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordLocateRequest = self.as_domain(params)?;
+        self.exact("quantity_requested", message.quantity_requested.as_ref())?;
+        if let Some(held0) = message.answer.as_ref() {
+            self.exact("answer.quantity_approved", held0.quantity_approved.as_ref())?;
+            self.exact("answer.rate", held0.rate.as_ref())?;
+        }
+        message.account_id = self.venue_mapped_account("meridian.v1.RecordLocateRequest", &message.venue_account_code, &message.account_id).await?;
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.record-locate", "meridian.v1.RecordLocateRequest", message, account, acting_for).await
+    }
+
+    /// W11.19: `platform.book.command.record-locate-use` (stable).
+    async fn record_locate_use(
+        &self,
+        request: Request<plugin::RecordLocateUseParams>,
+    ) -> Result<Response<plugin::RecordLocateUseResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordLocateUseRequest = self.as_domain(params)?;
+        if let Some(held0) = message.r#use.as_ref() {
+            self.known("use.kind", held0.kind, domain::LocateUseKind::try_from(held0.kind).is_ok())?;
+            self.exact("use.quantity", held0.quantity.as_ref())?;
+        }
+        let account = None;
+        self.command_typed("platform.book.command.record-locate-use", "meridian.v1.RecordLocateUseRequest", message, account, acting_for).await
+    }
+
+    /// W9.1: `platform.book.command.record-opening-balance` (stable).
+    async fn record_opening_balance(
+        &self,
+        request: Request<plugin::RecordOpeningBalanceParams>,
+    ) -> Result<Response<plugin::RecordOpeningBalanceResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordOpeningBalanceRequest = self.as_domain(params)?;
+        for (i0, held0) in message.sources.iter().enumerate() {
+            self.known(&format!("sources[{i0}].kind"), held0.kind, domain::OpeningSourceKind::try_from(held0.kind).is_ok())?;
+            self.known(&format!("sources[{i0}].basis"), held0.basis, domain::PositionBasis::try_from(held0.basis).is_ok())?;
+        }
+        for (i0, held0) in message.positions.iter().enumerate() {
+            self.known(&format!("positions[{i0}].side"), held0.side, domain::HoldingSide::try_from(held0.side).is_ok())?;
+            self.exact(&format!("positions[{i0}].trade_date_quantity"), held0.trade_date_quantity.as_ref())?;
+            self.exact(&format!("positions[{i0}].settled_quantity"), held0.settled_quantity.as_ref())?;
+            for (i1, held1) in held0.pending.iter().enumerate() {
+                self.exact(&format!("positions[{i0}].pending[{i1}].quantity"), held1.quantity.as_ref())?;
+            }
+            for (i1, held1) in held0.lots.iter().enumerate() {
+                self.exact(&format!("positions[{i0}].lots[{i1}].quantity"), held1.quantity.as_ref())?;
+                if let Some(held2) = held1.terms.as_ref() {
+                    self.exact_money(&format!("positions[{i0}].lots[{i1}].terms.unit_cost"), held2.unit_cost.as_ref())?;
+                    self.exact_money(&format!("positions[{i0}].lots[{i1}].terms.cost"), held2.cost.as_ref())?;
+                    self.known(&format!("positions[{i0}].lots[{i1}].terms.source"), held2.source, domain::LotSource::try_from(held2.source).is_ok())?;
+                }
+            }
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.record-opening-balance", "meridian.v1.RecordOpeningBalanceRequest", message, account, acting_for).await
+    }
+
+    /// W11.2: `platform.book.command.record-order` (stable).
+    async fn record_order(
+        &self,
+        request: Request<plugin::RecordOrderParams>,
+    ) -> Result<Response<plugin::RecordOrderResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordOrderRequest = self.as_domain(params)?;
+        self.exact("quantity", message.quantity.as_ref())?;
+        self.exact_money("limit_price", message.limit_price.as_ref())?;
+        self.known("side", message.side, domain::Side::try_from(message.side).is_ok())?;
+        self.known("order_type", message.order_type, domain::OrderType::try_from(message.order_type).is_ok())?;
+        self.known("time_in_force", message.time_in_force, domain::TimeInForce::try_from(message.time_in_force).is_ok())?;
+        self.known("origin", message.origin, domain::OrderOrigin::try_from(message.origin).is_ok())?;
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.record-order", "meridian.v1.RecordOrderRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-outcomes` (preview).
+    async fn record_outcomes(
+        &self,
+        request: Request<plugin::RecordOutcomesParams>,
+    ) -> Result<Response<plugin::RecordOutcomesResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordOutcomesRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_OUTCOMES_REQUEST_OUTCOMES_COUNT;
+        if !bound.admits(message.outcomes.len()) {
+            let refusal = format!(
+                "outcomes holds {} rows; a batch is {} to {}",
+                message.outcomes.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.outcomes.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("outcomes[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("outcomes[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("outcomes[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("outcomes[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("outcomes[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("outcomes[{i0}].determination"), held0.determination, domain::OutcomeDetermination::try_from(held0.determination).is_ok())?;
+            self.known(&format!("outcomes[{i0}].stage"), held0.stage, domain::OutcomeStage::try_from(held0.stage).is_ok())?;
+            self.exact_money(&format!("outcomes[{i0}].settlement_value"), held0.settlement_value.as_ref())?;
+        }
+        for stamped0 in message.outcomes.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.outcomes.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.outcomes.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-outcomes", "meridian.v1.RecordOutcomesRequest", message, account, acting_for).await
     }
 
     /// W10.4: `platform.lake.command.record-prices` (preview).
@@ -1416,9 +2012,10 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         for stamped0 in message.prices.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
         }
         for stamped0 in message.prices.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
@@ -1426,76 +2023,549 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         for stamped0 in message.prices.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
         }
         let account = None;
         self.command_typed("platform.lake.command.record-prices", "meridian.v1.RecordPricesRequest", message, account, acting_for).await
     }
 
-    /// W10.4: `platform.lake.command.record-bars` (preview).
-    async fn record_bars(
+    /// W10.12: `platform.lake.command.record-quality-assessments` (preview).
+    async fn record_quality_assessments(
         &self,
-        request: Request<plugin::RecordBarsParams>,
-    ) -> Result<Response<plugin::RecordBarsResult>, Status> {
+        request: Request<plugin::RecordQualityAssessmentsParams>,
+    ) -> Result<Response<plugin::RecordQualityAssessmentsResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::RecordBarsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_BARS_REQUEST_BARS_COUNT;
-        if !bound.admits(message.bars.len()) {
+        let mut message: domain::RecordQualityAssessmentsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_QUALITY_ASSESSMENTS_REQUEST_ASSESSMENTS_COUNT;
+        if !bound.admits(message.assessments.len()) {
             let refusal = format!(
-                "bars holds {} rows; a batch is {} to {}",
-                message.bars.len(),
+                "assessments holds {} rows; a batch is {} to {}",
+                message.assessments.len(),
                 bound.least,
                 bound.most
             );
             self.note_refusal(&refusal);
             return Err(Status::invalid_argument(refusal));
         }
-        for (i0, held0) in message.bars.iter().enumerate() {
+        for (i0, held0) in message.assessments.iter().enumerate() {
+            self.known(&format!("assessments[{i0}].state"), held0.state, domain::QualityState::try_from(held0.state).is_ok())?;
+            for (i1, &value) in held0.reasons.iter().enumerate() {
+                self.known(&format!("assessments[{i0}].reasons[{i1}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+            }
+        }
+        for stamped0 in message.assessments.iter_mut() {
+            stamped0.assessed_by_instance = self.instance_id().to_string();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-quality-assessments", "meridian.v1.RecordQualityAssessmentsRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-quotes` (preview).
+    async fn record_quotes(
+        &self,
+        request: Request<plugin::RecordQuotesParams>,
+    ) -> Result<Response<plugin::RecordQuotesResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordQuotesRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_QUOTES_REQUEST_QUOTES_COUNT;
+        if !bound.admits(message.quotes.len()) {
+            let refusal = format!(
+                "quotes holds {} rows; a batch is {} to {}",
+                message.quotes.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.quotes.iter().enumerate() {
             if let Some(held1) = held0.meta.as_ref() {
                 for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("bars[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                    self.known(&format!("quotes[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
                 }
                 for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("bars[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                    self.known(&format!("quotes[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
                 }
                 if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("bars[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                    self.known(&format!("quotes[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
                 }
-                self.known(&format!("bars[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                self.known(&format!("quotes[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
                 for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("bars[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                    self.known(&format!("quotes[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
                 }
             }
-            self.exact_money(&format!("bars[{i0}].open"), held0.open.as_ref())?;
-            self.exact_money(&format!("bars[{i0}].high"), held0.high.as_ref())?;
-            self.exact_money(&format!("bars[{i0}].low"), held0.low.as_ref())?;
-            self.exact_money(&format!("bars[{i0}].close"), held0.close.as_ref())?;
-            self.exact(&format!("bars[{i0}].volume"), held0.volume.as_ref())?;
-            self.exact_money(&format!("bars[{i0}].vwap"), held0.vwap.as_ref())?;
+            self.exact_money(&format!("quotes[{i0}].bid"), held0.bid.as_ref())?;
+            self.exact_money(&format!("quotes[{i0}].ask"), held0.ask.as_ref())?;
+            self.exact(&format!("quotes[{i0}].bid_quantity"), held0.bid_quantity.as_ref())?;
+            self.exact(&format!("quotes[{i0}].ask_quantity"), held0.ask_quantity.as_ref())?;
+            for (i1, &value) in held0.characteristics.iter().enumerate() {
+                self.known(&format!("quotes[{i0}].characteristics[{i1}]"), value, domain::QuoteCharacteristic::try_from(value).is_ok())?;
+            }
+            self.known(&format!("quotes[{i0}].basis"), held0.basis, domain::PriceBasis::try_from(held0.basis).is_ok())?;
+            if let Some(held1) = held0.bid_yield.as_ref() {
+                if let Some(held2) = held1.value.as_ref() {
+                    self.exact(&format!("quotes[{i0}].bid_yield.value.value"), held2.value.as_ref())?;
+                    self.known(&format!("quotes[{i0}].bid_yield.value.unit"), held2.unit, domain::ValueUnit::try_from(held2.unit).is_ok())?;
+                }
+                if let Some(held2) = held1.convention.as_ref() {
+                    self.known(&format!("quotes[{i0}].bid_yield.convention.day_count"), held2.day_count, domain::DayCount::try_from(held2.day_count).is_ok())?;
+                    self.known(&format!("quotes[{i0}].bid_yield.convention.compounding"), held2.compounding, domain::Compounding::try_from(held2.compounding).is_ok())?;
+                }
+                self.known(&format!("quotes[{i0}].bid_yield.kind"), held1.kind, domain::YieldKind::try_from(held1.kind).is_ok())?;
+            }
+            self.exact(&format!("quotes[{i0}].bid_spread_bps"), held0.bid_spread_bps.as_ref())?;
+            if let Some(held1) = held0.ask_yield.as_ref() {
+                if let Some(held2) = held1.value.as_ref() {
+                    self.exact(&format!("quotes[{i0}].ask_yield.value.value"), held2.value.as_ref())?;
+                    self.known(&format!("quotes[{i0}].ask_yield.value.unit"), held2.unit, domain::ValueUnit::try_from(held2.unit).is_ok())?;
+                }
+                if let Some(held2) = held1.convention.as_ref() {
+                    self.known(&format!("quotes[{i0}].ask_yield.convention.day_count"), held2.day_count, domain::DayCount::try_from(held2.day_count).is_ok())?;
+                    self.known(&format!("quotes[{i0}].ask_yield.convention.compounding"), held2.compounding, domain::Compounding::try_from(held2.compounding).is_ok())?;
+                }
+                self.known(&format!("quotes[{i0}].ask_yield.kind"), held1.kind, domain::YieldKind::try_from(held1.kind).is_ok())?;
+            }
+            self.exact(&format!("quotes[{i0}].ask_spread_bps"), held0.ask_spread_bps.as_ref())?;
         }
-        for stamped0 in message.bars.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.bars.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.bars.iter_mut() {
+        for stamped0 in message.quotes.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             for stamped2 in stamped1.series_key.iter_mut() {
                 stamped2.valid_from_ns = Default::default();
                 stamped2.valid_until_ns = Default::default();
             }
         }
+        for stamped0 in message.quotes.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.quotes.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
         let account = None;
-        self.command_typed("platform.lake.command.record-bars", "meridian.v1.RecordBarsRequest", message, account, acting_for).await
+        self.command_typed("platform.lake.command.record-quotes", "meridian.v1.RecordQuotesRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-rates` (preview).
+    async fn record_rates(
+        &self,
+        request: Request<plugin::RecordRatesParams>,
+    ) -> Result<Response<plugin::RecordRatesResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordRatesRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_RATES_REQUEST_RATES_COUNT;
+        if !bound.admits(message.rates.len()) {
+            let refusal = format!(
+                "rates holds {} rows; a batch is {} to {}",
+                message.rates.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.rates.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("rates[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("rates[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("rates[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("rates[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("rates[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("rates[{i0}].kind"), held0.kind, domain::RateKind::try_from(held0.kind).is_ok())?;
+            if let Some(held1) = held0.value.as_ref() {
+                self.exact(&format!("rates[{i0}].value.value"), held1.value.as_ref())?;
+                self.known(&format!("rates[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+            if let Some(held1) = held0.convention.as_ref() {
+                self.known(&format!("rates[{i0}].convention.day_count"), held1.day_count, domain::DayCount::try_from(held1.day_count).is_ok())?;
+                self.known(&format!("rates[{i0}].convention.compounding"), held1.compounding, domain::Compounding::try_from(held1.compounding).is_ok())?;
+            }
+            if let Some(held1) = held0.tenor.as_ref() {
+                self.known(&format!("rates[{i0}].tenor.unit"), held1.unit, domain::TenorUnit::try_from(held1.unit).is_ok())?;
+            }
+            self.exact_money(&format!("rates[{i0}].volume"), held0.volume.as_ref())?;
+            for (i1, held1) in held0.percentiles.iter().enumerate() {
+                self.exact(&format!("rates[{i0}].percentiles[{i1}].value"), held1.value.as_ref())?;
+            }
+        }
+        for stamped0 in message.rates.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.rates.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.rates.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-rates", "meridian.v1.RecordRatesRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-rating-actions` (preview).
+    async fn record_rating_actions(
+        &self,
+        request: Request<plugin::RecordRatingActionsParams>,
+    ) -> Result<Response<plugin::RecordRatingActionsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordRatingActionsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_RATING_ACTIONS_REQUEST_ACTIONS_COUNT;
+        if !bound.admits(message.actions.len()) {
+            let refusal = format!(
+                "actions holds {} rows; a batch is {} to {}",
+                message.actions.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.actions.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("actions[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("actions[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("actions[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("actions[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("actions[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("actions[{i0}].action"), held0.action, domain::RatingActionKind::try_from(held0.action).is_ok())?;
+        }
+        for stamped0 in message.actions.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.actions.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.actions.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-rating-actions", "meridian.v1.RecordRatingActionsRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-reported-facts` (preview).
+    async fn record_reported_facts(
+        &self,
+        request: Request<plugin::RecordReportedFactsParams>,
+    ) -> Result<Response<plugin::RecordReportedFactsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordReportedFactsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_REPORTED_FACTS_REQUEST_FACTS_COUNT;
+        if !bound.admits(message.facts.len()) {
+            let refusal = format!(
+                "facts holds {} rows; a batch is {} to {}",
+                message.facts.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.facts.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("facts[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("facts[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("facts[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("facts[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("facts[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.exact_money(&format!("facts[{i0}].amount"), held0.amount.as_ref())?;
+            if let Some(held1) = held0.value.as_ref() {
+                self.exact(&format!("facts[{i0}].value.value"), held1.value.as_ref())?;
+                self.known(&format!("facts[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+        }
+        for stamped0 in message.facts.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.facts.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.facts.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-reported-facts", "meridian.v1.RecordReportedFactsRequest", message, account, acting_for).await
+    }
+
+    /// W12.8: `platform.lake.command.record-scenarios` (preview).
+    async fn record_scenarios(
+        &self,
+        request: Request<plugin::RecordScenariosParams>,
+    ) -> Result<Response<plugin::RecordScenariosResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordScenariosRequest = self.as_domain(params)?;
+        for (i0, held0) in message.scenarios.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("scenarios[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("scenarios[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("scenarios[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("scenarios[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("scenarios[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            if let Some(held1) = held0.scenario.as_ref() {
+                for (i2, held2) in held1.shocks.iter().enumerate() {
+                    self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].object"), held2.object, domain::ShockObject::try_from(held2.object).is_ok())?;
+                    self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].form"), held2.form, domain::ShockForm::try_from(held2.form).is_ok())?;
+                    self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].unit"), held2.unit, domain::ShockUnit::try_from(held2.unit).is_ok())?;
+                    self.exact(&format!("scenarios[{i0}].scenario.shocks[{i2}].value"), held2.value.as_ref())?;
+                    for (i3, held3) in held2.buckets.iter().enumerate() {
+                        if let Some(held4) = held3.tenor.as_ref() {
+                            self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].buckets[{i3}].tenor.unit"), held4.unit, domain::TenorUnit::try_from(held4.unit).is_ok())?;
+                        }
+                        self.exact(&format!("scenarios[{i0}].scenario.shocks[{i2}].buckets[{i3}].value"), held3.value.as_ref())?;
+                    }
+                }
+            }
+            if let Some(held1) = held0.scenario_set.as_ref() {
+                for (i2, held2) in held1.axes.iter().enumerate() {
+                    for (i3, held3) in held2.steps.iter().enumerate() {
+                        for (i4, held4) in held3.shocks.iter().enumerate() {
+                            self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].object"), held4.object, domain::ShockObject::try_from(held4.object).is_ok())?;
+                            self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].form"), held4.form, domain::ShockForm::try_from(held4.form).is_ok())?;
+                            self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].unit"), held4.unit, domain::ShockUnit::try_from(held4.unit).is_ok())?;
+                            self.exact(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].value"), held4.value.as_ref())?;
+                            for (i5, held5) in held4.buckets.iter().enumerate() {
+                                if let Some(held6) = held5.tenor.as_ref() {
+                                    self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].buckets[{i5}].tenor.unit"), held6.unit, domain::TenorUnit::try_from(held6.unit).is_ok())?;
+                                }
+                                self.exact(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].buckets[{i5}].value"), held5.value.as_ref())?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for stamped0 in message.scenarios.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.scenarios.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.scenarios.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-scenarios", "meridian.v1.RecordScenariosRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-series` (preview).
+    async fn record_series(
+        &self,
+        request: Request<plugin::RecordSeriesParams>,
+    ) -> Result<Response<plugin::RecordSeriesResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordSeriesRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_SERIES_REQUEST_SERIES_COUNT;
+        if !bound.admits(message.series.len()) {
+            let refusal = format!(
+                "series holds {} rows; a batch is {} to {}",
+                message.series.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.series.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("series[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("series[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("series[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("series[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("series[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            for (i1, held1) in held0.fields.iter().enumerate() {
+                if let Some(held2) = held1.provenance.as_ref() {
+                    self.known(&format!("series[{i0}].fields[{i1}].provenance.kind"), held2.kind, meridian_pb::v1::ProvenanceKind::try_from(held2.kind).is_ok())?;
+                    if let Some(held3) = held2.date_basis.as_ref() {
+                        if let Some(held4) = held3.rule.as_ref() {
+                            self.known(&format!("series[{i0}].fields[{i1}].provenance.date_basis.rule.kind"), held4.kind, meridian_pb::v1::DateRuleKind::try_from(held4.kind).is_ok())?;
+                        }
+                    }
+                }
+            }
+        }
+        for stamped0 in message.series.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.series.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.series.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-series", "meridian.v1.RecordSeriesRequest", message, account, acting_for).await
+    }
+
+    /// W11.33: `platform.book.command.record-sleeve-cross` (preview).
+    async fn record_sleeve_cross(
+        &self,
+        request: Request<plugin::RecordSleeveCrossParams>,
+    ) -> Result<Response<plugin::RecordSleeveCrossResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordSleeveCrossRequest = self.as_domain(params)?;
+        if let Some(held0) = message.sleeve_cross.as_ref() {
+            self.exact("sleeve_cross.quantity", held0.quantity.as_ref())?;
+            self.exact_money("sleeve_cross.cross_price", held0.cross_price.as_ref())?;
+        }
+        let account = None;
+        self.command_typed("platform.book.command.record-sleeve-cross", "meridian.v1.RecordSleeveCrossRequest", message, account, acting_for).await
+    }
+
+    /// W10.4: `platform.lake.command.record-statistics` (preview).
+    async fn record_statistics(
+        &self,
+        request: Request<plugin::RecordStatisticsParams>,
+    ) -> Result<Response<plugin::RecordStatisticsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordStatisticsRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::RECORD_STATISTICS_REQUEST_STATISTICS_COUNT;
+        if !bound.admits(message.statistics.len()) {
+            let refusal = format!(
+                "statistics holds {} rows; a batch is {} to {}",
+                message.statistics.len(),
+                bound.least,
+                bound.most
+            );
+            self.note_refusal(&refusal);
+            return Err(Status::invalid_argument(refusal));
+        }
+        for (i0, held0) in message.statistics.iter().enumerate() {
+            if let Some(held1) = held0.meta.as_ref() {
+                for (i2, held2) in held1.subjects.iter().enumerate() {
+                    self.known(&format!("statistics[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
+                }
+                for (i2, held2) in held1.source_times.iter().enumerate() {
+                    self.known(&format!("statistics[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
+                }
+                if let Some(held2) = held1.closed_day.as_ref() {
+                    self.known(&format!("statistics[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
+                }
+                self.known(&format!("statistics[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
+                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
+                    self.known(&format!("statistics[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+                }
+            }
+            self.known(&format!("statistics[{i0}].kind"), held0.kind, domain::StatisticKind::try_from(held0.kind).is_ok())?;
+            if let Some(held1) = held0.value.as_ref() {
+                self.exact(&format!("statistics[{i0}].value.value"), held1.value.as_ref())?;
+                self.known(&format!("statistics[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+        }
+        for stamped0 in message.statistics.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
+        }
+        for stamped0 in message.statistics.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            stamped1.sent_at_ns = Default::default();
+        }
+        for stamped0 in message.statistics.iter_mut() {
+            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.lake.command.record-statistics", "meridian.v1.RecordStatisticsRequest", message, account, acting_for).await
     }
 
     /// W10.4: `platform.lake.command.record-trades` (preview).
@@ -1575,9 +2645,10 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         for stamped0 in message.trades.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
+            for stamped2 in stamped1.series_key.iter_mut() {
+                stamped2.valid_from_ns = Default::default();
+                stamped2.valid_until_ns = Default::default();
+            }
         }
         for stamped0 in message.trades.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
@@ -1585,264 +2656,492 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         for stamped0 in message.trades.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
+            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
+            stamped2.instance = self.instance_id().to_string();
+            stamped2.plugin_version = Default::default();
         }
         let account = None;
         self.command_typed("platform.lake.command.record-trades", "meridian.v1.RecordTradesRequest", message, account, acting_for).await
     }
 
-    /// W10.4: `platform.lake.command.record-quotes` (preview).
-    async fn record_quotes(
+    /// W9.18: `platform.book.command.release-lifecycle-event` (preview).
+    async fn release_lifecycle_event(
         &self,
-        request: Request<plugin::RecordQuotesParams>,
-    ) -> Result<Response<plugin::RecordQuotesResult>, Status> {
+        request: Request<plugin::ReleaseLifecycleEventParams>,
+    ) -> Result<Response<plugin::ReleaseLifecycleEventResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::RecordQuotesRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_QUOTES_REQUEST_QUOTES_COUNT;
-        if !bound.admits(message.quotes.len()) {
+        let message: domain::ReleaseLifecycleEventRequest = self.as_domain(params)?;
+        let account = None;
+        self.command_typed("platform.book.command.release-lifecycle-event", "meridian.v1.ReleaseLifecycleEventRequest", message, account, acting_for).await
+    }
+
+    /// W11.6: `platform.book.command.release-order` (stable).
+    async fn release_order(
+        &self,
+        request: Request<plugin::ReleaseOrderParams>,
+    ) -> Result<Response<plugin::ReleaseOrderResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ReleaseOrderRequest = self.as_domain(params)?;
+        let account = None;
+        self.command_typed("platform.book.command.release-order", "meridian.v1.ReleaseOrderRequest", message, account, acting_for).await
+    }
+
+    /// W11.12: `platform.book.command.report-charge` (stable).
+    async fn report_charge(
+        &self,
+        request: Request<plugin::ReportChargeParams>,
+    ) -> Result<Response<plugin::ReportChargeResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ReportChargeRequest = self.as_domain(params)?;
+        if let Some(held0) = message.fee.as_ref() {
+            self.known("fee.kind", held0.kind, domain::FeeKind::try_from(held0.kind).is_ok())?;
+            self.exact_money("fee.amount", held0.amount.as_ref())?;
+        }
+        let account = None;
+        self.command_typed("platform.book.command.report-charge", "meridian.v1.ReportChargeRequest", message, account, acting_for).await
+    }
+
+    /// W3.29: `platform.reference.command.report-event-group` (preview).
+    async fn report_event_group(
+        &self,
+        request: Request<plugin::ReportEventGroupParams>,
+    ) -> Result<Response<plugin::ReportEventGroupResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::ReportEventGroupRequest = self.as_domain(params)?;
+        for (i0, held0) in message.member_bounds.iter().enumerate() {
+            if let Some(held1) = held0.floor.as_ref() {
+                self.exact(&format!("member_bounds[{i0}].floor.value"), held1.value.as_ref())?;
+            }
+            if let Some(held1) = held0.cap.as_ref() {
+                self.exact(&format!("member_bounds[{i0}].cap.value"), held1.value.as_ref())?;
+            }
+        }
+        self.known("mutually_exclusive", message.mutually_exclusive, domain::EventGroupFlag::try_from(message.mutually_exclusive).is_ok())?;
+        self.known("exhaustive", message.exhaustive, domain::EventGroupFlag::try_from(message.exhaustive).is_ok())?;
+        message.publisher_instance_id = self.instance_id().to_string();
+        let account = None;
+        self.command_typed("platform.reference.command.report-event-group", "meridian.v1.ReportEventGroupRequest", message, account, acting_for).await
+    }
+
+    /// W11.11: `platform.book.command.report-execution` (stable).
+    async fn report_execution(
+        &self,
+        request: Request<plugin::ReportExecutionParams>,
+    ) -> Result<Response<plugin::ReportExecutionResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::ReportExecutionRequest = self.as_domain(params)?;
+        self.exact("quantity", message.quantity.as_ref())?;
+        self.exact_money("price", message.price.as_ref())?;
+        if let Some(held0) = message.finality.as_ref() {
+            self.known("finality.level", held0.level, domain::FinalityLevel::try_from(held0.level).is_ok())?;
+        }
+        if let Some(held0) = message.settlement_date_basis.as_ref() {
+            if let Some(held1) = held0.rule.as_ref() {
+                self.known("settlement_date_basis.rule.kind", held1.kind, meridian_pb::v1::DateRuleKind::try_from(held1.kind).is_ok())?;
+            }
+        }
+        for (i0, held0) in message.fees.iter().enumerate() {
+            self.known(&format!("fees[{i0}].kind"), held0.kind, domain::FeeKind::try_from(held0.kind).is_ok())?;
+            self.exact_money(&format!("fees[{i0}].amount"), held0.amount.as_ref())?;
+        }
+        if let Some(held0) = message.counterparty.as_ref() {
+            self.known("counterparty.party_role", held0.party_role, domain::PartyRole::try_from(held0.party_role).is_ok())?;
+        }
+        if let Some(held0) = message.r#yield.as_ref() {
+            if let Some(held1) = held0.value.as_ref() {
+                self.exact("yield.value.value", held1.value.as_ref())?;
+                self.known("yield.value.unit", held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
+            }
+            if let Some(held1) = held0.convention.as_ref() {
+                self.known("yield.convention.day_count", held1.day_count, domain::DayCount::try_from(held1.day_count).is_ok())?;
+                self.known("yield.convention.compounding", held1.compounding, domain::Compounding::try_from(held1.compounding).is_ok())?;
+            }
+            self.known("yield.kind", held0.kind, domain::YieldKind::try_from(held0.kind).is_ok())?;
+        }
+        self.exact("factor_used", message.factor_used.as_ref())?;
+        for (i0, held0) in message.parties.iter().enumerate() {
+            self.known(&format!("parties[{i0}].party_role"), held0.party_role, domain::PartyRole::try_from(held0.party_role).is_ok())?;
+        }
+        self.known("kind", message.kind, domain::ExecutionKind::try_from(message.kind).is_ok())?;
+        self.known("source", message.source, domain::ExecutionSource::try_from(message.source).is_ok())?;
+        self.known("liquidity_indicator", message.liquidity_indicator, domain::LiquidityIndicator::try_from(message.liquidity_indicator).is_ok())?;
+        self.known("side", message.side, domain::Side::try_from(message.side).is_ok())?;
+        self.known("cross_rate_source", message.cross_rate_source, domain::CrossRateSource::try_from(message.cross_rate_source).is_ok())?;
+        self.known("multi_leg_reporting_type", message.multi_leg_reporting_type, domain::MultiLegReportingType::try_from(message.multi_leg_reporting_type).is_ok())?;
+        self.known("price_basis", message.price_basis, domain::PriceBasis::try_from(message.price_basis).is_ok())?;
+        self.known("trade_time_precision", message.trade_time_precision, domain::TimePrecision::try_from(message.trade_time_precision).is_ok())?;
+        self.known("contra_party_type", message.contra_party_type, domain::ContraPartyType::try_from(message.contra_party_type).is_ok())?;
+        self.known("capacity", message.capacity, domain::Capacity::try_from(message.capacity).is_ok())?;
+        self.known("treasury_trade_modifier", message.treasury_trade_modifier, domain::TreasuryTradeModifier::try_from(message.treasury_trade_modifier).is_ok())?;
+        message.account_id = self.venue_mapped_account("meridian.v1.ReportExecutionRequest", &message.venue_account_code, &message.account_id).await?;
+        let stamped0 = message.counterparty.get_or_insert_with(Default::default);
+        for stamped1 in stamped0.identifiers.iter_mut() {
+            stamped1.valid_from_ns = Default::default();
+            stamped1.valid_until_ns = Default::default();
+        }
+        for stamped0 in message.parties.iter_mut() {
+            for stamped1 in stamped0.identifiers.iter_mut() {
+                stamped1.valid_from_ns = Default::default();
+                stamped1.valid_until_ns = Default::default();
+            }
+        }
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.report-execution", "meridian.v1.ReportExecutionRequest", message, account, acting_for).await
+    }
+
+    /// W2.8: `platform.custody.{instance}.event.external-accounts` (stable).
+    async fn report_external_accounts(
+        &self,
+        request: Request<plugin::ReportExternalAccountsParams>,
+    ) -> Result<Response<plugin::Published>, Status> {
+        let message: domain::ExternalAccountsEvent = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.accounts.iter().enumerate() {
+            self.known(&format!("accounts[{i0}].account_kind"), held0.account_kind, domain::AccountKind::try_from(held0.account_kind).is_ok())?;
+        }
+        self.publish_typed("platform.custody.{instance}.event.external-accounts", "meridian.v1.ExternalAccountsEvent", message).await
+    }
+
+    /// W11.32: `platform.book.command.report-give-up` (preview).
+    async fn report_give_up(
+        &self,
+        request: Request<plugin::ReportGiveUpParams>,
+    ) -> Result<Response<plugin::ReportGiveUpResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ReportGiveUpRequest = self.as_domain(params)?;
+        self.known("answer", message.answer, domain::GiveUpAnswer::try_from(message.answer).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.report-give-up", "meridian.v1.ReportGiveUpRequest", message, account, acting_for).await
+    }
+
+    /// W4.16: `platform.deployment.command.report-latency` (preview).
+    async fn report_latency(
+        &self,
+        request: Request<plugin::ReportLatencyParams>,
+    ) -> Result<Response<plugin::ReportLatencyResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::ReportLatencyRequest = self.as_domain(params)?;
+        let bound = meridian_pb::bounds::REPORT_LATENCY_REQUEST_SNAPSHOTS_COUNT;
+        if !bound.admits(message.snapshots.len()) {
             let refusal = format!(
-                "quotes holds {} rows; a batch is {} to {}",
-                message.quotes.len(),
+                "snapshots holds {} rows; a batch is {} to {}",
+                message.snapshots.len(),
                 bound.least,
                 bound.most
             );
             self.note_refusal(&refusal);
             return Err(Status::invalid_argument(refusal));
         }
-        for (i0, held0) in message.quotes.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("quotes[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("quotes[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("quotes[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("quotes[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("quotes[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.exact_money(&format!("quotes[{i0}].bid"), held0.bid.as_ref())?;
-            self.exact_money(&format!("quotes[{i0}].ask"), held0.ask.as_ref())?;
-            self.exact(&format!("quotes[{i0}].bid_quantity"), held0.bid_quantity.as_ref())?;
-            self.exact(&format!("quotes[{i0}].ask_quantity"), held0.ask_quantity.as_ref())?;
-            for (i1, &value) in held0.characteristics.iter().enumerate() {
-                self.known(&format!("quotes[{i0}].characteristics[{i1}]"), value, domain::QuoteCharacteristic::try_from(value).is_ok())?;
-            }
-            self.known(&format!("quotes[{i0}].basis"), held0.basis, domain::PriceBasis::try_from(held0.basis).is_ok())?;
-            if let Some(held1) = held0.bid_yield.as_ref() {
-                if let Some(held2) = held1.value.as_ref() {
-                    self.exact(&format!("quotes[{i0}].bid_yield.value.value"), held2.value.as_ref())?;
-                    self.known(&format!("quotes[{i0}].bid_yield.value.unit"), held2.unit, domain::ValueUnit::try_from(held2.unit).is_ok())?;
-                }
-                if let Some(held2) = held1.convention.as_ref() {
-                    self.known(&format!("quotes[{i0}].bid_yield.convention.day_count"), held2.day_count, domain::DayCount::try_from(held2.day_count).is_ok())?;
-                    self.known(&format!("quotes[{i0}].bid_yield.convention.compounding"), held2.compounding, domain::Compounding::try_from(held2.compounding).is_ok())?;
-                }
-                self.known(&format!("quotes[{i0}].bid_yield.kind"), held1.kind, domain::YieldKind::try_from(held1.kind).is_ok())?;
-            }
-            self.exact(&format!("quotes[{i0}].bid_spread_bps"), held0.bid_spread_bps.as_ref())?;
-            if let Some(held1) = held0.ask_yield.as_ref() {
-                if let Some(held2) = held1.value.as_ref() {
-                    self.exact(&format!("quotes[{i0}].ask_yield.value.value"), held2.value.as_ref())?;
-                    self.known(&format!("quotes[{i0}].ask_yield.value.unit"), held2.unit, domain::ValueUnit::try_from(held2.unit).is_ok())?;
-                }
-                if let Some(held2) = held1.convention.as_ref() {
-                    self.known(&format!("quotes[{i0}].ask_yield.convention.day_count"), held2.day_count, domain::DayCount::try_from(held2.day_count).is_ok())?;
-                    self.known(&format!("quotes[{i0}].ask_yield.convention.compounding"), held2.compounding, domain::Compounding::try_from(held2.compounding).is_ok())?;
-                }
-                self.known(&format!("quotes[{i0}].ask_yield.kind"), held1.kind, domain::YieldKind::try_from(held1.kind).is_ok())?;
-            }
-            self.exact(&format!("quotes[{i0}].ask_spread_bps"), held0.ask_spread_bps.as_ref())?;
+        for (i0, held0) in message.snapshots.iter().enumerate() {
+            self.known(&format!("snapshots[{i0}].hop"), held0.hop, domain::AgeHop::try_from(held0.hop).is_ok())?;
+            self.known(&format!("snapshots[{i0}].metric"), held0.metric, domain::LatencyMetric::try_from(held0.metric).is_ok())?;
         }
-        for stamped0 in message.quotes.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.quotes.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.quotes.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
+        for stamped0 in message.snapshots.iter_mut() {
+            stamped0.instance_id = self.instance_id().to_string();
         }
         let account = None;
-        self.command_typed("platform.lake.command.record-quotes", "meridian.v1.RecordQuotesRequest", message, account, acting_for).await
+        self.command_typed("platform.deployment.command.report-latency", "meridian.v1.ReportLatencyRequest", message, account, acting_for).await
     }
 
-    /// W10.4: `platform.lake.command.record-outcomes` (preview).
-    async fn record_outcomes(
+    /// W3.2: `platform.reference.event.instrument-missing` (stable).
+    async fn report_missing_instrument(
         &self,
-        request: Request<plugin::RecordOutcomesParams>,
-    ) -> Result<Response<plugin::RecordOutcomesResult>, Status> {
+        request: Request<plugin::ReportMissingInstrumentParams>,
+    ) -> Result<Response<plugin::Published>, Status> {
+        let mut message: domain::MissingInstrumentDetectedEvent = self.as_domain(request.into_inner())?;
+        self.known("asset_class", message.asset_class, domain::AssetClass::try_from(message.asset_class).is_ok())?;
+        self.known("reason", message.reason, domain::MissReason::try_from(message.reason).is_ok())?;
+        message.publisher_instance_id = self.instance_id().to_string();
+        for stamped0 in message.identifiers.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        self.publish_typed("platform.reference.event.instrument-missing", "meridian.v1.MissingInstrumentDetectedEvent", message).await
+    }
+
+    /// W3.15: `platform.reference.event.venue-missing` (preview).
+    async fn report_missing_venue(
+        &self,
+        request: Request<plugin::ReportMissingVenueParams>,
+    ) -> Result<Response<plugin::Published>, Status> {
+        let mut message: domain::MissingVenueDetectedEvent = self.as_domain(request.into_inner())?;
+        self.known("reason", message.reason, domain::MissReason::try_from(message.reason).is_ok())?;
+        message.publisher_instance_id = self.instance_id().to_string();
+        for stamped0 in message.identifiers.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
+        }
+        self.publish_typed("platform.reference.event.venue-missing", "meridian.v1.MissingVenueDetectedEvent", message).await
+    }
+
+    /// W11.10: `platform.book.command.report-placement` (stable).
+    async fn report_placement(
+        &self,
+        request: Request<plugin::ReportPlacementParams>,
+    ) -> Result<Response<plugin::ReportPlacementResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::RecordOutcomesRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_OUTCOMES_REQUEST_OUTCOMES_COUNT;
-        if !bound.admits(message.outcomes.len()) {
-            let refusal = format!(
-                "outcomes holds {} rows; a batch is {} to {}",
-                message.outcomes.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
+        let message: domain::ReportPlacementRequest = self.as_domain(params)?;
+        self.exact("quantity", message.quantity.as_ref())?;
+        self.exact_money("limit_price", message.limit_price.as_ref())?;
+        self.known("event", message.event, domain::PlacementEvent::try_from(message.event).is_ok())?;
+        self.known("routed_precision", message.routed_precision, domain::TimePrecision::try_from(message.routed_precision).is_ok())?;
+        self.known("rejection_reason", message.rejection_reason, domain::RejectionReason::try_from(message.rejection_reason).is_ok())?;
+        self.known("unknown_reason", message.unknown_reason, domain::UnknownReason::try_from(message.unknown_reason).is_ok())?;
+        self.known("restatement_reason", message.restatement_reason, domain::RestatementReason::try_from(message.restatement_reason).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.report-placement", "meridian.v1.ReportPlacementRequest", message, account, acting_for).await
+    }
+
+    /// W11.40: `platform.book.command.report-placement-quote` (preview).
+    async fn report_placement_quote(
+        &self,
+        request: Request<plugin::ReportPlacementQuoteParams>,
+    ) -> Result<Response<plugin::ReportPlacementQuoteResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ReportPlacementQuoteRequest = self.as_domain(params)?;
+        self.exact_money("price", message.price.as_ref())?;
+        self.exact("quantity", message.quantity.as_ref())?;
+        self.known("side", message.side, domain::Side::try_from(message.side).is_ok())?;
+        self.known("outcome", message.outcome, domain::PlacementQuoteOutcome::try_from(message.outcome).is_ok())?;
+        let account = None;
+        self.command_typed("platform.book.command.report-placement-quote", "meridian.v1.ReportPlacementQuoteRequest", message, account, acting_for).await
+    }
+
+    /// W2.1: `platform.custody.{instance}.event.sync-status` (stable).
+    async fn report_sync_status(
+        &self,
+        request: Request<plugin::ReportSyncStatusParams>,
+    ) -> Result<Response<plugin::Published>, Status> {
+        let mut message: domain::SyncStatusEvent = self.as_domain(request.into_inner())?;
+        self.known("state", message.state, domain::SyncState::try_from(message.state).is_ok())?;
+        message.account_id = self.linked_account_if_any(&message.external_account_id).await?;
+        self.publish_typed("platform.custody.{instance}.event.sync-status", "meridian.v1.SyncStatusEvent", message).await
+    }
+
+    /// W11.25: `platform.book.command.report-value-date-roll` (preview).
+    async fn report_value_date_roll(
+        &self,
+        request: Request<plugin::ReportValueDateRollParams>,
+    ) -> Result<Response<plugin::ReportValueDateRollResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::ReportValueDateRollRequest = self.as_domain(params)?;
+        if let Some(held0) = message.value_date_basis.as_ref() {
+            if let Some(held1) = held0.rule.as_ref() {
+                self.known("value_date_basis.rule.kind", held1.kind, meridian_pb::v1::DateRuleKind::try_from(held1.kind).is_ok())?;
+            }
         }
-        for (i0, held0) in message.outcomes.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("outcomes[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("outcomes[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("outcomes[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("outcomes[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("outcomes[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
+        message.account_id = self.venue_mapped_account("meridian.v1.ReportValueDateRollRequest", &message.venue_account_code, &message.account_id).await?;
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.report-value-date-roll", "meridian.v1.ReportValueDateRollRequest", message, account, acting_for).await
+    }
+
+    /// W11.20: `platform.config.event.venue-catalogue` (stable).
+    async fn report_venue_catalogue(
+        &self,
+        request: Request<plugin::ReportVenueCatalogueParams>,
+    ) -> Result<Response<plugin::Published>, Status> {
+        let mut message: domain::VenueCatalogueEvent = self.as_domain(request.into_inner())?;
+        if let Some(held0) = message.catalogue.as_ref() {
+            for (i1, held1) in held0.order_types.iter().enumerate() {
+                self.known(&format!("catalogue.order_types[{i1}].order_type"), held1.order_type, domain::OrderType::try_from(held1.order_type).is_ok())?;
+                for (i2, &value) in held1.times_in_force.iter().enumerate() {
+                    self.known(&format!("catalogue.order_types[{i1}].times_in_force[{i2}]"), value, domain::TimeInForce::try_from(value).is_ok())?;
                 }
             }
-            self.known(&format!("outcomes[{i0}].determination"), held0.determination, domain::OutcomeDetermination::try_from(held0.determination).is_ok())?;
-            self.known(&format!("outcomes[{i0}].stage"), held0.stage, domain::OutcomeStage::try_from(held0.stage).is_ok())?;
-            self.exact_money(&format!("outcomes[{i0}].settlement_value"), held0.settlement_value.as_ref())?;
+            for (i1, held1) in held0.strategies.iter().enumerate() {
+                self.known(&format!("catalogue.strategies[{i1}].kind"), held1.kind, domain::StrategyKind::try_from(held1.kind).is_ok())?;
+                for (i2, held2) in held1.parameters.iter().enumerate() {
+                    self.known(&format!("catalogue.strategies[{i1}].parameters[{i2}].type"), held2.r#type, domain::StrategyParameterType::try_from(held2.r#type).is_ok())?;
+                }
+            }
+            for (i1, held1) in held0.eligibility.iter().enumerate() {
+                self.known(&format!("catalogue.eligibility[{i1}].borrow_status"), held1.borrow_status, domain::BorrowStatus::try_from(held1.borrow_status).is_ok())?;
+            }
+            self.known("catalogue.execution_acknowledgement", held0.execution_acknowledgement, domain::ExecutionAcknowledgement::try_from(held0.execution_acknowledgement).is_ok())?;
+            for (i1, &value) in held0.placement_types.iter().enumerate() {
+                self.known(&format!("catalogue.placement_types[{i1}]"), value, domain::PlacementType::try_from(value).is_ok())?;
+            }
         }
-        for stamped0 in message.outcomes.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.outcomes.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.outcomes.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
+        message.publisher_instance_id = self.instance_id().to_string();
+        self.publish_typed("platform.config.event.venue-catalogue", "meridian.v1.VenueCatalogueEvent", message).await
+    }
+
+    /// W11.3: `platform.book.command.request-order-change` (stable).
+    async fn request_order_change(
+        &self,
+        request: Request<plugin::RequestOrderChangeParams>,
+    ) -> Result<Response<plugin::RequestOrderChangeResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RequestOrderChangeRequest = self.as_domain(params)?;
+        if let Some(held0) = message.change.as_ref() {
+            self.known("change.kind", held0.kind, domain::OrderChangeKind::try_from(held0.kind).is_ok())?;
+            self.exact("change.quantity", held0.quantity.as_ref())?;
+            self.exact_money("change.limit_price", held0.limit_price.as_ref())?;
+            self.known("change.time_in_force", held0.time_in_force, domain::TimeInForce::try_from(held0.time_in_force).is_ok())?;
+            if let Some(held1) = held0.allocation_instruction.as_ref() {
+                for (i2, held2) in held1.lines.iter().enumerate() {
+                    self.exact(&format!("change.allocation_instruction.lines[{i2}].quantity"), held2.quantity.as_ref())?;
+                    self.exact(&format!("change.allocation_instruction.lines[{i2}].weight"), held2.weight.as_ref())?;
+                }
+            }
+            for (i1, &value) in held0.execution_instructions.iter().enumerate() {
+                self.known(&format!("change.execution_instructions[{i1}]"), value, domain::ExecutionInstruction::try_from(value).is_ok())?;
             }
         }
         let account = None;
-        self.command_typed("platform.lake.command.record-outcomes", "meridian.v1.RecordOutcomesRequest", message, account, acting_for).await
+        self.command_typed("platform.book.command.request-order-change", "meridian.v1.RequestOrderChangeRequest", message, account, acting_for).await
     }
 
-    /// W10.6: `platform.lake.query.list-prices` (preview).
-    async fn list_prices(
+    /// W11.9: `platform.book.command.request-placement-change` (stable).
+    async fn request_placement_change(
         &self,
-        request: Request<plugin::ListPricesParams>,
-    ) -> Result<Response<plugin::ListPricesResult>, Status> {
-        let message: domain::ListPricesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::PriceKind::try_from(value).is_ok())?;
+        request: Request<plugin::RequestPlacementChangeParams>,
+    ) -> Result<Response<plugin::RequestPlacementChangeResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RequestPlacementChangeRequest = self.as_domain(params)?;
+        if let Some(held0) = message.change.as_ref() {
+            self.known("change.kind", held0.kind, domain::PlacementChangeKind::try_from(held0.kind).is_ok())?;
+            self.exact("change.quantity", held0.quantity.as_ref())?;
+            self.exact_money("change.limit_price", held0.limit_price.as_ref())?;
+            self.known("change.time_in_force", held0.time_in_force, domain::TimeInForce::try_from(held0.time_in_force).is_ok())?;
         }
         let account = None;
-        self.call_typed("platform.lake.query.list-prices", "meridian.v1.ListPricesRequest", message, account, None).await
+        self.command_typed("platform.book.command.request-placement-change", "meridian.v1.RequestPlacementChangeRequest", message, account, acting_for).await
     }
 
-    /// W10.6: `platform.lake.query.list-bars` (preview).
-    async fn list_bars(
+    /// W3.31: `platform.reference.command.request-series-records` (preview).
+    async fn request_series_records(
         &self,
-        request: Request<plugin::ListBarsParams>,
-    ) -> Result<Response<plugin::ListBarsResult>, Status> {
-        let message: domain::ListBarsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        request: Request<plugin::RequestSeriesRecordsParams>,
+    ) -> Result<Response<plugin::RequestSeriesRecordsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RequestSeriesRecordsRequest = self.as_domain(params)?;
+        for (i0, held0) in message.series.iter().enumerate() {
+            self.known(&format!("series[{i0}].cause"), held0.cause, domain::SeriesRequestCause::try_from(held0.cause).is_ok())?;
+        }
+        for stamped0 in message.series.iter_mut() {
+            for stamped1 in stamped0.series_key.iter_mut() {
+                stamped1.valid_from_ns = Default::default();
+                stamped1.valid_until_ns = Default::default();
+            }
         }
         let account = None;
-        self.call_typed("platform.lake.query.list-bars", "meridian.v1.ListBarsRequest", message, account, None).await
+        self.command_typed("platform.reference.command.request-series-records", "meridian.v1.RequestSeriesRecordsRequest", message, account, acting_for).await
     }
 
-    /// W10.6: `platform.lake.query.list-trades` (preview).
-    async fn list_trades(
+    /// W9.7: `platform.book.command.resolve-break` (stable).
+    async fn resolve_break(
         &self,
-        request: Request<plugin::ListTradesParams>,
-    ) -> Result<Response<plugin::ListTradesResult>, Status> {
-        let mut message: domain::ListTradesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        request: Request<plugin::ResolveBreakParams>,
+    ) -> Result<Response<plugin::ResolveBreakResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ResolveBreakRequest = self.as_domain(params)?;
+        if let Some(domain::resolve_break_request::Resolution::Adjustment(held0)) = message.resolution.as_ref() {
+            for (i1, held1) in held0.lines.iter().enumerate() {
+                self.known(&format!("adjustment.lines[{i1}].side"), held1.side, domain::HoldingSide::try_from(held1.side).is_ok())?;
+                self.known(&format!("adjustment.lines[{i1}].bucket"), held1.bucket, domain::SettlementBucket::try_from(held1.bucket).is_ok())?;
+                self.exact(&format!("adjustment.lines[{i1}].quantity"), held1.quantity.as_ref())?;
+                if let Some(held2) = held1.opens_lot.as_ref() {
+                    self.exact_money(&format!("adjustment.lines[{i1}].opens_lot.unit_cost"), held2.unit_cost.as_ref())?;
+                    self.exact_money(&format!("adjustment.lines[{i1}].opens_lot.cost"), held2.cost.as_ref())?;
+                    self.known(&format!("adjustment.lines[{i1}].opens_lot.source"), held2.source, domain::LotSource::try_from(held2.source).is_ok())?;
+                }
+            }
+            for (i1, held1) in held0.basis_adjustments.iter().enumerate() {
+                if let Some(domain::basis_adjustment::Cost::CostChange(held2)) = held1.cost.as_ref() {
+                    self.exact_money(&format!("adjustment.basis_adjustments[{i1}].cost_change"), Some(held2))?;
+                }
+                if let Some(domain::basis_adjustment::Cost::StatedCost(held2)) = held1.cost.as_ref() {
+                    self.exact_money(&format!("adjustment.basis_adjustments[{i1}].stated_cost"), Some(held2))?;
+                }
+            }
         }
-        for stamped0 in message.series_keys.iter_mut() {
+        let account = Some(message.account_id.clone());
+        self.command_typed("platform.book.command.resolve-break", "meridian.v1.ResolveBreakRequest", message, account, acting_for).await
+    }
+
+    /// W3.32: `platform.reference.query.resolve-company` (preview).
+    async fn resolve_company(
+        &self,
+        request: Request<plugin::ResolveCompanyParams>,
+    ) -> Result<Response<plugin::ResolveCompanyResult>, Status> {
+        let mut message: domain::ResolveCompanyRequest = self.as_domain(request.into_inner())?;
+        for stamped0 in message.identifiers.iter_mut() {
             stamped0.valid_from_ns = Default::default();
             stamped0.valid_until_ns = Default::default();
         }
         let account = None;
-        self.call_typed("platform.lake.query.list-trades", "meridian.v1.ListTradesRequest", message, account, None).await
+        self.call_typed("platform.reference.query.resolve-company", "meridian.v1.ResolveCompanyRequest", message, account, None).await
     }
 
-    /// W10.6: `platform.lake.query.list-quotes` (preview).
-    async fn list_quotes(
+    /// W3.1: `platform.reference.query.resolve-identifier` (stable).
+    async fn resolve_identifier(
         &self,
-        request: Request<plugin::ListQuotesParams>,
-    ) -> Result<Response<plugin::ListQuotesResult>, Status> {
-        let mut message: domain::ListQuotesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        request: Request<plugin::ResolveIdentifierParams>,
+    ) -> Result<Response<plugin::ResolveIdentifierResult>, Status> {
+        let mut message: domain::ResolveIdentifierRequest = self.as_domain(request.into_inner())?;
+        for (i0, held0) in message.provenance.iter().enumerate() {
+            self.known(&format!("provenance[{i0}].kind"), held0.kind, meridian_pb::v1::ProvenanceKind::try_from(held0.kind).is_ok())?;
+            if let Some(held1) = held0.date_basis.as_ref() {
+                if let Some(held2) = held1.rule.as_ref() {
+                    self.known(&format!("provenance[{i0}].date_basis.rule.kind"), held2.kind, meridian_pb::v1::DateRuleKind::try_from(held2.kind).is_ok())?;
+                }
+            }
         }
-        for stamped0 in message.series_keys.iter_mut() {
+        if let Some(held0) = message.stated_binary_event_contract.as_ref() {
+            self.exact_money("stated_binary_event_contract.payout", held0.payout.as_ref())?;
+            if let Some(held1) = held0.floor.as_ref() {
+                self.exact("stated_binary_event_contract.floor.value", held1.value.as_ref())?;
+            }
+            if let Some(held1) = held0.cap.as_ref() {
+                self.exact("stated_binary_event_contract.cap.value", held1.value.as_ref())?;
+            }
+        }
+        self.known("stated_asset_class", message.stated_asset_class, domain::AssetClass::try_from(message.stated_asset_class).is_ok())?;
+        self.known("stated_instrument_type", message.stated_instrument_type, domain::InstrumentType::try_from(message.stated_instrument_type).is_ok())?;
+        for stamped0 in message.identifiers.iter_mut() {
             stamped0.valid_from_ns = Default::default();
             stamped0.valid_until_ns = Default::default();
         }
         let account = None;
-        self.call_typed("platform.lake.query.list-quotes", "meridian.v1.ListQuotesRequest", message, account, None).await
+        self.call_typed("platform.reference.query.resolve-identifier", "meridian.v1.ResolveIdentifierRequest", message, account, None).await
     }
 
-    /// W10.6: `platform.lake.query.list-outcomes` (preview).
-    async fn list_outcomes(
+    /// W3.6: `platform.reference.query.resolve-instrument` (stable).
+    async fn resolve_instrument(
         &self,
-        request: Request<plugin::ListOutcomesParams>,
-    ) -> Result<Response<plugin::ListOutcomesResult>, Status> {
-        let message: domain::ListOutcomesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
+        request: Request<plugin::ResolveInstrumentParams>,
+    ) -> Result<Response<plugin::ResolveInstrumentResult>, Status> {
+        let message: domain::ResolveInstrumentRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.reference.query.resolve-instrument", "meridian.v1.ResolveInstrumentRequest", message, account, None).await
+    }
+
+    /// W3.14: `platform.reference.query.resolve-venue` (preview).
+    async fn resolve_venue(
+        &self,
+        request: Request<plugin::ResolveVenueParams>,
+    ) -> Result<Response<plugin::ResolveVenueResult>, Status> {
+        let mut message: domain::ResolveVenueRequest = self.as_domain(request.into_inner())?;
+        for stamped0 in message.identifiers.iter_mut() {
+            stamped0.valid_from_ns = Default::default();
+            stamped0.valid_until_ns = Default::default();
         }
         let account = None;
-        self.call_typed("platform.lake.query.list-outcomes", "meridian.v1.ListOutcomesRequest", message, account, None).await
-    }
-
-    /// W10.7: `platform.lake.command.decline-want` (preview).
-    async fn decline_want(
-        &self,
-        request: Request<plugin::DeclineWantParams>,
-    ) -> Result<Response<plugin::DeclineWantResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::DeclineWantRequest = self.as_domain(params)?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        self.known("reason", message.reason, domain::UnansweredReason::try_from(message.reason).is_ok())?;
-        let account = None;
-        self.command_typed("platform.lake.command.decline-want", "meridian.v1.DeclineWantRequest", message, account, acting_for).await
-    }
-
-    /// W10.9: `platform.lake.query.list-datasets` (preview).
-    async fn list_datasets(
-        &self,
-        request: Request<plugin::ListDatasetsParams>,
-    ) -> Result<Response<plugin::ListDatasetsResult>, Status> {
-        let message: domain::ListDatasetsRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.lake.query.list-datasets", "meridian.v1.ListDatasetsRequest", message, account, None).await
+        self.call_typed("platform.reference.query.resolve-venue", "meridian.v1.ResolveVenueRequest", message, account, None).await
     }
 
     /// W12.1: `platform.analytics.query.run-job` (preview).
@@ -1892,1335 +3191,36 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.analytics.query.run-job", "meridian.v1.RunJobRequest", message, account, None).await
     }
 
-    /// W12.1: `platform.analytics.query.list-measure-definitions` (preview).
-    async fn list_measure_definitions(
+    /// W11.26: `platform.book.command.set-allocation-instruction` (preview).
+    async fn set_allocation_instruction(
         &self,
-        request: Request<plugin::ListMeasureDefinitionsParams>,
-    ) -> Result<Response<plugin::ListMeasureDefinitionsResult>, Status> {
-        let message: domain::ListMeasureDefinitionsRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.analytics.query.list-measure-definitions", "meridian.v1.ListMeasureDefinitionsRequest", message, account, None).await
-    }
-
-    /// W12.3: `platform.analytics.query.list-price-batches` (preview).
-    async fn list_price_batches(
-        &self,
-        request: Request<plugin::ListPriceBatchesParams>,
-    ) -> Result<Response<plugin::ListPriceBatchesResult>, Status> {
-        let message: domain::ListPriceBatchesRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.analytics.query.list-price-batches", "meridian.v1.ListPriceBatchesRequest", message, account, None).await
-    }
-
-    /// W12.3: `platform.analytics.command.answer-price-batch` (preview).
-    async fn answer_price_batch(
-        &self,
-        request: Request<plugin::AnswerPriceBatchParams>,
-    ) -> Result<Response<plugin::AnswerPriceBatchResult>, Status> {
+        request: Request<plugin::SetAllocationInstructionParams>,
+    ) -> Result<Response<plugin::SetAllocationInstructionResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::PriceBatchReply = self.as_domain(params)?;
-        for (i0, held0) in message.values.iter().enumerate() {
-            if let Some(held1) = held0.scenario_key.as_ref() {
-                self.known(&format!("values[{i0}].scenario_key.kind"), held1.kind, domain::ScenarioKind::try_from(held1.kind).is_ok())?;
+        let message: domain::SetAllocationInstructionRequest = self.as_domain(params)?;
+        if let Some(held0) = message.allocation_instruction.as_ref() {
+            for (i1, held1) in held0.lines.iter().enumerate() {
+                self.exact(&format!("allocation_instruction.lines[{i1}].quantity"), held1.quantity.as_ref())?;
+                self.exact(&format!("allocation_instruction.lines[{i1}].weight"), held1.weight.as_ref())?;
             }
-            self.exact_money(&format!("values[{i0}].value_per_unit"), held0.value_per_unit.as_ref())?;
         }
-        for (i0, held0) in message.sensitivities.iter().enumerate() {
-            if let Some(held1) = held0.scenario_key.as_ref() {
-                self.known(&format!("sensitivities[{i0}].scenario_key.kind"), held1.kind, domain::ScenarioKind::try_from(held1.kind).is_ok())?;
-            }
-            self.exact(&format!("sensitivities[{i0}].value"), held0.value.as_ref())?;
-        }
-        message.pricing_instance_id = self.instance_id().to_string();
         let account = None;
-        self.command_typed("platform.analytics.command.answer-price-batch", "meridian.v1.PriceBatchReply", message, account, acting_for).await
+        self.command_typed("platform.book.command.set-allocation-instruction", "meridian.v1.SetAllocationInstructionRequest", message, account, acting_for).await
     }
 
-    /// W12.4: `platform.analytics.query.list-finished-jobs` (preview).
-    async fn list_finished_jobs(
+    /// W11.7: `platform.book.command.set-working-condition` (stable).
+    async fn set_working_condition(
         &self,
-        request: Request<plugin::ListFinishedJobsParams>,
-    ) -> Result<Response<plugin::ListFinishedJobsResult>, Status> {
-        let message: domain::ListFinishedJobsRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.analytics.query.list-finished-jobs", "meridian.v1.ListFinishedJobsRequest", message, account, None).await
-    }
-
-    /// W12.4: `platform.analytics.query.read-job-answer` (preview).
-    async fn read_job_answer(
-        &self,
-        request: Request<plugin::ReadJobAnswerParams>,
-    ) -> Result<Response<plugin::ReadJobAnswerResult>, Status> {
-        let message: domain::ReadJobAnswerRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.analytics.query.read-job-answer", "meridian.v1.ReadJobAnswerRequest", message, account, None).await
-    }
-
-    /// W3.29: `platform.reference.command.report-event-group` (preview).
-    async fn report_event_group(
-        &self,
-        request: Request<plugin::ReportEventGroupParams>,
-    ) -> Result<Response<plugin::ReportEventGroupResult>, Status> {
+        request: Request<plugin::SetWorkingConditionParams>,
+    ) -> Result<Response<plugin::SetWorkingConditionResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::ReportEventGroupRequest = self.as_domain(params)?;
-        for (i0, held0) in message.member_bounds.iter().enumerate() {
-            if let Some(held1) = held0.floor.as_ref() {
-                self.exact(&format!("member_bounds[{i0}].floor.value"), held1.value.as_ref())?;
-            }
-            if let Some(held1) = held0.cap.as_ref() {
-                self.exact(&format!("member_bounds[{i0}].cap.value"), held1.value.as_ref())?;
-            }
-        }
-        self.known("mutually_exclusive", message.mutually_exclusive, domain::EventGroupFlag::try_from(message.mutually_exclusive).is_ok())?;
-        self.known("exhaustive", message.exhaustive, domain::EventGroupFlag::try_from(message.exhaustive).is_ok())?;
-        message.publisher_instance_id = self.instance_id().to_string();
+        let message: domain::SetWorkingConditionRequest = self.as_domain(params)?;
+        self.known("condition", message.condition, domain::OrderCondition::try_from(message.condition).is_ok())?;
+        self.known("hold_cause", message.hold_cause, domain::HoldCause::try_from(message.hold_cause).is_ok())?;
         let account = None;
-        self.command_typed("platform.reference.command.report-event-group", "meridian.v1.ReportEventGroupRequest", message, account, acting_for).await
-    }
-
-    /// W3.30: `platform.reference.query.list-event-groups` (preview).
-    async fn list_event_groups(
-        &self,
-        request: Request<plugin::ListEventGroupsParams>,
-    ) -> Result<Response<plugin::ListEventGroupsResult>, Status> {
-        let message: domain::ListEventGroupsRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.reference.query.list-event-groups", "meridian.v1.ListEventGroupsRequest", message, account, None).await
-    }
-
-    /// W11.39: `platform.book.query.read-agent-orders-demo-only` (preview).
-    async fn read_agent_orders_demo_only(
-        &self,
-        request: Request<plugin::ReadAgentOrdersDemoOnlyParams>,
-    ) -> Result<Response<plugin::ReadAgentOrdersDemoOnlyResult>, Status> {
-        let message: domain::ReadAgentOrdersDemoOnlyRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.book.query.read-agent-orders-demo-only", "meridian.v1.ReadAgentOrdersDemoOnlyRequest", message, account, None).await
-    }
-
-    /// W10.10: `platform.lake.query.query-lake` (preview).
-    async fn query_lake(
-        &self,
-        request: Request<plugin::QueryLakeParams>,
-    ) -> Result<Response<plugin::QueryLakeResult>, Status> {
-        let mut message: domain::QueryLakeRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        message.instance_id = self.instance_id().to_string();
-        let account = None;
-        self.call_typed("platform.lake.query.query-lake", "meridian.v1.QueryLakeRequest", message, account, None).await
-    }
-
-    /// W4.16: `platform.deployment.command.report-latency` (preview).
-    async fn report_latency(
-        &self,
-        request: Request<plugin::ReportLatencyParams>,
-    ) -> Result<Response<plugin::ReportLatencyResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::ReportLatencyRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::REPORT_LATENCY_REQUEST_SNAPSHOTS_COUNT;
-        if !bound.admits(message.snapshots.len()) {
-            let refusal = format!(
-                "snapshots holds {} rows; a batch is {} to {}",
-                message.snapshots.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.snapshots.iter().enumerate() {
-            self.known(&format!("snapshots[{i0}].hop"), held0.hop, domain::AgeHop::try_from(held0.hop).is_ok())?;
-            self.known(&format!("snapshots[{i0}].metric"), held0.metric, domain::LatencyMetric::try_from(held0.metric).is_ok())?;
-        }
-        for stamped0 in message.snapshots.iter_mut() {
-            stamped0.instance_id = self.instance_id().to_string();
-        }
-        let account = None;
-        self.command_typed("platform.deployment.command.report-latency", "meridian.v1.ReportLatencyRequest", message, account, acting_for).await
-    }
-
-    /// W10.4: `platform.lake.command.record-rates` (preview).
-    async fn record_rates(
-        &self,
-        request: Request<plugin::RecordRatesParams>,
-    ) -> Result<Response<plugin::RecordRatesResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordRatesRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_RATES_REQUEST_RATES_COUNT;
-        if !bound.admits(message.rates.len()) {
-            let refusal = format!(
-                "rates holds {} rows; a batch is {} to {}",
-                message.rates.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.rates.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("rates[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("rates[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("rates[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("rates[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("rates[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.known(&format!("rates[{i0}].kind"), held0.kind, domain::RateKind::try_from(held0.kind).is_ok())?;
-            if let Some(held1) = held0.value.as_ref() {
-                self.exact(&format!("rates[{i0}].value.value"), held1.value.as_ref())?;
-                self.known(&format!("rates[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-            if let Some(held1) = held0.convention.as_ref() {
-                self.known(&format!("rates[{i0}].convention.day_count"), held1.day_count, domain::DayCount::try_from(held1.day_count).is_ok())?;
-                self.known(&format!("rates[{i0}].convention.compounding"), held1.compounding, domain::Compounding::try_from(held1.compounding).is_ok())?;
-            }
-            if let Some(held1) = held0.tenor.as_ref() {
-                self.known(&format!("rates[{i0}].tenor.unit"), held1.unit, domain::TenorUnit::try_from(held1.unit).is_ok())?;
-            }
-            self.exact_money(&format!("rates[{i0}].volume"), held0.volume.as_ref())?;
-            for (i1, held1) in held0.percentiles.iter().enumerate() {
-                self.exact(&format!("rates[{i0}].percentiles[{i1}].value"), held1.value.as_ref())?;
-            }
-        }
-        for stamped0 in message.rates.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.rates.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.rates.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-rates", "meridian.v1.RecordRatesRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-rates` (preview).
-    async fn list_rates(
-        &self,
-        request: Request<plugin::ListRatesParams>,
-    ) -> Result<Response<plugin::ListRatesResult>, Status> {
-        let message: domain::ListRatesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for (i0, held0) in message.tenors.iter().enumerate() {
-            self.known(&format!("tenors[{i0}].unit"), held0.unit, domain::TenorUnit::try_from(held0.unit).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::RateKind::try_from(value).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-rates", "meridian.v1.ListRatesRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-liveness` (preview).
-    async fn record_liveness(
-        &self,
-        request: Request<plugin::RecordLivenessParams>,
-    ) -> Result<Response<plugin::RecordLivenessResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordLivenessRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_LIVENESS_REQUEST_LIVENESS_COUNT;
-        if !bound.admits(message.liveness.len()) {
-            let refusal = format!(
-                "liveness holds {} rows; a batch is {} to {}",
-                message.liveness.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for stamped0 in message.liveness.iter_mut() {
-            stamped0.instance = self.instance_id().to_string();
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-liveness", "meridian.v1.RecordLivenessRequest", message, account, acting_for).await
-    }
-
-    /// W10.11: `platform.lake.query.list-execution-costs` (preview).
-    async fn list_execution_costs(
-        &self,
-        request: Request<plugin::ListExecutionCostsParams>,
-    ) -> Result<Response<plugin::ListExecutionCostsResult>, Status> {
-        let message: domain::ListExecutionCostsRequest = self.as_domain(request.into_inner())?;
-        for &value in &message.benchmarks {
-            self.known("benchmarks", value, domain::TcaBenchmark::try_from(value).is_ok())?;
-        }
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.lake.query.list-execution-costs", "meridian.v1.ListExecutionCostsRequest", message, account, None).await
-    }
-
-    /// W11.40: `platform.book.command.report-placement-quote` (preview).
-    async fn report_placement_quote(
-        &self,
-        request: Request<plugin::ReportPlacementQuoteParams>,
-    ) -> Result<Response<plugin::ReportPlacementQuoteResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReportPlacementQuoteRequest = self.as_domain(params)?;
-        self.exact_money("price", message.price.as_ref())?;
-        self.exact("quantity", message.quantity.as_ref())?;
-        self.known("side", message.side, domain::Side::try_from(message.side).is_ok())?;
-        self.known("outcome", message.outcome, domain::PlacementQuoteOutcome::try_from(message.outcome).is_ok())?;
-        let account = None;
-        self.command_typed("platform.book.command.report-placement-quote", "meridian.v1.ReportPlacementQuoteRequest", message, account, acting_for).await
-    }
-
-    /// W11.41: `platform.book.command.pick-placement-quote` (preview).
-    async fn pick_placement_quote(
-        &self,
-        request: Request<plugin::PickPlacementQuoteParams>,
-    ) -> Result<Response<plugin::PickPlacementQuoteResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::PickPlacementQuoteRequest = self.as_domain(params)?;
-        let account = None;
-        self.command_typed("platform.book.command.pick-placement-quote", "meridian.v1.PickPlacementQuoteRequest", message, account, acting_for).await
-    }
-
-    /// W3.31: `platform.reference.command.request-series-records` (preview).
-    async fn request_series_records(
-        &self,
-        request: Request<plugin::RequestSeriesRecordsParams>,
-    ) -> Result<Response<plugin::RequestSeriesRecordsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RequestSeriesRecordsRequest = self.as_domain(params)?;
-        for (i0, held0) in message.series.iter().enumerate() {
-            self.known(&format!("series[{i0}].cause"), held0.cause, domain::SeriesRequestCause::try_from(held0.cause).is_ok())?;
-        }
-        for stamped0 in message.series.iter_mut() {
-            for stamped1 in stamped0.series_key.iter_mut() {
-                stamped1.valid_from_ns = Default::default();
-                stamped1.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.reference.command.request-series-records", "meridian.v1.RequestSeriesRecordsRequest", message, account, acting_for).await
-    }
-
-    /// W10.4: `platform.lake.command.record-series` (preview).
-    async fn record_series(
-        &self,
-        request: Request<plugin::RecordSeriesParams>,
-    ) -> Result<Response<plugin::RecordSeriesResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordSeriesRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_SERIES_REQUEST_SERIES_COUNT;
-        if !bound.admits(message.series.len()) {
-            let refusal = format!(
-                "series holds {} rows; a batch is {} to {}",
-                message.series.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.series.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("series[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("series[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("series[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("series[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("series[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            for (i1, held1) in held0.fields.iter().enumerate() {
-                if let Some(held2) = held1.provenance.as_ref() {
-                    self.known(&format!("series[{i0}].fields[{i1}].provenance.kind"), held2.kind, meridian_pb::v1::ProvenanceKind::try_from(held2.kind).is_ok())?;
-                    if let Some(held3) = held2.date_basis.as_ref() {
-                        if let Some(held4) = held3.rule.as_ref() {
-                            self.known(&format!("series[{i0}].fields[{i1}].provenance.date_basis.rule.kind"), held4.kind, meridian_pb::v1::DateRuleKind::try_from(held4.kind).is_ok())?;
-                        }
-                    }
-                }
-            }
-        }
-        for stamped0 in message.series.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.series.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.series.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-series", "meridian.v1.RecordSeriesRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-series` (preview).
-    async fn list_series(
-        &self,
-        request: Request<plugin::ListSeriesParams>,
-    ) -> Result<Response<plugin::ListSeriesResult>, Status> {
-        let mut message: domain::ListSeriesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        self.known("instrument_type", message.instrument_type, domain::InstrumentType::try_from(message.instrument_type).is_ok())?;
-        for stamped0 in message.series_keys.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-series", "meridian.v1.ListSeriesRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-statistics` (preview).
-    async fn record_statistics(
-        &self,
-        request: Request<plugin::RecordStatisticsParams>,
-    ) -> Result<Response<plugin::RecordStatisticsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordStatisticsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_STATISTICS_REQUEST_STATISTICS_COUNT;
-        if !bound.admits(message.statistics.len()) {
-            let refusal = format!(
-                "statistics holds {} rows; a batch is {} to {}",
-                message.statistics.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.statistics.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("statistics[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("statistics[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("statistics[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("statistics[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("statistics[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.known(&format!("statistics[{i0}].kind"), held0.kind, domain::StatisticKind::try_from(held0.kind).is_ok())?;
-            if let Some(held1) = held0.value.as_ref() {
-                self.exact(&format!("statistics[{i0}].value.value"), held1.value.as_ref())?;
-                self.known(&format!("statistics[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-        }
-        for stamped0 in message.statistics.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.statistics.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.statistics.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-statistics", "meridian.v1.RecordStatisticsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-statistics` (preview).
-    async fn list_statistics(
-        &self,
-        request: Request<plugin::ListStatisticsParams>,
-    ) -> Result<Response<plugin::ListStatisticsResult>, Status> {
-        let mut message: domain::ListStatisticsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::StatisticKind::try_from(value).is_ok())?;
-        }
-        for stamped0 in message.series_keys.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-statistics", "meridian.v1.ListStatisticsRequest", message, account, None).await
-    }
-
-    /// W9.16: `platform.book.command.record-lifecycle-event` (preview).
-    async fn record_lifecycle_event(
-        &self,
-        request: Request<plugin::RecordLifecycleEventParams>,
-    ) -> Result<Response<plugin::RecordLifecycleEventResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::RecordLifecycleEventRequest = self.as_domain(params)?;
-        if let Some(held0) = message.event.as_ref() {
-            self.known("event.kind", held0.kind, domain::LifecycleEventKind::try_from(held0.kind).is_ok())?;
-            self.known("event.state", held0.state, domain::LifecycleEventState::try_from(held0.state).is_ok())?;
-            self.exact("event.quantity", held0.quantity.as_ref())?;
-            for (i1, held1) in held0.deliveries.iter().enumerate() {
-                self.exact(&format!("event.deliveries[{i1}].quantity"), held1.quantity.as_ref())?;
-                self.exact_money(&format!("event.deliveries[{i1}].price"), held1.price.as_ref())?;
-            }
-            self.exact_money("event.cash", held0.cash.as_ref())?;
-            self.exact_money("event.settlement_price", held0.settlement_price.as_ref())?;
-            self.exact_money("event.proposal_basis", held0.proposal_basis.as_ref())?;
-            self.known("event.redemption_kind", held0.redemption_kind, domain::RedemptionEventKind::try_from(held0.redemption_kind).is_ok())?;
-            self.exact("event.redemption_price", held0.redemption_price.as_ref())?;
-            self.exact("event.factor", held0.factor.as_ref())?;
-            self.exact("event.prior_factor", held0.prior_factor.as_ref())?;
-            self.exact("event.face_change", held0.face_change.as_ref())?;
-            self.exact_money("event.cost_change", held0.cost_change.as_ref())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.record-lifecycle-event", "meridian.v1.RecordLifecycleEventRequest", message, account, acting_for).await
-    }
-
-    /// W9.17: `platform.book.command.propose-lifecycle-events` (preview).
-    async fn propose_lifecycle_events(
-        &self,
-        request: Request<plugin::ProposeLifecycleEventsParams>,
-    ) -> Result<Response<plugin::ProposeLifecycleEventsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ProposeLifecycleEventsRequest = self.as_domain(params)?;
-        for (i0, held0) in message.events.iter().enumerate() {
-            self.known(&format!("events[{i0}].kind"), held0.kind, domain::LifecycleEventKind::try_from(held0.kind).is_ok())?;
-            self.known(&format!("events[{i0}].state"), held0.state, domain::LifecycleEventState::try_from(held0.state).is_ok())?;
-            self.exact(&format!("events[{i0}].quantity"), held0.quantity.as_ref())?;
-            for (i1, held1) in held0.deliveries.iter().enumerate() {
-                self.exact(&format!("events[{i0}].deliveries[{i1}].quantity"), held1.quantity.as_ref())?;
-                self.exact_money(&format!("events[{i0}].deliveries[{i1}].price"), held1.price.as_ref())?;
-            }
-            self.exact_money(&format!("events[{i0}].cash"), held0.cash.as_ref())?;
-            self.exact_money(&format!("events[{i0}].settlement_price"), held0.settlement_price.as_ref())?;
-            self.exact_money(&format!("events[{i0}].proposal_basis"), held0.proposal_basis.as_ref())?;
-            self.known(&format!("events[{i0}].redemption_kind"), held0.redemption_kind, domain::RedemptionEventKind::try_from(held0.redemption_kind).is_ok())?;
-            self.exact(&format!("events[{i0}].redemption_price"), held0.redemption_price.as_ref())?;
-            self.exact(&format!("events[{i0}].factor"), held0.factor.as_ref())?;
-            self.exact(&format!("events[{i0}].prior_factor"), held0.prior_factor.as_ref())?;
-            self.exact(&format!("events[{i0}].face_change"), held0.face_change.as_ref())?;
-            self.exact_money(&format!("events[{i0}].cost_change"), held0.cost_change.as_ref())?;
-        }
-        let account = None;
-        self.command_typed("platform.book.command.propose-lifecycle-events", "meridian.v1.ProposeLifecycleEventsRequest", message, account, acting_for).await
-    }
-
-    /// W9.18: `platform.book.command.release-lifecycle-event` (preview).
-    async fn release_lifecycle_event(
-        &self,
-        request: Request<plugin::ReleaseLifecycleEventParams>,
-    ) -> Result<Response<plugin::ReleaseLifecycleEventResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ReleaseLifecycleEventRequest = self.as_domain(params)?;
-        let account = None;
-        self.command_typed("platform.book.command.release-lifecycle-event", "meridian.v1.ReleaseLifecycleEventRequest", message, account, acting_for).await
-    }
-
-    /// W9.19: `platform.book.query.list-lifecycle-events` (preview).
-    async fn list_lifecycle_events(
-        &self,
-        request: Request<plugin::ListLifecycleEventsParams>,
-    ) -> Result<Response<plugin::ListLifecycleEventsResult>, Status> {
-        let message: domain::ListLifecycleEventsRequest = self.as_domain(request.into_inner())?;
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::LifecycleEventKind::try_from(value).is_ok())?;
-        }
-        let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.list-lifecycle-events", "meridian.v1.ListLifecycleEventsRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-derived-series` (preview).
-    async fn record_derived_series(
-        &self,
-        request: Request<plugin::RecordDerivedSeriesParams>,
-    ) -> Result<Response<plugin::RecordDerivedSeriesResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordDerivedSeriesRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_DERIVED_SERIES_REQUEST_VALUES_COUNT;
-        if !bound.admits(message.values.len()) {
-            let refusal = format!(
-                "values holds {} rows; a batch is {} to {}",
-                message.values.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.values.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("values[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("values[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("values[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("values[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("values[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            if let Some(held1) = held0.value.as_ref() {
-                self.exact(&format!("values[{i0}].value.value"), held1.value.as_ref())?;
-                self.known(&format!("values[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-            if let Some(held1) = held0.rule.as_ref() {
-                self.known(&format!("values[{i0}].rule.refresh"), held1.refresh, domain::Refresh::try_from(held1.refresh).is_ok())?;
-            }
-            self.exact_money(&format!("values[{i0}].money_value"), held0.money_value.as_ref())?;
-        }
-        for stamped0 in message.values.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.values.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.values.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-derived-series", "meridian.v1.RecordDerivedSeriesRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-derived-series` (preview).
-    async fn list_derived_series(
-        &self,
-        request: Request<plugin::ListDerivedSeriesParams>,
-    ) -> Result<Response<plugin::ListDerivedSeriesResult>, Status> {
-        let message: domain::ListDerivedSeriesRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-derived-series", "meridian.v1.ListDerivedSeriesRequest", message, account, None).await
-    }
-
-    /// W12.8: `platform.lake.command.record-scenarios` (preview).
-    async fn record_scenarios(
-        &self,
-        request: Request<plugin::RecordScenariosParams>,
-    ) -> Result<Response<plugin::RecordScenariosResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordScenariosRequest = self.as_domain(params)?;
-        for (i0, held0) in message.scenarios.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("scenarios[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("scenarios[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("scenarios[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("scenarios[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("scenarios[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            if let Some(held1) = held0.scenario.as_ref() {
-                for (i2, held2) in held1.shocks.iter().enumerate() {
-                    self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].object"), held2.object, domain::ShockObject::try_from(held2.object).is_ok())?;
-                    self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].form"), held2.form, domain::ShockForm::try_from(held2.form).is_ok())?;
-                    self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].unit"), held2.unit, domain::ShockUnit::try_from(held2.unit).is_ok())?;
-                    self.exact(&format!("scenarios[{i0}].scenario.shocks[{i2}].value"), held2.value.as_ref())?;
-                    for (i3, held3) in held2.buckets.iter().enumerate() {
-                        if let Some(held4) = held3.tenor.as_ref() {
-                            self.known(&format!("scenarios[{i0}].scenario.shocks[{i2}].buckets[{i3}].tenor.unit"), held4.unit, domain::TenorUnit::try_from(held4.unit).is_ok())?;
-                        }
-                        self.exact(&format!("scenarios[{i0}].scenario.shocks[{i2}].buckets[{i3}].value"), held3.value.as_ref())?;
-                    }
-                }
-            }
-            if let Some(held1) = held0.scenario_set.as_ref() {
-                for (i2, held2) in held1.axes.iter().enumerate() {
-                    for (i3, held3) in held2.steps.iter().enumerate() {
-                        for (i4, held4) in held3.shocks.iter().enumerate() {
-                            self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].object"), held4.object, domain::ShockObject::try_from(held4.object).is_ok())?;
-                            self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].form"), held4.form, domain::ShockForm::try_from(held4.form).is_ok())?;
-                            self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].unit"), held4.unit, domain::ShockUnit::try_from(held4.unit).is_ok())?;
-                            self.exact(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].value"), held4.value.as_ref())?;
-                            for (i5, held5) in held4.buckets.iter().enumerate() {
-                                if let Some(held6) = held5.tenor.as_ref() {
-                                    self.known(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].buckets[{i5}].tenor.unit"), held6.unit, domain::TenorUnit::try_from(held6.unit).is_ok())?;
-                                }
-                                self.exact(&format!("scenarios[{i0}].scenario_set.axes[{i2}].steps[{i3}].shocks[{i4}].buckets[{i5}].value"), held5.value.as_ref())?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for stamped0 in message.scenarios.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.scenarios.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.scenarios.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-scenarios", "meridian.v1.RecordScenariosRequest", message, account, acting_for).await
-    }
-
-    /// W12.8: `platform.lake.query.list-scenarios` (preview).
-    async fn list_scenarios(
-        &self,
-        request: Request<plugin::ListScenariosParams>,
-    ) -> Result<Response<plugin::ListScenariosResult>, Status> {
-        let message: domain::ListScenariosRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.lake.query.list-scenarios", "meridian.v1.ListScenariosRequest", message, account, None).await
-    }
-
-    /// W3.32: `platform.reference.query.resolve-company` (preview).
-    async fn resolve_company(
-        &self,
-        request: Request<plugin::ResolveCompanyParams>,
-    ) -> Result<Response<plugin::ResolveCompanyResult>, Status> {
-        let mut message: domain::ResolveCompanyRequest = self.as_domain(request.into_inner())?;
-        for stamped0 in message.identifiers.iter_mut() {
-            stamped0.valid_from_ns = Default::default();
-            stamped0.valid_until_ns = Default::default();
-        }
-        let account = None;
-        self.call_typed("platform.reference.query.resolve-company", "meridian.v1.ResolveCompanyRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-filings` (preview).
-    async fn record_filings(
-        &self,
-        request: Request<plugin::RecordFilingsParams>,
-    ) -> Result<Response<plugin::RecordFilingsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordFilingsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_FILINGS_REQUEST_FILINGS_COUNT;
-        if !bound.admits(message.filings.len()) {
-            let refusal = format!(
-                "filings holds {} rows; a batch is {} to {}",
-                message.filings.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.filings.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("filings[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("filings[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("filings[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("filings[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("filings[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.known(&format!("filings[{i0}].kind"), held0.kind, domain::FilingKind::try_from(held0.kind).is_ok())?;
-        }
-        for stamped0 in message.filings.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.filings.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.filings.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-filings", "meridian.v1.RecordFilingsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-filings` (preview).
-    async fn list_filings(
-        &self,
-        request: Request<plugin::ListFilingsParams>,
-    ) -> Result<Response<plugin::ListFilingsResult>, Status> {
-        let message: domain::ListFilingsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::FilingKind::try_from(value).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-filings", "meridian.v1.ListFilingsRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-reported-facts` (preview).
-    async fn record_reported_facts(
-        &self,
-        request: Request<plugin::RecordReportedFactsParams>,
-    ) -> Result<Response<plugin::RecordReportedFactsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordReportedFactsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_REPORTED_FACTS_REQUEST_FACTS_COUNT;
-        if !bound.admits(message.facts.len()) {
-            let refusal = format!(
-                "facts holds {} rows; a batch is {} to {}",
-                message.facts.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.facts.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("facts[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("facts[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("facts[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("facts[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("facts[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.exact_money(&format!("facts[{i0}].amount"), held0.amount.as_ref())?;
-            if let Some(held1) = held0.value.as_ref() {
-                self.exact(&format!("facts[{i0}].value.value"), held1.value.as_ref())?;
-                self.known(&format!("facts[{i0}].value.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-        }
-        for stamped0 in message.facts.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.facts.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.facts.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-reported-facts", "meridian.v1.RecordReportedFactsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-reported-facts` (preview).
-    async fn list_reported_facts(
-        &self,
-        request: Request<plugin::ListReportedFactsParams>,
-    ) -> Result<Response<plugin::ListReportedFactsResult>, Status> {
-        let message: domain::ListReportedFactsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-reported-facts", "meridian.v1.ListReportedFactsRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-holdings-reports` (preview).
-    async fn record_holdings_reports(
-        &self,
-        request: Request<plugin::RecordHoldingsReportsParams>,
-    ) -> Result<Response<plugin::RecordHoldingsReportsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordHoldingsReportsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_HOLDINGS_REPORTS_REQUEST_REPORTS_COUNT;
-        if !bound.admits(message.reports.len()) {
-            let refusal = format!(
-                "reports holds {} rows; a batch is {} to {}",
-                message.reports.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.reports.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("reports[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("reports[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("reports[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("reports[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("reports[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.known(&format!("reports[{i0}].kind"), held0.kind, domain::HoldingsReportKind::try_from(held0.kind).is_ok())?;
-        }
-        for stamped0 in message.reports.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.reports.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.reports.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-holdings-reports", "meridian.v1.RecordHoldingsReportsRequest", message, account, acting_for).await
-    }
-
-    /// W10.4: `platform.lake.command.record-holdings` (preview).
-    async fn record_holdings(
-        &self,
-        request: Request<plugin::RecordHoldingsParams>,
-    ) -> Result<Response<plugin::RecordHoldingsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordHoldingsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_HOLDINGS_REQUEST_HOLDINGS_COUNT;
-        if !bound.admits(message.holdings.len()) {
-            let refusal = format!(
-                "holdings holds {} rows; a batch is {} to {}",
-                message.holdings.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.holdings.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("holdings[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("holdings[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("holdings[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("holdings[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("holdings[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            if let Some(held1) = held0.quantity.as_ref() {
-                self.exact(&format!("holdings[{i0}].quantity.value"), held1.value.as_ref())?;
-                self.known(&format!("holdings[{i0}].quantity.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-            self.exact_money(&format!("holdings[{i0}].market_value"), held0.market_value.as_ref())?;
-            if let Some(held1) = held0.percent_of_class.as_ref() {
-                self.exact(&format!("holdings[{i0}].percent_of_class.value"), held1.value.as_ref())?;
-                self.known(&format!("holdings[{i0}].percent_of_class.unit"), held1.unit, domain::ValueUnit::try_from(held1.unit).is_ok())?;
-            }
-        }
-        for stamped0 in message.holdings.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.holdings.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.holdings.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-holdings", "meridian.v1.RecordHoldingsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-holdings` (preview).
-    async fn list_holdings(
-        &self,
-        request: Request<plugin::ListHoldingsParams>,
-    ) -> Result<Response<plugin::ListHoldingsResult>, Status> {
-        let message: domain::ListHoldingsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::HoldingsReportKind::try_from(value).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-holdings", "meridian.v1.ListHoldingsRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-corporate-actions` (preview).
-    async fn record_corporate_actions(
-        &self,
-        request: Request<plugin::RecordCorporateActionsParams>,
-    ) -> Result<Response<plugin::RecordCorporateActionsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordCorporateActionsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_CORPORATE_ACTIONS_REQUEST_ACTIONS_COUNT;
-        if !bound.admits(message.actions.len()) {
-            let refusal = format!(
-                "actions holds {} rows; a batch is {} to {}",
-                message.actions.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.actions.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("actions[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("actions[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("actions[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("actions[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("actions[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.known(&format!("actions[{i0}].kind"), held0.kind, domain::CorporateActionKind::try_from(held0.kind).is_ok())?;
-            self.exact_money(&format!("actions[{i0}].amount_per_share"), held0.amount_per_share.as_ref())?;
-            if let Some(held1) = held0.rule.as_ref() {
-                self.known(&format!("actions[{i0}].rule.refresh"), held1.refresh, domain::Refresh::try_from(held1.refresh).is_ok())?;
-            }
-        }
-        for stamped0 in message.actions.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.actions.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.actions.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-corporate-actions", "meridian.v1.RecordCorporateActionsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-corporate-actions` (preview).
-    async fn list_corporate_actions(
-        &self,
-        request: Request<plugin::ListCorporateActionsParams>,
-    ) -> Result<Response<plugin::ListCorporateActionsResult>, Status> {
-        let message: domain::ListCorporateActionsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::CorporateActionKind::try_from(value).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-corporate-actions", "meridian.v1.ListCorporateActionsRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-rating-actions` (preview).
-    async fn record_rating_actions(
-        &self,
-        request: Request<plugin::RecordRatingActionsParams>,
-    ) -> Result<Response<plugin::RecordRatingActionsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordRatingActionsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_RATING_ACTIONS_REQUEST_ACTIONS_COUNT;
-        if !bound.admits(message.actions.len()) {
-            let refusal = format!(
-                "actions holds {} rows; a batch is {} to {}",
-                message.actions.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.actions.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("actions[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("actions[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("actions[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("actions[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("actions[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.known(&format!("actions[{i0}].action"), held0.action, domain::RatingActionKind::try_from(held0.action).is_ok())?;
-        }
-        for stamped0 in message.actions.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.actions.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.actions.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-rating-actions", "meridian.v1.RecordRatingActionsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-rating-actions` (preview).
-    async fn list_rating_actions(
-        &self,
-        request: Request<plugin::ListRatingActionsParams>,
-    ) -> Result<Response<plugin::ListRatingActionsResult>, Status> {
-        let message: domain::ListRatingActionsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        for &value in &message.kinds {
-            self.known("kinds", value, domain::RatingActionKind::try_from(value).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-rating-actions", "meridian.v1.ListRatingActionsRequest", message, account, None).await
-    }
-
-    /// W10.12: `platform.lake.command.record-quality-assessments` (preview).
-    async fn record_quality_assessments(
-        &self,
-        request: Request<plugin::RecordQualityAssessmentsParams>,
-    ) -> Result<Response<plugin::RecordQualityAssessmentsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordQualityAssessmentsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_QUALITY_ASSESSMENTS_REQUEST_ASSESSMENTS_COUNT;
-        if !bound.admits(message.assessments.len()) {
-            let refusal = format!(
-                "assessments holds {} rows; a batch is {} to {}",
-                message.assessments.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.assessments.iter().enumerate() {
-            self.known(&format!("assessments[{i0}].state"), held0.state, domain::QualityState::try_from(held0.state).is_ok())?;
-            for (i1, &value) in held0.reasons.iter().enumerate() {
-                self.known(&format!("assessments[{i0}].reasons[{i1}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-            }
-        }
-        for stamped0 in message.assessments.iter_mut() {
-            stamped0.assessed_by_instance = self.instance_id().to_string();
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-quality-assessments", "meridian.v1.RecordQualityAssessmentsRequest", message, account, acting_for).await
-    }
-
-    /// W6.38: `platform.config.query.read-stale-reference-actions-permitted` (preview).
-    async fn read_stale_reference_actions_permitted(
-        &self,
-        request: Request<plugin::ReadStaleReferenceActionsPermittedParams>,
-    ) -> Result<Response<plugin::ReadStaleReferenceActionsPermittedResult>, Status> {
-        let message: domain::ReadStaleReferenceActionsPermittedRequest = self.as_domain(request.into_inner())?;
-        let account = None;
-        self.call_typed("platform.config.query.read-stale-reference-actions-permitted", "meridian.v1.ReadStaleReferenceActionsPermittedRequest", message, account, None).await
-    }
-
-    /// W10.4: `platform.lake.command.record-factors` (preview).
-    async fn record_factors(
-        &self,
-        request: Request<plugin::RecordFactorsParams>,
-    ) -> Result<Response<plugin::RecordFactorsResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let mut message: domain::RecordFactorsRequest = self.as_domain(params)?;
-        let bound = meridian_pb::bounds::RECORD_FACTORS_REQUEST_FACTORS_COUNT;
-        if !bound.admits(message.factors.len()) {
-            let refusal = format!(
-                "factors holds {} rows; a batch is {} to {}",
-                message.factors.len(),
-                bound.least,
-                bound.most
-            );
-            self.note_refusal(&refusal);
-            return Err(Status::invalid_argument(refusal));
-        }
-        for (i0, held0) in message.factors.iter().enumerate() {
-            if let Some(held1) = held0.meta.as_ref() {
-                for (i2, held2) in held1.subjects.iter().enumerate() {
-                    self.known(&format!("factors[{i0}].meta.subjects[{i2}].role"), held2.role, domain::SubjectRole::try_from(held2.role).is_ok())?;
-                }
-                for (i2, held2) in held1.source_times.iter().enumerate() {
-                    self.known(&format!("factors[{i0}].meta.source_times[{i2}].kind"), held2.kind, domain::SourceTimeKind::try_from(held2.kind).is_ok())?;
-                }
-                if let Some(held2) = held1.closed_day.as_ref() {
-                    self.known(&format!("factors[{i0}].meta.closed_day.reason"), held2.reason, domain::DateCheckReason::try_from(held2.reason).is_ok())?;
-                }
-                self.known(&format!("factors[{i0}].meta.quality"), held1.quality, domain::QualityState::try_from(held1.quality).is_ok())?;
-                for (i2, &value) in held1.quality_reasons.iter().enumerate() {
-                    self.known(&format!("factors[{i0}].meta.quality_reasons[{i2}]"), value, domain::QualityReason::try_from(value).is_ok())?;
-                }
-            }
-            self.exact(&format!("factors[{i0}].factor"), held0.factor.as_ref())?;
-            self.exact(&format!("factors[{i0}].coupon_rate"), held0.coupon_rate.as_ref())?;
-            self.exact(&format!("factors[{i0}].wac"), held0.wac.as_ref())?;
-        }
-        for stamped0 in message.factors.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
-            stamped2.plugin_version = Default::default();
-        }
-        for stamped0 in message.factors.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            stamped1.sent_at_ns = Default::default();
-        }
-        for stamped0 in message.factors.iter_mut() {
-            let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
-            for stamped2 in stamped1.series_key.iter_mut() {
-                stamped2.valid_from_ns = Default::default();
-                stamped2.valid_until_ns = Default::default();
-            }
-        }
-        let account = None;
-        self.command_typed("platform.lake.command.record-factors", "meridian.v1.RecordFactorsRequest", message, account, acting_for).await
-    }
-
-    /// W10.6: `platform.lake.query.list-factors` (preview).
-    async fn list_factors(
-        &self,
-        request: Request<plugin::ListFactorsParams>,
-    ) -> Result<Response<plugin::ListFactorsResult>, Status> {
-        let message: domain::ListFactorsRequest = self.as_domain(request.into_inner())?;
-        for (i0, held0) in message.subjects.iter().enumerate() {
-            self.known(&format!("subjects[{i0}].role"), held0.role, domain::SubjectRole::try_from(held0.role).is_ok())?;
-        }
-        let account = None;
-        self.call_typed("platform.lake.query.list-factors", "meridian.v1.ListFactorsRequest", message, account, None).await
-    }
-
-    /// W10.6: `platform.lake.query.list-expirations` (preview).
-    async fn list_expirations(
-        &self,
-        request: Request<plugin::ListExpirationsParams>,
-    ) -> Result<Response<plugin::ListExpirationsResult>, Status> {
-        let message: domain::ListExpirationsRequest = self.as_domain(request.into_inner())?;
-        self.known("instrument_type", message.instrument_type, domain::InstrumentType::try_from(message.instrument_type).is_ok())?;
-        let account = None;
-        self.call_typed("platform.lake.query.list-expirations", "meridian.v1.ListExpirationsRequest", message, account, None).await
+        self.command_typed("platform.book.command.set-working-condition", "meridian.v1.SetWorkingConditionRequest", message, account, acting_for).await
     }
 
     type ReceiveStream = crate::receive::Deliveries;
@@ -3852,7 +3852,7 @@ fn job_finished(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeErr
     let message = plugin::JobFinishedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: None,
-        directed: vec![("reporting", message.client_instance_id.clone()), ("portfolio", message.client_instance_id.clone()), ("compliance", message.client_instance_id.clone()), ("signal", message.client_instance_id.clone())],
+        directed: vec![("compliance", message.client_instance_id.clone()), ("portfolio", message.client_instance_id.clone()), ("reporting", message.client_instance_id.clone()), ("signal", message.client_instance_id.clone())],
         journal: None,
         cause: None,
         item: plugin::delivery::Item::JobFinished(message),
@@ -3972,7 +3972,7 @@ fn derived_series_updated(payload: &[u8]) -> Result<crate::receive::Read, prost:
     let message = plugin::DerivedSeriesUpdatedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: None,
-        directed: vec![("reporting", message.client_instance_id.clone()), ("portfolio", message.client_instance_id.clone()), ("compliance", message.client_instance_id.clone()), ("signal", message.client_instance_id.clone())],
+        directed: vec![("compliance", message.client_instance_id.clone()), ("portfolio", message.client_instance_id.clone()), ("reporting", message.client_instance_id.clone()), ("signal", message.client_instance_id.clone())],
         journal: None,
         cause: None,
         item: plugin::delivery::Item::DerivedSeriesUpdated(message),
