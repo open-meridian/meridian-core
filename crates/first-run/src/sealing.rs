@@ -21,7 +21,6 @@ use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable};
 use meridian_domain::v1::SealedCredential;
-use rand::rngs::OsRng;
 
 type Kem = X25519HkdfSha256;
 type Aead = ChaCha20Poly1305;
@@ -42,7 +41,8 @@ pub struct SealingKey {
 
 impl SealingKey {
     pub fn new(key_id: impl Into<String>) -> Self {
-        let (private, public) = Kem::gen_keypair(&mut OsRng);
+        // From the operating system's randomness (hpke's `getrandom`).
+        let (private, public) = Kem::gen_keypair();
         Self {
             private,
             public,
@@ -96,13 +96,14 @@ pub fn seal(
     let recipient = <Kem as KemTrait>::PublicKey::from_bytes(public_key)
         .map_err(|failed| format!("that is not a sealing key: {failed}"))?;
 
-    let (encapped, ciphertext) = hpke::single_shot_seal::<Aead, Kdf, Kem, _>(
+    // The ephemeral key from the operating system's randomness (hpke's
+    // `getrandom`).
+    let (encapped, ciphertext) = hpke::single_shot_seal::<Aead, Kdf, Kem>(
         &OpModeS::Base,
         &recipient,
         INFO,
         secret,
         field.as_bytes(),
-        &mut OsRng,
     )
     .map_err(|failed| format!("the credential for {field} could not be sealed: {failed}"))?;
 

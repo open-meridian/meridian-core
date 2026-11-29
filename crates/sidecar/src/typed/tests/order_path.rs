@@ -117,7 +117,7 @@ async fn plugin(instance: &str, roles: &[&str], map: Option<VenueAccountMap>) ->
             .encode_to_vec(),
         ))
     });
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(instance, KEY_ID, key.verifying_key()));
     let sidecar = Sidecar::under(
         Contract::embedded(),

@@ -155,7 +155,7 @@ async fn harness(deployment_admin: bool) -> Harness {
     let plugin_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, plugin).await.unwrap() });
 
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let bus = Arc::new(Bus::single(
         INSTANCE,
         Arc::new(MemoryBackend::new()),

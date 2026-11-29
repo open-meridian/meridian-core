@@ -15,7 +15,6 @@ hpke.workspace = true
 meridian-access.workspace = true
 meridian-domain.workspace = true
 meridian-pb.workspace = true
-rand.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
