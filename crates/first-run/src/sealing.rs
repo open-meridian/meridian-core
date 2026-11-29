@@ -170,6 +170,58 @@ mod tests {
         );
     }
 
+    // Recorded from main (429700f7, hpke 0.12 on x25519-dalek 2) before the
+    // move to hpke 0.15 for RUSTSEC-2026-0620: a key pair derived from fixed
+    // input is the same pair (RFC 9180, DeriveKeyPair), and what was sealed
+    // to it then still opens.
+    const FIXED_IKM: [u8; 32] = [9; 32];
+    const FIXED_PUBLIC: &str = "de8923a675d02180cdd7d0097ba404b9e1e2930d5665cba58d1765006361793b";
+    const FIXED_ENCAPPED: &str = "83f93481a58ee2d1add1e75aca095379f351836bc4bfea19188055d1c2875d35";
+    const FIXED_CIPHERTEXT: &str = "61c3525277c12428f66e41b4b92b312ea65ac0f7e4abe4";
+
+    fn fixed_job() -> SealingKey {
+        let (private, public) = Kem::derive_keypair(&FIXED_IKM);
+        SealingKey {
+            private,
+            public,
+            key_id: "frk-fixed".into(),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_credential_sealed_before_the_move_still_opens() {
+        let job = fixed_job();
+        assert_eq!(hex(&job.public_key()), FIXED_PUBLIC);
+        let sealed = SealedCredential {
+            key_id: job.key_id.clone(),
+            encapsulated_key: unhex(FIXED_ENCAPPED),
+            ciphertext: unhex(FIXED_CIPHERTEXT),
+        };
+        assert_eq!(
+            job.open(&sealed, "runtime_database.serving.password")
+                .unwrap(),
+            b"hunter2"
+        );
+    }
+
+    #[test]
+    fn a_fixed_job_seals_and_opens_its_own() {
+        let job = fixed_job();
+        let sealed = seal(&job.public_key(), &job.key_id, "ldap.bind_password", b"hunter2").unwrap();
+        assert_eq!(job.open(&sealed, "ldap.bind_password").unwrap(), b"hunter2");
+        assert!(job.open(&sealed, "runtime_database.serving.password").is_err());
+    }
+
     #[test]
     fn a_restarted_job_says_to_seal_it_again() {
         let before = SealingKey::new("frk-1");
