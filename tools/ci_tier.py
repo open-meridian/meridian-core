@@ -11,8 +11,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       key=value lines for $GITHUB_OUTPUT: each job's matrix, as JSON, and
       what the pull request leaves to the queue. Any event but pull_request,
       a pull request into a branch other than main (R, the branch it merges
-      into: a stage branch has no merge queue, ruling 205 of 2026-11-19), and
-      a pull request whose changes cannot be read, run everything.
+      into: a stage branch has no merge queue, ruling 205 of 2026-11-19), a
+      pull request whose changes cannot be read, and one whose head commit H
+      carries the trailer `Ci-Tier: full`, run everything.
   ci_tier.py left --event E [--base B --head H] [--base-ref R]
       the jobs this run leaves to the merge queue, by name, as Markdown for
       the run's summary: each still shows as a passed check (a required
@@ -38,10 +39,12 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 # ── What runs today, every job of it (the merge queue's tier) ──────────────
 
@@ -168,14 +171,31 @@ def select(paths: list[str] | None) -> dict:
     return {"full": False, "why": why, **{k: sorted(v) for k, v in chosen.items()}}
 
 
-def plan(event: str, paths: list[str] | None, base_ref: str = "") -> dict[str, str]:
+# The head commit's trailer that asks a pull request for every job: so the
+# push meant to merge can be run in full on purpose, never by default.
+TIER_TRAILER = "Ci-Tier"
+
+
+def asked_tier(head: str) -> str:
+    """What the head commit's `Ci-Tier:` trailer asks for, or nothing."""
+    done = subprocess.run(["git", "log", "-1", f"--format=%(trailers:key={TIER_TRAILER},valueonly,separator=%x2C)",
+                           head], capture_output=True, text=True)
+    if done.returncode != 0:
+        return ""
+    return ",".join(value.strip() for value in done.stdout.split(",") if value.strip())
+
+
+def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "") -> dict[str, str]:
     """The outputs a run's tier job writes: each tiered job's matrix and
     what is left to the queue, as JSON. A pull request into a branch other
-    than main runs everything: no merge queue runs after it (ruling 205)."""
+    than main runs everything: no merge queue runs after it (ruling 205).
+    So does one whose head commit asks for it (`Ci-Tier: full`)."""
     if event != "pull_request":
         chosen = {"full": True, "why": [f"{event}: everything runs"]}
     elif base_ref and base_ref != "main":
         chosen = {"full": True, "why": [f"a pull request into {base_ref}, which has no merge queue: everything runs"]}
+    elif asked == "full":
+        chosen = {"full": True, "why": [f"the head commit's `{TIER_TRAILER}: full` trailer: everything runs"]}
     else:
         chosen = select(paths)
     every = chosen["full"]
@@ -346,6 +366,33 @@ def self_test() -> int:
     # (ruling 205: the stage branch has no merge queue); one into main, its tier.
     assert plan("pull_request", ["INSTALL.md"], base_ref="c30d")["full"] == "true"
     assert plan("pull_request", ["INSTALL.md"], base_ref="main")["full"] == "false"
+    # The head commit's `Ci-Tier: full` asks a pull request for everything;
+    # nothing else it says does, and it asks nothing of the queue's plan.
+    assert plan("pull_request", ["INSTALL.md"], asked="full")["full"] == "true"
+    assert "Ci-Tier: full" in plan("pull_request", ["INSTALL.md"], asked="full")["why"]
+    for other in ("", "fast", "Full", "full,fast"):
+        assert plan("pull_request", ["INSTALL.md"], asked=other)["full"] == "false", other
+    assert plan("merge_group", None, asked="fast")["full"] == "true"
+    with tempfile.TemporaryDirectory() as repo:
+        def commit(message: str) -> str:
+            subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty",
+                            "-m", message], check=True,
+                           env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            return subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            assert asked_tier(commit("a change\n\nCi-Tier: full\n")) == "full"
+            assert asked_tier(commit("a change\n\nCi-Tier: full, later\n")) != "full"
+            assert asked_tier(commit("a change, Ci-Tier: full in the subject")) == ""
+            assert asked_tier(commit("a change\n\nCi-Tier: full\nCi-Tier: fast\n")) == "full,fast"
+            assert asked_tier(commit("a change")) == ""
+            assert asked_tier("not-a-commit") == ""
+        finally:
+            os.chdir(cwd)
     # Every cluster name a rule names is a cluster run.
     for _, adds in RULES:
         for name in adds.get("clusters", []):
@@ -390,14 +437,11 @@ def main() -> int:
     asked = parser.parse_args()
     if asked.self_test:
         return self_test()
-    if asked.command == "plan":
-        paths = changed_files(asked.base, asked.head) if asked.event == "pull_request" and asked.base else None
-        for key, value in plan(asked.event, paths, asked.base_ref).items():
-            print(f"{key}={value}")
-        return 0
-    if asked.command == "left":
-        paths = changed_files(asked.base, asked.head) if asked.event == "pull_request" and asked.base else None
-        print(left(plan(asked.event, paths, asked.base_ref)))
+    if asked.command in ("plan", "left"):
+        pull = asked.event == "pull_request" and asked.base
+        paths = changed_files(asked.base, asked.head) if pull else None
+        out = plan(asked.event, paths, asked.base_ref, asked_tier(asked.head) if pull else "")
+        print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
         return 0
     if asked.command == "suites":
         for group in HARNESS_GROUPS:

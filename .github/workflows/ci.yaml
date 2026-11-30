@@ -50,7 +50,8 @@ concurrency:
 
 jobs:
   # The run's tier (the PO's ruling of 2026-11-08): a pull request into main
-  # runs the fast tier and the jobs the paths it touches select; the merge
+  # runs the fast tier and the jobs the paths it touches select, or every
+  # job where its head commit carries the trailer `Ci-Tier: full`; the merge
   # queue, a pull request into a stage branch (which has no merge queue,
   # ruling 205), and a run by hand, run everything, every job that ran
   # before the tiers (tools/ci_tier.py, whose `check` the checks stage runs, and whose
