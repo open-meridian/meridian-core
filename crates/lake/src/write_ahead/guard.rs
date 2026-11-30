@@ -35,9 +35,9 @@
 //! never the chart's: a stream kept as it was made is judged as it was
 //! made.
 //!
-//! **Refused or not answered** (INTERIM(v32), the proposal of 2026-11-27,
-//! A1: v32 takes the stream off the lake's write path and this guard with
-//! it). A look the broker refuses, or does not answer, says nothing of the
+//! **Refused or not answered** (INTERIM(v32): v32 takes the stream off the
+//! lake's write path and this guard with it; the proposal of 2026-11-27,
+//! A1). A look the broker refuses, or does not answer, says nothing of the
 //! stream's bounds, and nor does one answered for a stream with no leader
 //! ([`has_leader`]): servers without their quorum answer from what one of
 //! them holds, and the stream takes no write. Where every look for
@@ -91,7 +91,8 @@ pub use meridian_bus::write_ahead::RATE_LIMITED;
 
 /// How long every look at the stream is refused or not answered before the
 /// writer's member says so ([`REFUSED`]): the stuck-full bound's
-/// ([`STUCK_AFTER`]). INTERIM(v32).
+/// ([`STUCK_AFTER`]).
+/// INTERIM(v32): v32 takes the stream off the lake's write path and this guard with it.
 pub const REFUSED_AFTER: Duration = Duration::from_secs(30);
 
 /// The words the broker's refusals are said with in the writer member's
@@ -399,10 +400,11 @@ impl Full {
     }
 }
 
-/// The guard's memory of the broker's answers to its looks (INTERIM(v32),
-/// the proposal of 2026-11-27, A1): since when every look was refused or
-/// not answered, and where the last answered look found the stream's last
-/// write -- what a write accepted since is told by.
+/// The guard's memory of the broker's answers to its looks (the proposal of
+/// 2026-11-27, A1): since when every look was refused or not answered, and
+/// where the last answered look found the stream's last write -- what a
+/// write accepted since is told by.
+/// INTERIM(v32): v32 takes the stream off the lake's write path and this guard with it.
 #[derive(Debug)]
 pub struct Refused {
     after: Duration,
