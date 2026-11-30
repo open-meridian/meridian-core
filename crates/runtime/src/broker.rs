@@ -134,7 +134,7 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
                     Some(Answering::Plugin) | None => false,
                 }
         });
-        // In the users' order, so the file reads as the list does.
+        // Each inbox once; [`rendered`] sorts every allow list.
         for other in theirs {
             if !user.publish.contains(&inboxes[other]) {
                 user.publish.push(inboxes[other].clone());
@@ -404,7 +404,8 @@ fn variable(user: &str) -> String {
     format!("MERIDIAN_NATS_{}", user.to_uppercase().replace('-', "_"))
 }
 
-/// Every user this deployment's broker admits, in the order they are written.
+/// Every user this deployment's broker admits; [`rendered`] writes them by
+/// name.
 ///
 /// Refuses an instance launched with a name that is not a role, or as a name
 /// that is not one of the deployment's components: said here, where the
