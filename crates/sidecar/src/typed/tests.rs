@@ -3010,3 +3010,29 @@ fn every_refusal_reason_answers_the_status_the_contracts_table_gives_it() {
     assert_eq!(answered(meridian_bus::refusal(0, "refused")), Code::Aborted);
     assert_eq!(answered("refused, with no code".to_string()), Code::Aborted);
 }
+
+/// The two reasons whose status the contract's refusals table changed from
+/// the hand-kept match it replaced (ABORTED there), held by value rather
+/// than against the table. No component's refusal reaches a plugin with
+/// either through this path today: the sidecar answers WITHIN_HOLD's before
+/// it (moves.rs), and EXTERNAL_ACCOUNT_NOT_LINKED is the sidecar's own
+/// (configuration.rs). A component that begins to send either is answered
+/// FAILED_PRECONDITION, and this test names the change.
+#[test]
+fn within_hold_and_external_account_not_linked_answer_failed_precondition() {
+    for reason in [
+        RefusalReason::WithinHold,
+        RefusalReason::ExternalAccountNotLinked,
+    ] {
+        let status = super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: "platform.config.command.record-move".into(),
+            detail: meridian_bus::refusal(reason as i32, "refused"),
+        });
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "{}",
+            reason.as_str_name()
+        );
+    }
+}
