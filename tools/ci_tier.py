@@ -18,6 +18,11 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       the jobs this run leaves to the merge queue, by name, as Markdown for
       the run's summary: each still shows as a passed check (a required
       check must), so a green pull request does not mean they ran.
+  ci_tier.py inputs --cli C --platform P --sdk S --sdk-ref R --chart V
+      the run's outside inputs, as the tier job read them, for
+      $GITHUB_OUTPUT: each a full SHA (the chart, a version) or empty where
+      it was not read, and `sdk_ref`, the SDK's commit where it was read and
+      its ref R where not, which the jobs check out.
   ci_tier.py table
       every job, today / pull request (fast tier) / merge queue, as Markdown.
   ci_tier.py suites
@@ -238,6 +243,32 @@ def left(out: dict[str, str]) -> str:
             + "\n".join(f"- {name}" for name in names))
 
 
+# ── The run's outside inputs ───────────────────────────────────────────────
+
+# What a run reads from outside its own tree, read once by the tier job and
+# by every job from there: the CLI's and the platform's commits at their
+# main, the SDK's at the ref tools/ci-sdk.sh chose, and the version of the
+# chart published last, which the upgrade run starts from.
+INPUTS = ("cli", "platform", "sdk", "chart")
+SHA = re.compile(r"^[0-9a-f]{40}$")
+CHART_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$")
+
+
+def valid_input(name: str, value: str) -> bool:
+    return bool((CHART_VERSION if name == "chart" else SHA).match(value or ""))
+
+
+def inputs(read: dict[str, str], sdk_ref: str) -> dict[str, str]:
+    """The tier job's outputs for what it read: each input as read, or
+    empty where it was not read or is not what it should be; and the ref
+    the jobs check the SDK out at, its commit where read."""
+    out = {name: (read.get(name, "").strip() if valid_input(name, read.get(name, "").strip()) else "")
+           for name in INPUTS}
+    out["sdk_ref"] = out["sdk"] or sdk_ref
+    out["unread"] = " ".join(name for name in INPUTS if not out[name])
+    return out
+
+
 # ── The table and the check ────────────────────────────────────────────────
 
 JOBS_UNTIERED = ["ci-local (checks)", "ci-local (lint)", "ci-local (images)", "ci-local (compile)", "ci-local"]
@@ -287,6 +318,19 @@ def job_needs(block: str) -> list[str]:
     return [name.strip() for name in found.group(1).strip("[]").split(",") if name.strip()]
 
 
+# Where each job reads the run's outside inputs from the tier job.
+READS_INPUTS = [
+    ("images", "ref: ${{ needs.tier.outputs.cli }}"),
+    ("images", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
+    ("stages", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
+    ("e2e-harness", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
+    ("e2e-cluster-k3d", "ref: ${{ needs.tier.outputs.platform }}"),
+    ("e2e-cluster-k3d", "CHART: ${{ needs.tier.outputs.chart }}"),
+    ("e2e-cluster-arm64", "ref: ${{ needs.tier.outputs.platform }}"),
+    ("tier", "tools/ci_tier.py inputs"),
+]
+
+
 # The jobs whose failure keeps a change off main and its candidate untagged,
 # besides ci-local's stages: the claims ledger's check and the footprint's
 # judge run on the cluster jobs' measurements, so they gate both.
@@ -331,6 +375,9 @@ def check_text(text: str, local_stages: list[str]) -> list[str]:
         if needle not in text:
             missed.append(f"ci.yaml does not hold {what} ({needle})")
     jobs = jobs_of(text)
+    for job, needle in READS_INPUTS:
+        if needle not in jobs.get(job, "") or (job != "tier" and "tier" not in job_needs(jobs.get(job, ""))):
+            missed.append(f"ci.yaml's {job} does not read the run's outside inputs from the tier job ({needle})")
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             if gate not in job_needs(jobs.get(job, "")):
@@ -399,6 +446,14 @@ def self_test() -> int:
             assert name in ALL_CLUSTERS, name
         for leg in adds.get("stages", []):
             assert any(leg == s["stage"] for s in STAGE_LEGS), leg
+    # The outside inputs: each a full SHA (the chart, a version) or empty;
+    # the SDK checked out at its commit where read, at its ref where not.
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    read = inputs({"cli": sha, "platform": sha, "sdk": sha, "chart": "0.1.512"}, "v0.43.0")
+    assert (read["sdk_ref"], read["chart"], read["unread"]) == (sha, "0.1.512", ""), read
+    unread = inputs({"cli": "", "platform": "main", "sdk": sha[:12], "chart": "latest"}, "v0.43.0")
+    assert [unread[name] for name in INPUTS] == ["", "", "", ""], unread
+    assert (unread["sdk_ref"], unread["unread"]) == ("v0.43.0", "cli platform sdk chart"), unread
     # ci-local and the release candidate wait on the claims ledger's check
     # and the footprint's judge: a workflow where either does not is refused.
     here = pathlib.Path(__file__).resolve().parent.parent
@@ -429,6 +484,10 @@ def main() -> int:
     lp.add_argument("--base", default="")
     lp.add_argument("--head", default="HEAD")
     lp.add_argument("--base-ref", default="")
+    ip = sub.add_parser("inputs")
+    for name in INPUTS:
+        ip.add_argument(f"--{name}", default="")
+    ip.add_argument("--sdk-ref", required=True)
     sub.add_parser("table")
     sub.add_parser("suites")
     c = sub.add_parser("check")
@@ -442,6 +501,14 @@ def main() -> int:
         paths = changed_files(asked.base, asked.head) if pull else None
         out = plan(asked.event, paths, asked.base_ref, asked_tier(asked.head) if pull else "")
         print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
+        return 0
+    if asked.command == "inputs":
+        out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref)
+        for key, value in out.items():
+            print(f"{key}={value}")
+        if out["unread"]:
+            print(f"::warning title=Not read::this run's {out['unread']} could not be read; its jobs read them "
+                  "as before, and it records no proof of its tree", file=sys.stderr)
         return 0
     if asked.command == "suites":
         for group in HARNESS_GROUPS:
