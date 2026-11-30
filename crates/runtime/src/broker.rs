@@ -684,3 +684,7 @@ fn list(subjects: &[String]) -> String {
 #[cfg(test)]
 #[path = "broker/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "broker/parity.rs"]
+mod parity;
