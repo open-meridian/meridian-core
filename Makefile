@@ -1336,8 +1336,9 @@ CLAIMS ?= $(wildcard .e2e-*-claims.jsonl)
 # CI's two tiers (the PO's ruling of 2026-11-08; tools/ci_tier.py): the
 # merge queue's plan runs every stage of ci-local, every harness group and
 # every cluster run, and ci.yaml takes each tiered job from the plan and
-# fails a queue run where a job did not succeed. `ci_tier.py table` lists
-# every job by event.
+# fails a queue run where a job did not succeed, unless an earlier run of
+# every job recorded its proof of the tree, and ci-local reads it again
+# (`ci_tier.py reuse`). `ci_tier.py table` lists every job by event.
 ci-tier-check:
 	@$(PY) tools/ci_tier.py --self-test >/dev/null
 	@$(PY) tools/ci_tier.py check

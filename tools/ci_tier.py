@@ -4,16 +4,24 @@ tier, and the cluster jobs the paths it touches select; the merge queue runs
 everything, every job that ran before the tiers, and is the only authority
 for main.
 
+A queue run passes only if every job of the full table succeeded on the
+exact tree it merges and on the same outside inputs, in this run or in one
+earlier run of ci that recorded so itself as it finished (`proof`); a job
+that did not run never counts, and a missing, unreadable, old or unmatched
+record means the queue runs everything (`reuse`).
+
 This file holds what ci.yaml's tiered jobs run, as data -- the stage legs, the
 harness groups, the cluster runs -- and decides, for a run, which of them run:
 
-  ci_tier.py plan --event E [--base B --head H] [--base-ref R]
+  ci_tier.py plan --event E [--base B --head H] [--base-ref R] [--proved-by N]
       key=value lines for $GITHUB_OUTPUT: each job's matrix, as JSON, and
       what the pull request leaves to the queue. Any event but pull_request,
       a pull request into a branch other than main (R, the branch it merges
       into: a stage branch has no merge queue, ruling 205 of 2026-11-19), a
       pull request whose changes cannot be read, and one whose head commit H
-      carries the trailer `Ci-Tier: full`, run everything.
+      carries the trailer `Ci-Tier: full`, run everything. A merge queue's
+      run told run N proved its tree (`reuse`) runs none of the table, and
+      the jobs that carry a check's name carry every one.
   ci_tier.py left --event E [--base B --head H] [--base-ref R]
       the jobs this run leaves to the merge queue, by name, as Markdown for
       the run's summary: each still shows as a passed check (a required
@@ -31,6 +39,17 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       this repository or the merge queue's, on its first attempt, whose plan
       was everything and whose every job (J, the `needs` of the job that
       tags) succeeded, on outside inputs all read.
+  ci_tier.py reuse --event E --base B --registry G --repository O --cli C ... --chart V
+                   [--verify --proved-by N --decided-at T]
+      the merge queue's: the run whose proof of this tree this run reuses,
+      as `proved_by=`, `decided_at=` and `why=` lines, or none. Reused only
+      where the queue commit merges one pull request onto B, its changes
+      touch none of GUARDED, the outside inputs read are all read and the
+      proof's, and both candidates in G carry the same proof, from a first
+      attempt of a pull request's or the queue's run of O, younger than a
+      day, of this tree and the commit carried, with a version naming it.
+      Any failure to read names none. With --verify (ci-local's), fails
+      unless the proof read again at T names run N.
   ci_tier.py table
       every job, today / pull request (fast tier) / merge queue, as Markdown.
   ci_tier.py suites
@@ -42,7 +61,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       aggregate ci-local fails a non-pull-request run where a job did not
       succeed (a skipped job passes a required check, so none may pass the
       queue by being skipped); and ci-local and the release candidate wait
-      on the claims ledger's check and the footprint's judge.
+      on the claims ledger's check and the footprint's judge; a reuse skips
+      every job of the table but the tier job, the checks stage and ci-local,
+      which reads the proof again.
   ci_tier.py --self-test
 
 Standard library only, as the gate's other tools.
@@ -199,11 +220,15 @@ def asked_tier(head: str) -> str:
     return ",".join(value.strip() for value in done.stdout.split(",") if value.strip())
 
 
-def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "") -> dict[str, str]:
+def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "",
+         proved_by: str = "") -> dict[str, str]:
     """The outputs a run's tier job writes: each tiered job's matrix and
     what is left to the queue, as JSON. A pull request into a branch other
     than main runs everything: no merge queue runs after it (ruling 205).
-    So does one whose head commit asks for it (`Ci-Tier: full`)."""
+    So does one whose head commit asks for it (`Ci-Tier: full`). A merge
+    queue's run that reuses run `proved_by`'s proof runs none of the table:
+    `reuse` says so to every job, and the jobs that carry a check's name
+    carry every harness group's and cluster run's."""
     if event != "pull_request":
         chosen = {"full": True, "why": [f"{event}: everything runs"]}
     elif base_ref and base_ref != "main":
@@ -230,7 +255,19 @@ def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "
         "clusters_left": json.dumps({"include": left_clusters}),
         "clusters_left_any": "true" if left_clusters else "false",
         "why": json.dumps(chosen["why"]),
+        "reuse": "false",
+        "proved_by": "",
     }
+    if event == "merge_group" and proved_by.isdigit():
+        out.update({
+            "reuse": "true",
+            "proved_by": proved_by,
+            "harness_left": json.dumps({"include": HARNESS_GROUPS}),
+            "harness_left_any": "true",
+            "clusters_left": json.dumps({"include": CLUSTERS}),
+            "clusters_left_any": "true",
+            "why": json.dumps([f"run {proved_by} proved this tree on these inputs: no job of the table runs again"]),
+        })
     return out
 
 
@@ -240,6 +277,9 @@ def left(out: dict[str, str]) -> str:
     queue-only jobs. The harness and cluster ones still report a passed
     check (e2e-harness-left, e2e-cluster-left: a required check must pass),
     so the run's summary says plainly that they did not run."""
+    if out.get("reuse") == "true":
+        return (f"### Proved by run {out['proved_by']}\n\nNo job of the table runs in this run: run "
+                f"{out['proved_by']} ran every one on this tree and these outside inputs, and each succeeded.")
     if out["full"] == "true":
         return "### Left to the merge queue\n\nNone: every job runs in this run."
     ran = set(json.loads(out["stage_names"]))
@@ -339,6 +379,138 @@ def carried() -> str:
     return git_out("rev-parse", "HEAD^2") or git_out("rev-parse", "HEAD")
 
 
+# ── The queue reuses a proof: all or nothing ───────────────────────────────
+
+# The merge queue's run reuses an earlier run's proof of its tree, and runs
+# none of the table again, only where every one of these holds; anything
+# else, an error reading the candidate included, runs everything. The queue
+# commit merges one pull request onto its base; its diff touches none of the
+# files that write or read the proof; the outside inputs this run read are
+# all read and the proof's; and both candidates, tested-<tree>, carry the
+# same proof, from a first attempt of a pull request's or the queue's run in
+# this repository, younger than PROOF_MAX_AGE, naming this tree and the
+# commit the branch carried, and say a version naming that commit, which
+# publish promotes. ci-local reads the proof again before it passes.
+PROOF_MAX_AGE = datetime.timedelta(hours=24)
+VERIFY_WITHIN = datetime.timedelta(hours=1)
+GUARDED = (".github/*", "tools/ci_tier.py", "tools/release-candidate.sh")
+CANDIDATES = ("meridian-runtime", "meridian-analytics")
+PROOF_KEYS = ("format", "tree", "commit", "run", "attempt", "event", "repository", "time", *INPUTS)
+
+
+def proof_of(candidate: dict | None) -> dict[str, str] | None:
+    """A candidate's proof, its annotations under PROOF_PREFIX, or None."""
+    annotations = (candidate or {}).get("annotations")
+    if not isinstance(annotations, dict):
+        return None
+    proof = {key[len(PROOF_PREFIX):]: value for key, value in annotations.items()
+             if isinstance(key, str) and key.startswith(PROOF_PREFIX) and isinstance(value, str)}
+    return proof or None
+
+
+def refuse_proof(proof: dict[str, str], tree: str, commit: str, repository: str, current: dict[str, str],
+                 now: datetime.datetime) -> str:
+    """Why a proof does not hold for this run, or nothing where it does."""
+    missing = [key for key in PROOF_KEYS if not proof.get(key)]
+    if missing:
+        return f"it names no {' '.join(missing)}"
+    if proof["format"] != PROOF_FORMAT:
+        return f"it is of format {proof['format']}, not {PROOF_FORMAT}"
+    if proof["tree"] != tree:
+        return f"it proves tree {proof['tree']}, not this run's {tree}"
+    if proof["event"] not in PROOF_EVENTS:
+        return f"it is a {proof['event']} run's"
+    if proof["attempt"] != "1":
+        return f"it is attempt {proof['attempt']}'s, not a first attempt's"
+    if proof["repository"] != repository:
+        return f"it is {proof['repository']}'s, not {repository}'s"
+    if proof["commit"] != commit:
+        return f"it names commit {proof['commit']}, not {commit}, the commit the branch carried"
+    if not proof["run"].isdigit():
+        return f"it names run {proof['run']}"
+    for name in INPUTS:
+        if proof[name] != current[name]:
+            return f"its {name} is {proof[name]}, and this run read {current[name]}"
+    try:
+        when = datetime.datetime.strptime(proof["time"], WHEN).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return f"its time {proof['time']} could not be read"
+    if when > now:
+        return f"its time {proof['time']} is after this run's"
+    if now - when > PROOF_MAX_AGE:
+        return f"it is from {proof['time']}, older than {PROOF_MAX_AGE}"
+    return ""
+
+
+def decide(event: str, base: str, first_parent: str, changed: list[str] | None, tree: str, commit: str,
+           repository: str, current: dict[str, str], reader, now: datetime.datetime) -> tuple[str, str]:
+    """The run whose proof this merge-queue run reuses, or nothing, and why.
+    `reader(tree, image)` is a candidate as `release-candidate.sh read` says
+    it, or None where it could not be read."""
+    if event != "merge_group":
+        return "", f"a {event} run reuses nothing"
+    if not (SHA.match(base) and first_parent == base):
+        return "", "the queue commit is not one pull request merged onto its base: everything runs"
+    if changed is None:
+        return "", "the queue's changes could not be read: everything runs"
+    guarded = sorted({path for path in changed for glob in GUARDED if fnmatch.fnmatch(path, glob)})
+    if guarded:
+        return "", f"the queue's changes touch {guarded[0]}, which writes or reads the proof: everything runs"
+    unread = [name for name in INPUTS if not valid_input(name, current.get(name, ""))]
+    if unread:
+        return "", f"this run's {' '.join(unread)} was not read: everything runs"
+    if not (SHA.match(tree) and SHA.match(commit)):
+        return "", "this run's tree or commit could not be read: everything runs"
+    proofs = []
+    for image in CANDIDATES:
+        candidate = reader(tree, image)
+        if candidate is None:
+            return "", f"{image}:tested-{tree} could not be read: everything runs"
+        version = candidate.get("version") if isinstance(candidate, dict) else None
+        named = version.rpartition("+")[2] if isinstance(version, str) and "+" in version else ""
+        if len(named) < 7 or not commit.startswith(named):
+            return "", f"{image}:tested-{tree} says version {version!r}, which does not name {commit}: everything runs"
+        proof = proof_of(candidate)
+        if proof is None:
+            return "", f"{image}:tested-{tree} carries no proof: everything runs"
+        why = refuse_proof(proof, tree, commit, repository, current, now)
+        if why:
+            return "", f"{image}:tested-{tree}'s proof does not hold: {why}: everything runs"
+        proofs.append(proof)
+    if any(proof != proofs[0] for proof in proofs):
+        return "", "the candidates carry different proofs: everything runs"
+    return proofs[0]["run"], f"run {proofs[0]['run']} proved tree {tree} on these inputs at {proofs[0]['time']}"
+
+
+def read_candidate(tree: str, repository: str, command: tuple[str, ...] = ("tools/release-candidate.sh",),
+                   seconds: int = 25) -> dict | None:
+    """`release-candidate.sh read`'s answer, or None on any failure."""
+    try:
+        done = subprocess.run([*command, "read", tree, repository], capture_output=True, text=True, timeout=seconds)
+        answer = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
+def verify(proved_by: str, decided_at: str, decide_again, now: datetime.datetime) -> str:
+    """ci-local's: why a run told to reuse run `proved_by`'s proof at
+    `decided_at` may not, or nothing where the proof still holds then.
+    `decide_again(at)` is decide()'s answer at that time."""
+    if not proved_by.isdigit():
+        return f"the tier job named no run, {proved_by!r}"
+    try:
+        at = datetime.datetime.strptime(decided_at, WHEN).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return f"the tier job's time {decided_at!r} could not be read"
+    if not (datetime.timedelta(0) <= now - at <= VERIFY_WITHIN):
+        return f"the tier job decided at {decided_at}, not within {VERIFY_WITHIN} before now"
+    run, why = decide_again(at)
+    if run != proved_by:
+        return f"read again, the proof does not hold: {why}"
+    return ""
+
+
 # ── The table and the check ────────────────────────────────────────────────
 
 JOBS_UNTIERED = ["ci-local (checks)", "ci-local (lint)", "ci-local (images)", "ci-local (compile)", "ci-local"]
@@ -407,6 +579,19 @@ READS_INPUTS = [
 GATING = ["claims-check", "footprint-judge"]
 
 
+# What a merge queue's run that reuses a proof runs: the tier job, the
+# checks stage and ci-local, which reads the proof again. Every other job of
+# the table, and the job that tags, is skipped by the tier job's `reuse`.
+REUSE_GATE = "needs.tier.outputs.reuse != 'true'"
+REUSE_RUNS = ["tier", "static", "ci-local"]
+
+
+def job_if(block: str) -> str:
+    """A job's own `if:`, folded or on one line."""
+    found = re.search(r"(?ms)^    if:(.*?)(?=^    [A-Za-z_-]+:)", block)
+    return " ".join(found.group(1).split()) if found else ""
+
+
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     return check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile))
 
@@ -464,6 +649,31 @@ def check_text(text: str, local_stages: list[str]) -> list[str]:
         for gate in GATING:
             if gate not in job_needs(jobs.get(job, "")):
                 missed.append(f"ci.yaml's {job} does not wait on {gate}: a failed one would not keep the change off main")
+    # The reuse of a proof: all or nothing, read again by ci-local.
+    reused = plan("merge_group", [], proved_by="1")
+    if (reused["reuse"] != "true" or json.loads(reused["harness_left"])["include"] != HARNESS_GROUPS
+            or json.loads(reused["clusters_left"])["include"] != CLUSTERS):
+        missed.append("a merge queue's plan that reuses a proof does not carry every harness group's and cluster run's check")
+    if plan("merge_group", [])["reuse"] != "false" or plan("pull_request", [], proved_by="1")["reuse"] != "false":
+        missed.append("a plan reuses a proof where no merge queue's run found one")
+    for job in [j for j in PROOF_JOBS if j not in REUSE_RUNS] + ["release-candidate"]:
+        if REUSE_GATE not in job_if(jobs.get(job, "")) or "tier" not in job_needs(jobs.get(job, "")):
+            missed.append(f"ci.yaml's {job} is not skipped by the tier job's `reuse` ({REUSE_GATE}): "
+                          "a reuse must run none of the table")
+    for job, needle in (
+        ("tier", "tools/ci_tier.py reuse"),
+        ("tier", '${PROVED_BY:+--proved-by "$PROVED_BY"}'),
+        ("tier", "reuse: ${{ steps.plan.outputs.reuse }}"),
+        ("static", "RUN_STAGE: ${{ matrix.stage == 'checks' || needs.tier.outputs.reuse != 'true' }}"),
+        ("ci-local", "tools/ci_tier.py reuse --verify"),
+        ("ci-local", 'all(.result == "skipped")'),
+        *((carrier, "PROVED_BY: ${{ needs.tier.outputs.proved_by }}") for carrier in CARRIERS),
+    ):
+        if needle not in jobs.get(job, ""):
+            missed.append(f"ci.yaml's {job} does not hold the reuse of a proof as the plan says ({needle})")
+    static = jobs.get("static", "")
+    if static.count("if: env.RUN_STAGE == 'true'") != len(re.findall(r"(?m)^      - (?:name|uses):", static)) - 1:
+        missed.append("ci.yaml's static runs a step on a reuse other than the checks stage's")
     return missed
 
 
@@ -510,6 +720,97 @@ def planted_writes() -> list[tuple[str, bool]]:
         ("6: a workflow_dispatch run records no proof", written(event="workflow_dispatch")[0] is None),
         ("7: a pull request's run from a fork records no proof", written(same_repo=False)[0] is None),
         ("a run that did not read its chart records no proof", written(read={**READ, "chart": ""})[0] is None),
+    ]
+
+
+BASE_SHA = "f" * 40                        # the queue's base, main
+PROVED = "46430261544"                      # the run written() names
+
+
+def candidate(version: str = f"0.1.900+{HEAD_SHA[:9]}", annotations: dict | None = None, **changed) -> dict:
+    """A candidate as `release-candidate.sh read` says it: tagged by the
+    run written() describes, with the changes named."""
+    record, _ = written(**changed)
+    return {"annotations": dict(record or {}) if annotations is None else annotations, "version": version}
+
+
+def reused(store: dict | None = None, **changed) -> tuple[str, str]:
+    """decide() for the merge queue's run of tree T1, carrying HEAD_SHA onto
+    BASE_SHA, on READ, at NOW, over a store of candidates by (tree, image):
+    by default both, tagged by a full green pull request's run an hour ago."""
+    held = {(T1, image): candidate() for image in CANDIDATES} if store is None else store
+    run = dict(event="merge_group", base=BASE_SHA, first_parent=BASE_SHA, changed=["crates/bor/src/lib.rs"],
+               tree=T1, commit=HEAD_SHA, repository="open-meridian/meridian-core", current=dict(READ),
+               reader=lambda tree, image: held.get((tree, image)), now=NOW)
+    run.update(changed)
+    return decide(**run)
+
+
+def both(**changed) -> dict:
+    return {(T1, image): candidate(**changed) for image in CANDIDATES}
+
+
+def planted_reuses() -> list[tuple[str, str]]:
+    """Each case, and the run it would reuse: none, or it is not refused."""
+    hour = datetime.timedelta(hours=1)
+    told = lambda at: reused(now=at)  # noqa: E731 -- the proof, read again
+    return [
+        ("1: main moved after the pull request's run: this tree has no candidate", reused(tree=T2)[0]),
+        ("2-7: a candidate tagged again by a run that recorded no proof carries none",
+         reused(both(annotations={}))[0]),
+        ("2-7: a candidate whose proof lacks a field", reused({k: {**c, "annotations": {
+            key: value for key, value in c["annotations"].items() if not key.endswith(".sdk")}}
+            for k, c in both().items()})[0]),
+        ("5: a proof that says attempt 2", reused(both(annotations={
+            **candidate()["annotations"], PROOF_PREFIX + "attempt": "2"}))[0]),
+        ("6: a proof that says workflow_dispatch", reused(both(annotations={
+            **candidate()["annotations"], PROOF_PREFIX + "event": "workflow_dispatch"}))[0]),
+        ("7: a proof of another repository's run (a fork's)", reused(both(repository="someone/meridian-core"))[0]),
+        ("a proof of another format", reused(both(annotations={
+            **candidate()["annotations"], PROOF_PREFIX + "format": "2"}))[0]),
+        ("8: a proof for a different tree, under this tree's tag", reused(both(tree=T2))[0]),
+        ("8: a proof naming another commit than the one the branch carried", reused(both(commit=OTHER_SHA))[0]),
+        ("9: the CLI's main moved", reused(current={**READ, "cli": "9" * 40})[0]),
+        ("9: the platform's main moved", reused(current={**READ, "platform": "9" * 40})[0]),
+        ("9: the SDK's branch moved", reused(current={**READ, "sdk": "9" * 40})[0]),
+        ("9: a chart was published since", reused(current={**READ, "chart": "0.1.513"})[0]),
+        ("9: this run did not read its chart", reused(current={**READ, "chart": ""})[0]),
+        ("10: the proof is older than a day", reused(both(now=NOW - 25 * hour))[0]),
+        ("10: the proof is dated after this run", reused(both(now=NOW + hour))[0]),
+        ("11: the analytics image's candidate is missing", reused({(T1, CANDIDATES[0]): candidate()})[0]),
+        ("11: the runtime image's candidate is missing", reused({(T1, CANDIDATES[1]): candidate()})[0]),
+        ("11: the version does not name the commit the branch carried",
+         reused(both(version=f"0.1.900+{OTHER_SHA[:9]}"))[0]),
+        ("11: the version names no commit", reused(both(version="0.1.900"))[0]),
+        ("11: the two candidates carry different runs' proofs",
+         reused({(T1, CANDIDATES[0]): candidate(), (T1, CANDIDATES[1]): candidate(run="46430261545")})[0]),
+        ("12: the registry does not answer", reused({})[0]),
+        ("12: release-candidate.sh fails", str(read_candidate(T1, "r", ("false",)))),
+        ("12: release-candidate.sh says what is not JSON", str(read_candidate(T1, "r", ("sh", "-c", "echo no")))),
+        ("12: release-candidate.sh says JSON that is not a candidate",
+         str(read_candidate(T1, "r", ("sh", "-c", "echo '[1]'")))),
+        ("12: release-candidate.sh runs out of time",
+         str(read_candidate(T1, "r", ("sh", "-c", "sleep 5"), seconds=1))),
+        ("12: release-candidate.sh is not there", str(read_candidate(T1, "r", ("/nonexistent/release-candidate.sh",)))),
+        ("13: the queue's changes touch .github/", reused(changed=[".github/workflows/ci.yaml"])[0]),
+        ("13: the queue's changes touch tools/ci_tier.py", reused(changed=["crates/x.rs", "tools/ci_tier.py"])[0]),
+        ("13: the queue's changes touch tools/release-candidate.sh",
+         reused(changed=["tools/release-candidate.sh"])[0]),
+        ("13: the queue's changes could not be read", reused(changed=None)[0]),
+        ("14: the queue commit's first parent is not its base (a group of more than one)",
+         reused(first_parent=OTHER_SHA)[0]),
+        ("a pull request's run reuses nothing", reused(event="pull_request")[0]),
+        ("15: ci-local reads the proof again and it does not hold",
+         "x" if not verify(PROVED, NOW.strftime(WHEN), lambda at: reused(both(now=NOW - 25 * hour), now=at),
+                           NOW + datetime.timedelta(minutes=3)) else ""),
+        ("15: ci-local is told another run than the proof names",
+         "x" if not verify("46430261545", NOW.strftime(WHEN), told, NOW) else ""),
+        ("15: ci-local is told no run", "x" if not verify("", NOW.strftime(WHEN), told, NOW) else ""),
+        ("15: ci-local is told a time it cannot read", "x" if not verify(PROVED, "now", told, NOW) else ""),
+        ("15: ci-local is told a time long before now",
+         "x" if not verify(PROVED, (NOW - 2 * hour).strftime(WHEN), told, NOW) else ""),
+        ("15: ci-local is told a time after now", "x" if not verify(PROVED, (NOW + hour).strftime(WHEN), told, NOW)
+         else ""),
     ]
 
 
@@ -590,6 +891,24 @@ def self_test() -> int:
     assert written(event="merge_group", same_repo=False)[0] is not None
     for case, refused in planted_writes():
         assert refused, f"planted case not refused: {case}"
+    # The reuse: a full green run's proof of this tree and these inputs,
+    # from a pull request's run or the queue's, both candidates naming the
+    # commit carried, is reused, and holds when ci-local reads it again.
+    assert reused() == (PROVED, f"run {PROVED} proved tree {T1} on these inputs at 2026-11-30T11:00:00Z"), reused()
+    assert reused(both(event="merge_group"))[0] == PROVED
+    assert reused(both(now=NOW - datetime.timedelta(hours=23, minutes=59)))[0] == PROVED
+    assert reused(changed=[])[0] == PROVED
+    assert verify(PROVED, NOW.strftime(WHEN), lambda at: reused(now=at), NOW + datetime.timedelta(minutes=4)) == ""
+    for case, run in planted_reuses():
+        assert run in ("", "None"), f"planted case not refused: {case}"
+    # And it reaches no job: the plan of a queue's run that reuses carries
+    # every required check by name, and no other run's plan reuses.
+    plan_reused = plan("merge_group", [], proved_by=PROVED)
+    assert (plan_reused["reuse"], plan_reused["proved_by"], plan_reused["full"]) == ("true", PROVED, "true")
+    assert plan("merge_group", [], proved_by="")["reuse"] == "false"
+    assert plan("merge_group", [], proved_by="run 1")["reuse"] == "false"
+    assert plan("pull_request", [], proved_by=PROVED)["reuse"] == "false"
+    assert plan("workflow_dispatch", [], proved_by=PROVED)["reuse"] == "false"
     # ci-local and the release candidate wait on the claims ledger's check
     # and the footprint's judge: a workflow where either does not is refused.
     here = pathlib.Path(__file__).resolve().parent.parent
@@ -609,6 +928,16 @@ def self_test() -> int:
     block = jobs_of(workflow)["release-candidate"]
     unwaited = workflow.replace(block, block.replace(", stages,", ",", 1))
     assert any("release-candidate does not wait on stages" in m for m in check_text(unwaited, stages))
+    # A job of the table that a reuse does not skip, or a step of static's
+    # that runs on one, is refused.
+    for job in ("e2e-cluster-k3d", "release-candidate", "footprint-judge"):
+        block = jobs_of(workflow)[job]
+        ungated = workflow.replace(block, block.replace(f" && {REUSE_GATE}", "", 1).replace(f"{REUSE_GATE}\n      && ", "", 1))
+        assert ungated != workflow, job
+        assert any(f"{job} is not skipped" in m for m in check_text(ungated, stages)), (job, check_text(ungated, stages))
+    block = jobs_of(workflow)["static"]
+    ungated = workflow.replace(block, block.replace("        if: env.RUN_STAGE == 'true'\n", "", 1))
+    assert any("static runs a step on a reuse" in m for m in check_text(ungated, stages))
     print("ci_tier: self-test OK")
     return 0
 
@@ -627,6 +956,18 @@ def main() -> int:
     lp.add_argument("--base", default="")
     lp.add_argument("--head", default="HEAD")
     lp.add_argument("--base-ref", default="")
+    for parsed in (p, lp):
+        parsed.add_argument("--proved-by", default="", help="the run whose proof a merge queue's run reuses")
+    rp = sub.add_parser("reuse")
+    rp.add_argument("--event", required=True)
+    rp.add_argument("--base", default="")
+    rp.add_argument("--registry", required=True, help="where the candidates are, as ghcr.io/<owner>")
+    rp.add_argument("--repository", required=True)
+    for name in INPUTS:
+        rp.add_argument(f"--{name}", default="")
+    rp.add_argument("--verify", action="store_true")
+    rp.add_argument("--proved-by", default="")
+    rp.add_argument("--decided-at", default="")
     ip = sub.add_parser("inputs")
     for name in INPUTS:
         ip.add_argument(f"--{name}", default="")
@@ -647,7 +988,7 @@ def main() -> int:
     if asked.command in ("plan", "left"):
         pull = asked.event == "pull_request" and asked.base
         paths = changed_files(asked.base, asked.head) if pull else None
-        out = plan(asked.event, paths, asked.base_ref, asked_tier(asked.head) if pull else "")
+        out = plan(asked.event, paths, asked.base_ref, asked_tier(asked.head) if pull else "", asked.proved_by)
         print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
         return 0
     if asked.command == "inputs":
@@ -657,6 +998,25 @@ def main() -> int:
         if out["unread"]:
             print(f"::warning title=Not read::this run's {out['unread']} could not be read; its jobs read them "
                   "as before, and it records no proof of its tree", file=sys.stderr)
+        return 0
+    if asked.command == "reuse":
+        def decide_here(now: datetime.datetime) -> tuple[str, str]:
+            return decide(asked.event, asked.base, git_out("rev-parse", "HEAD^1"),
+                          changed_files(asked.base, "HEAD") if asked.base else None, git_out("rev-parse", "HEAD^{tree}"),
+                          carried(), asked.repository, {name: getattr(asked, name) for name in INPUTS},
+                          lambda tree, image: read_candidate(tree, f"{asked.registry}/{image}"), now)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        if asked.verify:
+            why = verify(asked.proved_by, asked.decided_at, decide_here, now)
+            if why:
+                print(f"::error title=The proof does not hold::this run was told to reuse run {asked.proved_by}'s "
+                      f"proof, and {why}")
+                return 1
+            print(f"ci-tier reuse: run {asked.proved_by}'s proof of this tree holds, read again")
+            return 0
+        run, why = decide_here(now)
+        print(f"proved_by={run}\ndecided_at={now.strftime(WHEN)}\nwhy={why}")
+        print(f"ci-tier reuse: {why}", file=sys.stderr)
         return 0
     if asked.command == "proof":
         try:

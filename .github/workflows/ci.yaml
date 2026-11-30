@@ -67,6 +67,16 @@ jobs:
   # same ones, and the run can say which it read. One that cannot be read is
   # said, and the jobs read it as before: the CLI and the platform at their
   # main, the SDK at its ref, the latest chart.
+  #
+  # And, on the merge queue, an earlier run's proof of the tree it merges
+  # (tools/ci_tier.py reuse): where a pull request's run from this
+  # repository, or the queue's, ran every job of the table on this tree and
+  # these outside inputs, each to success, and recorded so on the release
+  # candidate as it finished, this run runs none of them again -- all or
+  # nothing. Only the checks stage and ci-local run, and ci-local reads the
+  # proof again before it passes. Any doubt runs everything: a candidate
+  # that cannot be read, a proof older than a day, a group of more than one
+  # pull request, or a change to the files that write or read the proof.
   tier:
     name: ci-tier
     runs-on: ubuntu-24.04
@@ -89,6 +99,9 @@ jobs:
       clusters: ${{ steps.plan.outputs.clusters }}
       clusters_left: ${{ steps.plan.outputs.clusters_left }}
       clusters_left_any: ${{ steps.plan.outputs.clusters_left_any }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      proved_by: ${{ steps.plan.outputs.proved_by }}
+      decided_at: ${{ steps.proof.outputs.decided_at }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -153,6 +166,31 @@ jobs:
           python3 tools/ci_tier.py inputs --cli "$cli" --platform "$platform" --sdk "$sdk" --sdk-ref "$SDK_REF" \
             --chart "$chart" | tee -a "$GITHUB_OUTPUT"
 
+      - uses: docker/setup-buildx-action@v3
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+
+      # The queue's only: a step that fails or runs out of time names no
+      # run, and everything runs.
+      - name: An earlier run's proof of this tree
+        id: proof
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 3
+        working-directory: workspace/meridian-core
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          CLI: ${{ steps.inputs.outputs.cli }}
+          PLATFORM: ${{ steps.inputs.outputs.platform }}
+          SDK: ${{ steps.inputs.outputs.sdk }}
+          CHART: ${{ steps.inputs.outputs.chart }}
+        run: |
+          python3 tools/ci_tier.py reuse --event merge_group --base "$BASE" --registry "ghcr.io/$OWNER" \
+            --repository "$REPOSITORY" --cli "$CLI" --platform "$PLATFORM" --sdk "$SDK" --chart "$CHART" \
+            | tee -a "$GITHUB_OUTPUT"
+
       - name: The plan
         id: plan
         working-directory: workspace/meridian-core
@@ -161,23 +199,40 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PROVED_BY: ${{ steps.proof.outputs.proved_by }}
         run: |
-          python3 tools/ci_tier.py plan --event "$EVENT" ${BASE:+--base "$BASE" --head "$HEAD"} ${BASE_REF:+--base-ref "$BASE_REF"} | tee -a "$GITHUB_OUTPUT"
+          python3 tools/ci_tier.py plan --event "$EVENT" ${BASE:+--base "$BASE" --head "$HEAD"} ${BASE_REF:+--base-ref "$BASE_REF"} ${PROVED_BY:+--proved-by "$PROVED_BY"} | tee -a "$GITHUB_OUTPUT"
           { echo "## This run's tier ($EVENT)"; echo; python3 tools/ci_tier.py table; echo
-            python3 tools/ci_tier.py left --event "$EVENT" ${BASE:+--base "$BASE" --head "$HEAD"} ${BASE_REF:+--base-ref "$BASE_REF"}
+            python3 tools/ci_tier.py left --event "$EVENT" ${BASE:+--base "$BASE" --head "$HEAD"} ${BASE_REF:+--base-ref "$BASE_REF"} ${PROVED_BY:+--proved-by "$PROVED_BY"}
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The two stages that need no image: beside the builds, not after them.
+  # On a merge queue's run that reuses an earlier run's proof, the checks
+  # stage still runs -- it polices the queue's own merge commit -- and lint
+  # does not.
   static:
     name: ci-local (${{ matrix.stage }})
+    needs: tier
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUN_STAGE: ${{ matrix.stage == 'checks' || needs.tier.outputs.reuse != 'true' }}
     strategy:
       fail-fast: false
       matrix:
         stage: [checks, lint]
     steps:
+      - name: Proved by an earlier run
+        if: env.RUN_STAGE != 'true'
+        env:
+          PROVED_BY: ${{ needs.tier.outputs.proved_by }}
+          STAGE: ${{ matrix.stage }}
+        run: |
+          echo "::notice title=Proved by run $PROVED_BY::ci-local ($STAGE) did not run here: run $PROVED_BY ran it on this tree and these outside inputs, and it succeeded."
+
       - uses: actions/checkout@v4
+        if: env.RUN_STAGE == 'true'
         with:
           # Full history, so the base commit resolves.
           fetch-depth: 0
@@ -188,6 +243,7 @@ jobs:
       # rather than passing on that. See the review finding on meridian-core#5,
       # where it reported success having inspected nothing.
       - name: Resolve the contract-diff base
+        if: env.RUN_STAGE == 'true'
         working-directory: workspace/meridian-core
         run: |
           case "${{ github.event_name }}" in
@@ -203,6 +259,7 @@ jobs:
           echo "CONTRACT_DIFF_BASE=$base" >> "$GITHUB_ENV"
 
       - name: Free the runner's disk
+        if: env.RUN_STAGE == 'true'
         working-directory: workspace/meridian-core
         run: tools/free-runner-disk.sh
 
@@ -210,6 +267,7 @@ jobs:
       # cache where a run kept them (tools/ci-tools.txt): a release-download
       # outage is no verdict on a change.
       - uses: ./workspace/meridian-core/.github/actions/ci-tools
+        if: env.RUN_STAGE == 'true'
         with:
           tools: sccache nextest cargo-deny protoc
 
@@ -217,6 +275,7 @@ jobs:
       # No Rust is installed on the runner, deliberately: the container is the
       # only place a version is chosen.
       - name: make ci-stage
+        if: env.RUN_STAGE == 'true'
         working-directory: workspace/meridian-core
         env:
           DOCKER_BUILDKIT: "1"
@@ -237,6 +296,7 @@ jobs:
   images:
     name: ci-local (${{ matrix.stage }})
     needs: tier
+    if: ${{ needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -453,6 +513,9 @@ jobs:
   # handed on as the run's artifact.
   compile:
     name: ci-local (${{ matrix.stage }})
+    needs: tier
+    # Not waiting on the tier job's success: only on its saying reuse.
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -530,8 +593,9 @@ jobs:
       contents: read
       checks: write
     # Run even when a build failed, to fail by name here rather than be
-    # skipped: GitHub counts a skipped required check as passed.
-    if: ${{ !cancelled() }}
+    # skipped: GitHub counts a skipped required check as passed. Skipped
+    # only on a merge queue's run that reuses an earlier run's proof.
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -687,14 +751,29 @@ jobs:
       # of the tiers too, each succeeded, none skipped, the plan everything:
       # the merge queue can never pass by a job not running. The claims
       # ledger's check and the footprint's judge among them, so a failed one
-      # keeps the change off main and its candidate untagged.
+      # keeps the change off main and its candidate untagged. Or, on a
+      # merge queue's run that reuses an earlier run's proof, the tier job
+      # and the checks stage succeeded and no other job ran -- all or
+      # nothing -- and the proof, read again below, holds.
       - name: Every stage passed, and on the queue every job of the merge queue's run succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
           FULL: ${{ needs.tier.outputs.full }}
+          REUSE: ${{ needs.tier.outputs.reuse }}
+          PROVED_BY: ${{ needs.tier.outputs.proved_by }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if [ "$REUSE" = true ]; then
+            [ "$EVENT" = merge_group ] && [ "$FULL" = true ] \
+              || { echo "::error::only a merge queue's run whose plan is every job reuses a proof"; exit 1; }
+            echo "$NEEDS" | jq -e '[.tier, .static] | all(.result == "success")' >/dev/null \
+              || { echo "::error::the tier job or the checks stage did not pass"; exit 1; }
+            echo "$NEEDS" | jq -e '[del(.tier, .static)[]] | all(.result == "skipped")' >/dev/null \
+              || { echo "::error::this run reuses run $PROVED_BY's proof, and a job of the table ran: all or nothing"; exit 1; }
+            echo "::notice title=Proved by run $PROVED_BY::every job of the table ran in run $PROVED_BY on this tree and these outside inputs, and succeeded"
+            exit 0
+          fi
           echo "$NEEDS" | jq -e '[.tier, .static, .images, .compile, .stages] | all(.result == "success")' >/dev/null \
             || { echo "::error::a stage of ci-local did not pass"; exit 1; }
           if [ "$EVENT" = pull_request ]; then
@@ -705,6 +784,34 @@ jobs:
             echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' >/dev/null \
               || { echo "::error::not every job of the merge queue's run succeeded: none may pass the queue skipped"; exit 1; }
           fi
+
+      - uses: actions/checkout@v4
+        if: needs.tier.outputs.reuse == 'true'
+        with:
+          # The queue commit and both its parents.
+          fetch-depth: 2
+          path: workspace/meridian-core
+
+      - uses: docker/setup-buildx-action@v3
+        if: needs.tier.outputs.reuse == 'true'
+
+      - name: The proof this run reuses, read again
+        if: needs.tier.outputs.reuse == 'true'
+        working-directory: workspace/meridian-core
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          PROVED_BY: ${{ needs.tier.outputs.proved_by }}
+          DECIDED_AT: ${{ needs.tier.outputs.decided_at }}
+          CLI: ${{ needs.tier.outputs.cli }}
+          PLATFORM: ${{ needs.tier.outputs.platform }}
+          SDK: ${{ needs.tier.outputs.sdk }}
+          CHART: ${{ needs.tier.outputs.chart }}
+        run: |
+          python3 tools/ci_tier.py reuse --verify --proved-by "$PROVED_BY" --decided-at "$DECIDED_AT" \
+            --event merge_group --base "$BASE" --registry "ghcr.io/$OWNER" --repository "$REPOSITORY" \
+            --cli "$CLI" --platform "$PLATFORM" --sdk "$SDK" --chart "$CHART"
 
   # The plugin harness's suites (ruling 556): `make e2e-harness`, a few suites
   # per job, beside the stages rather than in one, so the longest of them is
@@ -718,7 +825,7 @@ jobs:
     # Its groups the plan's (tools/ci_tier.py HARNESS_GROUPS): every one on
     # the queue; on a pull request, those its paths select. Run unless the
     # plan says none, so a plan that could not be read fails it.
-    if: ${{ !cancelled() && needs.tier.outputs.harness_any != 'false' }}
+    if: ${{ !cancelled() && needs.tier.outputs.harness_any != 'false' && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     # Half again its slowest green group's run, 11.6 minutes over 25 runs
     # (2026-11-19), so a runner that dies frees the queue soon.
@@ -776,7 +883,8 @@ jobs:
 
   # A required check the pull request's tier leaves to the merge queue,
   # under its own name, so the pull request can be queued: it runs nothing
-  # and says so. Never on the queue, whose plan leaves nothing.
+  # and says so. On the queue only where its run reuses an earlier run's
+  # proof of the tree, and then every group's, saying which run proved it.
   e2e-harness-left:
     needs: tier
     if: ${{ needs.tier.outputs.harness_left_any == 'true' }}
@@ -788,11 +896,18 @@ jobs:
     steps:
       # Its check passes, as a required check must; the summary and the
       # notice say it did not run, so a green pull request is not read as
-      # these suites passing (the tier job's summary lists every job left).
+      # these suites passing (the tier job's summary lists every job left),
+      # and on the queue which run proved it.
       - name: Left to the merge queue
         env:
           JOB: e2e-harness (${{ matrix.group }})
+          PROVED_BY: ${{ needs.tier.outputs.proved_by }}
         run: |
+          if [ -n "$PROVED_BY" ]; then
+            echo "::notice title=Proved by run $PROVED_BY::$JOB did not run here: run $PROVED_BY ran it on this tree and these outside inputs, and it succeeded."
+            echo "### $JOB: not run here, proved by run $PROVED_BY" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           echo "::notice title=Not run here::$JOB did not run: it is not in this pull request's tier, and its green check here means only that. The merge queue runs it."
           echo "### $JOB: not run here, left to the merge queue" >> "$GITHUB_STEP_SUMMARY"
 
@@ -830,8 +945,10 @@ jobs:
     needs: [tier, images]
     # Run even when the images failed, to fail by name rather than be
     # skipped: GitHub counts a skipped required check as passed. A plan
-    # that could not be read fails it too.
-    if: ${{ !cancelled() }}
+    # that could not be read fails it too. Skipped only on a merge queue's
+    # run that reuses an earlier run's proof, where e2e-cluster-left carries
+    # every run's check.
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     # checks: what a failed make knew, as a check run of its own
     # (tools/ci-watchdog.sh evidence), since a hung runner uploads nothing.
@@ -1269,11 +1386,18 @@ jobs:
       matrix: ${{ fromJSON(needs.tier.outputs.clusters_left) }}
     name: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
     steps:
-      # As e2e-harness-left: its check passes, and it says it did not run.
+      # As e2e-harness-left: its check passes, and it says it did not run,
+      # and on the queue which run proved it.
       - name: Left to the merge queue
         env:
           JOB: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
+          PROVED_BY: ${{ needs.tier.outputs.proved_by }}
         run: |
+          if [ -n "$PROVED_BY" ]; then
+            echo "::notice title=Proved by run $PROVED_BY::$JOB did not run here: run $PROVED_BY ran it on this tree and these outside inputs, and it succeeded."
+            echo "### $JOB: not run here, proved by run $PROVED_BY" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           echo "::notice title=Not run here::$JOB did not run: it is not in this pull request's tier, and its green check here means only that. The merge queue runs it."
           echo "### $JOB: not run here, left to the merge queue" >> "$GITHUB_STEP_SUMMARY"
 
@@ -1288,8 +1412,9 @@ jobs:
     needs: tier
     # The merge queue's, which builds the release candidate's arm64 images;
     # skipped only where the plan says a pull request's tier, so a plan that
-    # could not be read runs it.
-    if: ${{ !cancelled() && needs.tier.outputs.full != 'false' }}
+    # could not be read runs it, or a queue's run that reuses an earlier
+    # run's proof.
+    if: ${{ !cancelled() && needs.tier.outputs.full != 'false' && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04-arm
     # Half again its slowest green run, 20.1 minutes over 19 runs
     # (2026-11-19), the arm64 images' build included, rounded up to five.
@@ -1647,11 +1772,14 @@ jobs:
   # that record as annotations -- the tree, the commit, the run, the outside
   # inputs it read and when -- which the merge queue reads
   # (tools/ci_tier.py proof). Any other green run tags as before, with no
-  # proof; one that cannot write the proof tags without it.
+  # proof; one that cannot write the proof tags without it. A queue's run
+  # that reuses an earlier run's proof tags nothing: the candidate is that
+  # run's, and names the same commit.
   release-candidate:
     needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
     if: >-
-      success() && needs.images.outputs.runtime != '' && needs.e2e-cluster-arm64.outputs.runtime != ''
+      success() && needs.tier.outputs.reuse != 'true'
+      && needs.images.outputs.runtime != '' && needs.e2e-cluster-arm64.outputs.runtime != ''
       && needs.images.outputs.version == needs.e2e-cluster-arm64.outputs.version
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1717,8 +1845,8 @@ jobs:
   # keeps its peak; this holds their median to v29's baseline, printing
   # every job's and the highest.
   footprint-judge:
-    needs: e2e-cluster-k3d
-    if: ${{ !cancelled() }}
+    needs: [tier, e2e-cluster-k3d]
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -1743,7 +1871,7 @@ jobs:
     # Every class the ledger holds, measured again: the full set's, so the
     # queue's (and a pull request's whose plan is everything); a failover
     # run on a pull request holds its own claims to their bounds itself.
-    if: ${{ !cancelled() && needs.tier.outputs.full != 'false' }}
+    if: ${{ !cancelled() && needs.tier.outputs.full != 'false' && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
