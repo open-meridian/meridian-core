@@ -104,6 +104,21 @@
     {
       "also_granted": [],
       "delivery": null,
+      "kind": "query",
+      "publisher": [
+        "analytics"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "internal",
+      "subscriber": [
+        "analytics"
+      ],
+      "topic": "platform.analytics.internal.compute-unit"
+    },
+    {
+      "also_granted": [],
+      "delivery": null,
       "kind": "event",
       "publisher": [
         "analytics"
@@ -1165,7 +1180,9 @@
       "topic": "platform.book.internal.command"
     },
     {
-      "also_granted": [],
+      "also_granted": [
+        "lake"
+      ],
       "delivery": null,
       "kind": "query",
       "publisher": [
@@ -3506,14 +3523,12 @@
       "delivery": null,
       "kind": "command",
       "publisher": [
-        "lake"
+        "sidecar"
       ],
       "publisher_scoped": false,
       "queue_group": null,
       "subject_form": "internal",
-      "subscriber": [
-        "lake"
-      ],
+      "subscriber": [],
       "topic": "platform.lake.internal.write-ahead.{instance}.{key}"
     },
     {
