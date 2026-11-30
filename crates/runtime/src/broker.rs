@@ -647,8 +647,14 @@ pub fn instance_user(
 /// answers rode it (the review of v31a-core-2, F2).
 pub const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The users, as the broker's own configuration.
+/// The users, as the broker's own configuration, in one order: users by
+/// name, and each allow list sorted with each subject once. The broker reads
+/// an allow list as a set, so the order says nothing; it is the one a file
+/// built from the contract alone can have, with no order of anybody's kept
+/// beside it.
 pub fn rendered(header: &str, users: &[User]) -> String {
+    let mut users: Vec<&User> = users.iter().collect();
+    users.sort_by(|a, b| a.user.cmp(&b.user));
     let mut out = String::from(header);
     out.push_str("\nauthorization {\n  users = [\n");
     for user in users {
@@ -672,10 +678,13 @@ pub fn rendered(header: &str, users: &[User]) -> String {
     out
 }
 
-/// A subject list, spelled as the broker's own examples do.
+/// A subject list, spelled as the broker's own examples do: sorted, each
+/// subject once.
 fn list(subjects: &[String]) -> String {
     let quoted: Vec<String> = subjects
         .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|subject| format!("\"{subject}\""))
         .collect();
     format!("[{}]", quoted.join(", "))
