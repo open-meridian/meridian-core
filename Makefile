@@ -254,6 +254,7 @@ PRE_PUSH_MAP := \
 	crates/sidecar/src/contract.rs=codegen \
 	deploy/contract/*=codegen \
 	tools/check_contract.py=codegen \
+	tools/check_internal_topics.py=codegen \
 	e2e/interop/*=contract \
 	e2e/book/*=contract \
 	crates/analytics-engine/reference_cases/*=contract \
@@ -496,10 +497,13 @@ check-codegen:
 	@$(PY) tools/check_contract.py --schema $(SCRATCH); status=$$?; rm -rf $(SCRATCH); exit $$status
 
 # Core's own check of the contract at its pin: the checker's planted edits
-# each fail, then check-codegen.
+# each fail, then check-codegen; and every internal topic core's code names
+# is a row of the vendored bundle (tools/check_internal_topics.py).
 check-contract:
 	@$(PY) tools/check_contract.py --self-test
 	@$(MAKE) --no-print-directory check-codegen
+	@$(PY) tools/check_internal_topics.py --self-test
+	@$(PY) tools/check_internal_topics.py
 
 # A build whose result is a verdict, not an image: kept as build cache, which
 # the gate frees, rather than left behind as an untagged image holding its
