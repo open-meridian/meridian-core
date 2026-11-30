@@ -77,6 +77,12 @@ jobs:
   # proof again before it passes. Any doubt runs everything: a candidate
   # that cannot be read, a proof older than a day, a group of more than one
   # pull request, or a change to the files that write or read the proof.
+  # A run that fails a job of the table withdraws the proof of its tree
+  # (proof-withdraw), so a tree a run failed on is not reused.
+  #
+  # And, on the merge queue, the queue commit's tree is its branch's, which
+  # publish promotes: a branch behind main fails here, in minutes, rather
+  # than merging a tree publish then refuses.
   tier:
     name: ci-tier
     runs-on: ubuntu-24.04
@@ -107,6 +113,24 @@ jobs:
         with:
           fetch-depth: 0
           path: workspace/meridian-core
+
+      # A pull request's run says so where its branch is behind main.
+      - name: The merge holds its branch's tree
+        id: tree
+        working-directory: workspace/meridian-core
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          merged=$(git rev-parse 'HEAD^{tree}')
+          carried=$(git rev-parse -q --verify 'HEAD^2^{tree}' || true)
+          [ "$merged" != "$carried" ] || exit 0
+          case "$EVENT" in
+            merge_group)
+              echo "::error::this queue commit's tree is not its branch's: the branch is behind main, and publish would refuse the merge"
+              exit 1 ;;
+            pull_request)
+              echo "::notice title=Behind main::behind main: the queue will refuse it; update the branch" ;;
+          esac
 
       # The interop gate drives this runtime's sidecar from the Python SDK,
       # which is the only check that the two implementations of that surface
@@ -149,20 +173,20 @@ jobs:
       - name: The run's outside inputs
         id: inputs
         working-directory: workspace/meridian-core
-        timeout-minutes: 3
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           PLATFORM_TOKEN: ${{ steps.app-token.outputs.token }}
           OWNER: ${{ github.repository_owner }}
           SDK_REF: ${{ steps.sdk.outputs.ref }}
         run: |
-          read_sha() { timeout 30 gh api "repos/$OWNER/$1/commits/$2" --jq .sha 2>/dev/null || true; }
+          read_sha() { timeout 20 gh api "repos/$OWNER/$1/commits/$2" --jq .sha 2>/dev/null || true; }
           cli=$(read_sha meridian-cli main)
           platform=""
           [ -z "$PLATFORM_TOKEN" ] || platform=$(GH_TOKEN="$PLATFORM_TOKEN" read_sha meridian-platform main)
           sdk=$(read_sha meridian-python "$SDK_REF")
           published=$(sed -n 's/^E2E_PUBLISHED_CHART ?= *//p' Makefile)
-          chart=$(timeout 60 helm show chart "$published" 2>/dev/null | sed -n 's/^version: *//p' || true)
+          chart=$(timeout 40 helm show chart "$published" 2>/dev/null | sed -n 's/^version: *//p' || true)
           python3 tools/ci_tier.py inputs --cli "$cli" --platform "$platform" --sdk "$sdk" --sdk-ref "$SDK_REF" \
             --chart "$chart" | tee -a "$GITHUB_OUTPUT"
 
@@ -171,12 +195,15 @@ jobs:
         continue-on-error: true
 
       # The queue's only: a step that fails or runs out of time names no
-      # run, and everything runs.
+      # run, and everything runs. Its limit and the inputs' fit inside the
+      # job's with its set-up (tools/ci_tier.py check). The files that write
+      # and read the proof must be the base's: a change to them never
+      # decides its own guard.
       - name: An earlier run's proof of this tree
         id: proof
         if: github.event_name == 'merge_group'
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 1
         working-directory: workspace/meridian-core
         env:
           BASE: ${{ github.event.merge_group.base_sha }}
@@ -187,6 +214,11 @@ jobs:
           SDK: ${{ steps.inputs.outputs.sdk }}
           CHART: ${{ steps.inputs.outputs.chart }}
         run: |
+          for path in tools/ci_tier.py tools/release-candidate.sh; do
+            at_base=$(git rev-parse -q --verify "$BASE:$path") && at_head=$(git rev-parse -q --verify "HEAD:$path") \
+              && [ "$at_base" = "$at_head" ] \
+              || { echo "ci-tier reuse: $path is not the base's: everything runs" >&2; exit 0; }
+          done
           python3 tools/ci_tier.py reuse --event merge_group --base "$BASE" --registry "ghcr.io/$OWNER" \
             --repository "$REPOSITORY" --cli "$CLI" --platform "$PLATFORM" --sdk "$SDK" --chart "$CHART" \
             | tee -a "$GITHUB_OUTPUT"
@@ -795,7 +827,9 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         if: needs.tier.outputs.reuse == 'true'
 
+      # The files that read it must be the base's here too, or red.
       - name: The proof this run reuses, read again
+        id: verify
         if: needs.tier.outputs.reuse == 'true'
         working-directory: workspace/meridian-core
         env:
@@ -809,6 +843,11 @@ jobs:
           SDK: ${{ needs.tier.outputs.sdk }}
           CHART: ${{ needs.tier.outputs.chart }}
         run: |
+          for path in tools/ci_tier.py tools/release-candidate.sh; do
+            at_base=$(git rev-parse -q --verify "$BASE:$path") && at_head=$(git rev-parse -q --verify "HEAD:$path") \
+              && [ "$at_base" = "$at_head" ] \
+              || { echo "::error::$path is not the base's: a change to it never reuses a proof"; exit 1; }
+          done
           python3 tools/ci_tier.py reuse --verify --proved-by "$PROVED_BY" --decided-at "$DECIDED_AT" \
             --event merge_group --base "$BASE" --registry "ghcr.io/$OWNER" --repository "$REPOSITORY" \
             --cli "$CLI" --platform "$PLATFORM" --sdk "$SDK" --chart "$CHART"
@@ -1375,8 +1414,9 @@ jobs:
           fi
 
   # The cluster runs the pull request's tier leaves to the merge queue, each
-  # under its own name, as e2e-harness-left: running nothing, saying so,
-  # never on the queue.
+  # under its own name, as e2e-harness-left: running nothing and saying so.
+  # On the queue only where its run reuses an earlier run's proof of the
+  # tree, and then every cluster run's, saying which run proved it.
   e2e-cluster-left:
     needs: tier
     if: ${{ needs.tier.outputs.clusters_left_any == 'true' }}
@@ -1888,3 +1928,55 @@ jobs:
           files="$(find .claims -name '*.jsonl' 2>/dev/null | sort | tr '\n' ' ')"
           [ -n "$files" ] || { echo "::error::no cluster job kept its claims, so nothing measured could be held to the ledger"; exit 1; }
           make claims-check CLAIMS_RUN="$files"
+
+  # A run that fails a job of the table on its tree, on any event, tier or
+  # attempt, takes the proof of that tree off both candidates, so the merge
+  # queue does not reuse a tree a run has just failed on: the same images
+  # tagged again with no proof, read back to hold none. A run whose jobs
+  # were only cancelled or skipped takes nothing off. Last, on every run of
+  # this repository; a fork's has no write to the candidates. Where the
+  # proof cannot be taken off, this job fails, naming the tree: a re-queue
+  # of that pull request is made only on a new head commit, whose proof the
+  # old one can never be.
+  proof-withdraw:
+    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
+    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workspace/meridian-core
+
+      - name: Whether a job of the table failed
+        id: wanted
+        working-directory: workspace/meridian-core
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 tools/ci_tier.py withdraw --needs "$NEEDS" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.wanted.outputs.withdraw == 'true'
+
+      - uses: docker/login-action@v3
+        if: steps.wanted.outputs.withdraw == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Withdraw the proof of this tree
+        if: steps.wanted.outputs.withdraw == 'true'
+        working-directory: workspace/meridian-core
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          failed=""
+          for image in meridian-runtime meridian-analytics; do
+            tools/release-candidate.sh withdraw "$tree" "ghcr.io/$OWNER/$image" || failed="$failed $image"
+          done
+          [ -z "$failed" ] || { echo "::error title=Proof not withdrawn::tree $tree still carries its proof on$failed: re-queue only on a new head commit"; exit 1; }

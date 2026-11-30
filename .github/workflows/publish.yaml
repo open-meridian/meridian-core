@@ -91,7 +91,7 @@ jobs:
 
       - id: tag
         run: |
-          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       # The candidate tested-<tree>, tagged <commit> and latest: one
@@ -175,7 +175,7 @@ jobs:
         run: tools/free-runner-disk.sh
 
       - id: tag
-        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -250,7 +250,7 @@ jobs:
         run: tools/free-runner-disk.sh
 
       - id: tag
-        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
 
@@ -310,7 +310,7 @@ jobs:
         run: tools/free-runner-disk.sh
 
       - id: tag
-        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
 
@@ -378,7 +378,7 @@ jobs:
           RELEASE: ${{ needs.publish.outputs.version }}
         run: |
           set -euo pipefail
-          sha=$(git rev-parse --short HEAD)
+          sha=$(git rev-parse --short=7 HEAD)
           # The release the promoted images say, without its commit: the
           # series from Chart.yaml and the patch from the ci run that built
           # and tested them (ruling 1071), so published versions increase --
