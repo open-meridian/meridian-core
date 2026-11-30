@@ -27,7 +27,7 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
-/// The component's topics and the reads it asks (deploy/topics.tsv).
+/// The component's topics and the reads it asks (deploy/contract/topics.json).
 pub mod topics {
     pub const RUN_JOB: &str = "platform.analytics.query.run-job";
     pub const LIST_MEASURE_DEFINITIONS: &str = "platform.analytics.query.list-measure-definitions";

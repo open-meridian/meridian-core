@@ -1032,7 +1032,7 @@ pub(crate) fn heard(payload_type: &str, payload: &[u8]) -> Option<Heard> {
     }
 }
 
-/// The topics a coordinator hears for its standing jobs (topics.tsv: the
+/// The topics a coordinator hears for its standing jobs (topics.json: the
 /// analytics component subscribes to each, contract v30).
 pub const HEARD: [&str; 4] = [
     "platform.lake.*.event.prices-recorded",

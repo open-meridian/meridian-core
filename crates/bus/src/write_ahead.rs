@@ -59,8 +59,8 @@ const STUCK_SINCE: &str = ", since ";
 /// stream for 30 s refused or unanswered -- in its member's report
 /// (`ComponentReport.detail`), after the stuck-full words where both are
 /// said: what the dashboard's judge files `component-write-ahead-refused`
-/// from, and `meridian status` shows (INTERIM(v32), the proposal of
-/// 2026-11-27, A1: v32 takes the stream off the lake's write path). Why
+/// from, and `meridian status` shows (INTERIM(v32): v32 takes the stream
+/// off the lake's write path; the proposal of 2026-11-27, A1). Why
 /// the broker refuses is not inferred here.
 pub const REFUSED: &str = "the lake's write-ahead writes are refused or not answered by the broker";
 

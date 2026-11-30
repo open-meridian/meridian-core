@@ -125,8 +125,8 @@ RULES: list[tuple[list[str], dict]] = [
                    "e2e-cluster-k3d (e2e-cluster-external)"]}),
     # The contract and what speaks it: the SDK stage and every harness suite.
     (["proto/*", "codegen/*", "Dockerfile.codegen", "crates/sidecar/*", "crates/domain/*", "crates/bus/*",
-      "crates/access/*", "e2e/interop/*", "e2e/book/*", "deploy/harness/*", "deploy/nats/*", "deploy/topics.tsv",
-      "deploy/roles.tsv", "crates/analytics-engine/reference_cases/*"],
+      "crates/access/*", "e2e/interop/*", "e2e/book/*", "deploy/harness/*", "deploy/nats/*", "deploy/contract/*",
+      "crates/analytics-engine/reference_cases/*"],
      {"stages": ["sdk first-run image"], "harness": ["lake", "orders", "tickets"]}),
     # Each store and its suites.
     (["crates/lake/*", "crates/analytics/*", "crates/analytics-engine/*", "e2e/lake/*", "e2e/prepared/*",
