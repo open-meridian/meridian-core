@@ -125,8 +125,7 @@ COPY --from=schema-boundaries fields.json /fields.json
 COPY --from=typed-operations /out/crates/sidecar/src/operations.rs /operations.rs
 COPY --from=broker-tables /out/broker_tables.rs /broker_tables.rs
 COPY --from=refusals /out/refusals.rs /refusals.rs
-# The contract bundle and the two boundaries/ files the runtime reads, as the
-# pin gives them; tools/check_contract.py chooses what deploy/contract/ holds.
+# The contract bundle, as the pin gives it; tools/check_contract.py chooses
+# what deploy/contract/ holds.
 COPY --from=schema-contract . /contract/
-COPY --from=schema-boundaries operations.json roles.json /contract/boundaries/
 COPY --from=descriptors /out/descriptors.binpb /core/descriptors.binpb
