@@ -706,18 +706,20 @@ async fn hears_from(
 async fn the_analytics_units_topic_is_the_analytics_credentials_alone() {
     // An internal row of the contract (platform.analytics.internal.compute-unit,
     // publisher and subscriber analytics), granted from the generated broker
-    // tables: another component's credential may not publish it, nor a
-    // plugin's hear it, and the analytics component's may do both.
+    // tables: another component's credential may not publish it -- the
+    // instrument store's, nor the runtime's, which holds most internal rows --
+    // nor a plugin's hear it, and the analytics component's may do both.
     let topic = "platform.analytics.internal.compute-unit";
     let analytics = raw("MERIDIAN_TEST_BROKER_URL_ANALYTICS").await;
     let instrument = raw("MERIDIAN_TEST_BROKER_URL_INSTRUMENT").await;
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
 
     assert_eq!(
-        carried(&[(&instrument, topic), (&analytics, topic)]).await,
-        [false, true],
-        "the instrument store's credential published the analytics units' topic, \
-         or the analytics component's was refused it"
+        carried(&[(&instrument, topic), (&runtime, topic), (&analytics, topic)]).await,
+        [false, false, true],
+        "the instrument store's or the runtime's credential published the analytics \
+         units' topic, or the analytics component's was refused it"
     );
     assert!(
         !hears(&custody, topic, &analytics).await,
