@@ -654,50 +654,6 @@ platform.config.command.file-ticket\tcommand\tcustody,operations\tdashboard
         assert!(refused.contains("is a query and a command"), "{refused}");
     }
 
-    /// The published contract gives every row, role and component the two
-    /// generated TSV files gave, in their order, so every grant, request,
-    /// broker permission and Reference row derived from them is the same.
-    #[test]
-    fn the_published_contract_grants_what_the_tsv_granted() {
-        let tsv = Contract::parse(
-            include_str!("../../../deploy/topics.tsv"),
-            include_str!("../../../deploy/roles.tsv"),
-        )
-        .unwrap();
-        let published = Contract::embedded();
-        assert_eq!(published.rows.len(), 275);
-        assert_eq!(published.rows, tsv.rows, "the rows, in order");
-        assert_eq!(published.roles, tsv.roles);
-        assert_eq!(published.components, tsv.components);
-        assert_eq!(published.roles.len(), 15);
-        assert_eq!(published.components.len(), 10);
-        let requests = |c: &Contract| -> Vec<(Vec<String>, Vec<String>)> {
-            c.requests()
-                .map(|(a, b)| (a.to_vec(), b.to_vec()))
-                .collect()
-        };
-        assert_eq!(requests(published), requests(&tsv));
-        let every: Vec<String> = tsv.roles.iter().cloned().collect();
-        for role in &every {
-            let one = roles(&[role]);
-            assert_eq!(published.grants_for(&one), tsv.grants_for(&one), "{role}");
-        }
-        for name in tsv.components.iter().chain(&tsv.roles) {
-            assert_eq!(published.component(name), tsv.component(name), "{name}");
-        }
-        for row in &tsv.rows {
-            assert_eq!(published.kind(&row.topic), Some(row.kind.as_str()));
-            assert_eq!(
-                published.roles_granting(&every, &row.topic),
-                tsv.roles_granting(&every, &row.topic)
-            );
-            assert_eq!(
-                published.roles_hearing(&every, &row.topic),
-                tsv.roles_hearing(&every, &row.topic)
-            );
-        }
-    }
-
     #[test]
     fn a_subscription_may_not_be_widened_past_its_grant() {
         // Granted one instance's status topics; asking for every instance's

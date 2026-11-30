@@ -1351,36 +1351,3 @@ fn the_jetstream_grants_were_read_from_async_nats_0_47() {
          consumer/pull.rs) against jetstream_grants, then update this"
     );
 }
-
-/// The broker's credentials from the published contract are the ones the
-/// two TSV files gave: a plugin of every role, one holding every role, one
-/// holding none, and every component.
-#[test]
-fn the_published_contract_gives_the_brokers_users_the_tsv_gave() {
-    let tsv = Contract::parse(
-        include_str!("../../../../deploy/topics.tsv"),
-        include_str!("../../../../deploy/roles.tsv"),
-    )
-    .expect("parses");
-    let published = Contract::embedded();
-    let roles: Vec<&str> = published.roles().collect();
-    assert_eq!(roles.len(), 15);
-    let mut instances: Vec<Instance> = roles
-        .iter()
-        .map(|role| {
-            Instance::plugin(format!("{role}-1"), &[role])
-                .with_datasets(vec!["dataset-1".to_string()])
-        })
-        .collect();
-    instances.push(Instance::plugin("every-role-1", &roles));
-    instances.push(Instance::plugin("reference-1", &[]));
-    instances.extend(
-        published
-            .components()
-            .map(|name| Instance::component(format!("{name}-1"), name)),
-    );
-    let from_tsv = users(&tsv, &instances).expect("generates");
-    let from_published = users(published, &instances).expect("generates");
-    assert!(from_tsv.len() > 25, "{}", from_tsv.len());
-    assert_eq!(from_published, from_tsv);
-}

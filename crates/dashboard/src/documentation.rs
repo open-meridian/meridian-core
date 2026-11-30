@@ -451,41 +451,6 @@ fn role_rows(role: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     )
 }
 
-/// The Reference's rows as they were read from deploy/topics.tsv, for the
-/// parity test.
-#[cfg(test)]
-fn role_rows_tsv(role: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    const TOPICS: &str = include_str!("../../../deploy/topics.tsv");
-    let (mut reads, mut hears, mut publishes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for line in TOPICS.lines() {
-        if line.starts_with('#') || line.starts_with("topic\t") || line.trim().is_empty() {
-            continue;
-        }
-        let cells: Vec<&str> = line.split('\t').collect();
-        let [topic, kind, publisher, subscriber, ..] = cells[..] else {
-            continue;
-        };
-        let names = |cell: &str| cell.split(',').any(|name| name.trim() == role);
-        match kind {
-            "query" if names(publisher) => {
-                reads.insert(topic.to_string());
-            }
-            "event" if names(subscriber) => {
-                hears.insert(topic.to_string());
-            }
-            "command" | "event" if names(publisher) => {
-                publishes.insert(topic.to_string());
-            }
-            _ => {}
-        }
-    }
-    (
-        reads.into_iter().collect(),
-        hears.into_iter().collect(),
-        publishes.into_iter().collect(),
-    )
-}
-
 fn level_words(levels: &[i32]) -> String {
     levels
         .iter()

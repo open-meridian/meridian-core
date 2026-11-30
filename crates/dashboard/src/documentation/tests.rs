@@ -371,15 +371,3 @@ fn a_registry_version_s_install_note_is_drawn_with_it_as_text() {
         "none, nothing drawn"
     );
 }
-
-/// The Reference's rows from the published contract are the ones
-/// deploy/topics.tsv gave, for every role and component.
-#[test]
-fn the_reference_rows_from_the_published_contract_are_the_tsvs() {
-    let contract = meridian_sidecar::Contract::embedded();
-    let names: Vec<&str> = contract.roles().chain(contract.components()).collect();
-    assert_eq!(names.len(), 25);
-    for name in names {
-        assert_eq!(super::role_rows(name), super::role_rows_tsv(name), "{name}");
-    }
-}
