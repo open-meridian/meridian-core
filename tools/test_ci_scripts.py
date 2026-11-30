@@ -25,6 +25,16 @@ of `make e2e-harness-check`.
   blocks, after the proof's read; said, and never failing (v31a item 11).
 - tools/ci-sdk.sh: interop reads the SDK release tools/ci-sdk.txt pins, and
   another ref only where a run names it, said as a warning (v31a item 11).
+- tools/release-candidate.sh tag --proof and read: the proof of a tree goes
+  on its candidate as the list's annotations, and none without it; read
+  says the list's annotations and its images' version, and fails where
+  there is no list.
+- tools/release-candidate.sh version: the version names the commit the
+  branch carried by its first 7 characters, as publish does, whatever
+  length git would choose.
+- tools/release-candidate.sh withdraw: the list tagged again from the same
+  images with no proof and read back; none to withdraw passes; a proof
+  still there after the tries fails, naming the tree.
 """
 
 import hashlib
@@ -602,6 +612,150 @@ class NightRun(unittest.TestCase):
         self.assertIn('--volume $(E2E_K3D_BROKER_DISK):$(E2E_K3D_BROKER_DISK)@server:*;agent:*', makefile)
         self.assertIn("E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK)", makefile)
         self.assertRegex(makefile, r"(?m)^E2E_K3D_BROKER_DISK \?=$")
+
+
+class CandidateProof(unittest.TestCase):
+    """release-candidate.sh's tag --proof and read, with docker stood in
+    for: it records the arguments it was given, and answers a read with a
+    list carrying one annotation, or not at all."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="cofr-candidate-")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        self.calls = os.path.join(self.root, "calls")
+        stub(self.bin, "docker", f"""printf '%s\\n' "$*" >> {self.calls}
+case "$*" in
+  *tested-missing*) exit 1 ;;
+  *"--raw"*) echo '{{"mediaType": "application/vnd.oci.image.index.v1+json", "annotations": {{"k": "v"}}}}' ;;
+  *"--format"*) echo '{{"linux/amd64": {{"config": {{"Labels": {{"org.opencontainers.image.version": "0.1.9+abc1234"}}}}}}}}' ;;
+esac
+""")
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_it(self, *args):
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        done = subprocess.run(["bash", os.path.join(TOOLS, "release-candidate.sh"), *args], capture_output=True,
+                              text=True, env=env)
+        calls = open(self.calls).read().splitlines() if os.path.exists(self.calls) else []
+        return done, calls
+
+    def test_the_proof_goes_on_the_list_as_its_annotations(self):
+        proof = os.path.join(self.root, "proof")
+        with open(proof, "w") as f:
+            f.write("dev.open-meridian.ci.proof.tree=t1\ndev.open-meridian.ci.proof.run=42\n")
+        done, calls = self.run_it("tag", "--proof", proof, "t1", "ghcr.io/o/r", "sha256:a", "sha256:b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, ["buildx imagetools create --annotation index:dev.open-meridian.ci.proof.tree=t1 "
+                                 "--annotation index:dev.open-meridian.ci.proof.run=42 -t ghcr.io/o/r:tested-t1 "
+                                 "ghcr.io/o/r@sha256:a ghcr.io/o/r@sha256:b"])
+
+    def test_an_empty_proof_or_none_tags_with_no_annotation(self):
+        empty = os.path.join(self.root, "empty")
+        open(empty, "w").close()
+        for args in (["tag", "--proof", empty], ["tag"]):
+            os.path.exists(self.calls) and os.remove(self.calls)
+            done, calls = self.run_it(*args, "t1", "ghcr.io/o/r", "sha256:a", "sha256:b")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(calls, ["buildx imagetools create -t ghcr.io/o/r:tested-t1 ghcr.io/o/r@sha256:a "
+                                     "ghcr.io/o/r@sha256:b"], args)
+
+    def test_read_says_the_annotations_and_the_version(self):
+        done, _ = self.run_it("read", "t1", "ghcr.io/o/r")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"annotations": {"k": "v"}, "version": "0.1.9+abc1234"})
+
+    def test_read_fails_where_there_is_no_list(self):
+        done, _ = self.run_it("read", "missing", "ghcr.io/o/r")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("could not be read", done.stderr)
+
+
+class CandidateVersion(unittest.TestCase):
+    """release-candidate.sh version in a repository of its own, git told
+    to abbreviate commits to 12 characters."""
+
+    def test_the_version_names_the_commit_by_seven_characters(self):
+        root = tempfile.mkdtemp(prefix="cofr-version-")
+        self.addCleanup(shutil.rmtree, root)
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_AUTHOR_NAME": "t",
+               "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+               "GITHUB_RUN_NUMBER": "900"}
+        os.makedirs(os.path.join(root, "deploy", "chart"))
+        with open(os.path.join(root, "deploy", "chart", "Chart.yaml"), "w") as f:
+            f.write("version: 0.1.0\n")
+        for args in (["init", "-q"], ["config", "core.abbrev", "12"], ["add", "."],
+                     ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "c"]):
+            subprocess.run(["git", "-C", root, *args], check=True, env=env)
+        commit = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                check=True, env=env).stdout.strip()
+        done = subprocess.run(["bash", os.path.join(TOOLS, "release-candidate.sh"), "version"], capture_output=True,
+                              text=True, cwd=root, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"version=0.1.900+{commit[:7]}\n", done.stdout)
+
+
+class CandidateWithdraw(unittest.TestCase):
+    """release-candidate.sh withdraw, with docker stood in for: a list
+    that carries a proof until it is tagged again (or, told so, keeps it),
+    or none at all."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="cofr-withdraw-")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        self.calls = os.path.join(self.root, "calls")
+        self.tagged = os.path.join(self.root, "tagged")
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_it(self, keeps=False, answer=""):
+        stub(self.bin, "docker", f"""printf '%s\\n' "$*" >> {self.calls}
+case "$*" in
+  *"imagetools create"*) {'' if keeps else f'touch {self.tagged}'} ;;
+  *"--raw"*)
+    {answer}
+    if [ -e {self.tagged} ]; then
+      echo '{{"manifests": [{{"digest": "sha256:a"}}, {{"digest": "sha256:b"}}]}}'
+    else
+      echo '{{"manifests": [{{"digest": "sha256:a"}}, {{"digest": "sha256:b"}}], "annotations": {{"dev.open-meridian.ci.proof.run": "42", "k": "v"}}}}'
+    fi ;;
+esac
+""")
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], WITHDRAW_PAUSE="0")
+        done = subprocess.run(["bash", os.path.join(TOOLS, "release-candidate.sh"), "withdraw", "t1", "ghcr.io/o/r"],
+                              capture_output=True, text=True, env=env)
+        calls = open(self.calls).read().splitlines() if os.path.exists(self.calls) else []
+        return done, calls
+
+    def test_the_proof_is_taken_off_and_read_back(self):
+        done, calls = self.run_it()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, ["buildx imagetools inspect --raw ghcr.io/o/r:tested-t1",
+                                 "buildx imagetools create -t ghcr.io/o/r:tested-t1 ghcr.io/o/r@sha256:a "
+                                 "ghcr.io/o/r@sha256:b",
+                                 "buildx imagetools inspect --raw ghcr.io/o/r:tested-t1"])
+
+    def test_a_proof_still_there_after_the_tries_fails_naming_the_tree(self):
+        done, calls = self.run_it(keeps=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("still carries the proof of tree t1: re-queue only on a new head commit", done.stderr)
+        self.assertEqual(sum("imagetools create" in c for c in calls), 3)
+        self.assertEqual(sum("--raw" in c for c in calls), 4)
+
+    def test_no_list_passes(self):
+        done, calls = self.run_it(answer="echo 'ERROR: ghcr.io/o/r:tested-t1: not found' >&2; exit 1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, ["buildx imagetools inspect --raw ghcr.io/o/r:tested-t1"])
+
+    def test_a_registry_that_does_not_answer_fails(self):
+        done, calls = self.run_it(answer="echo 'ERROR: connection reset' >&2; exit 1")
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(len(calls), 4)
+
+    def test_a_list_with_no_proof_passes_untouched(self):
+        open(self.tagged, "w").close()
+        done, calls = self.run_it()
+        self.assertEqual((done.returncode, len(calls)), (0, 1), done.stderr)
 
 
 if __name__ == "__main__":

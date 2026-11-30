@@ -37,10 +37,11 @@ notice = true
 licence_scan = []
 
 # S5: a workflow ref taken from a step's output, and the file holding the pin
-# that output gives (tools/ci-sdk.sh reads tools/ci-sdk.txt).
+# that output gives (tools/ci-sdk.sh reads tools/ci-sdk.txt; ci.yaml's tier
+# job reads the commit that ref names, once for the run).
 [pins_refs]
 "steps.sdk.outputs.ref" = "tools/ci-sdk.txt"
-"needs.images.outputs.sdk" = "tools/ci-sdk.txt"
+"needs.tier.outputs.sdk_ref" = "tools/ci-sdk.txt"
 
 # S10: what each image core publishes ships beside its binaries: core's
 # LICENSE and NOTICE, and the bundled UI kit's own (meridian-ui, Apache-2.0).
