@@ -37,6 +37,8 @@ deploy/nats/dev.conf
 
 # Written and removed by `make check-codegen`.
 .codegen-scratch/
+# And by `make check-breaking`.
+.breaking-scratch/
 
 # Written and removed by `make e2e-cluster-k3d`: the throwaway cluster's
 # credentials, which outlive it only if the run is interrupted.

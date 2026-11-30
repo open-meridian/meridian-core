@@ -14,7 +14,7 @@ DOCKER := DOCKER_BUILDKIT=1 docker
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
-        interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen check-contract advisories e2e-first-run claims-check claims-ledger e2e-harness-check
+        interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen check-contract check-breaking advisories e2e-first-run claims-check claims-ledger e2e-harness-check
 
 help:
 	@echo "  make pre-push       the fast gate the pre-push hook runs: lint, build, the changed crates' tests, the stages a path selects"
@@ -23,6 +23,7 @@ help:
 	@echo "  make codegen        regenerate the domain bindings, the typed operations and deploy/contract/"
 	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
 	@echo "  make check-contract the checker's self-test, then check-codegen"
+	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
 	@echo "  make check-structure  the code-structure rules: S3, S4, S5, S10, and S2 as a warning"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
@@ -161,7 +162,7 @@ ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
-stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-contract advisories chart-check claims-check e2e-harness-check
+stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
 	@$(GATE) end checks
 # The images at once (the CI images job is the run's critical path; step 3b
 # part 5): the release build beside the SDK's image and the harness's, which
@@ -255,6 +256,9 @@ PRE_PUSH_MAP := \
 	deploy/contract/*=codegen \
 	tools/check_contract.py=codegen \
 	tools/check_internal_topics.py=codegen \
+	tools/test_check_internal_topics.py=codegen \
+	tools/check_breaking.py=codegen \
+	tools/check_breaking_findings.jsonl=codegen \
 	e2e/interop/*=contract \
 	e2e/book/*=contract \
 	crates/analytics-engine/reference_cases/*=contract \
@@ -288,7 +292,7 @@ pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-che
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
 	@$(GATE) end rust
-pre-push-codegen:  gate-begin-codegen check-contract
+pre-push-codegen:  gate-begin-codegen check-contract check-breaking
 	@$(GATE) end codegen
 pre-push-chart:    gate-begin-chart chart-check
 	@$(GATE) end chart
@@ -504,6 +508,30 @@ check-contract:
 	@$(MAKE) --no-print-directory check-codegen
 	@$(PY) tools/check_internal_topics.py --self-test
 	@$(PY) tools/check_internal_topics.py
+
+# buf breaking over proto/, against the base: the merge base of HEAD and
+# BREAKING_MAIN, which must be one commit. The base's descriptor set is taken
+# out on the host by git show and copied into the image as a build context,
+# never bind-mounted; the steps' output comes back in the build's tar on
+# stdout, of which only /out is kept. tools/check_breaking.py compares it with
+# proto/expected-breaks.txt. A stale origin/main can miss a break here; CI
+# fetches it fresh.
+BREAKING_MAIN ?= origin/main
+BREAKING_SCRATCH := .breaking-scratch
+
+check-breaking:
+	@$(PY) tools/check_breaking.py --self-test
+	@set -o pipefail; \
+	base=$$($(PY) tools/check_breaking.py --resolve --main $(BREAKING_MAIN)) || exit 1; \
+	rm -rf $(BREAKING_SCRATCH) && mkdir -p $(BREAKING_SCRATCH)/base $(BREAKING_SCRATCH)/out \
+	&& git show "$$base:deploy/contract/descriptors.binpb" > $(BREAKING_SCRATCH)/base/descriptors.binpb \
+	&& $(DOCKER) build $(SCHEMA_PROTO) --build-context breaking-base=$(BREAKING_SCRATCH)/base \
+		-f Dockerfile.codegen --target breaking --output type=tar,dest=- . 2>$(BREAKING_SCRATCH)/build.log \
+		| tar -x -C $(BREAKING_SCRATCH)/out --strip-components=1 out \
+	|| { echo "check-breaking: the pinned buf's image did not build; the end of what the build said:" >&2; \
+	     tail -n 20 $(BREAKING_SCRATCH)/build.log | cut -c1-300 >&2; rm -rf $(BREAKING_SCRATCH); exit 1; }; \
+	$(PY) tools/check_breaking.py --base "$$base" --results $(BREAKING_SCRATCH)/out; \
+	status=$$?; rm -rf $(BREAKING_SCRATCH); exit $$status
 
 # A build whose result is a verdict, not an image: kept as build cache, which
 # the gate frees, rather than left behind as an untagged image holding its

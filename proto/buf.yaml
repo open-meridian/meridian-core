@@ -1,0 +1,13 @@
+# The rules make check-breaking runs between proto/ and the base's: the wire
+# and JSON rules, and no message, enum, service or RPC deleted.
+# tools/check_breaking.py holds this file to them. buf reads it by --config:
+# proto/ imports meridian-schema's protos, so it builds only beside them, and
+# the breaking stage moves this file out of the module before it builds.
+version: v2
+breaking:
+  use:
+    - WIRE_JSON
+    - RPC_NO_DELETE
+    - PACKAGE_MESSAGE_NO_DELETE
+    - PACKAGE_ENUM_NO_DELETE
+    - PACKAGE_SERVICE_NO_DELETE
