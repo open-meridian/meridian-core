@@ -255,6 +255,7 @@ PRE_PUSH_MAP := \
 	deploy/contract/*=codegen \
 	tools/check_contract.py=codegen \
 	tools/check_internal_topics.py=codegen \
+	tools/test_check_internal_topics.py=codegen \
 	e2e/interop/*=contract \
 	e2e/book/*=contract \
 	crates/analytics-engine/reference_cases/*=contract \
