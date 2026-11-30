@@ -65,6 +65,10 @@ v32	crates/lake/src/write_ahead/guard.rs	this state, and the bound on the ha wri
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record holds
+v32	deploy/contract/components.json	
+v32	deploy/contract/components.json	
+v32	deploy/contract/components.json	
+v32	deploy/contract/components.json	
 v33	crates/runtime/src/preflight.rs	
 v33	crates/runtime/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,

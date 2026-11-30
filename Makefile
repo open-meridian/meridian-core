@@ -14,14 +14,15 @@ DOCKER := DOCKER_BUILDKIT=1 docker
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
-        interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen advisories e2e-first-run claims-check claims-ledger e2e-harness-check
+        interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen check-contract advisories e2e-first-run claims-check claims-ledger e2e-harness-check
 
 help:
 	@echo "  make pre-push       the fast gate the pre-push hook runs: lint, build, the changed crates' tests, the stages a path selects"
 	@echo "  make ci-local       every stage, as CI runs them: optional, for when CI is down (CI and the merge queue decide)"
 	@echo "  make ci-stage STAGE=<stage>  one CI stage, as its job runs it (reproduce a failing job before pushing again)"
-	@echo "  make codegen        regenerate the domain bindings from proto/"
-	@echo "  make check-codegen  fail if crates/domain/src/v1.rs or the book's transition table is stale"
+	@echo "  make codegen        regenerate the domain bindings, the typed operations and deploy/contract/"
+	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
+	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-structure  the code-structure rules: S3, S4, S5, S10, and S2 as a warning"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
@@ -160,7 +161,7 @@ ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
-stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-codegen advisories chart-check claims-check e2e-harness-check
+stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-contract advisories chart-check claims-check e2e-harness-check
 	@$(GATE) end checks
 # The images at once (the CI images job is the run's critical path; step 3b
 # part 5): the release build beside the SDK's image and the harness's, which
@@ -218,8 +219,10 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 #             (Dockerfile.rust's fast). `crate` maps a path to the crate it is
 #             in, or else to the crates whose sources name it; `workspace` to
 #             every crate.
-#   codegen   check-codegen: the generated domain bindings, transitions and
-#             dictionary against a fresh generation
+#   codegen   check-contract: the generated domain bindings, transitions,
+#             dictionary and typed operations, and deploy/contract/, against a
+#             fresh generation at the schema pin; core's protos against the
+#             bundle's digests
 #   chart     chart-check: helm lint, the renders and the refusals
 #   contract  the SDK stage: the reference cases, interop and e2e-book, the
 #             Python SDK against this runtime (SDK, beside this checkout)
@@ -247,6 +250,10 @@ PRE_PUSH_MAP := \
 	crates/domain/src/v1.rs=codegen \
 	crates/bor/src/transitions.rs=codegen \
 	crates/dashboard/src/mcp/fields.json=codegen \
+	crates/sidecar/src/operations.rs=codegen \
+	crates/sidecar/src/contract.rs=codegen \
+	deploy/contract/*=codegen \
+	tools/check_contract.py=codegen \
 	e2e/interop/*=contract \
 	e2e/book/*=contract \
 	crates/analytics-engine/reference_cases/*=contract \
@@ -280,7 +287,7 @@ pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-che
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
 	@$(GATE) end rust
-pre-push-codegen:  gate-begin-codegen check-codegen
+pre-push-codegen:  gate-begin-codegen check-contract
 	@$(GATE) end codegen
 pre-push-chart:    gate-begin-chart chart-check
 	@$(GATE) end chart
@@ -455,42 +462,44 @@ TRANSITIONS_RS := crates/bor/src/transitions.rs
 FIELDS_JSON := crates/dashboard/src/mcp/fields.json
 SCRATCH   := .codegen-scratch
 # The meridian-schema revision the workspace links, whose protos a domain
-# proto may import (bus.proto takes MessageMeta from there).
+# proto may import (bus.proto takes MessageMeta from there), and whose
+# contract bundle (contract/) core vendors into deploy/contract/ and
+# generates the sidecar's typed operations from.
 SCHEMA_REV   := $(shell sed -n 's/^meridian-pb = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
-SCHEMA_PROTO := --build-context schema-proto=https://github.com/open-meridian/meridian-schema.git\#$(SCHEMA_REV):proto
-SCHEMA_BOUNDARIES := --build-context schema-boundaries=https://github.com/open-meridian/meridian-schema.git\#$(SCHEMA_REV):boundaries
+SCHEMA_GIT   := https://github.com/open-meridian/meridian-schema.git\#$(SCHEMA_REV)
+SCHEMA_PROTO := --build-context schema-proto=$(SCHEMA_GIT):proto
+SCHEMA_BOUNDARIES := --build-context schema-boundaries=$(SCHEMA_GIT):boundaries
+SCHEMA_CONTRACT := --build-context schema-contract=$(SCHEMA_GIT):contract
+SCHEMA_CODEGEN := --build-context schema-codegen=$(SCHEMA_GIT):codegen
+GENERATE = $(DOCKER) build $(SCHEMA_PROTO) $(SCHEMA_BOUNDARIES) $(SCHEMA_CONTRACT) $(SCHEMA_CODEGEN) \
+	-f Dockerfile.codegen $(FETCHED) --target export --output type=local,dest=$(SCRATCH) .
 
-# Regenerate in place. The only sanctioned way to change $(DOMAIN_RS).
+# Regenerate in place: the only sanctioned way to change $(DOMAIN_RS),
+# $(TRANSITIONS_RS), $(FIELDS_JSON), crates/sidecar/src/operations.rs or
+# deploy/contract/.
 codegen:
 	@rm -rf $(SCRATCH)
-	@$(DOCKER) build $(SCHEMA_PROTO) $(SCHEMA_BOUNDARIES) -f Dockerfile.codegen $(FETCHED) --target export \
-		--output type=local,dest=$(SCRATCH) .
-	@mv $(SCRATCH)/v1.rs $(DOMAIN_RS) && mv $(SCRATCH)/transitions.rs $(TRANSITIONS_RS) \
-		&& mv $(SCRATCH)/fields.json $(FIELDS_JSON) && rm -rf $(SCRATCH)
-	@echo "codegen: wrote $(DOMAIN_RS), $(TRANSITIONS_RS) and $(FIELDS_JSON)"
+	@$(GENERATE)
+	@$(PY) tools/check_contract.py --schema $(SCRATCH) --write; status=$$?; rm -rf $(SCRATCH); exit $$status
 
-# Generate into a scratch directory and compare. A vendored file that does not
-# match a fresh generation is a stale checkout or a hand-edit, and both are the
-# same bug: the runtime building against types proto/ does not describe.
+# Generate into a scratch directory and compare. A generated or vendored file
+# that does not match a fresh generation at the pin is a stale checkout or a
+# hand-edit, and both are the same bug: the runtime building against a
+# contract its pin does not give. tools/check_contract.py also holds
+# deploy/contract/ to the bundle's manifest, core's protos to the digests the
+# bundle was built with, and CONTRACT_CURRENT to the bundle's contract.
 check-codegen:
 	@rm -rf $(SCRATCH)
 	@$(PY) tools/generate_transitions.py --self-test >/dev/null
-	@$(DOCKER) build $(SCHEMA_PROTO) $(SCHEMA_BOUNDARIES) -f Dockerfile.codegen $(FETCHED) --target export \
-		--output type=local,dest=$(SCRATCH) . >/dev/null 2>&1 \
-		|| { echo "check-codegen: generation failed; run 'make codegen' to see why" >&2; exit 1; }
-	@for pair in "$(DOMAIN_RS) v1.rs" "$(TRANSITIONS_RS) transitions.rs" "$(FIELDS_JSON) fields.json"; do \
-		set -- $$pair; \
-		if ! diff -q $$1 $(SCRATCH)/$$2 >/dev/null 2>&1; then \
-			echo "check-codegen FAILED: $$1 is stale or hand-edited" >&2; \
-			diff $$1 $(SCRATCH)/$$2 | head -40 >&2; \
-			rm -rf $(SCRATCH); \
-			echo >&2; \
-			echo "Run 'make codegen' and commit the result. Never edit $$1 by hand." >&2; \
-			exit 1; \
-		fi; \
-	done
-	@rm -rf $(SCRATCH)
-	@echo "check-codegen OK: $(DOMAIN_RS), $(TRANSITIONS_RS) and $(FIELDS_JSON) match a fresh generation from the protos and the schema's boundaries"
+	@$(GENERATE) >/dev/null 2>&1 \
+		|| { rm -rf $(SCRATCH); echo "check-codegen: generation failed; run 'make codegen' to see why" >&2; exit 1; }
+	@$(PY) tools/check_contract.py --schema $(SCRATCH); status=$$?; rm -rf $(SCRATCH); exit $$status
+
+# Core's own check of the contract at its pin: the checker's planted edits
+# each fail, then check-codegen.
+check-contract:
+	@$(PY) tools/check_contract.py --self-test
+	@$(MAKE) --no-print-directory check-codegen
 
 # A build whose result is a verdict, not an image: kept as build cache, which
 # the gate frees, rather than left behind as an untagged image holding its
