@@ -1348,6 +1348,127 @@ fn the_jetstream_grants_were_read_from_async_nats_0_47() {
         versions,
         vec!["version = \"0.47.0\""],
         "async-nats changed: read its JetStream calls again (context.rs, stream.rs, \
-         consumer/pull.rs) against jetstream_grants, then update this"
+         consumer/pull.rs) against broker_tables::JETSTREAM, then update this"
+    );
+}
+
+/// Every credential class the contract bundle gives `internal-rows`
+/// (credential-classes.json) is granted, by the user its components connect
+/// as, each internal row naming one of them: publish where the row names it
+/// publisher or also granted, subscribe where subscriber or also granted.
+/// The generator keeps a component on a row only where its class takes
+/// internal rows ([`tables::INTERNAL`]), so a class that gains the grant --
+/// the dashboard's and the launcher's, say -- fails here until [`users`]
+/// grants it, rather than its rows being generated and never granted.
+#[test]
+fn every_class_the_bundle_gives_internal_rows_is_granted_them() {
+    use std::collections::BTreeMap;
+    let rows = |file: &str| -> Vec<serde_json::Value> {
+        let read: serde_json::Value = serde_json::from_str(file).expect("parses");
+        read["rows"].as_array().expect("has rows").clone()
+    };
+    let field = |row: &serde_json::Value, name: &str| -> String {
+        row[name].as_str().expect(name).to_string()
+    };
+    let given: BTreeSet<(String, String)> = rows(include_str!(
+        "../../../../deploy/contract/credential-classes.json"
+    ))
+    .iter()
+    .filter(|row| row["grant"] == "internal-rows")
+    .map(|row| (field(row, "credential"), field(row, "direction")))
+    .collect();
+    // Each component's class, as the generator reads it: a component holding
+    // a credential of its own takes the `component` class's grants.
+    let class_of: BTreeMap<String, String> =
+        rows(include_str!("../../../../deploy/contract/components.json"))
+            .iter()
+            .map(|row| {
+                let (component, credential) = (field(row, "component"), field(row, "credential"));
+                let class = if credential == component {
+                    "component".to_string()
+                } else {
+                    credential
+                };
+                (component, class)
+            })
+            .collect();
+    let own = |class: &str| class == "component" || class == tables::RUNTIME_CREDENTIAL;
+    // An instance of each component of any other class given internal rows,
+    // which connects as that instance.
+    let instances: Vec<Instance> = class_of
+        .iter()
+        .filter(|(_, class)| !own(class) && given.iter().any(|(given, _)| given == *class))
+        .map(|(component, _)| Instance::Component {
+            instance_id: format!("{component}-test-1"),
+            component: component.clone(),
+        })
+        .collect();
+    let users = users(Contract::embedded(), &instances).expect("generates");
+    let user_of = |component: &str| -> &User {
+        let name = match class_of[component].as_str() {
+            "component" => component.to_string(),
+            class if class == tables::RUNTIME_CREDENTIAL => class.to_string(),
+            _ => format!("{component}-test-1"),
+        };
+        users
+            .iter()
+            .find(|user| user.user == name)
+            .unwrap_or_else(|| panic!("{component} connects as {name}, which is no user"))
+    };
+    let named = |row: &tables::Internal, direction: &str| -> Vec<&'static str> {
+        let column = if direction == "publish" {
+            row.publisher
+        } else {
+            row.subscriber
+        };
+        column.iter().chain(row.also_granted).copied().collect()
+    };
+
+    let mut checked = BTreeSet::new();
+    for (class, direction) in &given {
+        for component in class_of
+            .iter()
+            .filter(|(_, of)| *of == class)
+            .map(|(component, _)| component.as_str())
+        {
+            for row in tables::INTERNAL
+                .iter()
+                .filter(|row| named(row, direction).contains(&component))
+            {
+                let user = user_of(component);
+                let held = if direction == "publish" {
+                    &user.publish
+                } else {
+                    &user.subscribe
+                };
+                assert!(
+                    held.iter().any(|subject| subject == row.topic),
+                    "{component}, of the class `{class}`, which the bundle gives internal \
+                     rows, is not granted {direction} on {}, an internal row naming it, as \
+                     the user {}",
+                    row.topic,
+                    user.user
+                );
+                checked.insert((component.to_string(), row.topic, direction.clone()));
+            }
+        }
+    }
+    // Every holder the generated rows name was checked: none is of a class
+    // the bundle does not give internal rows.
+    let holders: BTreeSet<(String, &str, String)> = tables::INTERNAL
+        .iter()
+        .flat_map(|row| {
+            ["publish", "subscribe"]
+                .into_iter()
+                .flat_map(move |direction| {
+                    named(row, direction).into_iter().map(move |component| {
+                        (component.to_string(), row.topic, direction.to_string())
+                    })
+                })
+        })
+        .collect();
+    assert_eq!(
+        checked, holders,
+        "the internal rows' holders, checked by class"
     );
 }

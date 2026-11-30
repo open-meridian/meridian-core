@@ -1042,8 +1042,8 @@ pub const HEARD: [&str; 4] = [
 ];
 
 /// The component topic each coordinator says it is live on, and hears the
-/// others on. A component topic, not a contract row (topics.md, "Component
-/// topics"; approved 2026-11-10).
+/// others on. An internal row of the contract, no plugin holding it
+/// (approved 2026-11-10).
 pub const MEMBERS: &str = "platform.analytics.internal.members";
 
 /// The component topic a coordinator is asked a standing job's question on

@@ -646,6 +646,138 @@ async fn the_analytics_credential_reaches_its_own_stream_and_not_the_lakes() {
     );
 }
 
+/// Whether the broker carries each publish: the tests credential, which may
+/// hear any subject, listens on each, and each is sent once with a mark of
+/// its own. A refused publish is one that never arrives.
+async fn carried(sends: &[(&async_nats::Client, &str)]) -> Vec<bool> {
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut subscriptions = Vec::new();
+    for (_, subject) in sends {
+        subscriptions.push(listening.subscribe(subject.to_string()).await.unwrap());
+    }
+    listening.flush().await.unwrap();
+    settle().await;
+    let mut marks = Vec::new();
+    for (client, subject) in sends {
+        let sent = mark("carried");
+        client
+            .publish(subject.to_string(), sent.clone().into())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        marks.push(sent);
+    }
+    let mut out = Vec::new();
+    for (subscription, sent) in subscriptions.iter_mut().zip(&marks) {
+        out.push(heard(subscription, sent).await);
+    }
+    out
+}
+
+/// Whether `listener` hears `subject` when `sender`, which may publish it,
+/// does.
+async fn hears(listener: &async_nats::Client, subject: &str, sender: &async_nats::Client) -> bool {
+    hears_from(listener, subject, sender, subject).await
+}
+
+/// Whether `listener`, subscribed on `pattern`, hears `sender` publish on
+/// `subject`, a subject `pattern` matches: a wildcard is the listener's
+/// alone, since the broker checks a published subject literally against the
+/// sender's grants.
+async fn hears_from(
+    listener: &async_nats::Client,
+    pattern: &str,
+    sender: &async_nats::Client,
+    subject: &str,
+) -> bool {
+    let mut subscription = listener.subscribe(pattern.to_string()).await.unwrap();
+    listener.flush().await.unwrap();
+    settle().await;
+    let sent = mark("hears");
+    sender
+        .publish(subject.to_string(), sent.clone().into())
+        .await
+        .unwrap();
+    sender.flush().await.unwrap();
+    heard(&mut subscription, &sent).await
+}
+
+#[tokio::test]
+async fn the_analytics_units_topic_is_the_analytics_credentials_alone() {
+    // An internal row of the contract (platform.analytics.internal.compute-unit,
+    // publisher and subscriber analytics), granted from the generated broker
+    // tables: another component's credential may not publish it -- the
+    // instrument store's, nor the runtime's, which holds most internal rows --
+    // nor a plugin's hear it, and the analytics component's may do both.
+    let topic = "platform.analytics.internal.compute-unit";
+    let analytics = raw("MERIDIAN_TEST_BROKER_URL_ANALYTICS").await;
+    let instrument = raw("MERIDIAN_TEST_BROKER_URL_INSTRUMENT").await;
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
+
+    assert_eq!(
+        carried(&[(&instrument, topic), (&runtime, topic), (&analytics, topic)]).await,
+        [false, false, true],
+        "the instrument store's or the runtime's credential published the analytics \
+         units' topic, or the analytics component's was refused it"
+    );
+    assert!(
+        !hears(&custody, topic, &analytics).await,
+        "a plugin's credential heard the analytics units' topic"
+    );
+    assert!(
+        hears(&analytics, topic, &analytics).await,
+        "the analytics component's credential did not hear its own units' topic"
+    );
+}
+
+#[tokio::test]
+async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() {
+    // The lake's write-ahead row (pass 1's S-2: publisher sidecar, subscriber
+    // none), granted to a data plugin's credential on its own instance's
+    // subjects alone: not on another's, not to a plugin without the data
+    // role on its own, and not to the runtime's, which reads the stream
+    // through JetStream's API and holds no subscription on its subjects.
+    let data = raw("MERIDIAN_TEST_BROKER_URL_DATA").await;
+    let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let own = "platform.lake.internal.write-ahead.data-test-1.x";
+
+    assert_eq!(
+        carried(&[
+            (&data, "platform.lake.internal.write-ahead.custody-test-1.x"),
+            (
+                &custody,
+                "platform.lake.internal.write-ahead.custody-test-1.x"
+            ),
+            (&runtime, own),
+            (&data, own),
+            (
+                &runtime,
+                "$JS.API.CONSUMER.MSG.NEXT.LAKE_WRITE_AHEAD.reader"
+            ),
+        ])
+        .await,
+        [false, false, false, true, true],
+        "refused: a data plugin on another instance's subject, a plugin without \
+         the data role on its own, the runtime on a data plugin's; carried: the \
+         data plugin on its own, and the runtime's pull from the stream"
+    );
+    // Heard on the stream's whole subject space, the data plugin publishing
+    // on its own subject: the harness's credential, which may hear anything,
+    // is the control.
+    let every = "platform.lake.internal.write-ahead.>";
+    assert!(
+        !hears_from(&runtime, every, &data, own).await,
+        "the runtime's credential heard a data plugin's write-ahead subject"
+    );
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    assert!(
+        hears_from(&listening, every, &data, own).await,
+        "the data plugin's write on its own subject was not carried"
+    );
+}
+
 // ── One credential per instance ─────────────────────────────────────────────
 //
 // A role-wide credential carries the right to speak as every instance of that

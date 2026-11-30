@@ -5,8 +5,8 @@
 // analytics component for the lake and the book, ask a partition's changes
 // after a sequence on `platform.{domain}.internal.read-changes` and hear each
 // new one on `platform.{domain}.internal.changes.{partition}` (topics.md,
-// "Component topics"), granted by core's COMPONENT_TOPICS alone. Nothing here
-// moves CONTRACT_CURRENT.
+// "Component topics"), granted by the contract's internal rows alone. Nothing
+// here moves CONTRACT_CURRENT.
 //
 // A partition is the lake's dataset, the book's account partition (`P0`) or
 // `control`, the instrument store's, the street store's or the conductor's

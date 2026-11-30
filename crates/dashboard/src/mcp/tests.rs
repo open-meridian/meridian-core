@@ -3454,3 +3454,103 @@ async fn list_plugins_says_each_status_as_settings_plugins_draws_it() {
     assert_eq!(ops2["status"], "not-healthy");
     assert_eq!(ops2["reason"], "The venue refused the key.");
 }
+
+/// Pass 1 of the contract registry for tools (G5): core's own tools, as the
+/// dashboard serves them -- each SPECS entry's name, who its area's gate
+/// opens it to and at what level, whether it only reads, and whether it may
+/// be prepared (CORE_PREPARABLE, by its name on the surface) -- are the rows of the vendored contract's
+/// tools.json, exactly. A test-only comparison: nothing of tools.json is
+/// compiled into the dashboard.
+#[test]
+fn core_tools_are_the_contracts_tools_rows() {
+    use std::collections::BTreeSet;
+
+    use crate::mcp::plugin_area::Gate;
+    use crate::mcp::Area;
+
+    const TOOLS: &str = include_str!("../../../../deploy/contract/tools.json");
+    type Row = (String, Vec<&'static str>, Option<&'static str>, bool, bool);
+    let deployment = vec!["deployment-admin"];
+    let either = vec!["plugin-access", "deployment-admin"];
+    let served: BTreeSet<Row> = super::instruments::SPECS
+        .iter()
+        .chain(super::tickets::SPECS)
+        .chain(super::plugin_area::SPECS)
+        .chain(super::data_sources::SPECS)
+        .chain(super::prepared::SPECS)
+        .chain(super::service_accounts::SPECS)
+        .chain(super::book::SPECS)
+        .chain(super::data_use::SPECS)
+        .chain(super::resilience::SPECS)
+        .map(|spec| {
+            let (opens_to, level) = match spec.area {
+                Area::Instruments
+                | Area::DataSources
+                | Area::Accounts
+                | Area::DataUse
+                | Area::Resilience
+                | Area::Plugins(Gate::DeploymentAdmin) => (deployment.clone(), None),
+                Area::Tickets
+                | Area::Prepared
+                | Area::ServiceAccounts
+                | Area::AccountReads
+                | Area::ProfessionalTest
+                | Area::Plugins(Gate::Anyone) => (either.clone(), Some("any")),
+                Area::Trading | Area::Plugins(Gate::AdminOrDeployment) => {
+                    (either.clone(), Some("admin"))
+                }
+                Area::Plugins(Gate::Admin) => (vec!["plugin-access"], Some("admin")),
+            };
+            (
+                spec.name.to_string(),
+                opens_to,
+                level,
+                spec.reads,
+                crate::prepared::CORE_PREPARABLE
+                    .contains(&format!("dashboard__{}", spec.name).as_str()),
+            )
+        })
+        .collect();
+
+    let listed: Value = serde_json::from_str(TOOLS).expect("tools.json reads");
+    let rows = listed["rows"].as_array().expect("tools.json has rows");
+    let words = |value: &Value| -> Vec<&'static str> {
+        value
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|word| match word.as_str().expect("a word") {
+                "plugin-access" => "plugin-access",
+                "deployment-admin" => "deployment-admin",
+                other => panic!("tools.json opens a tool to {other}"),
+            })
+            .collect()
+    };
+    let contract: BTreeSet<Row> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["tool"].as_str().expect("a tool").to_string(),
+                words(&row["opens_to"]),
+                row["level"].as_str().map(|level| match level {
+                    "any" => "any",
+                    "admin" => "admin",
+                    other => panic!("tools.json opens a tool at {other}"),
+                }),
+                row["read_only"].as_bool().expect("read_only"),
+                row["preparable"].as_bool().expect("preparable"),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), contract.len(), "a tool listed twice");
+    assert_eq!(
+        served.difference(&contract).collect::<Vec<_>>(),
+        Vec::<&Row>::new(),
+        "served and not as tools.json lists it"
+    );
+    assert_eq!(
+        contract.difference(&served).collect::<Vec<_>>(),
+        Vec::<&Row>::new(),
+        "listed in tools.json and not served so"
+    );
+}

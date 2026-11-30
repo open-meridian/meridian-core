@@ -75,10 +75,10 @@ pub mod topics {
     pub const LIST_DATASETS: &str = "platform.lake.query.list-datasets";
 
     /// The component's own topic, coordinator to worker: a unit, asked of
-    /// the worker pool's queue group and answered by one worker. A
-    /// component topic, not a contract row (topics.md, "Analytics"): no
+    /// the worker pool's queue group and answered by one worker. An
+    /// internal row of the contract (its `subject_form` `internal`): no
     /// plugin holds it, and the broker grants it to the component's own
-    /// credential alone. Its name awaits the product owner's approval.
+    /// credential alone.
     pub const COMPUTE_UNIT: &str = "platform.analytics.internal.compute-unit";
 }
 

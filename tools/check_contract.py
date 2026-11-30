@@ -6,17 +6,17 @@ contract number it declares is the bundle's.
 `make check-codegen` generates, at the meridian-schema revision the workspace
 links (meridian-pb in Cargo.toml, a full commit SHA), everything core takes
 from meridian-schema: the domain bindings, the book's transitions, the data
-dictionary, the sidecar's typed operations (meridian-schema's generator, run
-on its contract bundle and boundaries/ alone), the bundle itself, and the
-descriptor set of core's protos built by the buf the bundle's manifest names.
+dictionary, the sidecar's typed operations, the broker's tables and each
+refusal reason's status (meridian-schema's generators, run on its contract
+bundle and boundaries/ alone), the bundle itself, and the descriptor set of
+core's protos built by the buf the bundle's manifest names.
 This holds the repository to that fresh generation, and fails when:
 
   - a generated file differs from the fresh generation or is missing;
   - deploy/contract/ is not exactly the bundle's manifest (contract.json) and
     the files it lists, less the one named in LEFT_OUT, which no core reader
-    uses; or deploy/contract/boundaries/ is not exactly the two boundaries/
-    files the runtime reads; or any of them differs from the pin's copy or
-    from the digest the manifest gives it;
+    uses; or any of them differs from the pin's copy or from the digest the
+    manifest gives it;
   - a proto in proto/ is built into a descriptor that differs from the digest
     the bundle was built with, or proto/ and the bundle's list of core's
     protos differ;
@@ -51,6 +51,8 @@ GENERATED = {
     "crates/bor/src/transitions.rs": "transitions.rs",
     "crates/dashboard/src/mcp/fields.json": "fields.json",
     "crates/sidecar/src/operations.rs": "operations.rs",
+    "crates/sidecar/src/broker_tables.rs": "broker_tables.rs",
+    "crates/sidecar/src/refusals.rs": "refusals.rs",
 }
 VENDORED = "deploy/contract"
 # The bundle as the pin gives it, in the fresh generation.
@@ -60,9 +62,9 @@ MANIFEST = "contract.json"
 # protos' comments, which no core reader or check uses; the generator reads
 # it at the pin.
 LEFT_OUT = ("proto-comments.json",)
-# The boundaries/ files the runtime reads (an operation's kind, the role
-# list), at deploy/contract/boundaries/, held to the manifest's digests.
-BOUNDARIES = ("operations.json", "roles.json")
+# The boundaries/ files deploy/contract/ holds beside the bundle: none, since
+# the broker's tables are generated (crates/sidecar/src/broker_tables.rs).
+BOUNDARIES = ()
 # Core's protos built by the pinned buf, in the fresh generation.
 FRESH_DESCRIPTORS = "core/descriptors.binpb"
 PROTO = "proto"
@@ -323,8 +325,8 @@ def self_test() -> int:
             failures.append(f"the clean tree fails: {stale + bundle}")
         if (root / VENDORED / LEFT_OUT[0]).exists():
             failures.append(f"--write wrote {LEFT_OUT[0]} into {VENDORED}")
-        if (root / VENDORED / "boundaries/suites.json").exists():
-            failures.append(f"--write wrote a boundaries/ file the runtime does not read")
+        if (root / VENDORED / "boundaries").exists():
+            failures.append(f"--write wrote boundaries/ into {VENDORED}")
 
     def put(path: str, data: str | None, fresh_side: bool = False):
         def plant(fresh: pathlib.Path, root: pathlib.Path) -> None:
@@ -364,26 +366,27 @@ def self_test() -> int:
         return plant
 
     operations_rs = "crates/sidecar/src/operations.rs"
+    broker_tables_rs = "crates/sidecar/src/broker_tables.rs"
+    refusals_rs = "crates/sidecar/src/refusals.rs"
     cases = [
         ("one byte of the typed operations", one_byte(operations_rs), operations_rs),
         ("the typed operations missing", put(operations_rs, None), operations_rs),
         ("a generation that wrote no typed operations", put("operations.rs", None, True), operations_rs),
+        ("one byte of the broker's tables", one_byte(broker_tables_rs), broker_tables_rs),
+        ("one byte of the refusals' statuses", one_byte(refusals_rs), refusals_rs),
         ("one byte of the domain bindings", one_byte("crates/domain/src/v1.rs"), "crates/domain/src/v1.rs"),
         ("one byte of a vendored bundle file", one_byte(f"{VENDORED}/topics.json"),
          f"{VENDORED}/topics.json"),
         ("one byte of the vendored manifest", one_byte(f"{VENDORED}/{MANIFEST}"), f"{VENDORED}/{MANIFEST}"),
-        ("one byte of a vendored boundaries file", one_byte(f"{VENDORED}/boundaries/roles.json"),
-         f"{VENDORED}/boundaries/roles.json"),
         ("a vendored bundle file missing", put(f"{VENDORED}/components.json", None),
          f"{VENDORED}/components.json"),
         ("a file the manifest does not list", put(f"{VENDORED}/notes.json", "{}\n"), f"{VENDORED}/notes.json"),
         ("the file left out, vendored", put(f"{VENDORED}/{LEFT_OUT[0]}", '{"rows": []}\n'),
          f"{VENDORED}/{LEFT_OUT[0]}"),
-        ("a third boundaries file", put(f"{VENDORED}/boundaries/suites.json", "{}\n"),
-         f"{VENDORED}/boundaries/suites.json"),
-        ("a boundaries file the manifest's digest does not give",
-         both(f"{VENDORED}/boundaries/operations.json", '{"operations": [1]}\n'),
-         f"{VENDORED}/boundaries/operations.json"),
+        ("a file at the old boundaries/ path", put(f"{VENDORED}/boundaries/roles.json", '{"roles": []}\n'),
+         f"{VENDORED}/boundaries/roles.json"),
+        ("a bundle file the manifest's digest does not give",
+         both(f"{VENDORED}/topics.json", '{"rows": [1]}\n'), f"{VENDORED}/topics.json"),
         ("a core proto whose descriptor differs (a renamed field)", renamed_field,
          f"{PROTO}/meridian/v1/book.proto"),
         ("a core proto the bundle was not built with", put(f"{PROTO}/meridian/v1/extra.proto", "x\n"),
