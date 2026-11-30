@@ -1647,22 +1647,20 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     Vec::new(),
                 )
             }
-            // A store that could not check the command, nothing recorded:
-            // to be tried again, so the status a caller retries (contract
-            // v10). Every other refusal of a component's is `aborted`.
+            // Every other refusal of a component's: the status the
+            // contract's refusals table gives its reason (`refusals.json`,
+            // generated into [`crate::refusals`]), or `aborted` for the
+            // unspecified reason, which a refusal with a reason never
+            // carries.
             Some((reason, words)) => refused_naming(
-                match reason {
-                    RefusalReason::ReferenceUnavailable => Code::Unavailable,
-                    // An account not granted the instance, for a link or an
-                    // `ems`'s mapping: the admin asks a deployment admin to
-                    // grant it (W6.4, W6.30, W11.22).
-                    RefusalReason::AccountNotLinkable => Code::FailedPrecondition,
-                    _ => Code::Aborted,
-                },
+                crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
                 words.to_string(),
                 reason,
                 meridian_bus::refusal_fields(&detail),
             ),
+            // No reason code -- reason 0 is read as none
+            // (`meridian_bus::read_refusal`) -- is `aborted`, as the
+            // contract's UNSPECIFIED row lists it.
             None => Status::aborted(detail),
         },
         BusError::NotPublishable(topic) => {

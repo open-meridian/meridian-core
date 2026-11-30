@@ -6,11 +6,11 @@
 //! A plugin's grants are never written by anybody. It holds one or more roles
 //! from a fixed list, and a role holds a topic exactly when the contract
 //! names it as that topic's publisher or subscriber. The contract is
-//! meridian-schema's published bundle at the workspace's pin, vendored into
-//! `deploy/contract/` (`make codegen`, held there by `make check-contract`):
-//! its topics, who publishes and subscribes to what; its components; and,
-//! beside it from boundaries/, each operation's kind and the role list. They
-//! are compiled in here, so the grants a sidecar enforces are the ones the
+//! meridian-schema's bundle at the workspace's pin, generated into
+//! [`crate::broker_tables`] (`make codegen`, held there by
+//! `make check-contract`): its topics, each with its kind and who publishes
+//! and subscribes to it; the role list; and its components. They are
+//! compiled in here, so the grants a sidecar enforces are the ones the
 //! runtime was built against, with no file a deployment could forget to
 //! mount or edit to disagree.
 //!
@@ -24,6 +24,8 @@ use std::sync::OnceLock;
 
 use meridian_bus::topic;
 use serde::{Deserialize, Serialize};
+
+use crate::broker_tables;
 
 /// The patterns one role may publish on and subscribe to.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,11 +110,6 @@ impl Row {
     }
 }
 
-const TOPICS: &str = include_str!("../../../deploy/contract/topics.json");
-const COMPONENTS: &str = include_str!("../../../deploy/contract/components.json");
-const OPERATIONS: &str = include_str!("../../../deploy/contract/boundaries/operations.json");
-const ROLES: &str = include_str!("../../../deploy/contract/boundaries/roles.json");
-
 /// The published files' fields the grants are read from; the rest of each
 /// is left unread.
 #[derive(Deserialize)]
@@ -172,8 +169,22 @@ impl Contract {
     pub fn embedded() -> &'static Contract {
         static EMBEDDED: OnceLock<Contract> = OnceLock::new();
         EMBEDDED.get_or_init(|| {
-            Contract::from_published(TOPICS, COMPONENTS, OPERATIONS, ROLES)
-                .expect("the contract compiled into this runtime reads")
+            fn names<C: FromIterator<String>>(names: &[&str]) -> C {
+                names.iter().map(|name| name.to_string()).collect()
+            }
+            Contract {
+                rows: broker_tables::TOPICS
+                    .iter()
+                    .map(|row| Row {
+                        topic: row.topic.to_string(),
+                        kind: row.kind.to_string(),
+                        publishers: names(row.publisher),
+                        subscribers: names(row.subscriber),
+                    })
+                    .collect(),
+                roles: names(&broker_tables::ROLES),
+                components: names(&broker_tables::COMPONENTS),
+            }
         })
     }
 

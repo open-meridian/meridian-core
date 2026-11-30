@@ -1348,6 +1348,6 @@ fn the_jetstream_grants_were_read_from_async_nats_0_47() {
         versions,
         vec!["version = \"0.47.0\""],
         "async-nats changed: read its JetStream calls again (context.rs, stream.rs, \
-         consumer/pull.rs) against jetstream_grants, then update this"
+         consumer/pull.rs) against broker_tables::JETSTREAM, then update this"
     );
 }
