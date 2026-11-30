@@ -619,7 +619,7 @@ jobs:
   # check named ci-local means what it meant before ci-local was split.
   ci-local:
     name: ci-local
-    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64]
+    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -627,7 +627,9 @@ jobs:
       # The stages, every run. And -- because a skipped job passes a
       # required check -- on a run that is not a pull request's, every job
       # of the tiers too, each succeeded, none skipped, the plan everything:
-      # the merge queue can never pass by a job not running.
+      # the merge queue can never pass by a job not running. The claims
+      # ledger's check and the footprint's judge among them, so a failed one
+      # keeps the change off main and its candidate untagged.
       - name: Every stage passed, and on the queue every job of the merge queue's run succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -638,7 +640,7 @@ jobs:
           echo "$NEEDS" | jq -e '[.tier, .static, .images, .compile, .stages] | all(.result == "success")' >/dev/null \
             || { echo "::error::a stage of ci-local did not pass"; exit 1; }
           if [ "$EVENT" = pull_request ]; then
-            echo "$NEEDS" | jq -e '[.["e2e-harness"], .["e2e-cluster-k3d"], .["e2e-cluster-arm64"]] | all(.result == "success" or .result == "skipped")' >/dev/null \
+            echo "$NEEDS" | jq -e '[.["e2e-harness"], .["e2e-cluster-k3d"], .["e2e-cluster-arm64"], .["claims-check"], .["footprint-judge"]] | all(.result == "success" or .result == "skipped")' >/dev/null \
               || { echo "::error::a job in this pull request's tier did not pass"; exit 1; }
           else
             [ "$FULL" = true ] || { echo "::error::the plan for $EVENT is not every job"; exit 1; }
@@ -1576,7 +1578,7 @@ jobs:
   # image tagged tested-<tree>, the tree main will hold. publish promotes
   # that list on the merge and refuses a tree with none. Nothing is built.
   release-candidate:
-    needs: [images, ci-local, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64]
+    needs: [images, ci-local, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge]
     if: >-
       success() && needs.images.outputs.runtime != '' && needs.e2e-cluster-arm64.outputs.runtime != ''
       && needs.images.outputs.version == needs.e2e-cluster-arm64.outputs.version

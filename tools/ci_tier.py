@@ -24,10 +24,11 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
   ci_tier.py check [--workflow .github/workflows/ci.yaml]
       the merge queue's plan runs every stage of ci-local, every harness
       group and every cluster run; every stage of ci-local runs in a tier;
-      ci.yaml takes each tiered job's matrix from this file's plan; and the
+      ci.yaml takes each tiered job's matrix from this file's plan; the
       aggregate ci-local fails a non-pull-request run where a job did not
       succeed (a skipped job passes a required check, so none may pass the
-      queue by being skipped).
+      queue by being skipped); and ci-local and the release candidate wait
+      on the claims ledger's check and the footprint's judge.
   ci_tier.py --self-test
 
 Standard library only, as the gate's other tools.
@@ -246,7 +247,37 @@ def makefile_stages(makefile: pathlib.Path) -> list[str]:
     return [s.removeprefix("stage-") for s in (line.group(1).split() if line else []) if s.startswith("stage-")]
 
 
+def jobs_of(text: str) -> dict[str, str]:
+    """Each job of a workflow, by its id, as its text: a line scanner, as
+    tools/ci_mirror_check.py's, so the check needs no YAML parser."""
+    body = text.split("\njobs:\n", 1)[-1]
+    jobs = {}
+    for block in re.split(r"(?m)^  (?=[A-Za-z0-9_.-]+:[ \t]*$)", body):
+        found = re.match(r"([A-Za-z0-9_.-]+):[ \t]*\n", block)
+        if found:
+            jobs[found.group(1)] = block
+    return jobs
+
+
+def job_needs(block: str) -> list[str]:
+    """The jobs a job's `needs:` names, one or a list."""
+    found = re.search(r"(?m)^    needs:[ \t]*(\[[^\]]*\]|\S+)", block)
+    if not found:
+        return []
+    return [name.strip() for name in found.group(1).strip("[]").split(",") if name.strip()]
+
+
+# The jobs whose failure keeps a change off main and its candidate untagged,
+# besides ci-local's stages: the claims ledger's check and the footprint's
+# judge run on the cluster jobs' measurements, so they gate both.
+GATING = ["claims-check", "footprint-judge"]
+
+
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
+    return check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile))
+
+
+def check_text(text: str, local_stages: list[str]) -> list[str]:
     missed = []
     queue = plan("merge_group", [])
     if queue["full"] != "true":
@@ -258,10 +289,9 @@ def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     if json.loads(queue["clusters"])["include"] != CLUSTERS:
         missed.append("the merge queue's plan leaves a cluster run out")
     in_legs = {s for leg in STAGE_LEGS for s in leg["stage"].split()}
-    for stage in makefile_stages(makefile):
+    for stage in local_stages:
         if stage != "harness" and stage not in in_legs and stage not in STAGES_ALWAYS:
             missed.append(f"ci-local's stage {stage} runs in neither tier")
-    text = workflow.read_text(encoding="utf-8")
     # The stage legs stay a static matrix (ci_mirror_check reads them): the
     # same legs as here, each run or left by the plan.
     legs = re.search(r"^  stages:\n(.*?)\n    steps:", text, re.S | re.M)
@@ -280,6 +310,11 @@ def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     ):
         if needle not in text:
             missed.append(f"ci.yaml does not hold {what} ({needle})")
+    jobs = jobs_of(text)
+    for job in ("ci-local", "release-candidate"):
+        for gate in GATING:
+            if gate not in job_needs(jobs.get(job, "")):
+                missed.append(f"ci.yaml's {job} does not wait on {gate}: a failed one would not keep the change off main")
     return missed
 
 
@@ -317,6 +352,18 @@ def self_test() -> int:
             assert name in ALL_CLUSTERS, name
         for leg in adds.get("stages", []):
             assert any(leg == s["stage"] for s in STAGE_LEGS), leg
+    # ci-local and the release candidate wait on the claims ledger's check
+    # and the footprint's judge: a workflow where either does not is refused.
+    here = pathlib.Path(__file__).resolve().parent.parent
+    workflow = (here / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+    stages = makefile_stages(here / "Makefile")
+    assert check_text(workflow, stages) == [], check_text(workflow, stages)
+    for job in ("ci-local", "release-candidate"):
+        for gate in GATING:
+            block = jobs_of(workflow)[job]
+            planted = workflow.replace(block, re.sub(rf", {gate}(?=[,\]])", "", block, count=1))
+            assert planted != workflow, (job, gate)
+            assert any(f"{job} does not wait on {gate}" in m for m in check_text(planted, stages)), (job, gate)
     print("ci_tier: self-test OK")
     return 0
 
