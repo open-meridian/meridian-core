@@ -290,3 +290,26 @@ fn a_launched_plugins_entitled_datasets_are_read_from_its_annotation() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The cost field of a launched credential's hash, as the broker reads it:
+/// `$2b$<cost>$<salt and hash>`.
+fn cost_of(hash: &str) -> u32 {
+    let fields: Vec<&str> = hash.split('$').collect();
+    assert_eq!(fields.len(), 4, "not a bcrypt hash: {hash}");
+    fields[2].parse().expect("a cost")
+}
+
+/// A launched credential is hashed at bcrypt's minimum cost: a minted
+/// password is too long to guess at any cost, and the broker hashes each one
+/// before it starts.
+#[test]
+fn a_launched_credential_is_hashed_at_bcrypts_minimum_cost() {
+    let password = mint();
+    let hashed = hash(&password).unwrap();
+    assert_eq!(cost_of(&hashed), LAUNCHED_HASH_COST, "{hashed}");
+    assert!(bcrypt::verify(&password, &hashed).unwrap());
+    assert!(
+        bcrypt::hash(&password, LAUNCHED_HASH_COST - 1).is_err(),
+        "{LAUNCHED_HASH_COST} is not bcrypt's minimum"
+    );
+}
