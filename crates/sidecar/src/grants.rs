@@ -4,13 +4,15 @@
 //! instance-scoped topic would otherwise need a grant minted per instance.
 //!
 //! A plugin's grants are never written by anybody. It holds one or more roles
-//! from a fixed list, and a role holds a topic exactly when the contract's
-//! matrix names it as that topic's publisher or subscriber. meridian-design
-//! generates both halves into this repository -- `deploy/topics.tsv`, who
-//! publishes and subscribes to what, and `deploy/roles.tsv`, which names are
-//! roles -- and they are compiled in here, so the grants a sidecar enforces
-//! are the ones the runtime was built against, with no file a deployment
-//! could forget to mount or edit to disagree.
+//! from a fixed list, and a role holds a topic exactly when the contract
+//! names it as that topic's publisher or subscriber. The contract is
+//! meridian-schema's published bundle at the workspace's pin, vendored into
+//! `deploy/contract/` (`make codegen`, held there by `make check-contract`):
+//! its topics, who publishes and subscribes to what; its components; and,
+//! beside it from boundaries/, each operation's kind and the role list. They
+//! are compiled in here, so the grants a sidecar enforces are the ones the
+//! runtime was built against, with no file a deployment could forget to
+//! mount or edit to disagree.
 //!
 //! People are not here. What a person may do through a plugin is their access
 //! groups', at a level on each of its roles (W6.7, decisions/026, 033), and
@@ -88,19 +90,75 @@ pub struct Contract {
     components: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     /// With `*` for an instance segment, as the grant grammar has it.
     topic: String,
-    /// A command or a query: a request, which its subscriber answers on the
-    /// asker's inbox. An event is answered by nobody.
-    request: bool,
+    /// `command`, `query` or `event`. A command or a query is a request,
+    /// which its subscriber answers on the asker's inbox; an event is
+    /// answered by nobody.
+    kind: String,
     publishers: Vec<String>,
     subscribers: Vec<String>,
 }
 
-const TOPICS: &str = include_str!("../../../deploy/topics.tsv");
-const ROLES: &str = include_str!("../../../deploy/roles.tsv");
+impl Row {
+    fn request(&self) -> bool {
+        matches!(self.kind.as_str(), "command" | "query")
+    }
+}
+
+const TOPICS: &str = include_str!("../../../deploy/contract/topics.json");
+const COMPONENTS: &str = include_str!("../../../deploy/contract/components.json");
+const OPERATIONS: &str = include_str!("../../../deploy/contract/boundaries/operations.json");
+const ROLES: &str = include_str!("../../../deploy/contract/boundaries/roles.json");
+
+/// The published files' fields the grants are read from; the rest of each
+/// is left unread.
+#[derive(Deserialize)]
+struct Published<T> {
+    rows: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct PublishedTopic {
+    topic: String,
+    subject_form: String,
+    /// On a topic no operation is on; an operation's topic takes its kind.
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    publisher: Vec<String>,
+    #[serde(default)]
+    subscriber: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PublishedComponent {
+    component: String,
+}
+
+#[derive(Deserialize)]
+struct PublishedOperations {
+    operations: Vec<PublishedOperation>,
+}
+
+#[derive(Deserialize)]
+struct PublishedOperation {
+    #[serde(default)]
+    topic: Option<String>,
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct PublishedRoles {
+    roles: Vec<PublishedRole>,
+}
+
+#[derive(Deserialize)]
+struct PublishedRole {
+    name: String,
+}
 
 fn lines(file: &str) -> impl Iterator<Item = Vec<&str>> {
     file.lines()
@@ -114,11 +172,79 @@ impl Contract {
     pub fn embedded() -> &'static Contract {
         static EMBEDDED: OnceLock<Contract> = OnceLock::new();
         EMBEDDED.get_or_init(|| {
-            Contract::parse(TOPICS, ROLES).expect("the contract compiled into this runtime parses")
+            Contract::from_published(TOPICS, COMPONENTS, OPERATIONS, ROLES)
+                .expect("the contract compiled into this runtime reads")
         })
     }
 
-    /// A contract from its two generated files.
+    /// A contract from meridian-schema's published files: the bundle's
+    /// `topics.json` and `components.json`, and boundaries/
+    /// `operations.json` and `roles.json`. A topic's row is every row but
+    /// an internal one, its `{instance}` segment written `*`; its kind is
+    /// the row's own or else its operation's. Rows are kept in topic order.
+    pub fn from_published(
+        topics: &str,
+        components: &str,
+        operations: &str,
+        roles: &str,
+    ) -> Result<Contract, String> {
+        let topics: Published<PublishedTopic> =
+            serde_json::from_str(topics).map_err(|e| format!("topics.json: {e}"))?;
+        let components: Published<PublishedComponent> =
+            serde_json::from_str(components).map_err(|e| format!("components.json: {e}"))?;
+        let operations: PublishedOperations =
+            serde_json::from_str(operations).map_err(|e| format!("operations.json: {e}"))?;
+        let roles: PublishedRoles =
+            serde_json::from_str(roles).map_err(|e| format!("roles.json: {e}"))?;
+        let mut kinds = std::collections::BTreeMap::new();
+        for operation in operations.operations {
+            let Some(topic) = operation.topic.filter(|topic| !topic.is_empty()) else {
+                continue;
+            };
+            if let Some(other) = kinds.insert(topic.clone(), operation.kind.clone()) {
+                if other != operation.kind {
+                    return Err(format!(
+                        "operations.json: {topic} is a {other} and a {}",
+                        operation.kind
+                    ));
+                }
+            }
+        }
+        let mut contract = Contract {
+            roles: roles.roles.into_iter().map(|role| role.name).collect(),
+            components: components
+                .rows
+                .into_iter()
+                .map(|row| row.component)
+                .collect(),
+            ..Contract::default()
+        };
+        for row in topics.rows {
+            if row.subject_form == "internal" {
+                continue;
+            }
+            let Some(kind) = row.kind.or_else(|| kinds.get(&row.topic).cloned()) else {
+                return Err(format!(
+                    "topics.json: {} has no kind, and no operation is on it",
+                    row.topic
+                ));
+            };
+            contract.rows.push(Row {
+                topic: row.topic.replace("{instance}", "*"),
+                kind,
+                publishers: row.publisher,
+                subscribers: row.subscriber,
+            });
+        }
+        contract.rows.sort_by(|a, b| a.topic.cmp(&b.topic));
+        Ok(contract)
+    }
+
+    /// For tests: a contract from literal rows, a topic table
+    /// (`topic`, `kind`, `publisher`, `subscriber`, tab-separated, names
+    /// comma-separated) and a name list (`name`, `role` or `component`).
+    /// The runtime reads only the published contract ([`Self::embedded`]).
+    #[doc(hidden)]
     pub fn parse(topics: &str, roles: &str) -> Result<Contract, String> {
         let mut contract = Contract::default();
         for columns in lines(roles) {
@@ -146,12 +272,36 @@ impl Contract {
             };
             contract.rows.push(Row {
                 topic: topic.to_string(),
-                request: matches!(kind, "command" | "query"),
+                kind: kind.to_string(),
                 publishers: names(publishers),
                 subscribers: names(subscribers),
             });
         }
         Ok(contract)
+    }
+
+    /// The names a plugin may hold as roles.
+    pub fn roles(&self) -> impl Iterator<Item = &str> {
+        self.roles.iter().map(String::as_str)
+    }
+
+    /// The deployment's own components' names.
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.components.iter().map(String::as_str)
+    }
+
+    /// Every row's topic, in order, with `*` for an instance segment.
+    pub fn topics(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().map(|row| row.topic.as_str())
+    }
+
+    /// A row's kind -- `command`, `query` or `event` -- by its topic as
+    /// [`Self::topics`] gives it.
+    pub fn kind(&self, topic: &str) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|row| row.topic == topic)
+            .map(|row| row.kind.as_str())
     }
 
     pub fn is_role(&self, name: &str) -> bool {
@@ -216,11 +366,13 @@ impl Contract {
     pub fn requests(&self) -> impl Iterator<Item = (&[String], &[String])> {
         self.rows
             .iter()
-            .filter(|row| row.request)
+            .filter(|row| row.request())
             .map(|row| (row.publishers.as_slice(), row.subscribers.as_slice()))
     }
 
-    /// A component's own rows. `sidecar` is every sidecar's.
+    /// A component's own rows. `sidecar` is every sidecar's. Given a role's
+    /// name, the rows naming that role as written: no renamed role read and
+    /// none refused, as [`Self::grants_for`] does.
     pub fn component(&self, name: &str) -> Grants {
         self.named(&[name])
     }
@@ -416,6 +568,134 @@ platform.config.command.file-ticket\tcommand\tcustody,operations\tdashboard
         assert!(contract
             .roles_granting(&roles(&["custody"]), "platform.book.command.record-break")
             .is_empty());
+    }
+
+    const PUBLISHED_TOPICS: &str = r#"{"rows": [
+        {"topic": "platform.street.query.list-positions", "subject_form": "request",
+         "publisher": ["reporting"], "subscriber": ["street"]},
+        {"topic": "platform.custody.{instance}.event.sync-status", "subject_form": "publisher-scoped-event",
+         "kind": "event", "publisher": ["custody"], "subscriber": ["dashboard"]},
+        {"topic": "platform.book.internal.read-changes", "subject_form": "internal", "kind": "query",
+         "publisher": ["bor"], "subscriber": ["bor"]},
+        {"topic": "platform.street.command.record-holding", "subject_form": "request",
+         "publisher": ["custody"], "subscriber": ["street"]}]}"#;
+    const PUBLISHED_COMPONENTS: &str =
+        r#"{"rows": [{"component": "street"}, {"component": "dashboard"}]}"#;
+    const PUBLISHED_OPERATIONS: &str = r#"{"operations": [
+        {"name": "ListPositions", "kind": "query", "topic": "platform.street.query.list-positions"},
+        {"name": "RecordHolding", "kind": "command", "topic": "platform.street.command.record-holding"},
+        {"name": "Local", "kind": "query", "topic": ""}]}"#;
+    const PUBLISHED_ROLES: &str = r#"{"roles": [{"name": "custody"}, {"name": "reporting"}]}"#;
+
+    #[test]
+    fn the_published_files_give_the_rows_roles_and_components() {
+        let contract = Contract::from_published(
+            PUBLISHED_TOPICS,
+            PUBLISHED_COMPONENTS,
+            PUBLISHED_OPERATIONS,
+            PUBLISHED_ROLES,
+        )
+        .unwrap();
+        assert_eq!(
+            contract.topics().collect::<Vec<_>>(),
+            [
+                "platform.custody.*.event.sync-status",
+                "platform.street.command.record-holding",
+                "platform.street.query.list-positions",
+            ],
+            "every row but an internal one, in topic order, an instance written *"
+        );
+        assert_eq!(
+            contract.kind("platform.street.query.list-positions"),
+            Some("query"),
+            "an operation's topic takes its kind"
+        );
+        assert_eq!(
+            contract.kind("platform.custody.*.event.sync-status"),
+            Some("event")
+        );
+        assert_eq!(contract.kind("platform.book.internal.read-changes"), None);
+        assert_eq!(
+            contract.roles().collect::<Vec<_>>(),
+            ["custody", "reporting"]
+        );
+        assert_eq!(
+            contract.components().collect::<Vec<_>>(),
+            ["dashboard", "street"]
+        );
+        let custody = contract.grants_for(&roles(&["custody"])).unwrap();
+        assert!(custody.may_publish("platform.street.command.record-holding"));
+        assert!(custody.may_publish("platform.custody.custody-1.event.sync-status"));
+        assert_eq!(contract.requests().count(), 2);
+    }
+
+    #[test]
+    fn a_published_topic_with_no_kind_or_two_is_refused() {
+        let no_kind = PUBLISHED_TOPICS.replace("list-positions", "list-holdings");
+        let refused = Contract::from_published(
+            &no_kind,
+            PUBLISHED_COMPONENTS,
+            PUBLISHED_OPERATIONS,
+            PUBLISHED_ROLES,
+        )
+        .unwrap_err();
+        assert!(refused.contains("list-holdings has no kind"), "{refused}");
+        let two = PUBLISHED_OPERATIONS.replace(
+            r#""kind": "command", "topic": "platform.street.command.record-holding""#,
+            r#""kind": "command", "topic": "platform.street.query.list-positions""#,
+        );
+        let refused = Contract::from_published(
+            PUBLISHED_TOPICS,
+            PUBLISHED_COMPONENTS,
+            &two,
+            PUBLISHED_ROLES,
+        )
+        .unwrap_err();
+        assert!(refused.contains("is a query and a command"), "{refused}");
+    }
+
+    /// The published contract gives every row, role and component the two
+    /// generated TSV files gave, in their order, so every grant, request,
+    /// broker permission and Reference row derived from them is the same.
+    #[test]
+    fn the_published_contract_grants_what_the_tsv_granted() {
+        let tsv = Contract::parse(
+            include_str!("../../../deploy/topics.tsv"),
+            include_str!("../../../deploy/roles.tsv"),
+        )
+        .unwrap();
+        let published = Contract::embedded();
+        assert_eq!(published.rows.len(), 275);
+        assert_eq!(published.rows, tsv.rows, "the rows, in order");
+        assert_eq!(published.roles, tsv.roles);
+        assert_eq!(published.components, tsv.components);
+        assert_eq!(published.roles.len(), 15);
+        assert_eq!(published.components.len(), 10);
+        let requests = |c: &Contract| -> Vec<(Vec<String>, Vec<String>)> {
+            c.requests()
+                .map(|(a, b)| (a.to_vec(), b.to_vec()))
+                .collect()
+        };
+        assert_eq!(requests(published), requests(&tsv));
+        let every: Vec<String> = tsv.roles.iter().cloned().collect();
+        for role in &every {
+            let one = roles(&[role]);
+            assert_eq!(published.grants_for(&one), tsv.grants_for(&one), "{role}");
+        }
+        for name in tsv.components.iter().chain(&tsv.roles) {
+            assert_eq!(published.component(name), tsv.component(name), "{name}");
+        }
+        for row in &tsv.rows {
+            assert_eq!(published.kind(&row.topic), Some(row.kind.as_str()));
+            assert_eq!(
+                published.roles_granting(&every, &row.topic),
+                tsv.roles_granting(&every, &row.topic)
+            );
+            assert_eq!(
+                published.roles_hearing(&every, &row.topic),
+                tsv.roles_hearing(&every, &row.topic)
+            );
+        }
     }
 
     #[test]

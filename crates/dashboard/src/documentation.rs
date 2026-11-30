@@ -418,8 +418,43 @@ fn vendor_section(page: &Page, section: &str, present: &[&str]) -> (String, Stri
 // ── The Reference ───────────────────────────────────────────────────────
 
 /// What each role reads, hears and publishes: the contract's rows naming
-/// it, as the runtime holds them (decisions/020).
+/// it, as the runtime holds them (decisions/020). A query it publishes it
+/// reads; an event it subscribes to it hears; a command, or an event it
+/// publishes and does not hear, it publishes.
 fn role_rows(role: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let contract = meridian_sidecar::Contract::embedded();
+    let named = contract.component(role);
+    let (mut reads, mut hears, mut publishes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for topic in &named.subscribe {
+        if contract.kind(topic) == Some("event") {
+            hears.insert(topic.clone());
+        }
+    }
+    for topic in &named.publish {
+        match contract.kind(topic) {
+            Some("query") => {
+                reads.insert(topic.clone());
+            }
+            Some("command") => {
+                publishes.insert(topic.clone());
+            }
+            Some("event") if !hears.contains(topic) => {
+                publishes.insert(topic.clone());
+            }
+            _ => {}
+        }
+    }
+    (
+        reads.into_iter().collect(),
+        hears.into_iter().collect(),
+        publishes.into_iter().collect(),
+    )
+}
+
+/// The Reference's rows as they were read from deploy/topics.tsv, for the
+/// parity test.
+#[cfg(test)]
+fn role_rows_tsv(role: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     const TOPICS: &str = include_str!("../../../deploy/topics.tsv");
     let (mut reads, mut hears, mut publishes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for line in TOPICS.lines() {

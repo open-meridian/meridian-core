@@ -552,16 +552,7 @@ fn answers_are_granted_from_the_request_rows_and_never_a_symmetric_grant() {
 /// after install -- whatever it serves.
 #[test]
 fn no_plugin_credential_publishes_into_another_credentials_inboxes() {
-    let roles: Vec<String> = include_str!("../../../../deploy/roles.tsv")
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .skip(1)
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let name = fields.next()?;
-            (fields.next() == Some("role")).then(|| name.to_string())
-        })
-        .collect();
+    let roles: Vec<String> = Contract::embedded().roles().map(String::from).collect();
     assert!(roles.len() > 10, "{roles:?}");
     let every: Vec<&str> = roles.iter().map(String::as_str).collect();
     let mut chart: Vec<Instance> = roles
@@ -647,16 +638,7 @@ const ACCESS_CHANGES_A_PLUGIN_SENDS: [(&str, &str); 1] =
 /// on which the conductor checks the actor's right.
 #[test]
 fn only_the_dashboards_credential_may_publish_an_access_change() {
-    let roles: Vec<&str> = include_str!("../../../../deploy/roles.tsv")
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .skip(1)
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let name = fields.next()?;
-            (fields.next() == Some("role")).then_some(name)
-        })
-        .collect();
+    let roles: Vec<&str> = Contract::embedded().roles().collect();
     assert!(roles.len() > 10, "{roles:?}");
     let mut instances: Vec<Instance> = roles
         .iter()
@@ -1205,19 +1187,19 @@ const ACCOUNT_WIDE: [&str; 10] = [
 #[test]
 fn no_credential_reaches_jetstream_wholesale_or_another_components_stream() {
     // An instance of every role and every component the contract names.
-    let mut instances = Vec::new();
-    for line in include_str!("../../../../deploy/roles.tsv")
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .skip(1)
-    {
-        let (name, kind) = line.split_once('\t').expect("a name and a kind");
-        instances.push(match kind {
-            "role" => Instance::plugin(format!("{name}-1"), &[name])
-                .with_datasets(vec!["dataset-1".to_string()]),
-            _ => Instance::component(format!("{name}-1"), name),
-        });
-    }
+    let contract = Contract::embedded();
+    let mut instances: Vec<Instance> = contract
+        .roles()
+        .map(|name| {
+            Instance::plugin(format!("{name}-1"), &[name])
+                .with_datasets(vec!["dataset-1".to_string()])
+        })
+        .collect();
+    instances.extend(
+        contract
+            .components()
+            .map(|name| Instance::component(format!("{name}-1"), name)),
+    );
     assert!(instances.len() > 10, "the roles were not read");
     let users = users(Contract::embedded(), &instances).expect("generates");
     // Each stream, and the one credential that may call on it.
@@ -1368,4 +1350,37 @@ fn the_jetstream_grants_were_read_from_async_nats_0_47() {
         "async-nats changed: read its JetStream calls again (context.rs, stream.rs, \
          consumer/pull.rs) against jetstream_grants, then update this"
     );
+}
+
+/// The broker's credentials from the published contract are the ones the
+/// two TSV files gave: a plugin of every role, one holding every role, one
+/// holding none, and every component.
+#[test]
+fn the_published_contract_gives_the_brokers_users_the_tsv_gave() {
+    let tsv = Contract::parse(
+        include_str!("../../../../deploy/topics.tsv"),
+        include_str!("../../../../deploy/roles.tsv"),
+    )
+    .expect("parses");
+    let published = Contract::embedded();
+    let roles: Vec<&str> = published.roles().collect();
+    assert_eq!(roles.len(), 15);
+    let mut instances: Vec<Instance> = roles
+        .iter()
+        .map(|role| {
+            Instance::plugin(format!("{role}-1"), &[role])
+                .with_datasets(vec!["dataset-1".to_string()])
+        })
+        .collect();
+    instances.push(Instance::plugin("every-role-1", &roles));
+    instances.push(Instance::plugin("reference-1", &[]));
+    instances.extend(
+        published
+            .components()
+            .map(|name| Instance::component(format!("{name}-1"), name)),
+    );
+    let from_tsv = users(&tsv, &instances).expect("generates");
+    let from_published = users(published, &instances).expect("generates");
+    assert!(from_tsv.len() > 25, "{}", from_tsv.len());
+    assert_eq!(from_published, from_tsv);
 }
