@@ -677,7 +677,20 @@ async fn carried(sends: &[(&async_nats::Client, &str)]) -> Vec<bool> {
 /// Whether `listener` hears `subject` when `sender`, which may publish it,
 /// does.
 async fn hears(listener: &async_nats::Client, subject: &str, sender: &async_nats::Client) -> bool {
-    let mut subscription = listener.subscribe(subject.to_string()).await.unwrap();
+    hears_from(listener, subject, sender, subject).await
+}
+
+/// Whether `listener`, subscribed on `pattern`, hears `sender` publish on
+/// `subject`, a subject `pattern` matches: a wildcard is the listener's
+/// alone, since the broker checks a published subject literally against the
+/// sender's grants.
+async fn hears_from(
+    listener: &async_nats::Client,
+    pattern: &str,
+    sender: &async_nats::Client,
+    subject: &str,
+) -> bool {
+    let mut subscription = listener.subscribe(pattern.to_string()).await.unwrap();
     listener.flush().await.unwrap();
     settle().await;
     let sent = mark("hears");
@@ -748,13 +761,17 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
          the data role on its own, the runtime on a data plugin's; carried: the \
          data plugin on its own, and the runtime's pull from the stream"
     );
+    // Heard on the stream's whole subject space, the data plugin publishing
+    // on its own subject: the harness's credential, which may hear anything,
+    // is the control.
+    let every = "platform.lake.internal.write-ahead.>";
     assert!(
-        !hears(&runtime, "platform.lake.internal.write-ahead.>", &data).await,
-        "the runtime's credential heard the write-ahead subjects"
+        !hears_from(&runtime, every, &data, own).await,
+        "the runtime's credential heard a data plugin's write-ahead subject"
     );
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     assert!(
-        hears(&listening, "platform.lake.internal.write-ahead.>", &data).await,
+        hears_from(&listening, every, &data, own).await,
         "the data plugin's write on its own subject was not carried"
     );
 }
