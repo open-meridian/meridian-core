@@ -116,6 +116,38 @@ COPY proto/ core/
 RUN mkdir /out && printf 'version: v2\nmodules:\n  - path: schema\n  - path: core\n' > buf.yaml \
  && buf build --exclude-source-info -o /out/descriptors.binpb
 
+# buf breaking: core's protos against the base's, by the descriptors stage's
+# buf, which tools/check_contract.py holds to the manifest's.
+#
+# The base is main's deploy/contract/descriptors.binpb at the merge base, the
+# breaking-base build context, extracted on the host by git show. HEAD's
+# proto/ is built as the core module of this workspace, meridian-schema's
+# protos at the pin its imports, which --exclude-imports leaves out of the
+# comparison. core/buf.yaml is moved out first: buf builds a module holding
+# one as a workspace of its own, without meridian-schema's protos. A copy of
+# the workspace with core's first file's first field renumbered must be
+# reported against HEAD, so a buf that stops catching a renumbered field is
+# caught. Each step's exit code is written beside its output; `make
+# check-breaking` takes /out back and tools/check_breaking.py reads it, so a
+# step that failed is never read as a clean one.
+FROM descriptors AS breaking
+COPY --from=breaking-base descriptors.binpb /base.binpb
+RUN rm -rf /out && mkdir /out /planted && mv core/buf.yaml /breaking.yaml \
+ && cp -r buf.yaml schema core /planted/ \
+ && first=$(find /planted/core -name '*.proto' | sort | head -n 1) \
+ && awk '!done && /^[ \t]+((optional|repeated)[ \t]+)?[A-Za-z_][A-Za-z0-9_.]*[ \t]+[a-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[0-9]+[ \t]*[;[]/ \
+      { sub(/=[ \t]*[0-9]+/, "= 536870911"); done = 1 } { print }' "$first" > /tmp/planted.proto \
+ && mv /tmp/planted.proto "$first" \
+ && for step in head planted; do \
+      dir=/w; [ "$step" = planted ] && dir=/planted; \
+      (cd "$dir" && buf build core --exclude-source-info -o "/out/$step.binpb") 2>"/out/$step.err"; \
+      echo $? > "/out/$step.exit"; \
+    done \
+ && { buf breaking /out/head.binpb --against /base.binpb --exclude-imports --config /breaking.yaml \
+        --error-format json > /out/breaking.json 2>/out/breaking.err; echo $? > /out/breaking.exit; } \
+ && { buf breaking /out/planted.binpb --against /out/head.binpb --exclude-imports --config /breaking.yaml \
+        --error-format json > /out/control.json 2>/out/control.err; echo $? > /out/control.exit; }
+
 FROM scratch AS export
 COPY --from=rust-gen /out/v1.rs /v1.rs
 COPY --from=transitions /out/transitions.rs /transitions.rs
