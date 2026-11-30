@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 #
 # The one place core's generated files are made -- the domain bindings, the
-# book's transitions, the sidecar's typed operations -- and where what core
-# vendors from meridian-schema is fetched at its pin.
+# book's transitions, the sidecar's typed operations, the broker's tables and
+# the refusals' statuses -- and where what core vendors from meridian-schema
+# is fetched at its pin.
 #
 # Every version here is pinned, and pinned to what meridian-schema uses for the
 # plugin-facing bindings. A contributor's host protoc at a different version
@@ -85,6 +86,25 @@ COPY --from=schema-boundaries . boundaries/
 COPY --from=schema-codegen typed_operations.py codegen/typed_operations.py
 RUN python codegen/typed_operations.py --core /out >/dev/null
 
+# The broker's tables, and each refusal reason's status, generated the same
+# way by meridian-schema's generators from its contract bundle (and, for the
+# broker's, boundaries/) at the pinned revision. refusals.py reads the
+# bundle's descriptor set, so it runs with the typed operations' protobuf.
+FROM python:3.12-slim AS broker-tables
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-boundaries . boundaries/
+COPY --from=schema-codegen broker_tables.py codegen/broker_tables.py
+RUN python codegen/broker_tables.py --out /out/broker_tables.rs >/dev/null
+
+FROM python:3.12-slim AS refusals
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
+RUN pip install "protobuf==5.29.3"
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-codegen refusals.py codegen/refusals.py
+RUN python codegen/refusals.py --out /out/refusals.rs >/dev/null
+
 # Core's protos as the contract bundle's descriptor set describes them: built
 # beside meridian-schema's at the pinned revision, by the buf the bundle's
 # manifest names (tools/check_contract.py holds this line to it), without
@@ -103,6 +123,8 @@ COPY --from=transitions /out/transitions.rs /transitions.rs
 # the pinned revision, carried whole for dashboard__read_dictionary_entry.
 COPY --from=schema-boundaries fields.json /fields.json
 COPY --from=typed-operations /out/crates/sidecar/src/operations.rs /operations.rs
+COPY --from=broker-tables /out/broker_tables.rs /broker_tables.rs
+COPY --from=refusals /out/refusals.rs /refusals.rs
 # The contract bundle and the two boundaries/ files the runtime reads, as the
 # pin gives them; tools/check_contract.py chooses what deploy/contract/ holds.
 COPY --from=schema-contract . /contract/

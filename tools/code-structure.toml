@@ -16,16 +16,16 @@ pins_allowlist = "tools/pins-allowlist.txt"
 
 # S2: files over 1,500 lines today, and what is generated or vendored: here
 # (make codegen, make nats-permissions), from meridian-schema at the pin
-# (the sidecar's typed operations; deploy/contract/, every file of which
-# make check-contract holds to the bundle's manifest, so no other file can
-# sit there) or from meridian-design, the SDK and the platform (make
-# prompt-attacks, make reference-cases, the oracle cases).
+# (the sidecar's typed operations and the broker's tables; deploy/contract/,
+# every file of which make check-contract holds to the bundle's manifest, so
+# no other file can sit there) or from meridian-design, the SDK and the
+# platform (make prompt-attacks, make reference-cases, the oracle cases).
 size_baseline = "tools/size-baseline.tsv"
 size_exempt = [
   "*.lock", "LICENSE", "tools/interims.tsv",
   "crates/domain/src/v1.rs", "crates/bor/src/transitions.rs", "crates/dashboard/src/mcp/fields.json",
   "deploy/nats/permissions.conf",
-  "crates/sidecar/src/operations.rs", "deploy/contract/*",
+  "crates/sidecar/src/operations.rs", "crates/sidecar/src/broker_tables.rs", "deploy/contract/*",
   "deploy/prompt-attacks.json", "crates/dashboard/src/tickets/screen-rules.json",
   "crates/analytics-engine/reference_cases/*", "crates/analytics-engine/oracle_cases/*",
 ]

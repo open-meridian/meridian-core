@@ -6,9 +6,10 @@ contract number it declares is the bundle's.
 `make check-codegen` generates, at the meridian-schema revision the workspace
 links (meridian-pb in Cargo.toml, a full commit SHA), everything core takes
 from meridian-schema: the domain bindings, the book's transitions, the data
-dictionary, the sidecar's typed operations (meridian-schema's generator, run
-on its contract bundle and boundaries/ alone), the bundle itself, and the
-descriptor set of core's protos built by the buf the bundle's manifest names.
+dictionary, the sidecar's typed operations, the broker's tables and each
+refusal reason's status (meridian-schema's generators, run on its contract
+bundle and boundaries/ alone), the bundle itself, and the descriptor set of
+core's protos built by the buf the bundle's manifest names.
 This holds the repository to that fresh generation, and fails when:
 
   - a generated file differs from the fresh generation or is missing;
@@ -51,6 +52,8 @@ GENERATED = {
     "crates/bor/src/transitions.rs": "transitions.rs",
     "crates/dashboard/src/mcp/fields.json": "fields.json",
     "crates/sidecar/src/operations.rs": "operations.rs",
+    "crates/sidecar/src/broker_tables.rs": "broker_tables.rs",
+    "crates/sidecar/src/refusals.rs": "refusals.rs",
 }
 VENDORED = "deploy/contract"
 # The bundle as the pin gives it, in the fresh generation.
@@ -364,10 +367,14 @@ def self_test() -> int:
         return plant
 
     operations_rs = "crates/sidecar/src/operations.rs"
+    broker_tables_rs = "crates/sidecar/src/broker_tables.rs"
+    refusals_rs = "crates/sidecar/src/refusals.rs"
     cases = [
         ("one byte of the typed operations", one_byte(operations_rs), operations_rs),
         ("the typed operations missing", put(operations_rs, None), operations_rs),
         ("a generation that wrote no typed operations", put("operations.rs", None, True), operations_rs),
+        ("one byte of the broker's tables", one_byte(broker_tables_rs), broker_tables_rs),
+        ("one byte of the refusals' statuses", one_byte(refusals_rs), refusals_rs),
         ("one byte of the domain bindings", one_byte("crates/domain/src/v1.rs"), "crates/domain/src/v1.rs"),
         ("one byte of a vendored bundle file", one_byte(f"{VENDORED}/topics.json"),
          f"{VENDORED}/topics.json"),
