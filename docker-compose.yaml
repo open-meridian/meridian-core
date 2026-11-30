@@ -623,6 +623,9 @@ services:
       # The launcher's own, which answers the conductor's create-plugin and
       # remove-plugin on the runtime's inboxes (v31a, item 2).
       MERIDIAN_TEST_BROKER_URL_LAUNCHER: nats://launcher-1:launcher-1-dev-only@nats:4222
+      # A test identity the broker admits by a hash, as it admits a launched
+      # plugin (deploy/nats/dev-users.json).
+      MERIDIAN_TEST_BROKER_URL_LAUNCHED_HASHED: nats://launched-hashed:launched-hashed-dev-only@nats:4222
       MERIDIAN_TEST_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}
       MERIDIAN_TEST_DEPLOYMENT_ID: ${MERIDIAN_DEPLOYMENT_ID:-}
       # Read-only, and the same key the runtime generated. The end-to-end test

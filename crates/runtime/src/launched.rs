@@ -197,6 +197,20 @@ pub fn configuration(
     Ok((rendered(header, &admitted), left_out))
 }
 
+/// The bcrypt cost a launched plugin's password is hashed at: bcrypt's
+/// minimum. A minted password is about 190 bits, so no cost slows a guess at
+/// it, and the broker hashes every launched credential before it starts.
+///
+/// That holds while the broker is the launched Secret's only writer (its Role
+/// names it): `reconcile` keeps any non-empty password it finds held, minted
+/// here or not.
+pub const LAUNCHED_HASH_COST: u32 = 4;
+
+/// A launched plugin's password as the broker's configuration admits it.
+pub fn hash(password: &str) -> Result<String, String> {
+    bcrypt::hash(password, LAUNCHED_HASH_COST).map_err(|failed| failed.to_string())
+}
+
 /// A password the broker will read as a string: a letter first, since its
 /// configuration reads a leading digit as the start of a number (the chart's
 /// passwords learned this), then 31 more.

@@ -535,6 +535,36 @@ async fn a_caller_with_no_credential_is_refused_the_broker_entirely() {
     );
 }
 
+/// The broker admits a launched plugin by a bcrypt hash of its password, at
+/// the runtime's launched cost (bcrypt's minimum): it takes that password and
+/// carries its traffic, and refuses any other.
+#[tokio::test]
+async fn a_password_hashed_at_the_launched_cost_is_accepted_by_the_broker() {
+    const SAID: &str = "platform.test-launched-hashed.said";
+    let hashed = raw("MERIDIAN_TEST_BROKER_URL_LAUNCHED_HASHED").await;
+    let mut subscription = hashed.subscribe(SAID).await.unwrap();
+    hashed.flush().await.unwrap();
+    let said = mark("hashed");
+    hashed.publish(SAID, said.clone().into()).await.unwrap();
+    assert!(
+        heard(&mut subscription, &said).await,
+        "the hashed credential's own message did not come back"
+    );
+
+    let url = std::env::var("MERIDIAN_TEST_BROKER_URL_LAUNCHED_HASHED").unwrap();
+    let (_, host) = url.rsplit_once('@').unwrap();
+    let wrong = async_nats::ConnectOptions::with_user_and_password(
+        "launched-hashed".into(),
+        "not-its-password".into(),
+    )
+    .connect(format!("nats://{host}"))
+    .await;
+    assert!(
+        wrong.is_err(),
+        "the broker took a password its hash is not of"
+    );
+}
+
 /// A raw client, past the backend, with the credential a test URL carries.
 async fn raw(variable: &str) -> async_nats::Client {
     let url = std::env::var(variable)

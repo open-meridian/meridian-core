@@ -8,7 +8,8 @@
 //!
 //! Passwords are never read here. Each user names the environment variable the
 //! broker reads its own password from, so this writes a file nobody has to
-//! protect.
+//! protect. The one exception is a test identity in `--dev-users`, which is
+//! written as a hash, as a launched plugin's password is.
 //!
 //! `meridian-broker-config serve` is the bundled broker's own process: it
 //! runs `nats-server` as its child, and watches for plugins launched after
@@ -249,12 +250,9 @@ mod serve {
             let key = (instance.clone(), password.clone());
             if !hashes.contains_key(&key) {
                 let hashing = password.clone();
-                let hash = tokio::task::spawn_blocking(move || {
-                    bcrypt::hash(hashing, bcrypt::DEFAULT_COST)
-                })
-                .await
-                .map_err(|failed| failed.to_string())?
-                .map_err(|failed| failed.to_string())?;
+                let hash = tokio::task::spawn_blocking(move || launched::hash(&hashing))
+                    .await
+                    .map_err(|failed| failed.to_string())??;
                 hashes.insert(key.clone(), hash);
             }
             by_instance.insert(instance.clone(), hashes[&key].clone());
@@ -296,8 +294,10 @@ mod serve {
         let api = ApiServer::in_cluster(meridian_runtime::clock()).map_err(|failed| failed.0)?;
         let mut hashes = Hashes::new();
 
-        // The broker starts whatever the cluster's API says, with the chart's
-        // instances at least: the components are not held up by a plugin.
+        // The broker starts with whatever the cluster's API says, and with the
+        // chart's instances at least: an API it cannot read yet does not hold
+        // the components up. Each launched plugin costs a hash before the
+        // start, at bcrypt's minimum cost (`LAUNCHED_HASH_COST`).
         let mut current = match reconciled(&api, &args, &chart, &mut hashes).await {
             Ok(configuration) => configuration,
             Err(failed) => {
@@ -642,14 +642,22 @@ fn run() -> Result<(), String> {
                     .unwrap_or_default()
             };
             let name = user["user"].as_str().unwrap_or_default().to_string();
-            admitted.push(meridian_runtime::broker::User {
-                note: format!("{name}: a development identity, from {dev_users}"),
-                password: meridian_runtime::broker::Password::Env(
+            let password = match user["launched_password"].as_str() {
+                // Admitted as a launched plugin's password is, by its hash:
+                // what proves the broker takes one at that cost.
+                Some(password) => meridian_runtime::broker::Password::Bcrypt(
+                    meridian_runtime::launched::hash(password)?,
+                ),
+                None => meridian_runtime::broker::Password::Env(
                     user["password_env"]
                         .as_str()
                         .unwrap_or_default()
                         .to_string(),
                 ),
+            };
+            admitted.push(meridian_runtime::broker::User {
+                note: format!("{name}: a development identity, from {dev_users}"),
+                password,
                 user: name,
                 publish: listed("publish"),
                 subscribe: listed("subscribe"),
