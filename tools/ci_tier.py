@@ -23,6 +23,14 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       $GITHUB_OUTPUT: each a full SHA (the chart, a version) or empty where
       it was not read, and `sdk_ref`, the SDK's commit where it was read and
       its ref R where not, which the jobs check out.
+  ci_tier.py proof --event E --attempt A --same-repo B --full F --needs J
+                   --tree T --run R --repository O --cli C ... --chart V
+      the proof of this run's tree, as `key=value` lines for the release
+      candidate's annotations (tools/release-candidate.sh tag --proof), or
+      nothing where this run proves nothing: only a pull request's run from
+      this repository or the merge queue's, on its first attempt, whose plan
+      was everything and whose every job (J, the `needs` of the job that
+      tags) succeeded, on outside inputs all read.
   ci_tier.py table
       every job, today / pull request (fast tier) / merge queue, as Markdown.
   ci_tier.py suites
@@ -42,6 +50,7 @@ Standard library only, as the gate's other tools.
 from __future__ import annotations
 
 import argparse
+import datetime
 import fnmatch
 import json
 import os
@@ -269,6 +278,67 @@ def inputs(read: dict[str, str], sdk_ref: str) -> dict[str, str]:
     return out
 
 
+# ── The proof: every job passed on this tree ───────────────────────────────
+
+# A run that ran every job, each to success, records that on the release
+# candidate it tags, tested-<tree>: the list's annotations, under this
+# prefix, name the tree, the commit the branch carried, the run, its event
+# and attempt, the outside inputs it read and when it finished. Written by
+# the job that tags, last in the run, and only by a run that proves the
+# whole table: a pull request's run from this repository or the merge
+# queue's, on its first attempt, its plan everything, every job of
+# PROOF_JOBS succeeded. A tag written again by any other run carries no
+# proof, so it can only be lost, never made up.
+PROOF_PREFIX = "dev.open-meridian.ci.proof."
+PROOF_FORMAT = "1"
+PROOF_EVENTS = ("pull_request", "merge_group")
+# Every job of the full table, by its id in ci.yaml: `check` holds the
+# workflow's jobs to this list, so a job added there is added here.
+PROOF_JOBS = ["tier", "static", "images", "compile", "stages", "e2e-harness", "e2e-cluster-k3d",
+              "e2e-cluster-arm64", "claims-check", "footprint-judge", "ci-local"]
+# Jobs that report a check the run leaves to the queue; never in a full run.
+CARRIERS = ["e2e-harness-left", "e2e-cluster-left"]
+WHEN = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def proof_record(event: str, attempt: str, same_repo: bool, full: str, needs: dict, tree: str, commit: str,
+                 run: str, repository: str, read: dict[str, str],
+                 now: datetime.datetime) -> tuple[dict[str, str] | None, str]:
+    """The proof a run records on its candidate, or None and why not."""
+    if event not in PROOF_EVENTS:
+        return None, f"a {event} run proves nothing for the merge queue"
+    if event == "pull_request" and not same_repo:
+        return None, "a pull request's run from a fork proves nothing"
+    if attempt != "1":
+        return None, f"attempt {attempt} of a run proves nothing: only a first attempt does"
+    if full != "true":
+        return None, "this run's plan was not every job"
+    for job in PROOF_JOBS:
+        result = (needs.get(job) or {}).get("result", "not run")
+        if result != "success":
+            return None, f"{job} was {result}: a proof needs every job to have succeeded"
+    if not (SHA.match(tree) and SHA.match(commit) and run.isdigit() and repository):
+        return None, "this run's tree, commit, run or repository could not be read"
+    unread = [name for name in INPUTS if not valid_input(name, read.get(name, ""))]
+    if unread:
+        return None, f"this run's {' '.join(unread)} was not read, so what it ran on is not known"
+    record = {"format": PROOF_FORMAT, "tree": tree, "commit": commit, "run": run, "attempt": attempt,
+              "event": event, "repository": repository, "time": now.strftime(WHEN),
+              **{name: read[name] for name in INPUTS}}
+    return {PROOF_PREFIX + key: value for key, value in record.items()}, f"run {run} proves tree {tree}"
+
+
+def git_out(*args: str) -> str:
+    done = subprocess.run(["git", *args], capture_output=True, text=True)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def carried() -> str:
+    """The commit the branch carried: the merge's second parent, as
+    tools/release-candidate.sh names it, or the commit itself."""
+    return git_out("rev-parse", "HEAD^2") or git_out("rev-parse", "HEAD")
+
+
 # ── The table and the check ────────────────────────────────────────────────
 
 JOBS_UNTIERED = ["ci-local (checks)", "ci-local (lint)", "ci-local (images)", "ci-local (compile)", "ci-local"]
@@ -378,11 +448,69 @@ def check_text(text: str, local_stages: list[str]) -> list[str]:
     for job, needle in READS_INPUTS:
         if needle not in jobs.get(job, "") or (job != "tier" and "tier" not in job_needs(jobs.get(job, ""))):
             missed.append(f"ci.yaml's {job} does not read the run's outside inputs from the tier job ({needle})")
+    # The proof: every job of the full table, and no other, is one the job
+    # that tags waits on and holds to success before it writes one.
+    table_jobs = set(jobs) - set(CARRIERS) - {"release-candidate"}
+    if table_jobs != set(PROOF_JOBS):
+        missed.append(f"ci.yaml's jobs {sorted(table_jobs ^ set(PROOF_JOBS))} are not both in the workflow and in "
+                      "PROOF_JOBS: a proof must name every job of the full table")
+    for job in sorted(set(PROOF_JOBS) - set(job_needs(jobs.get("release-candidate", "")))):
+        missed.append(f"ci.yaml's release-candidate does not wait on {job}, so its proof cannot hold it to success")
+    for needle in ("tools/ci_tier.py proof", "release-candidate.sh tag --proof", "NEEDS: ${{ toJSON(needs) }}",
+                   "ATTEMPT: ${{ github.run_attempt }}"):
+        if needle not in jobs.get("release-candidate", ""):
+            missed.append(f"ci.yaml's release-candidate does not write the proof as the plan says ({needle})")
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             if gate not in job_needs(jobs.get(job, "")):
                 missed.append(f"ci.yaml's {job} does not wait on {gate}: a failed one would not keep the change off main")
     return missed
+
+
+# ── The planted cases: what the queue must never take as a proof ──────────
+
+T1, T2 = "1" * 40, "2" * 40                 # trees
+HEAD_SHA, OTHER_SHA = "a" * 40, "b" * 40    # commits the branch carried
+READ = {"cli": "c" * 40, "platform": "d" * 40, "sdk": "e" * 40, "chart": "0.1.512"}
+NOW = datetime.datetime(2026, 11, 30, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def green(**result: str) -> dict:
+    """Every job of the table succeeded, but those named."""
+    return {job: {"result": result.get(job.replace("-", "_"), "success")} for job in PROOF_JOBS}
+
+
+def written(**changed) -> tuple[dict[str, str] | None, str]:
+    """The proof a full, green, first-attempt pull request's run from this
+    repository writes, with the changes named."""
+    run = dict(event="pull_request", attempt="1", same_repo=True, full="true", needs=green(), tree=T1,
+               commit=HEAD_SHA, run="46430261544", repository="open-meridian/meridian-core", read=dict(READ),
+               now=NOW - datetime.timedelta(hours=1))
+    run.update(changed)
+    return proof_record(**run)
+
+
+def planted_writes() -> list[tuple[str, bool]]:
+    """Each case, and whether it was refused as it must be: no proof."""
+    return [
+        ("2: a fast-tier pull request's run (its plan not every job) records no proof",
+         written(full="false")[0] is None),
+        ("3: a run with a failed job records no proof", written(needs=green(e2e_cluster_k3d="failure"))[0] is None),
+        ("3: a run with a job cancelled by a newer push records no proof",
+         written(needs=green(stages="cancelled"))[0] is None),
+        ("3: a run with a job that timed out records no proof", written(needs=green(e2e_harness="failure"))[0] is None),
+        ("3: a run with a job skipped (a fast tier's placeholder) records no proof",
+         written(needs=green(e2e_cluster_arm64="skipped"))[0] is None),
+        ("3: a run whose job's result is not given records no proof",
+         written(needs={job: r for job, r in green().items() if job != "compile"})[0] is None),
+        ("4: a run whose claims-check failed records no proof", written(needs=green(claims_check="failure"))[0] is None),
+        ("4: a run whose footprint-judge failed records no proof",
+         written(needs=green(footprint_judge="failure"))[0] is None),
+        ("5: a run green on attempt 2 records no proof", written(attempt="2")[0] is None),
+        ("6: a workflow_dispatch run records no proof", written(event="workflow_dispatch")[0] is None),
+        ("7: a pull request's run from a fork records no proof", written(same_repo=False)[0] is None),
+        ("a run that did not read its chart records no proof", written(read={**READ, "chart": ""})[0] is None),
+    ]
 
 
 def self_test() -> int:
@@ -454,6 +582,14 @@ def self_test() -> int:
     unread = inputs({"cli": "", "platform": "main", "sdk": sha[:12], "chart": "latest"}, "v0.43.0")
     assert [unread[name] for name in INPUTS] == ["", "", "", ""], unread
     assert (unread["sdk_ref"], unread["unread"]) == ("v0.43.0", "cli platform sdk chart"), unread
+    # The proof: written by a full, green, first-attempt run, and by no other.
+    record, _ = written()
+    assert record is not None and record[PROOF_PREFIX + "tree"] == T1 and record[PROOF_PREFIX + "commit"] == HEAD_SHA
+    assert {key[len(PROOF_PREFIX):] for key in record} == {"format", "tree", "commit", "run", "attempt", "event",
+                                                           "repository", "time", *INPUTS}, record
+    assert written(event="merge_group", same_repo=False)[0] is not None
+    for case, refused in planted_writes():
+        assert refused, f"planted case not refused: {case}"
     # ci-local and the release candidate wait on the claims ledger's check
     # and the footprint's judge: a workflow where either does not is refused.
     here = pathlib.Path(__file__).resolve().parent.parent
@@ -466,6 +602,13 @@ def self_test() -> int:
             planted = workflow.replace(block, re.sub(rf", {gate}(?=[,\]])", "", block, count=1))
             assert planted != workflow, (job, gate)
             assert any(f"{job} does not wait on {gate}" in m for m in check_text(planted, stages)), (job, gate)
+    # A job added to the workflow and not to the proof's table, or one the
+    # job that tags does not wait on, is refused.
+    added = workflow.replace("\n  footprint-judge:\n", "\n  new-job:\n    runs-on: ubuntu-24.04\n\n  footprint-judge:\n")
+    assert any("['new-job']" in m for m in check_text(added, stages)), check_text(added, stages)
+    block = jobs_of(workflow)["release-candidate"]
+    unwaited = workflow.replace(block, block.replace(", stages,", ",", 1))
+    assert any("release-candidate does not wait on stages" in m for m in check_text(unwaited, stages))
     print("ci_tier: self-test OK")
     return 0
 
@@ -488,6 +631,11 @@ def main() -> int:
     for name in INPUTS:
         ip.add_argument(f"--{name}", default="")
     ip.add_argument("--sdk-ref", required=True)
+    pp = sub.add_parser("proof")
+    for flag in ("--event", "--attempt", "--same-repo", "--full", "--needs", "--tree", "--run", "--repository"):
+        pp.add_argument(flag, required=True)
+    for name in INPUTS:
+        pp.add_argument(f"--{name}", default="")
     sub.add_parser("table")
     sub.add_parser("suites")
     c = sub.add_parser("check")
@@ -509,6 +657,22 @@ def main() -> int:
         if out["unread"]:
             print(f"::warning title=Not read::this run's {out['unread']} could not be read; its jobs read them "
                   "as before, and it records no proof of its tree", file=sys.stderr)
+        return 0
+    if asked.command == "proof":
+        try:
+            needs = json.loads(asked.needs)
+        except ValueError:
+            needs = {}
+        if asked.tree != git_out("rev-parse", "HEAD^{tree}"):
+            record, why = None, f"the tree checked out here is not {asked.tree}, the tree the images job built"
+        else:
+            record, why = proof_record(asked.event, asked.attempt, asked.same_repo == "true", asked.full, needs,
+                                       asked.tree, carried(), asked.run, asked.repository,
+                                       {name: getattr(asked, name) for name in INPUTS},
+                                       datetime.datetime.now(datetime.timezone.utc))
+        for key, value in (record or {}).items():
+            print(f"{key}={value}")
+        print(f"ci-tier proof: {why}" if record else f"ci-tier proof: none recorded: {why}", file=sys.stderr)
         return 0
     if asked.command == "suites":
         for group in HARNESS_GROUPS:

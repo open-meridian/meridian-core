@@ -1640,8 +1640,16 @@ jobs:
   # amd64 and arm64 images every check above ran, as one manifest list per
   # image tagged tested-<tree>, the tree main will hold. publish promotes
   # that list on the merge and refuses a tree with none. Nothing is built.
+  #
+  # And, last in the run, the proof of its tree: where this run is a pull
+  # request's from this repository or the merge queue's, on its first
+  # attempt, its plan every job and every job succeeded, the lists carry
+  # that record as annotations -- the tree, the commit, the run, the outside
+  # inputs it read and when -- which the merge queue reads
+  # (tools/ci_tier.py proof). Any other green run tags as before, with no
+  # proof; one that cannot write the proof tags without it.
   release-candidate:
-    needs: [images, ci-local, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge]
+    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
     if: >-
       success() && needs.images.outputs.runtime != '' && needs.e2e-cluster-arm64.outputs.runtime != ''
       && needs.images.outputs.version == needs.e2e-cluster-arm64.outputs.version
@@ -1653,6 +1661,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # The merge and the commit the branch carried, which the proof names.
+          fetch-depth: 2
           path: workspace/meridian-core
 
       - uses: docker/setup-buildx-action@v3
@@ -1662,6 +1672,28 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: The proof of this tree, where this run is one
+        working-directory: workspace/meridian-core
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          ATTEMPT: ${{ github.run_attempt }}
+          SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          FULL: ${{ needs.tier.outputs.full }}
+          TREE: ${{ needs.images.outputs.tree }}
+          RUN: ${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+          CLI: ${{ needs.tier.outputs.cli }}
+          PLATFORM: ${{ needs.tier.outputs.platform }}
+          SDK: ${{ needs.tier.outputs.sdk }}
+          CHART: ${{ needs.tier.outputs.chart }}
+        run: |
+          python3 tools/ci_tier.py proof --event "$EVENT" --attempt "$ATTEMPT" --same-repo "$SAME_REPO" --full "$FULL" \
+            --needs "$NEEDS" --tree "$TREE" --run "$RUN" --repository "$REPOSITORY" \
+            --cli "$CLI" --platform "$PLATFORM" --sdk "$SDK" --chart "$CHART" > "$RUNNER_TEMP/proof" \
+            || : > "$RUNNER_TEMP/proof"
+          cat "$RUNNER_TEMP/proof"
 
       - name: Tag the tested images
         working-directory: workspace/meridian-core
@@ -1674,8 +1706,9 @@ jobs:
           ANALYTICS_ARM64: ${{ needs.e2e-cluster-arm64.outputs.analytics }}
         run: |
           set -euo pipefail
-          tools/release-candidate.sh tag "$TREE" "ghcr.io/$OWNER/meridian-runtime" "$RUNTIME_AMD64" "$RUNTIME_ARM64"
-          tools/release-candidate.sh tag "$TREE" "ghcr.io/$OWNER/meridian-analytics" "$ANALYTICS_AMD64" "$ANALYTICS_ARM64"
+          proof="$RUNNER_TEMP/proof"
+          tools/release-candidate.sh tag --proof "$proof" "$TREE" "ghcr.io/$OWNER/meridian-runtime" "$RUNTIME_AMD64" "$RUNTIME_ARM64"
+          tools/release-candidate.sh tag --proof "$proof" "$TREE" "ghcr.io/$OWNER/meridian-analytics" "$ANALYTICS_AMD64" "$ANALYTICS_ARM64"
 
   # The desktop footprint's peak memory (ruling 1058), judged by the median
   # of the e2e-cluster jobs' peaks and never by one job's (step 3b, decided

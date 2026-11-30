@@ -25,6 +25,10 @@ of `make e2e-harness-check`.
   blocks, after the proof's read; said, and never failing (v31a item 11).
 - tools/ci-sdk.sh: interop reads the SDK release tools/ci-sdk.txt pins, and
   another ref only where a run names it, said as a warning (v31a item 11).
+- tools/release-candidate.sh tag --proof and read: the proof of a tree goes
+  on its candidate as the list's annotations, and none without it; read
+  says the list's annotations and its images' version, and fails where
+  there is no list.
 """
 
 import hashlib
@@ -602,6 +606,63 @@ class NightRun(unittest.TestCase):
         self.assertIn('--volume $(E2E_K3D_BROKER_DISK):$(E2E_K3D_BROKER_DISK)@server:*;agent:*', makefile)
         self.assertIn("E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK)", makefile)
         self.assertRegex(makefile, r"(?m)^E2E_K3D_BROKER_DISK \?=$")
+
+
+class CandidateProof(unittest.TestCase):
+    """release-candidate.sh's tag --proof and read, with docker stood in
+    for: it records the arguments it was given, and answers a read with a
+    list carrying one annotation, or not at all."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="cofr-candidate-")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        self.calls = os.path.join(self.root, "calls")
+        stub(self.bin, "docker", f"""printf '%s\\n' "$*" >> {self.calls}
+case "$*" in
+  *tested-missing*) exit 1 ;;
+  *"--raw"*) echo '{{"mediaType": "application/vnd.oci.image.index.v1+json", "annotations": {{"k": "v"}}}}' ;;
+  *"--format"*) echo '{{"linux/amd64": {{"config": {{"Labels": {{"org.opencontainers.image.version": "0.1.9+abc1234"}}}}}}}}' ;;
+esac
+""")
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_it(self, *args):
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        done = subprocess.run(["bash", os.path.join(TOOLS, "release-candidate.sh"), *args], capture_output=True,
+                              text=True, env=env)
+        calls = open(self.calls).read().splitlines() if os.path.exists(self.calls) else []
+        return done, calls
+
+    def test_the_proof_goes_on_the_list_as_its_annotations(self):
+        proof = os.path.join(self.root, "proof")
+        with open(proof, "w") as f:
+            f.write("dev.open-meridian.ci.proof.tree=t1\ndev.open-meridian.ci.proof.run=42\n")
+        done, calls = self.run_it("tag", "--proof", proof, "t1", "ghcr.io/o/r", "sha256:a", "sha256:b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, ["buildx imagetools create --annotation index:dev.open-meridian.ci.proof.tree=t1 "
+                                 "--annotation index:dev.open-meridian.ci.proof.run=42 -t ghcr.io/o/r:tested-t1 "
+                                 "ghcr.io/o/r@sha256:a ghcr.io/o/r@sha256:b"])
+
+    def test_an_empty_proof_or_none_tags_with_no_annotation(self):
+        empty = os.path.join(self.root, "empty")
+        open(empty, "w").close()
+        for args in (["tag", "--proof", empty], ["tag"]):
+            os.path.exists(self.calls) and os.remove(self.calls)
+            done, calls = self.run_it(*args, "t1", "ghcr.io/o/r", "sha256:a", "sha256:b")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(calls, ["buildx imagetools create -t ghcr.io/o/r:tested-t1 ghcr.io/o/r@sha256:a "
+                                     "ghcr.io/o/r@sha256:b"], args)
+
+    def test_read_says_the_annotations_and_the_version(self):
+        done, _ = self.run_it("read", "t1", "ghcr.io/o/r")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"annotations": {"k": "v"}, "version": "0.1.9+abc1234"})
+
+    def test_read_fails_where_there_is_no_list(self):
+        done, _ = self.run_it("read", "missing", "ghcr.io/o/r")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("could not be read", done.stderr)
 
 
 if __name__ == "__main__":

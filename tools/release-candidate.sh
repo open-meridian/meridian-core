@@ -13,9 +13,18 @@
 #       digest and no tag (the Makefile's CANDIDATE_REGISTRY): refused unless
 #       the image there has the local image's layers, the image this run's
 #       jobs test.
-#   release-candidate.sh tag <tree> <repository> <digest>...
+#   release-candidate.sh tag [--proof <file>] <tree> <repository> <digest>...
 #       the digests, one per architecture, as one manifest list tagged
 #       tested-<tree>: only once every required check of the run is green.
+#       With --proof, the list carries the file's `key=value` lines as its
+#       annotations: the run's record that every job passed on this tree
+#       (tools/ci_tier.py proof), which the merge queue reads. A file with
+#       no lines tags as without it, and a tag written again without a
+#       proof carries none.
+#   release-candidate.sh read <tree> <repository>
+#       the list tested-<tree>, as one line of JSON: its annotations and the
+#       version its images say. Fails where there is none, or the registry
+#       does not answer.
 #   release-candidate.sh promote <tree> <commit> <repository>
 #       publish's: the list tested-<tree> tagged <commit> and latest, with no
 #       rebuild; refused when no green run tested that tree. Prints the
@@ -51,13 +60,33 @@ case "${1:-}" in
     echo "$digest"
     ;;
   tag)
-    [ $# -ge 4 ] || { echo "usage: $0 tag <tree> <repository> <digest>..." >&2; exit 2; }
-    tree=$2 repo=$3
-    shift 3
+    shift
+    annotations=()
+    if [ "${1:-}" = --proof ]; then
+      [ $# -ge 2 ] || { echo "usage: $0 tag [--proof <file>] <tree> <repository> <digest>..." >&2; exit 2; }
+      while IFS= read -r line; do
+        [ -n "$line" ] && annotations+=(--annotation "index:$line")
+      done < "$2"
+      shift 2
+    fi
+    [ $# -ge 3 ] || { echo "usage: $0 tag [--proof <file>] <tree> <repository> <digest>..." >&2; exit 2; }
+    tree=$1 repo=$2
+    shift 2
     sources=()
     for digest in "$@"; do sources+=("$repo@$digest"); done
-    docker buildx imagetools create -t "$repo:tested-$tree" "${sources[@]}"
-    echo "release-candidate: $repo:tested-$tree is $(printf '%s ' "$@")"
+    docker buildx imagetools create ${annotations[@]+"${annotations[@]}"} -t "$repo:tested-$tree" "${sources[@]}"
+    echo "release-candidate: $repo:tested-$tree is $(printf '%s ' "$@")${annotations[0]:+, with the proof of its tree}"
+    ;;
+  read)
+    [ $# -eq 3 ] || { echo "usage: $0 read <tree> <repository>" >&2; exit 2; }
+    tree=$2 repo=$3
+    raw=$(docker buildx imagetools inspect --raw "$repo:tested-$tree") \
+      || { echo "release-candidate: $repo:tested-$tree could not be read" >&2; exit 1; }
+    image=$(docker buildx imagetools inspect --format '{{json .Image}}' "$repo:tested-$tree") \
+      || { echo "release-candidate: $repo:tested-$tree's image could not be read" >&2; exit 1; }
+    version=$(echo "$image" \
+      | jq -r --arg l "$label" '(if has("rootfs") then . else (to_entries | map(select(.key == "linux/amd64")) | .[0].value) end) | .config.Labels[$l] // ""')
+    echo "$raw" | jq -c --arg v "$version" '{annotations: (.annotations // {}), version: $v}'
     ;;
   promote)
     [ $# -eq 4 ] || { echo "usage: $0 promote <tree> <commit> <repository>" >&2; exit 2; }
@@ -75,7 +104,7 @@ case "${1:-}" in
     echo "$version"
     ;;
   *)
-    echo "usage: $0 version | push | tag | promote" >&2
+    echo "usage: $0 version | pushed | tag | read | promote" >&2
     exit 2
     ;;
 esac
