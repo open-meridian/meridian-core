@@ -2,7 +2,7 @@
 //! the contract bundle (contract/). Do not edit.
 //!
 //! The status a component's refusal answers a plugin with, by its reason,
-//! and whether it carries a retry-after its store sets.
+//! and whether each refusal for it carries its own retry-after.
 
 use meridian_pb::v1::RefusalReason;
 use tonic::Code;
@@ -50,9 +50,9 @@ pub fn status_of(reason: RefusalReason) -> Option<Code> {
     }
 }
 
-/// Whether a refusal for `reason` carries a retry-after, set by the store
-/// refusing it: how long to wait before asking again.
-pub fn retry_after_set_by_store(reason: RefusalReason) -> bool {
+/// Whether each refusal for `reason` carries its own retry-after: how
+/// long to wait before asking again, a figure set per refusal.
+pub fn retry_after_per_refusal(reason: RefusalReason) -> bool {
     match reason {
         RefusalReason::AccountNotInstructed => false,
         RefusalReason::AccountNotLinkable => false,

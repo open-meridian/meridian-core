@@ -1627,9 +1627,9 @@ pub(crate) fn refused(failed: BusError) -> Status {
         {
             // A component's budget full (contract v30; W4.4): refused for
             // load, with its retry-after, nothing recorded -- each reason
-            // whose store sets one, as the contract's refusals table says
-            // ([`crate::refusals::retry_after_set_by_store`]).
-            Some((reason, words)) if crate::refusals::retry_after_set_by_store(reason) => {
+            // whose every refusal carries its own, as the contract's
+            // refusals table says ([`crate::refusals::retry_after_per_refusal`]).
+            Some((reason, words)) if crate::refusals::retry_after_per_refusal(reason) => {
                 refused_for_load(
                     reason,
                     meridian_bus::refusal_retry_after(&detail).unwrap_or(1),

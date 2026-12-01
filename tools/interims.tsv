@@ -66,11 +66,20 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record holds
+v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	PriceBatchReply.pricing_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance, security gap to v32.3
+v32	crates/runtime/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
+v32	crates/runtime/tests/it/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
+v32	crates/runtime/tests/it/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
+v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
 v33	crates/runtime/src/preflight.rs	
 v33	crates/runtime/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,

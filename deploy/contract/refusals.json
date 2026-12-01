@@ -185,7 +185,7 @@
     },
     {
       "reason": "REFUSAL_REASON_OVERLOADED",
-      "retry_after": "set-by-store",
+      "retry_after": "per-refusal",
       "status": [
         "RESOURCE_EXHAUSTED"
       ]
@@ -199,7 +199,7 @@
     },
     {
       "reason": "REFUSAL_REASON_RATE_LIMITED",
-      "retry_after": "set-by-store",
+      "retry_after": "per-refusal",
       "status": [
         "RESOURCE_EXHAUSTED"
       ]

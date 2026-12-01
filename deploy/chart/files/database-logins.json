@@ -6,16 +6,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -24,7 +41,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": null
@@ -34,16 +52,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -52,7 +87,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": {
@@ -67,16 +103,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -85,7 +138,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": {
@@ -100,16 +154,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -118,7 +189,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": {
@@ -133,16 +205,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -151,7 +240,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": {
@@ -166,16 +256,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -184,7 +291,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": {
@@ -199,25 +307,19 @@
       "database": "meridian",
       "grants": [
         {
-          "object": "functions:*",
+          "object": "database",
           "rights": [
-            "execute"
-          ]
+            "connect"
+          ],
+          "default_privileges": false
         },
         {
-          "object": "sequences:*",
+          "object": "schema",
           "rights": [
-            "select"
-          ]
-        },
-        {
-          "object": "tables:*",
-          "rights": [
-            "select",
-            "insert",
-            "update",
-            "delete"
-          ]
+            "usage",
+            "create"
+          ],
+          "default_privileges": false
         }
       ],
       "connections": null
@@ -227,16 +329,33 @@
       "database": "meridian",
       "grants": [
         {
+          "object": "database",
+          "rights": [
+            "connect"
+          ],
+          "default_privileges": false
+        },
+        {
           "object": "functions:*",
           "rights": [
             "execute"
-          ]
+          ],
+          "default_privileges": false
+        },
+        {
+          "object": "schema",
+          "rights": [
+            "usage"
+          ],
+          "default_privileges": false
         },
         {
           "object": "sequences:*",
           "rights": [
+            "usage",
             "select"
-          ]
+          ],
+          "default_privileges": true
         },
         {
           "object": "tables:*",
@@ -245,7 +364,8 @@
             "insert",
             "update",
             "delete"
-          ]
+          ],
+          "default_privileges": true
         }
       ],
       "connections": {
