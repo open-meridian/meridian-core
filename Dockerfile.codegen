@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1
 #
 # The one place core's generated files are made -- the domain bindings, the
-# book's transitions, the sidecar's typed operations, the broker's tables and
-# the refusals' statuses -- and where what core vendors from meridian-schema
-# is fetched at its pin.
+# book's transitions, the sidecar's typed operations, the broker's tables, the
+# refusals' statuses, the bus's tables, the contract's constants, core's tools
+# and the chart's database logins and Kubernetes roles -- and where what core
+# vendors from meridian-schema is fetched at its pin.
 #
 # Every version here is pinned, and pinned to what meridian-schema uses for the
 # plugin-facing bindings. A contributor's host protoc at a different version
@@ -105,6 +106,42 @@ COPY --from=schema-contract . contract/
 COPY --from=schema-codegen refusals.py codegen/refusals.py
 RUN python codegen/refusals.py --out /out/refusals.rs >/dev/null
 
+# The bus's tables (how each request finds its owner, the fields a sidecar
+# stamps, the events sent to one instance), the contract's constants, core's
+# tools, and the chart's database logins and Kubernetes roles: each generated
+# by meridian-schema's generator of that name from its contract bundle (and,
+# for the bus's tables, boundaries/) at the pinned revision.
+FROM python:3.12-slim AS bus-tables
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-boundaries . boundaries/
+COPY --from=schema-codegen bus_tables.py codegen/bus_tables.py
+RUN python codegen/bus_tables.py --out /out/bus_tables.rs >/dev/null
+
+FROM python:3.12-slim AS constants
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-codegen constants.py codegen/constants.py
+RUN python codegen/constants.py --out /out/constants.rs >/dev/null
+
+FROM python:3.12-slim AS core-tools
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-codegen core_tools.py codegen/core_tools.py
+RUN python codegen/core_tools.py --out /out/core_tools.rs >/dev/null
+
+FROM python:3.12-slim AS database-rights
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-codegen database_rights.py codegen/database_rights.py
+RUN python codegen/database_rights.py --out /out/database-logins.json >/dev/null
+
+FROM python:3.12-slim AS kubernetes-rights
+WORKDIR /w
+COPY --from=schema-contract . contract/
+COPY --from=schema-codegen kubernetes_rights.py codegen/kubernetes_rights.py
+RUN python codegen/kubernetes_rights.py --out /out/kubernetes-roles.json >/dev/null
+
 # Core's protos as the contract bundle's descriptor set describes them: built
 # beside meridian-schema's at the pinned revision, by the buf the bundle's
 # manifest names (tools/check_contract.py holds this line to it), without
@@ -157,6 +194,11 @@ COPY --from=schema-boundaries fields.json /fields.json
 COPY --from=typed-operations /out/crates/sidecar/src/operations.rs /operations.rs
 COPY --from=broker-tables /out/broker_tables.rs /broker_tables.rs
 COPY --from=refusals /out/refusals.rs /refusals.rs
+COPY --from=bus-tables /out/bus_tables.rs /bus_tables.rs
+COPY --from=constants /out/constants.rs /constants.rs
+COPY --from=core-tools /out/core_tools.rs /core_tools.rs
+COPY --from=database-rights /out/database-logins.json /database-logins.json
+COPY --from=kubernetes-rights /out/kubernetes-roles.json /kubernetes-roles.json
 # The contract bundle, as the pin gives it; tools/check_contract.py chooses
 # what deploy/contract/ holds.
 COPY --from=schema-contract . /contract/
