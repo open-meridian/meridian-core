@@ -421,7 +421,7 @@ impl PostgresStore {
         let mut tx = conn.transaction().map_err(unavailable)?;
         let anchor = match seen {
             Some(seen) => Some(seen.to_string()),
-            None => anchor_of(&mut tx, self.groups)?,
+            None => anchor_of(&mut tx, self.groups, Some(mine))?,
         };
         let Some(anchor) = anchor else {
             return Ok(Timeline::Same);
@@ -2937,7 +2937,7 @@ impl Store for PostgresStore {
             // A group past the first: its own row's (step 3d).
             return Ok(own_epoch(&mut *conn, self.groups.mine())?.unwrap_or(0));
         }
-        let anchor = anchor_of(&mut *conn, self.groups)?;
+        let anchor = anchor_of(&mut *conn, self.groups, None)?;
         let Some(anchor) = anchor else {
             return Ok(0);
         };
@@ -4135,23 +4135,51 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
 /// The partition `groups`' group reads its epoch from: `control` with one
 /// group or for group 0, else the first partition it owns; none where it
 /// owns none.
+///
+/// For a writer at epoch `mine`, never a head never written at another
+/// epoch while its group's own epoch is `mine`: made at the control
+/// partition's for a partition this group owns (`make_partitions`, a raised
+/// `bor.partitions`), it is taken at the group's epoch by its first batch,
+/// by this same rule under its head's lock (`try_batch`), and names no
+/// deposer until then (step 3d; section 6.8; PR CI 46568176771, failover
+/// tolerant: P0 moved to group 0 by hand left P1, never written at the
+/// control partition's epoch, the first group 1 owned, and its writer
+/// stepped down on "the store's epoch is 1, another writer's"). A takeover
+/// of the group raises its own row with every partition it owns, so a
+/// writer taken over, its epoch not its group's, still reads that head as
+/// another's.
 fn anchor_of(
     client: &mut impl GenericClient,
     groups: meridian_changes::groups::Groups,
+    mine: Option<u64>,
 ) -> Result<Option<String>> {
     if groups.holds_control() {
         return Ok(Some(CONTROL_PARTITION.to_string()));
     }
-    Ok(client
+    let heads = client
         .query(
-            "SELECT partition, writer_group FROM book_partition_head WHERE epoch <> -1
-              ORDER BY partition",
+            "SELECT partition, writer_group, sequence, epoch FROM book_partition_head
+              WHERE epoch <> -1 ORDER BY partition",
             &[],
         )
-        .map_err(unavailable)?
-        .iter()
-        .find(|row| owned_in_row(groups, row))
-        .map(|row| row.get::<_, String>(0)))
+        .map_err(unavailable)?;
+    // The group's own epoch, read once and only where a head asks.
+    let mut own = None;
+    for head in heads.iter().filter(|head| owned_in_row(groups, head)) {
+        let unwritten_at_another = head.get::<_, i64>(2) == 0
+            && mine.is_some_and(|mine| head.get::<_, i64>(3) as u64 != mine);
+        if unwritten_at_another {
+            let own = match own {
+                Some(own) => own,
+                None => *own.insert(own_epoch(client, groups.mine())?),
+            };
+            if own == mine {
+                continue;
+            }
+        }
+        return Ok(Some(head.get(0)));
+    }
+    Ok(None)
 }
 
 /// Whether `groups`' group owns the head `row` (its partition, then its
