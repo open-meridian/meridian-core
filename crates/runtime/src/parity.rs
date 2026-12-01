@@ -501,7 +501,14 @@ fn each_stamped_instance_field_is_held_by_its_store() {
         ("meridian.v1.MapVenueAccountRequest", "ems_instance_id"),
         ("meridian.v1.VenueCatalogueEvent", "publisher_instance_id"),
     ];
-    // and reads these as sent, with no compare:
+    // and reads these as sent, with no compare. Each is a security-relevant
+    // known gap until v32.3 compares it with its sender:
+    // INTERIM(v32): CreatePlacementRequest.ems_instance_id, security gap to v32.3
+    // INTERIM(v32): MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
+    // INTERIM(v32): MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
+    // INTERIM(v32): PriceBatchReply.pricing_instance_id, security gap to v32.3
+    // INTERIM(v32): QualityAssessment.assessed_by_instance, security gap to v32.3
+    // INTERIM(v32): ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
     let unchecked = [
         ("meridian.v1.CreatePlacementRequest", "ems_instance_id"),
         (

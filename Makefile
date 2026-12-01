@@ -622,7 +622,7 @@ test-store: network tests-image
 	@# Postgres, on their own: a filter after -- applies to every binary a run
 	@# selects, and would select none of the postgres suites' tests above.
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-runtime --test it -- grants:: waiting:: preflight:: probe:: serving:: scratch:: \
+		run-tests -p meridian-runtime --test it -- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
 		>>.test-store.log 2>&1 \
 		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		     tail -40 .test-store.log >&2; \

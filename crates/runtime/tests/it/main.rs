@@ -17,6 +17,7 @@
 //! tests, and a module added here is named by a target or runs nowhere, as a
 //! new `tests/` file was (tools/check_test_targets.py).
 
+mod database_rights;
 mod end_to_end;
 mod grants;
 mod outage;
