@@ -270,6 +270,7 @@ PRE_PUSH_MAP := \
 	e2e/book/*=contract \
 	crates/analytics-engine/reference_cases/*=contract \
 	deploy/chart/*=chart \
+	tools/check_kubernetes_rights.py=chart \
 	Dockerfile=image \
 	deploy/nats/*=image
 # The fast gate's budgets, GB above the start as GATE_BUDGETS; the rust stage
@@ -3205,6 +3206,25 @@ chart-check:
 		echo "$$said" | grep -q 'serviceAccountName: check-meridian-runtime-conductor$$' \
 			|| { echo "chart-check FAILED: the conductor does not run under its own account ($${profile:-tolerant})" >&2; exit 1; }; \
 	done
+	@# T-K (the registry's table L; G7 pass 1, B8): the Roles and bindings
+	@# rendered at the defaults are deploy/chart/files/kubernetes-roles.json,
+	@# cell for cell both ways, and the ha profile's are the file plus the ha
+	@# cells table L does not carry yet, each pinned in
+	@# tools/check_kubernetes_rights.py (a known gap for v32.8). F15: a
+	@# rendered Role with a verb the table lacks fails -- planted here in the
+	@# real render, as well as in the check's own self-test.
+	@$(PY) tools/check_kubernetes_rights.py --self-test
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
+		|| { echo "chart-check FAILED: the defaults did not render: $$plain" >&2; exit 1; }; \
+	echo "$$plain" | $(PY) tools/check_kubernetes_rights.py default || exit 1; \
+	ha="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false 2>&1)" \
+		|| { echo "chart-check FAILED: the ha profile did not render: $$ha" >&2; exit 1; }; \
+	echo "$$ha" | $(PY) tools/check_kubernetes_rights.py ha || exit 1; \
+	for plant in 's/verbs: \["get", "list"\]$$/verbs: ["get", "list", "delete"]/' 's/verbs: \["get", "patch"\]$$/verbs: ["get"]/'; do \
+		echo "$$plain" | sed "$$plant" | $(PY) tools/check_kubernetes_rights.py default 2>/dev/null \
+			&& { echo "chart-check FAILED: T-K passed the defaults' render with a verb planted ($$plant), so it proves nothing" >&2; exit 1; }; \
+	done; true
 	@# Stage D (W6.39; approved 2026-11-11) and step 3d (item 34, approved
 	@# 2026-11-15): the chart's values the resilience profile reads reach
 	@# the conductor and the dashboard -- which offers shards and a standby
