@@ -1778,6 +1778,9 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
 }
 
 #[cfg(test)]
+mod parity;
+
+#[cfg(test)]
 mod tests {
     /// Review-core-3c N7: a start's one-off work that fails is tried again,
     /// each pause twice the last up to its most, until it succeeds.

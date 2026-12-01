@@ -38,6 +38,8 @@ pub mod refusals;
 mod configuration;
 pub mod edge;
 mod older;
+#[cfg(test)]
+mod parity;
 pub mod prepared;
 mod read_after;
 mod receive;

@@ -1350,4 +1350,6 @@ pub async fn plugin_call_as(
 }
 
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod tests;
