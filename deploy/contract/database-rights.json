@@ -3,6 +3,16 @@
   "rows": [
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_app",
+      "object": "database",
+      "rights": [
+        "connect"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_app",
       "object": "functions:*",
       "rights": [
@@ -11,14 +21,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_app",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_app",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_app",
       "object": "tables:*",
       "rights": [
@@ -30,6 +52,16 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_bor",
+      "object": "database",
+      "rights": [
+        "connect"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_bor",
       "object": "functions:*",
       "rights": [
@@ -38,14 +70,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_bor",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_bor",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_bor",
       "object": "tables:*",
       "rights": [
@@ -57,6 +101,16 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_conductor",
+      "object": "database",
+      "rights": [
+        "connect"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_conductor",
       "object": "functions:*",
       "rights": [
@@ -65,14 +119,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_conductor",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_conductor",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_conductor",
       "object": "tables:*",
       "rights": [
@@ -84,6 +150,16 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_dashboard",
+      "object": "database",
+      "rights": [
+        "connect"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_dashboard",
       "object": "functions:*",
       "rights": [
@@ -92,14 +168,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_dashboard",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_dashboard",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_dashboard",
       "object": "tables:*",
       "rights": [
@@ -111,6 +199,16 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_instrument",
+      "object": "database",
+      "rights": [
+        "connect"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_instrument",
       "object": "functions:*",
       "rights": [
@@ -119,14 +217,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_instrument",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_instrument",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_instrument",
       "object": "tables:*",
       "rights": [
@@ -138,6 +248,16 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_lake",
+      "object": "database",
+      "rights": [
+        "connect"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_lake",
       "object": "functions:*",
       "rights": [
@@ -146,14 +266,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_lake",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_lake",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_lake",
       "object": "tables:*",
       "rights": [
@@ -165,33 +297,35 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_migrate",
-      "object": "functions:*",
+      "object": "database",
       "rights": [
-        "execute"
+        "connect"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_migrate",
-      "object": "sequences:*",
+      "object": "schema",
       "rights": [
-        "select"
+        "usage",
+        "create"
       ]
     },
     {
       "database": "meridian",
-      "login": "meridian_migrate",
-      "object": "tables:*",
+      "default_privileges": false,
+      "login": "meridian_street",
+      "object": "database",
       "rights": [
-        "select",
-        "insert",
-        "update",
-        "delete"
+        "connect"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": false,
       "login": "meridian_street",
       "object": "functions:*",
       "rights": [
@@ -200,14 +334,26 @@
     },
     {
       "database": "meridian",
+      "default_privileges": false,
+      "login": "meridian_street",
+      "object": "schema",
+      "rights": [
+        "usage"
+      ]
+    },
+    {
+      "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_street",
       "object": "sequences:*",
       "rights": [
+        "usage",
         "select"
       ]
     },
     {
       "database": "meridian",
+      "default_privileges": true,
       "login": "meridian_street",
       "object": "tables:*",
       "rights": [
