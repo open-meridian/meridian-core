@@ -536,4 +536,14 @@ mod tests {
             assert!(admit(malformed).is_err(), "{malformed} was admitted");
         }
     }
+
+    /// The contract numbers the sidecar admits a plugin's declaration
+    /// between, and that the deployment's registry reads, are the
+    /// bundle's, as the bus's generated constants carry them: never a hand
+    /// copy.
+    #[test]
+    fn the_contract_numbers_are_the_bundles() {
+        assert_eq!(CONTRACT_CURRENT, meridian_bus::constants::CONTRACT_CURRENT);
+        assert_eq!(CONTRACT_FLOOR, meridian_bus::constants::CONTRACT_FLOOR);
+    }
 }
