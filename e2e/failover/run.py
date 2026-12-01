@@ -6645,11 +6645,12 @@ def store_members():
                    check=False)
 
 
-def store_restarts(components=STORE_MEMBERS):
-    """How many times each container of the lake's and the book's members
-    (`components` of them, every one of `STORE_MEMBERS` unless given) has
-    started again, by `<pod>/<container>`, the call bounded by
-    STORE_LOGS_TIMEOUT; None where the members were not read."""
+def store_containers(components=STORE_MEMBERS):
+    """Each container of the lake's and the book's members (`components`
+    of them, every one of `STORE_MEMBERS` unless given) as the kubelet
+    says it (its `containerStatuses` entry), by `<pod>/<container>`, the
+    call bounded by STORE_LOGS_TIMEOUT; None where the members were not
+    read."""
     selector = f"app.kubernetes.io/instance={RELEASE},meridian.dev/component in ({','.join(components)})"
     said = kubectl("get", "pods", "-l", selector, "-o", "json", f"--request-timeout={STORE_LOGS_TIMEOUT}",
                    check=False)
@@ -6659,8 +6660,15 @@ def store_restarts(components=STORE_MEMBERS):
         listed = json.loads(said.stdout or b"{}").get("items", [])
     except ValueError:
         return None
-    return {f"{pod['metadata']['name']}/{container['name']}": container.get("restartCount", 0)
+    return {f"{pod['metadata']['name']}/{container['name']}": container
             for pod in listed for container in pod.get("status", {}).get("containerStatuses", [])}
+
+
+def store_restarts(components=STORE_MEMBERS):
+    """How many times each container of `store_containers` has started
+    again, by `<pod>/<container>`; None where the members were not read."""
+    listed = store_containers(components)
+    return None if listed is None else {member: said.get("restartCount", 0) for member, said in listed.items()}
 
 
 def keep_store_logs(when):
@@ -6891,34 +6899,84 @@ RESTARTS_READ_WITHIN = 60
 
 def writers_restarts():
     """`store_restarts` of the stores' writers (`GROUP_COMPONENTS`; a reader
-    writes nothing, and a move deposes none), a listing not answered asked
-    again for RESTARTS_READ_WITHIN; None where none was answered."""
+    writes nothing, and a move deposes none) and when the listing that
+    answered was asked, the beginning of the phase held to them
+    (`none_restarted`); a listing not answered asked again for
+    RESTARTS_READ_WITHIN; None where none was answered."""
     said = []
 
     def read():
-        said[:] = [store_restarts(GROUP_COMPONENTS)]
-        return said[0] is not None
+        began = time.time()
+        said[:] = [(store_restarts(GROUP_COMPONENTS), began)]
+        return said[0][0] is not None
     happens(read, RESTARTS_READ_WITHIN)
-    return said[0] if said else None
+    return said[0] if said and said[0][0] is not None else None
+
+
+def writers_runs():
+    """Each writer's container (`store_containers` of `GROUP_COMPONENTS`)
+    as one listing shows it, by `<pod>/<container>`: how many times it has
+    started again; what it is doing where it is not running ("" where it
+    is); and when its run before ended, in seconds (None where it had
+    none, infinity where the time did not read). None where the listing
+    was not answered. A container that exited waits out the kubelet's
+    back-off before its next start, its count not raised until then (the
+    review of 1dffd174, point 5): what it is doing says so, and so does
+    its run before's end."""
+    listed = store_containers(GROUP_COMPONENTS)
+    if listed is None:
+        return None
+    runs = {}
+    for member, said in listed.items():
+        state = said.get("state") or {}
+        doing = "" if "running" in state else next(iter(state), "no state")
+        if doing in state:
+            doing = f"{doing} {(state[doing] or {}).get('reason', '')}".strip()
+        ended = ((said.get("lastState") or {}).get("terminated") or {}).get("finishedAt")
+        if ended:
+            try:
+                ended = datetime.datetime.strptime(ended, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                ended = float("inf")
+        runs[member] = (said.get("restartCount", 0), doing, ended or None)
+    return runs
 
 
 def settled_restarts():
-    """The writers' restarts (`store_restarts` of `GROUP_COMPONENTS`) once
-    two listings RESTARTS_SETTLED_SECONDS apart or more, and each between
-    them, read the same; None where they did not within
-    RESTARTS_SETTLED_WITHIN -- never answered, or never the same that
-    long. A listing not answered is asked again and settles nothing."""
+    """The writers' runs (`writers_runs`) once two listings
+    RESTARTS_SETTLED_SECONDS apart or more, and each between them, read
+    the same, and True; or the last read (None where no listing was
+    answered) and False where they did not within RESTARTS_SETTLED_WITHIN
+    -- never answered, or never the same that long. A listing not answered
+    is asked again and settles nothing."""
     started = time.time()
     last, since = None, started
     while True:
-        now, at = store_restarts(GROUP_COMPONENTS), time.time()
+        now, at = writers_runs(), time.time()
         if now is not None and now != last:
             last, since = now, at
         elif now is not None and at - since >= RESTARTS_SETTLED_SECONDS:
-            return last
+            return last, True
         if at - started >= RESTARTS_SETTLED_WITHIN:
-            return None
+            return last, False
         time.sleep(3)
+
+
+def started_again(member, before, began, run):
+    """How writer container `member` started again in a phase that began
+    at `began`, its count `before` it and its `run` after (`writers_runs`),
+    in words; None where it did not: its count is higher; or it is not
+    running; or its run before ended after the phase began."""
+    count, doing, ended = run
+    if count > before:
+        return f"{member} ({before} to {count})"
+    if doing:
+        return f"{member} (not running: {doing})"
+    if ended is not None and ended > began:
+        at = "a time not read" if ended == float("inf") else time.strftime("%H:%M:%SZ", time.gmtime(ended))
+        return f"{member} (its run before ended at {at}, after the phase began)"
+    return None
 
 
 def none_restarted(s, what, before):
@@ -6928,17 +6986,27 @@ def none_restarted(s, what, before):
     writer that does exits and its container starts again within a second
     or two, which the driver sees only where a write was in flight at it
     (PR CI 46568176771: one order timed out; a run with none in flight is
-    green with the same step-down). Read once the counts have settled
-    after the phase's last move (`settled_restarts`). The class fails,
-    each named, and every member's logs, the readers' too, are kept with
-    each one's run before."""
-    now = settled_restarts() if before is not None else None
-    if before is None or now is None:
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves, and after them "
-                       f"the same for {RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s")
+    green with the same step-down). `before` is the counts and when the
+    phase began. Read once the writers' runs have settled after the
+    phase's last move (`settled_restarts`); a writer not running then, or
+    whose run before ended after the phase began, started again in it
+    too (`started_again`). The class fails, each named, and every
+    member's logs, the readers' too, are kept with each one's run before
+    -- also where the runs never settled, the last read named."""
+    if before is None:
+        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves")
         return
-    again = sorted(f"{member} ({before.get(member, 0)} to {count})"
-                   for member, count in now.items() if count > before.get(member, 0))
+    (before, began), (now, settled) = before, settled_restarts()
+    if not settled:
+        keep_store_logs(f"rebalance: the stores' writers' restarts did not settle, {what}")
+        last = "no listing answered" if now is None else ", ".join(
+            f"{member} {count}{f' ({doing})' if doing else ''}" for member, (count, doing, _) in sorted(now.items()))
+        s.check(False, f"rebalance: {what}: the stores' writers' restarts read the same for "
+                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after its moves "
+                       f"(the last read: {last}; the members' logs in {STORE_LOGS})")
+        return
+    again = sorted(filter(None, (started_again(member, before.get(member, 0), began, run)
+                                 for member, run in now.items())))
     if again:
         keep_store_logs(f"rebalance: a store's container started again, {what}")
     s.check(not again, f"rebalance: {what}: no container of a store's writer started again while its moves ran "
