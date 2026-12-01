@@ -81,21 +81,35 @@ DECLARED_LINE = re.compile(r"^pub const CONTRACT_CURRENT: u32 = (\d+);$", re.M)
 BASE_IMAGE = "deploy/contract/descriptors.binpb"
 
 
-def declared(text: str | None) -> int | str:
-    """The contract the base declares, or why it can't be read."""
+def declared(text: str | None, path: str = DECLARED) -> int | str:
+    """The contract the base declares in `path`, or why it can't be read."""
     if text is None:
-        return f"the base has no {DECLARED}"
+        return f"the base has no {path}"
     numbers = DECLARED_LINE.findall(text)
     if len(numbers) != 1:
-        return f"{DECLARED} at the base has no single CONTRACT_CURRENT"
+        return f"{path} at the base has no single CONTRACT_CURRENT"
     return int(numbers[0])
 
 
-def base_holds(text: str | None, image: bool) -> int | str:
-    """The base's contract, or why the base can't be compared with."""
+def base_holds(text: str | None, image: bool, path: str = DECLARED) -> int | str:
+    """The base's contract, read from `path`, or why the base can't be
+    compared with."""
     if not image:
         return f"the base has no {BASE_IMAGE}"
-    return declared(text)
+    return declared(text, path)
+
+
+def base_contract(read, image: bool) -> int | str:
+    """The base's contract, read from constants.rs, or from the sidecar's
+    contract.rs at a base from before the contract's constants were
+    generated; or why the base can't be compared with. `read` gives a
+    file's text at the base, or None."""
+    path = DECLARED
+    text = read(path)
+    if text is None:
+        path = DECLARED_BY_HAND
+        text = read(path)
+    return base_holds(text, image, path)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -232,8 +246,7 @@ def at_base(base: str, path: str) -> str | None:
 
 def base_number(base: str) -> int | str:
     image = git("cat-file", "-e", f"{base}:{BASE_IMAGE}").returncode == 0
-    text = at_base(base, DECLARED)
-    return base_holds(at_base(base, DECLARED_BY_HAND) if text is None else text, image)
+    return base_contract(lambda path: at_base(base, path), image)
 
 
 def resolve(main: str) -> str:
@@ -404,12 +417,28 @@ def self_test() -> int:
             failures.append(f"{what} is not refused")
     if base_holds("/// The current.\n" + line_30, True) != 30:
         failures.append("the base's contract is not read")
+    # A base from before the contract's constants were generated: the
+    # sidecar's contract.rs read, and named where it can't be.
+    line_29 = "pub const CONTRACT_CURRENT: u32 = 29;\n"
+    re_exported = "pub use meridian_bus::constants::CONTRACT_CURRENT;\n"
+    if base_contract({DECLARED: line_30, DECLARED_BY_HAND: line_29}.get, True) != 30:
+        failures.append("constants.rs is not read before the sidecar's contract.rs")
+    if base_contract({DECLARED_BY_HAND: line_29}.get, True) != 29:
+        failures.append("a base from before constants.rs is not read from the sidecar's contract.rs")
+    for what, files, named, unnamed in (
+            ("a contract.rs with no CONTRACT_CURRENT", {DECLARED_BY_HAND: re_exported},
+             DECLARED_BY_HAND, DECLARED),
+            ("a base with neither file", {}, DECLARED_BY_HAND, None)):
+        refusal = base_contract(files.get, True)
+        if not (isinstance(refusal, str) and named in refusal
+                and (unnamed is None or unnamed not in refusal)):
+            failures.append(f"{what} is not refused naming the file read: {refusal!r}")
     if failures:
         print(f"check-breaking self-test FAILED: {len(failures)}")
         for failure in failures:
             print(f"  {failure}")
         return 1
-    print(f"check-breaking self-test OK: {len(planted) + 7} refusals, {len(accepted) + 3} acceptances")
+    print(f"check-breaking self-test OK: {len(planted) + 9} refusals, {len(accepted) + 5} acceptances")
     return 0
 
 
