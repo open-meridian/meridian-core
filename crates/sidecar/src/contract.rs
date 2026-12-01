@@ -28,7 +28,7 @@
 /// Raised to 2 by decisions/013, the first such decision, in the release that
 /// deleted the generic operations: it stranded nothing outside our own
 /// repositories.
-pub const CONTRACT_FLOOR: u32 = 2;
+pub use meridian_bus::constants::CONTRACT_FLOOR;
 
 /// The contract this sidecar implements.
 ///
@@ -252,7 +252,7 @@ pub const CONTRACT_FLOOR: u32 = 2;
 /// terms and pricing and sessions calendar, and the folded items; and it
 /// retires a dataset's licence_default (ruling 1032). A plugin built before
 /// sends none of them.
-pub const CONTRACT_CURRENT: u32 = 30;
+pub use meridian_bus::constants::CONTRACT_CURRENT;
 
 /// The contract version a plugin registered with, as a number: what the
 /// rules for a plugin built before an addition read. Zero for one that does
@@ -535,5 +535,15 @@ mod tests {
         for malformed in ["1", "version-1", "v", "v1.0", "V1", "v-1"] {
             assert!(admit(malformed).is_err(), "{malformed} was admitted");
         }
+    }
+
+    /// The contract numbers the sidecar admits a plugin's declaration
+    /// between, and that the deployment's registry reads, are the
+    /// bundle's, as the bus's generated constants carry them: never a hand
+    /// copy.
+    #[test]
+    fn the_contract_numbers_are_the_bundles() {
+        assert_eq!(CONTRACT_CURRENT, meridian_bus::constants::CONTRACT_CURRENT);
+        assert_eq!(CONTRACT_FLOOR, meridian_bus::constants::CONTRACT_FLOOR);
     }
 }

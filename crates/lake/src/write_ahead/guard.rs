@@ -97,7 +97,7 @@ pub const REFUSED_AFTER: Duration = Duration::from_secs(30);
 
 /// The words the broker's refusals are said with in the writer member's
 /// report: what the dashboard's judge files its standing notice from.
-/// INTERIM(v32).
+/// INTERIM(v32): v32 takes the stream off the lake's write path and this guard with it.
 pub use meridian_bus::write_ahead::REFUSED;
 
 /// The stream as its leader says it stands.

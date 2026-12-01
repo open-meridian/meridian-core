@@ -65,11 +65,11 @@ fn the_four_tools_are_named_preparable_where_they_change_and_may_not_for_agents(
             spec.name
         );
         assert!(matches!(
-            spec.area,
+            spec.area(),
             Area::Accounts | Area::Trading | Area::AccountReads
         ));
         assert_eq!(
-            spec.reads,
+            spec.reads(),
             spec.name.starts_with("list_") || spec.name.starts_with("read_"),
             "{}",
             spec.name
@@ -77,10 +77,10 @@ fn the_four_tools_are_named_preparable_where_they_change_and_may_not_for_agents(
         let name = format!("dashboard__{}", spec.name);
         assert_eq!(
             crate::prepared::CORE_PREPARABLE.contains(&name.as_str()),
-            !spec.reads,
+            !spec.reads(),
             "{name}"
         );
-        if !spec.reads {
+        if !spec.reads() {
             assert_eq!(
                 crate::prepared::levels::default_for(&name),
                 crate::prepared::levels::Level::MayNot,
@@ -112,14 +112,14 @@ fn a_deployment_admin_reaches_all_four_and_a_plugins_admin_the_instructions_alon
         ..Default::default()
     };
     for spec in SPECS {
-        assert!(spec.area.open_to(&admin), "{}", spec.name);
+        assert!(spec.area().open_to(&admin), "{}", spec.name);
         assert_eq!(
-            spec.area.open_to(&plugin_admin),
-            matches!(spec.area, Area::Trading | Area::AccountReads),
+            spec.area().open_to(&plugin_admin),
+            matches!(spec.area(), Area::Trading | Area::AccountReads),
             "{}",
             spec.name
         );
-        assert!(!spec.area.open_to(&meridian_access::Access::default()));
+        assert!(!spec.area().open_to(&meridian_access::Access::default()));
     }
 }
 
@@ -132,7 +132,7 @@ fn a_change_takes_a_note_and_a_read_answers_unchanged() {
         let schema = (spec.input_schema)();
         let properties = schema["properties"].as_object().unwrap();
         assert!(!properties.contains_key("reason"), "{}", spec.name);
-        if spec.reads {
+        if spec.reads() {
             // A read takes no note; the book's health (contract v25) takes
             // one account as a filter, nothing else; an account's execution
             // costs (contract v27) its account and the lake read's filters.

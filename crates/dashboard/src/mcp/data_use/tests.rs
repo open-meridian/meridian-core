@@ -70,16 +70,16 @@ fn the_three_approved_names_at_their_levels() {
     for spec in SPECS {
         match spec.name {
             "answer_professional_test" => {
-                assert_eq!(spec.area, Area::ProfessionalTest);
-                assert!(!spec.reads);
+                assert_eq!(spec.area(), Area::ProfessionalTest);
+                assert!(!spec.reads());
                 let schema = (spec.input_schema)();
                 let required = schema["required"].as_array().unwrap();
                 assert!(required.contains(&json!("note")));
                 assert!(required.contains(&json!("answer")));
             }
             _ => {
-                assert_eq!(spec.area, Area::DataUse);
-                assert!(spec.reads);
+                assert_eq!(spec.area(), Area::DataUse);
+                assert!(spec.reads());
             }
         }
     }

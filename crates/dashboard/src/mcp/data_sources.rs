@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 use super::instruments::{
     ask, bus_refused, integer, object, only, stamp_ns, stamp_said, text, Problems,
 };
-use super::{others_words, refused, Area, Caller, Spec};
+use super::{others_words, refused, Caller, Spec};
 use crate::admin::data_sources::{self as page, kind_of, kind_word, type_word};
 use crate::web::App;
 use meridian_domain::lake;
@@ -53,17 +53,14 @@ const fn spec(
     name: &'static str,
     title: &'static str,
     description: &'static str,
-    reads: bool,
     input_schema: fn() -> Value,
 ) -> Spec {
     Spec {
         name,
         title,
         description,
-        reads,
         open_world: false,
         input_schema,
-        area: Area::DataSources,
     }
 }
 
@@ -77,7 +74,6 @@ pub static SPECS: &[Spec] = &[
 sessions' round trip, order acknowledgement and fill delay, over the last minute: p50, p95 and \
 p99 in nanoseconds, how many were measured, the plugin that measured them, the session's last \
 sign of life and its backlog's peak. Measured by the plugins and core, never a price; no row.",
-        true,
         nothing_schema,
     ),
     spec(
@@ -96,7 +92,6 @@ closed day of its calendar and how many outside the calendar's coverage, how man
 force are valid, suspicious and invalid by their effective state (contract v29), and a warning where its terms are one \
 person's and more than one person holds read on a plugin entitled to it. Never a price. Answers \
 `unchanged`, as every read does (`read` before contract v23).",
-        true,
         nothing_schema,
     ),
     spec(
@@ -107,7 +102,6 @@ served, not kept), for how many days (0 for no limit set), whether derived data 
 shown, the fields readable by default (none for every field), and whether its terms are one \
 person's, with a note saying why. It records what is entered; it never says the deployment meets \
 a vendor's terms. Answers the licence as recorded.",
-        false,
         licence_schema,
     ),
     spec(
@@ -116,7 +110,6 @@ a vendor's terms. Answers the licence as recorded.",
         "entitle a launched plugin instance to read a dataset, every field or the ones named, or \
 withdraw it (allowed false), with a note saying why. Its deliveries follow at once. Answers the \
 entitlement as recorded.",
-        false,
         entitlement_schema,
     ),
     spec(
@@ -126,7 +119,6 @@ entitlement as recorded.",
 datasets first to last, with who set it, when, through which delegation and client, and why. \
 Its updated_at_ns is what a change is sent against. Answers `unchanged`, as every read does \
 (`read` before contract v23).",
-        true,
         nothing_schema,
     ),
     spec(
@@ -136,7 +128,6 @@ Its updated_at_ns is what a change is sent against. Answers `unchanged`, as ever
 default read takes first to last (1 to 16, each declared for the data type), against the \
 priority's updated_at_ns as it was read (0 when none is set), with a note saying why. Refused as \
 changed when another set it since: read it again. Answers the priority as recorded.",
-        false,
         priority_schema,
     ),
     // Contract v30 (W10.6; the resilience spec's section 8): the switches of
@@ -150,7 +141,6 @@ stalled, quarantined, or restored for a switch back) and when; of one data type 
 (from or to) where named, a page at a time (cursor: next_cursor from the page before). \
 `standing` names each default read standing on a backup now, as Data sources shows it \
 \"switched to backup source\". Never a price. Answers `unchanged`.",
-        true,
         switches_schema,
     ),
     // Contract v30 (W10.14; the resilience spec's section 4): the gaps the
@@ -164,7 +154,6 @@ dataset wrote again, each dataset's own gap naming it in found_in_gap_id), its s
 range, why (write_ahead_bound) and its state (refetching, recovered, unrecovered); of one dataset \
 or one state where named, a page at a time (cursor: next_cursor from the page before). Rows \
 inside a gap are not invented. Never a price. Answers `unchanged`.",
-        true,
         gaps_schema,
     ),
 ];

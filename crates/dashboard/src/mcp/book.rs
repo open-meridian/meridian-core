@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::instruments::{ask, bus_refused, object, only, text, Problems};
-use super::{refused, Area, Caller, Spec};
+use super::{refused, Caller, Spec};
 use crate::admin::trading;
 use crate::web::App;
 use meridian_domain::v1::{
@@ -44,18 +44,14 @@ const fn spec(
     name: &'static str,
     title: &'static str,
     description: &'static str,
-    reads: bool,
-    area: Area,
     input_schema: fn() -> Value,
 ) -> Spec {
     Spec {
         name,
         title,
         description,
-        reads,
         open_world: false,
         input_schema,
-        area,
     }
 }
 
@@ -73,8 +69,6 @@ link or a mapping is undone at its plugin's page. unlink_attached asks the condu
 each grant and close in one step, but no tool sets a grant (W6.30): while the account still has \
 one it is refused by name, and a person withdraws it at the page or with the Close dialog's \
 \"Unlink all and close\". Answers the account's record.",
-        false,
-        Area::Accounts,
         close_account_schema,
     ),
     spec(
@@ -83,8 +77,6 @@ one it is refused by name, and a person withdraws it at the page or with the Clo
         "each account's attributes in the book of record: its base currency, the lot-relief \
 method a sale takes when it names none, whether releases wait for compliance, and the date its \
 opening balance stands for. No account's positions or orders.",
-        true,
-        Area::Accounts,
         nothing_schema,
     ),
     spec(
@@ -95,8 +87,6 @@ opening balance stands for. No account's positions or orders.",
 lets a release pass the gate without a compliance verdict), or from contract v24 whether it is an \
 error account or an allocation account (W9.13, W11.27). Each is its own record. Answers the \
 attributes as they stand.",
-        false,
-        Area::Accounts,
         attribute_schema,
     ),
     // Contract v25 (W9.10; ruling 155): the book's health per account, the
@@ -108,8 +98,6 @@ attributes as they stand.",
 entries a command or a dated read replays after the account's latest snapshot -- and when that \
 snapshot was taken (0 where none is yet): the book's own working, never an account's positions \
 or orders. One account by account_id, or every account.",
-        true,
-        Area::Accounts,
         book_health_schema,
     ),
     spec(
@@ -118,8 +106,6 @@ or orders. One account by account_id, or every account.",
         "the trading instructions in force -- active, pause or stop on an account, All accounts, \
 a plugin, a person or a service account -- each with the level that set it, who set it and why: \
 every one for a deployment admin, those naming a plugin they administer for a plugin's admin.",
-        true,
-        Area::Trading,
         nothing_schema,
     ),
     spec(
@@ -131,8 +117,6 @@ person, service account or account within it, naming the plugin. The level is th
 instruction is lifted only at the level that set it, and the most restrictive in force governs. \
 The book refuses and cancels nothing for it: each plugin honours it. A user group is not a target \
 in v22.",
-        false,
-        Area::Trading,
         instruction_schema,
     ),
     spec(
@@ -143,8 +127,6 @@ as it is by default, an order may name a provisional record, a local record not 
 a proposal naming one and an accept of a venue's fill on one are refused \
 (REFUSAL_REASON_LOCAL_RECORD_NOT_ALLOWED), orders already working continuing. Each change its own \
 record. Answers the setting and the count of live orders on local records, naming no account.",
-        false,
-        Area::Trading,
         local_record_orders_schema,
     ),
     // Contract v26 (W11.38, W11.39): the agents' guard, its read and its
@@ -158,8 +140,6 @@ only\": on by default and at the upgrade, and not turned off in this version. Wh
 placement, or an accept of fills to a new order, made through a delegation or by a service \
 account on a connection that is not demo is refused (REFUSAL_REASON_AGENT_LIVE_ORDER) and \
 recorded; a person's own act, and one a person makes from an agent's prepared change, are not.",
-        true,
-        Area::Trading,
         nothing_schema,
     ),
     spec(
@@ -168,8 +148,6 @@ recorded; a person's own act, and one a person makes from an agent's prepared ch
         "set the deployment's guard on agents' orders with a note saying why, each change its own \
 record (W11.38). Off is refused in this version. A person's act: an agent may prepare it and \
 never make it, whatever any level says.",
-        false,
-        Area::Trading,
         agent_orders_demo_only_schema,
     ),
     // Contract v26 (W6.35): the deployment's time zone, a deployment
@@ -181,8 +159,6 @@ never make it, whatever any level says.",
 change and who made it, and the affirmation deadline the launched operations plugin declares, \
 minutes after local midnight, by which a held booking is due on its trade date in this zone \
 (0 where none declares one). It never moves a market's own cut, such as FX's 17:00 New York.",
-        true,
-        Area::Accounts,
         nothing_schema,
     ),
     spec(
@@ -191,8 +167,6 @@ minutes after local midnight, by which a held booking is due on its trade date i
         "set the deployment's time zone by its IANA time-zone ID, with a note saying why, each \
 change its own record (W6.35). An ID the time-zone database does not hold is refused naming \
 deployment_time_zone. Answers the setting as read_deployment_time_zone does.",
-        false,
-        Area::Accounts,
         deployment_time_zone_schema,
     ),
     // Contract v27 (W6.36; rulings 462 and 483): the FX pivot currencies, a
@@ -205,8 +179,6 @@ deployment_time_zone. Answers the setting as read_deployment_time_zone does.",
 where the lake holds no rate between the two currencies in either direction: each by its INS- \
 ID and ISO 4217 code, USD's and then EUR's where never set (default true), with the last change \
 and who made it. A crypto asset or a stablecoin is never crossed.",
-        true,
-        Area::Accounts,
         nothing_schema,
     ),
     spec(
@@ -216,8 +188,6 @@ and who made it. A crypto asset or a stablecoin is never crossed.",
 INS- IDs, none twice, never a token, with a note saying why, each change its own record \
 (W6.36). An ID that is no fiat cash instrument is refused naming it. Answers the setting as \
 read_fx_pivot_currencies does.",
-        false,
-        Area::Accounts,
         fx_pivot_currencies_schema,
     ),
     // Contract v28 (W6.37; rulings 561, 589): the series request rule, a
@@ -226,16 +196,12 @@ read_fx_pivot_currencies does.",
         "read_series_request_rule",
         "Read the series request rule",
         "which wants for a listed option or future series the deployment does not hold the instrument store asks the platform for with no person: an order's or a proposal's (orders, on by default), a standing want's (standing_wants, off by default), and the most series a day (daily_limit, 500 by default), with the last change and who made it.",
-        true,
-        Area::Accounts,
         nothing_schema,
     ),
     spec(
         "set_series_request_rule",
         "Set the series request rule",
         "set the series request rule: orders and standing_wants true or false, daily_limit 1 to 5,000, with a note saying why, each change its own record (W6.37). Answers the rule as read_series_request_rule does.",
-        false,
-        Area::Accounts,
         series_request_rule_schema,
     ),
     // Contract v28 (W3.31, W6.37; ruling 561): series asked of the platform
@@ -250,8 +216,6 @@ symbol, or a symbol and its MIC) and its underlying's INS- ID, its cause order o
 minted, pending_review where the platform's staff review it, or refused_by_rule where the \
 rule does not allow its cause or the day's limit is reached, nothing sent; a key no listed \
 series row holds is refused naming it. Each request its own record.",
-        false,
-        Area::Accounts,
         request_series_records_schema,
     ),
     // Contract v28 (W6.38; rulings 517, 600): the stale reference actions
@@ -262,8 +226,6 @@ series row holds is refused naming it. Each request its own record.",
         "whether an execution plugin's admin may choose warn, beside refuse, when a placement's \
 reference price is past its ceiling (warn_permitted; refuse only by default), with the last \
 change and who made it.",
-        true,
-        Area::Accounts,
         nothing_schema,
     ),
     spec(
@@ -272,8 +234,6 @@ change and who made it.",
         "permit warn beside refuse, or refuse only (warn_permitted true or false), with a note \
 saying why, each change its own record (W6.38). Answers the setting as \
 read_stale_reference_actions_permitted does.",
-        false,
-        Area::Accounts,
         stale_reference_schema,
     ),
     // Contract v27 (W10.11; W6.20): one account's execution costs, the
@@ -287,8 +247,6 @@ fill) in bps, side-adjusted and positive a cost, fees and financing apart, the b
 price, moment, dataset and row, the liquidity indicator, venue, last-look rejects and time to \
 fill, or why a benchmark was not measured; by execution, order, trade date or benchmark, paged. \
 Read on the account is needed.",
-        true,
-        Area::AccountReads,
         execution_costs_schema,
     ),
     // Contract v26 (W12.6): the analytics routing table, a deployment
@@ -302,8 +260,6 @@ quoted_price and binary_event, v28's option models and calibrations, v29's debt 
 why; the table's version, which every analytics answer's provenance names; and the measures the \
 analytics component serves, each definition and version (measures_served, null where it does not \
 answer), as the tab's Measures served line.",
-        true,
-        Area::Accounts,
         nothing_schema,
     ),
     spec(
@@ -313,8 +269,6 @@ answer), as the tab's Measures served line.",
 saying why, each change its own record (W12.6). An instance that is not a pricing plugin the \
 deployment runs is refused naming implementation. A routed plugin that does not answer leaves \
 the figures through it not evaluated. Answers the table as list_model_routing does.",
-        false,
-        Area::Accounts,
         model_routing_schema,
     ),
 ];
