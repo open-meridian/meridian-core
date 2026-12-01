@@ -2147,13 +2147,15 @@ impl PostgresStore {
         // 43626539705, an account's move into P1 refused "fenced ... this
         // writer's 2, the partition's 1"). No entry is under it to protect,
         // and a deposed writer of the group, its epoch not the group's, is
-        // still fenced.
+        // still fenced. So is this writer by a head another group's
+        // takeover raised (`raised_by_a_takeover`): that writer's now.
         let mine = self.fence.epoch();
         if held.get::<_, i64>(0) == 0
             && epoch != mine
             && self.groups.several()
             && self.groups.owns(partition)
             && own_epoch(&mut tx, self.groups.mine()).map_err(Unbatched::Whole)? == Some(mine)
+            && !raised_by_a_takeover(&mut tx, partition, epoch).map_err(Unbatched::Whole)?
         {
             tx.execute(
                 "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
@@ -4147,7 +4149,8 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
 /// stepped down on "the store's epoch is 1, another writer's"). A takeover
 /// of the group raises its own row with every partition it owns, so a
 /// writer taken over, its epoch not its group's, still reads that head as
-/// another's.
+/// another's; and a head another group's takeover raised
+/// ([`raised_by_a_takeover`]) is read as that writer's.
 fn anchor_of(
     client: &mut impl GenericClient,
     groups: meridian_changes::groups::Groups,
@@ -4173,13 +4176,41 @@ fn anchor_of(
                 Some(own) => own,
                 None => *own.insert(own_epoch(client, groups.mine())?),
             };
-            if own == mine {
+            let partition: String = head.get(0);
+            if own == mine
+                && !raised_by_a_takeover(client, &partition, head.get::<_, i64>(3) as u64)?
+            {
                 continue;
             }
         }
         return Ok(Some(head.get(0)));
     }
     Ok(None)
+}
+
+/// Whether a recorded takeover raised `partition`'s head to `epoch`: the
+/// takeover's record at that epoch names the partition
+/// (`book_writer_took_over`, written by `raise` with the heads it raises
+/// and by `record_adopted`). A head never written at an epoch not its
+/// group's writer's is that writer's to take at its own only where none
+/// did. Made at the control partition's epoch (`make_partitions`), after
+/// that epoch's takeover, it is named by none. Raised by another group's
+/// writer -- one at another count, which a lowered count or a raised one's
+/// rollout leaves beside this one (section 6.3) and whose takeover raises
+/// no row of this group's -- it is named by that writer's, and is its (the
+/// review of 9c382a7f, finding 3). A record read, nothing written.
+fn raised_by_a_takeover(
+    client: &mut impl GenericClient,
+    partition: &str,
+    epoch: u64,
+) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM book_writer_took_over WHERE epoch = $1 AND $2 = ANY (partitions)",
+            &[&(epoch as i64), &partition],
+        )
+        .map_err(unavailable)?
+        .is_some())
 }
 
 /// Whether `groups`' group owns the head `row` (its partition, then its
