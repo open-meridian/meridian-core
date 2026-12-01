@@ -9,6 +9,10 @@
 use std::collections::BTreeSet;
 
 use meridian_bus::bus_tables::{REQUESTS, STAMPED};
+use meridian_bus::Envelope;
+use meridian_changes::groups::Groups;
+use meridian_domain::v1;
+use prost::Message;
 
 /// A request whose first field is the account `ACC-1`: what the book's
 /// ownership pre-check reads of a command naming its account there.
@@ -25,11 +29,125 @@ fn holds(file: &str, needle: &str) -> bool {
     squeezed(file).contains(&squeezed(needle))
 }
 
+/// A lake write of request `name`, one row in each of `datasets`,
+/// answering the want `want` where its request carries one; none for a
+/// request that is no lake write of rows.
+fn lake_write(name: &str, datasets: &[&str], want: &str) -> Option<Envelope> {
+    let meta = |dataset: &str| {
+        Some(v1::ObservationMeta {
+            source: Some(v1::Source {
+                dataset: dataset.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    macro_rules! rows {
+        ($request:ident, $field:ident, $row:ident $(, $want:ident)?) => {
+            v1::$request {
+                $field: datasets
+                    .iter()
+                    .map(|dataset| v1::$row {
+                        meta: meta(dataset),
+                        ..Default::default()
+                    })
+                    .collect(),
+                $($want: want.to_string(),)?
+            }
+            .encode_to_vec()
+        };
+    }
+    let payload = match name {
+        "RecordPrices" => rows!(RecordPricesRequest, prices, Price, want_id),
+        "RecordBars" => rows!(RecordBarsRequest, bars, Bar, want_id),
+        "RecordTrades" => rows!(RecordTradesRequest, trades, Trade, want_id),
+        "RecordQuotes" => rows!(RecordQuotesRequest, quotes, Quote, want_id),
+        "RecordOutcomes" => rows!(RecordOutcomesRequest, outcomes, Outcome),
+        "RecordRates" => rows!(RecordRatesRequest, rates, Rate, want_id),
+        "RecordStatistics" => rows!(RecordStatisticsRequest, statistics, Statistic, want_id),
+        "RecordSeries" => rows!(RecordSeriesRequest, series, ListedSeries, want_id),
+        "RecordDerivedSeries" => rows!(RecordDerivedSeriesRequest, values, DerivedSeries),
+        "RecordScenarios" => rows!(RecordScenariosRequest, scenarios, SavedScenario),
+        "RecordCorporateActions" => rows!(
+            RecordCorporateActionsRequest,
+            actions,
+            CorporateActionAnnounced,
+            want_id
+        ),
+        "RecordFilings" => rows!(RecordFilingsRequest, filings, Filing, want_id),
+        "RecordReportedFacts" => rows!(RecordReportedFactsRequest, facts, ReportedFact, want_id),
+        "RecordRatingActions" => rows!(RecordRatingActionsRequest, actions, RatingAction, want_id),
+        "RecordHoldingsReports" => rows!(
+            RecordHoldingsReportsRequest,
+            reports,
+            HoldingsReport,
+            want_id
+        ),
+        "RecordHoldings" => rows!(RecordHoldingsRequest, holdings, Holding, want_id),
+        "RecordFactors" => rows!(RecordFactorsRequest, factors, Factor, want_id),
+        "RecordExecutionCosts" => rows!(RecordExecutionCostsRequest, costs, ExecutionCost),
+        _ => return None,
+    };
+    Some(Envelope {
+        meta: None,
+        payload_type: format!("meridian.v1.{name}Request"),
+        payload,
+    })
+}
+
+/// How the lake's `owner_of_write` finds the owner of a write of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowsOwner {
+    /// Its rows' group, as `several-items` says, in every case.
+    Rows,
+    /// Its rows' group, except that a write answering a want is group
+    /// 0's, which holds the wants: a pass-1 line (G8).
+    WantsGroup,
+    /// Never from the request: its handler records every row under its
+    /// one dataset, whatever the request names, and that dataset's group
+    /// takes it. A pass-1 line (G8).
+    Handler,
+    /// Neither: a difference.
+    Differs,
+}
+
+/// `name`'s owner by the lake's own closure, with two writer groups, a
+/// dataset of each (`zero`, `one`): rows wholly one group's are that
+/// group's; rows of both are none, left to the handler to split by row.
+fn rows_owner(groups: Groups, name: &str, topic: &str, zero: &str, one: &str) -> RowsOwner {
+    let owner = |datasets: &[&str], want: &str| {
+        let write = lake_write(name, datasets, want)?;
+        meridian_lake::service::owner_of_write(groups, topic, &write)
+    };
+    let by_rows = owner(&[one, one], "") == Some(1)
+        && owner(&[zero], "") == Some(0)
+        && owner(&[zero, one], "").is_none();
+    let wanted = owner(&[one], "WANT-1");
+    match (by_rows, wanted) {
+        (true, Some(1)) => RowsOwner::Rows,
+        (true, Some(0)) => RowsOwner::WantsGroup,
+        (false, None) if owner(&[one], "").is_none() && owner(&[zero], "").is_none() => {
+            RowsOwner::Handler
+        }
+        _ => RowsOwner::Differs,
+    }
+}
+
+/// Whether a lake member of a writer group past the first serves `topic`:
+/// what `bin/lake.rs` gives its `serve_only` (cited in the test below).
+/// Every other topic is group 0's alone.
+fn served_past_the_first(topic: &str) -> bool {
+    meridian_lake::service::is_record_write(topic)
+        || topic == meridian_changes::read_changes_topic("lake")
+        || meridian_changes::shard_fence::is_raise_topic(topic)
+}
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
 /// decides its owner by -- the book's `account_of_write`, read before its
-/// handler runs, and the lake's `is_record_write` and `owner_of_write` --
-/// both ways. Test-only: nothing routes by the table until v32.3.
+/// handler runs, and the lake's `is_record_write` and `owner_of_write`,
+/// called with two writer groups, and the topics a group past the first
+/// serves -- both ways. Test-only: nothing routes by the table until v32.3.
 #[test]
 fn each_requests_routing_key_is_its_stores_owner_closure() {
     let book = include_str!("bin/bor.rs");
@@ -68,8 +186,41 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         ),
         "the lake's closure is owner_of_write"
     );
+    assert!(
+        holds(
+            lake,
+            "if !groups.holds_control() { \
+             let changes = meridian_changes::read_changes_topic(\"lake\"); \
+             bus.serve_only(move |topic| { \
+             meridian_lake::service::is_record_write(topic) || topic == changes"
+        ) && holds(
+            lake,
+            "|| meridian_changes::shard_fence::is_raise_topic(topic) });"
+        ),
+        "a lake group past the first serves its writes, the change log and its raises alone"
+    );
+
+    // Two writer groups, and a dataset of each.
+    let groups = Groups::new(0, 2).expect("two writer groups");
+    let of = |group: u32| {
+        (0..64)
+            .map(|n| format!("coin-{n}:daily"))
+            .find(|dataset| groups.owner(dataset) == group)
+            .expect("a dataset of each group")
+    };
+    let (zero, one) = (of(0), of(1));
+    let split = |dataset: &str| Envelope {
+        meta: None,
+        payload_type: "meridian.v1.SplitPartitionRequest".into(),
+        payload: v1::SplitPartitionRequest {
+            partition: format!("{dataset}/0000-7fff"),
+            reason: "why".into(),
+        }
+        .encode_to_vec(),
+    };
 
     let mut differ = Vec::new();
+    let mut lines: Vec<(RowsOwner, &str)> = Vec::new();
     let mut routed = 0;
     for request in REQUESTS.iter() {
         let topic = request.topic;
@@ -93,14 +244,26 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
             }
         } else if topic.starts_with("platform.lake.") {
             let write = meridian_lake::service::is_record_write(topic);
-            let split = topic == meridian_lake::service::SPLIT_PARTITION;
+            let splits = topic == meridian_lake::service::SPLIT_PARTITION;
+            let past_the_first = served_past_the_first(topic);
             match key {
-                "several-items" => write && !split,
-                "one-item:partition" => write && split,
+                "several-items" => {
+                    let found = rows_owner(groups, request.name, topic, &zero, &one);
+                    if matches!(found, RowsOwner::WantsGroup | RowsOwner::Handler) {
+                        lines.push((found, request.name));
+                    }
+                    write && !splits && found != RowsOwner::Differs
+                }
+                "one-item:partition" => {
+                    let owner = |dataset: &str| {
+                        meridian_lake::service::owner_of_write(groups, topic, &split(dataset))
+                    };
+                    write && splits && owner(&one) == Some(1) && owner(&zero) == Some(0)
+                }
                 // The control partition's group's own: never handed on by
-                // the closure, served by that group's writer.
-                "partition:control" => !write,
-                "none" => !write,
+                // the closure, and served by group 0 alone.
+                "partition:control" => !write && !past_the_first,
+                "none" => !write && past_the_first,
                 _ => false,
             }
         } else {
@@ -127,6 +290,41 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         "routing keys the stores' closures do not give"
     );
     assert_eq!(routed, 62, "the requests routed by their owner");
+
+    // Pass 1's lines (G8): the table routes these by their rows, and the
+    // lake's closure does not.
+    let of = |found: RowsOwner| -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|(line, _)| *line == found)
+            .map(|(_, name)| *name)
+            .collect()
+    };
+    assert_eq!(
+        of(RowsOwner::WantsGroup),
+        [
+            "RecordBars",
+            "RecordCorporateActions",
+            "RecordFactors",
+            "RecordFilings",
+            "RecordHoldings",
+            "RecordHoldingsReports",
+            "RecordPrices",
+            "RecordQuotes",
+            "RecordRates",
+            "RecordRatingActions",
+            "RecordReportedFacts",
+            "RecordSeries",
+            "RecordStatistics",
+            "RecordTrades",
+        ],
+        "pass 1: a write answering a want is group 0's, which holds the wants"
+    );
+    assert_eq!(
+        of(RowsOwner::Handler),
+        ["RecordExecutionCosts"],
+        "pass 1: found by its handler, which records every row under analytics:execution_cost"
+    );
 }
 
 /// How a store holds a field its sidecar stamps with the sending instance
