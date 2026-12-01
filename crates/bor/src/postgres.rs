@@ -2148,12 +2148,16 @@ impl PostgresStore {
         // writer's 2, the partition's 1"). No entry is under it to protect,
         // and a deposed writer of the group, its epoch not the group's, is
         // still fenced. So is this writer by a head another group's
-        // takeover raised (`raised_by_a_takeover`): that writer's now.
+        // takeover raised (`raised_by_a_takeover`): that writer's now. And
+        // by a head that names another group, one past this member's count
+        // (a raised count's rollout, section 6.3; below it, the batch was
+        // handed on above): the switch gave it that group, at its epoch.
         let mine = self.fence.epoch();
         if held.get::<_, i64>(0) == 0
             && epoch != mine
             && self.groups.several()
             && self.groups.owns(partition)
+            && named.is_none_or(|group| group == self.groups.mine())
             && own_epoch(&mut tx, self.groups.mine()).map_err(Unbatched::Whole)? == Some(mine)
             && !raised_by_a_takeover(&mut tx, partition, epoch).map_err(Unbatched::Whole)?
         {
@@ -4150,7 +4154,11 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
 /// of the group raises its own row with every partition it owns, so a
 /// writer taken over, its epoch not its group's, still reads that head as
 /// another's; and a head another group's takeover raised
-/// ([`raised_by_a_takeover`]) is read as that writer's.
+/// ([`taken_over`]) is read as that writer's. So is a head that names
+/// another group ([`names_no_other`]): one past this member's count, which
+/// `owned_in_row` reads as its rendezvous owner's, given it by the switch
+/// at its own epoch while a raised count rolls out (section 6.3; the review
+/// of 1dffd174, point 2).
 fn anchor_of(
     client: &mut impl GenericClient,
     groups: meridian_changes::groups::Groups,
@@ -4166,26 +4174,64 @@ fn anchor_of(
             &[],
         )
         .map_err(unavailable)?;
-    // The group's own epoch, read once and only where a head asks.
-    let mut own = None;
-    for head in heads.iter().filter(|head| owned_in_row(groups, head)) {
-        let unwritten_at_another = head.get::<_, i64>(2) == 0
-            && mine.is_some_and(|mine| head.get::<_, i64>(3) as u64 != mine);
-        if unwritten_at_another {
-            let own = match own {
-                Some(own) => own,
-                None => *own.insert(own_epoch(client, groups.mine())?),
-            };
-            let partition: String = head.get(0);
-            if own == mine
-                && !raised_by_a_takeover(client, &partition, head.get::<_, i64>(3) as u64)?
-            {
-                continue;
-            }
-        }
-        return Ok(Some(head.get(0)));
+    let owned: Vec<&Row> = heads
+        .iter()
+        .filter(|head| owned_in_row(groups, head))
+        .collect();
+    let unwritten_at_another = |head: &Row| {
+        head.get::<_, i64>(2) == 0 && mine.is_some_and(|mine| head.get::<_, i64>(3) as u64 != mine)
+    };
+    // The first head it owns decides, unless it was never written and is
+    // at another epoch while the group's own is the writer's: only then
+    // are the group's own epoch and the takeovers' records read, once each.
+    let Some(first) = owned.first() else {
+        return Ok(None);
+    };
+    if !unwritten_at_another(first) || own_epoch(client, groups.mine())? != mine {
+        return Ok(Some(first.get(0)));
     }
-    Ok(None)
+    let epochs: Vec<i64> = owned
+        .iter()
+        .filter(|head| unwritten_at_another(head))
+        .map(|head| head.get(3))
+        .collect();
+    let taken = taken_over(client, &epochs)?;
+    Ok(owned
+        .iter()
+        .find(|head| {
+            !unwritten_at_another(head)
+                || !names_no_other(groups, head)
+                || taken.contains(&(head.get(3), head.get(0)))
+        })
+        .map(|head| head.get(0)))
+}
+
+/// Whether the head `row` (its partition, then its `writer_group`) names
+/// no group but `groups`' own: none, as `make_partitions` makes it, or
+/// this one.
+fn names_no_other(groups: Groups, row: &Row) -> bool {
+    row.get::<_, Option<i32>>(1)
+        .is_none_or(|group| group as u32 == groups.mine())
+}
+
+/// The heads the recorded takeovers at `epochs` raised, each as its epoch
+/// and its partition: what [`raised_by_a_takeover`] reads of one head,
+/// read of a look's every head in one query (the review of 1dffd174, point
+/// 6: a raised `bor.partitions` leaves a group tens of heads never written,
+/// each asked of at every look).
+fn taken_over(
+    client: &mut impl GenericClient,
+    epochs: &[i64],
+) -> Result<std::collections::HashSet<(i64, String)>> {
+    Ok(client
+        .query(
+            "SELECT epoch, unnest(partitions) FROM book_writer_took_over WHERE epoch = ANY ($1)",
+            &[&epochs],
+        )
+        .map_err(unavailable)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
 }
 
 /// Whether a recorded takeover raised `partition`'s head to `epoch`: the
