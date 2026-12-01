@@ -3541,3 +3541,62 @@ fn core_tools_are_the_contracts_tools_rows() {
         "listed in tools.json and not served so"
     );
 }
+
+/// Pass 1 of the contract registry for tools: each area's gate as the
+/// dashboard decides it ([`Area::open_to`](crate::mcp::Area::open_to)) opens
+/// to whom, and at what level, its row of the generated AREA_GATES says --
+/// for a deployment admin alone, a person holding `read` on a plugin, an
+/// admin of a plugin, and a person holding nothing.
+#[test]
+fn each_areas_gate_opens_as_its_generated_row() {
+    use meridian_access::{Access, Held, PluginHeld};
+
+    use crate::mcp::core_tools::AREA_GATES;
+    use crate::mcp::Area;
+
+    let on_a_plugin = |held: Held| {
+        let mut access = Access::default();
+        access.plugins.insert(
+            "ops-1".to_string(),
+            PluginHeld {
+                roles: [("ems".to_string(), held)].into(),
+            },
+        );
+        access
+    };
+    let deployment_admin = Access {
+        deployment_admin: true,
+        ..Default::default()
+    };
+    let reads = on_a_plugin(Held {
+        data: Some(AccessLevel::Read),
+        ..Default::default()
+    });
+    let administers = on_a_plugin(Held {
+        admin: true,
+        ..Default::default()
+    });
+    let nothing = Access::default();
+
+    let mut differ = Vec::new();
+    for gate in &AREA_GATES {
+        let to_plugins = gate.opens_to.contains(&"plugin-access");
+        let row = [
+            gate.opens_to.contains(&"deployment-admin"),
+            to_plugins && gate.level == Some("any"),
+            to_plugins,
+            false,
+        ];
+        let area = Area::named(gate.area);
+        let opens =
+            [&deployment_admin, &reads, &administers, &nothing].map(|access| area.open_to(access));
+        if opens != row {
+            differ.push((gate.area, opens, row));
+        }
+    }
+    assert_eq!(
+        differ,
+        Vec::new(),
+        "an area's gate opens otherwise than its row (deployment admin, read, admin, nothing)"
+    );
+}
