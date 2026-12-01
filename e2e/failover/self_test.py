@@ -25,6 +25,7 @@ first read -- 7869 entries before the move and 7870 after it, none changed.
 """
 
 import hashlib
+import json
 import os
 import socket
 import sqlite3
@@ -535,14 +536,27 @@ class Members:
 
     MEMBERS = ("pod/lake-0", "pod/lake-group-1-0", "pod/bor-0", "pod/bor-group-1-0")
 
-    def __init__(self):
+    def __init__(self, restarts=None, unread=False):
         self.calls = []
+        # How many times each member's one container has started again,
+        # by pod, and whether the listing that says so is answered.
+        self.restarts, self.unread = dict(restarts or {}), unread
 
     def __call__(self, *args, input=None, check=True, quiet=False):
         import subprocess
         self.calls.append(args)
-        if args[:2] == ("get", "pods"):
+        if args[:2] == ("get", "pods") and "json" in args:
+            if self.unread:
+                return subprocess.CompletedProcess(args, 1, b"", b"the server did not answer")
+            said = json.dumps({"items": [
+                {"metadata": {"name": member.split("/", 1)[1]},
+                 "status": {"containerStatuses": [
+                     {"name": "member", "restartCount": self.restarts.get(member.split("/", 1)[1], 0)}]}}
+                for member in self.MEMBERS]})
+        elif args[:2] == ("get", "pods"):
             said = "\n".join(self.MEMBERS)
+        elif args[0] == "logs" and "--previous" in args:
+            said = f"{args[1]} said its lines before it started again"
         elif args[0] == "logs":
             said = f"{args[1]} said its lines"
         else:
@@ -555,10 +569,10 @@ class StoreLogsKept(unittest.TestCase):
     lake and book member for two databases before any log was taken, and
     the book's logs of the refused order were lost with them."""
 
-    def kept(self, then):
+    def kept(self, then, members=None):
         """`then()` run with kubectl stood in for: its calls, and the store
         logs' file as it was left."""
-        members = Members()
+        members = members or Members()
         with Driven(), mock.patch.object(run, "kubectl", members):
             then()
             said = open(run.STORE_LOGS).read() if os.path.exists(run.STORE_LOGS) else ""
@@ -583,8 +597,84 @@ class StoreLogsKept(unittest.TestCase):
                 run.window_held(Checks(), "a move", 1_000_000, 1_001_000)
                 run.refused_between(Checks(), "a phase", [(999_000, 999_500), (1_001_000, 1_002_000)])
         calls, said = self.kept(refused_twice)
-        self.assertEqual(sum(1 for c in calls if c[:2] == ("get", "pods")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c[:2] == ("get", "pods") and "name" in c), 1, calls)
         self.assertIn("rebalance: the first refused write", said)
+
+    def test_a_container_that_started_again_has_its_run_before_kept(self):
+        """PR CI 46568176771: the book's group 1 writer stepped down and
+        started again a second after a move, and its logs, kept at the
+        refused order, began at the new start."""
+        members = Members(restarts={"bor-group-1-0": 1})
+        calls, said = self.kept(lambda: run.store_logs_at_first_refusal("rebalance", "a move"), members)
+        before = [c for c in calls if c[0] == "logs" and "--previous" in c]
+        self.assertEqual([c[1] for c in before], ["pod/bor-group-1-0"], calls)
+        self.assertEqual(before[0][before[0].index("-c") + 1], "member")
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", said)
+        self.assertIn("pod/bor-group-1-0, member, its run before (started again 1 time(s))", said)
+        self.assertNotIn("pod/bor-0 said its lines before", said)
+        for call in calls:
+            self.assertTrue(any(a.startswith("--request-timeout=") for a in call), call)
+
+    def test_restarts_not_read_are_said_and_the_logs_still_kept(self):
+        calls, said = self.kept(lambda: run.keep_store_logs("a moment"), Members(unread=True))
+        self.assertIn("the members' restarts were not read", said)
+        self.assertIn("pod/bor-0 said its lines", said)
+        self.assertFalse([c for c in calls if "--previous" in c], calls)
+
+
+class NoneRestarted(unittest.TestCase):
+    """PR CI 46568176771: a writer that stepped down on a move started
+    again within two seconds, and the class was red only because an order
+    was in flight at it. The rebalance class holds that no store member's
+    container started again while a phase's moves ran."""
+
+    def held(self, before, now, unread=False):
+        """`none_restarted` against the counts `before`, the members'
+        restarts `now`: its check, kubectl's calls, and the logs kept."""
+        members, said = Members(restarts=now, unread=unread), Checks()
+        with Driven(), mock.patch.object(run, "kubectl", members):
+            run.none_restarted(said, "within one database", before)
+            kept = open(run.STORE_LOGS).read() if os.path.exists(run.STORE_LOGS) else ""
+        (ok, what), = said.said
+        return ok, what, members.calls, kept
+
+    def counts(self, **again):
+        return {f"{member.split('/', 1)[1]}/member": again.get(member.split("/", 1)[1].replace("-", "_"), 0)
+                for member in Members.MEMBERS}
+
+    def test_no_container_started_again_holds_and_keeps_nothing(self):
+        ok, what, calls, kept = self.held(self.counts(), {})
+        self.assertTrue(ok, what)
+        self.assertEqual(kept, "")
+        self.assertFalse([c for c in calls if c[0] == "logs"], calls)
+
+    def test_a_restart_before_the_phase_is_not_charged_to_it(self):
+        ok, what, _, _ = self.held(self.counts(bor_0=2), {"bor-0": 2})
+        self.assertTrue(ok, what)
+
+    def test_a_container_started_again_fails_named_with_its_run_before_kept(self):
+        ok, what, calls, kept = self.held(self.counts(), {"bor-group-1-0": 1})
+        self.assertFalse(ok)
+        self.assertIn("bor-group-1-0/member (0 to 1)", what)
+        self.assertIn("within one database", what)
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+
+    def test_a_member_made_in_the_phase_that_started_again_fails(self):
+        before = {k: v for k, v in self.counts().items() if not k.startswith("bor-group-1-0/")}
+        ok, what, _, _ = self.held(before, {"bor-group-1-0": 1})
+        self.assertFalse(ok, what)
+
+    def test_restarts_not_read_fail_the_check(self):
+        self.assertFalse(self.held(None, {})[0])
+        self.assertFalse(self.held(self.counts(), {}, unread=True)[0])
+
+    def test_each_phase_of_the_moves_is_held_to_it(self):
+        import inspect
+        said = inspect.getsource(run.moves)
+        for phase in ("within one database", "across two databases"):
+            self.assertIn(f'none_restarted(s, "{phase}", restarts_before)', said)
+            self.assertLess(said.index(f'refused_between(s, "{phase}"'), said.index(f'none_restarted(s, "{phase}"'))
+        self.assertEqual(said.count("restarts_before = store_restarts()"), 2)
 
     def test_each_upgrade_of_the_class_keeps_them_first(self):
         order = []

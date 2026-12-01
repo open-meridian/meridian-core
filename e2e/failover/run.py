@@ -6645,11 +6645,33 @@ def store_members():
                    check=False)
 
 
+def store_restarts():
+    """How many times each container of the lake's and the book's members
+    (`STORE_MEMBERS`) has started again, by `<pod>/<container>`, the call
+    bounded by STORE_LOGS_TIMEOUT; None where the members were not read."""
+    selector = f"app.kubernetes.io/instance={RELEASE},meridian.dev/component in ({','.join(STORE_MEMBERS)})"
+    said = kubectl("get", "pods", "-l", selector, "-o", "json", f"--request-timeout={STORE_LOGS_TIMEOUT}",
+                   check=False)
+    if said.returncode != 0:
+        return None
+    try:
+        listed = json.loads(said.stdout or b"{}").get("items", [])
+    except ValueError:
+        return None
+    return {f"{pod['metadata']['name']}/{container['name']}": container.get("restartCount", 0)
+            for pod in listed for container in pod.get("status", {}).get("containerStatuses", [])}
+
+
 def keep_store_logs(when):
     """Every lake and book member's logs (`STORE_MEMBERS`, all containers,
     timestamped, the last SAID_LINES of each), appended to STORE_LOGS under
-    `when`. Each call bounded by STORE_LOGS_TIMEOUT; what is not answered is
-    said in the file."""
+    `when`, and after them the run before of each container that started
+    again (`kubectl logs --previous`): a writer that stepped down exited,
+    and why is its last run's last line, which its new run's log does not
+    hold (PR CI 46568176771: the book's group 1 writer started again a
+    second after a move, and the step-down's line was in no artifact). Each
+    call bounded by STORE_LOGS_TIMEOUT; what is not answered is said in the
+    file."""
     bound = f"--request-timeout={STORE_LOGS_TIMEOUT}"
     listed = store_members()
     parts = [f"== {when}, at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}"]
@@ -6659,6 +6681,17 @@ def keep_store_logs(when):
         said = kubectl("logs", name, "--all-containers", "--prefix", "--timestamps", f"--tail={SAID_LINES}",
                        bound, check=False)
         parts.append(f"== {name}")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    restarted = store_restarts()
+    if restarted is None:
+        parts.append("(the members' restarts were not read: no run before is kept)")
+    for member, count in sorted((restarted or {}).items()):
+        if not count:
+            continue
+        pod, container = member.split("/", 1)
+        said = kubectl("logs", f"pod/{pod}", "-c", container, "--previous", "--timestamps",
+                       f"--tail={SAID_LINES}", bound, check=False)
+        parts.append(f"== pod/{pod}, {container}, its run before (started again {count} time(s))")
         parts.append((said.stdout + said.stderr).decode(errors="replace"))
     with open(STORE_LOGS, "a", encoding="utf-8") as kept:
         kept.write("\n".join(parts) + "\n")
@@ -6839,6 +6872,27 @@ def refused_between(s, what, windows):
             print(f"      refused between moves: {' '.join(p)}", flush=True)
     s.check(not found, f"rebalance: {what}: no write refused between moves ({len(found)}: "
                        f"{[' '.join(p[:3]) for p in found[:3]]}; each in full above and in .e2e-refused.log)")
+
+
+def none_restarted(s, what, before):
+    """No container of a lake or book member started again while a phase's
+    moves ran, against its counts `before` them (`store_restarts`): a move
+    is never a fence (section 6.8), so no writer steps down on one. A
+    writer that does exits and its container starts again within a second
+    or two, which the driver sees only where a write was in flight at it
+    (PR CI 46568176771: one order timed out; a run with none in flight is
+    green with the same step-down). The class fails, each named, and the
+    members' logs are kept with each one's run before."""
+    now = store_restarts()
+    if before is None or now is None:
+        s.check(False, f"rebalance: {what}: the stores' members' restarts read before and after its moves")
+        return
+    again = sorted(f"{member} ({before.get(member, 0)} to {count})"
+                   for member, count in now.items() if count > before.get(member, 0))
+    if again:
+        keep_store_logs(f"rebalance: a store's container started again, {what}")
+    s.check(not again, f"rebalance: {what}: no container of a store's member started again while its moves ran "
+                       f"({len(again)}: {again}; its run before in {STORE_LOGS})")
 
 
 def committed_cut(store, d, kind, name):
@@ -7171,12 +7225,14 @@ def moves(s, dash):
     if half_from not in (0, 1) or p0_from not in (0, 1) or len(accounts) < 2:
         return
     phase = len(WINDOWS)
+    restarts_before = store_restarts()
     a_move(s, dash, "lake", "range", loaded, 1 - half_from, (0, 0))
     a_move(s, dash, "book", "partition", "P0", 1 - p0_from, (0, 0), by_dialog=True)
     others = sorted(p for p, g in owners.items() if p != "P0" and int(g) == p0_from) or \
         sorted(p for p in owners if p != "P0")
     a_move(s, dash, "book", "account", accounts[0], others[0], (0, 0))
     refused_between(s, "within one database", WINDOWS[phase:])
+    none_restarted(s, "within one database", restarts_before)
     # Across two databases: each store's second database brought by an
     # upgrade, group 1 writing to it; its partitions moved there by the
     # count's change; then the driver's half, P0 and an account moved from
@@ -7226,6 +7282,7 @@ def moves(s, dash):
     # at once, before any move began) -- the restart's, not a move's.
     since_ms = int(time.time() * 1000)
     phase = len(WINDOWS)
+    restarts_before = store_restarts()
     in_one = happens(lambda: int(psql("select count(*) from book_entry where account_id <> '~control'",
                                       pod=database_pod("bor", 1)) or 0) > 0, 300, every=5)
     s.check(in_one, "rebalance: group 1's book partitions moved to database 1 by the count's change")
@@ -7259,6 +7316,7 @@ def moves(s, dash):
     if "P0" not in zeros:
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
     refused_between(s, "across two databases", WINDOWS[phase:])
+    none_restarted(s, "across two databases", restarts_before)
     # The aborts, from group 1's database back towards group 0's: the
     # lake's range by an injected digest mismatch, the book's P0 by an
     # injected lag (the gate held shut for moves.switchSeconds).
