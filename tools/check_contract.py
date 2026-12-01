@@ -22,8 +22,8 @@ This holds the repository to that fresh generation, and fails when:
   - a proto in proto/ is built into a descriptor that differs from the digest
     the bundle was built with, or proto/ and the bundle's list of core's
     protos differ;
-  - CONTRACT_CURRENT in crates/sidecar/src/contract.rs is not the bundle's
-    contract number;
+  - CONTRACT_CURRENT in crates/bus/src/constants.rs, the generated constant
+    the sidecar declares, is not the bundle's contract number;
   - the buf image Dockerfile.codegen builds the descriptors with is not the
     one the manifest names.
 
@@ -75,7 +75,8 @@ BOUNDARIES = ()
 # Core's protos built by the pinned buf, in the fresh generation.
 FRESH_DESCRIPTORS = "core/descriptors.binpb"
 PROTO = "proto"
-DECLARED = "crates/sidecar/src/contract.rs"
+# The contract number core declares: the generated constant the sidecar reads.
+DECLARED = "crates/bus/src/constants.rs"
 DECLARED_LINE = re.compile(r"^pub const CONTRACT_CURRENT: u32 = (\d+);$", re.M)
 DOCKERFILE = "Dockerfile.codegen"
 BUF_LINE = re.compile(r"^FROM (\S+) AS descriptors$", re.M)
@@ -310,13 +311,13 @@ def _clean(scratch: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
                 "protos": {"core": {name: sha(_descriptor(name, package))
                                     for name, package in CORE_PROTOS.items()}}}
     _write(fresh, {**{name: f"{name}\n" for name in GENERATED.values()},
+                   GENERATED[DECLARED]: "/// The contract.\npub const CONTRACT_CURRENT: u32 = 30;\n",
                    **{f"{FRESH_CONTRACT}/{k}": v for k, v in contract.items()},
                    f"{FRESH_CONTRACT}/{MANIFEST}": json.dumps(manifest, indent=1) + "\n",
                    **{f"{FRESH_CONTRACT}/boundaries/{k}": v for k, v in boundaries.items()
                       if k in BOUNDARIES},
                    FRESH_DESCRIPTORS: _descriptors(descriptors)})
-    _write(root, {DECLARED: "/// The contract.\npub const CONTRACT_CURRENT: u32 = 30;\n",
-                  DOCKERFILE: f"FROM {BUF} AS descriptors\nRUN buf build\n",
+    _write(root, {DOCKERFILE: f"FROM {BUF} AS descriptors\nRUN buf build\n",
                   **{f"{PROTO}/{name}": "syntax = \"proto3\";\n" for name in CORE_PROTOS}})
     if write(fresh, root):
         raise AssertionError("the clean generation does not write")
@@ -358,6 +359,14 @@ def self_test() -> int:
         def plant(fresh: pathlib.Path, root: pathlib.Path) -> None:
             put(path, data)(fresh, root)
             (fresh / FRESH_CONTRACT / path.removeprefix(VENDORED + "/")).write_text(data, encoding="utf-8")
+        return plant
+
+    def generated(path: str, data: str):
+        """The same edit in the fresh generation and here: the file is a fresh
+        generation, so only what it declares can fail."""
+        def plant(fresh: pathlib.Path, root: pathlib.Path) -> None:
+            put(path, data)(fresh, root)
+            put(GENERATED[path], data, True)(fresh, root)
         return plant
 
     def renamed_field(fresh: pathlib.Path, root: pathlib.Path) -> None:
@@ -411,10 +420,10 @@ def self_test() -> int:
         ("a bundle proto missing here", put(f"{PROTO}/meridian/v1/lake.proto", None),
          f"{PROTO}/meridian/v1/lake.proto"),
         ("a declared contract above the bundle's",
-         put(DECLARED, "pub const CONTRACT_CURRENT: u32 = 31;\n"), DECLARED),
+         generated(DECLARED, "pub const CONTRACT_CURRENT: u32 = 31;\n"), DECLARED),
         ("a declared contract below the bundle's",
-         put(DECLARED, "pub const CONTRACT_CURRENT: u32 = 29;\n"), DECLARED),
-        ("no declared contract", put(DECLARED, "pub const CURRENT: u32 = 30;\n"), DECLARED),
+         generated(DECLARED, "pub const CONTRACT_CURRENT: u32 = 29;\n"), DECLARED),
+        ("no declared contract", generated(DECLARED, "pub const CURRENT: u32 = 30;\n"), DECLARED),
         ("a buf the manifest does not name",
          put(DOCKERFILE, "FROM bufbuild/buf:1.0.1@sha256:" + "1" * 64 + " AS descriptors\n"), DOCKERFILE),
         ("a manifest naming another buf", manifest(lambda m: m.update(buf="bufbuild/buf:2.0.0")), DOCKERFILE),

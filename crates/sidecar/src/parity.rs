@@ -1,9 +1,8 @@
 //! Parity: the sidecar's hand code against the contract's generated tables
 //! (G7c, pass 1 of the contract registry).
 //!
-//! typed.rs's load arm and the sidecar's constants keep deciding; these
-//! tests hold each against what `crate::refusals` and
-//! `meridian_bus::constants` give, at the one commit where both are present.
+//! typed.rs's load arm keeps deciding; this test holds it against what
+//! `crate::refusals` gives, at the one commit where both are present.
 
 use meridian_bus::BusError;
 use meridian_pb::v1::{Refusal, RefusalReason};
@@ -51,18 +50,4 @@ fn the_load_arm_carries_a_retry_after_where_the_contract_says_the_store_sets_one
         "retry-afters the load arm and the contract disagree on"
     );
     assert_eq!(set, [RefusalReason::Overloaded, RefusalReason::RateLimited]);
-}
-
-/// Constants (spec 6.2): the sidecar's hand constants are the values the
-/// contract's constants give.
-#[test]
-fn the_sidecars_hand_constants_are_the_contracts() {
-    use meridian_bus::constants;
-
-    assert_eq!(crate::CONTRACT_CURRENT, constants::CONTRACT_CURRENT);
-    assert_eq!(crate::CONTRACT_FLOOR, constants::CONTRACT_FLOOR);
-    assert_eq!(
-        crate::service_account::ANSWERED_WITHIN,
-        constants::SERVICE_ACCOUNT_ANSWERED_WITHIN
-    );
 }

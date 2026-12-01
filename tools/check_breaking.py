@@ -12,7 +12,8 @@ directory, each step's exit code beside its output, and fails when:
 
   - HEAD and origin/main have no merge base or more than one, or the base has
     no deploy/contract/descriptors.binpb, or no single CONTRACT_CURRENT in
-    crates/sidecar/src/contract.rs;
+    crates/bus/src/constants.rs (in crates/sidecar/src/contract.rs at a base
+    from before the contract's constants were generated);
   - a build failed, or a comparison's exit code disagrees with its output:
     findings with 0, none with 100, or any other code;
   - a finding is not a JSON object with a rule and a message, its message's
@@ -73,7 +74,9 @@ BREAKING, CONTROL = "breaking", "control"
 FINDINGS = pathlib.Path(__file__).with_name("check_breaking_findings.jsonl")
 
 # ── This repository's: where the base declares its contract, and its image ───
-DECLARED = "crates/sidecar/src/contract.rs"
+DECLARED = "crates/bus/src/constants.rs"
+# Where a base from before the contract's constants were generated declares it.
+DECLARED_BY_HAND = "crates/sidecar/src/contract.rs"
 DECLARED_LINE = re.compile(r"^pub const CONTRACT_CURRENT: u32 = (\d+);$", re.M)
 BASE_IMAGE = "deploy/contract/descriptors.binpb"
 
@@ -229,7 +232,8 @@ def at_base(base: str, path: str) -> str | None:
 
 def base_number(base: str) -> int | str:
     image = git("cat-file", "-e", f"{base}:{BASE_IMAGE}").returncode == 0
-    return base_holds(at_base(base, DECLARED), image)
+    text = at_base(base, DECLARED)
+    return base_holds(at_base(base, DECLARED_BY_HAND) if text is None else text, image)
 
 
 def resolve(main: str) -> str:
@@ -390,9 +394,9 @@ def self_test() -> int:
         failures.append("one merge base is not taken")
     line_30 = "pub const CONTRACT_CURRENT: u32 = 30;\n"
     for what, text, image, words in (
-            ("a base with no contract.rs", None, True, DECLARED),
-            ("a contract.rs with no CONTRACT_CURRENT", "pub const CONTRACT_FLOOR: u32 = 20;\n", True, DECLARED),
-            ("a contract.rs declaring two", line_30 + line_30, True, DECLARED),
+            ("a base with no constants.rs", None, True, DECLARED),
+            ("a constants.rs with no CONTRACT_CURRENT", "pub const CONTRACT_FLOOR: u32 = 20;\n", True, DECLARED),
+            ("a constants.rs declaring two", line_30 + line_30, True, DECLARED),
             ("a contract that is not whole", "pub const CONTRACT_CURRENT: u32 = 30.5;\n", True, DECLARED),
             ("a base with no descriptor set", line_30, False, BASE_IMAGE)):
         refusal = base_holds(text, image)

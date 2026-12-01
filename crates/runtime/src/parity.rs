@@ -1,11 +1,10 @@
-//! Parity: the bus's generated tables and constants against the hand code
-//! that still decides (G7c, pass 1 of the contract registry).
+//! Parity: the bus's generated tables against the hand code that still
+//! decides (pass 1 of the contract registry).
 //!
-//! The routing closures, the stores' checks of a stamped field and the hand
-//! constants keep deciding; these tests hold each against what
-//! `meridian_bus::bus_tables` and `meridian_bus::constants` give, at the one
-//! commit where both are present. Each place pass 1 has a line is named in
-//! the test that covers it.
+//! The routing closures and the stores' checks of a stamped field keep
+//! deciding until the bus routes by the tables; these tests hold each
+//! against what `meridian_bus::bus_tables` gives, so the two stay in step.
+//! Each place pass 1 has a line is named in the test that covers it.
 
 use std::collections::BTreeSet;
 
@@ -366,47 +365,5 @@ fn each_stamped_instance_field_is_held_by_its_store() {
             .iter()
             .any(|row| row.message == "meridian.v1.TakeShardRequest"),
         "a take of a shard is the sidecar's own request"
-    );
-}
-
-/// Constants (spec 6.2): each hand constant the plan names is the value the
-/// contract's constants give. The sidecar's (the contract numbers, a
-/// service account's answer) are held in the sidecar's own parity tests;
-/// ANSWERED_WITHIN stays the broker's (G5 D3).
-#[test]
-fn each_hand_constant_is_the_contracts() {
-    use meridian_bus::constants;
-
-    assert_eq!(meridian_bus::read_after::MARGIN, constants::MARGIN);
-    assert_eq!(meridian_lake::service::SERVED_WAIT, constants::SERVED_WAIT);
-    assert_eq!(
-        meridian_lake::service::WANT_LEASE_NS,
-        constants::WANT_LEASE_NS
-    );
-    assert_eq!(meridian_lake::range::TOP, constants::TOP);
-
-    // Every row of the contract's constants is one of these, so none is
-    // left out.
-    let listed: serde_json::Value =
-        serde_json::from_str(include_str!("../../../deploy/contract/constants.json"))
-            .expect("constants.json reads");
-    let names: BTreeSet<&str> = listed["rows"]
-        .as_array()
-        .expect("constants.json has rows")
-        .iter()
-        .map(|row| row["name"].as_str().expect("a row names its constant"))
-        .collect();
-    assert_eq!(
-        names,
-        BTreeSet::from([
-            "ANSWERED_WITHIN",
-            "CONTRACT_CURRENT",
-            "CONTRACT_FLOOR",
-            "MARGIN",
-            "SERVED_WAIT",
-            "SERVICE_ACCOUNT_ANSWERED_WITHIN",
-            "TOP",
-            "WANT_LEASE_NS",
-        ])
     );
 }
