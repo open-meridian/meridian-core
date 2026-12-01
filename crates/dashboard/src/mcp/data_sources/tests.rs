@@ -75,9 +75,9 @@ fn every_tool_parity_names_is_one_and_every_tool_is_named() {
             "{} reaches nothing PARITY names",
             spec.name
         );
-        assert_eq!(spec.area, Area::DataSources, "{}", spec.name);
+        assert_eq!(spec.area(), Area::DataSources, "{}", spec.name);
         assert!(
-            spec.reads == (spec.name.starts_with("list_") || spec.name.starts_with("read_")),
+            spec.reads() == (spec.name.starts_with("list_") || spec.name.starts_with("read_")),
             "{} reads only when it lists or reads",
             spec.name
         );
@@ -90,7 +90,7 @@ fn every_tool_parity_names_is_one_and_every_tool_is_named() {
 
 #[test]
 fn every_change_requires_a_note_and_a_priority_the_stale_guard() {
-    for spec in SPECS.iter().filter(|spec| !spec.reads) {
+    for spec in SPECS.iter().filter(|spec| !spec.reads()) {
         let schema = (spec.input_schema)();
         let required: Vec<&str> = schema["required"]
             .as_array()

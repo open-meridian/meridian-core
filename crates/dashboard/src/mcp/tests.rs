@@ -3457,21 +3457,19 @@ async fn list_plugins_says_each_status_as_settings_plugins_draws_it() {
 
 /// Pass 1 of the contract registry for tools (G5): core's own tools, as the
 /// dashboard serves them -- each SPECS entry's name, who its area's gate
-/// opens it to and at what level, whether it only reads, and whether it may
-/// be prepared (CORE_PREPARABLE, by its name on the surface) -- are the rows of the vendored contract's
-/// tools.json, exactly. A test-only comparison: nothing of tools.json is
-/// compiled into the dashboard.
+/// opens it to and at what level (the generated AREA_GATES), whether it only
+/// reads, and whether it may be prepared (CORE_PREPARABLE, by its name on the
+/// surface) -- are the rows of the vendored contract's tools.json, exactly;
+/// and every area the gates name is one of core's.
 #[test]
 fn core_tools_are_the_contracts_tools_rows() {
     use std::collections::BTreeSet;
 
-    use crate::mcp::plugin_area::Gate;
+    use crate::mcp::core_tools::AREA_GATES;
     use crate::mcp::Area;
 
     const TOOLS: &str = include_str!("../../../../deploy/contract/tools.json");
     type Row = (String, Vec<&'static str>, Option<&'static str>, bool, bool);
-    let deployment = vec!["deployment-admin"];
-    let either = vec!["plugin-access", "deployment-admin"];
     let served: BTreeSet<Row> = super::instruments::SPECS
         .iter()
         .chain(super::tickets::SPECS)
@@ -3483,34 +3481,23 @@ fn core_tools_are_the_contracts_tools_rows() {
         .chain(super::data_use::SPECS)
         .chain(super::resilience::SPECS)
         .map(|spec| {
-            let (opens_to, level) = match spec.area {
-                Area::Instruments
-                | Area::DataSources
-                | Area::Accounts
-                | Area::DataUse
-                | Area::Resilience
-                | Area::Plugins(Gate::DeploymentAdmin) => (deployment.clone(), None),
-                Area::Tickets
-                | Area::Prepared
-                | Area::ServiceAccounts
-                | Area::AccountReads
-                | Area::ProfessionalTest
-                | Area::Plugins(Gate::Anyone) => (either.clone(), Some("any")),
-                Area::Trading | Area::Plugins(Gate::AdminOrDeployment) => {
-                    (either.clone(), Some("admin"))
-                }
-                Area::Plugins(Gate::Admin) => (vec!["plugin-access"], Some("admin")),
-            };
+            let gate = AREA_GATES
+                .iter()
+                .find(|gate| gate.area == spec.row().area)
+                .unwrap_or_else(|| panic!("{}'s area has no gate", spec.name));
             (
                 spec.name.to_string(),
-                opens_to,
-                level,
-                spec.reads,
+                gate.opens_to.to_vec(),
+                gate.level,
+                spec.reads(),
                 crate::prepared::CORE_PREPARABLE
                     .contains(&format!("dashboard__{}", spec.name).as_str()),
             )
         })
         .collect();
+    for gate in &AREA_GATES {
+        Area::named(gate.area);
+    }
 
     let listed: Value = serde_json::from_str(TOOLS).expect("tools.json reads");
     let rows = listed["rows"].as_array().expect("tools.json has rows");
