@@ -25,6 +25,7 @@ first read -- 7869 entries before the move and 7870 after it, none changed.
 """
 
 import hashlib
+import json
 import os
 import socket
 import sqlite3
@@ -529,20 +530,84 @@ class RefusedBetweenMoves(unittest.TestCase):
         self.assertTrue(ok, what)
 
 
-class Members:
-    """kubectl as `keep_store_logs` calls it: the lake's and the book's
-    members listed by name, and each one's logs; every call kept."""
-
-    MEMBERS = ("pod/lake-0", "pod/lake-group-1-0", "pod/bor-0", "pod/bor-group-1-0")
+class Clock:
+    """The run's clock stood in for: a sleep passes its seconds at once."""
 
     def __init__(self):
-        self.calls = []
+        self.now = self.began = 1_000_000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def passed(self):
+        return self.now - self.began
+
+
+class Members:
+    """kubectl as `keep_store_logs` calls it: the lake's and the book's
+    members listed by name -- its writers', and with `readers` its
+    readers' where the call's selector names them -- and each one's logs;
+    every call kept."""
+
+    MEMBERS = ("pod/lake-0", "pod/lake-group-1-0", "pod/bor-0", "pod/bor-group-1-0")
+    READERS = ("pod/lake-reader-0", "pod/bor-reader-0")
+
+    def __init__(self, restarts=None, unread=False, later=None, clock=None, readers=False, down=None, ended=None,
+                 climbing=None):
+        self.calls, self.readers = [], readers
+        # What a member's container is doing where it is not running, by
+        # pod, as the kubelet says it (`state`); when its run before ended,
+        # in seconds from the clock's beginning, or a time as given
+        # (`lastState.terminated.finishedAt`); and a pod whose container
+        # has started again once more at every listing.
+        self.down, self.ended, self.climbing = dict(down or {}), dict(ended or {}), climbing
+        # How many times each member's one container has started again,
+        # by pod, and whether the listing that says so is answered: never
+        # (True), or not for its first `unread` askings.
+        self.restarts, self.unread = dict(restarts or {}), unread
+        # A restart a listing shows only once `clock` has passed its
+        # seconds: (seconds, {pod: count}).
+        self.later, self.clock = later, clock
+        self.listings = 0
+
+    def container(self, pod, restarts):
+        """`pod`'s one container's status, as the kubelet says it."""
+        status = {"name": "member", "restartCount": restarts.get(pod, 0),
+                  "state": self.down.get(pod, {"running": {"startedAt": "2026-12-01T00:00:00Z"}})}
+        if pod in self.ended:
+            at = self.ended[pod]
+            if not isinstance(at, str):
+                at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock.began + at))
+            status["lastState"] = {"terminated": {"exitCode": 1, "finishedAt": at}}
+        return status
+
+    def selected(self, args):
+        """The members the call's selector names."""
+        named = args[args.index("-l") + 1]
+        return self.MEMBERS + (self.READERS if self.readers and "lake-reader" in named else ())
 
     def __call__(self, *args, input=None, check=True, quiet=False):
         import subprocess
         self.calls.append(args)
-        if args[:2] == ("get", "pods"):
-            said = "\n".join(self.MEMBERS)
+        if args[:2] == ("get", "pods") and "json" in args:
+            self.listings += 1
+            if self.unread is True or self.listings <= int(self.unread):
+                return subprocess.CompletedProcess(args, 1, b"", b"the server did not answer")
+            restarts = dict(self.restarts)
+            if self.later and self.clock.passed() >= self.later[0]:
+                restarts.update(self.later[1])
+            if self.climbing:
+                restarts[self.climbing] = self.listings
+            said = json.dumps({"items": [
+                {"metadata": {"name": pod}, "status": {"containerStatuses": [self.container(pod, restarts)]}}
+                for pod in (member.split("/", 1)[1] for member in self.selected(args))]})
+        elif args[:2] == ("get", "pods"):
+            said = "\n".join(self.selected(args))
+        elif args[0] == "logs" and "--previous" in args:
+            said = f"{args[1]} said its lines before it started again"
         elif args[0] == "logs":
             said = f"{args[1]} said its lines"
         else:
@@ -555,10 +620,10 @@ class StoreLogsKept(unittest.TestCase):
     lake and book member for two databases before any log was taken, and
     the book's logs of the refused order were lost with them."""
 
-    def kept(self, then):
+    def kept(self, then, members=None):
         """`then()` run with kubectl stood in for: its calls, and the store
         logs' file as it was left."""
-        members = Members()
+        members = members or Members()
         with Driven(), mock.patch.object(run, "kubectl", members):
             then()
             said = open(run.STORE_LOGS).read() if os.path.exists(run.STORE_LOGS) else ""
@@ -583,8 +648,222 @@ class StoreLogsKept(unittest.TestCase):
                 run.window_held(Checks(), "a move", 1_000_000, 1_001_000)
                 run.refused_between(Checks(), "a phase", [(999_000, 999_500), (1_001_000, 1_002_000)])
         calls, said = self.kept(refused_twice)
-        self.assertEqual(sum(1 for c in calls if c[:2] == ("get", "pods")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c[:2] == ("get", "pods") and "name" in c), 1, calls)
         self.assertIn("rebalance: the first refused write", said)
+
+    def test_a_container_that_started_again_has_its_run_before_kept(self):
+        """PR CI 46568176771: the book's group 1 writer stepped down and
+        started again a second after a move, and its logs, kept at the
+        refused order, began at the new start."""
+        members = Members(restarts={"bor-group-1-0": 1})
+        calls, said = self.kept(lambda: run.store_logs_at_first_refusal("rebalance", "a move"), members)
+        before = [c for c in calls if c[0] == "logs" and "--previous" in c]
+        self.assertEqual([c[1] for c in before], ["pod/bor-group-1-0"], calls)
+        self.assertEqual(before[0][before[0].index("-c") + 1], "member")
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", said)
+        self.assertIn("pod/bor-group-1-0, member, its run before (started again 1 time(s))", said)
+        self.assertNotIn("pod/bor-0 said its lines before", said)
+        for call in calls:
+            self.assertTrue(any(a.startswith("--request-timeout=") for a in call), call)
+
+    def test_restarts_not_read_are_said_and_the_logs_still_kept(self):
+        calls, said = self.kept(lambda: run.keep_store_logs("a moment"), Members(unread=True))
+        self.assertIn("the members' restarts were not read", said)
+        self.assertIn("pod/bor-0 said its lines", said)
+        self.assertFalse([c for c in calls if "--previous" in c], calls)
+
+
+class NoneRestarted(unittest.TestCase):
+    """PR CI 46568176771: a writer that stepped down on a move started
+    again within two seconds, and the class was red only because an order
+    was in flight at it. The rebalance class holds that no store member's
+    container started again while a phase's moves ran."""
+
+    def held(self, before, now, unread=False, later=None, **doing):
+        """`none_restarted` against the counts `before`, read as the phase
+        began (the clock's beginning), the members' restarts `now` -- and
+        `later`, (seconds, restarts), those a listing shows only that long
+        after the phase's last move; `doing`, what else the members'
+        containers do (`Members`): its check, kubectl's calls, and the logs
+        kept. The run's clock is stood in for; `self.waited` is how long
+        the check took by it."""
+        clock = Clock()
+        members = Members(restarts=now, unread=unread, later=later, clock=clock, readers=True, **doing)
+        said = Checks()
+        with Driven(), mock.patch.object(run, "kubectl", members), \
+                mock.patch.object(run.time, "time", clock.time), \
+                mock.patch.object(run.time, "sleep", clock.sleep):
+            run.none_restarted(said, "within one database", before and (before, clock.began))
+            kept = open(run.STORE_LOGS).read() if os.path.exists(run.STORE_LOGS) else ""
+        self.waited = clock.passed()
+        (ok, what), = said.said
+        return ok, what, members.calls, kept
+
+    def counts(self, **again):
+        return {f"{member.split('/', 1)[1]}/member": again.get(member.split("/", 1)[1].replace("-", "_"), 0)
+                for member in Members.MEMBERS}
+
+    def test_no_container_started_again_holds_and_keeps_nothing(self):
+        ok, what, calls, kept = self.held(self.counts(), {})
+        self.assertTrue(ok, what)
+        self.assertEqual(kept, "")
+        self.assertFalse([c for c in calls if c[0] == "logs"], calls)
+
+    def test_a_restart_before_the_phase_is_not_charged_to_it(self):
+        ok, what, _, _ = self.held(self.counts(bor_0=2), {"bor-0": 2})
+        self.assertTrue(ok, what)
+
+    def test_a_container_started_again_fails_named_with_its_run_before_kept(self):
+        ok, what, calls, kept = self.held(self.counts(), {"bor-group-1-0": 1})
+        self.assertFalse(ok)
+        self.assertIn("bor-group-1-0/member (0 to 1)", what)
+        self.assertIn("within one database", what)
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+
+    def test_a_member_made_in_the_phase_that_started_again_fails(self):
+        before = {k: v for k, v in self.counts().items() if not k.startswith("bor-group-1-0/")}
+        ok, what, _, _ = self.held(before, {"bor-group-1-0": 1})
+        self.assertFalse(ok, what)
+
+    def test_restarts_not_read_fail_the_check(self):
+        self.assertFalse(self.held(None, {})[0])
+        ok, what, _, kept = self.held(self.counts(), {}, unread=True)
+        self.assertFalse(ok)
+        # Never answered: given up within its bound, not the job's limit.
+        self.assertLessEqual(self.waited, run.RESTARTS_SETTLED_WITHIN + 30)
+        self.assertIn("no listing answered", what)
+        self.assertIn("the members' restarts were not read", kept)
+        self.assertIn("pod/bor-0 said its lines", kept)
+
+    def test_restarts_that_never_settle_keep_the_logs_and_name_the_last_read(self):
+        """The review of 1dffd174, point 5: a writer starting again and
+        again for the whole bound settled nothing, and the check failed
+        with no log kept and no count said."""
+        ok, what, calls, kept = self.held(self.counts(), {}, climbing="bor-group-1-0")
+        self.assertFalse(ok)
+        self.assertLessEqual(self.waited, run.RESTARTS_SETTLED_WITHIN + 30)
+        logged = next(n for n, call in enumerate(calls) if call[0] == "logs")
+        read = sum(1 for call in calls[:logged] if call[:2] == ("get", "pods") and "json" in call)
+        self.assertGreater(read, 3)
+        self.assertIn(f"bor-group-1-0/member {read}", what)
+        self.assertIn("bor-0/member 0", what)
+        self.assertIn("pod/bor-group-1-0 said its lines", kept)
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+
+    def test_a_writer_not_running_is_one_that_started_again(self):
+        """The review of 1dffd174, point 5: a container that exited again
+        waits out the kubelet's back-off before its next start, and its
+        count is not raised until then. Read in that wait, the counts were
+        as before the phase and the check held."""
+        waiting = {"bor-group-1-0": {"waiting": {"reason": "CrashLoopBackOff"}}}
+        ok, what, _, kept = self.held(self.counts(bor_group_1_0=1), {"bor-group-1-0": 1}, down=waiting)
+        self.assertFalse(ok, what)
+        self.assertIn("bor-group-1-0/member (not running: waiting CrashLoopBackOff)", what)
+        self.assertNotIn("bor-0/member", what)
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+        # A state the kubelet did not say is not running either.
+        ok, what, _, _ = self.held(self.counts(), {}, down={"lake-0": {}})
+        self.assertFalse(ok, what)
+        self.assertIn("lake-0/member (not running: no state)", what)
+
+    def test_a_run_that_ended_after_the_phase_began_is_charged_to_it(self):
+        """The review of 1dffd174, point 5: a writer whose run before
+        ended while the phase's moves ran started again in it, whatever
+        its count reads."""
+        before, now = self.counts(bor_group_1_0=1), {"bor-group-1-0": 1}
+        ok, what, _, kept = self.held(before, now, ended={"bor-group-1-0": 7})
+        self.assertFalse(ok, what)
+        self.assertIn("bor-group-1-0/member (its run before ended", what)
+        self.assertIn("after the phase began", what)
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+        # A run that ended before the phase is not the phase's.
+        ok, what, _, _ = self.held(before, now, ended={"bor-group-1-0": -30})
+        self.assertTrue(ok, what)
+        # A time not read is not taken for one before it.
+        ok, what, _, _ = self.held(before, now, ended={"bor-group-1-0": "a while ago"})
+        self.assertFalse(ok, what)
+
+    def test_a_restart_after_the_phases_last_move_fails(self):
+        """The review of 9c382a7f, finding 1: a writer a move deposes
+        steps down at its next look at the timeline, one every five
+        seconds, and its container starts again a second or two later.
+        Read as the phase's last move returned, its restart was not there
+        yet and the check held."""
+        for seconds in (4, 11):
+            ok, what, _, kept = self.held(self.counts(), {}, later=(seconds, {"bor-group-1-0": 1}))
+            self.assertFalse(ok, f"a restart {seconds} s after the last move: {what}")
+            self.assertIn("bor-group-1-0/member (0 to 1)", what)
+            self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+
+    def test_the_restarts_are_read_once_they_stayed_the_same_within_a_bound(self):
+        # Two looks at the timeline and a container's start.
+        self.assertGreaterEqual(run.RESTARTS_SETTLED_SECONDS, 2 * run.TIMELINE_LOOK_SECONDS + 2)
+        ok, what, _, _ = self.held(self.counts(), {})
+        self.assertTrue(ok, what)
+        self.assertGreaterEqual(self.waited, run.RESTARTS_SETTLED_SECONDS)
+        self.assertLessEqual(self.waited, run.RESTARTS_SETTLED_WITHIN)
+        # The same again only from the restart on: read after it settled.
+        ok, what, _, _ = self.held(self.counts(), {}, later=(11, {"bor-group-1-0": 1}))
+        self.assertGreaterEqual(self.waited, 11 + run.RESTARTS_SETTLED_SECONDS)
+        self.assertLessEqual(self.waited, run.RESTARTS_SETTLED_WITHIN)
+
+    def test_a_listing_not_answered_once_is_asked_again(self):
+        """The review of 9c382a7f, finding 5: one listing the API server
+        did not answer failed the class."""
+        ok, what, calls, _ = self.held(self.counts(), {}, unread=1)
+        self.assertTrue(ok, what)
+        # And still fails on a restart it reads once answered.
+        ok, what, _, _ = self.held(self.counts(), {"bor-0": 1}, unread=2)
+        self.assertFalse(ok, what)
+        self.assertIn("bor-0/member (0 to 1)", what)
+        # The counts before a phase's moves, too.
+        members, clock = Members(restarts={"bor-0": 2}, unread=1), Clock()
+        with Driven(), mock.patch.object(run, "kubectl", members), \
+                mock.patch.object(run.time, "time", clock.time), \
+                mock.patch.object(run.time, "sleep", clock.sleep):
+            # With when the listing that answered was asked: the phase's
+            # beginning.
+            self.assertEqual(run.writers_restarts(), (self.counts(bor_0=2), clock.time()))
+            self.assertGreater(clock.time(), clock.began)
+        members = Members(unread=True)
+        with Driven(), mock.patch.object(run, "kubectl", members), \
+                mock.patch.object(run.time, "time", clock.time), \
+                mock.patch.object(run.time, "sleep", clock.sleep):
+            self.assertIsNone(run.writers_restarts())
+        for call in members.calls:
+            self.assertTrue(any(a.startswith("--request-timeout=") for a in call), call)
+
+    def test_a_reader_started_again_is_not_a_moves_and_its_logs_are_still_kept(self):
+        """The review of 9c382a7f, finding 5: a reader writes nothing and
+        a move deposes none; one that started again for its own reasons
+        was read as the move's."""
+        ok, what, calls, _ = self.held(self.counts(), {"bor-reader-0": 1, "lake-reader-0": 3})
+        self.assertTrue(ok, what)
+        for call in calls:
+            self.assertNotIn("reader", " ".join(call), "only the writers are counted")
+        # A writer's restart keeps every member's logs, the readers' too,
+        # with the run before of each that started again.
+        ok, what, _, kept = self.held(self.counts(), {"bor-reader-0": 1, "bor-group-1-0": 1})
+        self.assertFalse(ok)
+        self.assertNotIn("reader", what)
+        self.assertIn("pod/bor-reader-0 said its lines", kept)
+        self.assertIn("pod/bor-reader-0 said its lines before it started again", kept)
+        self.assertIn("pod/bor-group-1-0 said its lines before it started again", kept)
+
+    def test_each_phase_of_the_moves_is_held_to_it(self):
+        import inspect
+        said = inspect.getsource(run.moves)
+        for phase in ("within one database", "across two databases"):
+            self.assertIn(f'none_restarted(s, "{phase}", restarts_before)', said)
+            self.assertLess(said.index(f'refused_between(s, "{phase}"'), said.index(f'none_restarted(s, "{phase}"'))
+        self.assertEqual(said.count("restarts_before = writers_restarts()"), 2)
+        # The second phase's counts are read before the wait for the
+        # driver's writes at two databases, up to 300 s in which the
+        # count's moves home already run (the review of 9c382a7f, finding
+        # 5): a step-down on one of them is the phase's.
+        second = said.index("restarts_before = writers_restarts()", said.index('"within one database", restarts_before'))
+        self.assertLess(second, said.index("writing = happens("))
+        self.assertLess(said.index("upgrade_rolled_out("), second)
 
     def test_each_upgrade_of_the_class_keeps_them_first(self):
         order = []

@@ -6645,11 +6645,42 @@ def store_members():
                    check=False)
 
 
+def store_containers(components=STORE_MEMBERS):
+    """Each container of the lake's and the book's members (`components`
+    of them, every one of `STORE_MEMBERS` unless given) as the kubelet
+    says it (its `containerStatuses` entry), by `<pod>/<container>`, the
+    call bounded by STORE_LOGS_TIMEOUT; None where the members were not
+    read."""
+    selector = f"app.kubernetes.io/instance={RELEASE},meridian.dev/component in ({','.join(components)})"
+    said = kubectl("get", "pods", "-l", selector, "-o", "json", f"--request-timeout={STORE_LOGS_TIMEOUT}",
+                   check=False)
+    if said.returncode != 0:
+        return None
+    try:
+        listed = json.loads(said.stdout or b"{}").get("items", [])
+    except ValueError:
+        return None
+    return {f"{pod['metadata']['name']}/{container['name']}": container
+            for pod in listed for container in pod.get("status", {}).get("containerStatuses", [])}
+
+
+def store_restarts(components=STORE_MEMBERS):
+    """How many times each container of `store_containers` has started
+    again, by `<pod>/<container>`; None where the members were not read."""
+    listed = store_containers(components)
+    return None if listed is None else {member: said.get("restartCount", 0) for member, said in listed.items()}
+
+
 def keep_store_logs(when):
     """Every lake and book member's logs (`STORE_MEMBERS`, all containers,
     timestamped, the last SAID_LINES of each), appended to STORE_LOGS under
-    `when`. Each call bounded by STORE_LOGS_TIMEOUT; what is not answered is
-    said in the file."""
+    `when`, and after them the run before of each container that started
+    again (`kubectl logs --previous`): a writer that stepped down exited,
+    and why is its last run's last line, which its new run's log does not
+    hold (PR CI 46568176771: the book's group 1 writer started again a
+    second after a move, and the step-down's line was in no artifact). Each
+    call bounded by STORE_LOGS_TIMEOUT; what is not answered is said in the
+    file."""
     bound = f"--request-timeout={STORE_LOGS_TIMEOUT}"
     listed = store_members()
     parts = [f"== {when}, at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}"]
@@ -6659,6 +6690,17 @@ def keep_store_logs(when):
         said = kubectl("logs", name, "--all-containers", "--prefix", "--timestamps", f"--tail={SAID_LINES}",
                        bound, check=False)
         parts.append(f"== {name}")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    restarted = store_restarts()
+    if restarted is None:
+        parts.append("(the members' restarts were not read: no run before is kept)")
+    for member, count in sorted((restarted or {}).items()):
+        if not count:
+            continue
+        pod, container = member.split("/", 1)
+        said = kubectl("logs", f"pod/{pod}", "-c", container, "--previous", "--timestamps",
+                       f"--tail={SAID_LINES}", bound, check=False)
+        parts.append(f"== pod/{pod}, {container}, its run before (started again {count} time(s))")
         parts.append((said.stdout + said.stderr).decode(errors="replace"))
     with open(STORE_LOGS, "a", encoding="utf-8") as kept:
         kept.write("\n".join(parts) + "\n")
@@ -6839,6 +6881,136 @@ def refused_between(s, what, windows):
             print(f"      refused between moves: {' '.join(p)}", flush=True)
     s.check(not found, f"rebalance: {what}: no write refused between moves ({len(found)}: "
                        f"{[' '.join(p[:3]) for p in found[:3]]}; each in full above and in .e2e-refused.log)")
+
+
+# A writer a move deposes steps down at its next look at its database's
+# timeline, one every TIMELINE_LOOK_SECONDS (crates/runtime/src/member.rs,
+# TIMELINE_LOOK_EVERY), and its container starts again a second or two
+# later: neither has happened yet as a phase's last move returns (the
+# review of 9c382a7f, finding 1). The writers' restarts are read once they
+# have stayed the same for two looks and a start, within a bound.
+TIMELINE_LOOK_SECONDS = 5
+RESTARTS_SETTLED_SECONDS = 2 * TIMELINE_LOOK_SECONDS + 5
+RESTARTS_SETTLED_WITHIN = 90
+# A listing the API server did not answer is asked again for this long
+# before the class fails on it.
+RESTARTS_READ_WITHIN = 60
+
+
+def writers_restarts():
+    """`store_restarts` of the stores' writers (`GROUP_COMPONENTS`; a reader
+    writes nothing, and a move deposes none) and when the listing that
+    answered was asked, the beginning of the phase held to them
+    (`none_restarted`); a listing not answered asked again for
+    RESTARTS_READ_WITHIN; None where none was answered."""
+    said = []
+
+    def read():
+        began = time.time()
+        said[:] = [(store_restarts(GROUP_COMPONENTS), began)]
+        return said[0][0] is not None
+    happens(read, RESTARTS_READ_WITHIN)
+    return said[0] if said and said[0][0] is not None else None
+
+
+def writers_runs():
+    """Each writer's container (`store_containers` of `GROUP_COMPONENTS`)
+    as one listing shows it, by `<pod>/<container>`: how many times it has
+    started again; what it is doing where it is not running ("" where it
+    is); and when its run before ended, in seconds (None where it had
+    none, infinity where the time did not read). None where the listing
+    was not answered. A container that exited waits out the kubelet's
+    back-off before its next start, its count not raised until then (the
+    review of 1dffd174, point 5): what it is doing says so, and so does
+    its run before's end."""
+    listed = store_containers(GROUP_COMPONENTS)
+    if listed is None:
+        return None
+    runs = {}
+    for member, said in listed.items():
+        state = said.get("state") or {}
+        doing = "" if "running" in state else next(iter(state), "no state")
+        if doing in state:
+            doing = f"{doing} {(state[doing] or {}).get('reason', '')}".strip()
+        ended = ((said.get("lastState") or {}).get("terminated") or {}).get("finishedAt")
+        if ended:
+            try:
+                ended = datetime.datetime.strptime(ended, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                ended = float("inf")
+        runs[member] = (said.get("restartCount", 0), doing, ended or None)
+    return runs
+
+
+def settled_restarts():
+    """The writers' runs (`writers_runs`) once two listings
+    RESTARTS_SETTLED_SECONDS apart or more, and each between them, read
+    the same, and True; or the last read (None where no listing was
+    answered) and False where they did not within RESTARTS_SETTLED_WITHIN
+    -- never answered, or never the same that long. A listing not answered
+    is asked again and settles nothing."""
+    started = time.time()
+    last, since = None, started
+    while True:
+        now, at = writers_runs(), time.time()
+        if now is not None and now != last:
+            last, since = now, at
+        elif now is not None and at - since >= RESTARTS_SETTLED_SECONDS:
+            return last, True
+        if at - started >= RESTARTS_SETTLED_WITHIN:
+            return last, False
+        time.sleep(3)
+
+
+def started_again(member, before, began, run):
+    """How writer container `member` started again in a phase that began
+    at `began`, its count `before` it and its `run` after (`writers_runs`),
+    in words; None where it did not: its count is higher; or it is not
+    running; or its run before ended after the phase began."""
+    count, doing, ended = run
+    if count > before:
+        return f"{member} ({before} to {count})"
+    if doing:
+        return f"{member} (not running: {doing})"
+    if ended is not None and ended > began:
+        at = "a time not read" if ended == float("inf") else time.strftime("%H:%M:%SZ", time.gmtime(ended))
+        return f"{member} (its run before ended at {at}, after the phase began)"
+    return None
+
+
+def none_restarted(s, what, before):
+    """No container of a lake or book writer started again while a phase's
+    moves ran, against its counts `before` them (`writers_restarts`): a
+    move is never a fence (section 6.8), so no writer steps down on one. A
+    writer that does exits and its container starts again within a second
+    or two, which the driver sees only where a write was in flight at it
+    (PR CI 46568176771: one order timed out; a run with none in flight is
+    green with the same step-down). `before` is the counts and when the
+    phase began. Read once the writers' runs have settled after the
+    phase's last move (`settled_restarts`); a writer not running then, or
+    whose run before ended after the phase began, started again in it
+    too (`started_again`). The class fails, each named, and every
+    member's logs, the readers' too, are kept with each one's run before
+    -- also where the runs never settled, the last read named."""
+    if before is None:
+        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves")
+        return
+    (before, began), (now, settled) = before, settled_restarts()
+    if not settled:
+        keep_store_logs(f"rebalance: the stores' writers' restarts did not settle, {what}")
+        last = "no listing answered" if now is None else ", ".join(
+            f"{member} {count}{f' ({doing})' if doing else ''}" for member, (count, doing, _) in sorted(now.items()))
+        s.check(False, f"rebalance: {what}: the stores' writers' restarts read the same for "
+                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after its moves "
+                       f"(the last read: {last}; the members' logs in {STORE_LOGS})")
+        return
+    again = sorted(filter(None, (started_again(member, before.get(member, 0), began, run)
+                                 for member, run in now.items())))
+    if again:
+        keep_store_logs(f"rebalance: a store's container started again, {what}")
+    s.check(not again, f"rebalance: {what}: no container of a store's writer started again while its moves ran "
+                       f"({len(again)}: {again}; its run before in {STORE_LOGS})")
 
 
 def committed_cut(store, d, kind, name):
@@ -7171,12 +7343,14 @@ def moves(s, dash):
     if half_from not in (0, 1) or p0_from not in (0, 1) or len(accounts) < 2:
         return
     phase = len(WINDOWS)
+    restarts_before = writers_restarts()
     a_move(s, dash, "lake", "range", loaded, 1 - half_from, (0, 0))
     a_move(s, dash, "book", "partition", "P0", 1 - p0_from, (0, 0), by_dialog=True)
     others = sorted(p for p, g in owners.items() if p != "P0" and int(g) == p0_from) or \
         sorted(p for p in owners if p != "P0")
     a_move(s, dash, "book", "account", accounts[0], others[0], (0, 0))
     refused_between(s, "within one database", WINDOWS[phase:])
+    none_restarted(s, "within one database", restarts_before)
     # Across two databases: each store's second database brought by an
     # upgrade, group 1 writing to it; its partitions moved there by the
     # count's change; then the driver's half, P0 and an account moved from
@@ -7215,6 +7389,10 @@ def moves(s, dash):
     # tool call, "Remote end closed connection without response"). Her
     # client's grant is the dashboard's record, not the pod's.
     s.check(dash.forwarded(), "rebalance: the dashboard, restarted with the chart's new values, answers her again")
+    # The writers' restarts before the count's moves home, which begin as
+    # the rollout ends: read before the wait for the driver's writes, in
+    # which they already run (the review of 9c382a7f, finding 5).
+    restarts_before = writers_restarts()
     since_ms = int(time.time() * 1000)
     writing = happens(lambda: all(sum(1 for at in driver_acked().get(kind, {}).values() if at > since_ms) >= 10
                                   for kind in ("price", "order")), 300, every=3)
@@ -7259,6 +7437,7 @@ def moves(s, dash):
     if "P0" not in zeros:
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
     refused_between(s, "across two databases", WINDOWS[phase:])
+    none_restarted(s, "across two databases", restarts_before)
     # The aborts, from group 1's database back towards group 0's: the
     # lake's range by an injected digest mismatch, the book's P0 by an
     # injected lag (the gate held shut for moves.switchSeconds).

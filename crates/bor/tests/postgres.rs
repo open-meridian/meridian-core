@@ -5149,7 +5149,6 @@ fn group_member(
     count: u32,
     partitions: u32,
 ) -> (Arc<Bus>, Arc<PostgresStore>) {
-    use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let store = Arc::new(
         PostgresStore::connect(url, 4)
@@ -5159,6 +5158,13 @@ fn group_member(
     );
     store.make_partitions(8).unwrap();
     store.pin_owners().unwrap();
+    (serving_member(broker, group, &store), store)
+}
+
+/// `store`, writer group `group`'s, served on a bus of its own through
+/// `broker`, over the book's heads as they are: [`group_member`]'s bus.
+fn serving_member(broker: &Arc<GroupsBroker>, group: u32, store: &Arc<PostgresStore>) -> Arc<Bus> {
+    use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
     let bus = Arc::new(Bus::single(
         "bor-moves-test",
         Arc::clone(broker) as Arc<dyn meridian_bus::Backend>,
@@ -5166,12 +5172,12 @@ fn group_member(
     ));
     bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
     let writer: Arc<dyn Store> = Arc::new(Writer::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(store) as Arc<dyn Store>,
         Arc::clone(&bus),
     ));
     serve(bus.clone(), writer, bus.clock());
     resolving_equities(&bus);
-    (bus, store)
+    bus
 }
 
 /// What the book's record breaks of "every epoch above the first raised by
@@ -6767,6 +6773,612 @@ async fn a_partition_moved_away_while_its_group_looks_at_the_timeline_steps_no_m
         assert_eq!(Store::epoch(one_store.as_ref()), held);
     });
     blocking(move || drop((zero, one, zero_store, one_store, migrated)));
+}
+
+/// A partition never written, its head made at the control partition's
+/// epoch after its owner group's writer adopted its own -- a raised
+/// `bor.partitions`, the heads made by migrate once the writers had
+/// started -- is the first the group owns once the partition before it is
+/// moved away: the group's look at its database's timeline never reads
+/// that head's epoch as another writer's, and steps no member down (step
+/// 3d; section 6.8, a move is never a fence; PR CI 46568176771, failover
+/// tolerant: group 1's writer restarted a second after P0 was moved to
+/// group 0 by hand, and the order in flight at it went unanswered). A
+/// writer of the group taken over, its epoch not its group's row's, is
+/// still found another's by such a head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_never_written_deposes_no_writer_at_its_groups_look_at_the_timeline() {
+    use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
+    use meridian_changes::groups::{owner, Groups};
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = blocking(isolated);
+    for partition in ["P0", "P1", "P2"] {
+        assert_eq!(owner(partition, 2), 1, "{partition} is group 1's");
+    }
+    let admin = || postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // P0 alone, as the book was before the count was raised: group 1's at
+    // an epoch of its own, the control partition at group 0's (`apart`).
+    blocking(|| {
+        let mut admin = admin();
+        admin
+            .batch_execute(
+                "UPDATE book_partition_head SET epoch = 20, writer_group = 1 WHERE partition = 'P0';
+                 UPDATE book_partition_head SET epoch = 10 WHERE partition = 'control'",
+            )
+            .unwrap();
+        let heads: i64 = admin
+            .query_one("SELECT count(*) FROM book_partition_head", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(heads, 2, "the control partition and P0 alone");
+    });
+    // Each group's writer started at a count of 4 before the heads of P1
+    // to P3 are made.
+    let (broker, [(zero, zero_store), (one, one_store)]) = blocking(|| {
+        let broker = Arc::new(GroupsBroker {
+            inner: MemoryBackend::new(),
+            groups: Default::default(),
+            handed: AtomicU64::new(0),
+        });
+        let member = |group: u32| {
+            let store = Arc::new(
+                PostgresStore::connect(&url, 4)
+                    .unwrap()
+                    .with_groups(Groups::new(group, 2).unwrap())
+                    .with_partitions(4),
+            );
+            store.pin_owners().unwrap();
+            let bus = serving_member(&broker, group, &store);
+            Store::adopt(store.as_ref()).unwrap();
+            (bus, store)
+        };
+        let members = [member(0), member(1)];
+        (broker, members)
+    });
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-PNEVER-{n}")))
+        .find(|a| meridian_bor::store::placement_of(a, 4) == "P0")
+        .unwrap();
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    open(&one, &account, "INS-AAPL").await;
+    blocking(|| {
+        let held = Store::epoch(one_store.as_ref());
+        assert_eq!(held, 20, "group 1's own epoch, adopted");
+        // As migrate makes them (`make_partitions`): never written, at the
+        // control partition's epoch, named by no group.
+        assert_eq!(zero_store.make_partitions(4).unwrap(), 3);
+        for partition in ["P1", "P2"] {
+            let tip = zero_store.tip(partition).unwrap().unwrap();
+            assert_eq!((tip.head, tip.epoch, tip.writer_group), (0, 10, None));
+        }
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
+        assert!(
+            matches!(looked, Timeline::Same | Timeline::First),
+            "anchored on P0: {looked:?}"
+        );
+        // P0 moved to group 0 by hand: P1 is the first group 1 owns.
+        let mover = Mover::new(
+            vec![Arc::clone(&zero_store)],
+            zero_store.groups(),
+            Settings {
+                switch: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
+            Arc::new(meridian_clock::SystemClock),
+        );
+        assert!(mover.begin("P0"));
+        let ended = mover
+            .run(
+                "P0",
+                0,
+                &Asked {
+                    by_hand: true,
+                    moved_by: PERSON.into(),
+                    reason: "moved from before a head never written".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+        assert_eq!(zero_store.tip("P0").unwrap().unwrap().writer_group, Some(0));
+        for _ in 0..2 {
+            let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
+            assert!(
+                !matches!(looked, Timeline::NotMine(_)),
+                "group 1's writer is not deposed by a head never written: {looked:?}"
+            );
+        }
+        assert_eq!(Store::epoch(one_store.as_ref()), held, "no takeover");
+        let own: i64 = admin()
+            .query_one(
+                "SELECT epoch FROM book_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(own as u64, held, "group 1's own row holds its epoch");
+        // Group 1 taken over, as a takeover's raise leaves it: its row and
+        // every partition it owns, the never written among them, at the
+        // new epoch. The writer deposed is found so.
+        admin()
+            .batch_execute(
+                "UPDATE book_writer_group SET epoch = 30 WHERE writer_group = 1;
+                 UPDATE book_partition_head SET epoch = 30 WHERE partition IN ('P1', 'P2')",
+            )
+            .unwrap();
+        assert_eq!(
+            Store::follow_timeline(one_store.as_ref()).unwrap(),
+            Timeline::NotMine(30),
+            "a writer taken over is still another's"
+        );
+    });
+    blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
+}
+
+/// A writer group's member over the book: its bus and its store.
+type Member = (Arc<Bus>, Arc<PostgresStore>);
+
+/// The book at `url` as a raised `bor.partitions` finds it before its new
+/// heads are made: P0 alone, group 1's at an epoch of its own (20), the
+/// control partition at group 0's (10); each of two groups' writers
+/// started, placing accounts over `partitions`, the heads past P0 not made.
+fn started_before_its_heads(url: &str, partitions: u32) -> (Arc<GroupsBroker>, [Member; 2]) {
+    use meridian_changes::groups::Groups;
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "UPDATE book_partition_head SET epoch = 20, writer_group = 1 WHERE partition = 'P0';
+             UPDATE book_partition_head SET epoch = 10 WHERE partition = 'control'",
+        )
+        .unwrap();
+    let heads: i64 = admin
+        .query_one("SELECT count(*) FROM book_partition_head", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(heads, 2, "the control partition and P0 alone");
+    let broker = Arc::new(GroupsBroker {
+        inner: MemoryBackend::new(),
+        groups: Default::default(),
+        handed: AtomicU64::new(0),
+    });
+    let member = |group: u32| {
+        let store = Arc::new(
+            PostgresStore::connect(url, 4)
+                .unwrap()
+                .with_groups(Groups::new(group, 2).unwrap())
+                .with_partitions(partitions),
+        );
+        store.pin_owners().unwrap();
+        let bus = serving_member(&broker, group, &store);
+        Store::adopt(store.as_ref()).unwrap();
+        (bus, store)
+    };
+    let members = [member(0), member(1)];
+    (broker, members)
+}
+
+/// P0 moved to group 0 by hand through `zero_store`, group 0's: the first
+/// partition group 1 owns is the next after it.
+fn p0_moved_to_group_zero(zero_store: &Arc<PostgresStore>) {
+    use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
+    let mover = Mover::new(
+        vec![Arc::clone(zero_store)],
+        zero_store.groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(2),
+            ..Default::default()
+        },
+        Arc::new(meridian_clock::SystemClock),
+    );
+    assert!(mover.begin("P0"));
+    let ended = mover
+        .run(
+            "P0",
+            0,
+            &Asked {
+                by_hand: true,
+                moved_by: PERSON.into(),
+                reason: "moved from before a head never written".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    assert_eq!(zero_store.tip("P0").unwrap().unwrap().writer_group, Some(0));
+}
+
+/// A group past the first taken over by another of its writers, and the
+/// heads of its partitions made after that takeover, at the control
+/// partition's epoch, lower than either writer's: the writer taken over is
+/// found another's by such a head at its look at the timeline, and the
+/// writer that took over is not (step 3d; section 3, a writer fenced stops;
+/// the review of 9c382a7f, finding 2). What tells them apart is the group's
+/// own row, which the takeover raised -- never the head's epoch being lower
+/// than the writer's or the control partition's, which both writers read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_taken_over_is_found_so_by_heads_made_after_its_takeover_and_its_successor_is_not()
+{
+    use meridian_changes::groups::{owner, Groups};
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = blocking(isolated);
+    for partition in ["P0", "P1", "P2"] {
+        assert_eq!(owner(partition, 2), 1, "{partition} is group 1's");
+    }
+    let (broker, [(zero, zero_store), (one, one_store)]) =
+        blocking(|| started_before_its_heads(&url, 4));
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-PTAKEN-{n}")))
+        .find(|a| meridian_bor::store::placement_of(a, 4) == "P0")
+        .unwrap();
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    open(&one, &account, "INS-AAPL").await;
+    blocking(|| {
+        let held = Store::epoch(one_store.as_ref());
+        assert_eq!(held, 20, "group 1's own epoch, adopted");
+        p0_moved_to_group_zero(&zero_store);
+        // Another of group 1's writers takes the group over, by the
+        // store's own takeover: its own row raised past every epoch.
+        let successor = PostgresStore::connect(&url, 2)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(4);
+        let raised = Store::take_over(
+            &successor,
+            &meridian_changes::TookOver::unnamed("a test's takeover"),
+        )
+        .unwrap();
+        assert!(raised > held, "{raised}");
+        let own: i64 = postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT epoch FROM book_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(own as u64, raised, "group 1's own row, raised");
+        // The heads made after it, as migrate makes them: the only ones
+        // group 1 owns, never written, at the control partition's epoch.
+        assert_eq!(zero_store.make_partitions(4).unwrap(), 3);
+        for partition in ["P1", "P2"] {
+            let tip = zero_store.tip(partition).unwrap().unwrap();
+            assert_eq!((tip.head, tip.epoch, tip.writer_group), (0, 10, None));
+        }
+        assert_eq!(
+            Store::follow_timeline(one_store.as_ref()).unwrap(),
+            Timeline::NotMine(10),
+            "the writer taken over is another's by a head made after its takeover"
+        );
+        let looked = Store::follow_timeline(&successor).unwrap();
+        assert!(
+            !matches!(looked, Timeline::NotMine(_)),
+            "the writer that took over is not deposed by a head never written: {looked:?}"
+        );
+        assert_eq!(Store::epoch(&successor), raised, "no takeover again");
+    });
+    blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
+}
+
+/// A head never written that another writer group's takeover raised -- a
+/// writer of a third group, at a count of three, taking a partition group 1
+/// owns at a count of two: a lowered count, or a raised one's rollout, the
+/// counts side by side (section 6.3) -- deposes group 1's writer at its
+/// look at the timeline, and is never taken at group 1's epoch by a first
+/// batch (step 3d; section 3; the review of 9c382a7f, finding 3). That
+/// takeover raises no row of group 1's, so its own row alone still reads
+/// as its writer's; the takeover's record at the head's epoch names the
+/// partition, which a head made at the control partition's epoch is by
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_never_written_that_another_groups_takeover_raised_deposes_its_writer() {
+    use meridian_changes::groups::{owner, Groups};
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = blocking(isolated);
+    assert_eq!(owner("P0", 2), 1, "P0 is group 1's");
+    // A partition group 1 owns at two groups and group 2 at three.
+    let taken = (1..16)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| owner(p, 2) == 1 && owner(p, 3) == 2)
+        .expect("a partition group 1's at two groups and group 2's at three");
+    let (broker, [(zero, zero_store), (one, one_store)]) =
+        blocking(|| started_before_its_heads(&url, 16));
+    let in_partition = |tag: &str, partition: &str| {
+        (0..)
+            .map(|n| unique(&format!("ACC-PTHIRD-{tag}-{n}")))
+            .find(|a| meridian_bor::store::placement_of(a, 16) == partition)
+            .unwrap()
+    };
+    let first = in_partition("first", "P0");
+    blocking(|| one_store.place_first(&first, &first)).unwrap();
+    open(&one, &first, "INS-AAPL").await;
+    let held = blocking(|| {
+        let held = Store::epoch(one_store.as_ref());
+        assert_eq!(held, 20, "group 1's own epoch, adopted");
+        assert_eq!(zero_store.make_partitions(16).unwrap(), 15);
+        p0_moved_to_group_zero(&zero_store);
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
+        assert!(
+            !matches!(looked, Timeline::NotMine(_)),
+            "no head of group 1's raised by a takeover yet: {looked:?}"
+        );
+        held
+    });
+    // A writer of group 2 at a count of three takes its partitions over,
+    // by the store's own takeover.
+    let raised = blocking(|| {
+        let third = PostgresStore::connect(&url, 2)
+            .unwrap()
+            .with_groups(Groups::new(2, 3).unwrap())
+            .with_partitions(16);
+        let raised = Store::take_over(
+            &third,
+            &meridian_changes::TookOver::unnamed("a test's takeover"),
+        )
+        .unwrap();
+        let tip = zero_store.tip(&taken).unwrap().unwrap();
+        assert_eq!(
+            (tip.head, tip.epoch),
+            (0, raised),
+            "{taken} taken, unwritten"
+        );
+        let own: i64 = postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT epoch FROM book_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(own as u64, held, "group 1's own row is as it was");
+        raised
+    });
+    assert_ne!(raised, held);
+    let looked = blocking(|| Store::follow_timeline(one_store.as_ref())).unwrap();
+    // Group 1's writer's first write into the partition taken.
+    let account = in_partition("taken", &taken);
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let written = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await;
+    let tip = blocking(|| zero_store.tip(&taken)).unwrap().unwrap();
+    // Let go before the checks: a store dropped as a failed check unwinds
+    // would be dropped on the runtime's thread.
+    blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
+    assert_eq!(
+        looked,
+        Timeline::NotMine(raised),
+        "group 1's writer is another's by {taken}, which group 2's takeover raised"
+    );
+    assert!(
+        fenced_by(&written, raised),
+        "group 1's writer wrote {taken}, which group 2's writer took over, or was refused by no \
+         fence: {written:?}"
+    );
+    assert_eq!(
+        (tip.head, tip.epoch),
+        (0, raised),
+        "{taken} is as group 2's takeover left it"
+    );
+}
+
+/// A refusal `refused` read as the fence's, the partition's head at
+/// `head`: the words every fenced commit is refused with, naming the epoch
+/// that refused it -- never any other refusal, which leaves a head as it
+/// was too (the review of 1dffd174, point 3).
+fn fenced_by(refused: &Result<Vec<u8>, String>, head: u64) -> bool {
+    refused.as_ref().is_err_and(|refused| {
+        refused.contains(meridian_changes::FENCED)
+            && refused.contains(&format!("the partition's {head})"))
+    })
+}
+
+/// The control partition's epoch above a group's own -- group 0's writer
+/// taken over after group 1's adopted, as any restart of group 0 leaves
+/// them -- and a head made after, never written, at that higher epoch:
+/// group 1's writer is not another's by it at its look at the timeline,
+/// and its first batch takes the head at its own epoch (step 3d; section
+/// 6.8; the review of 1dffd174, point 1). No takeover's record names such
+/// a head, whichever side of the writer's epoch the head's is: a rule that
+/// read the order of the two epochs would step this writer down, as PR CI
+/// 46568176771 did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_never_written_made_above_its_groups_epoch_deposes_no_writer_and_is_written_at_its_own(
+) {
+    use meridian_changes::groups::owner;
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = blocking(isolated);
+    for partition in ["P0", "P1"] {
+        assert_eq!(owner(partition, 2), 1, "{partition} is group 1's");
+    }
+    let (broker, [(zero, zero_store), (one, one_store)]) =
+        blocking(|| started_before_its_heads(&url, 4));
+    let in_partition = |tag: &str, partition: &str| {
+        (0..)
+            .map(|n| unique(&format!("ACC-PABOVE-{tag}-{n}")))
+            .find(|a| meridian_bor::store::placement_of(a, 4) == partition)
+            .unwrap()
+    };
+    let first = in_partition("first", "P0");
+    blocking(|| one_store.place_first(&first, &first)).unwrap();
+    open(&one, &first, "INS-AAPL").await;
+    let (held, control) = blocking(|| {
+        let held = Store::epoch(one_store.as_ref());
+        assert_eq!(held, 20, "group 1's own epoch, adopted");
+        // Group 0 taken over, by the store's own takeover: the control
+        // partition's epoch past group 1's.
+        let control = Store::take_over(
+            zero_store.as_ref(),
+            &meridian_changes::TookOver::unnamed("a test's takeover"),
+        )
+        .unwrap();
+        assert!(control > held, "{control}");
+        assert_eq!(zero_store.make_partitions(4).unwrap(), 3);
+        let tip = zero_store.tip("P1").unwrap().unwrap();
+        assert_eq!(
+            (tip.head, tip.epoch, tip.writer_group),
+            (0, control, None),
+            "P1 as migrate makes it, above group 1's epoch"
+        );
+        p0_moved_to_group_zero(&zero_store);
+        (held, control)
+    });
+    let looked = blocking(|| Store::follow_timeline(one_store.as_ref())).unwrap();
+    // Group 1's writer's first write into the head made above its epoch.
+    let account = in_partition("made", "P1");
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let written = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await;
+    let tip = blocking(|| zero_store.tip("P1")).unwrap().unwrap();
+    let now = blocking(|| Store::epoch(one_store.as_ref()));
+    // Let go before the checks: a store dropped as a failed check unwinds
+    // would be dropped on the runtime's thread.
+    blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
+    assert!(
+        !matches!(looked, Timeline::NotMine(_)),
+        "group 1's writer is deposed by P1, made at the control partition's {control}: {looked:?}"
+    );
+    written.expect("written by its owner, never fenced");
+    assert!(tip.head > 0, "P1 is written");
+    assert_eq!(tip.epoch, held, "at group 1's own epoch");
+    assert_eq!(now, held, "no takeover");
+}
+
+/// A head never written moved to a writer group this member's count does
+/// not reach -- a third group's, by the switch, while a raised count rolls
+/// out and a member of group 1 still runs at two (section 6.3): the switch
+/// names the head its target's and sets it at that group's epoch, and no
+/// takeover's record names it. It deposes the member at two at its look at
+/// the timeline, and is never taken at group 1's epoch by a first batch:
+/// that member reads a group past its count as its own rendezvous owner's,
+/// so only the name on the head tells it another writer holds it (step 3d;
+/// section 3; the review of 1dffd174, point 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_never_written_moved_to_a_group_past_a_members_count_deposes_its_writer() {
+    use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
+    use meridian_changes::groups::{owner, Groups};
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = blocking(isolated);
+    assert_eq!(owner("P0", 2), 1, "P0 is group 1's");
+    // A partition group 1 owns at two groups, and not group 2 at three:
+    // no takeover of group 2's names it.
+    let moved = (1..16)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| owner(p, 2) == 1 && owner(p, 3) != 2)
+        .expect("a partition group 1's at two groups and not group 2's at three");
+    let (broker, [(zero, zero_store), (one, one_store)]) =
+        blocking(|| started_before_its_heads(&url, 16));
+    let in_partition = |tag: &str, partition: &str| {
+        (0..)
+            .map(|n| unique(&format!("ACC-PPAST-{tag}-{n}")))
+            .find(|a| meridian_bor::store::placement_of(a, 16) == partition)
+            .unwrap()
+    };
+    let first = in_partition("first", "P0");
+    blocking(|| one_store.place_first(&first, &first)).unwrap();
+    open(&one, &first, "INS-AAPL").await;
+    let theirs = blocking(|| {
+        let held = Store::epoch(one_store.as_ref());
+        assert_eq!(held, 20, "group 1's own epoch, adopted");
+        // Group 2's writer at a count of three, started before the heads
+        // are made: its own epoch, its takeover's record naming none.
+        let third = Arc::new(
+            PostgresStore::connect(&url, 2)
+                .unwrap()
+                .with_groups(Groups::new(2, 3).unwrap())
+                .with_partitions(16),
+        );
+        let theirs = Store::take_over(
+            third.as_ref(),
+            &meridian_changes::TookOver::unnamed("a test's takeover"),
+        )
+        .unwrap();
+        assert_ne!(theirs, held);
+        assert_eq!(zero_store.make_partitions(16).unwrap(), 15);
+        p0_moved_to_group_zero(&zero_store);
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
+        assert!(
+            !matches!(looked, Timeline::NotMine(_)),
+            "no head of group 1's is another group's yet: {looked:?}"
+        );
+        // Moved to group 2 by the switch, as a move by hand at three.
+        let mover = Mover::new(
+            vec![Arc::clone(&third)],
+            third.groups(),
+            Settings {
+                switch: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
+            Arc::new(meridian_clock::SystemClock),
+        );
+        assert!(mover.begin(&moved));
+        let ended = mover
+            .run(
+                &moved,
+                2,
+                &Asked {
+                    by_hand: true,
+                    moved_by: PERSON.into(),
+                    reason: "moved to a group past a member's count".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+        let tip = zero_store.tip(&moved).unwrap().unwrap();
+        assert_eq!(
+            (tip.head, tip.epoch, tip.writer_group),
+            (0, theirs, Some(2)),
+            "{moved} switched to group 2, unwritten"
+        );
+        let named: i64 = postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT count(*) FROM book_writer_took_over
+                  WHERE epoch = $1 AND $2 = ANY (partitions)",
+                &[&(theirs as i64), &moved],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(named, 0, "no takeover's record names {moved}");
+        drop((mover, third));
+        theirs
+    });
+    let looked = blocking(|| Store::follow_timeline(one_store.as_ref())).unwrap();
+    // The member at two's first write into the partition moved.
+    let account = in_partition("moved", &moved);
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let written = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await;
+    let tip = blocking(|| zero_store.tip(&moved)).unwrap().unwrap();
+    // Let go before the checks: a store dropped as a failed check unwinds
+    // would be dropped on the runtime's thread.
+    blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
+    assert_eq!(
+        looked,
+        Timeline::NotMine(theirs),
+        "group 1's member at two is another's by {moved}, which the switch gave group 2"
+    );
+    assert!(
+        fenced_by(&written, theirs),
+        "group 1's member at two wrote {moved}, which group 2 holds, or was refused by no fence: \
+         {written:?}"
+    );
+    assert_eq!(
+        (tip.head, tip.epoch, tip.writer_group),
+        (0, theirs, Some(2)),
+        "{moved} is as the switch left it"
+    );
 }
 
 /// An account moved within one database by a request carrying its message
