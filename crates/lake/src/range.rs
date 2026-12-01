@@ -14,7 +14,7 @@
 //!   (followed by alias, ruled 2026-11-12) stays where it began.
 
 /// The hash space's highest value: `0000` to `ffff`.
-pub const TOP: u16 = u16::MAX;
+pub use meridian_bus::constants::TOP;
 
 /// A row's place in the hash space: the first two bytes of SHA-256 over its
 /// first subject.

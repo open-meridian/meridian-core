@@ -14,7 +14,7 @@ license = "AGPL-3.0-or-later"
 # reviewable change rather than something that drifts in on a rebuild -- a
 # schema change lands in every consumer as one arc or it is not landed.
 [workspace.dependencies]
-meridian-pb = { git = "https://github.com/open-meridian/meridian-schema.git", rev = "5f4f8042be0cc3c4cd7ba43b17583d63a01948d4" }
+meridian-pb = { git = "https://github.com/open-meridian/meridian-schema.git", rev = "c5da4956216b519f9659547258f8cc17063d479a" }
 # The domain messages, generated here from proto/ rather than taken from the
 # schema: they are the runtime's own traffic past the sidecar.
 meridian-domain = { path = "crates/domain" }

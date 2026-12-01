@@ -23,7 +23,7 @@
 
 use serde_json::{json, Value};
 
-use super::{Area, Caller, Spec};
+use super::{Caller, Spec};
 use crate::tickets::{self, Actor, Author, Filter, Provenance, Reader};
 use crate::web::App;
 
@@ -40,10 +40,8 @@ pub static SPECS: &[Spec] = &[
 seen, its kind, what it concerns (a plugin instance you reach, a part of core, or the platform), \
 optionally the step, operation, refusal reason and field paths involved, and the records it is \
 about by value. Recorded as the person's, through this client. Answers the ticket's ID.",
-        reads: false,
         open_world: false,
         input_schema: file_schema,
-        area: Area::Tickets,
     },
     Spec {
         name: "list_tickets",
@@ -51,20 +49,16 @@ about by value. Recorded as the person's, through this client. Answers the ticke
         description: "the tickets this delegation may see, newest first, each with its kind, what \
 it concerns, its state, how often it was seen, who filed it and how; filtered by what it \
 concerns, its state, or only the person's own.",
-        reads: true,
         open_world: false,
         input_schema: list_schema,
-        area: Area::Tickets,
     },
     Spec {
         name: "read_ticket",
         title: "Read a ticket",
         description: "one ticket: its text, what it concerns, the records it names, its state and \
 resolution, and its notes and advice oldest first, each beside its author and provenance.",
-        reads: true,
         open_world: false,
         input_schema: one_schema,
-        area: Area::Tickets,
     },
     Spec {
         name: "add_ticket_note",
@@ -72,10 +66,8 @@ resolution, and its notes and advice oldest first, each beside its author and pr
         description: "append a note, or advice (a likely cause, a next step, a route, a likely \
 duplicate), to a ticket this delegation may see. Changes nothing on the ticket: assigning, \
 resolving, closing and reopening are a person's, at its page.",
-        reads: false,
         open_world: false,
         input_schema: note_schema,
-        area: Area::Tickets,
     },
     Spec {
         name: "read_inbox",
@@ -85,30 +77,24 @@ ticket, the kind of change, who made it and when, never quoting it -- and this c
 moved past them, so each client sees every new notice once. Read a ticket's text with \
 read_ticket. Beside them, for a service account's owner, its latest notices: disabled or removed \
 and by whom, and each of its prepared changes that lapsed with it.",
-        reads: true,
         open_world: false,
         input_schema: empty_schema,
-        area: Area::Tickets,
     },
     Spec {
         name: "mark_notices_read",
         title: "Mark notices read",
         description: "mark the person's own notices of the tickets named as read. Changes no \
 ticket.",
-        reads: false,
         open_world: false,
         input_schema: mark_schema,
-        area: Area::Tickets,
     },
     Spec {
         name: "count_tickets",
         title: "Count tickets",
         description: "the firm's own tally: the tickets this delegation may see, counted by what \
 they concern, by state, or both. Counts carry no text and never leave the deployment.",
-        reads: true,
         open_world: false,
         input_schema: count_schema,
-        area: Area::Tickets,
     },
 ];
 

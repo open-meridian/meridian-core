@@ -132,7 +132,7 @@ pub const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its
 /// dataset's cadence where that is longer.
-pub const WANT_LEASE_NS: i64 = 30 * 1_000_000_000;
+pub use meridian_bus::constants::WANT_LEASE_NS;
 pub const SET_SOURCE_PRIORITY: &str = "platform.lake.command.set-source-priority";
 pub const LIST_PRICES: &str = "platform.lake.query.list-prices";
 /// W10.10 (contract v26): one bounded, read-only query over a kind.
@@ -407,7 +407,7 @@ const UNSETTLED_FOR_NS: i64 = 15 * 1_000_000_000;
 /// How long a read that asked a source for a dataset served, not kept,
 /// waits for the served answer (W10.7, "the lake answers the waiting
 /// reader"; ruling 734): within every reader's own read timeout.
-pub const SERVED_WAIT: Duration = Duration::from_secs(3);
+pub use meridian_bus::constants::SERVED_WAIT;
 
 /// How many series' records a ListSeries asks the instrument store at once.
 const SERIES_ASKED_AT_ONCE: usize = 32;

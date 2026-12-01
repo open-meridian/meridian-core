@@ -1,0 +1,567 @@
+//! Parity: the bus's generated tables against the hand code that still
+//! decides (pass 1 of the contract registry).
+//!
+//! The routing closures and the stores' checks of a stamped field keep
+//! deciding until the bus routes by the tables; these tests hold each
+//! against what `meridian_bus::bus_tables` gives, so the two stay in step.
+//! Each place pass 1 has a line is named in the test that covers it.
+
+use std::collections::BTreeSet;
+
+use meridian_bus::bus_tables::{REQUESTS, STAMPED};
+use meridian_bus::Envelope;
+use meridian_changes::groups::Groups;
+use meridian_domain::v1;
+use prost::Message;
+
+/// A request whose first field is the account `ACC-1`: what the book's
+/// ownership pre-check reads of a command naming its account there.
+const ACCOUNT_FIRST: &[u8] = b"\x0a\x05ACC-1";
+
+/// `text` with every space, tab and line break taken out, so a citation
+/// holds across a reformatting.
+fn squeezed(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether `file` holds `needle`, apart from whitespace.
+fn holds(file: &str, needle: &str) -> bool {
+    squeezed(file).contains(&squeezed(needle))
+}
+
+/// A lake write of request `name`, one row in each of `datasets`,
+/// answering the want `want` where its request carries one; none for a
+/// request that is no lake write of rows.
+fn lake_write(name: &str, datasets: &[&str], want: &str) -> Option<Envelope> {
+    let meta = |dataset: &str| {
+        Some(v1::ObservationMeta {
+            source: Some(v1::Source {
+                dataset: dataset.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    macro_rules! rows {
+        ($request:ident, $field:ident, $row:ident $(, $want:ident)?) => {
+            v1::$request {
+                $field: datasets
+                    .iter()
+                    .map(|dataset| v1::$row {
+                        meta: meta(dataset),
+                        ..Default::default()
+                    })
+                    .collect(),
+                $($want: want.to_string(),)?
+            }
+            .encode_to_vec()
+        };
+    }
+    let payload = match name {
+        "RecordPrices" => rows!(RecordPricesRequest, prices, Price, want_id),
+        "RecordBars" => rows!(RecordBarsRequest, bars, Bar, want_id),
+        "RecordTrades" => rows!(RecordTradesRequest, trades, Trade, want_id),
+        "RecordQuotes" => rows!(RecordQuotesRequest, quotes, Quote, want_id),
+        "RecordOutcomes" => rows!(RecordOutcomesRequest, outcomes, Outcome),
+        "RecordRates" => rows!(RecordRatesRequest, rates, Rate, want_id),
+        "RecordStatistics" => rows!(RecordStatisticsRequest, statistics, Statistic, want_id),
+        "RecordSeries" => rows!(RecordSeriesRequest, series, ListedSeries, want_id),
+        "RecordDerivedSeries" => rows!(RecordDerivedSeriesRequest, values, DerivedSeries),
+        "RecordScenarios" => rows!(RecordScenariosRequest, scenarios, SavedScenario),
+        "RecordCorporateActions" => rows!(
+            RecordCorporateActionsRequest,
+            actions,
+            CorporateActionAnnounced,
+            want_id
+        ),
+        "RecordFilings" => rows!(RecordFilingsRequest, filings, Filing, want_id),
+        "RecordReportedFacts" => rows!(RecordReportedFactsRequest, facts, ReportedFact, want_id),
+        "RecordRatingActions" => rows!(RecordRatingActionsRequest, actions, RatingAction, want_id),
+        "RecordHoldingsReports" => rows!(
+            RecordHoldingsReportsRequest,
+            reports,
+            HoldingsReport,
+            want_id
+        ),
+        "RecordHoldings" => rows!(RecordHoldingsRequest, holdings, Holding, want_id),
+        "RecordFactors" => rows!(RecordFactorsRequest, factors, Factor, want_id),
+        "RecordExecutionCosts" => rows!(RecordExecutionCostsRequest, costs, ExecutionCost),
+        _ => return None,
+    };
+    Some(Envelope {
+        meta: None,
+        payload_type: format!("meridian.v1.{name}Request"),
+        payload,
+    })
+}
+
+/// How the lake's `owner_of_write` finds the owner of a write of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowsOwner {
+    /// Its rows' group, as `several-items` says, in every case.
+    Rows,
+    /// Its rows' group, except that a write answering a want is group
+    /// 0's, which holds the wants: a pass-1 line (G8).
+    WantsGroup,
+    /// Never from the request: its handler records every row under its
+    /// one dataset, whatever the request names, and that dataset's group
+    /// takes it. A pass-1 line (G8).
+    Handler,
+    /// Neither: a difference.
+    Differs,
+}
+
+/// `name`'s owner by the lake's own closure, with two writer groups, a
+/// dataset of each (`zero`, `one`): rows wholly one group's are that
+/// group's; rows of both are none, left to the handler to split by row.
+fn rows_owner(groups: Groups, name: &str, topic: &str, zero: &str, one: &str) -> RowsOwner {
+    let owner = |datasets: &[&str], want: &str| {
+        let write = lake_write(name, datasets, want)?;
+        meridian_lake::service::owner_of_write(groups, topic, &write)
+    };
+    let by_rows = owner(&[one, one], "") == Some(1)
+        && owner(&[zero], "") == Some(0)
+        && owner(&[zero, one], "").is_none();
+    let wanted = owner(&[one], "WANT-1");
+    match (by_rows, wanted) {
+        (true, Some(1)) => RowsOwner::Rows,
+        (true, Some(0)) => RowsOwner::WantsGroup,
+        (false, None) if owner(&[one], "").is_none() && owner(&[zero], "").is_none() => {
+            RowsOwner::Handler
+        }
+        _ => RowsOwner::Differs,
+    }
+}
+
+/// Whether a lake member of a writer group past the first serves `topic`:
+/// what `bin/lake.rs` gives its `serve_only` (cited in the test below).
+/// Every other topic is group 0's alone.
+fn served_past_the_first(topic: &str) -> bool {
+    meridian_lake::service::is_record_write(topic)
+        || topic == meridian_changes::read_changes_topic("lake")
+        || meridian_changes::shard_fence::is_raise_topic(topic)
+}
+
+/// Routing (spec 6.2, unit (operation, routing key)): for every request the
+/// bus's tables list, its routing key is what the store's own closure
+/// decides its owner by -- the book's `account_of_write`, read before its
+/// handler runs, and the lake's `is_record_write` and `owner_of_write`,
+/// called with two writer groups, and the topics a group past the first
+/// serves -- both ways. Test-only: nothing routes by the table until v32.3.
+#[test]
+fn each_requests_routing_key_is_its_stores_owner_closure() {
+    let book = include_str!("bin/bor.rs");
+    let lake = include_str!("bin/lake.rs");
+    // The closures the binaries install, as the tests below call them.
+    assert!(
+        holds(
+            book,
+            "bus.hand_writes_on(meridian_bor::writer::INTERNAL_COMMAND, groups.mine(), \
+             meridian_bor::writer::is_command,);"
+        ),
+        "the book hands on its commands"
+    );
+    assert!(
+        holds(
+            book,
+            "if topic == meridian_bor::partition_moves::MOVE_PARTITION { return Some(0); } \
+             let account = meridian_bor::service::account_of_write(topic, &envelope.payload)?;"
+        ),
+        "the book's closure: a partition's move is the control group's, every other command \
+         its account's"
+    );
+    assert!(
+        holds(
+            lake,
+            "bus.hand_writes_on(meridian_lake::service::INTERNAL_RECORD, groups.mine(), \
+             meridian_lake::service::is_record_write,);"
+        ),
+        "the lake hands on its record writes"
+    );
+    assert!(
+        holds(
+            lake,
+            "bus.route_writes_by(move |topic, envelope| { \
+             meridian_lake::service::owner_of_write(groups, topic, envelope) });"
+        ),
+        "the lake's closure is owner_of_write"
+    );
+    assert!(
+        holds(
+            lake,
+            "if !groups.holds_control() { \
+             let changes = meridian_changes::read_changes_topic(\"lake\"); \
+             bus.serve_only(move |topic| { \
+             meridian_lake::service::is_record_write(topic) || topic == changes"
+        ) && holds(
+            lake,
+            "|| meridian_changes::shard_fence::is_raise_topic(topic) });"
+        ),
+        "a lake group past the first serves its writes, the change log and its raises alone"
+    );
+
+    // Two writer groups, and a dataset of each.
+    let groups = Groups::new(0, 2).expect("two writer groups");
+    let of = |group: u32| {
+        (0..64)
+            .map(|n| format!("coin-{n}:daily"))
+            .find(|dataset| groups.owner(dataset) == group)
+            .expect("a dataset of each group")
+    };
+    let (zero, one) = (of(0), of(1));
+    let split = |dataset: &str| Envelope {
+        meta: None,
+        payload_type: "meridian.v1.SplitPartitionRequest".into(),
+        payload: v1::SplitPartitionRequest {
+            partition: format!("{dataset}/0000-7fff"),
+            reason: "why".into(),
+        }
+        .encode_to_vec(),
+    };
+
+    let mut differ = Vec::new();
+    let mut lines: Vec<(RowsOwner, &str)> = Vec::new();
+    let mut routed = 0;
+    for request in REQUESTS.iter() {
+        let topic = request.topic;
+        let key = request.routing_key;
+        let fits = if let Some(rest) = topic.strip_prefix("platform.book.") {
+            let command = rest.starts_with("command.");
+            let account = meridian_bor::service::account_of_write(topic, ACCOUNT_FIRST);
+            assert_eq!(
+                command,
+                meridian_bor::writer::is_command(topic),
+                "{topic}: the book's commands are its writes"
+            );
+            match key {
+                "one-item:account_id" => command && account.as_deref() == Some("ACC-1"),
+                "account:~control" => {
+                    let moves = topic == meridian_bor::partition_moves::MOVE_PARTITION;
+                    command && moves && account.is_none()
+                }
+                "none" => account.is_none(),
+                _ => false,
+            }
+        } else if topic.starts_with("platform.lake.") {
+            let write = meridian_lake::service::is_record_write(topic);
+            let splits = topic == meridian_lake::service::SPLIT_PARTITION;
+            let past_the_first = served_past_the_first(topic);
+            match key {
+                "several-items" => {
+                    let found = rows_owner(groups, request.name, topic, &zero, &one);
+                    if matches!(found, RowsOwner::WantsGroup | RowsOwner::Handler) {
+                        lines.push((found, request.name));
+                    }
+                    write && !splits && found != RowsOwner::Differs
+                }
+                "one-item:partition" => {
+                    let owner = |dataset: &str| {
+                        meridian_lake::service::owner_of_write(groups, topic, &split(dataset))
+                    };
+                    write && splits && owner(&one) == Some(1) && owner(&zero) == Some(0)
+                }
+                // The control partition's group's own: never handed on by
+                // the closure, and served by group 0 alone.
+                "partition:control" => !write && !past_the_first,
+                "none" => !write && past_the_first,
+                _ => false,
+            }
+        } else {
+            // No other store routes a request by its owner.
+            key == "none"
+        };
+        // Who answers: a group's writer where the owner is found, any
+        // member serving its reads for a routed read, any member otherwise.
+        let form = match (key, topic.contains(".query.")) {
+            ("none", _) => "any",
+            (_, true) => "r<n>",
+            (_, false) => "g<n>",
+        };
+        if key != "none" {
+            routed += 1;
+        }
+        if !fits || request.owner_form != form {
+            differ.push((request.name, topic, key, request.owner_form));
+        }
+    }
+    assert_eq!(
+        differ,
+        Vec::new(),
+        "routing keys the stores' closures do not give"
+    );
+    assert_eq!(routed, 62, "the requests routed by their owner");
+
+    // Pass 1's lines (G8): the table routes these by their rows, and the
+    // lake's closure does not.
+    let of = |found: RowsOwner| -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|(line, _)| *line == found)
+            .map(|(_, name)| *name)
+            .collect()
+    };
+    assert_eq!(
+        of(RowsOwner::WantsGroup),
+        [
+            "RecordBars",
+            "RecordCorporateActions",
+            "RecordFactors",
+            "RecordFilings",
+            "RecordHoldings",
+            "RecordHoldingsReports",
+            "RecordPrices",
+            "RecordQuotes",
+            "RecordRates",
+            "RecordRatingActions",
+            "RecordReportedFacts",
+            "RecordSeries",
+            "RecordStatistics",
+            "RecordTrades",
+        ],
+        "pass 1: a write answering a want is group 0's, which holds the wants"
+    );
+    assert_eq!(
+        of(RowsOwner::Handler),
+        ["RecordExecutionCosts"],
+        "pass 1: found by its handler, which records every row under analytics:execution_cost"
+    );
+}
+
+/// How a store holds a field its sidecar stamps with the sending instance
+/// (`from = instance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Refused where it is not the sender: the store's compare.
+    Compared,
+    /// Never read: the store takes the sender from the envelope.
+    SenderTaken,
+    /// Read as sent, compared with nothing.
+    Unchecked,
+}
+
+/// The files the citations below are in.
+const LAKE_SERVICE: &str = include_str!("../../lake/src/service.rs");
+const LAKE_QUERY: &str = include_str!("../../lake/src/query.rs");
+const CONFIG_SERVICE: &str = include_str!("../../config/src/service.rs");
+const CONFIG_CONNECTIVITY: &str = include_str!("../../config/src/connectivity.rs");
+const BOOK_ORDERS: &str = include_str!("../../bor/src/order_decide.rs");
+const LATENCY: &str = include_str!("../../dashboard/src/latency.rs");
+const ANALYTICS: &str = include_str!("../../analytics/src/service.rs");
+const EVENT_GROUPS: &str = include_str!("../../instrument/src/event_groups.rs");
+
+/// Each `from = instance` row, how its store holds it, and the line that
+/// shows it: (message, field, held, file, its name, the line).
+const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
+    (
+        "meridian.v1.CreatePlacementRequest",
+        "ems_instance_id",
+        Held::Unchecked,
+        BOOK_ORDERS,
+        "bor/src/order_decide.rs",
+        "let ems = if request.ems_instance_id.is_empty() { ctx.instance_id.clone() } else { \
+         request.ems_instance_id.clone() };",
+    ),
+    (
+        "meridian.v1.DatasetLiveness",
+        "instance",
+        Held::SenderTaken,
+        LAKE_SERVICE,
+        "lake/src/service.rs",
+        "// Whose it is, the lake's word, never the plugin's. alive.instance = instance.clone();",
+    ),
+    (
+        "meridian.v1.LatencySnapshot",
+        "instance_id",
+        Held::SenderTaken,
+        LATENCY,
+        "dashboard/src/latency.rs",
+        "Key { instance: publisher.to_string(), scope, },",
+    ),
+    (
+        "meridian.v1.LinkExternalAccountRequest",
+        "plugin_instance_id",
+        Held::Compared,
+        CONFIG_SERVICE,
+        "config/src/service.rs",
+        "if publisher(envelope) != request.plugin_instance_id {",
+    ),
+    (
+        "meridian.v1.MapVenueAccountRequest",
+        "ems_instance_id",
+        Held::SenderTaken,
+        CONFIG_SERVICE,
+        "config/src/service.rs",
+        "|cx, request: meridian_domain::v1::MapVenueAccountRequest, envelope| { \
+         let ems = publisher(envelope);",
+    ),
+    (
+        "meridian.v1.MissingInstrumentDetectedEvent",
+        "publisher_instance_id",
+        Held::Unchecked,
+        LAKE_SERVICE,
+        "lake/src/service.rs",
+        "MissingInstrumentDetectedEvent::decode(&envelope.payload[..]) { \
+         self.miss(&event.publisher_instance_id, now);",
+    ),
+    (
+        "meridian.v1.MissingVenueDetectedEvent",
+        "publisher_instance_id",
+        Held::Unchecked,
+        LAKE_SERVICE,
+        "lake/src/service.rs",
+        "MissingVenueDetectedEvent::decode(&envelope.payload[..]) { \
+         self.miss(&event.publisher_instance_id, now);",
+    ),
+    (
+        "meridian.v1.PriceBatchReply",
+        "pricing_instance_id",
+        Held::Unchecked,
+        ANALYTICS,
+        "analytics/src/service.rs",
+        "let answering = if reply.pricing_instance_id.is_empty() { sender } else { \
+         reply.pricing_instance_id.clone() };",
+    ),
+    (
+        "meridian.v1.QualityAssessment",
+        "assessed_by_instance",
+        Held::Unchecked,
+        LAKE_SERVICE,
+        "lake/src/service.rs",
+        "by_instance: if assessment.assessed_by_instance.is_empty() { instance.clone() } else { \
+         assessment.assessed_by_instance.clone() },",
+    ),
+    (
+        "meridian.v1.QueryLakeRequest",
+        "instance_id",
+        Held::Compared,
+        LAKE_QUERY,
+        "lake/src/query.rs",
+        "if !request.instance_id.is_empty() && request.instance_id != own {",
+    ),
+    (
+        "meridian.v1.ReportEventGroupRequest",
+        "publisher_instance_id",
+        Held::Unchecked,
+        EVENT_GROUPS,
+        "instrument/src/event_groups.rs",
+        "offer_bounds(store, member, bound, &request.publisher_instance_id, now_ns)?;",
+    ),
+    (
+        "meridian.v1.Source",
+        "instance",
+        Held::Compared,
+        LAKE_SERVICE,
+        "lake/src/service.rs",
+        "if source.instance != instance {",
+    ),
+    (
+        "meridian.v1.VenueCatalogueEvent",
+        "publisher_instance_id",
+        Held::SenderTaken,
+        CONFIG_CONNECTIVITY,
+        "config/src/connectivity.rs",
+        "catalogue.connectivity_instance_id = publisher;",
+    ),
+];
+
+/// Stamped checks (spec 6.2, unit (message, field, store that checks it);
+/// the CTO's A1): every `from = instance` row of the bus's tables is a row
+/// here, with the store's line that holds it, and every store compare of a
+/// payload field with its sender is a row of the tables. Each stamped field
+/// no store compares is a pass-1 line, named below.
+#[test]
+fn each_stamped_instance_field_is_held_by_its_store() {
+    let rows: BTreeSet<(&str, &str)> = STAMPED
+        .iter()
+        .filter(|row| row.from == "instance")
+        .map(|row| (row.message, row.field))
+        .collect();
+    let cited: BTreeSet<(&str, &str)> = STAMPED_HELD
+        .iter()
+        .map(|(message, field, ..)| (*message, *field))
+        .collect();
+    assert_eq!(
+        rows, cited,
+        "the stamped instance fields and the stores' citations"
+    );
+
+    for (message, field, _, file, name, line) in STAMPED_HELD {
+        assert!(
+            holds(file, line),
+            "{message}.{field}: {name} no longer holds {line:?}"
+        );
+    }
+
+    // Pass 1's lines: each stamped instance field no store compares with
+    // its sender. The store takes the sender itself for these, never reading
+    // the field:
+    let sender_taken = [
+        ("meridian.v1.DatasetLiveness", "instance"),
+        ("meridian.v1.LatencySnapshot", "instance_id"),
+        ("meridian.v1.MapVenueAccountRequest", "ems_instance_id"),
+        ("meridian.v1.VenueCatalogueEvent", "publisher_instance_id"),
+    ];
+    // and reads these as sent, with no compare:
+    let unchecked = [
+        ("meridian.v1.CreatePlacementRequest", "ems_instance_id"),
+        (
+            "meridian.v1.MissingInstrumentDetectedEvent",
+            "publisher_instance_id",
+        ),
+        (
+            "meridian.v1.MissingVenueDetectedEvent",
+            "publisher_instance_id",
+        ),
+        ("meridian.v1.PriceBatchReply", "pricing_instance_id"),
+        ("meridian.v1.QualityAssessment", "assessed_by_instance"),
+        (
+            "meridian.v1.ReportEventGroupRequest",
+            "publisher_instance_id",
+        ),
+    ];
+    let of = |held: Held| -> Vec<(&'static str, &'static str)> {
+        STAMPED_HELD
+            .iter()
+            .filter(|row| row.2 == held)
+            .map(|(message, field, ..)| (*message, *field))
+            .collect()
+    };
+    assert_eq!(
+        of(Held::SenderTaken),
+        sender_taken,
+        "pass 1: taken from the sender"
+    );
+    assert_eq!(
+        of(Held::Unchecked),
+        unchecked,
+        "pass 1: compared with nothing"
+    );
+
+    // Every store compare of a payload field with the sending instance:
+    // the three cited above, and one outside the stamped table -- the
+    // lake's take of a shard, a sidecar's own request that no plugin
+    // writes, so no field of it is stamped over a plugin's value.
+    let compared = of(Held::Compared);
+    assert_eq!(
+        compared,
+        [
+            (
+                "meridian.v1.LinkExternalAccountRequest",
+                "plugin_instance_id"
+            ),
+            ("meridian.v1.QueryLakeRequest", "instance_id"),
+            ("meridian.v1.Source", "instance"),
+        ],
+        "the stores' compares of a stamped field"
+    );
+    assert!(holds(
+        LAKE_SERVICE,
+        "if request.instance.is_empty() || request.instance != meta.publisher_instance_id {"
+    ));
+    assert!(
+        !STAMPED
+            .iter()
+            .any(|row| row.message == "meridian.v1.TakeShardRequest"),
+        "a take of a shard is the sidecar's own request"
+    );
+}

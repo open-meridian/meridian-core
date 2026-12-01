@@ -29,7 +29,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::instruments::{ask, bus_refused, integer, object, only, stamp_said, text, Problems};
-use super::{Area, Caller, Spec};
+use super::{Caller, Spec};
 use crate::admin::resilience as page;
 use crate::web::App;
 use meridian_domain::v1::{
@@ -79,17 +79,14 @@ const fn spec(
     name: &'static str,
     title: &'static str,
     description: &'static str,
-    reads: bool,
     input_schema: fn() -> Value,
 ) -> Spec {
     Spec {
         name,
         title,
         description,
-        reads,
         open_world: false,
         input_schema,
-        area: Area::Resilience,
     }
 }
 
@@ -106,7 +103,6 @@ its value, nodes or zones to add, a standby) and its cost; a class or tier is me
 tests that configuration; and never blind per live data type (a second source, standby pods, age \
 and source shown). It changes nothing: a change it names is made by meridian upgrade-deployment \
 --set, or at Plugins and Data sources. Answers `unchanged`.",
-        true,
         nothing_schema,
     ),
     spec(
@@ -119,7 +115,6 @@ the lake and the book with its writer and epoch, and a page of the history, newe
 takeover of a writer, integrity finding and switch of a default read's source (cursor: \
 next_cursor from the page before), the book's own among them, and each plugin shard's take with \
 its epoch. Answers `unchanged`.",
-        true,
         history_schema,
     ),
     spec(
@@ -133,7 +128,6 @@ staying with its writer group. Nothing is copied and it cannot abort; writes to 
 for that one commit. Refused naming partition for the control partition, a book partition, a \
 range the lake has not open and a range of one hash value. Answers the split as recorded: the \
 parent, its children, N, who split it, why and when.",
-        false,
         split_schema,
     ),
     spec(
@@ -152,7 +146,6 @@ cause: lag, timeout or digest. Refused naming partition for the control partitio
 it is under way; naming target_group for the group that owns it and one the deployment does \
 not have. Answers the group it moves from and when it began; the Resilience history holds its \
 record, PartitionMoved or PartitionMoveAborted.",
-        false,
         move_partition_schema,
     ),
     spec(
@@ -166,7 +159,6 @@ Refused naming target_partition for its own partition and one the book does not 
 account_id for one the book does not hold, and while a move of it elsewhere is under way. \
 Answers the move as recorded: the account, the partitions, the closing and opening sequences, \
 who moved it, why and when.",
-        false,
         move_account_schema,
     ),
 ];
@@ -564,6 +556,7 @@ pub const PARITY: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::Area;
 
     fn names_tools(by: &str) -> bool {
         let tools: Vec<&str> = SPECS.iter().map(|spec| spec.name).collect();
@@ -602,12 +595,17 @@ mod tests {
             assert!(PARITY
                 .iter()
                 .any(|(_, by)| by.split(' ').any(|w| w == spec.name)));
-            assert_eq!(spec.area, Area::Resilience, "{}", spec.name);
+            assert_eq!(spec.area(), Area::Resilience, "{}", spec.name);
             // Each a read but the split and the two moves (step 3d), each
             // preparable.
-            assert_eq!(spec.reads, spec.name.starts_with("read_"), "{}", spec.name);
             assert_eq!(
-                !spec.reads,
+                spec.reads(),
+                spec.name.starts_with("read_"),
+                "{}",
+                spec.name
+            );
+            assert_eq!(
+                !spec.reads(),
                 crate::prepared::CORE_PREPARABLE
                     .contains(&format!("dashboard__{}", spec.name).as_str()),
                 "{}",

@@ -57,60 +57,9 @@ pub const KEPT_AFTER_SETTLING_NS: i64 = 90 * 24 * 3_600 * 1_000_000_000;
 const DAY_NS: i64 = 24 * 3_600 * 1_000_000_000;
 
 /// Core's acts that can be prepared (the plan's Q13; from contract v22 the
-/// order path's two, Q44), by their names on the surface.
-pub const CORE_PREPARABLE: [&str; 38] = [
-    "dashboard__set_plugin_settings",
-    "dashboard__allow_archive",
-    "dashboard__withdraw_archive",
-    "dashboard__set_hold",
-    "dashboard__launch_plugin",
-    "dashboard__stop_plugin",
-    "dashboard__set_dataset_licence",
-    "dashboard__set_dataset_entitlement",
-    "dashboard__set_source_priority",
-    "dashboard__complete_instruments",
-    "dashboard__accept_offered_values",
-    "dashboard__merge_instruments",
-    "dashboard__ask_platform_for_instrument",
-    "dashboard__set_account_attribute",
-    "dashboard__set_trading_instruction",
-    // Contract v24 (W6.20, W11.36, W3.28).
-    "dashboard__set_local_record_orders",
-    "dashboard__set_reports_usage",
-    // Contract v24 (W3.26, W6.3, W6.26; approved 2026-10-15).
-    "dashboard__apply_migration",
-    "dashboard__close_account",
-    // Contract v25 (W8.15, W6.20, W6.26).
-    "dashboard__retire_plugin_version",
-    "dashboard__set_licensed_schemes",
-    // Contract v25 (W8.10 to W8.12, W5.19, W6.26).
-    "dashboard__install_plugin",
-    "dashboard__update_plugin",
-    "dashboard__acknowledge_pull",
-    "dashboard__set_reports_plugin_usage",
-    // Contract v26 (W11.38): preparable by an agent, made by a person.
-    "dashboard__set_agent_orders_demo_only",
-    // Contract v26 (W6.35).
-    "dashboard__set_deployment_time_zone",
-    // Contract v26 (W12.6).
-    "dashboard__set_model_routing",
-    // Contract v27 (W6.36).
-    "dashboard__set_fx_pivot_currencies",
-    // Contract v28 (W6.37, W6.38, W3.31).
-    "dashboard__set_series_request_rule",
-    "dashboard__set_stale_reference_actions_permitted",
-    "dashboard__request_series_records",
-    // Contract v27's wire, built in v28 (W8.18, W8.19): a starter pack's
-    // install, Update all and Remove pack, as a plugin's install.
-    "dashboard__install_pack",
-    "dashboard__update_pack",
-    "dashboard__remove_pack",
-    // Contract v30 (W6.39; step 3d): the Resilience page's acts, each
-    // preparable.
-    "dashboard__split_partition",
-    "dashboard__move_partition",
-    "dashboard__move_account",
-];
+/// order path's two, Q44), by their names on the surface, in name order: the
+/// contract's tools table's.
+pub use crate::mcp::core_tools::CORE_PREPARABLE;
 
 /// v20's own tools, never prepared and never levelled but for the three on
 /// a prepared change.
@@ -531,7 +480,7 @@ impl Prepared {
         let access = access_of(records, subject);
         match act {
             Act::Core(spec) => {
-                spec.area.open_to(&access)
+                spec.area().open_to(&access)
                     && match instance_named(kept) {
                         Some(instance) => {
                             crate::mcp::plugin_area::gate_holds(spec, &access, &instance)

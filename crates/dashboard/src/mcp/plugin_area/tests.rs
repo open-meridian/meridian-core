@@ -180,9 +180,9 @@ fn the_pack_tools_read_and_act_at_the_deployment_admins_level() {
         ("remove_pack", false),
     ] {
         let spec = SPECS.iter().find(|spec| spec.name == name).expect(name);
-        assert_eq!(spec.reads, reads, "{name}");
+        assert_eq!(spec.reads(), reads, "{name}");
         assert_eq!(
-            spec.area,
+            spec.area(),
             super::Area::Plugins(Gate::DeploymentAdmin),
             "{name}"
         );
@@ -218,7 +218,7 @@ fn retiring_a_version_takes_a_note_is_preparable_and_may_not_by_default() {
         .iter()
         .find(|spec| spec.name == "retire_plugin_version")
         .expect("retire_plugin_version");
-    assert!(!spec.reads);
+    assert!(!spec.reads());
     let schema = (spec.input_schema)();
     let required: Vec<&str> = schema["required"]
         .as_array()
@@ -248,8 +248,8 @@ fn the_registries_tools_read_at_the_deployment_admins_level_and_act_at_may_not()
         ("set_reports_plugin_usage", false, Gate::DeploymentAdmin),
     ] {
         let spec = SPECS.iter().find(|spec| spec.name == name).expect(name);
-        assert_eq!(spec.reads, reads, "{name}");
-        assert_eq!(spec.area, super::Area::Plugins(gate), "{name}");
+        assert_eq!(spec.reads(), reads, "{name}");
+        assert_eq!(spec.area(), super::Area::Plugins(gate), "{name}");
         if !reads {
             let schema = (spec.input_schema)();
             assert!(
