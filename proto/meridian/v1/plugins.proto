@@ -1478,6 +1478,16 @@ enum PackMemberState {
   PACK_MEMBER_STATE_UNAVAILABLE = 6;
   // Its floor not met, or a registry this deployment does not take.
   PACK_MEMBER_STATE_NOT_PERMITTED = 7;
+  // Being moved to its latest by a pack update.
+  PACK_MEMBER_STATE_UPDATING = 8;
+}
+
+// Where a single plugin install stands.
+enum PluginInstallState {
+  PLUGIN_INSTALL_STATE_UNSPECIFIED = 0;
+  PLUGIN_INSTALL_STATE_INSTALLING = 1;
+  PLUGIN_INSTALL_STATE_INSTALLED = 2;
+  PLUGIN_INSTALL_STATE_FAILED = 3;
 }
 
 // W8.19: update every launched member to its own latest.

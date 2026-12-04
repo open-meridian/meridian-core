@@ -715,6 +715,10 @@ message RecordLivenessRequest {
 message RecordLivenessReply {
   // The items kept, each the latest for its dataset and venue.
   uint32 kept = 1;
+  // The sequence reached once the write committed.
+  Watermark watermark = 2;
+  // True: the write was a repeat, so nothing was recorded.
+  bool already_recorded = 3;
 }
 
 // A dataset's liveness, on its subject: conflated per dataset and venue.
@@ -918,6 +922,10 @@ message RecordObservationsReply {
 
   // The dataset's sequence once the batch committed.
   Watermark watermark = 4;
+
+  // True: the batch was a repeat, so nothing was recorded; watermark is the
+  // sequence the dataset had reached.
+  bool already_recorded = 5;
 }
 
 // A price the lake recorded, on its dataset's subject: one row, with its
@@ -986,6 +994,9 @@ message Unanswered {
   string field = 3;
 
   UnansweredReason reason = 4;
+
+  // True: the asker may register a want for it. Set on a first page only.
+  bool askable = 5;
 }
 
 // Why a part of a read was not answered.
@@ -1341,7 +1352,51 @@ message RenewedWant {
 
 // Contract v28, amended 2026-10-30: RenewWants's answer, sent once each want
 // is held.
-message RenewWantsReply {}
+message RenewWantsReply {
+  // One per want asked, in the request's order.
+  repeated WantResult results = 1;
+  // The sequence it was answered at.
+  Watermark watermark = 2;
+}
+
+// Where a want asked for stands.
+enum WantState {
+  WANT_STATE_UNSPECIFIED = 0;
+  // Open.
+  WANT_STATE_OPEN = 1;
+  // No dataset this asker may read is kept current for it.
+  WANT_STATE_NOT_SERVED = 2;
+  // Declined by the dataset's source.
+  WANT_STATE_DECLINED = 3;
+}
+
+// One want's result, in the order the wants were asked.
+message WantResult {
+  string want_id = 1;
+  string dataset = 2;
+  WantState state = 3;
+}
+
+// RegisterWants's answer.
+message RegisterWantsReply {
+  // One per want asked, in the request's order.
+  repeated WantResult results = 1;
+  // The sequence it was answered at.
+  Watermark watermark = 2;
+}
+
+// Removes the sender from each want named. A want with no asker left is
+// withdrawn.
+message CancelWantsRequest {
+  // 1 to 500.
+  repeated string want_ids = 1;
+}
+
+// CancelWants's answer.
+message CancelWantsReply {
+  // The sequence it was answered at.
+  Watermark watermark = 1;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // W10.1, W10.2, W10.9 — entitlements, priority and the datasets
@@ -2426,6 +2481,10 @@ message RecordQualityAssessmentsRequest {
 message RecordQualityAssessmentsReply {
   // Each its own record. 0: none recorded.
   uint32 recorded = 1;
+  // The sequence reached once the write committed.
+  Watermark watermark = 2;
+  // True: the write was a repeat, so nothing was recorded.
+  bool already_recorded = 3;
 }
 
 enum QualityState {
@@ -2846,6 +2905,9 @@ enum GapCause {
   // Rows the lake's write-ahead stream dropped at its bound before the lake
   // committed them: a writer gone longer than the bound.
   GAP_CAUSE_WRITE_AHEAD_BOUND = 1;
+  // Rows the lake acknowledged after a restore's target, which the restore
+  // did not bring back.
+  GAP_CAUSE_RESTORE = 2;
 }
 
 // Where a gap's recovery stands (contract v30; approved 2026-11-09). Never

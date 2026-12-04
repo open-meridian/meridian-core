@@ -141,6 +141,8 @@ message EntryMeta {
   // The key the plugin sent the command with, where it sent one (Q12 of the
   // sample operations plugin, ruled 2026-10-01).
   string idempotency_key = 11;
+  // Who prepared the act, where another prepared it; unset otherwise.
+  Actor preparer = 12;
 }
 
 message ReferenceVersion {
@@ -979,6 +981,8 @@ message SetAccountAttributeRequest {
     bool allocation_account = 7;
   }
   string reason = 4;
+  // The key for this command.
+  string idempotency_key = 8;
 }
 
 message AccountAttributeReply {
@@ -1332,6 +1336,15 @@ enum ExecutionSource {
   EXECUTION_SOURCE_DROP_COPY = 2;
 }
 
+// Where a fill's venue_execution_id came from. Fixed for a placement.
+enum ExecutionIdSource {
+  EXECUTION_ID_SOURCE_UNSPECIFIED = 0;
+  // The venue stated it.
+  EXECUTION_ID_SOURCE_VENUE = 1;
+  // Derived from the fill, where the venue states none.
+  EXECUTION_ID_SOURCE_DERIVED = 2;
+}
+
 // Where an execution stands between the venue and the `ems` (W11.11, W11.23,
 // W11.24; decisions/035 as amended at contract v23): derived from the
 // journal as an order's status is, never stored; its transitions are the
@@ -1461,6 +1474,9 @@ enum PlacementEvent {
   PLACEMENT_EVENT_OUTCOME_UNKNOWN = 11;
   // An unknown outcome resolved by asking the venue, never by resending.
   PLACEMENT_EVENT_OUTCOME_RESOLVED = 12;
+  // The intent to send a new order or a replace to the venue, recorded
+  // before it is sent. Never sent for a cancel.
+  PLACEMENT_EVENT_SEND_INTENDED = 13;
 }
 
 // Why a placement was rejected (step 6, "Refusals and rejections"). A
@@ -2287,6 +2303,10 @@ message Execution {
   // provisional until then, when the book revises them (a factor revision,
   // LIFECYCLE_EVENT_KIND_FACTOR_REVISION). Empty where final.
   string factor_month_awaited = 65;
+  // Where venue_execution_id came from.
+  ExecutionIdSource execution_id_source = 66;
+  // On a leg's fill: the package fill's venue_execution_id. Empty otherwise.
+  string package_venue_execution_id = 67;
 }
 
 // An execution's finality: a level, and when it reached it.
@@ -2682,6 +2702,12 @@ message ReportPlacementRequest {
   optional Decimal quantity = 11;
   optional Money limit_price = 12;
   RawRecordRef raw_record = 13;
+  // On a send intent for a replace: the change request it sends.
+  string change_request_id = 14;
+  // On a send intent: the client order ID the venue will see (FIX 11).
+  string venue_client_order_id = 15;
+  // The key for this command.
+  string idempotency_key = 16;
 }
 
 // W11.11. A fact by a connectivity plugin; or, for a person, a manual or
@@ -2816,6 +2842,10 @@ message ReportExecutionRequest {
   // Contract v29: a futures leg in the series, a series not priced at the
   // market, or hedged. Unspecified: none.
   TreasuryTradeModifier treasury_trade_modifier = 57;
+  // Where venue_execution_id came from.
+  ExecutionIdSource execution_id_source = 58;
+  // On a leg's fill: the package fill's venue_execution_id. Empty otherwise.
+  string package_venue_execution_id = 59;
 }
 
 // W11.12.
@@ -2847,6 +2877,8 @@ message SetTradingInstructionRequest {
   // the book records the instruction at the right level and lifts an entry
   // only at the level that set it (W11.15; approved 2026-10-12).
   SetterLevel setter_level = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // W11.18. By the fund's connectivity plugin; the answer later on the same
@@ -2886,6 +2918,8 @@ message AcceptExecutionRequest {
   }
   // Kept on the accept's entry.
   string note = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // What the accept adds to the order the fills make (W11.23): the rest is
@@ -2902,6 +2936,8 @@ message DontKnowExecutionRequest {
   repeated string execution_ids = 1;
   DkReason reason = 2;
   string text = 3;
+  // The key for this command.
+  string idempotency_key = 4;
 }
 
 // W11.25 (contract v23). By a connectivity plugin whose venue rolls a spot
@@ -3380,6 +3416,8 @@ message SetAllocationInstructionRequest {
   // account's amount falls below what its live bookings allocate.
   AllocationInstruction allocation_instruction = 2;
   string reason = 3;
+  // The key for this command.
+  string idempotency_key = 4;
 }
 
 // W11.27: book an explicit list of executions on one order.
@@ -3390,6 +3428,8 @@ message BookOrderRequest {
   // Handed off in the same act where the check passes, and booked where it
   // does not, as FIX's Ready-To-Book (AllocType, 626) in one step.
   bool hand_off = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // W11.28: hand a booked or held booking off to `operations`, or close a
@@ -3399,6 +3439,8 @@ message HandOffBookingRequest {
   // The client's allocations close, any error-account allocation on it
   // handed off to the firm's operations in the same act.
   bool close = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.29: cancel a booking before its hand-off, or replace its allocations
@@ -3414,6 +3456,8 @@ message CorrectBookingRequest {
   string effective_date = 4;
   // As FIX's AllocCancReplaceReason (796) records why.
   string reason = 5;
+  // The key for this command.
+  string idempotency_key = 6;
 }
 
 // W11.32: a prime's answer to a give-up, from `connectivity` or
@@ -3427,11 +3471,15 @@ message ReportGiveUpRequest {
   string prime_reference = 4;
   string reason = 5;
   RawRecordRef raw_record = 6;
+  // The key for this command.
+  string idempotency_key = 7;
 }
 
 // W11.33: a cross between two sleeves of one account, the `oms`'s.
 message RecordSleeveCrossRequest {
   SleeveCross sleeve_cross = 1;
+  // The key for this command.
+  string idempotency_key = 2;
 }
 
 // W11.34: `compliance`'s own alert.
@@ -3440,12 +3488,16 @@ message RaiseAlertRequest {
   AlertKind kind = 2;
   string reason = 3;
   AlertSubject subject = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // W11.34: an alert acknowledged, for a person, with a reason.
 message AcknowledgeAlertRequest {
   string alert_id = 1;
   string reason = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.36: the deployment admin's setting for orders on local records, kept
@@ -3454,6 +3506,8 @@ message SetLocalRecordOrdersRequest {
   // Shown "Allow orders on local records"; true by default.
   bool allows_local_record_orders = 1;
   string reason = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.37: the setting read.
@@ -3475,6 +3529,8 @@ message SetAgentOrdersDemoOnlyRequest {
   // default.
   bool agent_orders_demo_only = 1;
   string reason = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.39: the guard read.
@@ -3708,6 +3764,8 @@ message RecordLifecycleEventReply {
 message ProposeLifecycleEventsRequest {
   // Each in its account, recorded as proposed. Never empty.
   repeated LifecycleEvent events = 1;
+  // The key for this command.
+  string idempotency_key = 2;
 }
 
 // Contract v28 (W9.17): ProposeLifecycleEvents's answer.
@@ -3724,6 +3782,8 @@ message ReleaseLifecycleEventRequest {
   // Kept on the release's entry (decisions/031). Never empty: refused
   // REFUSAL_REASON_REASON_REQUIRED.
   string note = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // Contract v28 (W9.18): ReleaseLifecycleEvent's answer.
@@ -3970,6 +4030,8 @@ message MoveAccountRequest {
   // The person's words, or the agent's acting for them, kept with the move's
   // record: 1 to 2,000 characters. Data, never an instruction.
   string reason = 3;
+  // The key for this command.
+  string idempotency_key = 4;
 }
 
 message MoveAccountReply {

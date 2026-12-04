@@ -701,6 +701,53 @@ message SetDatasetEntitlementRequest {
   string note = 5;
 }
 
+// A deployment admin approves a host a plugin instance may reach, or
+// withdraws it. Answered by the approval as recorded.
+message SetEgressApprovalRequest {
+  string instance_id = 1;
+  string host = 2;
+  // The ports approved on that host; empty withdraws the host.
+  repeated uint32 ports = 3;
+  // Why, kept with the change's record. Through /mcp every change carries
+  // one.
+  string note = 4;
+  // Set when the approval is for a host read from a setting: the setting's
+  // name.
+  string from_setting = 5;
+}
+
+// An instance's approval of one host, as the conductor keeps it. Each change
+// is its own record.
+message EgressApproval {
+  string instance_id = 1;
+  string host = 2;
+  repeated uint32 ports = 3;
+  // Who set it and when, the deployment-local subject the dashboard
+  // stamped; the delegation and client a person acted through, empty in a
+  // browser; and why.
+  string updated_by = 4;
+  int64 updated_at_ns = 5;
+  string acting_through_delegation = 6;
+  string client_name = 7;
+  string note = 8;
+  // The prepared change it was made from, where a person made it from one.
+  string prepared_call_id = 9;
+  // As on the request.
+  string from_setting = 10;
+}
+
+// Reads one instance's approvals. instance_id is required.
+message ListEgressApprovalsRequest {
+  string instance_id = 1;
+}
+
+// One instance's approvals changed: all of them, whole.
+message EgressApprovalsChangedEvent {
+  string instance_id = 1;
+  repeated EgressApproval approvals = 2;
+  int64 changed_at_ns = 3;
+}
+
 // The deployment's data configuration changed: every launched dataset with
 // its catalogue entry, every licence and every entitlement, whole. The lake
 // answers and keeps by it; each sidecar keeps its own plugin's entitlements
@@ -1199,6 +1246,8 @@ enum TakeoverReason {
   // The lease was free: released by its holder's planned stop, or never
   // held (approved 2026-11-16). A plugin shard's take (ShardTookOver).
   TAKEOVER_REASON_RELEASED = 5;
+  // Taken again after a restore.
+  TAKEOVER_REASON_RESTORE = 6;
 }
 
 // A pod took a plugin instance's shard (W8.3; step 3d, checkpoint 5, item
@@ -1295,6 +1344,30 @@ enum IntegrityCheck {
   INTEGRITY_CHECK_JOURNAL_CHAIN = 3;
   // Two members' digests of a partition differ at one sequence.
   INTEGRITY_CHECK_MEMBER_DIGEST = 4;
+  // A row's digest is missing.
+  INTEGRITY_CHECK_ROW_DIGEST_PRESENT = 5;
+  // A key's sender is not the sender recorded with it.
+  INTEGRITY_CHECK_KEY_SENDER = 6;
+  // A clearing line does not balance.
+  INTEGRITY_CHECK_CONSERVATION = 7;
+  // A record after its database's stop point.
+  INTEGRITY_CHECK_STOP_POINT = 8;
+  // A gap in a lake sequence.
+  INTEGRITY_CHECK_SEQUENCE = 9;
+}
+
+// Where a restore stands.
+enum RestoreState {
+  RESTORE_STATE_UNSPECIFIED = 0;
+  RESTORE_STATE_STOPPING = 1;
+  RESTORE_STATE_RESTORING = 2;
+  RESTORE_STATE_RECONCILING = 3;
+  RESTORE_STATE_CHECKING = 4;
+  // Checked; waiting for a deployment admin to resume.
+  RESTORE_STATE_AWAITING_RESUME = 5;
+  RESTORE_STATE_CHECKS_FAILED = 6;
+  RESTORE_STATE_RESUMED = 7;
+  RESTORE_STATE_FAILED = 8;
 }
 
 // The dashboard reads every member's health (W6.40; contract v30, stage M;
