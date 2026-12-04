@@ -310,8 +310,12 @@ pub fn from_json(declared: &Declared) -> Result<PluginDeclaration, String> {
         // a v30 plugin registers as its upload says. The launcher still runs
         // one pod (3d builds the shards).
         most_shards: declared.most_shards,
-        // Not read from an upload yet.
+        // INTERIM(v32): an upload's agent is not read, so its version is kept
+        // and registers with none, until v32 item 19 builds the agent token.
         agent: None,
+        // INTERIM(v32): an upload's egress_hosts are not read, so its version
+        // is kept and registers with none, until v32 item 18 builds the
+        // egress fence.
         egress_hosts: Vec::new(),
     })
 }

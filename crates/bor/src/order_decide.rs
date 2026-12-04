@@ -2814,7 +2814,8 @@ pub fn report_placement(
     request: &ReportPlacementRequest,
 ) -> Result<Made> {
     let event = PlacementEvent::try_from(request.event).unwrap_or(PlacementEvent::Unspecified);
-    // A send intent is not recorded yet: it is refused, as before it was named.
+    // INTERIM(v32): a send intent is refused, as before it was named, until
+    // v32 item 10 records send intents and their refusals.
     if matches!(
         event,
         PlacementEvent::Unspecified | PlacementEvent::SendIntended
