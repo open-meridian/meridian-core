@@ -277,6 +277,8 @@ pub(crate) fn stamp_of(claims: &CallerClaims, with_prepared: bool) -> Stamp {
         on_behalf_of_instance_id: String::new(),
         // Named by the bus's session as the read is asked (contract v30).
         read_after: None,
+        // Contract v31's further envelope fields: none stamped yet.
+        ..Stamp::default()
     }
 }
 
@@ -1582,6 +1584,7 @@ fn refused_with(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds,
+                facts: None,
             }
             .encode_to_vec(),
         ),
@@ -1647,6 +1650,20 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     words.to_string(),
                     RefusalReason::ShardFenced,
                     Vec::new(),
+                )
+            }
+            // A reason whose every refusal carries the retry-after the
+            // contract's refusals table fixes for it
+            // ([`crate::refusals::retry_after_seconds`]): that figure, with
+            // the status the table gives the reason. Never a figure the
+            // component's refusal carried.
+            Some((reason, words)) if crate::refusals::retry_after_seconds(reason).is_some() => {
+                refused_with(
+                    crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
+                    words.to_string(),
+                    reason,
+                    meridian_bus::refusal_fields(&detail),
+                    crate::refusals::retry_after_seconds(reason).expect("matched above"),
                 )
             }
             // Every other refusal of a component's: the status the

@@ -433,6 +433,7 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
         reason: draft.reason,
         break_ids: draft.break_ids,
         idempotency_key: draft.idempotency_key.clone(),
+        preparer: None,
     };
     let mut entry = Entry {
         previous_digest: Vec::new(),

@@ -236,6 +236,7 @@ pub fn listing(value: &Value, at: &str) -> Result<PluginListing, String> {
         replaced_by: Some(text(value, "replaced_by"))
             .filter(|successor| is_listing(successor))
             .unwrap_or_default(),
+        install_jobs: Vec::new(),
     })
 }
 

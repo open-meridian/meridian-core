@@ -16,10 +16,24 @@
       ]
     },
     {
+      "reason": "REFUSAL_REASON_ACTOR_MISMATCH",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
       "reason": "REFUSAL_REASON_ACTOR_REQUIRED",
       "retry_after": null,
       "status": [
         "ABORTED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_AGENTS_MAY_NOT",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
       ]
     },
     {
@@ -44,10 +58,24 @@
       ]
     },
     {
+      "reason": "REFUSAL_REASON_ASSERTION_REFUSED",
+      "retry_after": null,
+      "status": [
+        "UNAUTHENTICATED"
+      ]
+    },
+    {
       "reason": "REFUSAL_REASON_BEFORE_OPENING_BALANCE",
       "retry_after": null,
       "status": [
         "ABORTED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_BEFORE_RETENTION",
+      "retry_after": null,
+      "status": [
+        "OUT_OF_RANGE"
       ]
     },
     {
@@ -93,10 +121,52 @@
       ]
     },
     {
+      "reason": "REFUSAL_REASON_CORE_ONLY_FIELD",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_DATABASE_UNAVAILABLE",
+      "retry_after": 1,
+      "status": [
+        "UNAVAILABLE"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_DEADLINE_PASSED",
+      "retry_after": null,
+      "status": [
+        "UNAVAILABLE"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_DELEGATION_REQUIRED",
+      "retry_after": null,
+      "status": [
+        "FAILED_PRECONDITION"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_ENTRY_UNBALANCED",
+      "retry_after": null,
+      "status": [
+        "FAILED_PRECONDITION"
+      ]
+    },
+    {
       "reason": "REFUSAL_REASON_EXECUTIONS_DIFFER",
       "retry_after": null,
       "status": [
         "ABORTED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_EXECUTION_ID_SOURCE_CHANGED",
+      "retry_after": null,
+      "status": [
+        "FAILED_PRECONDITION"
       ]
     },
     {
@@ -142,6 +212,13 @@
       ]
     },
     {
+      "reason": "REFUSAL_REASON_KEPT_STATE_CHANGED",
+      "retry_after": null,
+      "status": [
+        "ABORTED"
+      ]
+    },
+    {
       "reason": "REFUSAL_REASON_LATER_ENTRIES_STAND",
       "retry_after": null,
       "status": [
@@ -163,6 +240,27 @@
       ]
     },
     {
+      "reason": "REFUSAL_REASON_MAKER_IS_CHECKER",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_NOT_ENOUGH_STANDBYS",
+      "retry_after": 1,
+      "status": [
+        "UNAVAILABLE"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_NOT_THE_OWNER",
+      "retry_after": 1,
+      "status": [
+        "UNAVAILABLE"
+      ]
+    },
+    {
       "reason": "REFUSAL_REASON_NO_OPENING_BALANCE",
       "retry_after": null,
       "status": [
@@ -178,6 +276,27 @@
     },
     {
       "reason": "REFUSAL_REASON_ORDER_STATE",
+      "retry_after": null,
+      "status": [
+        "ABORTED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_OUTCOME_NOT_KNOWN",
+      "retry_after": null,
+      "status": [
+        "UNKNOWN"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_OUTSIDE_THE_ACT",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_OUT_OF_SEQUENCE",
       "retry_after": null,
       "status": [
         "ABORTED"
@@ -226,7 +345,56 @@
       ]
     },
     {
+      "reason": "REFUSAL_REASON_RESTORE_NOT_CHECKED",
+      "retry_after": null,
+      "status": [
+        "FAILED_PRECONDITION"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_SCOPE_NOT_PROVEN",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_SECOND_PAIR_REQUIRED",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_SENDER_MISMATCH",
+      "retry_after": null,
+      "status": [
+        "PERMISSION_DENIED"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_SEND_UNRESOLVED",
+      "retry_after": null,
+      "status": [
+        "FAILED_PRECONDITION"
+      ]
+    },
+    {
       "reason": "REFUSAL_REASON_SHARD_FENCED",
+      "retry_after": null,
+      "status": [
+        "FAILED_PRECONDITION"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_TOO_WIDE",
+      "retry_after": null,
+      "status": [
+        "INVALID_ARGUMENT"
+      ]
+    },
+    {
+      "reason": "REFUSAL_REASON_TRADING_INSTRUCTION",
       "retry_after": null,
       "status": [
         "FAILED_PRECONDITION"

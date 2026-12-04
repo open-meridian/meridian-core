@@ -4,6 +4,7 @@ v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e im
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the platform runs read meridian-platform's main, as design's gates read their siblings; pinned to a platform commit with the bundle
 v31b	tools/pins-allowlist.txt	the shared suggestion-licence action is read at core's main in every public repository's copy (licence.yaml, the same everywhere); pinned to a core SHA in all of them in one sweep
+v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until
 v32	crates/bor/src/postgres.rs	asked before every read naming an account only because
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
@@ -36,6 +37,8 @@ v32	crates/dashboard/src/component_health.rs
 v32	crates/dashboard/src/component_health.rs	
 v32	crates/dashboard/src/component_health.rs	
 v32	crates/dashboard/src/component_health.rs	both notices go when v32 takes the stream off the lake's write path.
+v32	crates/domain/src/declaration.rs	an upload's agent is not read, so its version is kept
+v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one

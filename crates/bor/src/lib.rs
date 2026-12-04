@@ -84,6 +84,8 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]
+mod system_account_senders_tests;
+#[cfg(test)]
 mod tests;
 
 /// The test binary's allocator counts what it holds, for the replay

@@ -8628,6 +8628,9 @@ pub struct EntryMeta {
     /// sample operations plugin, ruled 2026-10-01).
     #[prost(string, tag = "11")]
     pub idempotency_key: ::prost::alloc::string::String,
+    /// Who prepared the act, where another prepared it; unset otherwise.
+    #[prost(message, optional, tag = "12")]
+    pub preparer: ::core::option::Option<Actor>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReferenceVersion {
@@ -9638,6 +9641,9 @@ pub struct SetAccountAttributeRequest {
     pub account_id: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "8")]
+    pub idempotency_key: ::prost::alloc::string::String,
     #[prost(oneof = "set_account_attribute_request::Attribute", tags = "2, 3, 5, 6, 7")]
     pub attribute: ::core::option::Option<set_account_attribute_request::Attribute>,
 }
@@ -10564,6 +10570,12 @@ pub struct Execution {
     /// LIFECYCLE_EVENT_KIND_FACTOR_REVISION). Empty where final.
     #[prost(string, tag = "65")]
     pub factor_month_awaited: ::prost::alloc::string::String,
+    /// Where venue_execution_id came from.
+    #[prost(enumeration = "ExecutionIdSource", tag = "66")]
+    pub execution_id_source: i32,
+    /// On a leg's fill: the package fill's venue_execution_id. Empty otherwise.
+    #[prost(string, tag = "67")]
+    pub package_venue_execution_id: ::prost::alloc::string::String,
 }
 /// An execution's finality: a level, and when it reached it.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -11142,6 +11154,15 @@ pub struct ReportPlacementRequest {
     pub limit_price: ::core::option::Option<Money>,
     #[prost(message, optional, tag = "13")]
     pub raw_record: ::core::option::Option<::meridian_pb::v1::RawRecordRef>,
+    /// On a send intent for a replace: the change request it sends.
+    #[prost(string, tag = "14")]
+    pub change_request_id: ::prost::alloc::string::String,
+    /// On a send intent: the client order ID the venue will see (FIX 11).
+    #[prost(string, tag = "15")]
+    pub venue_client_order_id: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "16")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.11. A fact by a connectivity plugin; or, for a person, a manual or
 /// done-away execution by the `ems` or the `oms`. A fill with no settlement
@@ -11327,6 +11348,12 @@ pub struct ReportExecutionRequest {
     /// market, or hedged. Unspecified: none.
     #[prost(enumeration = "TreasuryTradeModifier", tag = "57")]
     pub treasury_trade_modifier: i32,
+    /// Where venue_execution_id came from.
+    #[prost(enumeration = "ExecutionIdSource", tag = "58")]
+    pub execution_id_source: i32,
+    /// On a leg's fill: the package fill's venue_execution_id. Empty otherwise.
+    #[prost(string, tag = "59")]
+    pub package_venue_execution_id: ::prost::alloc::string::String,
 }
 /// W11.12.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -11372,6 +11399,9 @@ pub struct SetTradingInstructionRequest {
     /// only at the level that set it (W11.15; approved 2026-10-12).
     #[prost(enumeration = "SetterLevel", tag = "4")]
     pub setter_level: i32,
+    /// The key for this command.
+    #[prost(string, tag = "5")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.18. By the fund's connectivity plugin; the answer later on the same
 /// record as its own entry.
@@ -11417,6 +11447,9 @@ pub struct AcceptExecutionRequest {
     /// Kept on the accept's entry.
     #[prost(string, tag = "4")]
     pub note: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "5")]
+    pub idempotency_key: ::prost::alloc::string::String,
     #[prost(oneof = "accept_execution_request::MatchedOrder", tags = "2, 3")]
     pub matched_order: ::core::option::Option<accept_execution_request::MatchedOrder>,
 }
@@ -11453,6 +11486,9 @@ pub struct DontKnowExecutionRequest {
     pub reason: i32,
     #[prost(string, tag = "3")]
     pub text: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.25 (contract v23). By a connectivity plugin whose venue rolls a spot
 /// position at its daily cut: the account's pending lines in the pair move
@@ -11726,6 +11762,30 @@ pub struct ListTradingInstructionsReply {
     pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
     #[prost(string, tag = "4")]
     pub next_cursor: ::prost::alloc::string::String,
+    /// Set while a restore pauses trading in every account; absent when none
+    /// does. Not an instruction.
+    #[prost(message, optional, tag = "5")]
+    pub restore_pause: ::core::option::Option<RestorePause>,
+}
+/// A restore's pause: covered acts in every account are refused until the
+/// deployment is resumed.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RestorePause {
+    #[prost(string, tag = "1")]
+    pub restore_id: ::prost::alloc::string::String,
+    /// The entry that marked it; absent until the mark is recorded.
+    #[prost(message, optional, tag = "2")]
+    pub marked_by: ::core::option::Option<::meridian_pb::v1::JournalRef>,
+}
+/// The conductor records, in the control partition, that a restore was
+/// resumed, which lifts its pause. A repeat is already recorded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordRestoreResumedRequest {
+    #[prost(string, tag = "1")]
+    pub restore_id: ::prost::alloc::string::String,
+    /// The key for this command: the restore_id.
+    #[prost(string, tag = "2")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListLocatesRequest {
@@ -11991,6 +12051,9 @@ pub struct SetAllocationInstructionRequest {
     pub allocation_instruction: ::core::option::Option<AllocationInstruction>,
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.27: book an explicit list of executions on one order.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -12005,6 +12068,9 @@ pub struct BookOrderRequest {
     /// does not, as FIX's Ready-To-Book (AllocType, 626) in one step.
     #[prost(bool, tag = "4")]
     pub hand_off: bool,
+    /// The key for this command.
+    #[prost(string, tag = "5")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.28: hand a booked or held booking off to `operations`, or close a
 /// client's booking the firm does not settle.
@@ -12016,6 +12082,9 @@ pub struct HandOffBookingRequest {
     /// handed off to the firm's operations in the same act.
     #[prost(bool, tag = "2")]
     pub close: bool,
+    /// The key for this command.
+    #[prost(string, tag = "3")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.29: cancel a booking before its hand-off, or replace its allocations
 /// after it.
@@ -12036,6 +12105,9 @@ pub struct CorrectBookingRequest {
     /// As FIX's AllocCancReplaceReason (796) records why.
     #[prost(string, tag = "5")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "6")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.32: a prime's answer to a give-up, from `connectivity` or
 /// `confirmation`; a fact, answered with FactReply.
@@ -12055,12 +12127,18 @@ pub struct ReportGiveUpRequest {
     pub reason: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "6")]
     pub raw_record: ::core::option::Option<::meridian_pb::v1::RawRecordRef>,
+    /// The key for this command.
+    #[prost(string, tag = "7")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.33: a cross between two sleeves of one account, the `oms`'s.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RecordSleeveCrossRequest {
     #[prost(message, optional, tag = "1")]
     pub sleeve_cross: ::core::option::Option<SleeveCross>,
+    /// The key for this command.
+    #[prost(string, tag = "2")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.34: `compliance`'s own alert.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -12073,6 +12151,9 @@ pub struct RaiseAlertRequest {
     pub reason: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "4")]
     pub subject: ::core::option::Option<AlertSubject>,
+    /// The key for this command.
+    #[prost(string, tag = "5")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.34: an alert acknowledged, for a person, with a reason.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -12081,6 +12162,9 @@ pub struct AcknowledgeAlertRequest {
     pub alert_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "3")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.36: the deployment admin's setting for orders on local records, kept
 /// in the control partition, each change its own entry.
@@ -12091,6 +12175,9 @@ pub struct SetLocalRecordOrdersRequest {
     pub allows_local_record_orders: bool,
     #[prost(string, tag = "2")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "3")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.37: the setting read.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -12116,6 +12203,9 @@ pub struct SetAgentOrdersDemoOnlyRequest {
     pub agent_orders_demo_only: bool,
     #[prost(string, tag = "2")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "3")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// W11.39: the guard read.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -12417,6 +12507,9 @@ pub struct ProposeLifecycleEventsRequest {
     /// Each in its account, recorded as proposed. Never empty.
     #[prost(message, repeated, tag = "1")]
     pub events: ::prost::alloc::vec::Vec<LifecycleEvent>,
+    /// The key for this command.
+    #[prost(string, tag = "2")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// Contract v28 (W9.17): ProposeLifecycleEvents's answer.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -12436,6 +12529,9 @@ pub struct ReleaseLifecycleEventRequest {
     /// REFUSAL_REASON_REASON_REQUIRED.
     #[prost(string, tag = "2")]
     pub note: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "3")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 /// Contract v28 (W9.18): ReleaseLifecycleEvent's answer.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -12552,6 +12648,9 @@ pub struct MoveAccountRequest {
     /// record: 1 to 2,000 characters. Data, never an instruction.
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
+    /// The key for this command.
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MoveAccountReply {
@@ -13840,6 +13939,38 @@ impl ExecutionSource {
         }
     }
 }
+/// Where a fill's venue_execution_id came from. Fixed for a placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExecutionIdSource {
+    Unspecified = 0,
+    /// The venue stated it.
+    Venue = 1,
+    /// Derived from the fill, where the venue states none.
+    Derived = 2,
+}
+impl ExecutionIdSource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "EXECUTION_ID_SOURCE_UNSPECIFIED",
+            Self::Venue => "EXECUTION_ID_SOURCE_VENUE",
+            Self::Derived => "EXECUTION_ID_SOURCE_DERIVED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EXECUTION_ID_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "EXECUTION_ID_SOURCE_VENUE" => Some(Self::Venue),
+            "EXECUTION_ID_SOURCE_DERIVED" => Some(Self::Derived),
+            _ => None,
+        }
+    }
+}
 /// Where an execution stands between the venue and the `ems` (W11.11, W11.23,
 /// W11.24; decisions/035 as amended at contract v23): derived from the
 /// journal as an order's status is, never stored; its transitions are the
@@ -14189,6 +14320,9 @@ pub enum PlacementEvent {
     OutcomeUnknown = 11,
     /// An unknown outcome resolved by asking the venue, never by resending.
     OutcomeResolved = 12,
+    /// The intent to send a new order or a replace to the venue, recorded
+    /// before it is sent. Never sent for a cancel.
+    SendIntended = 13,
 }
 impl PlacementEvent {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -14210,6 +14344,7 @@ impl PlacementEvent {
             Self::Rejected => "PLACEMENT_EVENT_REJECTED",
             Self::OutcomeUnknown => "PLACEMENT_EVENT_OUTCOME_UNKNOWN",
             Self::OutcomeResolved => "PLACEMENT_EVENT_OUTCOME_RESOLVED",
+            Self::SendIntended => "PLACEMENT_EVENT_SEND_INTENDED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -14228,6 +14363,7 @@ impl PlacementEvent {
             "PLACEMENT_EVENT_REJECTED" => Some(Self::Rejected),
             "PLACEMENT_EVENT_OUTCOME_UNKNOWN" => Some(Self::OutcomeUnknown),
             "PLACEMENT_EVENT_OUTCOME_RESOLVED" => Some(Self::OutcomeResolved),
+            "PLACEMENT_EVENT_SEND_INTENDED" => Some(Self::SendIntended),
             _ => None,
         }
     }
@@ -16203,11 +16339,17 @@ pub struct RecordLivenessRequest {
     #[prost(message, repeated, tag = "1")]
     pub liveness: ::prost::alloc::vec::Vec<DatasetLiveness>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RecordLivenessReply {
     /// The items kept, each the latest for its dataset and venue.
     #[prost(uint32, tag = "1")]
     pub kept: u32,
+    /// The sequence reached once the write committed.
+    #[prost(message, optional, tag = "2")]
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    /// True: the write was a repeat, so nothing was recorded.
+    #[prost(bool, tag = "3")]
+    pub already_recorded: bool,
 }
 /// A dataset's liveness, on its subject: conflated per dataset and venue.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -16395,6 +16537,10 @@ pub struct RecordObservationsReply {
     /// The dataset's sequence once the batch committed.
     #[prost(message, optional, tag = "4")]
     pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    /// True: the batch was a repeat, so nothing was recorded; watermark is the
+    /// sequence the dataset had reached.
+    #[prost(bool, tag = "5")]
+    pub already_recorded: bool,
 }
 /// A price the lake recorded, on its dataset's subject: one row, with its
 /// version and sequence. Delivered latest value first per subject, dataset,
@@ -16468,6 +16614,9 @@ pub struct Unanswered {
     pub field: ::prost::alloc::string::String,
     #[prost(enumeration = "UnansweredReason", tag = "4")]
     pub reason: i32,
+    /// True: the asker may register a want for it. Set on a first page only.
+    #[prost(bool, tag = "5")]
+    pub askable: bool,
 }
 /// Prices for subjects, at one of: the latest in force at a valid time
 /// (`at_ns`, 0 for now); a business date; or a valid-time range, from
@@ -16858,8 +17007,176 @@ pub struct RenewedWant {
 }
 /// Contract v28, amended 2026-10-30: RenewWants's answer, sent once each want
 /// is held.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RenewWantsReply {
+    /// One per want asked, in the request's order.
+    #[prost(message, repeated, tag = "1")]
+    pub results: ::prost::alloc::vec::Vec<WantResult>,
+    /// The sequence it was answered at.
+    #[prost(message, optional, tag = "2")]
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+}
+/// One want's result, in the order the wants were asked.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WantResult {
+    #[prost(string, tag = "1")]
+    pub want_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub dataset: ::prost::alloc::string::String,
+    #[prost(enumeration = "WantState", tag = "3")]
+    pub state: i32,
+    /// Set where state is WANT_STATE_DECLINED, which means every subject asked
+    /// stands declined: the latest decline's reason and time.
+    #[prost(enumeration = "UnansweredReason", tag = "4")]
+    pub decline_reason: i32,
+    #[prost(int64, tag = "5")]
+    pub declined_at_ns: i64,
+}
+/// Registers the sender's wants: each a part of a read the lake could not
+/// answer, where the read marked it askable.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisterWantsRequest {
+    /// 1 to 500.
+    #[prost(message, repeated, tag = "1")]
+    pub wants: ::prost::alloc::vec::Vec<RegisteredWant>,
+}
+/// One want asked: an ObservationsWantedEvent's fields less want_id, which
+/// the lake gives, and gap_id, which an asker never sets.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisteredWant {
+    #[prost(string, tag = "2")]
+    pub dataset: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub data_type: ::prost::alloc::string::String,
+    /// 1 to 500.
+    #[prost(message, repeated, tag = "4")]
+    pub subjects: ::prost::alloc::vec::Vec<SubjectRef>,
+    #[prost(enumeration = "PriceKind", repeated, tag = "5")]
+    pub kinds: ::prost::alloc::vec::Vec<i32>,
+    #[prost(int64, tag = "6")]
+    pub interval_ns: i64,
+    #[prost(string, tag = "7")]
+    pub business_date: ::prost::alloc::string::String,
+    #[prost(int64, tag = "8")]
+    pub valid_from_ns: i64,
+    #[prost(int64, tag = "9")]
+    pub valid_until_ns: i64,
+    #[prost(bool, tag = "10")]
+    pub standing: bool,
+    #[prost(string, tag = "11")]
+    pub expiration_from: ::prost::alloc::string::String,
+    #[prost(string, tag = "12")]
+    pub expiration_to: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "13")]
+    pub series_keys: ::prost::alloc::vec::Vec<Identifier>,
+    #[prost(bool, tag = "14")]
+    pub all_series: bool,
+}
+/// RegisterWants's answer.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisterWantsReply {
+    /// One per want asked, in the request's order.
+    #[prost(message, repeated, tag = "1")]
+    pub results: ::prost::alloc::vec::Vec<WantResult>,
+    /// The sequence it was answered at.
+    #[prost(message, optional, tag = "2")]
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+}
+/// Removes the sender from each want named. A want with no asker left is
+/// withdrawn.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelWantsRequest {
+    /// 1 to 500.
+    #[prost(string, repeated, tag = "1")]
+    pub want_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// CancelWants's answer.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelWantsReply {
+    /// The sequence it was answered at.
+    #[prost(message, optional, tag = "1")]
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+}
+/// A data instance's sidecar lists the wants for its shard, or the changes
+/// after a sequence.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListWantsRequest {
+    /// Absent for the list; set for the changes after it.
+    #[prost(message, optional, tag = "1")]
+    pub after: ::core::option::Option<::meridian_pb::v1::PartitionSequence>,
+    /// next_cursor from the page before; empty for the first page.
+    #[prost(string, tag = "2")]
+    pub cursor: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListWantsReply {
+    #[prost(message, repeated, tag = "1")]
+    pub wants: ::prost::alloc::vec::Vec<WantEntry>,
+    #[prost(message, optional, tag = "2")]
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    /// On every page.
+    #[prost(uint64, tag = "3")]
+    pub share_sequence: u64,
+    /// Where the next page starts; empty on the last page.
+    #[prost(string, tag = "4")]
+    pub next_cursor: ::prost::alloc::string::String,
+}
+/// One want as listed, with this shard's subjects only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WantEntry {
+    #[prost(message, optional, tag = "1")]
+    pub want: ::core::option::Option<ObservationsWantedEvent>,
+    /// The sequence of the want's latest change.
+    #[prost(uint64, tag = "2")]
+    pub changed_at_sequence: u64,
+    /// The subjects declined.
+    #[prost(message, repeated, tag = "3")]
+    pub declined_subjects: ::prost::alloc::vec::Vec<SubjectRef>,
+    /// True: withdrawn. Set on a change only.
+    #[prost(bool, tag = "4")]
+    pub withdrawn: bool,
+}
+/// One change to a want, sent to the instance serving its dataset: every
+/// shard's subjects. Absent want: the shares changed, so list again.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WantsChangedEvent {
+    #[prost(message, optional, tag = "1")]
+    pub want: ::core::option::Option<ObservationsWantedEvent>,
+    #[prost(message, repeated, tag = "2")]
+    pub shard_subjects: ::prost::alloc::vec::Vec<ShardSubjects>,
+    #[prost(message, repeated, tag = "3")]
+    pub declined_subjects: ::prost::alloc::vec::Vec<SubjectRef>,
+    #[prost(bool, tag = "4")]
+    pub withdrawn: bool,
+    /// This change's sequence, and the one before it for this instance; 0
+    /// where that is not known.
+    #[prost(uint64, tag = "5")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "6")]
+    pub previous_sequence: u64,
+    #[prost(uint64, tag = "7")]
+    pub share_sequence: u64,
+}
+/// One shard's subjects.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ShardSubjects {
+    #[prost(uint32, tag = "1")]
+    pub shard: u32,
+    #[prost(message, repeated, tag = "2")]
+    pub subjects: ::prost::alloc::vec::Vec<SubjectRef>,
+}
+/// A data instance's sidecar says a one-off want is answered: its rows for
+/// these subjects are recorded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerWantRequest {
+    #[prost(string, tag = "1")]
+    pub want_id: ::prost::alloc::string::String,
+    /// 1 to 500.
+    #[prost(message, repeated, tag = "2")]
+    pub subjects: ::prost::alloc::vec::Vec<SubjectRef>,
+}
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct RenewWantsReply {}
+pub struct AnswerWantReply {}
 /// A plugin instance's entitlement to a dataset, as the conductor keeps it
 /// (W10.1). Set by a deployment admin; never sent to the platform.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -18073,11 +18390,17 @@ pub struct RecordQualityAssessmentsRequest {
     pub assessments: ::prost::alloc::vec::Vec<QualityAssessment>,
 }
 /// Contract v28 (W10.12): RecordQualityAssessments's answer.
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RecordQualityAssessmentsReply {
     /// Each its own record. 0: none recorded.
     #[prost(uint32, tag = "1")]
     pub recorded: u32,
+    /// The sequence reached once the write committed.
+    #[prost(message, optional, tag = "2")]
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    /// True: the write was a repeat, so nothing was recorded.
+    #[prost(bool, tag = "3")]
+    pub already_recorded: bool,
 }
 /// Contract v29 (W10.4): one month's factor of a pool or a REMIC class, as the
 /// agency publishes it; current face is original face times the latest row.
@@ -19145,6 +19468,42 @@ impl UnansweredReason {
         }
     }
 }
+/// Where a want asked for stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum WantState {
+    Unspecified = 0,
+    /// Open.
+    Open = 1,
+    /// No dataset this asker may read is kept current for it.
+    NotServed = 2,
+    /// Declined by the dataset's source.
+    Declined = 3,
+}
+impl WantState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "WANT_STATE_UNSPECIFIED",
+            Self::Open => "WANT_STATE_OPEN",
+            Self::NotServed => "WANT_STATE_NOT_SERVED",
+            Self::Declined => "WANT_STATE_DECLINED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "WANT_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "WANT_STATE_OPEN" => Some(Self::Open),
+            "WANT_STATE_NOT_SERVED" => Some(Self::NotServed),
+            "WANT_STATE_DECLINED" => Some(Self::Declined),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum StatisticKind {
@@ -19613,6 +19972,9 @@ pub enum GapCause {
     /// Rows the lake's write-ahead stream dropped at its bound before the lake
     /// committed them: a writer gone longer than the bound.
     WriteAheadBound = 1,
+    /// Rows the lake acknowledged after a restore's target, which the restore
+    /// did not bring back.
+    Restore = 2,
 }
 impl GapCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -19623,6 +19985,7 @@ impl GapCause {
         match self {
             Self::Unspecified => "GAP_CAUSE_UNSPECIFIED",
             Self::WriteAheadBound => "GAP_CAUSE_WRITE_AHEAD_BOUND",
+            Self::Restore => "GAP_CAUSE_RESTORE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -19630,6 +19993,7 @@ impl GapCause {
         match value {
             "GAP_CAUSE_UNSPECIFIED" => Some(Self::Unspecified),
             "GAP_CAUSE_WRITE_AHEAD_BOUND" => Some(Self::WriteAheadBound),
+            "GAP_CAUSE_RESTORE" => Some(Self::Restore),
             _ => None,
         }
     }
@@ -21056,6 +21420,10 @@ pub struct LaunchPluginRequest {
     /// sidecar.limits. Unset, or a field 0, takes the chart's.
     #[prost(message, optional, tag = "10")]
     pub limits: ::core::option::Option<SidecarLimits>,
+    /// The hosts it may reach, each a subset of what the version declares,
+    /// purpose empty.
+    #[prost(message, repeated, tag = "11")]
+    pub approved_egress_hosts: ::prost::alloc::vec::Vec<::meridian_pb::v1::EgressHost>,
 }
 /// A plugin's share at its sidecar (the resilience spec's section 10a): at
 /// most in_flight requests at once, requests_per_second with a burst of a
@@ -21432,6 +21800,10 @@ pub struct PluginListing {
     /// Additive: an older core ignores it.
     #[prost(string, tag = "18")]
     pub replaced_by: ::prost::alloc::string::String,
+    /// Installs under way, and the last failed one per version until that
+    /// version installs.
+    #[prost(message, repeated, tag = "19")]
+    pub install_jobs: ::prost::alloc::vec::Vec<PluginInstall>,
 }
 /// One version of a listing, in one registry.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -22247,6 +22619,9 @@ pub struct UpdatePluginRequest {
     pub approved_roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, tag = "5")]
     pub note: ::prost::alloc::string::String,
+    /// The hosts it may reach, as on LaunchPluginRequest.
+    #[prost(message, repeated, tag = "6")]
+    pub approved_egress_hosts: ::prost::alloc::vec::Vec<::meridian_pb::v1::EgressHost>,
 }
 /// A deployment admin keeps an instance whose version was pulled (W8.12).
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -22532,6 +22907,29 @@ pub struct PackMemberStatus {
     pub added_by_revision: u64,
     #[prost(uint64, tag = "10")]
     pub removed_by_revision: u64,
+}
+/// One install of a listed version, as it stands.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PluginInstall {
+    #[prost(string, tag = "1")]
+    pub listing: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub version: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub registry: ::prost::alloc::string::String,
+    /// The pack whose install made it; empty for one listing's.
+    #[prost(string, tag = "4")]
+    pub pack: ::prost::alloc::string::String,
+    #[prost(enumeration = "PluginInstallState", tag = "5")]
+    pub state: i32,
+    /// Plain words, for a failed install.
+    #[prost(string, tag = "6")]
+    pub reason: ::prost::alloc::string::String,
+    #[prost(int64, tag = "7")]
+    pub started_at_ns: i64,
+    /// 0 while it is under way.
+    #[prost(int64, tag = "8")]
+    pub finished_at_ns: i64,
 }
 /// W8.19: update every launched member to its own latest.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -23059,6 +23457,8 @@ pub enum PackMemberState {
     Unavailable = 6,
     /// Its floor not met, or a registry this deployment does not take.
     NotPermitted = 7,
+    /// Being moved to its latest by a pack update.
+    Updating = 8,
 }
 impl PackMemberState {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -23075,6 +23475,7 @@ impl PackMemberState {
             Self::Launched => "PACK_MEMBER_STATE_LAUNCHED",
             Self::Unavailable => "PACK_MEMBER_STATE_UNAVAILABLE",
             Self::NotPermitted => "PACK_MEMBER_STATE_NOT_PERMITTED",
+            Self::Updating => "PACK_MEMBER_STATE_UPDATING",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -23088,6 +23489,40 @@ impl PackMemberState {
             "PACK_MEMBER_STATE_LAUNCHED" => Some(Self::Launched),
             "PACK_MEMBER_STATE_UNAVAILABLE" => Some(Self::Unavailable),
             "PACK_MEMBER_STATE_NOT_PERMITTED" => Some(Self::NotPermitted),
+            "PACK_MEMBER_STATE_UPDATING" => Some(Self::Updating),
+            _ => None,
+        }
+    }
+}
+/// Where a single plugin install stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PluginInstallState {
+    Unspecified = 0,
+    Installing = 1,
+    Installed = 2,
+    Failed = 3,
+}
+impl PluginInstallState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PLUGIN_INSTALL_STATE_UNSPECIFIED",
+            Self::Installing => "PLUGIN_INSTALL_STATE_INSTALLING",
+            Self::Installed => "PLUGIN_INSTALL_STATE_INSTALLED",
+            Self::Failed => "PLUGIN_INSTALL_STATE_FAILED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PLUGIN_INSTALL_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "PLUGIN_INSTALL_STATE_INSTALLING" => Some(Self::Installing),
+            "PLUGIN_INSTALL_STATE_INSTALLED" => Some(Self::Installed),
+            "PLUGIN_INSTALL_STATE_FAILED" => Some(Self::Failed),
             _ => None,
         }
     }
@@ -23697,6 +24132,57 @@ pub struct WithdrawPermissionReply {
     #[prost(string, tag = "2")]
     pub refusal_reason: ::prost::alloc::string::String,
 }
+/// One change to an access group, or to a permission to one, as its own
+/// record.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AccessChange {
+    #[prost(uint64, tag = "1")]
+    pub change_id: u64,
+    #[prost(string, tag = "2")]
+    pub access_group_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "AccessChangeKind", tag = "3")]
+    pub kind: i32,
+    /// The group or the permission as it was, and as it became, in plain
+    /// words; empty where there was none before, or is none after.
+    #[prost(string, tag = "4")]
+    pub was: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub became: ::prost::alloc::string::String,
+    /// The permission granted or revoked; empty otherwise.
+    #[prost(string, tag = "6")]
+    pub permission_id: ::prost::alloc::string::String,
+    /// Who made it, and the delegation a person acted through, empty in a
+    /// browser; when; and why.
+    #[prost(string, tag = "7")]
+    pub changed_by: ::prost::alloc::string::String,
+    #[prost(int64, tag = "8")]
+    pub changed_at_ns: i64,
+    #[prost(string, tag = "9")]
+    pub acting_through_delegation: ::prost::alloc::string::String,
+    #[prost(string, tag = "10")]
+    pub note: ::prost::alloc::string::String,
+}
+/// A deployment admin reads the access changes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListAccessChangesRequest {
+    /// 0 for the read's default page.
+    #[prost(uint32, tag = "1")]
+    pub page_size: u32,
+    /// next_cursor from the page before; empty for the first page.
+    #[prost(string, tag = "2")]
+    pub cursor: ::prost::alloc::string::String,
+    /// Only changes made after it; 0 for every change.
+    #[prost(int64, tag = "3")]
+    pub changed_after_ns: i64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListAccessChangesReply {
+    #[prost(message, repeated, tag = "1")]
+    pub changes: ::prost::alloc::vec::Vec<AccessChange>,
+    /// Where the next page starts; empty on the last page.
+    #[prost(string, tag = "2")]
+    pub next_cursor: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PluginSettingValue {
     #[prost(string, tag = "1")]
@@ -23960,6 +24446,10 @@ pub struct PluginConfiguration {
     /// (MERIDIAN_PLUGIN_DECLARATION), and then holds it to that one.
     #[prost(bool, tag = "13")]
     pub launched: bool,
+    /// The scope statement's bytes, a serialised CallerAssertion carrying a
+    /// ScopeStatement, as the conductor signed them.
+    #[prost(bytes = "vec", tag = "14")]
+    pub scope_statement: ::prost::alloc::vec::Vec<u8>,
 }
 /// Something in a plugin's configuration changed; its sidecar asks again.
 /// Carries no setting, so every sidecar may hear it.
@@ -24006,6 +24496,81 @@ pub struct SetDatasetEntitlementRequest {
     /// one.
     #[prost(string, tag = "5")]
     pub note: ::prost::alloc::string::String,
+}
+/// A deployment admin approves a host a plugin instance may reach, or
+/// withdraws it. Answered by the approval as recorded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetEgressApprovalRequest {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub host: ::prost::alloc::string::String,
+    /// The ports approved on that host; empty withdraws the host.
+    #[prost(uint32, repeated, tag = "3")]
+    pub ports: ::prost::alloc::vec::Vec<u32>,
+    /// Why, kept with the change's record. Through /mcp every change carries
+    /// one.
+    #[prost(string, tag = "4")]
+    pub note: ::prost::alloc::string::String,
+    /// Set when the approval is for a host read from a setting: the setting's
+    /// name.
+    #[prost(string, tag = "5")]
+    pub from_setting: ::prost::alloc::string::String,
+}
+/// An instance's approval of one host, as the conductor keeps it. Each change
+/// is its own record.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EgressApproval {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub host: ::prost::alloc::string::String,
+    #[prost(uint32, repeated, tag = "3")]
+    pub ports: ::prost::alloc::vec::Vec<u32>,
+    /// Who set it and when, the deployment-local subject the dashboard
+    /// stamped; the delegation and client a person acted through, empty in a
+    /// browser; and why.
+    #[prost(string, tag = "4")]
+    pub updated_by: ::prost::alloc::string::String,
+    #[prost(int64, tag = "5")]
+    pub updated_at_ns: i64,
+    #[prost(string, tag = "6")]
+    pub acting_through_delegation: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub client_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub note: ::prost::alloc::string::String,
+    /// The prepared change it was made from, where a person made it from one.
+    #[prost(string, tag = "9")]
+    pub prepared_call_id: ::prost::alloc::string::String,
+    /// As on the request.
+    #[prost(string, tag = "10")]
+    pub from_setting: ::prost::alloc::string::String,
+}
+/// Reads one instance's approvals. instance_id is required.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListEgressApprovalsRequest {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+}
+/// One instance's approvals beside what its version declares.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListEgressApprovalsReply {
+    #[prost(message, repeated, tag = "1")]
+    pub approvals: ::prost::alloc::vec::Vec<EgressApproval>,
+    /// Declared and not approved: what the admin has yet to decide.
+    #[prost(message, repeated, tag = "2")]
+    pub not_approved: ::prost::alloc::vec::Vec<::meridian_pb::v1::EgressHost>,
+}
+/// One instance's approvals changed: all of them, whole.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EgressApprovalsChangedEvent {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub approvals: ::prost::alloc::vec::Vec<EgressApproval>,
+    #[prost(int64, tag = "3")]
+    pub changed_at_ns: i64,
 }
 /// The deployment's data configuration changed: every launched dataset with
 /// its catalogue entry, every licence and every entitlement, whole. The lake
@@ -24444,7 +25009,7 @@ pub struct PartitionOwner {
 /// One item of the Resilience page's history: exactly one is set.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ResilienceHistoryItem {
-    #[prost(oneof = "resilience_history_item::Item", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "resilience_history_item::Item", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub item: ::core::option::Option<resilience_history_item::Item>,
 }
 /// Nested message and enum types in `ResilienceHistoryItem`.
@@ -24474,6 +25039,9 @@ pub mod resilience_history_item {
         /// instance and partition the shard.
         #[prost(message, tag = "8")]
         ShardTookOver(super::ShardTookOver),
+        /// A restore of the deployment's databases.
+        #[prost(message, tag = "9")]
+        Restore(super::RestoreRecord),
     }
 }
 /// A standby took a store's writer lease and raised its partitions' epoch, and
@@ -24606,6 +25174,135 @@ pub struct IntegrityFinding {
     #[prost(int64, tag = "8")]
     pub found_at_ns: i64,
 }
+/// A restore of the deployment's databases, as the conductor records it.
+/// Each later step is appended as its own record.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RestoreRecord {
+    /// `RST-` and a ULID.
+    #[prost(string, tag = "1")]
+    pub restore_id: ::prost::alloc::string::String,
+    /// The target time as resolved, and how it was asked.
+    #[prost(int64, tag = "2")]
+    pub target_ns: i64,
+    #[prost(enumeration = "RestoreForm", tag = "3")]
+    pub form: i32,
+    /// The deployment admin who started it, and when.
+    #[prost(string, tag = "4")]
+    pub started_by: ::prost::alloc::string::String,
+    #[prost(int64, tag = "5")]
+    pub started_at_ns: i64,
+    #[prost(message, repeated, tag = "6")]
+    pub databases: ::prost::alloc::vec::Vec<RestoreDatabase>,
+    /// Set for a restore from a file.
+    #[prost(message, optional, tag = "7")]
+    pub backup: ::core::option::Option<RestoreBackup>,
+    /// The ownership generation before and after.
+    #[prost(uint32, tag = "8")]
+    pub old_generation: u32,
+    #[prost(uint32, tag = "9")]
+    pub new_generation: u32,
+    #[prost(enumeration = "RestoreState", tag = "14")]
+    pub state: i32,
+    /// The deployment admin who resumed it, when, and why; and every line they
+    /// acknowledged, by its ID.
+    #[prost(string, tag = "15")]
+    pub resumed_by: ::prost::alloc::string::String,
+    #[prost(int64, tag = "16")]
+    pub resumed_at_ns: i64,
+    #[prost(string, tag = "17")]
+    pub resume_reason: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "18")]
+    pub acknowledged_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Each step.
+    #[prost(message, repeated, tag = "19")]
+    pub steps: ::prost::alloc::vec::Vec<RestoreStep>,
+    /// The delegation and client a person resumed it through, empty in a
+    /// browser; and the prepared change it was made from, where there was one.
+    #[prost(string, tag = "20")]
+    pub acting_through_delegation: ::prost::alloc::string::String,
+    #[prost(string, tag = "21")]
+    pub client_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "22")]
+    pub prepared_call_id: ::prost::alloc::string::String,
+}
+/// One database a restore brought back.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RestoreDatabase {}
+/// The backup file a restore was made from.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RestoreBackup {}
+/// One step of a restore.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RestoreStep {}
+/// A deployment admin resumes the deployment after a restore, once every
+/// store has checked it. Answered by the RestoreRecord.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResumeAfterRestoreRequest {
+    #[prost(string, tag = "1")]
+    pub restore_id: ::prost::alloc::string::String,
+    /// Why, kept with the record.
+    #[prost(string, tag = "2")]
+    pub reason: ::prost::alloc::string::String,
+    /// Every finding, unserved item and census line, by its ID.
+    #[prost(string, repeated, tag = "3")]
+    pub acknowledged_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
+}
+/// Reads one restore's record.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadRestoreRequest {
+    #[prost(string, tag = "1")]
+    pub restore_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadRestoreReply {
+    #[prost(message, optional, tag = "1")]
+    pub restore: ::core::option::Option<RestoreRecord>,
+}
+/// Reads the restores' records, a page at a time.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListRestoresRequest {
+    /// 0 for the read's default page.
+    #[prost(uint32, tag = "1")]
+    pub page_size: u32,
+    /// next_cursor from the page before; empty for the first page.
+    #[prost(string, tag = "2")]
+    pub cursor: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListRestoresReply {
+    #[prost(message, repeated, tag = "1")]
+    pub restores: ::prost::alloc::vec::Vec<RestoreRecord>,
+    /// Where the next page starts; empty on the last page.
+    #[prost(string, tag = "2")]
+    pub next_cursor: ::prost::alloc::string::String,
+}
+/// One entry of the owner map: an item of a store and the segment that owns
+/// it, with its token.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OwnerMapEntry {
+    /// The store, and its item: `P0`, `control`, or a lake range as
+    /// PartitionOwner.partition names it.
+    #[prost(string, tag = "1")]
+    pub store: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub item: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub owner_segment: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "4")]
+    pub generation: u32,
+    #[prost(uint64, tag = "5")]
+    pub epoch: u64,
+    #[prost(enumeration = "OwnerMapEntryState", tag = "6")]
+    pub state: i32,
+    /// Set while it moves: the segment it moves to.
+    #[prost(string, tag = "7")]
+    pub target_owner_segment: ::prost::alloc::string::String,
+    /// The ownership record's change sequence the map had reached.
+    #[prost(uint64, tag = "8")]
+    pub map_position: u64,
+}
 /// The dashboard reads every member's health (W6.40; contract v30, stage M;
 /// platform.deployment.query.read-component-health, approved 2026-11-09):
 /// the latest report of each member the conductor holds, the conductor's own
@@ -24733,6 +25430,49 @@ impl AccountState {
             "ACCOUNT_STATE_UNSPECIFIED" => Some(Self::Unspecified),
             "ACCOUNT_STATE_OPEN" => Some(Self::Open),
             "ACCOUNT_STATE_CLOSED" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AccessChangeKind {
+    Unspecified = 0,
+    Defined = 1,
+    Changed = 2,
+    /// Its entries rewritten once, at an upgrade.
+    Rewritten = 3,
+    PermissionGranted = 4,
+    PermissionRevoked = 5,
+    /// Nothing is known of the group before this record.
+    NotKnownBefore = 6,
+}
+impl AccessChangeKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "ACCESS_CHANGE_KIND_UNSPECIFIED",
+            Self::Defined => "ACCESS_CHANGE_KIND_DEFINED",
+            Self::Changed => "ACCESS_CHANGE_KIND_CHANGED",
+            Self::Rewritten => "ACCESS_CHANGE_KIND_REWRITTEN",
+            Self::PermissionGranted => "ACCESS_CHANGE_KIND_PERMISSION_GRANTED",
+            Self::PermissionRevoked => "ACCESS_CHANGE_KIND_PERMISSION_REVOKED",
+            Self::NotKnownBefore => "ACCESS_CHANGE_KIND_NOT_KNOWN_BEFORE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ACCESS_CHANGE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "ACCESS_CHANGE_KIND_DEFINED" => Some(Self::Defined),
+            "ACCESS_CHANGE_KIND_CHANGED" => Some(Self::Changed),
+            "ACCESS_CHANGE_KIND_REWRITTEN" => Some(Self::Rewritten),
+            "ACCESS_CHANGE_KIND_PERMISSION_GRANTED" => Some(Self::PermissionGranted),
+            "ACCESS_CHANGE_KIND_PERMISSION_REVOKED" => Some(Self::PermissionRevoked),
+            "ACCESS_CHANGE_KIND_NOT_KNOWN_BEFORE" => Some(Self::NotKnownBefore),
             _ => None,
         }
     }
@@ -24889,6 +25629,8 @@ pub enum TakeoverReason {
     /// The lease was free: released by its holder's planned stop, or never
     /// held (approved 2026-11-16). A plugin shard's take (ShardTookOver).
     Released = 5,
+    /// Taken again after a restore.
+    Restore = 6,
 }
 impl TakeoverReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -24903,6 +25645,7 @@ impl TakeoverReason {
             Self::Moved => "TAKEOVER_REASON_MOVED",
             Self::DatabaseTimeline => "TAKEOVER_REASON_DATABASE_TIMELINE",
             Self::Released => "TAKEOVER_REASON_RELEASED",
+            Self::Restore => "TAKEOVER_REASON_RESTORE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -24914,6 +25657,7 @@ impl TakeoverReason {
             "TAKEOVER_REASON_MOVED" => Some(Self::Moved),
             "TAKEOVER_REASON_DATABASE_TIMELINE" => Some(Self::DatabaseTimeline),
             "TAKEOVER_REASON_RELEASED" => Some(Self::Released),
+            "TAKEOVER_REASON_RESTORE" => Some(Self::Restore),
             _ => None,
         }
     }
@@ -24933,6 +25677,16 @@ pub enum IntegrityCheck {
     JournalChain = 3,
     /// Two members' digests of a partition differ at one sequence.
     MemberDigest = 4,
+    /// A row's digest is missing.
+    RowDigestPresent = 5,
+    /// A key's sender is not the sender recorded with it.
+    KeySender = 6,
+    /// A clearing line does not balance.
+    Conservation = 7,
+    /// A record after its database's stop point.
+    StopPoint = 8,
+    /// A gap in a lake sequence.
+    Sequence = 9,
 }
 impl IntegrityCheck {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -24946,6 +25700,11 @@ impl IntegrityCheck {
             Self::RowDigest => "INTEGRITY_CHECK_ROW_DIGEST",
             Self::JournalChain => "INTEGRITY_CHECK_JOURNAL_CHAIN",
             Self::MemberDigest => "INTEGRITY_CHECK_MEMBER_DIGEST",
+            Self::RowDigestPresent => "INTEGRITY_CHECK_ROW_DIGEST_PRESENT",
+            Self::KeySender => "INTEGRITY_CHECK_KEY_SENDER",
+            Self::Conservation => "INTEGRITY_CHECK_CONSERVATION",
+            Self::StopPoint => "INTEGRITY_CHECK_STOP_POINT",
+            Self::Sequence => "INTEGRITY_CHECK_SEQUENCE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -24956,6 +25715,125 @@ impl IntegrityCheck {
             "INTEGRITY_CHECK_ROW_DIGEST" => Some(Self::RowDigest),
             "INTEGRITY_CHECK_JOURNAL_CHAIN" => Some(Self::JournalChain),
             "INTEGRITY_CHECK_MEMBER_DIGEST" => Some(Self::MemberDigest),
+            "INTEGRITY_CHECK_ROW_DIGEST_PRESENT" => Some(Self::RowDigestPresent),
+            "INTEGRITY_CHECK_KEY_SENDER" => Some(Self::KeySender),
+            "INTEGRITY_CHECK_CONSERVATION" => Some(Self::Conservation),
+            "INTEGRITY_CHECK_STOP_POINT" => Some(Self::StopPoint),
+            "INTEGRITY_CHECK_SEQUENCE" => Some(Self::Sequence),
+            _ => None,
+        }
+    }
+}
+/// Where a restore stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RestoreState {
+    Unspecified = 0,
+    Stopping = 1,
+    Restoring = 2,
+    Reconciling = 3,
+    Checking = 4,
+    /// Checked; waiting for a deployment admin to resume.
+    AwaitingResume = 5,
+    ChecksFailed = 6,
+    Resumed = 7,
+    Failed = 8,
+}
+impl RestoreState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "RESTORE_STATE_UNSPECIFIED",
+            Self::Stopping => "RESTORE_STATE_STOPPING",
+            Self::Restoring => "RESTORE_STATE_RESTORING",
+            Self::Reconciling => "RESTORE_STATE_RECONCILING",
+            Self::Checking => "RESTORE_STATE_CHECKING",
+            Self::AwaitingResume => "RESTORE_STATE_AWAITING_RESUME",
+            Self::ChecksFailed => "RESTORE_STATE_CHECKS_FAILED",
+            Self::Resumed => "RESTORE_STATE_RESUMED",
+            Self::Failed => "RESTORE_STATE_FAILED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RESTORE_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "RESTORE_STATE_STOPPING" => Some(Self::Stopping),
+            "RESTORE_STATE_RESTORING" => Some(Self::Restoring),
+            "RESTORE_STATE_RECONCILING" => Some(Self::Reconciling),
+            "RESTORE_STATE_CHECKING" => Some(Self::Checking),
+            "RESTORE_STATE_AWAITING_RESUME" => Some(Self::AwaitingResume),
+            "RESTORE_STATE_CHECKS_FAILED" => Some(Self::ChecksFailed),
+            "RESTORE_STATE_RESUMED" => Some(Self::Resumed),
+            "RESTORE_STATE_FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+/// How a restore's target was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RestoreForm {
+    Unspecified = 0,
+    /// To a time.
+    ToTime = 1,
+    /// To the end of the off-cluster archive.
+    ToArchiveEnd = 2,
+    /// From a backup file.
+    FromFile = 3,
+}
+impl RestoreForm {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "RESTORE_FORM_UNSPECIFIED",
+            Self::ToTime => "RESTORE_FORM_TO_TIME",
+            Self::ToArchiveEnd => "RESTORE_FORM_TO_ARCHIVE_END",
+            Self::FromFile => "RESTORE_FORM_FROM_FILE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RESTORE_FORM_UNSPECIFIED" => Some(Self::Unspecified),
+            "RESTORE_FORM_TO_TIME" => Some(Self::ToTime),
+            "RESTORE_FORM_TO_ARCHIVE_END" => Some(Self::ToArchiveEnd),
+            "RESTORE_FORM_FROM_FILE" => Some(Self::FromFile),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OwnerMapEntryState {
+    Unspecified = 0,
+    Open = 1,
+    Moving = 2,
+}
+impl OwnerMapEntryState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "OWNER_MAP_ENTRY_STATE_UNSPECIFIED",
+            Self::Open => "OWNER_MAP_ENTRY_STATE_OPEN",
+            Self::Moving => "OWNER_MAP_ENTRY_STATE_MOVING",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OWNER_MAP_ENTRY_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "OWNER_MAP_ENTRY_STATE_OPEN" => Some(Self::Open),
+            "OWNER_MAP_ENTRY_STATE_MOVING" => Some(Self::Moving),
             _ => None,
         }
     }

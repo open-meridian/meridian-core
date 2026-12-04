@@ -269,6 +269,8 @@ async fn read_after(bus: &Bus, sequence: u64) -> Result<(String, Vec<u8>), merid
             partitions: vec![meridian_domain::v1::PartitionSequence {
                 partition: "P0".into(),
                 sequence,
+                epoch: 0,
+                generation: 0,
             }],
         }),
         ..Default::default()

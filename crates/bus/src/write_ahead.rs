@@ -1050,6 +1050,8 @@ mod tests {
                         partitions: vec![PartitionSequence {
                             partition: partition.into(),
                             sequence: 7,
+                            epoch: 0,
+                            generation: 0,
                         }],
                     }),
                     ..Default::default()

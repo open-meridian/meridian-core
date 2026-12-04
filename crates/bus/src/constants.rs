@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 /// `CONTRACT_CURRENT`, a contract number.
-pub const CONTRACT_CURRENT: u32 = 30;
+pub const CONTRACT_CURRENT: u32 = 31;
 
 /// `CONTRACT_FLOOR`, a contract number.
 pub const CONTRACT_FLOOR: u32 = 2;

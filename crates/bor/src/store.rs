@@ -443,6 +443,8 @@ pub fn watermark_of(mark: &Mark) -> Watermark {
                 |(partition, sequence)| meridian_domain::v1::PartitionSequence {
                     partition: partition.clone(),
                     sequence: *sequence,
+                    epoch: 0,
+                    generation: 0,
                 },
             )
             .collect(),

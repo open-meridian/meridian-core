@@ -259,7 +259,8 @@ pub fn gap_state_word(state: i32) -> &'static str {
 pub fn gap_cause_word(cause: i32) -> &'static str {
     match GapCause::try_from(cause).unwrap_or(GapCause::Unspecified) {
         GapCause::WriteAheadBound => "write-ahead bound",
-        GapCause::Unspecified => "not said",
+        // Not written yet.
+        GapCause::Restore | GapCause::Unspecified => "not said",
     }
 }
 

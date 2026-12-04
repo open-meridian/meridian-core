@@ -41,6 +41,7 @@ async fn attribute(w: &Wired, account: &str, attribute: set_account_attribute_re
             account_id: account.into(),
             attribute: Some(attribute),
             reason: "set by the deployment admin".into(),
+            idempotency_key: String::new(),
         },
         &admin(),
     )
@@ -91,6 +92,7 @@ async fn book(
             execution_ids: execution_ids.to_vec(),
             allocations,
             hand_off,
+            idempotency_key: String::new(),
         },
         &anywhere(TRADER),
     )
@@ -106,6 +108,7 @@ async fn hand_off(w: &Wired, booking_id: &str, close: bool) -> Result<Booking, S
         &HandOffBookingRequest {
             booking_id: booking_id.into(),
             close,
+            idempotency_key: String::new(),
         },
         &anywhere(TRADER),
     )
@@ -419,6 +422,7 @@ async fn an_overfill_is_booked_to_the_error_account_with_its_cause_and_an_alert(
         &AcknowledgeAlertRequest {
             alert_id: alerts[0].alert_id.clone(),
             reason: "reviewed: the venue's error".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -747,6 +751,7 @@ async fn operations_replaces_a_handed_off_booking_and_a_cancel_after_it_is_refus
             order_id: order.order_id.clone(),
             allocation_instruction: Some(instruction),
             reason: "the client's instruction arrived".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -802,6 +807,7 @@ async fn a_give_up_answer_is_recorded_on_the_execution_and_its_allocation() {
             prime_reference: "PB-7731".into(),
             reason: "not alleged to us".into(),
             raw_record: None,
+            idempotency_key: String::new(),
         },
         &As::default(),
     )
@@ -840,6 +846,7 @@ async fn a_give_up_naming_nothing_held_is_kept_unplaced_whole() {
         prime_reference: "PB-1".into(),
         reason: "accepted".into(),
         raw_record: None,
+        idempotency_key: String::new(),
     };
     let reply = send_from(
         &w.bus,
@@ -923,6 +930,7 @@ async fn a_sleeve_cross_fills_its_two_orders_moving_lots_between_sleeves() {
                 reason: "the PMs' opposite orders crossed".into(),
                 ..Default::default()
             }),
+            idempotency_key: String::new(),
         },
         &person(TRADER),
     )
@@ -983,6 +991,7 @@ async fn with_the_escape_hatch_off_an_order_on_a_local_record_is_refused_and_a_r
         &SetLocalRecordOrdersRequest {
             allows_local_record_orders: false,
             reason: "orders only on the platform's records".into(),
+            idempotency_key: String::new(),
         },
         &admin(),
     )
@@ -1557,6 +1566,7 @@ async fn bookings_across_partitions_balance_at_every_sequence_and_clearing_nets_
                 order_id: order.order_id.clone(),
                 allocation_instruction: Some(instruction),
                 reason: "the client's split".into(),
+                idempotency_key: String::new(),
             },
             &anywhere(PM),
         )
@@ -1720,6 +1730,7 @@ async fn with_one_partition_a_booking_is_unchanged() {
             order_id: order.order_id.clone(),
             allocation_instruction: Some(instruction),
             reason: "the client's split".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -1863,6 +1874,7 @@ async fn a_restore_across_databases_completes_what_survives_and_reverses_what_lo
             ],
         }),
         reason: "the client's split".into(),
+        idempotency_key: String::new(),
     };
     let allocations = || {
         vec![
@@ -1975,6 +1987,7 @@ async fn an_account_moves_by_continuation_and_replays_the_same() {
         account_id: ACC.into(),
         target_partition: to.clone(),
         reason: "the busiest accounts apart".into(),
+        idempotency_key: String::new(),
     };
     let ask = |request: MoveAccountRequest| {
         let bus = w.bus.clone();
@@ -2067,6 +2080,7 @@ async fn a_service_account_known_by_its_id_or_owner_is_no_person_whatever_its_ki
             kind: AlertKind::Compliance as i32,
             reason: "a name on the restricted list".into(),
             subject: None,
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -2125,6 +2139,7 @@ async fn a_service_account_known_by_its_id_or_owner_is_no_person_whatever_its_ki
             &AcknowledgeAlertRequest {
                 alert_id: alert.clone(),
                 reason: "reviewed".into(),
+                idempotency_key: String::new(),
             },
             &As {
                 scope: None,
@@ -2167,6 +2182,7 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
             kind: AlertKind::Compliance as i32,
             reason: "a name on the restricted list".into(),
             subject: None,
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -2202,6 +2218,7 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
         &AcknowledgeAlertRequest {
             alert_id: alert,
             reason: "reviewed".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(SA),
     )
@@ -2224,6 +2241,7 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
         &SetAgentOrdersDemoOnlyRequest {
             agent_orders_demo_only: true,
             reason: "an agent's".into(),
+            idempotency_key: String::new(),
         },
         &As {
             person: Some(SA),

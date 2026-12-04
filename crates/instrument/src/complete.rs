@@ -147,6 +147,7 @@ fn complete_one(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds: 0,
+                facts: None,
             }),
             detail,
         };

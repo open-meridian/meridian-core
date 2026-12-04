@@ -103,6 +103,19 @@ pub struct Stamp {
     /// [`crate::read_after`]), never by a plugin. `None` reads from the
     /// nearest member, eventually consistent.
     pub read_after: Option<meridian_pb::v1::Watermark>,
+
+    /// Contract v31's further fields of the envelope, carried as given onto
+    /// the message's meta and never dropped: the caller's deadline, the
+    /// shard generation and routed tokens, the publisher's sequence pair,
+    /// and the act and scope statements' bytes. Core stamps none of them
+    /// itself yet; a stamp that sets one sends it.
+    pub deadline_ns: i64,
+    pub shard_generation: u32,
+    pub routed_tokens: Vec<meridian_pb::v1::RoutedToken>,
+    pub publisher_sequence: u64,
+    pub previous_sequence: u64,
+    pub acting_for_assertion: Vec<u8>,
+    pub scope_statement: Vec<u8>,
 }
 
 /// Who a request is asked by, for its component's fair shares (the
@@ -1234,9 +1247,20 @@ impl Bus {
             // shard and epoch on every message, which the stores' fences check.
             shard: self.shard.get().map_or(0, |(shard, _)| *shard),
             shard_epoch: self.shard.get().map_or(0, |(_, epoch)| *epoch),
+            // Contract v31's further fields, carried as the stamp gives them.
+            deadline_ns: stamp.deadline_ns,
+            shard_generation: stamp.shard_generation,
+            routed_tokens: stamp.routed_tokens.clone(),
+            publisher_sequence: stamp.publisher_sequence,
+            previous_sequence: stamp.previous_sequence,
+            acting_for_assertion: stamp.acting_for_assertion.clone(),
+            scope_statement: stamp.scope_statement.clone(),
         }
     }
 }
+
+#[cfg(test)]
+mod meta_carried;
 
 #[cfg(test)]
 mod expired_tests {

@@ -2354,6 +2354,7 @@ mod tests {
                         reason: RefusalReason::RecordChanged as i32,
                         fields: vec!["against_version".into()],
                         retry_after_seconds: 0,
+                        facts: None,
                     }),
                     detail: "changed".into(),
                     ..Default::default()

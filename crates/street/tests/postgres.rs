@@ -1884,6 +1884,8 @@ fn activity_is_read_by_trade_date_paged_and_since_in_the_order_recorded() {
         partitions: vec![meridian_domain::v1::PartitionSequence {
             partition: "street".into(),
             sequence: sequences[0],
+            epoch: 0,
+            generation: 0,
         }],
     });
     let read = meridian_street::list_activities(&store, &since, &Scope::Everything).unwrap();
@@ -1963,6 +1965,8 @@ fn every_sync_status_is_kept_and_the_latest_answers_history_from() {
                 partitions: vec![meridian_domain::v1::PartitionSequence {
                     partition: "street".into(),
                     sequence: first.journal.as_ref().unwrap().sequence - 1,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
             ..Default::default()
@@ -2239,6 +2243,8 @@ fn a_re_resolution_is_kept_beside_the_activity_chained_apart_and_read_with_it() 
         partitions: vec![meridian_domain::v1::PartitionSequence {
             partition: "street".into(),
             sequence: activity.journal.as_ref().unwrap().sequence,
+            epoch: 0,
+            generation: 0,
         }],
     });
     since.page_size = 1;

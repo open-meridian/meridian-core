@@ -873,12 +873,67 @@ impl SidecarService for Sidecar {
     ) -> Result<Response<meridian_pb::v1::CallAsServiceAccountReply>, Status> {
         self.call_act_as_service_account(request).await
     }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn read_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::ReadKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::ReadKeptStateReply>, Status> {
+        Err(not_served("ReadKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn write_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::WriteKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::WriteKeptStateReply>, Status> {
+        Err(not_served("WriteKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn delete_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::DeleteKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::DeleteKeptStateReply>, Status> {
+        Err(not_served("DeleteKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn list_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::ListKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::ListKeptStateReply>, Status> {
+        Err(not_served("ListKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn now(
+        &self,
+        _request: Request<meridian_pb::v1::NowRequest>,
+    ) -> Result<Response<meridian_pb::v1::NowReply>, Status> {
+        Err(not_served("Now"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn issue_agent_token(
+        &self,
+        _request: Request<meridian_pb::v1::IssueAgentTokenRequest>,
+    ) -> Result<Response<meridian_pb::v1::IssueAgentTokenReply>, Status> {
+        Err(not_served("IssueAgentToken"))
+    }
+}
+
+/// An operation of the contract this sidecar does not serve yet.
+fn not_served(operation: &str) -> Status {
+    Status::unimplemented(format!("{operation} is not served by this sidecar yet"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use meridian_bus::MemoryBackend;
+
+    mod not_served;
     use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 
     /// A contract of the shape the real one has, with a read-only role the
@@ -1440,7 +1495,7 @@ mod tests {
 
     #[tokio::test]
     async fn admission_is_refused_for_a_contract_outside_the_range() {
-        for declared in ["v1", "v31"] {
+        for declared in ["v1", "v32"] {
             let sc = sidecar();
             let mut req = register_req();
             req.schema_version = declared.into();
@@ -1449,7 +1504,7 @@ mod tests {
             assert!(!reply.admitted, "{declared} was admitted");
             // Both halves: what was declared, and what would be accepted.
             assert!(reply.refusal_reason.contains(declared));
-            assert!(reply.refusal_reason.contains("v2 through v30"));
+            assert!(reply.refusal_reason.contains("v2 through v31"));
             assert!(sc.registration().is_none());
         }
     }

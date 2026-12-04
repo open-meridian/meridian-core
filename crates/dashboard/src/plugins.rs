@@ -1564,6 +1564,7 @@ impl Opening {
             algorithm_id: String::new(),
             connectivity_instance_ids: self.connectivity_instance_ids,
             demo_connectivity_instance_ids: self.demo_connectivity_instance_ids,
+            statement_kind: 0,
         }
     }
 }

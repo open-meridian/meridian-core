@@ -177,7 +177,7 @@ fn tool(name: &str, method: &str, path: &str, reads: bool, checked_by: &str) -> 
         roles: vec![ROLE.into()],
         checked_by: checked_by.into(),
         accounts: vec!["account_id".into()],
-        made_on: String::new(),
+        made_on: String::new(), records: Vec::new(), sends: Vec::new(),
     }
 }
 

@@ -55,6 +55,8 @@ fn mark(partition: &str, sequence: u64) -> Watermark {
         partitions: vec![PartitionSequence {
             partition: partition.into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     }
 }

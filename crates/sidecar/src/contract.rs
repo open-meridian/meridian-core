@@ -252,6 +252,16 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// terms and pricing and sessions calendar, and the folded items; and it
 /// retires a dataset's licence_default (ruling 1032). A plugin built before
 /// sends none of them.
+/// v31 is one revision of the wire (spec/the-contract-registry-and-bundle): a
+/// refusal's facts and its new reasons; the envelope's deadline, shard
+/// generation, routed tokens, publisher sequence pair and act and scope
+/// statements; a lake write's `already_recorded` and watermark; wants
+/// listed, answered and cancelled; a restore and its pause; egress approvals
+/// and a version's egress hosts; a version's agent; install jobs; an
+/// execution's ID source; an idempotency key on every book command; a
+/// placement's send intent; and `SidecarService`'s kept state, `Now` and
+/// `IssueAgentToken`, which this sidecar answers `UNIMPLEMENTED`. A plugin
+/// built before sends none of them.
 pub use meridian_bus::constants::CONTRACT_CURRENT;
 
 /// The contract version a plugin registered with, as a number: what the
@@ -500,7 +510,7 @@ mod tests {
             admit("v1"),
             Err(
                 "the plugin was built against contract v1, older than this sidecar accepts \
-                 (v2 through v30); rebuild it against v2 or later"
+                 (v2 through v31); rebuild it against v2 or later"
                     .into()
             )
         );
@@ -509,11 +519,11 @@ mod tests {
     #[test]
     fn a_contract_newer_than_this_sidecar_is_refused_naming_both_halves() {
         assert_eq!(
-            admit("v31"),
+            admit("v32"),
             Err(
-                "the plugin was built against contract v31, newer than this sidecar \
-                 (v2 through v30); upgrade the runtime, or rebuild the plugin against \
-                 v30 or earlier"
+                "the plugin was built against contract v32, newer than this sidecar \
+                 (v2 through v31); upgrade the runtime, or rebuild the plugin against \
+                 v31 or earlier"
                     .into()
             )
         );
@@ -524,7 +534,7 @@ mod tests {
         assert_eq!(
             admit(""),
             Err(
-                "the plugin declared no contract version; this sidecar accepts v2 through v30"
+                "the plugin declared no contract version; this sidecar accepts v2 through v31"
                     .into()
             )
         );

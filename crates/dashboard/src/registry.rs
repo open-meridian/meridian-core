@@ -1255,6 +1255,7 @@ async fn update(
                 .map(|(_, value)| value.clone())
                 .collect(),
             note: field(&fields, "note").into(),
+            approved_egress_hosts: Vec::new(),
         },
         INSTALLING,
     )

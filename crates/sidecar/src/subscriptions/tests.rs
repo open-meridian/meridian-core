@@ -143,7 +143,11 @@ async fn world() -> World {
             .push(RenewWantsRequest::decode(&envelope.payload[..]).unwrap());
         Ok((
             "meridian.v1.RenewWantsReply".into(),
-            RenewWantsReply {}.encode_to_vec(),
+            RenewWantsReply {
+                results: Vec::new(),
+                watermark: None,
+            }
+            .encode_to_vec(),
         ))
     });
     let sidecar = Sidecar::under(

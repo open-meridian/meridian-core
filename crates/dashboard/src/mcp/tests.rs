@@ -118,6 +118,8 @@ fn tool(
             String::new()
         },
         roles: vec![],
+        records: Vec::new(),
+        sends: Vec::new(),
     }
 }
 

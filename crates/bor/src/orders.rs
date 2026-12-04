@@ -1640,7 +1640,8 @@ impl Ledger {
                     held.conditions
                         .remove(&(PlacementCondition::OutcomeUnknown as i32));
                 }
-                PlacementEvent::Unspecified => {}
+                // Both are refused before a report is recorded.
+                PlacementEvent::Unspecified | PlacementEvent::SendIntended => {}
             }
         }
         for (id, outcome) in outcomes {

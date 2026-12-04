@@ -64,6 +64,8 @@ pub(crate) fn as_of(sequence: u64) -> Watermark {
         partitions: vec![PartitionSequence {
             partition: PARTITION.to_string(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     }
 }
