@@ -291,6 +291,7 @@ async fn an_instance_is_moved_to_a_newer_version_from_its_source_registry_and_a_
         version: version.into(),
         approved_roles: roles.iter().map(|r| r.to_string()).collect(),
         note: "The new statement format.".into(),
+        approved_egress_hosts: Vec::new(),
     };
     // A widening approved as anything but exactly the new roles waits.
     let refused: Result<PluginLaunch, String> = ask(
@@ -381,6 +382,7 @@ async fn a_local_instance_moves_only_to_a_listing_of_its_own_plugin() {
             version: "1.4.0".into(),
             approved_roles: vec!["custody".into()],
             note: "Onto the listing.".into(),
+            approved_egress_hosts: Vec::new(),
         },
     )
     .await

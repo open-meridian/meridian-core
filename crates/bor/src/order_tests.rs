@@ -151,6 +151,7 @@ fn wired_with(store: MemoryStore) -> Wired {
                         "CHF".into(),
                     )),
                     reason: "the account's functional currency".into(),
+                    idempotency_key: String::new(),
                 },
             )?;
             Ok(crate::service::decided(made, Vec::new()))
@@ -301,6 +302,7 @@ async fn waits(w: &Wired, account: &str, on: bool) {
             account_id: account.into(),
             attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(on)),
             reason: "set by the deployment admin".into(),
+            idempotency_key: String::new(),
         },
         &As {
             person: Some(ADMIN),
@@ -1195,6 +1197,7 @@ async fn the_agents_guard_is_on_recorded_at_the_upgrade_and_refused_off() {
                 &SetAgentOrdersDemoOnlyRequest {
                     agent_orders_demo_only: on,
                     reason: reason.into(),
+                    idempotency_key: String::new(),
                 },
                 &from,
             )
@@ -1694,6 +1697,7 @@ async fn trading_instructions_are_journalled_in_their_partitions_and_read_with_t
             value: value as i32,
             reason: reason.into(),
             setter_level,
+            idempotency_key: String::new(),
         }
     };
     let admin = As {
@@ -2168,6 +2172,7 @@ async fn accept(
             execution_ids: execution_ids.iter().map(|id| id.to_string()).collect(),
             matched_order,
             note: "Confirmed with the client by phone".into(),
+            idempotency_key: String::new(),
         },
         from,
     )
@@ -2205,6 +2210,7 @@ async fn dont_know(
             execution_ids: execution_ids.iter().map(|id| id.to_string()).collect(),
             reason: reason as i32,
             text: text.into(),
+            idempotency_key: String::new(),
         },
         from,
     )

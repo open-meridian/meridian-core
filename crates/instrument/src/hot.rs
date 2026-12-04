@@ -519,6 +519,8 @@ mod tests {
             partitions: vec![PartitionSequence {
                 partition: "instruments".into(),
                 sequence,
+                epoch: 0,
+                generation: 0,
             }],
         };
         let version = |asked: u64| {

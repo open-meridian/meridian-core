@@ -191,6 +191,8 @@ pub(crate) fn stores() -> Stores {
                     partitions: vec![PartitionSequence {
                         partition: request.account_id,
                         sequence: 81234,
+                        epoch: 0,
+                        generation: 0,
                     }],
                 }),
             }
@@ -2600,6 +2602,8 @@ fn wide_stores(n: usize, delay: Duration) -> (Stores, Arc<std::sync::atomic::Ato
                 partitions: vec![PartitionSequence {
                     partition: request.account_id,
                     sequence: 1,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
         },

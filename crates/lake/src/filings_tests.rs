@@ -444,6 +444,8 @@ async fn a_filing_is_heard_every_version_and_read_by_its_filer_kind_and_filed_da
             partitions: vec![PartitionSequence {
                 partition: FILINGS.into(),
                 sequence: 0,
+                epoch: 0,
+                generation: 0,
             }],
         }),
         ..Default::default()

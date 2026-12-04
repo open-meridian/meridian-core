@@ -403,6 +403,8 @@ fn live_stores(base: Stores) -> (Stores, Live) {
                     partitions: vec![PartitionSequence {
                         partition: request.account_id,
                         sequence: 7,
+                        epoch: 0,
+                        generation: 0,
                     }],
                 }),
                 ..Default::default()

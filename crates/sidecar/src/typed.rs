@@ -1582,6 +1582,7 @@ fn refused_with(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds,
+                facts: None,
             }
             .encode_to_vec(),
         ),

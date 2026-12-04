@@ -415,6 +415,7 @@ fn told(snapshot: &Snapshot, plugin_instance_id: &str) -> PluginConfiguration {
             .launches
             .iter()
             .any(|launch| launch.instance_id == plugin_instance_id),
+        scope_statement: Vec::new(),
     }
 }
 

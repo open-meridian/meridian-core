@@ -11387,6 +11387,8 @@ async fn a_write_split_across_groups_is_answered_once_every_part_has_committed()
                         partitions: vec![meridian_pb::v1::PartitionSequence {
                             partition: dataset.clone(),
                             sequence: 0,
+                            epoch: 0,
+                            generation: 0,
                         }],
                     }),
                     ..Default::default()
@@ -12350,6 +12352,8 @@ async fn review_c4_an_answer_waits_on_the_ranges_owners_as_they_are_now() {
                     partitions: vec![meridian_pb::v1::PartitionSequence {
                         partition: dataset.clone(),
                         sequence: 0,
+                        epoch: 0,
+                        generation: 0,
                     }],
                 }),
                 ..Default::default()

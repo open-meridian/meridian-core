@@ -2778,6 +2778,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.known("contra_party_type", message.contra_party_type, domain::ContraPartyType::try_from(message.contra_party_type).is_ok())?;
         self.known("capacity", message.capacity, domain::Capacity::try_from(message.capacity).is_ok())?;
         self.known("treasury_trade_modifier", message.treasury_trade_modifier, domain::TreasuryTradeModifier::try_from(message.treasury_trade_modifier).is_ok())?;
+        self.known("execution_id_source", message.execution_id_source, domain::ExecutionIdSource::try_from(message.execution_id_source).is_ok())?;
         message.account_id = self.venue_mapped_account("meridian.v1.ReportExecutionRequest", &message.venue_account_code, &message.account_id).await?;
         let stamped0 = message.counterparty.get_or_insert_with(Default::default);
         for stamped1 in stamped0.identifiers.iter_mut() {

@@ -231,6 +231,10 @@ message LaunchPluginRequest {
   // sidecar.limits. Unset, or a field 0, takes the chart's.
   SidecarLimits limits = 10;
 
+  // The hosts it may reach, each a subset of what the version declares,
+  // purpose empty.
+  repeated EgressHost approved_egress_hosts = 11;
+
   // Tags, retired with them (decisions/026).
   reserved 5;
   reserved "approved_tags";
@@ -584,6 +588,9 @@ message PluginListing {
   // the listing that replaces it, `<organisation>/<plugin>`; empty for none.
   // Additive: an older core ignores it.
   string replaced_by = 18;
+  // Installs under way, and the last failed one per version until that
+  // version installs.
+  repeated PluginInstall install_jobs = 19;
 }
 
 // One version of a listing, in one registry.
@@ -1246,6 +1253,8 @@ message UpdatePluginRequest {
   // platform-approved roles); a widening waits for this approval.
   repeated string approved_roles = 4;
   string note = 5;
+  // The hosts it may reach, as on LaunchPluginRequest.
+  repeated EgressHost approved_egress_hosts = 6;
 }
 
 // A deployment admin keeps an instance whose version was pulled (W8.12).
@@ -1488,6 +1497,21 @@ enum PluginInstallState {
   PLUGIN_INSTALL_STATE_INSTALLING = 1;
   PLUGIN_INSTALL_STATE_INSTALLED = 2;
   PLUGIN_INSTALL_STATE_FAILED = 3;
+}
+
+// One install of a listed version, as it stands.
+message PluginInstall {
+  string listing = 1;
+  string version = 2;
+  string registry = 3;
+  // The pack whose install made it; empty for one listing's.
+  string pack = 4;
+  PluginInstallState state = 5;
+  // Plain words, for a failed install.
+  string reason = 6;
+  int64 started_at_ns = 7;
+  // 0 while it is under way.
+  int64 finished_at_ns = 8;
 }
 
 // W8.19: update every launched member to its own latest.

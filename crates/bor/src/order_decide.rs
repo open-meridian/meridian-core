@@ -2814,7 +2814,11 @@ pub fn report_placement(
     request: &ReportPlacementRequest,
 ) -> Result<Made> {
     let event = PlacementEvent::try_from(request.event).unwrap_or(PlacementEvent::Unspecified);
-    if event == PlacementEvent::Unspecified {
+    // A send intent is not recorded yet: it is refused, as before it was named.
+    if matches!(
+        event,
+        PlacementEvent::Unspecified | PlacementEvent::SendIntended
+    ) {
         return Err(malformed(
             &["event"],
             "a placement's report says what the venue did",

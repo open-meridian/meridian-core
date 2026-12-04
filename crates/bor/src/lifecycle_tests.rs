@@ -339,6 +339,7 @@ async fn a_proposal_is_answered_by_the_report_and_a_variation_released_with_a_no
             "meridian.v1.ProposeLifecycleEventsRequest",
             &ProposeLifecycleEventsRequest {
                 events: vec![expiry.clone(), variation],
+                idempotency_key: String::new(),
             },
             None,
         )
@@ -370,6 +371,7 @@ async fn a_proposal_is_answered_by_the_report_and_a_variation_released_with_a_no
     let release = |note: &str| ReleaseLifecycleEventRequest {
         event_id: proposed[1].event_id.clone(),
         note: note.into(),
+        idempotency_key: String::new(),
     };
     let refused = send(
         &bus,
@@ -668,6 +670,7 @@ async fn a_paydown_keeps_original_face_and_relieves_cost_pro_rata() {
             "meridian.v1.ProposeLifecycleEventsRequest",
             &ProposeLifecycleEventsRequest {
                 events: vec![paydown],
+                idempotency_key: String::new(),
             },
             None,
         )
@@ -683,6 +686,7 @@ async fn a_paydown_keeps_original_face_and_relieves_cost_pro_rata() {
         &ReleaseLifecycleEventRequest {
             event_id: proposed[0].event_id.clone(),
             note: "the custodian reports paydowns only as cash".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
     )
@@ -856,6 +860,7 @@ async fn what_w9_16_refuses_of_a_debt_record_is_refused_naming_the_field() {
                 redemption_price: d("100"),
                 ..debt_event(CORP, LifecycleEventKind::Redemption, "15000")
             }],
+            idempotency_key: String::new(),
         },
         None,
     )

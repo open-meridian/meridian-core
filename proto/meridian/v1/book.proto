@@ -3132,6 +3132,25 @@ message ListTradingInstructionsReply {
   uint64 control_sequence = 2;
   Watermark as_of = 3;
   string next_cursor = 4;
+  // Set while a restore pauses trading in every account; absent when none
+  // does. Not an instruction.
+  RestorePause restore_pause = 5;
+}
+
+// A restore's pause: covered acts in every account are refused until the
+// deployment is resumed.
+message RestorePause {
+  string restore_id = 1;
+  // The entry that marked it; absent until the mark is recorded.
+  JournalRef marked_by = 2;
+}
+
+// The conductor records, in the control partition, that a restore was
+// resumed, which lifts its pause. A repeat is already recorded.
+message RecordRestoreResumedRequest {
+  string restore_id = 1;
+  // The restore_id.
+  string idempotency_key = 2;
 }
 
 message ListLocatesRequest {

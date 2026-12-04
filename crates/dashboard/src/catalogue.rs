@@ -1132,6 +1132,7 @@ async fn move_account(
             account_id,
             target_partition,
             reason: asked.note,
+            idempotency_key: String::new(),
         },
         Duration::from_secs(20),
     )
@@ -1350,6 +1351,7 @@ async fn launch(
         // the pods are 3d's.
         shards: asked.shards,
         standby: asked.standby,
+        approved_egress_hosts: Vec::new(),
     };
     // Longer than the conductor gives the launcher, so its answer arrives.
     let launched: Result<PluginLaunch, String> = ask(
@@ -1845,6 +1847,7 @@ async fn update(
             version,
             approved_roles: asked.approved_roles,
             note,
+            approved_egress_hosts: Vec::new(),
         },
         Duration::from_secs(120),
     )

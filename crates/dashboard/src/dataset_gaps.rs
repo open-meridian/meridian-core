@@ -74,7 +74,8 @@ pub fn about(gap: &DatasetGap) -> String {
                 at(gap.valid_from_ns),
                 at(gap.valid_until_ns)
             ),
-            GapCause::Unspecified => format!(
+            // Not written yet.
+            GapCause::Restore | GapCause::Unspecified => format!(
                 "{} in the lake's write-ahead stream, from {} to {} by the stream's time, \
                  dataset not yet known: a dataset whose next write follows it is named then \
                  (its cause was not said)",
@@ -95,7 +96,8 @@ pub fn about(gap: &DatasetGap) -> String {
                 ". Rows held in the lake's write-ahead stream were lost \
                  before the lake recorded them; which rows is not known, possibly none."
             }
-            GapCause::Unspecified => " (its cause was not said)",
+            // Not written yet.
+            GapCause::Restore | GapCause::Unspecified => " (its cause was not said)",
         };
         format!(
             "{} in {}, valid from {} to {}: {state}{said}",

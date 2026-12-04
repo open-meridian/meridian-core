@@ -1291,7 +1291,8 @@ fn at_of(item: &ResilienceHistoryItem) -> i64 {
         Some(Item::PartitionMoveAborted(r)) => r.aborted_at_ns,
         // A plugin shard's take (step 3d, checkpoint 5, item 32).
         Some(Item::ShardTookOver(r)) => r.took_over_at_ns,
-        None => 0,
+        // No restore item is written yet.
+        Some(Item::Restore(_)) | None => 0,
     }
 }
 

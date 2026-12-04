@@ -1015,6 +1015,8 @@ fn watermark(heads: &BTreeMap<String, u64>, datasets: &BTreeSet<String>) -> Wate
         partitions.push(PartitionSequence {
             partition: dataset.clone(),
             sequence: heads.get(dataset).copied().unwrap_or(0),
+            epoch: 0,
+            generation: 0,
         });
         let ranges = heads
             .range::<str, _>((
@@ -1027,6 +1029,8 @@ fn watermark(heads: &BTreeMap<String, u64>, datasets: &BTreeSet<String>) -> Wate
                 partitions.push(PartitionSequence {
                     partition: partition.clone(),
                     sequence: *sequence,
+                    epoch: 0,
+                    generation: 0,
                 });
             }
         }
@@ -3595,6 +3599,7 @@ impl Lake {
                 &heads,
                 &[lake::EXECUTION_COST_DATASET.to_string()].into(),
             )),
+            already_recorded: false,
         })
     }
 
@@ -4873,6 +4878,7 @@ impl Lake {
                     dataset: n.dataset,
                     field: n.field,
                     reason: n.reason as i32,
+                    askable: false,
                 })
                 .collect(),
             datasets: datasets
@@ -5318,6 +5324,7 @@ impl Lake {
                     dataset: String::new(),
                     field: String::new(),
                     reason: reason as i32,
+                    askable: false,
                 }],
                 datasets: Vec::new(),
                 watermark: Some(watermark(&heads, &BTreeSet::new())),
@@ -6559,7 +6566,11 @@ impl Lake {
                 tracing::warn!(topic, %failed, "a dataset's liveness was kept and not published");
             }
         }
-        Ok(meridian_domain::v1::RecordLivenessReply { kept })
+        Ok(meridian_domain::v1::RecordLivenessReply {
+            kept,
+            already_recorded: false,
+            watermark: None,
+        })
     }
 
     /// W10.12, contract v28 (rulings 423 and 619): a `signal` plugin's
@@ -6722,6 +6733,8 @@ impl Lake {
         self.publish_control();
         Ok(RecordQualityAssessmentsReply {
             recorded: request.assessments.len() as u32,
+            already_recorded: false,
+            watermark: None,
         })
     }
 
@@ -6947,7 +6960,10 @@ impl Lake {
                 }
             }
         }
-        Ok(RenewWantsReply {})
+        Ok(RenewWantsReply {
+            results: Vec::new(),
+            watermark: None,
+        })
     }
 
     /// How many declines it holds (stage M).

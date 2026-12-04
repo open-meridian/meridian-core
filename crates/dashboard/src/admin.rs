@@ -3590,6 +3590,7 @@ async fn set_local_record_orders(
             meridian_domain::v1::SetLocalRecordOrdersRequest {
                 allows_local_record_orders: allows,
                 reason: note.clone(),
+                idempotency_key: String::new(),
             }
             .encode_to_vec(),
             None,
@@ -4477,6 +4478,7 @@ async fn move_account(
         account_id: field(&fields, "account_id").trim().to_string(),
         target_partition: field(&fields, "target_partition").trim().to_string(),
         reason: field(&fields, "note").to_string(),
+        idempotency_key: String::new(),
     };
     let arguments = serde_json::json!({
         "account_id": request.account_id,

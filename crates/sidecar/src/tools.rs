@@ -323,6 +323,8 @@ mod tests {
             checked_by: String::new(),
             accounts: vec![],
             made_on: String::new(),
+            records: Vec::new(),
+            sends: Vec::new(),
         }
     }
 

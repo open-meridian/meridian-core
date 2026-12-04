@@ -1375,6 +1375,38 @@ message WantResult {
   string want_id = 1;
   string dataset = 2;
   WantState state = 3;
+  // Set where state is WANT_STATE_DECLINED, which means every subject asked
+  // stands declined: the latest decline's reason and time.
+  UnansweredReason decline_reason = 4;
+  int64 declined_at_ns = 5;
+}
+
+// Registers the sender's wants: each a part of a read the lake could not
+// answer, where the read marked it askable.
+message RegisterWantsRequest {
+  // 1 to 500.
+  repeated RegisteredWant wants = 1;
+}
+
+// One want asked: an ObservationsWantedEvent's fields less want_id, which
+// the lake gives, and gap_id, which an asker never sets.
+message RegisteredWant {
+  string dataset = 2;
+  string data_type = 3;
+  // 1 to 500.
+  repeated SubjectRef subjects = 4;
+  repeated PriceKind kinds = 5;
+  int64 interval_ns = 6;
+  string business_date = 7;
+  int64 valid_from_ns = 8;
+  int64 valid_until_ns = 9;
+  bool standing = 10;
+  string expiration_from = 11;
+  string expiration_to = 12;
+  repeated Identifier series_keys = 13;
+  bool all_series = 14;
+
+  reserved 1, 15;
 }
 
 // RegisterWants's answer.
@@ -1397,6 +1429,65 @@ message CancelWantsReply {
   // The sequence it was answered at.
   Watermark watermark = 1;
 }
+
+// A data instance's sidecar lists the wants for its shard, or the changes
+// after a sequence.
+message ListWantsRequest {
+  // Absent for the list; set for the changes after it.
+  PartitionSequence after = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+}
+
+message ListWantsReply {
+  repeated WantEntry wants = 1;
+  Watermark watermark = 2;
+  // On every page.
+  uint64 share_sequence = 3;
+  // Where the next page starts; empty on the last page.
+  string next_cursor = 4;
+}
+
+// One want as listed, with this shard's subjects only.
+message WantEntry {
+  ObservationsWantedEvent want = 1;
+  // The sequence of the want's latest change.
+  uint64 changed_at_sequence = 2;
+  // The subjects declined.
+  repeated SubjectRef declined_subjects = 3;
+  // True: withdrawn. Set on a change only.
+  bool withdrawn = 4;
+}
+
+// One change to a want, sent to the instance serving its dataset: every
+// shard's subjects. Absent want: the shares changed, so list again.
+message WantsChangedEvent {
+  ObservationsWantedEvent want = 1;
+  repeated ShardSubjects shard_subjects = 2;
+  repeated SubjectRef declined_subjects = 3;
+  bool withdrawn = 4;
+  // This change's sequence, and the one before it for this instance; 0
+  // where that is not known.
+  uint64 sequence = 5;
+  uint64 previous_sequence = 6;
+  uint64 share_sequence = 7;
+}
+
+// One shard's subjects.
+message ShardSubjects {
+  uint32 shard = 1;
+  repeated SubjectRef subjects = 2;
+}
+
+// A data instance's sidecar says a one-off want is answered: its rows for
+// these subjects are recorded.
+message AnswerWantRequest {
+  string want_id = 1;
+  // 1 to 500.
+  repeated SubjectRef subjects = 2;
+}
+
+message AnswerWantReply {}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // W10.1, W10.2, W10.9 — entitlements, priority and the datasets

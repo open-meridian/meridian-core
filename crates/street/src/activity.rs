@@ -356,6 +356,8 @@ mod tests {
             partitions: vec![PartitionSequence {
                 partition: "street".into(),
                 sequence,
+                epoch: 0,
+                generation: 0,
             }],
         }
     }

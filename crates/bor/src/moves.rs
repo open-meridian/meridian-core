@@ -643,6 +643,7 @@ pub fn finish_opens(
                 account_id: moved.account_id.clone(),
                 target_partition: moved.to_partition.clone(),
                 reason: moved.reason.clone(),
+                idempotency_key: String::new(),
             };
             let asked = match move_account_with(bus, store, &ctx, &request, settings) {
                 // Its new partition another group's: asked of that group's

@@ -289,6 +289,7 @@ pub fn requests_marked(
             account_id: account_id.to_string(),
             attribute: Some(attribute),
             reason: reason.to_string(),
+            idempotency_key: String::new(),
         })
         .collect())
 }

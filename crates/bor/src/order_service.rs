@@ -1479,6 +1479,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 control_sequence,
                 as_of: Some(watermark_of(&page.as_of)),
                 next_cursor: page.next_cursor,
+                restore_pause: None,
             }
             .encode_to_vec(),
         ))

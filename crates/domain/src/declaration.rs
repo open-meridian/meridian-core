@@ -310,6 +310,9 @@ pub fn from_json(declared: &Declared) -> Result<PluginDeclaration, String> {
         // a v30 plugin registers as its upload says. The launcher still runs
         // one pod (3d builds the shards).
         most_shards: declared.most_shards,
+        // Not read from an upload yet.
+        agent: None,
+        egress_hosts: Vec::new(),
     })
 }
 

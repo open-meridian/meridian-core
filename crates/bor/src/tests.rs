@@ -161,6 +161,7 @@ async fn base_usd(bus: &Bus) {
                 "USD".into(),
             )),
             reason: "the account's functional currency".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
     )
@@ -1442,7 +1443,9 @@ async fn a_read_answers_within_the_scope_since_a_watermark_and_by_date() {
         within.as_of.unwrap().partitions[0],
         PartitionSequence {
             partition: "P0".into(),
-            sequence: 6
+            sequence: 6,
+            epoch: 0,
+            generation: 0,
         }
     );
     let none = list(ListPositionsRequest::default(), &[]).await.unwrap();
@@ -1465,6 +1468,8 @@ async fn a_read_answers_within_the_scope_since_a_watermark_and_by_date() {
         partitions: vec![PartitionSequence {
             partition: "P0".into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let changed = list(
@@ -1535,6 +1540,7 @@ async fn attributes_are_set_for_a_person_before_or_after_an_opening_balance() {
             code.into(),
         )),
         reason: "the fund reports in it".into(),
+        idempotency_key: String::new(),
     };
     let reply = send(
         &bus,
@@ -1618,6 +1624,7 @@ async fn a_base_currency_set_names_its_cash_instrument() {
                 "CHF".into(),
             )),
             reason: "the fund reports in it".into(),
+            idempotency_key: String::new(),
         },
         Some("local|harness"),
     )
@@ -2476,6 +2483,8 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
                     partitions: vec![meridian_pb::v1::PartitionSequence {
                         partition: partition.clone(),
                         sequence,
+                        epoch: 0,
+                        generation: 0,
                     }],
                 }),
                 ..Default::default()

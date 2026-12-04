@@ -637,6 +637,8 @@ fn a_tool(name: &str, method: &str, path: &str) -> meridian_pb::v1::ToolDeclarat
         checked_by: String::new(),
         accounts: vec![],
         made_on: String::new(),
+        records: Vec::new(),
+        sends: Vec::new(),
     }
 }
 

@@ -1234,6 +1234,14 @@ impl Bus {
             // shard and epoch on every message, which the stores' fences check.
             shard: self.shard.get().map_or(0, |(shard, _)| *shard),
             shard_epoch: self.shard.get().map_or(0, |(_, epoch)| *epoch),
+            // Not stamped yet.
+            deadline_ns: 0,
+            shard_generation: 0,
+            routed_tokens: Vec::new(),
+            publisher_sequence: 0,
+            previous_sequence: 0,
+            acting_for_assertion: Vec::new(),
+            scope_statement: Vec::new(),
         }
     }
 }

@@ -2565,6 +2565,7 @@ impl Context<'_> {
                     limits,
                     shards,
                     standby,
+                    approved_egress_hosts: Vec::new(),
                 },
                 RESTARTING,
             )
@@ -3080,6 +3081,7 @@ impl Context<'_> {
                     version,
                     approved_roles: approved,
                     note,
+                    approved_egress_hosts: Vec::new(),
                 },
                 crate::registry::INSTALLING,
             )

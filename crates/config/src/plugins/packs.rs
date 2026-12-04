@@ -1043,6 +1043,7 @@ impl Plugins {
                         version: target.version.clone(),
                         approved_roles: roles,
                         note: note.to_string(),
+                        approved_egress_hosts: Vec::new(),
                     },
                     envelope,
                 ) {

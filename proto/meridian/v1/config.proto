@@ -400,6 +400,54 @@ message WithdrawPermissionReply {
   string refusal_reason = 2;
 }
 
+// One change to an access group, or to a permission to one, as its own
+// record.
+message AccessChange {
+  uint64 change_id = 1;
+  string access_group_id = 2;
+  AccessChangeKind kind = 3;
+  // The group or the permission as it was, and as it became, in plain
+  // words; empty where there was none before, or is none after.
+  string was = 4;
+  string became = 5;
+  // The permission granted or revoked; empty otherwise.
+  string permission_id = 6;
+  // Who made it, and the delegation a person acted through, empty in a
+  // browser; when; and why.
+  string changed_by = 7;
+  int64 changed_at_ns = 8;
+  string acting_through_delegation = 9;
+  string note = 10;
+}
+
+enum AccessChangeKind {
+  ACCESS_CHANGE_KIND_UNSPECIFIED = 0;
+  ACCESS_CHANGE_KIND_DEFINED = 1;
+  ACCESS_CHANGE_KIND_CHANGED = 2;
+  // Its entries rewritten once, at an upgrade.
+  ACCESS_CHANGE_KIND_REWRITTEN = 3;
+  ACCESS_CHANGE_KIND_PERMISSION_GRANTED = 4;
+  ACCESS_CHANGE_KIND_PERMISSION_REVOKED = 5;
+  // Nothing is known of the group before this record.
+  ACCESS_CHANGE_KIND_NOT_KNOWN_BEFORE = 6;
+}
+
+// A deployment admin reads the access changes.
+message ListAccessChangesRequest {
+  // 0 for the read's default page.
+  uint32 page_size = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+  // Only changes made after it; 0 for every change.
+  int64 changed_after_ns = 3;
+}
+
+message ListAccessChangesReply {
+  repeated AccessChange changes = 1;
+  // Where the next page starts; empty on the last page.
+  string next_cursor = 2;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // W6.11 — plugin settings
 // ─────────────────────────────────────────────────────────────────────────────
@@ -650,6 +698,10 @@ message PluginConfiguration {
   // registration unchecked unless it was handed a declaration
   // (MERIDIAN_PLUGIN_DECLARATION), and then holds it to that one.
   bool launched = 13;
+
+  // The scope statement's bytes, a serialised CallerAssertion carrying a
+  // ScopeStatement, as the conductor signed them.
+  bytes scope_statement = 14;
 }
 
 // Something in a plugin's configuration changed; its sidecar asks again.
@@ -739,6 +791,13 @@ message EgressApproval {
 // Reads one instance's approvals. instance_id is required.
 message ListEgressApprovalsRequest {
   string instance_id = 1;
+}
+
+// One instance's approvals beside what its version declares.
+message ListEgressApprovalsReply {
+  repeated EgressApproval approvals = 1;
+  // Declared and not approved: what the admin has yet to decide.
+  repeated EgressHost not_approved = 2;
 }
 
 // One instance's approvals changed: all of them, whole.
@@ -1206,6 +1265,8 @@ message ResilienceHistoryItem {
     // checkpoint 5, item 32; approved 2026-11-16): shown with component the
     // instance and partition the shard.
     ShardTookOver shard_took_over = 8;
+    // A restore of the deployment's databases.
+    RestoreRecord restore = 9;
   }
 }
 
@@ -1368,6 +1429,118 @@ enum RestoreState {
   RESTORE_STATE_CHECKS_FAILED = 6;
   RESTORE_STATE_RESUMED = 7;
   RESTORE_STATE_FAILED = 8;
+}
+
+// How a restore's target was asked.
+enum RestoreForm {
+  RESTORE_FORM_UNSPECIFIED = 0;
+  // To a time.
+  RESTORE_FORM_TO_TIME = 1;
+  // To the end of the off-cluster archive.
+  RESTORE_FORM_TO_ARCHIVE_END = 2;
+  // From a backup file.
+  RESTORE_FORM_FROM_FILE = 3;
+}
+
+// A restore of the deployment's databases, as the conductor records it.
+// Each later step is appended as its own record.
+message RestoreRecord {
+  // `RST-` and a ULID.
+  string restore_id = 1;
+  // The target time as resolved, and how it was asked.
+  int64 target_ns = 2;
+  RestoreForm form = 3;
+  // The deployment admin who started it, and when.
+  string started_by = 4;
+  int64 started_at_ns = 5;
+  repeated RestoreDatabase databases = 6;
+  // Set for a restore from a file.
+  RestoreBackup backup = 7;
+  // The ownership generation before and after.
+  uint32 old_generation = 8;
+  uint32 new_generation = 9;
+  RestoreState state = 14;
+  // The deployment admin who resumed it, when, and why; and every line they
+  // acknowledged, by its ID.
+  string resumed_by = 15;
+  int64 resumed_at_ns = 16;
+  string resume_reason = 17;
+  repeated string acknowledged_ids = 18;
+  // Each step with its start and end.
+  repeated RestoreStep steps = 19;
+  // The delegation and client a person resumed it through, empty in a
+  // browser; and the prepared change it was made from, where there was one.
+  string acting_through_delegation = 20;
+  string client_name = 21;
+  string prepared_call_id = 22;
+
+  reserved 10 to 13;
+}
+
+// One database a restore brought back.
+message RestoreDatabase {}
+
+// The backup file a restore was made from.
+message RestoreBackup {}
+
+// One step of a restore.
+message RestoreStep {}
+
+// A deployment admin resumes the deployment after a restore, once every
+// store has checked it. Answered by the RestoreRecord.
+message ResumeAfterRestoreRequest {
+  string restore_id = 1;
+  // Why, kept with the record.
+  string reason = 2;
+  // Every finding, unserved item and census line, by its ID.
+  repeated string acknowledged_ids = 3;
+  string idempotency_key = 4;
+}
+
+// Reads one restore's record.
+message ReadRestoreRequest {
+  string restore_id = 1;
+}
+
+message ReadRestoreReply {
+  RestoreRecord restore = 1;
+}
+
+// Reads the restores' records, a page at a time.
+message ListRestoresRequest {
+  // 0 for the read's default page.
+  uint32 page_size = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+}
+
+message ListRestoresReply {
+  repeated RestoreRecord restores = 1;
+  // Where the next page starts; empty on the last page.
+  string next_cursor = 2;
+}
+
+// One entry of the owner map: an item of a store and the segment that owns
+// it, with its token.
+message OwnerMapEntry {
+  // The store, and its item: `P0`, `control`, or a lake range as
+  // PartitionOwner.partition names it.
+  string store = 1;
+  string item = 2;
+  string owner_segment = 3;
+  uint32 generation = 4;
+  uint64 epoch = 5;
+  OwnerMapEntryState state = 6;
+  // Set while it moves: the segment it moves to.
+  string target_owner_segment = 7;
+  // The ownership record's change sequence the map had reached.
+  uint64 map_position = 8;
+}
+
+enum OwnerMapEntryState {
+  OWNER_MAP_ENTRY_STATE_UNSPECIFIED = 0;
+  OWNER_MAP_ENTRY_STATE_OPEN = 1;
+  OWNER_MAP_ENTRY_STATE_MOVING = 2;
 }
 
 // The dashboard reads every member's health (W6.40; contract v30, stage M;

@@ -917,6 +917,7 @@ pub(super) async fn launch(
             limits,
             shards,
             standby: !field(&fields, "standby").is_empty(),
+            approved_egress_hosts: Vec::new(),
         },
         std::time::Duration::from_secs(40),
     )

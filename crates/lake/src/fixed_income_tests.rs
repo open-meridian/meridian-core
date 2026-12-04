@@ -758,6 +758,8 @@ async fn a_pools_factor_is_recorded_heard_every_version_and_read_by_payment_date
                 partitions: vec![PartitionSequence {
                     partition: FANNIE.into(),
                     sequence: 0,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
             ..Default::default()
