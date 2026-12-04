@@ -1773,10 +1773,11 @@ test-jetstream: network runtime-image tests-image
 	@# ask (/raftz): started at once, the group can stay at two of three,
 	@# and a stream is then refused "no suitable peers for placement"
 	@# (CI 46608186743; nats-server#8898). 60 s each by the clock (a read
-	@# of /raftz takes seconds while the group is short), then its /raftz
-	@# said.
+	@# of /raftz takes seconds while the group is short, and is given 5 s
+	@# at most, so one that hangs can't pass the 60 s by more than that),
+	@# then its /raftz said.
 	@for s in a b c; do \
-		$(COMPOSE_TEST) --profile tests exec -T jetstream-$$s sh -c 'end=$$(( $$(date +%s) + 60 )); while [ "$$(date +%s)" -lt "$$end" ]; do group=$$(wget -qO- "http://localhost:8222/raftz?group=_meta_" 2>/dev/null); size=$$(echo "$$group" | sed -nE "s/^ *.size.: *([0-9]+).*/\1/p" | head -1); [ "$$size" = 3 ] && [ "$$(echo "$$group" | grep -cE "known.: *true")" -eq 2 ] && exit 0; sleep 0.5; done; echo "$$group"; exit 1' \
+		$(COMPOSE_TEST) --profile tests exec -T jetstream-$$s sh -c 'end=$$(( $$(date +%s) + 60 )); while [ "$$(date +%s)" -lt "$$end" ]; do group=$$(wget -T 5 -qO- "http://localhost:8222/raftz?group=_meta_" 2>/dev/null); size=$$(echo "$$group" | sed -nE "s/^ *.size.: *([0-9]+).*/\1/p" | head -1); [ "$$size" = 3 ] && [ "$$(echo "$$group" | grep -cE "known.: *true")" -eq 2 ] && exit 0; sleep 0.5; done; echo "$$group"; exit 1' \
 			|| { echo "test-jetstream FAILED: jetstream-$$s is not one of the three peers of JetStream's metadata group after 60 s (what its /raftz said is above)" >&2; exit 1; }; \
 	done
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-queue tests \
