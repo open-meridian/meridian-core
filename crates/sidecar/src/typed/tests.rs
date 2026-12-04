@@ -3011,6 +3011,68 @@ fn every_refusal_reason_answers_the_status_the_contracts_table_gives_it() {
     assert_eq!(answered("refused, with no code".to_string()), Code::Aborted);
 }
 
+/// A component's refusal reaches the plugin with the retry-after the
+/// contract's refusals table fixes for its reason
+/// ([`crate::refusals::retry_after_seconds`]), beside the status the table
+/// gives it; never a figure the component's refusal carried. A reason the
+/// table fixes none for carries none, and one whose every refusal carries
+/// its own is held in the load test above.
+#[test]
+fn every_refusal_reason_with_a_fixed_retry_after_carries_the_tables_figure() {
+    let carried = |detail: String| {
+        let status = super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: "platform.street.command.record-holding".into(),
+            detail,
+        });
+        let bytes = status
+            .metadata()
+            .get_bin(crate::REFUSAL_METADATA)
+            .expect("a refusal")
+            .to_bytes()
+            .expect("base64 on the wire");
+        let refusal = Refusal::decode(bytes.as_ref()).expect("a Refusal");
+        (status.code(), refusal.retry_after_seconds)
+    };
+    let mut fixed = 0;
+    for number in 1..=i32::from(u8::MAX) {
+        let Ok(refusal) = RefusalReason::try_from(number) else {
+            continue;
+        };
+        if crate::refusals::retry_after_per_refusal(refusal)
+            || refusal == RefusalReason::ShardFenced
+        {
+            continue;
+        }
+        let name = refusal.as_str_name();
+        let status = crate::refusals::status_of(refusal).expect("a reason has a status");
+        match crate::refusals::retry_after_seconds(refusal) {
+            Some(seconds) => {
+                fixed += 1;
+                assert_eq!(
+                    carried(meridian_bus::refusal(number, "refused")),
+                    (status, seconds),
+                    "{name}"
+                );
+                assert_eq!(
+                    carried(meridian_bus::refusal_retrying(
+                        number,
+                        seconds + 7,
+                        "refused"
+                    )),
+                    (status, seconds),
+                    "{name}: the table's figure, not the component's"
+                );
+            }
+            None => assert_eq!(
+                carried(meridian_bus::refusal(number, "refused")),
+                (status, 0),
+                "{name}"
+            ),
+        }
+    }
+    assert!(fixed > 0, "the table fixes a retry-after for some reason");
+}
+
 /// The two reasons whose status the contract's refusals table changed from
 /// the hand-kept match it replaced (ABORTED there), held by value rather
 /// than against the table. No component's refusal reaches a plugin with
