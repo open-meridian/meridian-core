@@ -55,7 +55,7 @@ fn bus(instance: &str, backend: &Arc<MemoryBackend>) -> Bus {
     Bus::single(
         instance,
         Arc::clone(backend) as Arc<dyn crate::Backend>,
-        Arc::new(meridian_clock::SystemClock),
+        Arc::new(meridian_clock::ManualClock::at(1_000)),
     )
 }
 
