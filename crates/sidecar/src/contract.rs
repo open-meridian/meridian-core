@@ -252,6 +252,16 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// terms and pricing and sessions calendar, and the folded items; and it
 /// retires a dataset's licence_default (ruling 1032). A plugin built before
 /// sends none of them.
+/// v31 is one revision of the wire (spec/the-contract-registry-and-bundle): a
+/// refusal's facts and its new reasons; the envelope's deadline, shard
+/// generation, routed tokens, publisher sequence pair and act and scope
+/// statements; a lake write's `already_recorded` and watermark; wants
+/// listed, answered and cancelled; a restore and its pause; egress approvals
+/// and a version's egress hosts; a version's agent; install jobs; an
+/// execution's ID source; an idempotency key on every book command; a
+/// placement's send intent; and `SidecarService`'s kept state, `Now` and
+/// `IssueAgentToken`, which this sidecar answers `UNIMPLEMENTED`. A plugin
+/// built before sends none of them.
 pub use meridian_bus::constants::CONTRACT_CURRENT;
 
 /// The contract version a plugin registered with, as a number: what the
