@@ -8608,6 +8608,95 @@ async fn a_takeover_at_one_group_while_a_move_opens_for_a_later_group_leaves_the
     blocking(move || drop((alone, h)));
 }
 
+/// The re-review of b496c411, finding 2 (and the review of 6ff9564e,
+/// finding 3): a mover frozen in its open, holding the row that keeps its
+/// target group's epoch, holds no takeover in that database past the
+/// open's bound. That group's takeover waits for the row with the control
+/// head held, and every other group's takeover there waits behind it for
+/// the control head; the database ends the open's session once it has
+/// been idle in its transaction for the bound, and both go on. The open
+/// then fails as a move's open does: the partition is let go, and the
+/// sweep opens it at the epoch the takeover raised. Before, nothing bound
+/// the open: both takeovers waited for as long as the mover stayed frozen
+/// -- past a serving session's statement timeout, where each ends
+/// cancelled and its writer stops. The mover is frozen here where the
+/// open has read the epoch (`book.open.epoch`), for eight seconds or
+/// until group 0's takeover has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_opens_bound() {
+    use meridian_bor::partition_moves::{rebalance, Asked, Ended};
+    use meridian_bor::store::partition_named;
+    use meridian_changes::moves::points;
+    const FROZEN: std::time::Duration = std::time::Duration::from_secs(8);
+    let h = blocking(two_databases);
+    let partition = (0..8)
+        .map(partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 2) == 0)
+        .unwrap();
+    let held = blocking(|| Store::adopt(h.one.1.as_ref())).unwrap();
+    let accounts = accounts_in("ACC-FROZEN", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ones, zeros) = blocking(|| (store_of(&h.urls[1], 1, 2), store_of(&h.urls[1], 0, 2)));
+    type Took = std::thread::JoinHandle<Result<u64, String>>;
+    type Frozen = Arc<std::sync::Mutex<Option<(Took, Took, std::time::Duration)>>>;
+    let frozen: Frozen = Default::default();
+    points::arm("book.open.epoch", &partition, {
+        let (frozen, url) = (Arc::clone(&frozen), h.urls[1].to_string());
+        let (ones, zeros) = (Arc::clone(&ones), Arc::clone(&zeros));
+        Arc::new(move |_| {
+            // Group 1's takeover waits for its row, which the open holds.
+            let ones = std::thread::spawn(takes_over(&ones));
+            let waits = lock_waits(&url, |waits| waits >= 1 || ones.is_finished());
+            if waits < 1 || ones.is_finished() {
+                return Err("group 1's takeover did not wait for the open".into());
+            }
+            // Group 0's, behind it.
+            let began = std::time::Instant::now();
+            let zeros = std::thread::spawn(takes_over(&zeros));
+            while !zeros.is_finished() && began.elapsed() < FROZEN {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            *frozen.lock().unwrap() = Some((ones, zeros, began.elapsed()));
+            Ok(())
+        })
+    });
+    let ended = blocking(|| {
+        assert!(h.mover.begin(&partition));
+        h.mover.run(&partition, 1, &Asked::default())
+    });
+    points::disarm("book.open.epoch", &partition);
+    let (ones_took, zeros_took, waited) =
+        frozen.lock().unwrap().take().expect("the open was reached");
+    let (ones_took, zeros_took) =
+        blocking(|| (ones_took.join().unwrap(), zeros_took.join().unwrap()));
+    assert!(
+        waited < meridian_changes::serving::STATEMENT_TIMEOUT,
+        "group 0's takeover, behind group 1's, ended within a serving statement's time of a \
+         mover frozen at its open: {waited:?} ({zeros_took:?}, {ones_took:?})"
+    );
+    let raised = ones_took.expect("group 1's takeover in database 1");
+    zeros_took.expect("group 0's takeover in database 1");
+    assert!(raised > held, "{raised}");
+    // The open failed as a move's open does: let go, a pointer still.
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let tips = blocking(|| heads_of(&h.urls, &partition));
+    assert_eq!(
+        (tips[1].writer_group, tips[1].epoch),
+        (Some(1), meridian_changes::moves::POINTER),
+        "let go, its target not opened: {tips:?}"
+    );
+    // The sweep opens it, at the epoch the takeover raised.
+    blocking(|| rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover));
+    let tips = blocking(|| heads_of(&h.urls, &partition));
+    assert_eq!(
+        (tips[1].writer_group, tips[1].epoch),
+        (Some(1), raised),
+        "opened by the sweep at its group's own epoch: {tips:?}"
+    );
+    assert!(tips[1].head > 0, "written before it moved: {tips:?}");
+    blocking(move || drop((ones, zeros, h)));
+}
+
 /// C1: entries committed while a warm round copies -- one account's later
 /// entry ahead of another's earlier -- leave no hole: the switch copies from
 /// the copy's own watermark, and the target's chain is whole to the close.

@@ -220,6 +220,22 @@ pub struct PostgresStore {
 /// writes that long (the review of 2026-11-23, finding 4).
 const HEAD_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a move's open ([`PostgresStore::open_at`]) may sit idle in its
+/// transaction, and how long it may wait for a lock: 2 s each. Between its
+/// two statements the open holds the row that keeps its group's epoch
+/// (`group_epoch_held`), which that group's takeover waits for with the
+/// control head held, every other takeover in the database behind it (the
+/// re-review of b496c411, finding 2). So the row is held 4 s at most: 2 s
+/// idle, then the database ends the session; or 2 s waiting for the
+/// partition's head, then the statement fails. That leaves a takeover 1 s
+/// of a serving statement's 5 s ([`meridian_changes::serving::STATEMENT_TIMEOUT`])
+/// for the takeovers queued before it, so none is cancelled waiting, and
+/// each ends inside the 10 s a takeover has (scales-out section 3).
+const OPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+const _: () = assert!(
+    2 * OPEN_BOUND.as_millis() + 1_000 <= meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
+);
+
 impl PostgresStore {
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
@@ -5418,9 +5434,20 @@ impl PostgresStore {
     /// `partition`'s head here opened at `closing`, its digest `digest`,
     /// named writer group `group`'s at its epoch in this database: a move's
     /// target, once its source let go. Answers the epoch.
+    ///
+    /// Bounded ([`OPEN_BOUND`]): a mover frozen or slow here holds its
+    /// group's epoch against a takeover no longer than that. An open that
+    /// runs out fails as any open that fails: the caller's move fails, or
+    /// lets the partition go for the sweep to open.
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
+        tx.batch_execute(&format!(
+            "SET LOCAL lock_timeout = {bound};
+             SET LOCAL idle_in_transaction_session_timeout = {bound}",
+            bound = OPEN_BOUND.as_millis()
+        ))
+        .map_err(unavailable)?;
         let epoch = group_epoch_held(&mut tx, group)?;
         meridian_changes::moves::points::reached("book.open.epoch", partition)
             .map_err(StoreError::Unavailable)?;
