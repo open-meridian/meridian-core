@@ -25201,6 +25201,8 @@ pub struct RestoreRecord {
     pub old_generation: u32,
     #[prost(uint32, tag = "9")]
     pub new_generation: u32,
+    /// 10 to 13 are left for census, mismatches, checks and after_target,
+    /// written once each has its own typed message.
     #[prost(enumeration = "RestoreState", tag = "14")]
     pub state: i32,
     /// The deployment admin who resumed it, when, and why; and every line they
