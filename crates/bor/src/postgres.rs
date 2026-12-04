@@ -432,6 +432,48 @@ impl PostgresStore {
         // after it was read carries its new group's epoch, which is never
         // this member's deposer: looked at again at the next look.
         if !self.groups.holds_control() {
+            // As it is, with no lock: the same, as it nearly always is,
+            // takes none, as the first group's look takes none
+            // (`timeline::follow`). One statement reads whose it is, its
+            // epoch and the identity kept, so a move's switch is wholly
+            // before it or after it.
+            let identity =
+                meridian_changes::timeline::database_identity(&mut tx).map_err(unavailable)?;
+            let as_it_is = tx
+                .query_opt(
+                    "SELECT partition, writer_group, epoch, database_identity
+                       FROM book_partition_head WHERE partition = $1 AND epoch <> -1",
+                    &[&anchor],
+                )
+                .map_err(unavailable)?
+                .filter(|row| owned_in_row(self.groups, row));
+            let Some(as_it_is) = as_it_is else {
+                return Ok(Timeline::Same);
+            };
+            if !identity.is_empty()
+                && as_it_is.get::<_, i64>(2) as u64 == mine
+                && as_it_is.get::<_, String>(3) == identity
+            {
+                tx.commit().map_err(unavailable)?;
+                self.watch.settled(&identity);
+                return Ok(Timeline::Same);
+            }
+            // Not the same: this look may raise, and `raise` takes the
+            // control head, then this group's own row, then the heads. So
+            // both are taken here, in the lock order (`raise`), before
+            // the anchor, a head, is held (the review of 6ff9564e, finding
+            // 1, case D: the look held the anchor and waited for the
+            // group's row, its group's takeover the other way round).
+            tx.execute(
+                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                &[&CONTROL_PARTITION],
+            )
+            .map_err(unavailable)?;
+            tx.execute(
+                "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
+                &[&(self.groups.mine() as i32)],
+            )
+            .map_err(unavailable)?;
             let still = tx
                 .query_opt(
                     "SELECT partition, writer_group FROM book_partition_head
@@ -3410,7 +3452,14 @@ impl Store for PostgresStore {
         }
         // Rebuilt only by the writer whose epoch every partition holds.
         let epochs = tx
-            .query("SELECT epoch FROM book_partition_head FOR UPDATE", &[])
+            // The lock order (`raise`): the control head first, by
+            // name, then the other heads by partition, as `raise` takes
+            // them.
+            .query(
+                "SELECT epoch FROM book_partition_head
+                  ORDER BY partition <> $1, partition FOR UPDATE",
+                &[&CONTROL_PARTITION],
+            )
             .map_err(unavailable)?;
         for row in epochs {
             self.fence.admits(row.get::<_, i64>(0) as u64)?;
@@ -4012,23 +4061,43 @@ fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
 /// who raised it and why (step 3b, `WriterTookOver`): answer the epoch. What
 /// a takeover does, and a writer on a new database timeline (contract v30,
 /// stage C). Another group's partitions keep theirs (step 3d).
+///
+/// # The lock order
+///
+/// The one order in which a transaction of the book takes more than one of
+/// the rows that keep an epoch (the review of 6ff9564e, finding 1), kept
+/// here and named at each other place that takes them:
+///
+/// 1. the control partition's head;
+/// 2. the `book_writer_group` rows, ascending by group;
+/// 3. the other heads, by partition.
+///
+/// A transaction may pass a step over; it never goes back to an earlier
+/// one. The control head is taken by name -- by its own statement, or put
+/// first in an `ORDER BY` -- never by where a database's collation sorts
+/// `control` among `P0..Pn`: after them in the chart's database, before
+/// them under glibc's or ICU's `en_US`.
 fn raise(
     tx: &mut postgres::Transaction<'_>,
     by: &meridian_changes::TookOver,
     groups: Groups,
 ) -> std::result::Result<u64, postgres::Error> {
-    // Each row that keeps an epoch this raise sets, locked before the
-    // heads are read: the control partition's head, group 0's; this
-    // group's own row past it; every group's at one group. A move's open
-    // reads its group's under the same lock (`group_epoch_held`), so the
+    // The lock order (above), whichever group raises. First the
+    // control partition's head: every raise in a database waits here for
+    // the one before it, holding nothing, so no two wait for each other
+    // further on (the review of 6ff9564e, finding 1: group 0's raise took
+    // it first and another group's last, where the database sorts
+    // `control` after `P0`).
+    tx.execute(
+        "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+        &[&CONTROL_PARTITION],
+    )?;
+    // Second, each `book_writer_group` row this raise sets, ascending:
+    // every group's at one group, this group's own past group 0 (group
+    // 0's epoch is the control head's, held above). A move's open reads
+    // its group's epoch under the same lock (`group_epoch_held`), so the
     // two are in order: the open first, and its head is read here and
     // raised; or this first, and the open is at the epoch raised.
-    if groups.holds_control() {
-        tx.execute(
-            "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
-            &[&CONTROL_PARTITION],
-        )?;
-    }
     if !groups.several() {
         tx.execute(
             "SELECT 1 FROM book_writer_group ORDER BY writer_group FOR UPDATE",
@@ -4040,6 +4109,8 @@ fn raise(
             &[&(groups.mine() as i32)],
         )?;
     }
+    // Third, the other heads, by partition. The control head is among
+    // them wherever the database sorts it, and is held already.
     let owned: Vec<String> = tx
         .query(
             "SELECT partition, writer_group FROM book_partition_head ORDER BY partition FOR UPDATE",
@@ -4472,8 +4543,9 @@ fn own_epoch(client: &mut impl GenericClient, group: u32) -> Result<Option<u64>>
 /// (the review of 9c382a7f, finding 4: a move's open read the epoch, a
 /// takeover of its group committed, and the open wrote the head at the
 /// epoch before it -- the writer taken over admitted, its successor
-/// fenced). Never asked for while `tx` holds a head: `raise` takes the
-/// heads after this row.
+/// fenced). Steps 1 and 2 of the lock order (`raise`): group 0's is
+/// the control head, a later group's its own row, and the head the caller
+/// then writes is step 3. So never asked for while `tx` holds a head.
 fn group_epoch_held(tx: &mut postgres::Transaction<'_>, group: u32) -> Result<u64> {
     epoch_row(tx, group, " FOR SHARE")?.ok_or_else(|| no_epoch_yet(group))
 }
