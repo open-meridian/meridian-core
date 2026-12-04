@@ -1939,8 +1939,10 @@ impl Lake {
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
             if source.instance != instance {
-                return Err(format!(
-                    "{at}.meta.source.instance is not the instance recording it"
+                return Err(meridian_bus::refusal_naming(
+                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                    &[format!("{at}.meta.source.instance")],
+                    format!("{at}.meta.source.instance is not the instance recording it"),
                 ));
             }
             if !(1..=128).contains(&meta.row_key.chars().count()) {
@@ -6087,16 +6089,16 @@ impl Lake {
         // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
         // when v32 binds the sender at the broker by the request's subject.
         if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
-            return Err(refusal_with_status(
-                RefusalStatus::PermissionDenied,
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
                 &["instance".to_string()],
                 "instance: a take sent by another instance's credential is refused; a sidecar \
                  takes its own instance's shards alone",
             ));
         }
         if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
-            return Err(refusal_with_status(
-                RefusalStatus::PermissionDenied,
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
                 &["instance".to_string()],
                 "instance: a sidecar takes its own instance's shards alone",
             ));

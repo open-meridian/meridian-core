@@ -1074,6 +1074,16 @@ fn a_configuration_asked_as_another_instance_is_refused() {
         refused.contains("publisher_instance_id"),
         "the refusal names the field: {refused}"
     );
+    // Contract 31 (P31b-0, item 4): REFUSAL_REASON_SENDER_MISMATCH.
+    assert_eq!(
+        meridian_bus::read_refusal(&refused).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+        "{refused}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&refused),
+        vec!["publisher_instance_id".to_string()]
+    );
     assert_eq!(
         within_asker(Some("oms-1".into()), || crate::service::asking_plugin(
             &asked("oms-1")
@@ -1267,18 +1277,27 @@ async fn an_expected_link_refusal_carries_its_category_and_the_field() {
             meridian_bus::RefusalStatus::InvalidArgument,
             &["account_id", "new_account_name"][..],
         ),
-        (
-            link_request("other-1", "", "A new one"),
-            ADA,
-            meridian_bus::RefusalStatus::PermissionDenied,
-            &["plugin_instance_id"][..],
-        ),
     ] {
         let failed = detail(link_for(&h, request, by).await.unwrap_err());
         let (said, fields, _) = meridian_bus::read_refusal_status(&failed).expect("readable");
         assert_eq!(said, status, "{failed}");
         assert_eq!(fields, field, "{failed}");
     }
+    // Contract 31 (P31b-0, item 4): a link naming another plugin is
+    // REFUSAL_REASON_SENDER_MISMATCH, naming the field.
+    let failed = link_for(&h, link_request("other-1", "", "A new one"), ADA)
+        .await
+        .unwrap_err();
+    let at = failed.find("[refusal-reason").expect("a refusal's reason");
+    assert_eq!(
+        meridian_bus::read_refusal(&failed[at..]).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+        "{failed}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&failed[at..]),
+        vec!["plugin_instance_id".to_string()]
+    );
 }
 
 #[tokio::test]

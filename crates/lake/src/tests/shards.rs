@@ -175,6 +175,11 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
         .unwrap_err()
         .to_string();
     assert!(other.contains("its own instance's shards"), "{other}");
+    assert_eq!(
+        sender_mismatch(&other),
+        vec!["instance".to_string()],
+        "{other}"
+    );
 }
 
 /// v31a, item 3 (the access audit's mismatch 1): a take names its own
@@ -208,6 +213,7 @@ async fn a_take_asked_as_another_instance_is_refused() {
     .unwrap();
     let refused = forged.expect_err("a take asked as another instance is refused");
     assert!(refused.contains("sent by"), "{refused}");
+    assert_eq!(sender_mismatch(&refused), vec!["instance".to_string()]);
 }
 
 /// The review of v31a-core-2, F1(b): a Lease's transitions are an int32. A
