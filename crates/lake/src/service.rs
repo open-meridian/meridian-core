@@ -159,9 +159,11 @@ pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
 /// writer's recorded act, or whose answer says what a source declined or a
 /// dataset's liveness, which only the writer's commands set. The answer
 /// never depends on which member takes the read.
+/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const READ_FROM_WRITER: &str = "platform.lake.internal.read-from-writer";
 /// A write handed to the writer group owning its datasets (step 3d; the
 /// resilience spec's section 6.7): the public write, unchanged.
+/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// Whether `topic` is a lake write of datasets' rows, which a member hands
@@ -2513,6 +2515,7 @@ impl Lake {
             // Past the hold: OVERLOADED with a retry-after, as every
             // write whose rows are not all accounted for (ruled
             // 2026-11-15), so its plugin sends it again.
+            // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
             if taken < handed_rows {
                 return Err(meridian_bus::refusal_retrying(
                     meridian_pb::v1::RefusalReason::Overloaded as i32,
