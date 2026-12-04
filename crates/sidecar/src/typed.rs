@@ -277,6 +277,8 @@ pub(crate) fn stamp_of(claims: &CallerClaims, with_prepared: bool) -> Stamp {
         on_behalf_of_instance_id: String::new(),
         // Named by the bus's session as the read is asked (contract v30).
         read_after: None,
+        // Contract v31's further envelope fields: none stamped yet.
+        ..Stamp::default()
     }
 }
 
