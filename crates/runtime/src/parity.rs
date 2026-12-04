@@ -363,11 +363,11 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
     ),
     (
         "meridian.v1.DatasetLiveness",
-        "instance",
+        "instance_id",
         Held::SenderTaken,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "// Whose it is, the lake's word, never the plugin's. alive.instance = instance.clone();",
+        "// Whose it is, the lake's word, never the plugin's. alive.instance_id = instance.clone();",
     ),
     (
         "meridian.v1.LatencySnapshot",
@@ -423,12 +423,12 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
     ),
     (
         "meridian.v1.QualityAssessment",
-        "assessed_by_instance",
+        "assessed_by_instance_id",
         Held::Unchecked,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "by_instance: if assessment.assessed_by_instance.is_empty() { instance.clone() } else { \
-         assessment.assessed_by_instance.clone() },",
+        "by_instance: if assessment.assessed_by_instance_id.is_empty() { instance.clone() } else { \
+         assessment.assessed_by_instance_id.clone() },",
     ),
     (
         "meridian.v1.QueryLakeRequest",
@@ -448,11 +448,11 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
     ),
     (
         "meridian.v1.Source",
-        "instance",
+        "instance_id",
         Held::Compared,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "if source.instance != instance {",
+        "if source.instance_id != instance {",
     ),
     (
         "meridian.v1.VenueCatalogueEvent",
@@ -496,7 +496,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
     // its sender. The store takes the sender itself for these, never reading
     // the field:
     let sender_taken = [
-        ("meridian.v1.DatasetLiveness", "instance"),
+        ("meridian.v1.DatasetLiveness", "instance_id"),
         ("meridian.v1.LatencySnapshot", "instance_id"),
         ("meridian.v1.MapVenueAccountRequest", "ems_instance_id"),
         ("meridian.v1.VenueCatalogueEvent", "publisher_instance_id"),
@@ -507,7 +507,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
     // INTERIM(v32): MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
     // INTERIM(v32): MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
     // INTERIM(v32): PriceBatchReply.pricing_instance_id, security gap to v32.3
-    // INTERIM(v32): QualityAssessment.assessed_by_instance, security gap to v32.3
+    // INTERIM(v32): QualityAssessment.assessed_by_instance_id, security gap to v32.3
     // INTERIM(v32): ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
     let unchecked = [
         ("meridian.v1.CreatePlacementRequest", "ems_instance_id"),
@@ -520,7 +520,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
             "publisher_instance_id",
         ),
         ("meridian.v1.PriceBatchReply", "pricing_instance_id"),
-        ("meridian.v1.QualityAssessment", "assessed_by_instance"),
+        ("meridian.v1.QualityAssessment", "assessed_by_instance_id"),
         (
             "meridian.v1.ReportEventGroupRequest",
             "publisher_instance_id",
@@ -557,7 +557,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
                 "plugin_instance_id"
             ),
             ("meridian.v1.QueryLakeRequest", "instance_id"),
-            ("meridian.v1.Source", "instance"),
+            ("meridian.v1.Source", "instance_id"),
         ],
         "the stores' compares of a stamped field"
     );

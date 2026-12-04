@@ -1170,7 +1170,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
     let configuration = EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: DATASET.into(),
-            instance: "coinbase-1".into(),
+            instance_id: "coinbase-1".into(),
             vendor: "Coinbase".into(),
             declaration: Some(DatasetDeclaration {
                 key: "live".into(),
@@ -1184,7 +1184,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: DATASET.into(),
-            instance: "signal-1".into(),
+            instance_id: "signal-1".into(),
             allowed: true,
             ..Default::default()
         }],
@@ -1254,7 +1254,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
                         ..Default::default()
                     }],
                     source: Some(Source {
-                        instance: "coinbase-1".into(),
+                        instance_id: "coinbase-1".into(),
                         dataset: DATASET.into(),
                         ..Default::default()
                     }),

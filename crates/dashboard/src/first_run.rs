@@ -28,15 +28,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use meridian_domain::v1::first_run_check_request::Answer as CheckAnswer;
+use meridian_domain::v1::check_first_run_answer_request::Answer as CheckAnswer;
 use meridian_domain::v1::login_backend_answer::Backend;
 use meridian_domain::v1::{
     administrator_answer::Named, AddressesAnswer, AdministratorAnswer, BroughtDatabase,
-    ClaimCodePurpose, DatabaseLogin, EnrolWithCodeRequest, EnrolmentState, EnrolmentStateRequest,
-    FirstRunApplied, FirstRunCheckReply, FirstRunCheckRequest, FirstRunConfiguration,
-    FirstRunSealingKey, FirstRunSealingKeyRequest, LdapDirectoryAnswer, LocalAccountAnswer,
-    LoginBackendAnswer, OidcProviderAnswer, RedeemClaimCodeReply, RedeemClaimCodeRequest,
-    RuntimeDatabaseAnswer, SealedCredential,
+    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, ClaimCodePurpose, DatabaseLogin,
+    EnrolWithCodeRequest, EnrolmentState, FirstRunApplied, FirstRunConfiguration,
+    FirstRunSealingKey, LdapDirectoryAnswer, LocalAccountAnswer, LoginBackendAnswer,
+    OidcProviderAnswer, ReadEnrolmentStateRequest, ReadFirstRunSealingKeyRequest,
+    RedeemClaimCodeReply, RedeemClaimCodeRequest, RuntimeDatabaseAnswer, SealedCredential,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -283,8 +283,8 @@ async fn enrolment_state(app: &Arc<App>) -> EnrolmentState {
         .bus
         .call(
             ENROLMENT_STATE,
-            "meridian.v1.EnrolmentStateRequest",
-            EnrolmentStateRequest {}.encode_to_vec(),
+            "meridian.v1.ReadEnrolmentStateRequest",
+            ReadEnrolmentStateRequest {}.encode_to_vec(),
             None,
             None,
         )
@@ -448,7 +448,7 @@ async fn check(
         match ask(
             &app,
             CHECK_ANSWER,
-            "meridian.v1.FirstRunCheckRequest",
+            "meridian.v1.CheckFirstRunAnswerRequest",
             request.encode_to_vec(),
             TESTING,
         )
@@ -456,7 +456,7 @@ async fn check(
         {
             Err(failed) => findings.push((Step::Apply, failed)),
             Ok(payload) => {
-                let reply = FirstRunCheckReply::decode(&payload[..]).unwrap_or_default();
+                let reply = CheckFirstRunAnswerReply::decode(&payload[..]).unwrap_or_default();
                 if !reply.passed {
                     findings.extend(reply.findings.into_iter().map(|finding| (step, finding)));
                 }
@@ -679,7 +679,7 @@ struct Answers {
 
 impl Answers {
     /// What Check tests: everything Apply will test first, in its order.
-    fn to_check(&self) -> Vec<FirstRunCheckRequest> {
+    fn to_check(&self) -> Vec<CheckFirstRunAnswerRequest> {
         [
             CheckAnswer::RuntimeDatabase(self.database.clone()),
             CheckAnswer::LoginBackend(self.backend.clone()),
@@ -687,7 +687,7 @@ impl Answers {
             CheckAnswer::Administrator(self.administrator.clone()),
         ]
         .into_iter()
-        .map(|answer| FirstRunCheckRequest {
+        .map(|answer| CheckFirstRunAnswerRequest {
             answer: Some(answer),
         })
         .collect()
@@ -713,8 +713,8 @@ async fn answers(app: &Arc<App>, fields: &Fields) -> Result<Answers, String> {
     let key = ask(
         app,
         SEALING_KEY,
-        "meridian.v1.FirstRunSealingKeyRequest",
-        FirstRunSealingKeyRequest {}.encode_to_vec(),
+        "meridian.v1.ReadFirstRunSealingKeyRequest",
+        ReadFirstRunSealingKeyRequest {}.encode_to_vec(),
         // Answered from memory: the Job made this key when it started.
         TESTING,
     )

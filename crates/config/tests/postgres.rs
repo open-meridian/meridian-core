@@ -2419,7 +2419,7 @@ fn a_catalogue_licences_and_entitlements_are_kept_each_change_its_own_record() {
     store.set_dataset_licence(&licence(60, 4)).unwrap();
     let entitlement = |allowed: bool, at: i64| DatasetEntitlement {
         dataset: "coinbase-1:daily".into(),
-        instance: "reporting-1".into(),
+        instance_id: "reporting-1".into(),
         allowed,
         updated_by: "local|ada".into(),
         updated_at_ns: at,

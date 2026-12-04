@@ -595,12 +595,12 @@ pub async fn provisional(
 /// The usage reports the conductor sent (W3.28), newest first.
 pub async fn usage_reports(
     bus: &meridian_bus::Bus,
-) -> Result<meridian_domain::v1::ListUsageReportsReply, String> {
+) -> Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String> {
     ask(
         bus,
         LIST_USAGE_REPORTS,
-        "meridian.v1.ListUsageReportsRequest",
-        meridian_domain::v1::ListUsageReportsRequest {},
+        "meridian.v1.ListInstrumentUsageReportsRequest",
+        meridian_domain::v1::ListInstrumentUsageReportsRequest {},
         None,
         WAIT,
     )
@@ -649,7 +649,7 @@ pub fn first_recorded_ns(record: &InstrumentRecord) -> i64 {
         .map(|source| source.recorded_at_ns)
         .filter(|at| *at > 0)
         .min()
-        .unwrap_or(record.record_time_ns)
+        .unwrap_or(record.recorded_at_ns)
 }
 
 /// An age in a person's words: "3 days", "5 hours", "under an hour".
@@ -1795,7 +1795,7 @@ fn lines_controls(listed: &ListInstrumentsToCompleteReply, token: &str) -> (Stri
 
 /// The usage report's setting and the reports sent (contract v24, W3.28).
 fn usage_section(
-    reports: &Result<meridian_domain::v1::ListUsageReportsReply, String>,
+    reports: &Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String>,
     token: &str,
 ) -> String {
     let sent = match reports {
@@ -1835,7 +1835,7 @@ fn usage_section(
         ),
     };
     // The setting in force, as the reports read answers it (contract v24,
-    // ListUsageReportsReply.reports_usage); on where it was not read, the
+    // ListInstrumentUsageReportsReply.reports_usage); on where it was not read, the
     // default.
     let on = reports
         .as_ref()
@@ -1867,7 +1867,7 @@ fn usage_section(
 /// under licence, and any declared beside them; the conductor holds the
 /// choice to the platform's licence list. One line, a note and Set.
 fn licensed_form(
-    reports: &Result<meridian_domain::v1::ListUsageReportsReply, String>,
+    reports: &Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String>,
     token: &str,
 ) -> String {
     let declared: Vec<String> = reports
@@ -1922,7 +1922,7 @@ pub const USAGE_PATH: &str = "/admin/instruments/usage";
 pub fn list_page_full(
     listed: &Result<ListInstrumentsToCompleteReply, String>,
     provisional: Option<&Result<ListInstrumentsToCompleteReply, String>>,
-    usage: Option<&Result<meridian_domain::v1::ListUsageReportsReply, String>>,
+    usage: Option<&Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String>>,
     token: &str,
     notice: &str,
     calendars: &str,
@@ -3531,7 +3531,7 @@ mod provisional_tests {
     /// is preparable and at may not for agents by default.
     #[test]
     fn the_licensed_schemes_form_ticks_those_declared() {
-        let reports = Ok(meridian_domain::v1::ListUsageReportsReply {
+        let reports = Ok(meridian_domain::v1::ListInstrumentUsageReportsReply {
             reports_usage: true,
             licensed_schemes: vec!["cusip".into(), "wkn".into()],
             ..Default::default()

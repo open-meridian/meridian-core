@@ -2236,7 +2236,7 @@ impl Store for PostgresStore {
                  VALUES ($1, $2, $3, $4)",
                 &[
                     &entitlement.dataset,
-                    &entitlement.instance,
+                    &entitlement.instance_id,
                     &entitlement.encode_to_vec(),
                     &entitlement.updated_at_ns,
                 ],

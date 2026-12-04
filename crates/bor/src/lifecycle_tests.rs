@@ -445,7 +445,9 @@ async fn a_proposal_is_answered_by_the_report_and_a_variation_released_with_a_no
     .unwrap();
     assert_eq!(every.events, listed.events);
     assert!(every.events.iter().all(|e| e.account_id == ACC));
-    assert!(every.as_of.is_some_and(|mark| !mark.partitions.is_empty()));
+    assert!(every
+        .watermark
+        .is_some_and(|mark| !mark.partitions.is_empty()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

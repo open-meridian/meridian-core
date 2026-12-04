@@ -8,10 +8,10 @@ use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
     AcknowledgePullRequest, CreatePluginReply, CreatePluginRequest, InstallPluginRequest,
     LaunchPluginRequest, ListPluginUsageReportsReply, ListPluginUsageReportsRequest,
-    ListRegistryPluginsReply, ListRegistryPluginsRequest, PluginCatalogue, PluginCatalogueRequest,
-    PluginLaunch, PluginLaunchState, PluginMetadata, PluginVersion, PullAcknowledgement,
-    RecordPluginUploadRequest, RemovePluginReply, ReportsPluginUsageSetting,
-    SetReportsPluginUsageRequest, UpdatePluginRequest,
+    ListRegistryPluginsReply, ListRegistryPluginsRequest, PluginCatalogue, PluginLaunch,
+    PluginLaunchState, PluginMetadata, PluginVersion, PullAcknowledgement,
+    ReadPluginCatalogueRequest, RecordPluginUploadRequest, RemovePluginReply,
+    ReportsPluginUsageSetting, SetReportsPluginUsageRequest, UpdatePluginRequest,
 };
 use prost::Message;
 use serde_json::json;
@@ -166,8 +166,8 @@ pub(crate) async fn catalogue(h: &Harness) -> PluginCatalogue {
     ask(
         h,
         PLUGIN_CATALOGUE,
-        "meridian.v1.PluginCatalogueRequest",
-        PluginCatalogueRequest::default(),
+        "meridian.v1.ReadPluginCatalogueRequest",
+        ReadPluginCatalogueRequest::default(),
     )
     .await
     .unwrap()

@@ -1174,7 +1174,7 @@ fn version_json(version: &InstrumentVersion) -> Value {
         "client_name": version.client_name,
         "instance_id": version.instance_id,
         "note": version.note,
-        "record_time_ns": version.record_time_ns,
+        "record_time_ns": version.recorded_at_ns,
         "merged_instrument_id": version.merged_instrument_id,
     })
 }
@@ -1726,8 +1726,8 @@ async fn set_reports_usage(app: &App, caller: &Caller, arguments: &Value) -> Val
         app,
         caller,
         page::SET_REPORTS_USAGE,
-        "meridian.v1.SetReportsUsageRequest",
-        meridian_domain::v1::SetReportsUsageRequest {
+        "meridian.v1.SetReportsInstrumentUsageRequest",
+        meridian_domain::v1::SetReportsInstrumentUsageRequest {
             reports_usage: on,
             reason,
         },

@@ -1787,7 +1787,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     let refused = asking
         .call(
             &topic,
-            "meridian.v1.PluginCatalogueRequest",
+            "meridian.v1.ReadPluginCatalogueRequest",
             vec![],
             None,
             Some(Duration::from_secs(10)),
@@ -1824,7 +1824,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     asking
         .call(
             &small,
-            "meridian.v1.PluginCatalogueRequest",
+            "meridian.v1.ReadPluginCatalogueRequest",
             vec![],
             None,
             None,

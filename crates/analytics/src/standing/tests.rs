@@ -399,7 +399,7 @@ fn live_stores(base: Stores) -> (Stores, Live) {
                         ..Default::default()
                     })
                     .collect(),
-                as_of: Some(Watermark {
+                watermark: Some(Watermark {
                     partitions: vec![PartitionSequence {
                         partition: request.account_id,
                         sequence: 7,

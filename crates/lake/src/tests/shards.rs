@@ -451,14 +451,14 @@ async fn a_take_delivers_its_instance_s_standing_wants_again_and_nothing_else() 
     let h = harness();
     let dataset = |instance: &str| DatasetRef {
         dataset: format!("{instance}:daily"),
-        instance: instance.into(),
+        instance_id: instance.into(),
         vendor: "Coinbase".into(),
         declaration: Some(declaration("daily", 60)),
         ..Default::default()
     };
     let entitled = |dataset: &str, reader: &str| DatasetEntitlement {
         dataset: dataset.into(),
-        instance: reader.into(),
+        instance_id: reader.into(),
         allowed: true,
         ..Default::default()
     };
@@ -567,7 +567,7 @@ async fn standing_wants(
     h.lake.configured(&EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: format!("{INSTANCE}:daily"),
-            instance: INSTANCE.into(),
+            instance_id: INSTANCE.into(),
             vendor: "Coinbase".into(),
             declaration: Some(declaration("daily", 60)),
             ..Default::default()
@@ -575,7 +575,7 @@ async fn standing_wants(
         licences: vec![],
         entitlements: vec![DatasetEntitlement {
             dataset: format!("{INSTANCE}:daily"),
-            instance: "reporting-1".into(),
+            instance_id: "reporting-1".into(),
             allowed: true,
             ..Default::default()
         }],

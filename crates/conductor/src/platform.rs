@@ -1293,7 +1293,7 @@ pub fn event_group_reply_from_json(
                 series_id: text_of(group.get("series_id")),
                 version: int_of(group.get("version")).max(1),
                 valid_from_ns: int_of(group.get("valid_from_ns")),
-                record_time_ns: 0,
+                recorded_at_ns: 0,
                 provisional: false,
                 sequence: 0,
             })
@@ -1809,7 +1809,7 @@ fn into_venue(venue: WireVenue) -> Result<VenueRecord, PlatformError> {
         time_zone: venue.time_zone,
         version: venue.version,
         valid_from_ns: venue.valid_from_ns,
-        record_time_ns: venue.record_time_ns,
+        recorded_at_ns: venue.record_time_ns,
         lifecycle_state,
     })
 }
@@ -2030,7 +2030,7 @@ fn into_record(record: WireRecord) -> Result<PbInstrument, PlatformError> {
         lifecycle_state,
         version: record.version,
         valid_from_ns: record.valid_from_ns,
-        record_time_ns: record.record_time_ns,
+        recorded_at_ns: record.record_time_ns,
         template_id: record.template_id,
         template_version: record.template_version,
         listed_option,

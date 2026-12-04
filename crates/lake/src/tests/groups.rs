@@ -125,7 +125,7 @@ fn two_datasets() -> EntitlementsChangedEvent {
     let mut configured = configuration(true, &[]);
     configured.datasets[1] = DatasetRef {
         dataset: "coinbase-1:hourly".into(),
-        instance: "coinbase-1".into(),
+        instance_id: "coinbase-1".into(),
         vendor: "Coinbase".into(),
         declaration: Some(declaration("hourly", 0)),
         ..Default::default()

@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use meridian_domain::v1::{
-    DatabaseLogin, FirstRunApplied, FirstRunCheckReply, FirstRunCheckRequest,
+    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunApplied,
     FirstRunConfiguration, FirstRunSealingKey, LdapDirectoryAnswer, OidcProviderAnswer,
 };
 use meridian_first_run::cluster::ApiServer;
@@ -105,7 +105,7 @@ fn run() -> Result<(), String> {
             bus.serve(SEALING_KEY, move |envelope| {
                 expect(
                     &envelope.payload_type,
-                    "meridian.v1.FirstRunSealingKeyRequest",
+                    "meridian.v1.ReadFirstRunSealingKeyRequest",
                 )?;
                 let key = FirstRunSealingKey {
                     public_key: answering.key.public_key(),
@@ -119,12 +119,15 @@ fn run() -> Result<(), String> {
 
             let checking = Arc::clone(&first_run);
             bus.serve(CHECK, move |envelope| {
-                expect(&envelope.payload_type, "meridian.v1.FirstRunCheckRequest")?;
-                let request = FirstRunCheckRequest::decode(&envelope.payload[..])
+                expect(
+                    &envelope.payload_type,
+                    "meridian.v1.CheckFirstRunAnswerRequest",
+                )?;
+                let request = CheckFirstRunAnswerRequest::decode(&envelope.payload[..])
                     .map_err(|failed| format!("undecodable check: {failed}"))?;
-                let reply: FirstRunCheckReply = checking.check(&request);
+                let reply: CheckFirstRunAnswerReply = checking.check(&request);
                 Ok((
-                    "meridian.v1.FirstRunCheckReply".to_string(),
+                    "meridian.v1.CheckFirstRunAnswerReply".to_string(),
                     reply.encode_to_vec(),
                 ))
             });

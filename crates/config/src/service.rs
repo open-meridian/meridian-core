@@ -67,13 +67,14 @@ use std::sync::{Arc, Mutex};
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::setting_table;
 use meridian_domain::v1::{
-    AccessRecordsRequest, AccountRecord, AccountState, Accounts, AccountsRequest, ClaimCodePurpose,
-    CloseAccountRequest, DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
+    AccountRecord, AccountState, Accounts, ClaimCodePurpose, CloseAccountRequest,
+    DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
     DefineUserGroupRequest, DiagnosticBundle, DiagnosticBundleReceipt, ExternalAccountLink,
-    GrantPermissionRequest, LinkExternalAccountRequest, Permission, PluginConfiguration,
-    PluginConfigurationChangedEvent, PluginConfigurationRequest, PluginReport, PluginSettingValue,
-    PluginSettingsRecord, RedeemClaimCodeReply, RedeemClaimCodeRequest, SetPluginSettingsRequest,
-    SignInRecord, UserGroup, WithdrawPermissionReply, WithdrawPermissionRequest,
+    GrantPermissionRequest, LinkExternalAccountRequest, ListAccountsRequest, Permission,
+    PluginConfiguration, PluginConfigurationChangedEvent, PluginReport, PluginSettingValue,
+    PluginSettingsRecord, ReadAccessRecordsRequest, ReadPluginConfigurationRequest,
+    RedeemClaimCodeReply, RedeemClaimCodeRequest, RevokePermissionReply, RevokePermissionRequest,
+    SetPluginSettingsRequest, SignInRecord, UserGroup,
 };
 use meridian_domain::v1::{
     ExternalAccountsEvent, PluginLaunchState, ResolveInstrumentReply, ResolveInstrumentRequest,
@@ -1507,10 +1508,10 @@ pub fn serve_with(
         &context,
         ACCESS_RECORDS,
         (
-            "meridian.v1.AccessRecordsRequest",
+            "meridian.v1.ReadAccessRecordsRequest",
             "meridian.v1.AccessRecords",
         ),
-        |cx, _: AccessRecordsRequest, _| {
+        |cx, _: ReadAccessRecordsRequest, _| {
             let snapshot = cx.snapshot()?;
             Ok(access_records_from(&snapshot, cx.clock.now_ns()))
         },
@@ -1617,8 +1618,8 @@ pub fn serve_with(
     answer(
         &context,
         crate::archive::READ_MOVES,
-        ("meridian.v1.ReadMovesRequest", "meridian.v1.ReadMovesReply"),
-        |cx, request: meridian_domain::v1::ReadMovesRequest, _| {
+        ("meridian.v1.ListMovesRequest", "meridian.v1.ListMovesReply"),
+        |cx, request: meridian_domain::v1::ListMovesRequest, _| {
             crate::archive::read_moves(cx.store.as_ref(), &*cx.snapshot()?, &request)
         },
     );
@@ -1937,10 +1938,10 @@ pub fn serve_with(
         &context,
         SET_REPORTS_USAGE,
         (
-            "meridian.v1.SetReportsUsageRequest",
+            "meridian.v1.SetReportsInstrumentUsageRequest",
             "meridian.v1.ReportsUsageSetting",
         ),
-        |cx, request: meridian_domain::v1::SetReportsUsageRequest, envelope| {
+        |cx, request: meridian_domain::v1::SetReportsInstrumentUsageRequest, envelope| {
             let by = subject(envelope);
             if by.is_empty() {
                 return Err(
@@ -2521,11 +2522,11 @@ pub fn serve_with(
         &context,
         LIST_USAGE_REPORTS,
         (
-            "meridian.v1.ListUsageReportsRequest",
-            "meridian.v1.ListUsageReportsReply",
+            "meridian.v1.ListInstrumentUsageReportsRequest",
+            "meridian.v1.ListInstrumentUsageReportsReply",
         ),
-        |cx, _request: meridian_domain::v1::ListUsageReportsRequest, _| {
-            Ok(meridian_domain::v1::ListUsageReportsReply {
+        |cx, _request: meridian_domain::v1::ListInstrumentUsageReportsRequest, _| {
+            Ok(meridian_domain::v1::ListInstrumentUsageReportsReply {
                 reports: cx.store.usage_reports(52).map_err(|f| f.to_string())?,
                 // The setting in force, so the page says whether the report
                 // is on (W3.28, contract v24), and the schemes declared
@@ -2651,8 +2652,8 @@ pub fn serve_with(
     answer(
         &context,
         ACCOUNTS,
-        ("meridian.v1.AccountsRequest", "meridian.v1.Accounts"),
-        |cx, _: AccountsRequest, envelope| {
+        ("meridian.v1.ListAccountsRequest", "meridian.v1.Accounts"),
+        |cx, _: ListAccountsRequest, envelope| {
             // The book reading as itself, to place a new account by its
             // owner label (step 3d; matrix row ReadAccountsForPlacement,
             // W6.39, ruled 2026-11-13): every account's record, as held. Told
@@ -2856,10 +2857,10 @@ pub fn serve_with(
         &context,
         WITHDRAW_PERMISSION,
         (
-            "meridian.v1.WithdrawPermissionRequest",
-            "meridian.v1.WithdrawPermissionReply",
+            "meridian.v1.RevokePermissionRequest",
+            "meridian.v1.RevokePermissionReply",
         ),
-        |cx, request: WithdrawPermissionRequest, envelope| {
+        |cx, request: RevokePermissionRequest, envelope| {
             // Contract v28 (W6.7, ruling 549): why, required, on the
             // withdrawal's own record (decisions/031).
             let note = request.note.trim();
@@ -2897,16 +2898,16 @@ pub fn serve_with(
                         "permission withdrawn"
                     );
                     cx.announce(&before)?;
-                    WithdrawPermissionReply {
+                    RevokePermissionReply {
                         withdrawn: true,
                         refusal_reason: String::new(),
                     }
                 }
-                Withdrawal::Unknown => WithdrawPermissionReply {
+                Withdrawal::Unknown => RevokePermissionReply {
                     withdrawn: false,
                     refusal_reason: format!("there is no permission {}", request.permission_id),
                 },
-                Withdrawal::LastAdmin => WithdrawPermissionReply {
+                Withdrawal::LastAdmin => RevokePermissionReply {
                     withdrawn: false,
                     refusal_reason: "the last permission to deployment admin".into(),
                 },
@@ -3013,10 +3014,10 @@ pub fn serve_with(
         &context,
         PLUGIN_CONFIGURATION,
         (
-            "meridian.v1.PluginConfigurationRequest",
+            "meridian.v1.ReadPluginConfigurationRequest",
             "meridian.v1.PluginConfiguration",
         ),
-        |cx, _: PluginConfigurationRequest, envelope| {
+        |cx, _: ReadPluginConfigurationRequest, envelope| {
             let plugin = asking_plugin(envelope)?;
             Ok(configuration(&*cx.snapshot()?, &plugin, &cx.key))
         },

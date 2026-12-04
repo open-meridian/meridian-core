@@ -788,7 +788,7 @@ fn filing_from_form(fields: &Value) -> Result<FileTicketRequest, Refused> {
             .ok_or_else(|| Refused::invalid("kind", "defect, discrepancy, request or question"))?,
         concerns: Some(TicketSubject {
             kind,
-            instance,
+            instance_id: instance,
             version: String::new(),
         }),
         step: field(fields, "step").to_string(),

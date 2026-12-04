@@ -15,7 +15,7 @@ use meridian_domain::v1::{
     ExternalAccountLink, Permission, SignInRecord, UserGroup,
 };
 use meridian_pb::v1::{
-    FileTicketReply, FileTicketRequest, ReadFiledTicketsReply, ReadFiledTicketsRequest, TicketKind,
+    FileTicketReply, FileTicketRequest, ListFiledTicketsReply, ListFiledTicketsRequest, TicketKind,
     TicketReference, TicketSubject,
 };
 use prost::Message;
@@ -231,7 +231,7 @@ fn filing(title: &str, seen: &str, concerns: &str) -> FileTicketRequest {
             } else {
                 concerns.into()
             },
-            instance: if concerns.contains('-') {
+            instance_id: if concerns.contains('-') {
                 concerns.into()
             } else {
                 String::new()
@@ -454,7 +454,7 @@ async fn a_seen_text_claiming_to_be_staff_is_shown_as_the_filers() {
 async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
     let app = app();
     let mut asked = filing("Break still open", "Seen on the reconciliation page.", OPS);
-    asked.concerns.as_mut().unwrap().instance = String::new();
+    asked.concerns.as_mut().unwrap().instance_id = String::new();
     asked.idempotency_key = "break-1".into();
     let first = as_sidecar(&app, OPS, BEN, asked.clone()).await.unwrap();
     assert_eq!((first.outcome.as_str(), first.seen_count), ("made", 1));
@@ -477,7 +477,7 @@ async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
     assert!(as_itself.starts_with("permission_denied: "), "{as_itself}");
     // About another plugin.
     let mut about = asked.clone();
-    about.concerns.as_mut().unwrap().instance = "custody-1".into();
+    about.concerns.as_mut().unwrap().instance_id = "custody-1".into();
     let refused = as_sidecar(&app, OPS, BEN, about).await.unwrap_err();
     assert!(refused.starts_with("invalid_argument: concerns.instance: custody-1 is another plugin"));
 
@@ -487,8 +487,8 @@ async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
         .bus
         .call_stamped(
             FILED_TICKETS,
-            "meridian.v1.ReadFiledTicketsRequest",
-            ReadFiledTicketsRequest {
+            "meridian.v1.ListFiledTicketsRequest",
+            ListFiledTicketsRequest {
                 idempotency_keys: vec!["break-1".into()],
                 ..Default::default()
             }
@@ -502,7 +502,7 @@ async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
         )
         .await
         .unwrap();
-    let back = ReadFiledTicketsReply::decode(bytes.as_slice()).unwrap();
+    let back = ListFiledTicketsReply::decode(bytes.as_slice()).unwrap();
     assert_eq!(back.tickets.len(), 1);
     assert_eq!(back.tickets[0].seen_count, 2);
     assert_eq!(
@@ -514,8 +514,8 @@ async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
         .bus
         .call_stamped(
             FILED_TICKETS,
-            "meridian.v1.ReadFiledTicketsRequest",
-            ReadFiledTicketsRequest {
+            "meridian.v1.ListFiledTicketsRequest",
+            ListFiledTicketsRequest {
                 ticket_ids: vec![first.ticket_id.clone()],
                 ..Default::default()
             }
@@ -529,7 +529,7 @@ async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
         )
         .await
         .unwrap();
-    assert!(ReadFiledTicketsReply::decode(bytes.as_slice())
+    assert!(ListFiledTicketsReply::decode(bytes.as_slice())
         .unwrap()
         .tickets
         .is_empty());

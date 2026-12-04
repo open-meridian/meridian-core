@@ -91,7 +91,7 @@ pub fn list_positions(
         positions: page.positions.iter().map(to_wire_position).collect(),
         unresolved: page.unresolved.iter().map(to_wire_unresolved).collect(),
         next_cursor: page.next_cursor,
-        as_of: Some(as_of(page.as_of)),
+        watermark: Some(as_of(page.as_of)),
     })
 }
 
@@ -117,7 +117,7 @@ pub fn list_statements(
             .map(|(statement, counts)| statement_recorded(statement, *counts))
             .collect(),
         next_cursor: page.next_cursor,
-        as_of: Some(as_of(page.as_of)),
+        watermark: Some(as_of(page.as_of)),
     })
 }
 
@@ -544,7 +544,7 @@ mod tests {
     fn a_read_answers_its_watermark_and_a_read_since_one_what_changed() {
         let (store, statement_id) = street();
         let first = list_positions(&store, &every_account(), &Scope::Everything).unwrap();
-        let at_first = first.as_of.unwrap().partitions[0].sequence;
+        let at_first = first.watermark.unwrap().partitions[0].sequence;
         assert_eq!(
             at_first, 2,
             "the resolved row's position, and the statement's completion"
@@ -681,7 +681,7 @@ mod tests {
             .map(|s| s.account_id.as_str())
             .collect();
         assert_eq!(read, ["ACC-1", "ACC-2"], "the open one is not listed");
-        assert_eq!(all.as_of.unwrap().partitions[0].sequence, 2);
+        assert_eq!(all.watermark.unwrap().partitions[0].sequence, 2);
 
         let scoped = statements(&within(&["ACC-2"]), ListStatementsRequest::default());
         assert_eq!(scoped.statements.len(), 1);

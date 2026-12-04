@@ -16,10 +16,11 @@
 use std::collections::BTreeMap;
 
 use meridian_domain::v1::{
-    administrator_answer::Named, first_run_check_request::Answer, login_backend_answer::Backend,
-    AddressesAnswer, AdministratorAnswer, BroughtDatabase, DatabaseLogin, FirstRunApplied,
-    FirstRunCheckReply, FirstRunCheckRequest, FirstRunConfiguration, LdapDirectoryAnswer,
-    LoginBackendAnswer, OidcProviderAnswer, RuntimeDatabaseAnswer,
+    administrator_answer::Named, check_first_run_answer_request::Answer,
+    login_backend_answer::Backend, AddressesAnswer, AdministratorAnswer, BroughtDatabase,
+    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunApplied,
+    FirstRunConfiguration, LdapDirectoryAnswer, LoginBackendAnswer, OidcProviderAnswer,
+    RuntimeDatabaseAnswer,
 };
 
 use crate::cluster::{Cluster, Workload};
@@ -197,7 +198,7 @@ impl FirstRun {
     }
 
     /// W7.4. Test one answer, writing nothing.
-    pub fn check(&self, request: &FirstRunCheckRequest) -> FirstRunCheckReply {
+    pub fn check(&self, request: &CheckFirstRunAnswerRequest) -> CheckFirstRunAnswerReply {
         let findings = match &request.answer {
             Some(Answer::RuntimeDatabase(database)) => self.check_database(database),
             Some(Answer::LoginBackend(backend)) => self.check_backend(backend),
@@ -205,7 +206,7 @@ impl FirstRun {
             Some(Answer::Administrator(administrator)) => check_administrator(administrator),
             None => vec!["nothing to check".into()],
         };
-        FirstRunCheckReply {
+        CheckFirstRunAnswerReply {
             passed: findings.is_empty(),
             findings,
         }
@@ -411,7 +412,7 @@ impl FirstRun {
         .into_iter()
         .flatten()
         {
-            let checked = self.check(&FirstRunCheckRequest {
+            let checked = self.check(&CheckFirstRunAnswerRequest {
                 answer: Some(answer),
             });
             if !checked.passed {

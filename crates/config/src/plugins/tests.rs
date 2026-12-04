@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
-    CreatePluginReply, CreatePluginRequest, LaunchPluginRequest, PluginCatalogue,
-    PluginCatalogueRequest, PluginLaunch, PluginLaunchState, PluginMetadata, PluginVersion,
+    CreatePluginReply, CreatePluginRequest, LaunchPluginRequest, PluginCatalogue, PluginLaunch,
+    PluginLaunchState, PluginMetadata, PluginVersion, ReadPluginCatalogueRequest,
     RecordPluginUploadRequest, RemovePluginReply, RemovePluginRequest, StopPluginRequest,
 };
 use prost::Message;
@@ -191,8 +191,8 @@ async fn catalogue(bus: &Bus) -> PluginCatalogue {
     ask(
         bus,
         PLUGIN_CATALOGUE,
-        "meridian.v1.PluginCatalogueRequest",
-        PluginCatalogueRequest::default(),
+        "meridian.v1.ReadPluginCatalogueRequest",
+        ReadPluginCatalogueRequest::default(),
     )
     .await
     .unwrap()

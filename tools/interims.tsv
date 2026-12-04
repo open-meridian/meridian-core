@@ -73,7 +73,7 @@ v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, securit
 v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	PriceBatchReply.pricing_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance, security gap to v32.3
+v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/tests/it/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/runtime/tests/it/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]

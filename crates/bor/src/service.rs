@@ -991,7 +991,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             }
             let mut reply = ListLifecycleEventsReply {
                 events: page,
-                as_of: Some(crate::store::watermark_of(&as_of)),
+                watermark: Some(crate::store::watermark_of(&as_of)),
                 next_cursor: if next < counted {
                     next.to_string()
                 } else {
@@ -1317,7 +1317,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut reply = ListPositionsReply {
                 positions: page.records,
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1356,7 +1356,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut reply = ListBreaksReply {
                 breaks: page.records,
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1394,7 +1394,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut reply = ListAccountFiguresReply {
                 figures: page.records,
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1445,7 +1445,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                     })
                     .collect(),
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,

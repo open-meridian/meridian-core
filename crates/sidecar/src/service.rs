@@ -13,8 +13,8 @@ use meridian_bus::Bus;
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
     AccountScopeDelivery, FileTicketReply, FileTicketRequest, HeartbeatReply, HeartbeatRequest,
-    LeaveReply, LeaveRequest, PluginAccessReply, PluginAccessRequest, ReadFiledTicketsReply,
-    ReadFiledTicketsRequest, RecordMoveReply, RecordMoveRequest, RegisterReply, RegisterRequest,
+    LeaveReply, LeaveRequest, ListFiledTicketsReply, ListFiledTicketsRequest, PluginAccessReply,
+    PluginAccessRequest, RecordMoveReply, RecordMoveRequest, RegisterReply, RegisterRequest,
     SettingsDelivery, WatchAccountScopeRequest, WatchSettingsRequest,
 };
 use tokio_stream::Stream;
@@ -829,10 +829,10 @@ impl SidecarService for Sidecar {
     }
 
     /// W4.12: what became of the tickets this plugin filed.
-    async fn filed_tickets(
+    async fn list_filed_tickets(
         &self,
-        request: Request<ReadFiledTicketsRequest>,
-    ) -> Result<Response<ReadFiledTicketsReply>, Status> {
+        request: Request<ListFiledTicketsRequest>,
+    ) -> Result<Response<ListFiledTicketsReply>, Status> {
         self.filed_tickets_for_person(request).await
     }
 

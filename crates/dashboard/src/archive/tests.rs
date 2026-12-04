@@ -3,8 +3,8 @@
 //! read-moves.yaml and plugin-report.yaml give them.
 
 use meridian_domain::v1::{
-    AccessRecords, Hold, MoveRecord, PluginArchive, PluginReport, PluginSettingValue,
-    PluginSettingsRecord, ReadMovesReply,
+    AccessRecords, Hold, ListMovesReply, MoveRecord, PluginArchive, PluginReport,
+    PluginSettingValue, PluginSettingsRecord,
 };
 use meridian_pb::v1::{
     MoveOutcome, PluginDeclaration, RawRecordKind, RecordMoveRequest, StorageDeclaration,
@@ -63,8 +63,8 @@ fn moved(outcome: MoveOutcome, rule: &str) -> RecordMoveRequest {
     }
 }
 
-fn reply(allowed: bool) -> ReadMovesReply {
-    ReadMovesReply {
+fn reply(allowed: bool) -> ListMovesReply {
+    ListMovesReply {
         moves: vec![
             MoveRecord {
                 r#move: Some(moved(MoveOutcome::Restored, "")),
@@ -98,7 +98,7 @@ fn reply(allowed: bool) -> ReadMovesReply {
     }
 }
 
-fn drawn(records: &AccessRecords, moves: &Result<ReadMovesReply, String>, admin: bool) -> String {
+fn drawn(records: &AccessRecords, moves: &Result<ListMovesReply, String>, admin: bool) -> String {
     let report = report();
     let (records, moves) = sections(&Panel {
         instance: INSTANCE,

@@ -29,7 +29,7 @@
 //! AddTicketNote ([`add_note`]), CountTickets ([`count`]), WorkTicket
 //! ([`work`], a person's at the page alone), ReadInbox and MarkNoticesRead
 //! ([`read_inbox`], [`mark_read`]); and the plugin's two bus rows,
-//! PluginFilesTicket and ReadFiledTickets ([`plugin`]). Over HTTP, and as
+//! PluginFilesTicket and ListFiledTickets ([`plugin`]). Over HTTP, and as
 //! the pages a person works them on, [`pages`]; through `/mcp`,
 //! [`crate::mcp::tickets`].
 
@@ -44,8 +44,8 @@ use meridian_pb::bounds::{
     FILE_TICKET_REQUEST_TITLE_LENGTH, TICKET_NOTE_NOTE_LENGTH, TICKET_REFERENCE_VALUE_LENGTH,
 };
 use meridian_pb::v1::{
-    FileTicketReply, FileTicketRequest, FiledTicket, ReadFiledTicketsReply,
-    ReadFiledTicketsRequest, TicketKind, TicketNoteKind, TicketReference, TicketResolution,
+    FileTicketReply, FileTicketRequest, FiledTicket, ListFiledTicketsReply,
+    ListFiledTicketsRequest, TicketKind, TicketNoteKind, TicketReference, TicketResolution,
     TicketState,
 };
 use serde_json::{json, Value};
@@ -68,7 +68,7 @@ use store::Inserted;
 /// A plugin's ticket, filed with the dashboard (PluginFilesTicket, W4.12):
 /// the first topic the dashboard answers.
 pub const FILE_TICKET: &str = "platform.config.command.file-ticket";
-/// What became of a plugin's tickets (ReadFiledTickets, W4.12).
+/// What became of a plugin's tickets (ListFiledTickets, W4.12).
 pub const FILED_TICKETS: &str = "platform.config.query.filed-tickets";
 
 /// What a ticket may concern, and what a reference may name (the
@@ -965,7 +965,7 @@ pub fn filing_from_json(said: &Value, also: &[&str]) -> Result<FileTicketRequest
             }
             Some(meridian_pb::v1::TicketSubject {
                 kind: text(object, "kind", "concerns.kind")?,
-                instance: text(object, "instance", "concerns.instance")?,
+                instance_id: text(object, "instance", "concerns.instance")?,
                 version: String::new(),
             })
         }
@@ -1105,7 +1105,7 @@ pub async fn file(
         ..Subject::default()
     };
     if concerns.kind == "plugin" {
-        let instance = concerns.instance.trim();
+        let instance = concerns.instance_id.trim();
         if by_plugin {
             if !instance.is_empty() && instance != actor.author.instance {
                 return Err(Refused::invalid(
@@ -1149,7 +1149,7 @@ pub async fn file(
             subject.plugin = launch.name;
             subject.version = launch.version;
         }
-    } else if !concerns.instance.is_empty() {
+    } else if !concerns.instance_id.is_empty() {
         return Err(Refused::invalid(
             "concerns.instance",
             format!("a ticket concerning {} names no plugin", concerns.kind),
@@ -2058,7 +2058,7 @@ pub async fn mark_read(app: &App, subject: &str, ticket_ids: &[String]) -> Resul
         .await
 }
 
-// ── ReadFiledTickets (W4.12) ─────────────────────────────────────────────────
+// ── ListFiledTickets (W4.12) ─────────────────────────────────────────────────
 
 /// What became of the tickets `instance` filed: by the tickets named, by
 /// the keys named, or everything since a cursor. State, resolution, seen
@@ -2067,8 +2067,8 @@ pub async fn mark_read(app: &App, subject: &str, ticket_ids: &[String]) -> Resul
 pub async fn filed(
     app: &App,
     instance: &str,
-    asked: &ReadFiledTicketsRequest,
-) -> Result<ReadFiledTicketsReply, Refused> {
+    asked: &ListFiledTicketsRequest,
+) -> Result<ListFiledTicketsReply, Refused> {
     let theirs =
         |t: &Ticket| t.filed_by.provenance == Provenance::Plugin && t.filed_by.instance == instance;
     let mut found = Vec::new();
@@ -2104,7 +2104,7 @@ pub async fn filed(
                 .unwrap_or_default();
         }
     }
-    Ok(ReadFiledTicketsReply {
+    Ok(ListFiledTicketsReply {
         tickets: found
             .iter()
             .filter(|t| theirs(t))

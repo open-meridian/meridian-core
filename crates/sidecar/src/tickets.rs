@@ -3,10 +3,10 @@
 //! only files as a person").
 //!
 //! Two calls on the plugin's own sidecar, `SidecarService.FileTicket` and
-//! `FiledTickets`, as W4.10's `PluginAccess` is: every plugin may file,
+//! `ListFiledTickets`, as W4.10's `PluginAccess` is: every plugin may file,
 //! whatever its roles or none, and no role is granted a `config` topic. The
 //! sidecar answers by asking on the bus as itself (PluginFilesTicket,
-//! ReadFiledTickets), for the instance it serves and no other, with the
+//! ListFiledTickets), for the instance it serves and no other, with the
 //! person stamped on the envelope.
 //!
 //! Each call carries the assertion the plugin was handed for the person
@@ -43,8 +43,8 @@ use meridian_pb::bounds::{
     FILE_TICKET_REQUEST_TITLE_LENGTH, TICKET_REFERENCE_VALUE_LENGTH,
 };
 use meridian_pb::v1::{
-    CallerAssertion, CallerClaims, FileTicketReply, FileTicketRequest, ReadFiledTicketsReply,
-    ReadFiledTicketsRequest, RefusalReason, TicketKind,
+    CallerAssertion, CallerClaims, FileTicketReply, FileTicketRequest, ListFiledTicketsReply,
+    ListFiledTicketsRequest, RefusalReason, TicketKind,
 };
 use prost::Message;
 use tonic::metadata::MetadataMap;
@@ -208,20 +208,20 @@ impl Sidecar {
             return Err(at_path(Code::InvalidArgument, "concerns.kind", words));
         }
         if concerns.kind == "plugin" {
-            if !concerns.instance.is_empty() && concerns.instance != own {
+            if !concerns.instance_id.is_empty() && concerns.instance_id != own {
                 let words = format!(
                     "{} is another plugin; a plugin files about itself, a part of core or the \
                      platform",
-                    concerns.instance
+                    concerns.instance_id
                 );
                 self.note_refusal(&format!("concerns.instance: {words}"));
                 return Err(at_path(Code::InvalidArgument, "concerns.instance", words));
             }
-            concerns.instance = own;
-        } else if !concerns.instance.is_empty() {
+            concerns.instance_id = own;
+        } else if !concerns.instance_id.is_empty() {
             let words = format!(
                 "names {}, and a ticket concerning {} names no plugin",
-                concerns.instance, concerns.kind
+                concerns.instance_id, concerns.kind
             );
             self.note_refusal(&format!("concerns.instance: {words}"));
             return Err(at_path(Code::InvalidArgument, "concerns.instance", words));
@@ -414,12 +414,12 @@ impl Sidecar {
         Ok(Response::new(reply))
     }
 
-    /// `SidecarService.FiledTickets` (SidecarReadFiledTickets, W4.12): what
+    /// `SidecarService.ListFiledTickets` (SidecarListFiledTickets, W4.12): what
     /// became of the tickets this instance filed, for whichever person.
     pub(crate) async fn filed_tickets_for_person(
         &self,
-        request: Request<ReadFiledTicketsRequest>,
-    ) -> Result<Response<ReadFiledTicketsReply>, Status> {
+        request: Request<ListFiledTicketsRequest>,
+    ) -> Result<Response<ListFiledTicketsReply>, Status> {
         self.admitted()?;
         let now = self.clock.now_ns();
         let assertion = carried(request.metadata())?;
@@ -437,7 +437,7 @@ impl Sidecar {
             .bus
             .call_stamped(
                 FILED_TICKETS,
-                "meridian.v1.ReadFiledTicketsRequest",
+                "meridian.v1.ListFiledTicketsRequest",
                 asked.encode_to_vec(),
                 None,
                 None,
@@ -445,7 +445,7 @@ impl Sidecar {
             )
             .await
             .map_err(answered)?;
-        ReadFiledTicketsReply::decode(payload.as_slice())
+        ListFiledTicketsReply::decode(payload.as_slice())
             .map(Response::new)
             .map_err(|failed| {
                 Status::internal(format!("the dashboard's answer did not read: {failed}"))

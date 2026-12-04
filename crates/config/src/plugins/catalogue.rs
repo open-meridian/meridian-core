@@ -16,7 +16,9 @@
 //! cursor.
 
 use meridian_bus::{refusal_with_status, RefusalStatus};
-use meridian_domain::v1::{PluginCatalogue, PluginCatalogueRequest, PluginLaunch, PluginVersion};
+use meridian_domain::v1::{
+    PluginCatalogue, PluginLaunch, PluginVersion, ReadPluginCatalogueRequest,
+};
 use prost::Message;
 
 /// About 512 KiB: half the broker's 1 MiB, so a page and its envelope fit
@@ -98,7 +100,7 @@ fn added(len: usize) -> usize {
 /// `request` asks for it.
 pub(crate) fn page(
     held: PluginCatalogue,
-    request: &PluginCatalogueRequest,
+    request: &ReadPluginCatalogueRequest,
 ) -> Result<PluginCatalogue, String> {
     page_within(held, request, PAGE_BUDGET)
 }
@@ -106,7 +108,7 @@ pub(crate) fn page(
 /// [`page`], within `budget` bytes: the tests' own budget is smaller.
 pub(crate) fn page_within(
     held: PluginCatalogue,
-    request: &PluginCatalogueRequest,
+    request: &ReadPluginCatalogueRequest,
     budget: usize,
 ) -> Result<PluginCatalogue, String> {
     if request.page_size < 0 {
@@ -274,7 +276,7 @@ mod tests {
 
     fn every_page(
         held: &PluginCatalogue,
-        mut request: PluginCatalogueRequest,
+        mut request: ReadPluginCatalogueRequest,
     ) -> Vec<PluginCatalogue> {
         let mut pages = Vec::new();
         loop {
@@ -292,7 +294,7 @@ mod tests {
     #[test]
     fn a_catalogue_past_a_mebibyte_is_answered_in_pages_each_within_the_budget() {
         let held = past_a_mebibyte();
-        let pages = every_page(&held, PluginCatalogueRequest::default());
+        let pages = every_page(&held, ReadPluginCatalogueRequest::default());
         assert!(pages.len() > 2, "{} pages", pages.len());
         for answer in &pages {
             assert!(
@@ -339,7 +341,7 @@ mod tests {
             ));
         }
         let started = std::time::Instant::now();
-        let pages = every_page(&held, PluginCatalogueRequest::default());
+        let pages = every_page(&held, ReadPluginCatalogueRequest::default());
         let took = started.elapsed();
         let largest = pages.iter().map(|p| p.encoded_len()).max().unwrap_or(0);
         let versions: usize = pages.iter().map(|p| p.versions.len()).sum();
@@ -380,7 +382,7 @@ mod tests {
         held.versions.push(version("kraken", "0.10.0", 2));
         held.versions.push(version("alpaca", "0.3.0", 2));
         held.launches.push(launch("kraken", "kraken", "0.10.0", 5));
-        let answer = page(held.clone(), &PluginCatalogueRequest::default()).unwrap();
+        let answer = page(held.clone(), &ReadPluginCatalogueRequest::default()).unwrap();
         assert_eq!(answer.versions.len(), 2);
         assert_eq!(answer.launches.len(), 1);
         assert!(answer.next_cursor.is_empty(), "one page, as before");
@@ -393,7 +395,7 @@ mod tests {
         let held = past_a_mebibyte();
         let pages = every_page(
             &held,
-            PluginCatalogueRequest {
+            ReadPluginCatalogueRequest {
                 launches_only: true,
                 ..Default::default()
             },
@@ -409,7 +411,7 @@ mod tests {
         let held = past_a_mebibyte();
         let answer = page(
             held.clone(),
-            &PluginCatalogueRequest {
+            &ReadPluginCatalogueRequest {
                 name: "plugin-07".into(),
                 version: "0.11.0".into(),
                 ..Default::default()
@@ -427,7 +429,7 @@ mod tests {
 
         let named = page(
             held,
-            &PluginCatalogueRequest {
+            &ReadPluginCatalogueRequest {
                 name: "plugin-07".into(),
                 ..Default::default()
             },
@@ -445,7 +447,7 @@ mod tests {
         let held = past_a_mebibyte();
         let pages = every_page(
             &held,
-            PluginCatalogueRequest {
+            ReadPluginCatalogueRequest {
                 page_size: 50,
                 ..Default::default()
             },
@@ -464,12 +466,12 @@ mod tests {
     #[test]
     fn a_version_uploaded_between_pages_is_neither_repeated_nor_skipped_ahead() {
         let mut held = past_a_mebibyte();
-        let first = page(held.clone(), &PluginCatalogueRequest::default()).unwrap();
+        let first = page(held.clone(), &ReadPluginCatalogueRequest::default()).unwrap();
         assert!(!first.next_cursor.is_empty());
         // One before the cursor, one after it.
         held.versions.push(version("aaa", "0.1.0", 2));
         held.versions.push(version("zzz", "0.1.0", 2));
-        let mut request = PluginCatalogueRequest {
+        let mut request = ReadPluginCatalogueRequest {
             cursor: first.next_cursor.clone(),
             ..Default::default()
         };
@@ -493,11 +495,12 @@ mod tests {
         held.versions.push(version("big", "1.0.0", 400));
         held.versions.push(version("small", "1.0.0", 1));
         let budget = 8 * 1024;
-        let first = page_within(held.clone(), &PluginCatalogueRequest::default(), budget).unwrap();
+        let first =
+            page_within(held.clone(), &ReadPluginCatalogueRequest::default(), budget).unwrap();
         assert_eq!(first.versions.len(), 1);
         let second = page_within(
             held,
-            &PluginCatalogueRequest {
+            &ReadPluginCatalogueRequest {
                 cursor: first.next_cursor,
                 ..Default::default()
             },
@@ -513,21 +516,21 @@ mod tests {
         let held = PluginCatalogue::default();
         for (request, field) in [
             (
-                PluginCatalogueRequest {
+                ReadPluginCatalogueRequest {
                     version: "0.1.0".into(),
                     ..Default::default()
                 },
                 "version",
             ),
             (
-                PluginCatalogueRequest {
+                ReadPluginCatalogueRequest {
                     page_size: -1,
                     ..Default::default()
                 },
                 "page_size",
             ),
             (
-                PluginCatalogueRequest {
+                ReadPluginCatalogueRequest {
                     cursor: "somewhere".into(),
                     ..Default::default()
                 },

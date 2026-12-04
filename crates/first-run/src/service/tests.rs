@@ -234,7 +234,7 @@ fn a_serving_role_that_may_create_tables_is_the_finding() {
         Box::new(Remembering::default()),
         vec!["serving role meridian_app may create tables".into()],
     );
-    let answer = FirstRunCheckRequest {
+    let answer = CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(database(&run))),
     };
 
@@ -248,7 +248,7 @@ fn a_serving_role_that_may_create_tables_is_the_finding() {
 #[test]
 fn a_database_that_passes_says_nothing() {
     let run = first_run(Box::new(Remembering::default()), vec![]);
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(database(&run))),
     });
 
@@ -271,7 +271,7 @@ fn a_credential_sealed_to_another_job_is_a_finding_not_a_crash() {
         .unwrap(),
     );
 
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(database)),
     });
 
@@ -433,7 +433,7 @@ fn a_database_to_be_made_is_not_made_by_testing_it() {
         migrating_password: "generated".into(),
         also: Vec::new(),
     });
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(RuntimeDatabaseAnswer {
             brought: Some(BroughtDatabase {
                 serving_role: "meridian_app".into(),
@@ -716,8 +716,8 @@ fn ldap_answer(run: &FirstRun, filter: &str) -> LoginBackendAnswer {
     }
 }
 
-fn check_backend_with(run: &FirstRun, backend: LoginBackendAnswer) -> FirstRunCheckReply {
-    run.check(&FirstRunCheckRequest {
+fn check_backend_with(run: &FirstRun, backend: LoginBackendAnswer) -> CheckFirstRunAnswerReply {
+    run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::LoginBackend(backend)),
     })
 }
@@ -1029,7 +1029,7 @@ fn a_database_with_no_host_is_said_once_and_dials_nothing() {
     for login in [&mut answer.serving, &mut answer.migrating] {
         login.as_mut().unwrap().host = "  ".into();
     }
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(answer)),
     });
     assert_eq!(

@@ -225,7 +225,7 @@ impl Store for MemoryStore {
             .unwrap_or(0)
             + 1;
         let kept = meridian_domain::v1::EventGroup {
-            record_time_ns: now_ns,
+            recorded_at_ns: now_ns,
             sequence,
             ..group.clone()
         };

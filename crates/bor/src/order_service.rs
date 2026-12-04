@@ -21,13 +21,13 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
-    unplaced_fact, AcceptExecutionReply, AcceptExecutionRequest, AcknowledgeFlagRequest,
+    unplaced_fact, AcceptExecutionReply, AcceptExecutionRequest, AcknowledgeOrderConditionRequest,
     CreatePlacementRequest, DecideApprovalRequest, DontKnowExecutionReply,
     DontKnowExecutionRequest, ExecutionRecordedEvent, FactReply, ListLocatesReply,
     ListLocatesRequest, ListOrdersReply, ListOrdersRequest, ListTradingInstructionsReply,
-    ListTradingInstructionsRequest, LocateReply, LocateUpdatedEvent, OrderHistoryReply,
-    OrderHistoryRequest, OrderReply, OrderUpdatedEvent, PickPlacementQuoteRequest, PlacementReply,
-    PlacementUpdatedEvent, ProposeOrderRequest, RecordCheckRequest, RecordLocateRequest,
+    ListTradingInstructionsRequest, LocateReply, LocateUpdatedEvent, OrderReply, OrderUpdatedEvent,
+    PickPlacementQuoteRequest, PlacementReply, PlacementUpdatedEvent, ProposeOrderRequest,
+    ReadOrderHistoryReply, ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest,
     RecordLocateUseRequest, RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest,
     ReportExecutionRequest, ReportPlacementQuoteRequest, ReportPlacementRequest,
     ReportValueDateRollRequest, RequestOrderChangeRequest, RequestPlacementChangeRequest,
@@ -1140,8 +1140,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(ACKNOWLEDGE_FLAG, move |envelope| {
-            let request: AcknowledgeFlagRequest =
-                decode(&envelope, "meridian.v1.AcknowledgeFlagRequest")?;
+            let request: AcknowledgeOrderConditionRequest =
+                decode(&envelope, "meridian.v1.AcknowledgeOrderConditionRequest")?;
             let ctx = context_of(&envelope, clock.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
@@ -1413,7 +1413,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             .map_err(|failed| failed.on_the_bus())?;
         let mut reply = ListOrdersReply {
             orders: page.orders,
-            as_of: Some(crate::store::watermark_for(
+            watermark: Some(crate::store::watermark_for(
                 reading.as_ref(),
                 &request.account_id,
                 &page.as_of,
@@ -1432,7 +1432,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
     let reading = store.clone();
     bus.serve(ORDER_HISTORY, move |envelope| {
-        let request: OrderHistoryRequest = decode(&envelope, "meridian.v1.OrderHistoryRequest")?;
+        let request: ReadOrderHistoryRequest =
+            decode(&envelope, "meridian.v1.ReadOrderHistoryRequest")?;
         let page = reading
             .order_history(&HistoryRead {
                 scope: scope_of(&envelope),
@@ -1446,8 +1447,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             })
             .map_err(|failed| failed.on_the_bus())?;
         Ok((
-            "meridian.v1.OrderHistoryReply".to_string(),
-            OrderHistoryReply {
+            "meridian.v1.ReadOrderHistoryReply".to_string(),
+            ReadOrderHistoryReply {
                 entries: page.records,
                 next_cursor: page.next_cursor,
             }
@@ -1477,7 +1478,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             ListTradingInstructionsReply {
                 instructions: page.records,
                 control_sequence,
-                as_of: Some(watermark_of(&page.as_of)),
+                watermark: Some(watermark_of(&page.as_of)),
                 next_cursor: page.next_cursor,
                 restore_pause: None,
             }
@@ -1504,7 +1505,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             "meridian.v1.ListLocatesReply".to_string(),
             ListLocatesReply {
                 locates: page.records,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,

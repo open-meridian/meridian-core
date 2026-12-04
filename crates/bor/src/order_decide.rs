@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use meridian_domain::exact::Exact;
 use meridian_domain::v1::{
     accept_execution_request, actor, change_request, unplaced_fact, AcceptExecutionRequest,
-    AcknowledgeFlagRequest, Actor, ApprovalDecision, ChangeRequest, ChangeRequestOutcome, Charge,
-    Check, CheckVerdict, Claimant, CreatePlacementRequest, DecideApprovalRequest, DkReason,
+    AcknowledgeOrderConditionRequest, Actor, ApprovalDecision, ChangeRequest, ChangeRequestOutcome,
+    Charge, Check, CheckVerdict, Claimant, CreatePlacementRequest, DecideApprovalRequest, DkReason,
     DontKnowExecutionRequest, Execution, ExecutionKind, ExecutionState, HoldingSide, LocateUseKind,
     LotReliefMethod, LotSource, LotTerms, Money, MovementLine, Order, OrderChange, OrderChangeKind,
     OrderCondition, OrderLinkKind, OrderOrigin, OrderState, OrderType, PersonRoles,
@@ -4839,7 +4839,7 @@ pub fn acknowledge_flag(
     book: &Book,
     head: u64,
     ctx: &Context,
-    request: &AcknowledgeFlagRequest,
+    request: &AcknowledgeOrderConditionRequest,
 ) -> Result<Made> {
     let order = held(book, &request.order_id)?;
     in_scope(ctx, &order.order.account_id)?;
