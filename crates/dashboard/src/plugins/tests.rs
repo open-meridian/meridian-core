@@ -2647,6 +2647,13 @@ fn the_assertion_names_the_delegation_a_person_came_through() {
     let browser = opening().claims(&who(None), INSTANCE, 1);
     assert_eq!(browser.delegation_id, "");
     assert_eq!(browser.client_name, "");
+    // Contract 31, row 74: a person's claims say so, through a client or not.
+    for claims in [&through, &browser] {
+        assert_eq!(
+            claims.subject_kind,
+            meridian_pb::v1::SubjectKind::Person as i32
+        );
+    }
 }
 
 /// W6.9 (contract v15): the claims carry the person's level on each role

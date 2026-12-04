@@ -243,6 +243,28 @@ const OUT_OF_LOCKS: &str = "[sqlstate 53200]";
 /// How long a request whose query was cancelled is told to wait.
 const CANCELLED_RETRY_AFTER_SECONDS: u32 = 5;
 
+/// The kind a request names its subject as (contract 31, row 74): the kind
+/// its stamp gives, or, where it gives none, SUBJECT_KIND_PERSON for a
+/// subject no rule reads as a service account. Nobody, or a service
+/// account named only by its `SA-` subject or an owner, is left as given.
+pub fn kind_of(subject: &str, kind: i32, owner_subject: &str) -> i32 {
+    let unset = kind == meridian_pb::v1::SubjectKind::Unspecified as i32;
+    if unset
+        && !subject.is_empty()
+        && !meridian_domain::is_service_account(subject, kind, owner_subject)
+    {
+        meridian_pb::v1::SubjectKind::Person as i32
+    } else {
+        kind
+    }
+}
+
+/// When a request sent at `published_at_ns` stops being waited for: its
+/// sending and its caller's wait (contract 31, row 1).
+pub(crate) fn deadline_after(published_at_ns: i64, wait: Duration) -> i64 {
+    published_at_ns.saturating_add(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX))
+}
+
 /// An answer whose query the database cancelled at its statement_timeout:
 /// this component's own refusal for load, with a retry-after (the
 /// resilience spec's section 10a), never the database's failure.
@@ -1135,13 +1157,20 @@ impl Bus {
             .cloned();
 
         let message_id = uuid::Uuid::new_v4().to_string();
+        let timeout = timeout.unwrap_or(self.default_timeout);
+        let mut meta = self.meta(&message_id, topic, correlation_id, None, stamp);
+        // Contract 31, row 1: a request core sends carries when its caller
+        // stops waiting, beside its sending, unless its stamp carries one
+        // already. Nothing is refused on it in 31 (P31b-0, item 2).
+        if meta.deadline_ns == 0 {
+            meta.deadline_ns = deadline_after(meta.published_at_ns, timeout);
+        }
         let envelope = Envelope {
-            meta: Some(self.meta(&message_id, topic, correlation_id, None, stamp)),
+            meta: Some(meta),
             payload_type: payload_type.to_string(),
             payload,
         };
 
-        let timeout = timeout.unwrap_or(self.default_timeout);
         let topic_owned = topic.to_string();
 
         let Some(handler) = handler else {
@@ -1196,6 +1225,13 @@ impl Bus {
         }
     }
 
+    /// When a request this bus sends at `published_at_ns` with its default
+    /// wait stops being waited for (contract 31, row 1): for a request a
+    /// component builds itself and hands on, as the book's sweep does.
+    pub fn deadline_from(&self, published_at_ns: i64) -> i64 {
+        deadline_after(published_at_ns, self.default_timeout)
+    }
+
     pub fn instance_id(&self) -> &str {
         &self.instance_id
     }
@@ -1229,7 +1265,11 @@ impl Bus {
             acting_through_delegation: stamp.acting_through_delegation.clone(),
             acting_through_client: stamp.acting_through_client.clone(),
             prepared_call_id: stamp.prepared_call_id.clone(),
-            acting_for_kind: stamp.acting_for_kind,
+            acting_for_kind: kind_of(
+                &stamp.acting_for_subject,
+                stamp.acting_for_kind,
+                &stamp.owner_subject,
+            ),
             owner_subject: stamp.owner_subject.clone(),
             algorithm_id: stamp.algorithm_id.clone(),
             connectivity_allowed: stamp.connectivity_allowed,
