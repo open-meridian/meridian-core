@@ -932,6 +932,8 @@ fn not_served(operation: &str) -> Status {
 mod tests {
     use super::*;
     use meridian_bus::MemoryBackend;
+
+    mod not_served;
     use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 
     /// A contract of the shape the real one has, with a read-only role the
