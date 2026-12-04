@@ -8393,6 +8393,55 @@ fn partitions_made_while_a_takeover_raises_the_epoch_are_made_at_the_epoch_it_ra
     );
 }
 
+/// The re-review of b496c411, finding 1: a store's adopt, stamping the
+/// heads a raised partition count made, and a takeover never wait for each
+/// other. The stamp takes the control partition's head first, step 1 of
+/// the lock order, so the two are one after the other there. Before, the
+/// stamp ran with no lock before it and took the unstamped heads as the
+/// table holds them, `P4` to `P15` in the order they were made, while a
+/// takeover, the control head held, took the heads by name -- `P10` to
+/// `P15` before `P4`: the stamp held `P4` and waited for `P10`, the
+/// takeover the other way round, and one of them ended "deadlock
+/// detected". The stamp is stopped at `P9` here by a session holding that
+/// head, so the takeover begins behind it.
+#[test]
+fn an_adopt_stamping_the_heads_just_made_and_a_takeover_never_wait_for_each_other() {
+    meridian_changes::set_origin("a-test-deployment");
+    let (url, migrated) = isolated();
+    migrated.make_partitions(4).unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET origin = 'a-test-deployment'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(migrated.make_partitions(16).unwrap(), 12, "P4 to P15");
+    let unstamped = |admin: &mut postgres::Client| -> i64 {
+        admin
+            .query_one(
+                "SELECT count(*) FROM book_partition_head WHERE origin = ''",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(unstamped(&mut admin), 12, "made with no origin");
+    let adopting = Arc::new(PostgresStore::connect(&url, 2).unwrap().with_partitions(16));
+    let zero = store_of(&url, 0, 2);
+    let (adopted, took) = one_behind_the_other(
+        &url,
+        &head_held("P9"),
+        move || Store::adopt(adopting.as_ref()).map_err(|failed| format!("{failed:?}")),
+        takes_over(&zero),
+    );
+    assert!(
+        adopted.is_ok() && took.is_ok(),
+        "the adopt, and the takeover: {adopted:?}, {took:?}"
+    );
+    assert_eq!(unstamped(&mut admin), 0, "every head stamped");
+}
+
 type TakingOver = Arc<std::sync::Mutex<Option<std::thread::JoinHandle<Result<u64, String>>>>>;
 
 /// `store`'s takeover, begun where a move's open of `partition` has read

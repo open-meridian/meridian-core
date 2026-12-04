@@ -2479,11 +2479,30 @@ impl PostgresStore {
     /// the writer's start, else at a store's first act or rebuild.
     fn adopt_epoch(&self, starting: bool) -> Result<u64> {
         let mut conn = self.conn()?;
-        conn.execute(
-            "UPDATE book_partition_head SET origin = $1 WHERE origin = '' AND $1 <> ''",
-            &[&meridian_changes::origin()],
-        )
-        .map_err(unavailable)?;
+        // Each head made with no origin -- a raised `bor.partitions`' new
+        // ones (`make_partitions`) -- stamped with this deployment's. In
+        // the lock order (`raise`): the control head, step 1, held
+        // before the heads stamped, step 3, which the statement takes as
+        // the table holds them, not by partition. So a takeover, a look
+        // that raises or a rebuild, which take the heads by partition, is
+        // wholly before the stamp or after it (the re-review of b496c411,
+        // finding 1: with no lock before it, the stamp held `P4` and
+        // waited for `P10`, a takeover the other way round).
+        let origin = meridian_changes::origin();
+        if !origin.is_empty() {
+            let mut tx = conn.transaction().map_err(unavailable)?;
+            tx.execute(
+                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                &[&CONTROL_PARTITION],
+            )
+            .map_err(unavailable)?;
+            tx.execute(
+                "UPDATE book_partition_head SET origin = $1 WHERE origin = ''",
+                &[&origin],
+            )
+            .map_err(unavailable)?;
+            tx.commit().map_err(unavailable)?;
+        }
         if !self.groups.several() {
             let epoch: i64 = conn
                 .query_one(
