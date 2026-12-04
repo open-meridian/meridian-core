@@ -1459,8 +1459,9 @@ message RestoreRecord {
   // The ownership generation before and after.
   uint32 old_generation = 8;
   uint32 new_generation = 9;
-  // 10 to 13 are left for census, mismatches, checks and after_target,
-  // written once each has its own typed message.
+
+  // 10 to 13 are not used.
+
   RestoreState state = 14;
   // The deployment admin who resumed it, when, and why; and every line they
   // acknowledged, by its ID.
@@ -1468,7 +1469,7 @@ message RestoreRecord {
   int64 resumed_at_ns = 16;
   string resume_reason = 17;
   repeated string acknowledged_ids = 18;
-  // Each step with its start and end.
+  // Each step.
   repeated RestoreStep steps = 19;
   // The delegation and client a person resumed it through, empty in a
   // browser; and the prepared change it was made from, where there was one.

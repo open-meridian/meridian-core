@@ -3149,7 +3149,7 @@ message RestorePause {
 // resumed, which lifts its pause. A repeat is already recorded.
 message RecordRestoreResumedRequest {
   string restore_id = 1;
-  // The restore_id.
+  // The key for this command: the restore_id.
   string idempotency_key = 2;
 }
 
