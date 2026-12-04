@@ -8442,6 +8442,102 @@ fn an_adopt_stamping_the_heads_just_made_and_a_takeover_never_wait_for_each_othe
     assert_eq!(unstamped(&mut admin), 0, "every head stamped");
 }
 
+/// The re-review of b496c411, finding 3, the look: a look at the timeline
+/// by a writer of a group past the first, on a new timeline, and
+/// **another** group's takeover never wait for each other. The look takes
+/// the control head before its group's row and its anchor, so it waits
+/// there for the takeover, holding nothing, and then raises its own
+/// group's epoch past it. Without the control head taken first by the
+/// look, it holds its anchor, a head, and waits for the control head in
+/// its raise, while the takeover holds the control head and waits, among
+/// the heads, for the anchor. The takeover is stopped at the first head
+/// here by a session holding it, so the look begins behind it.
+#[test]
+fn a_look_at_a_new_timeline_and_another_groups_takeover_never_wait_for_each_other() {
+    use meridian_bor::store::partition_named;
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let (looking, zero) = (store_of(&url, 1, 2), store_of(&url, 0, 2));
+    looking.pin_owners().unwrap();
+    let mine = takes_over(&looking)().unwrap();
+    // The last of its heads, so the takeover's read of the heads reaches
+    // another first.
+    let anchor = (0..8)
+        .map(partition_named)
+        .filter(|p| meridian_changes::groups::owner(p, 2) == 1)
+        .max()
+        .unwrap();
+    let first = (0..8).map(partition_named).min().unwrap();
+    assert_ne!(anchor, first);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = $1 AND epoch = $2",
+            &[&anchor, &(mine as i64)],
+        )
+        .map(|kept| assert_eq!(kept, 1, "{anchor} is at the epoch its group raised"))
+        .unwrap();
+    let (took, looked) = one_behind_the_other(&url, &head_held(&first), takes_over(&zero), {
+        let (looking, anchor) = (Arc::clone(&looking), anchor.clone());
+        move || {
+            looking
+                .follow_timeline_from(&anchor)
+                .map_err(|failed| format!("{failed:?}"))
+        }
+    });
+    let took = took.expect("group 0's takeover");
+    assert!(
+        matches!(looked, Ok(Timeline::Moved(raised)) if raised > took && took > mine),
+        "the look raised its own group's epoch past the other group's takeover: \
+         {looked:?}, {took}, {mine}"
+    );
+}
+
+/// The same finding, a rebuild: a rebuild and a look at a new timeline,
+/// which raises every head's epoch, never wait for each other. The rebuild
+/// takes the control head first, by name, then the other heads, as the
+/// look's raise takes them. Taken where the database sorts it -- after
+/// `P0..Pn` in the chart's database -- the rebuild held `P0` and waited,
+/// last, for the control head, and the raise held the control head and
+/// waited for `P0`. A look, not a takeover: a takeover ends the session
+/// of a rebuild before it raises. The rebuild is stopped at `P1` here by
+/// a session holding that head, so the look begins behind it.
+#[test]
+fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let alone = Arc::new(PostgresStore::connect(&url, 2).unwrap().with_partitions(8));
+    let mine = takes_over(&alone)().unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control' AND epoch = $1",
+            &[&(mine as i64)],
+        )
+        .map(|kept| assert_eq!(kept, 1, "the control head is at the epoch raised"))
+        .unwrap();
+    let (rebuilt, looked) = one_behind_the_other(
+        &url,
+        &head_held("P1"),
+        {
+            let alone = Arc::clone(&alone);
+            move || Store::rebuild(alone.as_ref()).map_err(|failed| format!("{failed:?}"))
+        },
+        {
+            let alone = Arc::clone(&alone);
+            move || Store::follow_timeline(alone.as_ref()).map_err(|failed| format!("{failed:?}"))
+        },
+    );
+    assert!(
+        rebuilt.is_ok() && matches!(looked, Ok(Timeline::Moved(raised)) if raised > mine),
+        "the rebuild, and the look: {rebuilt:?}, {looked:?}, {mine}"
+    );
+}
+
 type TakingOver = Arc<std::sync::Mutex<Option<std::thread::JoinHandle<Result<u64, String>>>>>;
 
 /// `store`'s takeover, begun where a move's open of `partition` has read
