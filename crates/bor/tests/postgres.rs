@@ -8504,6 +8504,11 @@ fn a_look_at_a_new_timeline_and_another_groups_takeover_never_wait_for_each_othe
 /// waited for `P0`. A look, not a takeover: a takeover ends the session
 /// of a rebuild before it raises. The rebuild is stopped at `P1` here by
 /// a session holding that head, so the look begins behind it.
+///
+/// It fails without the control head taken by name only where the
+/// database sorts `control` after `P1`: the chart's collation, byte order
+/// (`postgres:16-alpine`), which the test database has. Under glibc's or
+/// ICU's `en_US`, `control` sorts first and either order passes.
 #[test]
 fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
     use meridian_changes::timeline::Timeline;
