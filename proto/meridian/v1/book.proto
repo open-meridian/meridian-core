@@ -884,7 +884,7 @@ message ListPositionsRequest {
 message ListPositionsReply {
   repeated BookPosition positions = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 message ListBreaksRequest {
@@ -899,7 +899,7 @@ message ListBreaksRequest {
 message ListBreaksReply {
   repeated Break breaks = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 message ListAccountFiguresRequest {
@@ -918,7 +918,7 @@ message ListAccountFiguresRequest {
 message ListAccountFiguresReply {
   repeated AccountFigures figures = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 // ── W9.13, W9.14: the account's attributes (Q21; step 5's names) ──
@@ -1008,7 +1008,7 @@ message ListAccountAttributesRequest {
 message ListAccountAttributesReply {
   repeated AccountAttributes attributes = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 // ── W11: the order lifecycle, slice A (contract v22) ──
@@ -1603,26 +1603,9 @@ enum ChangeRequestOutcome {
 }
 
 // ── The trading instructions (W11.15; step 5's Q31, Q32) ──
-
-// Conventions each plugin honours; the book refuses and cancels nothing for
-// any (Q1, Q18). The most restrictive in force governs.
-enum TradingInstructionValue {
-  TRADING_INSTRUCTION_VALUE_UNSPECIFIED = 0;
-  TRADING_INSTRUCTION_VALUE_ACTIVE = 1;
-  // No new orders.
-  TRADING_INSTRUCTION_VALUE_PAUSE = 2;
-  // No new orders, and working orders cancelled; a connectivity plugin
-  // cancels at its venue at once (W11.9).
-  TRADING_INSTRUCTION_VALUE_STOP = 3;
-}
-
-// The level an instruction was set at, from the claims; an entry is lifted
-// only at the level that set it.
-enum SetterLevel {
-  SETTER_LEVEL_UNSPECIFIED = 0;
-  SETTER_LEVEL_DEPLOYMENT_ADMIN = 1;
-  SETTER_LEVEL_PLUGIN_ADMIN = 2;
-}
+//
+// TradingInstructionValue, SetterLevel and TradingInstructionTarget are
+// meridian-schema's (sidecar.proto), in this package.
 
 // ── Locates (W11.18, W11.19; requirement 50a) ──
 
@@ -2395,21 +2378,6 @@ message TradingInstruction {
   JournalRef last_change = 7;
 }
 
-// What an instruction names: a deployment admin's an account, All accounts,
-// a plugin, a person, a service account or a user group; a plugin admin's
-// their plugin, or a person, service account or account within it, naming
-// the plugin beside it.
-message TradingInstructionTarget {
-  bool all_accounts = 1;
-  string account_id = 2;
-  // A plugin, by its instance.
-  string instance_id = 3;
-  // A person, by the deployment-local subject.
-  string subject = 4;
-  string service_account_id = 5;
-  string user_group_id = 6;
-}
-
 // A locate the fund requested of its prime, the prime's answer on it
 // (W11.18; requirement 50a). Each change its own entry; the street never
 // holds one.
@@ -2859,7 +2827,7 @@ message ReportChargeRequest {
 }
 
 // W11.14. Late fact only; does not tie out is never acknowledged.
-message AcknowledgeFlagRequest {
+message AcknowledgeOrderConditionRequest {
   string order_id = 1;
   OrderCondition condition = 2;
   string reason = 3;
@@ -3091,7 +3059,7 @@ message ListOrdersRequest {
 // (ExecutionRecorded), an unplaced fact's (UnplacedFactRecorded).
 message ListOrdersReply {
   repeated Order orders = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
   repeated Placement placements = 4;
   repeated Execution executions = 5;
@@ -3101,14 +3069,14 @@ message ListOrdersReply {
 }
 
 // One order's journal from its first entry; the history never changes.
-message OrderHistoryRequest {
+message ReadOrderHistoryRequest {
   string account_id = 1;
   string order_id = 2;
   int32 page_size = 3;
   string cursor = 4;
 }
 
-message OrderHistoryReply {
+message ReadOrderHistoryReply {
   // Each with its actor, its times, and the prepared change it was made
   // from where one was.
   repeated EntryMeta entries = 1;
@@ -3128,9 +3096,9 @@ message ListTradingInstructionsReply {
   repeated TradingInstruction instructions = 1;
   // The control partition's sequence they were read at. Kept (the product
   // owner, 2026-10-12) with an invariant: it equals the control partition's
-  // head in the reply's `as_of`, so a reader may take either.
+  // head in the reply's `watermark`, so a reader may take either.
   uint64 control_sequence = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
   string next_cursor = 4;
   // Set while a restore pauses trading in every account; absent when none
   // does. Not an instruction.
@@ -3163,7 +3131,7 @@ message ListLocatesRequest {
 
 message ListLocatesReply {
   repeated Locate locates = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
 }
 
@@ -3635,7 +3603,7 @@ message ListBookingsRequest {
 
 message ListBookingsReply {
   repeated Booking bookings = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
 }
 
@@ -3656,7 +3624,7 @@ message ListAlertsRequest {
 
 message ListAlertsReply {
   repeated Alert alerts = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
 }
 
@@ -3853,7 +3821,7 @@ message ListLifecycleEventsReply {
   // Each with its state, in the account's sequence. None in the window.
   repeated LifecycleEvent events = 1;
   // The head of each partition the read saw, at one snapshot. Never empty.
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   // Opaque. Empty when nothing follows.
   string next_cursor = 3;
 }

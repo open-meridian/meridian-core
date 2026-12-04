@@ -18,7 +18,7 @@ package meridian.v1;
 // W7.2 — whether this deployment's key is registered
 // ─────────────────────────────────────────────────────────────────────────────
 
-message EnrolmentStateRequest {}
+message ReadEnrolmentStateRequest {}
 
 // What the wizard shows before anything is redeemed, and the only thing it
 // shows: the conductor holds the key and is what enrols, so it is what knows.
@@ -54,7 +54,7 @@ message EnrolmentState {
 // W7.4 — the key credentials are sealed to
 // ─────────────────────────────────────────────────────────────────────────────
 
-message FirstRunSealingKeyRequest {}
+message ReadFirstRunSealingKeyRequest {}
 
 // Made in memory when the Job starts, and never stored. A Job that restarts
 // has a new one, and a credential sealed to the old one is refused, so the
@@ -282,7 +282,7 @@ message EnrolWithCodeRequest {
 // W7.4 — testing an answer
 // ─────────────────────────────────────────────────────────────────────────────
 
-message FirstRunCheckRequest {
+message CheckFirstRunAnswerRequest {
   oneof answer {
     RuntimeDatabaseAnswer runtime_database = 1;
     LoginBackendAnswer login_backend = 2;
@@ -293,7 +293,7 @@ message FirstRunCheckRequest {
 
 // A pass, or what failed. Each finding names the check and the fix, and never
 // repeats a credential.
-message FirstRunCheckReply {
+message CheckFirstRunAnswerReply {
   bool passed = 1;
   repeated string findings = 2;
 }

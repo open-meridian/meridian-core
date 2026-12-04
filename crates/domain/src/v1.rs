@@ -507,7 +507,7 @@ pub struct Identifier {
 ///    reference time  the as-of a resolution is FOR. A query parameter, never a
 ///                    field here.
 ///    effective time  valid_from_ns -- when this mapping became true in the world.
-///    record time     record_time_ns -- when the authority knew it.
+///    record time     recorded_at_ns -- when the authority knew it.
 ///
 /// Identifiers get reused: a ticker freed by a delisting is later reassigned to
 /// a different instrument. A consumer resolving a historical date must key on
@@ -555,7 +555,7 @@ pub struct InstrumentRecord {
     /// Record time. Stamped by the store, never accepted from a caller: knowledge
     /// cannot be back-dated.
     #[prost(int64, tag = "10")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     /// In a deployment (contract v10): where each value in force came from --
     /// the asset class, the currency, the description and each identifier --
     /// with the person who set or accepted it, or the plugin that reported it
@@ -780,7 +780,7 @@ pub struct VenueRecord {
     /// When the platform recorded it. Stamped by the platform, never accepted
     /// from a caller.
     #[prost(int64, tag = "10")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     /// Active, or decommissioned: an expired MIC is a decommissioned venue,
     /// which still resolves for a date it was in force. The security master's
     /// lifecycle; a venue is never in its define state.
@@ -1107,13 +1107,13 @@ pub struct ChangelogEntry {
     #[prost(string, tag = "11")]
     pub accepted_by_person_id: ::prost::alloc::string::String,
     #[prost(int64, tag = "12")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     /// The miss a close_miss entry closed, as MissEntry names it; empty for
     /// every other operation.
     #[prost(string, tag = "13")]
     pub miss_id: ::prost::alloc::string::String,
     /// When the change became true, beside when the store recorded it
-    /// (record_time_ns): when it took effect, or, for an entry backfilled
+    /// (recorded_at_ns): when it took effect, or, for an entry backfilled
     /// after the event, the event's own time. Filled by the platform on every
     /// entry; never 0.
     #[prost(int64, tag = "14")]
@@ -1977,7 +1977,7 @@ pub struct InstrumentVersion {
     #[prost(string, tag = "7")]
     pub note: ::prost::alloc::string::String,
     #[prost(int64, tag = "8")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     /// For a merge, the other record: the one merged in, or the one this was
     /// merged into.
     #[prost(string, tag = "9")]
@@ -2224,7 +2224,7 @@ pub struct CalendarRecord {
     /// When the platform recorded it; never back-dated, never accepted from a
     /// caller.
     #[prost(int64, tag = "14")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     /// Its change note; a backfilled version says so and from what.
     #[prost(string, tag = "15")]
     pub note: ::prost::alloc::string::String,
@@ -2398,7 +2398,7 @@ pub struct DateRuleVersion {
     pub note: ::prost::alloc::string::String,
     /// When the platform recorded it; never back-dated.
     #[prost(int64, tag = "8")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     #[prost(oneof = "date_rule_version::Parameters", tags = "4, 5")]
     pub parameters: ::core::option::Option<date_rule_version::Parameters>,
 }
@@ -3116,7 +3116,7 @@ pub struct EventGroup {
     pub valid_from_ns: i64,
     /// Stamped by the store.
     #[prost(int64, tag = "11")]
-    pub record_time_ns: i64,
+    pub recorded_at_ns: i64,
     /// True for the deployment's own `LCL-` group, not yet matched or minted.
     #[prost(bool, tag = "12")]
     pub provisional: bool,
@@ -7717,7 +7717,7 @@ pub struct ListCustodialPositionsReply {
     pub next_cursor: ::prost::alloc::string::String,
     /// The point in the store's record the page was read at.
     #[prost(message, optional, tag = "4")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 /// A holding the deployment received but could not name.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7778,7 +7778,7 @@ pub struct ListStatementsReply {
     pub next_cursor: ::prost::alloc::string::String,
     /// The point in the store's record the page was read at.
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 /// One activity on an account, as the custodian states it: a purchase, a
 /// sale, a reinvested dividend, a dividend or interest, a fee or a tax, a
@@ -7937,7 +7937,7 @@ pub struct ListActivitiesReply {
     pub next_cursor: ::prost::alloc::string::String,
     /// The point in the store's record the page was read at.
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     /// The first date the source can read the named account's activity from,
     /// as its sync status last said (W2.1): an opening balance older than it
     /// has no activity to explain it. Empty where the request names no account
@@ -8090,7 +8090,7 @@ pub struct ListSyncStatusesReply {
     pub next_cursor: ::prost::alloc::string::String,
     /// The point in the store's record the page was read at.
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 /// Every external account a connection reaches, as the connector sees it now.
 ///
@@ -9536,7 +9536,7 @@ pub struct ListPositionsReply {
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBreaksRequest {
@@ -9559,7 +9559,7 @@ pub struct ListBreaksReply {
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListAccountFiguresRequest {
@@ -9589,7 +9589,7 @@ pub struct ListAccountFiguresReply {
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AccountAttributes {
@@ -9705,7 +9705,7 @@ pub struct ListAccountAttributesReply {
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
 }
 /// An order (W11.1, W11.2): its identity (account, instrument, side) never
 /// changes (Q20); each field set by its owner (step 5, "The order's fields").
@@ -10683,10 +10683,10 @@ pub mod unplaced_fact {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TradingInstruction {
     #[prost(message, optional, tag = "1")]
-    pub target: ::core::option::Option<TradingInstructionTarget>,
-    #[prost(enumeration = "TradingInstructionValue", tag = "2")]
+    pub target: ::core::option::Option<::meridian_pb::v1::TradingInstructionTarget>,
+    #[prost(enumeration = "::meridian_pb::v1::TradingInstructionValue", tag = "2")]
     pub value: i32,
-    #[prost(enumeration = "SetterLevel", tag = "3")]
+    #[prost(enumeration = "::meridian_pb::v1::SetterLevel", tag = "3")]
     pub setter_level: i32,
     /// On a user group's: the persons it covers, by their deployment-local
     /// subjects, resolved by core when set and whenever membership changes.
@@ -10699,27 +10699,6 @@ pub struct TradingInstruction {
     /// Its latest entry, which a catch-up reads it by (W11.16).
     #[prost(message, optional, tag = "7")]
     pub last_change: ::core::option::Option<::meridian_pb::v1::JournalRef>,
-}
-/// What an instruction names: a deployment admin's an account, All accounts,
-/// a plugin, a person, a service account or a user group; a plugin admin's
-/// their plugin, or a person, service account or account within it, naming
-/// the plugin beside it.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct TradingInstructionTarget {
-    #[prost(bool, tag = "1")]
-    pub all_accounts: bool,
-    #[prost(string, tag = "2")]
-    pub account_id: ::prost::alloc::string::String,
-    /// A plugin, by its instance.
-    #[prost(string, tag = "3")]
-    pub instance_id: ::prost::alloc::string::String,
-    /// A person, by the deployment-local subject.
-    #[prost(string, tag = "4")]
-    pub subject: ::prost::alloc::string::String,
-    #[prost(string, tag = "5")]
-    pub service_account_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "6")]
-    pub user_group_id: ::prost::alloc::string::String,
 }
 /// A locate the fund requested of its prime, the prime's answer on it
 /// (W11.18; requirement 50a). Each change its own entry; the street never
@@ -11373,7 +11352,7 @@ pub struct ReportChargeRequest {
 }
 /// W11.14. Late fact only; does not tie out is never acknowledged.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AcknowledgeFlagRequest {
+pub struct AcknowledgeOrderConditionRequest {
     #[prost(string, tag = "1")]
     pub order_id: ::prost::alloc::string::String,
     #[prost(enumeration = "OrderCondition", tag = "2")]
@@ -11388,8 +11367,8 @@ pub struct AcknowledgeFlagRequest {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetTradingInstructionRequest {
     #[prost(message, optional, tag = "1")]
-    pub target: ::core::option::Option<TradingInstructionTarget>,
-    #[prost(enumeration = "TradingInstructionValue", tag = "2")]
+    pub target: ::core::option::Option<::meridian_pb::v1::TradingInstructionTarget>,
+    #[prost(enumeration = "::meridian_pb::v1::TradingInstructionValue", tag = "2")]
     pub value: i32,
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
@@ -11397,7 +11376,7 @@ pub struct SetTradingInstructionRequest {
     /// claims -- a deployment admin's or a plugin admin's -- never entered, so
     /// the book records the instruction at the right level and lifts an entry
     /// only at the level that set it (W11.15; approved 2026-10-12).
-    #[prost(enumeration = "SetterLevel", tag = "4")]
+    #[prost(enumeration = "::meridian_pb::v1::SetterLevel", tag = "4")]
     pub setter_level: i32,
     /// The key for this command.
     #[prost(string, tag = "5")]
@@ -11704,7 +11683,7 @@ pub struct ListOrdersReply {
     #[prost(message, repeated, tag = "1")]
     pub orders: ::prost::alloc::vec::Vec<Order>,
     #[prost(message, optional, tag = "2")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     #[prost(string, tag = "3")]
     pub next_cursor: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "4")]
@@ -11718,7 +11697,7 @@ pub struct ListOrdersReply {
 }
 /// One order's journal from its first entry; the history never changes.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct OrderHistoryRequest {
+pub struct ReadOrderHistoryRequest {
     #[prost(string, tag = "1")]
     pub account_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
@@ -11729,7 +11708,7 @@ pub struct OrderHistoryRequest {
     pub cursor: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct OrderHistoryReply {
+pub struct ReadOrderHistoryReply {
     /// Each with its actor, its times, and the prepared change it was made
     /// from where one was.
     #[prost(message, repeated, tag = "1")]
@@ -11755,11 +11734,11 @@ pub struct ListTradingInstructionsReply {
     pub instructions: ::prost::alloc::vec::Vec<TradingInstruction>,
     /// The control partition's sequence they were read at. Kept (the product
     /// owner, 2026-10-12) with an invariant: it equals the control partition's
-    /// head in the reply's `as_of`, so a reader may take either.
+    /// head in the reply's `watermark`, so a reader may take either.
     #[prost(uint64, tag = "2")]
     pub control_sequence: u64,
     #[prost(message, optional, tag = "3")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     #[prost(string, tag = "4")]
     pub next_cursor: ::prost::alloc::string::String,
     /// Set while a restore pauses trading in every account; absent when none
@@ -11804,7 +11783,7 @@ pub struct ListLocatesReply {
     #[prost(message, repeated, tag = "1")]
     pub locates: ::prost::alloc::vec::Vec<Locate>,
     #[prost(message, optional, tag = "2")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     #[prost(string, tag = "3")]
     pub next_cursor: ::prost::alloc::string::String,
 }
@@ -12322,7 +12301,7 @@ pub struct ListBookingsReply {
     #[prost(message, repeated, tag = "1")]
     pub bookings: ::prost::alloc::vec::Vec<Booking>,
     #[prost(message, optional, tag = "2")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     #[prost(string, tag = "3")]
     pub next_cursor: ::prost::alloc::string::String,
 }
@@ -12352,7 +12331,7 @@ pub struct ListAlertsReply {
     #[prost(message, repeated, tag = "1")]
     pub alerts: ::prost::alloc::vec::Vec<Alert>,
     #[prost(message, optional, tag = "2")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     #[prost(string, tag = "3")]
     pub next_cursor: ::prost::alloc::string::String,
 }
@@ -12596,7 +12575,7 @@ pub struct ListLifecycleEventsReply {
     pub events: ::prost::alloc::vec::Vec<LifecycleEvent>,
     /// The head of each partition the read saw, at one snapshot. Never empty.
     #[prost(message, optional, tag = "2")]
-    pub as_of: ::core::option::Option<::meridian_pb::v1::Watermark>,
+    pub watermark: ::core::option::Option<::meridian_pb::v1::Watermark>,
     /// Opaque. Empty when nothing follows.
     #[prost(string, tag = "3")]
     pub next_cursor: ::prost::alloc::string::String,
@@ -14755,74 +14734,6 @@ impl ChangeRequestOutcome {
         }
     }
 }
-/// Conventions each plugin honours; the book refuses and cancels nothing for
-/// any (Q1, Q18). The most restrictive in force governs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum TradingInstructionValue {
-    Unspecified = 0,
-    Active = 1,
-    /// No new orders.
-    Pause = 2,
-    /// No new orders, and working orders cancelled; a connectivity plugin
-    /// cancels at its venue at once (W11.9).
-    Stop = 3,
-}
-impl TradingInstructionValue {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "TRADING_INSTRUCTION_VALUE_UNSPECIFIED",
-            Self::Active => "TRADING_INSTRUCTION_VALUE_ACTIVE",
-            Self::Pause => "TRADING_INSTRUCTION_VALUE_PAUSE",
-            Self::Stop => "TRADING_INSTRUCTION_VALUE_STOP",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "TRADING_INSTRUCTION_VALUE_UNSPECIFIED" => Some(Self::Unspecified),
-            "TRADING_INSTRUCTION_VALUE_ACTIVE" => Some(Self::Active),
-            "TRADING_INSTRUCTION_VALUE_PAUSE" => Some(Self::Pause),
-            "TRADING_INSTRUCTION_VALUE_STOP" => Some(Self::Stop),
-            _ => None,
-        }
-    }
-}
-/// The level an instruction was set at, from the claims; an entry is lifted
-/// only at the level that set it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum SetterLevel {
-    Unspecified = 0,
-    DeploymentAdmin = 1,
-    PluginAdmin = 2,
-}
-impl SetterLevel {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "SETTER_LEVEL_UNSPECIFIED",
-            Self::DeploymentAdmin => "SETTER_LEVEL_DEPLOYMENT_ADMIN",
-            Self::PluginAdmin => "SETTER_LEVEL_PLUGIN_ADMIN",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "SETTER_LEVEL_UNSPECIFIED" => Some(Self::Unspecified),
-            "SETTER_LEVEL_DEPLOYMENT_ADMIN" => Some(Self::DeploymentAdmin),
-            "SETTER_LEVEL_PLUGIN_ADMIN" => Some(Self::PluginAdmin),
-            _ => None,
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum LocateUseKind {
@@ -15872,7 +15783,7 @@ pub struct SubjectRef {
 pub struct Source {
     /// The instance that recorded it, stamped by its sidecar.
     #[prost(string, tag = "1")]
-    pub instance: ::prost::alloc::string::String,
+    pub instance_id: ::prost::alloc::string::String,
     /// That plugin's version when it recorded it: decided by the lake from the
     /// version the deployment launched the instance at, never the plugin's word.
     #[prost(string, tag = "2")]
@@ -15905,7 +15816,7 @@ pub struct DatasetRef {
     pub dataset: ::prost::alloc::string::String,
     /// The instance that serves it.
     #[prost(string, tag = "2")]
-    pub instance: ::prost::alloc::string::String,
+    pub instance_id: ::prost::alloc::string::String,
     /// Who originated the data, and who carried it when an aggregator did, as
     /// the catalogue declares them.
     #[prost(string, tag = "3")]
@@ -16331,7 +16242,7 @@ pub struct DatasetLiveness {
     pub alive_at_ns: i64,
     /// The recording instance, stamped by its sidecar.
     #[prost(string, tag = "4")]
-    pub instance: ::prost::alloc::string::String,
+    pub instance_id: ::prost::alloc::string::String,
 }
 /// 1 to 500 liveness items.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -17156,6 +17067,9 @@ pub struct WantsChangedEvent {
     pub previous_sequence: u64,
     #[prost(uint64, tag = "7")]
     pub share_sequence: u64,
+    /// The instance the change is sent to.
+    #[prost(string, tag = "8")]
+    pub instance_id: ::prost::alloc::string::String,
 }
 /// One shard's subjects.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -17185,7 +17099,7 @@ pub struct DatasetEntitlement {
     pub dataset: ::prost::alloc::string::String,
     /// The plugin instance entitled.
     #[prost(string, tag = "2")]
-    pub instance: ::prost::alloc::string::String,
+    pub instance_id: ::prost::alloc::string::String,
     /// Whether it may read the dataset; false withdraws it.
     #[prost(bool, tag = "3")]
     pub allowed: bool,
@@ -18373,7 +18287,7 @@ pub struct QualityAssessment {
     pub reasons: ::prost::alloc::vec::Vec<i32>,
     /// Stamped by the sidecar. Never empty on a record; a plugin leaves it empty.
     #[prost(string, tag = "6")]
-    pub assessed_by_instance: ::prost::alloc::string::String,
+    pub assessed_by_instance_id: ::prost::alloc::string::String,
     /// Contract v29: the row's message by its full name, as a want names it:
     /// meridian.v1.Price, meridian.v1.Bar; so a day's close and its bar, sharing a
     /// key, escalate apart. Never empty from v29; empty on an assessment recorded
@@ -20337,7 +20251,7 @@ pub struct InputPrice {
     pub version: u64,
     /// Its source time: the `event` time where present, else the earliest.
     #[prost(int64, tag = "6")]
-    pub source_ns: i64,
+    pub source_time_ns: i64,
 }
 /// One conversion leg (contract v27; ruling 462): from one cash instrument to
 /// another, at a rate, direct from the lake or derived from it.
@@ -21340,7 +21254,7 @@ pub struct PluginVersion {
 /// timed out. A request naming nothing is answered as before, up to the
 /// page's budget.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PluginCatalogueRequest {
+pub struct ReadPluginCatalogueRequest {
     /// How many records -- versions and launches together -- a page holds at
     /// most; 0 for as many as the page's budget takes, and past 500 answered
     /// at 500. Whatever it says, the
@@ -23755,7 +23669,7 @@ pub struct SignInRecord {
 /// The dashboard's refresh of everything it evaluates access from, at least
 /// every 30 seconds (decisions/015).
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct AccessRecordsRequest {}
+pub struct ReadAccessRecordsRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AccessRecords {
     #[prost(message, repeated, tag = "1")]
@@ -23971,7 +23885,7 @@ pub struct ExternalAccountLink {
 /// deployment admin granted the asking instance (W6.30), the instance the
 /// envelope's; every account before v20. Its identity alone.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct AccountsRequest {}
+pub struct ListAccountsRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Accounts {
     /// Each account's identifier, name, state, custodian, type, owner and note;
@@ -24117,7 +24031,7 @@ pub struct GrantPermissionRequest {
 /// may be withdrawn, so a firm that separates the duties has deployment admins
 /// who configure no plugin (W6.7).
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct WithdrawPermissionRequest {
+pub struct RevokePermissionRequest {
     #[prost(string, tag = "1")]
     pub permission_id: ::prost::alloc::string::String,
     /// Contract v28 (W6.7; sdk-contract/withdrawing-a-permission-request-carries-a-note):
@@ -24126,7 +24040,7 @@ pub struct WithdrawPermissionRequest {
     pub note: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct WithdrawPermissionReply {
+pub struct RevokePermissionReply {
     #[prost(bool, tag = "1")]
     pub withdrawn: bool,
     #[prost(string, tag = "2")]
@@ -24340,7 +24254,7 @@ pub struct Hold {
 }
 /// The dashboard reads an edge plugin's moves for its Summary, newest first.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ReadMovesRequest {
+pub struct ListMovesRequest {
     #[prost(string, tag = "1")]
     pub plugin_instance_id: ::prost::alloc::string::String,
     /// Empty for the newest page; the reply's `next_cursor` for the next.
@@ -24348,7 +24262,7 @@ pub struct ReadMovesRequest {
     pub cursor: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ReadMovesReply {
+pub struct ListMovesReply {
     /// A page of the instance's moves, newest first, each as recorded.
     #[prost(message, repeated, tag = "1")]
     pub moves: ::prost::alloc::vec::Vec<MoveRecord>,
@@ -24389,7 +24303,7 @@ pub struct MoveRecord {
 /// only on this reply, never on a broadcast, because the broker narrows
 /// publishing to an instance and not subscribing.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct PluginConfigurationRequest {}
+pub struct ReadPluginConfigurationRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PluginConfiguration {
     #[prost(string, tag = "1")]
@@ -24485,7 +24399,7 @@ pub struct SetDatasetEntitlementRequest {
     #[prost(string, tag = "1")]
     pub dataset: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
-    pub instance: ::prost::alloc::string::String,
+    pub instance_id: ::prost::alloc::string::String,
     /// False withdraws the entitlement.
     #[prost(bool, tag = "3")]
     pub allowed: bool,
@@ -24771,7 +24685,7 @@ pub struct ReadVenueCatalogueReply {
 }
 /// A deployment admin turns the report on or off, with a reason.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SetReportsUsageRequest {
+pub struct SetReportsInstrumentUsageRequest {
     #[prost(bool, tag = "1")]
     pub reports_usage: bool,
     #[prost(string, tag = "2")]
@@ -24801,9 +24715,9 @@ pub struct SetLicensedSchemesRequest {
 }
 /// The reports the conductor sent.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct ListUsageReportsRequest {}
+pub struct ListInstrumentUsageReportsRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListUsageReportsReply {
+pub struct ListInstrumentUsageReportsReply {
     #[prost(message, repeated, tag = "1")]
     pub reports: ::prost::alloc::vec::Vec<SentUsageReport>,
     /// The setting in force (`reports_usage`), so the page says whether the
@@ -25302,6 +25216,37 @@ pub struct OwnerMapEntry {
     /// The ownership record's change sequence the map had reached.
     #[prost(uint64, tag = "8")]
     pub map_position: u64,
+}
+/// The owner map, read from the conductor by an asker with no login to the
+/// control database: the entries changed after a position, or one item's
+/// entry looked up alone. An account's entry is only looked up, never listed.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadOwnerMapRequest {
+    /// The map position the asker holds; the reply holds each entry changed
+    /// after it. 0 asks from the first.
+    #[prost(uint64, tag = "1")]
+    pub after_sequence: u64,
+    /// One item looked up alone: its store and item. Empty reads the entries
+    /// changed after `after_sequence`.
+    #[prost(string, tag = "2")]
+    pub store: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub item: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadOwnerMapReply {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<OwnerMapEntry>,
+    /// The ownership record's change sequence the reply was read at.
+    #[prost(uint64, tag = "2")]
+    pub map_position: u64,
+}
+/// One entry of the owner map, published after its change commits. A missed
+/// one is caught up by ReadOwnerMap, never inferred.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OwnerMapChangedEvent {
+    #[prost(message, optional, tag = "1")]
+    pub entry: ::core::option::Option<OwnerMapEntry>,
 }
 /// The dashboard reads every member's health (W6.40; contract v30, stage M;
 /// platform.deployment.query.read-component-health, approved 2026-11-09):
@@ -25914,7 +25859,7 @@ impl ResilienceState {
     }
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct EnrolmentStateRequest {}
+pub struct ReadEnrolmentStateRequest {}
 /// What the wizard shows before anything is redeemed, and the only thing it
 /// shows: the conductor holds the key and is what enrols, so it is what knows.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -25947,7 +25892,7 @@ pub struct EnrolmentState {
     pub public_key_pem: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct FirstRunSealingKeyRequest {}
+pub struct ReadFirstRunSealingKeyRequest {}
 /// Made in memory when the Job starts, and never stored. A Job that restarts
 /// has a new one, and a credential sealed to the old one is refused, so the
 /// dashboard asks again and seals again.
@@ -26189,12 +26134,12 @@ pub struct EnrolWithCodeRequest {
     pub code: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FirstRunCheckRequest {
-    #[prost(oneof = "first_run_check_request::Answer", tags = "1, 2, 3, 4")]
-    pub answer: ::core::option::Option<first_run_check_request::Answer>,
+pub struct CheckFirstRunAnswerRequest {
+    #[prost(oneof = "check_first_run_answer_request::Answer", tags = "1, 2, 3, 4")]
+    pub answer: ::core::option::Option<check_first_run_answer_request::Answer>,
 }
-/// Nested message and enum types in `FirstRunCheckRequest`.
-pub mod first_run_check_request {
+/// Nested message and enum types in `CheckFirstRunAnswerRequest`.
+pub mod check_first_run_answer_request {
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Answer {
         #[prost(message, tag = "1")]
@@ -26210,7 +26155,7 @@ pub mod first_run_check_request {
 /// A pass, or what failed. Each finding names the check and the fix, and never
 /// repeats a credential.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FirstRunCheckReply {
+pub struct CheckFirstRunAnswerReply {
     #[prost(bool, tag = "1")]
     pub passed: bool,
     #[prost(string, repeated, tag = "2")]

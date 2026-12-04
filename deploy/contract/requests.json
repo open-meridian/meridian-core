@@ -52,6 +52,15 @@
       ]
     },
     {
+      "name": "AnswerWant",
+      "owner_form": "g<n>",
+      "routing_key": "partition:control",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.command.answer-want"
+    },
+    {
       "name": "ApplyFirstRunConfiguration",
       "owner_form": "any",
       "routing_key": "none",
@@ -113,6 +122,15 @@
       "sender": [
         "instance"
       ]
+    },
+    {
+      "name": "CancelWants",
+      "owner_form": "g<n>",
+      "routing_key": "partition:control",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.command.cancel-wants"
     },
     {
       "name": "CheckFirstRunAnswer",
@@ -235,6 +253,15 @@
       "topic": "platform.config.command.define-user-group"
     },
     {
+      "name": "DeleteKeptState",
+      "owner_form": "g<n>",
+      "routing_key": "one-item:sender-instance",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.command.delete-kept-state"
+    },
+    {
       "name": "DontKnowExecution",
       "owner_form": "any",
       "routing_key": "none",
@@ -319,6 +346,15 @@
       "sender": [
         "instance"
       ]
+    },
+    {
+      "name": "ListAccessChanges",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.query.list-access-changes"
     },
     {
       "name": "ListAccountAttributes",
@@ -435,6 +471,15 @@
       ]
     },
     {
+      "name": "ListEgressApprovals",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.query.list-egress-approvals"
+    },
+    {
       "name": "ListEventGroups",
       "owner_form": "any",
       "routing_key": "none",
@@ -516,6 +561,15 @@
         "dashboard"
       ],
       "topic": "platform.reference.query.list-instruments-to-complete"
+    },
+    {
+      "name": "ListKeptState",
+      "owner_form": "g<n>",
+      "routing_key": "one-item:sender-instance",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.query.list-kept-state"
     },
     {
       "name": "ListLifecycleEvents",
@@ -669,6 +723,15 @@
       ]
     },
     {
+      "name": "ListRestores",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.query.list-restores"
+    },
+    {
       "name": "ListScenarios",
       "owner_form": "r<n>",
       "routing_key": "partition:control",
@@ -770,6 +833,15 @@
       "topic": "platform.config.query.list-usage-reports"
     },
     {
+      "name": "ListWants",
+      "owner_form": "r<n>",
+      "routing_key": "partition:control",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.query.list-wants"
+    },
+    {
       "name": "MapVenueAccount",
       "owner_form": "any",
       "routing_key": "none",
@@ -855,6 +927,15 @@
         "sidecar"
       ],
       "topic": "platform.config.command.record-move"
+    },
+    {
+      "name": "PluginRequestsAgentToken",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.config.command.issue-agent-token"
     },
     {
       "name": "PluginSetsOwnSettings",
@@ -1027,6 +1108,15 @@
       ]
     },
     {
+      "name": "ReadKeptState",
+      "owner_form": "g<n>",
+      "routing_key": "one-item:sender-instance",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.query.read-kept-state"
+    },
+    {
       "name": "ReadLocalRecordOrders",
       "owner_form": "any",
       "routing_key": "none",
@@ -1126,6 +1216,15 @@
         "dashboard"
       ],
       "topic": "platform.deployment.query.read-resilience-profile"
+    },
+    {
+      "name": "ReadRestore",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.query.read-restore"
     },
     {
       "name": "ReadSeriesRequestRule",
@@ -1400,6 +1499,15 @@
       ]
     },
     {
+      "name": "RecordRestoreResumed",
+      "owner_form": "g<n>",
+      "routing_key": "account:~control",
+      "sender": [
+        "conductor"
+      ],
+      "topic": "platform.book.command.record-restore-resumed"
+    },
+    {
       "name": "RecordScenarios",
       "owner_form": "g<n>",
       "routing_key": "several-items",
@@ -1447,6 +1555,19 @@
         "dashboard"
       ],
       "topic": "platform.config.command.redeem-claim-code"
+    },
+    {
+      "name": "RegisterWants",
+      "owner_form": "g<n>",
+      "routing_key": "partition:control",
+      "sender": [
+        "analytics",
+        "bor",
+        "dashboard",
+        "instrument",
+        "sidecar"
+      ],
+      "topic": "platform.lake.command.register-wants"
     },
     {
       "name": "ReleaseLifecycleEvent",
@@ -1646,6 +1767,15 @@
       ]
     },
     {
+      "name": "ResumeAfterRestore",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.command.resume-after-restore"
+    },
+    {
       "name": "RetirePluginVersion",
       "owner_form": "any",
       "routing_key": "none",
@@ -1732,6 +1862,15 @@
         "dashboard"
       ],
       "topic": "platform.config.command.set-deployment-time-zone"
+    },
+    {
+      "name": "SetEgressApproval",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.command.set-egress-approval"
     },
     {
       "name": "SetFxPivotCurrencies",
@@ -1920,6 +2059,15 @@
         "dashboard"
       ],
       "topic": "platform.config.command.withdraw-permission"
+    },
+    {
+      "name": "WriteKeptState",
+      "owner_form": "g<n>",
+      "routing_key": "one-item:sender-instance",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.command.write-kept-state"
     }
   ]
 }

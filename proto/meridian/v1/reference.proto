@@ -295,7 +295,7 @@ message Identifier {
 //   reference time  the as-of a resolution is FOR. A query parameter, never a
 //                   field here.
 //   effective time  valid_from_ns -- when this mapping became true in the world.
-//   record time     record_time_ns -- when the authority knew it.
+//   record time     recorded_at_ns -- when the authority knew it.
 //
 // Identifiers get reused: a ticker freed by a delisting is later reassigned to
 // a different instrument. A consumer resolving a historical date must key on
@@ -341,7 +341,7 @@ message InstrumentRecord {
 
   // Record time. Stamped by the store, never accepted from a caller: knowledge
   // cannot be back-dated.
-  int64 record_time_ns = 10;
+  int64 recorded_at_ns = 10;
 
   // In a deployment (contract v10): where each value in force came from --
   // the asset class, the currency, the description and each identifier --
@@ -595,7 +595,7 @@ message VenueRecord {
 
   // When the platform recorded it. Stamped by the platform, never accepted
   // from a caller.
-  int64 record_time_ns = 10;
+  int64 recorded_at_ns = 10;
 
   // Active, or decommissioned: an expired MIC is a decommissioned venue,
   // which still resolves for a date it was in force. The security master's
@@ -858,12 +858,12 @@ message ChangelogEntry {
   string proposal_id = 10;
   // The person who accepted it, when it was.
   string accepted_by_person_id = 11;
-  int64 record_time_ns = 12;
+  int64 recorded_at_ns = 12;
   // The miss a close_miss entry closed, as MissEntry names it; empty for
   // every other operation.
   string miss_id = 13;
   // When the change became true, beside when the store recorded it
-  // (record_time_ns): when it took effect, or, for an entry backfilled
+  // (recorded_at_ns): when it took effect, or, for an entry backfilled
   // after the event, the event's own time. Filled by the platform on every
   // entry; never 0.
   int64 valid_from_ns = 14;
@@ -1688,7 +1688,7 @@ message InstrumentVersion {
   string instance_id = 6;
 
   string note = 7;
-  int64 record_time_ns = 8;
+  int64 recorded_at_ns = 8;
 
   // For a merge, the other record: the one merged in, or the one this was
   // merged into.
@@ -1947,7 +1947,7 @@ message CalendarRecord {
   int64 valid_time_ns = 13;
   // When the platform recorded it; never back-dated, never accepted from a
   // caller.
-  int64 record_time_ns = 14;
+  int64 recorded_at_ns = 14;
   // Its change note; a backfilled version says so and from what.
   string note = 15;
   // Active, or decommissioned: the master's lifecycle, as a venue's.
@@ -2101,7 +2101,7 @@ message DateRuleVersion {
   repeated CalendarSource sources = 6;
   string note = 7;
   // When the platform recorded it; never back-dated.
-  int64 record_time_ns = 8;
+  int64 recorded_at_ns = 8;
 }
 
 // W1.22. Answered by the rule's kind, subject and version.
@@ -2660,7 +2660,7 @@ message EventGroup {
   // When this version became true, as the venue states it.
   int64 valid_from_ns = 10;
   // Stamped by the store.
-  int64 record_time_ns = 11;
+  int64 recorded_at_ns = 11;
   // True for the deployment's own `LCL-` group, not yet matched or minted.
   bool provisional = 12;
   // Its place in the store's sequence of event groups, which a read after

@@ -22,6 +22,11 @@
       "message": "meridian.v1.Identifier"
     },
     {
+      "field": "page_assertion",
+      "from": "meridian-caller",
+      "message": "meridian.v1.IssueAgentTokenRequest"
+    },
+    {
       "field": "instance_id",
       "from": "instance",
       "message": "meridian.v1.LatencySnapshot"

@@ -62,7 +62,7 @@ message SignInRecord {
 
 // The dashboard's refresh of everything it evaluates access from, at least
 // every 30 seconds (decisions/015).
-message AccessRecordsRequest {}
+message ReadAccessRecordsRequest {}
 
 message AccessRecords {
   repeated AccountRecord accounts = 1;
@@ -260,7 +260,7 @@ message ExternalAccountLink {
 // can be linked to (W4.9, W6.4): from contract v20 every account the
 // deployment admin granted the asking instance (W6.30), the instance the
 // envelope's; every account before v20. Its identity alone.
-message AccountsRequest {}
+message ListAccountsRequest {}
 
 message Accounts {
   // Each account's identifier, name, state, custodian, type, owner and note;
@@ -388,14 +388,14 @@ message GrantPermissionRequest {
 // never left without an administrator. Any permission to All plugins (admin)
 // may be withdrawn, so a firm that separates the duties has deployment admins
 // who configure no plugin (W6.7).
-message WithdrawPermissionRequest {
+message RevokePermissionRequest {
   string permission_id = 1;
   // Contract v28 (W6.7; sdk-contract/withdrawing-a-permission-request-carries-a-note):
   // why, required, on the withdrawal's own record (decisions/031).
   string note = 2;
 }
 
-message WithdrawPermissionReply {
+message RevokePermissionReply {
   bool withdrawn = 1;
   string refusal_reason = 2;
 }
@@ -598,14 +598,14 @@ message Hold {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // The dashboard reads an edge plugin's moves for its Summary, newest first.
-message ReadMovesRequest {
+message ListMovesRequest {
   string plugin_instance_id = 1;
 
   // Empty for the newest page; the reply's `next_cursor` for the next.
   string cursor = 2;
 }
 
-message ReadMovesReply {
+message ListMovesReply {
   // A page of the instance's moves, newest first, each as recorded.
   repeated MoveRecord moves = 1;
 
@@ -647,7 +647,7 @@ message MoveRecord {
 // Answered for the instance the envelope names, and no other. Secrets travel
 // only on this reply, never on a broadcast, because the broker narrows
 // publishing to an instance and not subscribing.
-message PluginConfigurationRequest {}
+message ReadPluginConfigurationRequest {}
 
 message PluginConfiguration {
   string plugin_instance_id = 1;
@@ -740,7 +740,7 @@ message SetDatasetLicenceRequest {
 // some, or withdraws it. Answered by the entitlement as recorded.
 message SetDatasetEntitlementRequest {
   string dataset = 1;
-  string instance = 2;
+  string instance_id = 2;
 
   // False withdraws the entitlement.
   bool allowed = 3;
@@ -1028,7 +1028,7 @@ message ReadVenueCatalogueReply {
 // its own records (the platform-master intent's ruling 15).
 
 // A deployment admin turns the report on or off, with a reason.
-message SetReportsUsageRequest {
+message SetReportsInstrumentUsageRequest {
   bool reports_usage = 1;
   string reason = 2;
 }
@@ -1053,9 +1053,9 @@ message SetLicensedSchemesRequest {
 }
 
 // The reports the conductor sent.
-message ListUsageReportsRequest {}
+message ListInstrumentUsageReportsRequest {}
 
-message ListUsageReportsReply {
+message ListInstrumentUsageReportsReply {
   repeated SentUsageReport reports = 1;
 
   // The setting in force (`reports_usage`), so the page says whether the
@@ -1542,6 +1542,31 @@ enum OwnerMapEntryState {
   OWNER_MAP_ENTRY_STATE_UNSPECIFIED = 0;
   OWNER_MAP_ENTRY_STATE_OPEN = 1;
   OWNER_MAP_ENTRY_STATE_MOVING = 2;
+}
+
+// The owner map, read from the conductor by an asker with no login to the
+// control database: the entries changed after a position, or one item's
+// entry looked up alone. An account's entry is only looked up, never listed.
+message ReadOwnerMapRequest {
+  // The map position the asker holds; the reply holds each entry changed
+  // after it. 0 asks from the first.
+  uint64 after_sequence = 1;
+  // One item looked up alone: its store and item. Empty reads the entries
+  // changed after `after_sequence`.
+  string store = 2;
+  string item = 3;
+}
+
+message ReadOwnerMapReply {
+  repeated OwnerMapEntry entries = 1;
+  // The ownership record's change sequence the reply was read at.
+  uint64 map_position = 2;
+}
+
+// One entry of the owner map, published after its change commits. A missed
+// one is caught up by ReadOwnerMap, never inferred.
+message OwnerMapChangedEvent {
+  OwnerMapEntry entry = 1;
 }
 
 // The dashboard reads every member's health (W6.40; contract v30, stage M;

@@ -128,7 +128,7 @@ message SubjectRef {
 // Where a row came from.
 message Source {
   // The instance that recorded it, stamped by its sidecar.
-  string instance = 1;
+  string instance_id = 1;
 
   // That plugin's version when it recorded it: decided by the lake from the
   // version the deployment launched the instance at, never the plugin's word.
@@ -175,7 +175,7 @@ message DatasetRef {
   string dataset = 1;
 
   // The instance that serves it.
-  string instance = 2;
+  string instance_id = 2;
 
   // Who originated the data, and who carried it when an aggregator did, as
   // the catalogue declares them.
@@ -704,7 +704,7 @@ message DatasetLiveness {
   // The source's last heartbeat or poll, on the one clock.
   int64 alive_at_ns = 3;
   // The recording instance, stamped by its sidecar.
-  string instance = 4;
+  string instance_id = 4;
 }
 
 // 1 to 500 liveness items.
@@ -1471,6 +1471,8 @@ message WantsChangedEvent {
   uint64 sequence = 5;
   uint64 previous_sequence = 6;
   uint64 share_sequence = 7;
+  // The instance the change is sent to.
+  string instance_id = 8;
 }
 
 // One shard's subjects.
@@ -1499,7 +1501,7 @@ message DatasetEntitlement {
   string dataset = 1;
 
   // The plugin instance entitled.
-  string instance = 2;
+  string instance_id = 2;
 
   // Whether it may read the dataset; false withdraws it.
   bool allowed = 3;
@@ -2553,7 +2555,7 @@ message QualityAssessment {
   // Never empty.
   repeated QualityReason reasons = 5;
   // Stamped by the sidecar. Never empty on a record; a plugin leaves it empty.
-  string assessed_by_instance = 6;
+  string assessed_by_instance_id = 6;
   // Contract v29: the row's message by its full name, as a want names it:
   // meridian.v1.Price, meridian.v1.Bar; so a day's close and its bar, sharing a
   // key, escalate apart. Never empty from v29; empty on an assessment recorded

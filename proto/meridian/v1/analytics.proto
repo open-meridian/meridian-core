@@ -336,7 +336,7 @@ message InputPrice {
   string row_key = 4;
   uint64 version = 5;
   // Its source time: the `event` time where present, else the earliest.
-  int64 source_ns = 6;
+  int64 source_time_ns = 6;
 }
 
 // One conversion leg (contract v27; ruling 462): from one cash instrument to

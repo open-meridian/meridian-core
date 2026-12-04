@@ -675,6 +675,26 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
+      "kind": "command",
+      "message": [
+        "RecordRestoreResumedRequest",
+        "JournalRef"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "bor",
+      "subject_form": "request",
+      "subscriber": [
+        "bor"
+      ],
+      "topic": "platform.book.command.record-restore-resumed"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
       "publisher": [
         "oms"
       ],
@@ -1851,6 +1871,26 @@
       "interim": null,
       "kind": "command",
       "message": [
+        "IssueAgentTokenRequest",
+        "IssueAgentTokenReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "dashboard",
+      "subject_form": "request",
+      "subscriber": [
+        "dashboard"
+      ],
+      "topic": "platform.config.command.issue-agent-token"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
         "LaunchPluginRequest",
         "PluginLaunch"
       ],
@@ -2001,6 +2041,26 @@
       "interim": null,
       "kind": "command",
       "message": [
+        "ResumeAfterRestoreRequest",
+        "RestoreRecord"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.resume-after-restore"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
         "RetirePluginVersionRequest",
         "PluginVersion"
       ],
@@ -2114,6 +2174,26 @@
         "conductor"
       ],
       "topic": "platform.config.command.set-deployment-time-zone"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
+        "SetEgressApprovalRequest",
+        "EgressApproval"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.set-egress-approval"
     },
     {
       "also_granted": null,
@@ -2421,6 +2501,25 @@
       "interim": null,
       "kind": "event",
       "message": [
+        "EgressApprovalsChangedEvent"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "launcher"
+      ],
+      "topic": "platform.config.event.egress-approvals-changed"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "message": [
         "EntitlementsChangedEvent"
       ],
       "publisher": [
@@ -2671,6 +2770,46 @@
       "interim": null,
       "kind": "query",
       "message": [
+        "ListAccessChangesRequest",
+        "ListAccessChangesReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-access-changes"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ListEgressApprovalsRequest",
+        "ListEgressApprovalsReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-egress-approvals"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
         "ListPluginUsageReportsRequest",
         "ListPluginUsageReportsReply"
       ],
@@ -2684,6 +2823,26 @@
         "conductor"
       ],
       "topic": "platform.config.query.list-plugin-usage-reports"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ListRestoresRequest",
+        "ListRestoresReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-restores"
     },
     {
       "also_granted": null,
@@ -2908,6 +3067,26 @@
         "conductor"
       ],
       "topic": "platform.config.query.read-resilience"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadRestoreRequest",
+        "ReadRestoreReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-restore"
     },
     {
       "also_granted": null,
@@ -3185,6 +3364,46 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
+      "kind": "command",
+      "message": [
+        "AnswerWantRequest",
+        "AnswerWantReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.command.answer-want"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
+        "CancelWantsRequest",
+        "CancelWantsReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.command.cancel-wants"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
       "publisher": [
         "data"
       ],
@@ -3195,6 +3414,26 @@
         "lake"
       ],
       "topic": "platform.lake.command.decline-want"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
+        "DeleteKeptStateRequest",
+        "DeleteKeptStateReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.command.delete-kept-state"
     },
     {
       "also_granted": null,
@@ -3528,6 +3767,30 @@
       "interim": null,
       "kind": "command",
       "message": [
+        "RegisterWantsRequest",
+        "RegisterWantsReply"
+      ],
+      "publisher": [
+        "analytics",
+        "bor",
+        "dashboard",
+        "instrument",
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.command.register-wants"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
         "RenewWantsRequest",
         "RenewWantsReply"
       ],
@@ -3604,6 +3867,26 @@
     },
     {
       "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
+        "WriteKeptStateRequest",
+        "WriteKeptStateReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.command.write-kept-state"
+    },
+    {
+      "also_granted": null,
       "delivery": "conflated",
       "interim": null,
       "publisher": [
@@ -3631,6 +3914,25 @@
         "data"
       ],
       "topic": "platform.lake.event.want-withdrawn"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "message": [
+        "WantsChangedEvent"
+      ],
+      "publisher": [
+        "lake"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "directed-event",
+      "subscriber": [
+        "sidecar"
+      ],
+      "topic": "platform.lake.event.wants-changed"
     },
     {
       "also_granted": [
@@ -3938,6 +4240,26 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
+      "kind": "query",
+      "message": [
+        "ListKeptStateRequest",
+        "ListKeptStateReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.query.list-kept-state"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
       "publisher": [
         "reporting",
         "portfolio",
@@ -4170,6 +4492,26 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
+      "kind": "query",
+      "message": [
+        "ListWantsRequest",
+        "ListWantsReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.query.list-wants"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
       "publisher": [
         "reporting",
         "portfolio",
@@ -4187,6 +4529,26 @@
         "lake"
       ],
       "topic": "platform.lake.query.query-lake"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadKeptStateRequest",
+        "ReadKeptStateReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.query.read-kept-state"
     },
     {
       "also_granted": null,
