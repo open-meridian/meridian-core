@@ -1459,6 +1459,8 @@ message RestoreRecord {
   // The ownership generation before and after.
   uint32 old_generation = 8;
   uint32 new_generation = 9;
+  // 10 to 13 are left for census, mismatches, checks and after_target,
+  // written once each has its own typed message.
   RestoreState state = 14;
   // The deployment admin who resumed it, when, and why; and every line they
   // acknowledged, by its ID.
@@ -1473,8 +1475,6 @@ message RestoreRecord {
   string acting_through_delegation = 20;
   string client_name = 21;
   string prepared_call_id = 22;
-
-  reserved 10 to 13;
 }
 
 // One database a restore brought back.
