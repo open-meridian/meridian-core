@@ -2520,8 +2520,21 @@ impl PostgresStore {
         // wholly before the stamp or after it (the re-review of b496c411,
         // finding 1: with no lock before it, the stamp held `P4` and
         // waited for `P10`, a takeover the other way round).
+        // Asked first with no lock, and the control head taken only where
+        // there is one to stamp: at nearly every start, first act and
+        // rebuild there is none, and it waits for nothing (the review of
+        // df147bbd, finding 5). A head made after the asking is stamped by
+        // the next adopt.
         let origin = meridian_changes::origin();
-        if !origin.is_empty() {
+        let unstamped = !origin.is_empty()
+            && conn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM book_partition_head WHERE origin = '')",
+                    &[],
+                )
+                .map_err(unavailable)?
+                .get::<_, bool>(0);
+        if unstamped {
             let mut tx = conn.transaction().map_err(unavailable)?;
             tx.execute(
                 "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",

@@ -8576,6 +8576,49 @@ fn an_opens_bound_ends_with_the_open() {
     );
 }
 
+/// The review of df147bbd, finding 5: a store's adopt with nothing to
+/// stamp takes no lock on the control head. It asks first, with no lock,
+/// whether any head has no origin, and takes the control head only to
+/// stamp one. Before, every start, first act and rebuild of a process with
+/// an origin took the control head `FOR UPDATE`, behind a takeover, a
+/// rebuild for its whole run, or another's first act. The control head is
+/// held by a session here, and the adopt answers all the same.
+#[test]
+fn an_adopt_with_nothing_to_stamp_takes_no_lock_on_the_control_head() {
+    meridian_changes::set_origin("a-test-deployment");
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET origin = 'a-test-deployment'",
+            &[],
+        )
+        .unwrap();
+    let mut holding = admin.transaction().unwrap();
+    holding
+        .execute(
+            "SELECT 1 FROM book_partition_head WHERE partition = 'control' FOR UPDATE",
+            &[],
+        )
+        .unwrap();
+    let adopting = Arc::new(PostgresStore::connect(&url, 2).unwrap().with_partitions(8));
+    let adopted = std::thread::spawn(move || {
+        Store::adopt(adopting.as_ref()).map_err(|failed| format!("{failed:?}"))
+    });
+    let began = std::time::Instant::now();
+    while !adopted.is_finished() && began.elapsed() < std::time::Duration::from_secs(3) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let ended = adopted.is_finished();
+    holding.commit().unwrap();
+    let adopted = adopted.join().unwrap();
+    assert!(
+        ended && adopted.is_ok(),
+        "the adopt answered while the control head was held: {ended}, {adopted:?}"
+    );
+}
+
 type TakingOver = Arc<std::sync::Mutex<Option<std::thread::JoinHandle<Result<u64, String>>>>>;
 
 /// `store`'s takeover, begun where a move's open of `partition` has read
