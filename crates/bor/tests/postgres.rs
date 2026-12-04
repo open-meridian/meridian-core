@@ -8030,6 +8030,146 @@ async fn review_a1_a_lost_answer_to_the_sources_commit_leaves_one_owner() {
     blocking(move || drop(h));
 }
 
+/// A takeover of a move's target group between the open's read of that
+/// group's epoch and its write of the head (the review of 9c382a7f, finding
+/// 4; of 1dffd174, point 4): the two are in order. The head a move between
+/// databases opens is at its group's own epoch, the row the takeover raised
+/// -- never at the epoch before it, under which the writer taken over is
+/// admitted and its successor fenced -- so the successor's look at the
+/// timeline finds it its own, and the writer taken over finds it another's
+/// (section 3, a writer fenced stops; section 6.3, a switch hands the
+/// target its group's epoch). The takeover starts where the open has read
+/// the epoch (`book.open.epoch`): the open holds the group's row there, and
+/// the takeover waits for it. Before, it committed there, raising no head
+/// of the partition, a pointer still, and the open wrote the epoch it had
+/// read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_takeover_of_a_moves_target_group_while_it_opens_leaves_the_head_at_the_groups_epoch() {
+    use meridian_bor::partition_moves::{Asked, Ended};
+    use meridian_bor::store::partition_named;
+    use meridian_changes::groups::{owner, Groups};
+    use meridian_changes::moves::points;
+    use meridian_changes::timeline::Timeline;
+    let h = blocking(two_databases);
+    // Group 0's first partition, written in database 0, and each of group
+    // 1's before it moved to group 0 first: once it is group 1's, it is the
+    // first head group 1 owns in database 1, the one its look reads.
+    let partition = (0..8)
+        .map(partition_named)
+        .find(|p| owner(p, 2) == 0)
+        .unwrap();
+    let before: Vec<String> = (0..8)
+        .map(partition_named)
+        .filter(|p| owner(p, 2) == 1 && *p < partition)
+        .collect();
+    let held = blocking(|| Store::adopt(h.one.1.as_ref())).unwrap();
+    assert_eq!(held, 20, "group 1's own epoch, adopted");
+    let accounts = accounts_in("ACC-OPEN", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    blocking(|| {
+        for moved in &before {
+            assert!(h.mover.begin(moved));
+            let ended = h.mover.run(moved, 0, &Asked::default());
+            assert!(matches!(ended, Ok(Ended::Moved(_))), "{moved}: {ended:?}");
+        }
+    });
+    // Another of group 1's writers takes the group over in database 1, by
+    // the store's own takeover, begun where the open has read the epoch.
+    // The open goes on once the takeover has ended or waits for a lock.
+    type Took = std::thread::JoinHandle<(PostgresStore, u64)>;
+    let taking: Arc<std::sync::Mutex<Option<Took>>> = Default::default();
+    points::arm("book.open.epoch", &partition, {
+        let (taking, url) = (Arc::clone(&taking), h.urls[1].clone());
+        Arc::new(move |_| {
+            let took = std::thread::spawn({
+                let url = url.clone();
+                move || {
+                    let successor = PostgresStore::connect(&url, 2)
+                        .unwrap()
+                        .with_groups(Groups::new(1, 2).unwrap())
+                        .with_partitions(8);
+                    let raised = Store::take_over(
+                        &successor,
+                        &meridian_changes::TookOver::unnamed("a test's takeover"),
+                    )
+                    .unwrap();
+                    (successor, raised)
+                }
+            });
+            let mut admin =
+                postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string())?;
+            let began = std::time::Instant::now();
+            let settled = loop {
+                let waits: i64 = admin
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                          WHERE datname = current_database() AND pid <> pg_backend_pid()
+                            AND wait_event_type = 'Lock'
+                            AND query LIKE '%book_writer_group%FOR UPDATE%'",
+                        &[],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .get(0);
+                if took.is_finished() || waits > 0 {
+                    break true;
+                }
+                if began.elapsed() > std::time::Duration::from_secs(20) {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            *taking.lock().unwrap() = Some(took);
+            if settled {
+                Ok(())
+            } else {
+                Err("the takeover neither ended nor waited for the group's row".into())
+            }
+        })
+    });
+    let ended = blocking(|| {
+        assert!(h.mover.begin(&partition));
+        h.mover.run(&partition, 1, &Asked::default())
+    });
+    points::disarm("book.open.epoch", &partition);
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let took = taking.lock().unwrap().take().expect("the open was reached");
+    let (successor, raised) = blocking(|| took.join()).unwrap();
+    assert!(raised > held, "{raised}");
+    blocking(|| {
+        let own: i64 = postgres::Client::connect(&h.urls[1], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT epoch FROM book_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(own as u64, raised, "group 1's own row, raised");
+        let tips = heads_of(&h.urls, &partition);
+        assert_eq!(
+            tips[1].writer_group,
+            Some(1),
+            "opened in database 1: {tips:?}"
+        );
+        assert!(tips[1].head > 0, "written before it moved: {tips:?}");
+        // The head at the group's own epoch, and so the successor's look.
+        let looked = Store::follow_timeline(&successor).unwrap();
+        assert_eq!(
+            (tips[1].epoch, matches!(looked, Timeline::NotMine(_))),
+            (raised, false),
+            "the head the move opened is at its group's own epoch, and the writer that took over \
+             is not deposed by it: {looked:?}, {tips:?}"
+        );
+        assert_eq!(Store::epoch(&successor), raised, "no takeover again");
+        assert_eq!(
+            Store::follow_timeline(h.one.1.as_ref()).unwrap(),
+            Timeline::NotMine(raised),
+            "the writer taken over is another's by the head the move opened"
+        );
+    });
+    blocking(move || drop((successor, h)));
+}
+
 /// C1: entries committed while a warm round copies -- one account's later
 /// entry ahead of another's earlier -- leave no hole: the switch copies from
 /// the copy's own watermark, and the target's chain is whole to the close.
@@ -8725,6 +8865,106 @@ async fn review_a2_a_group_writing_away_follows_that_databases_timeline() {
         assert!(matches!(found, Timeline::Moved(_)), "{found:?}");
     });
     blocking(move || drop(one));
+}
+
+/// A writer taken over at home whose look also finds another database on a
+/// new timeline (the review of 9c382a7f, finding 6; a known gap): the look
+/// answers that database's `Moved`, not home's `NotMine`, so it is found
+/// taken over one look late. In between it holds no head it should not.
+/// At home every head is its successor's, above its own epoch, and the
+/// fence refuses it. In the other database its raise is a takeover of that
+/// database's own, recorded there, naming the partition: it holds that
+/// epoch there as any writer does before it is taken over, and its
+/// successor's takeover there raises the head past it. Its next look is
+/// `NotMine`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline_holds_no_head_of_its_successors(
+) {
+    use meridian_changes::groups::Groups;
+    use meridian_changes::timeline::Timeline;
+    let urls: Vec<Scratch> = blocking(|| {
+        (0..2)
+            .map(|_| {
+                let (url, migrated) = isolated();
+                migrated.make_partitions(8).unwrap();
+                apart(&url);
+                url
+            })
+            .collect()
+    });
+    let partition = partition_of(1, 0);
+    let groups = Groups::new(1, 2).unwrap();
+    blocking(|| {
+        let mut away = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+        // Group 1's partition written in database 0, ahead of home.
+        away.execute(
+            "UPDATE book_partition_head SET sequence = 5, writer_group = 1 WHERE partition = $1",
+            &[&partition],
+        )
+        .unwrap();
+        let over = |url: &Scratch| {
+            let store = PostgresStore::connect(url, 4)
+                .unwrap()
+                .with_groups(groups)
+                .with_partitions(8);
+            store.pin_owners().unwrap();
+            Arc::new(store)
+        };
+        let one = meridian_bor::spread::Spread::new(urls.iter().map(over).collect(), groups);
+        assert_eq!(Store::adopt(&one).unwrap(), 20);
+        Store::follow_timeline(&one).unwrap();
+        assert_eq!(Store::follow_timeline(&one).unwrap(), Timeline::Same);
+        // Its successor has taken over at home, not yet in database 0,
+        // which is on a new timeline.
+        let by = meridian_changes::TookOver::unnamed("a test's takeover");
+        let (home, there) = (over(&urls[1]), over(&urls[0]));
+        let raised = Store::take_over(home.as_ref(), &by).unwrap();
+        away.execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'",
+            &[],
+        )
+        .unwrap();
+        let looked = Store::follow_timeline(&one).unwrap();
+        let Timeline::Moved(taken) = looked else {
+            panic!("the gap: database 0's Moved answered, not home's NotMine: {looked:?}");
+        };
+        // At home: every head group 1 owns is its successor's.
+        assert_eq!(Store::epoch(one.database(1).as_ref()), 20);
+        let lowest: i64 = postgres::Client::connect(&urls[1], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT min(epoch) FROM book_partition_head
+                  WHERE epoch <> -1 AND coalesce(writer_group, 1) = 1 AND partition <> 'control'
+                    AND partition = ANY ($1)",
+                &[&(0..8)
+                    .map(meridian_bor::store::partition_named)
+                    .filter(|p| meridian_changes::groups::owner(p, 2) == 1)
+                    .collect::<Vec<_>>()],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(lowest as u64, raised, "home's heads, its successor's");
+        // In database 0: the epoch it raised is a recorded takeover's, and
+        // the head's.
+        assert_eq!(Store::epoch(one.database(0).as_ref()), taken);
+        assert_eq!(there.tip(&partition).unwrap().unwrap().epoch, taken);
+        let named: i64 = away
+            .query_one(
+                "SELECT count(*) FROM book_writer_took_over
+                  WHERE epoch = $1 AND $2 = ANY (partitions)",
+                &[&(taken as i64), &partition],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(named, 1, "its raise there, a takeover recorded");
+        // Its successor's takeover there: the head past it, and its look.
+        let after = Store::take_over(there.as_ref(), &by).unwrap();
+        assert!(after > taken, "{after}");
+        assert_eq!(there.tip(&partition).unwrap().unwrap().epoch, after);
+        let looked = Store::follow_timeline(&one).unwrap();
+        assert!(matches!(looked, Timeline::NotMine(_)), "{looked:?}");
+        drop((one, home, there));
+    });
 }
 
 /// m9: a group's look at its own database's heads -- its epoch adopted, its

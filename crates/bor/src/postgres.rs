@@ -4017,6 +4017,29 @@ fn raise(
     by: &meridian_changes::TookOver,
     groups: Groups,
 ) -> std::result::Result<u64, postgres::Error> {
+    // Each row that keeps an epoch this raise sets, locked before the
+    // heads are read: the control partition's head, group 0's; this
+    // group's own row past it; every group's at one group. A move's open
+    // reads its group's under the same lock (`group_epoch_held`), so the
+    // two are in order: the open first, and its head is read here and
+    // raised; or this first, and the open is at the epoch raised.
+    if groups.holds_control() {
+        tx.execute(
+            "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+            &[&CONTROL_PARTITION],
+        )?;
+    }
+    if !groups.several() {
+        tx.execute(
+            "SELECT 1 FROM book_writer_group ORDER BY writer_group FOR UPDATE",
+            &[],
+        )?;
+    } else if !groups.holds_control() {
+        tx.execute(
+            "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
+            &[&(groups.mine() as i32)],
+        )?;
+    }
     let owned: Vec<String> = tx
         .query(
             "SELECT partition, writer_group FROM book_partition_head ORDER BY partition FOR UPDATE",
@@ -4424,26 +4447,46 @@ fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip
 /// "commit(s) at an epoch no takeover recorded"). Its move waits at the
 /// gate until its writer has taken over ([`PostgresStore::group_ready`]).
 fn group_epoch(client: &mut impl GenericClient, group: u32) -> Result<u64> {
-    own_epoch(client, group)?.ok_or_else(|| {
-        StoreError::Unavailable(format!(
-            "writer group {group} has no epoch in this database yet: its writer has not taken over, \
-             so nothing is moved to it"
-        ))
-    })
+    own_epoch(client, group)?.ok_or_else(|| no_epoch_yet(group))
+}
+
+fn no_epoch_yet(group: u32) -> StoreError {
+    StoreError::Unavailable(format!(
+        "writer group {group} has no epoch in this database yet: its writer has not taken over, \
+         so nothing is moved to it"
+    ))
 }
 
 /// Writer group `group`'s own epoch in this database: the control
 /// partition's for group 0, its `book_writer_group` row's past it; none
 /// where it has no row yet.
 fn own_epoch(client: &mut impl GenericClient, group: u32) -> Result<Option<u64>> {
+    epoch_row(client, group, "")
+}
+
+/// [`group_epoch`], its row held against a takeover until `tx` ends: read
+/// `FOR SHARE`, which waits for a takeover raising it and reads what that
+/// committed, and which a takeover's `raise` waits for, locking the row
+/// before it reads the heads. So a head written in `tx` at this epoch is
+/// never under one a takeover raised meanwhile without raising the head
+/// (the review of 9c382a7f, finding 4: a move's open read the epoch, a
+/// takeover of its group committed, and the open wrote the head at the
+/// epoch before it -- the writer taken over admitted, its successor
+/// fenced). Never asked for while `tx` holds a head: `raise` takes the
+/// heads after this row.
+fn group_epoch_held(tx: &mut postgres::Transaction<'_>, group: u32) -> Result<u64> {
+    epoch_row(tx, group, " FOR SHARE")?.ok_or_else(|| no_epoch_yet(group))
+}
+
+fn epoch_row(client: &mut impl GenericClient, group: u32, held: &str) -> Result<Option<u64>> {
     let row = if group == 0 {
         client.query_opt(
-            "SELECT epoch FROM book_partition_head WHERE partition = $1",
+            &format!("SELECT epoch FROM book_partition_head WHERE partition = $1{held}"),
             &[&CONTROL_PARTITION],
         )
     } else {
         client.query_opt(
-            "SELECT epoch FROM book_writer_group WHERE writer_group = $1",
+            &format!("SELECT epoch FROM book_writer_group WHERE writer_group = $1{held}"),
             &[&(group as i32)],
         )
     }
@@ -5273,7 +5316,9 @@ impl PostgresStore {
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
-        let epoch = group_epoch(&mut tx, group)?;
+        let epoch = group_epoch_held(&mut tx, group)?;
+        meridian_changes::moves::points::reached("book.open.epoch", partition)
+            .map_err(StoreError::Unavailable)?;
         tx.execute(
             "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
                                               last_digest, writer_group)
