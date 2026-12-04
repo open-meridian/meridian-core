@@ -91,7 +91,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(&assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         // Never administering (W4.9, contract v21): a prepared change's read
         // and a person's own settings are the deployment's configuration.
         if crate::typed::is_service_account(&claims) {

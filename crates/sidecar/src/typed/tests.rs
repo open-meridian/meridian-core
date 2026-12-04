@@ -999,6 +999,8 @@ async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
+    // Contract 31 (P31b-0, item 4): REFUSAL_REASON_ASSERTION_REFUSED.
+    assert_eq!(reason(&refused), Some(RefusalReason::AssertionRefused));
 
     // Nor does a sidecar given no keys vouch for anybody.
     let (keyless, _, _) = registered(&["custody"]).await;
@@ -1037,6 +1039,11 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
         .serve("platform.street.command.record-statement", |envelope| {
             let meta = envelope.meta.clone().unwrap_or_default();
             assert_eq!(meta.acting_for_subject, "local|ada");
+            // Contract 31, row 74: the person it acts for, stamped as one.
+            assert_eq!(
+                meta.acting_for_kind,
+                meridian_pb::v1::SubjectKind::Person as i32
+            );
             Ok((
                 "meridian.v1.RecordHoldingsStatementReply".into(),
                 meridian_domain::v1::RecordHoldingsStatementReply {
@@ -1270,6 +1277,7 @@ async fn a_link_is_refused_without_a_deployment_admins_assertion() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
+    assert_eq!(reason(&refused), Some(RefusalReason::AssertionRefused));
     assert!(
         heard.lock().unwrap().is_empty(),
         "nothing reaches the conductor"

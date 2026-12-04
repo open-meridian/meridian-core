@@ -286,6 +286,18 @@ async fn an_assertion_for_another_instance_or_not_the_dashboards_is_unauthentica
     for header in [theirs.as_str(), "not-an-assertion"] {
         let refused = file(&sidecar, Some(header), filing()).await.unwrap_err();
         assert_eq!(refused.code(), Code::Unauthenticated, "{header}");
+        // Contract 31 (P31b-0, item 4): REFUSAL_REASON_ASSERTION_REFUSED.
+        let carried = refused
+            .metadata()
+            .get_bin(crate::REFUSAL_METADATA)
+            .expect("a reason beside the status");
+        let refusal = meridian_pb::v1::Refusal::decode(carried.to_bytes().unwrap().as_ref())
+            .expect("a Refusal");
+        assert_eq!(
+            refusal.reason,
+            meridian_pb::v1::RefusalReason::AssertionRefused as i32,
+            "{header}"
+        );
     }
     assert!(heard.lock().unwrap().is_empty());
 }

@@ -112,16 +112,16 @@ pub(crate) fn carried(metadata: &MetadataMap) -> Result<Option<CallerAssertion>,
     let Some(value) = metadata.get(HEADER) else {
         return Ok(None);
     };
-    let value = value
-        .to_str()
-        .map_err(|_| Status::unauthenticated("the meridian-caller metadata is not text"))?;
+    let value = value.to_str().map_err(|_| {
+        crate::typed::assertion_refused("the meridian-caller metadata is not text".into())
+    })?;
     let bytes = URL_SAFE_NO_PAD.decode(value.trim()).map_err(|failed| {
-        Status::unauthenticated(format!("the meridian-caller does not read: {failed}"))
+        crate::typed::assertion_refused(format!("the meridian-caller does not read: {failed}"))
     })?;
     CallerAssertion::decode(bytes.as_slice())
         .map(Some)
         .map_err(|failed| {
-            Status::unauthenticated(format!("the meridian-caller does not read: {failed}"))
+            crate::typed::assertion_refused(format!("the meridian-caller does not read: {failed}"))
         })
 }
 
