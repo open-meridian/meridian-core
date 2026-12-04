@@ -8538,6 +8538,44 @@ fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
     );
 }
 
+/// The review of df147bbd, finding 3: an open's bound ends with the open.
+/// It is set for the open's transaction only, so the connection goes back
+/// to its pool without it: a takeover on the same connection, the store's
+/// one, then waits for a head held longer than the bound and goes on. Set
+/// for the session, the bound stays on the pooled connection, and whatever
+/// uses it next is refused a lock after a second, or ended after a second
+/// idle in a transaction -- a rebuild, say.
+#[test]
+fn an_opens_bound_ends_with_the_open() {
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let store = Arc::new(
+        PostgresStore::connect(&url, 1)
+            .unwrap()
+            .with_groups(meridian_changes::groups::Groups::new(0, 2).unwrap())
+            .with_partitions(8),
+    );
+    store.open_at("P0", 0, 0, &[]).expect("an open");
+    let mut holder = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut holding = holder.transaction().unwrap();
+    assert_eq!(holding.execute(&head_held("P1"), &[]).unwrap(), 1);
+    let taking = std::thread::spawn(takes_over(&store));
+    let waits = lock_waits(&url, |waits| waits >= 1 || taking.is_finished());
+    assert!(
+        waits == 1 && !taking.is_finished(),
+        "the takeover waits: {waits}"
+    );
+    // Past the open's bound, one second.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let ended = taking.is_finished();
+    holding.commit().unwrap();
+    let took = taking.join().unwrap();
+    assert!(
+        !ended && took.is_ok(),
+        "the takeover waited past the open's bound and went on: {took:?}"
+    );
+}
+
 type TakingOver = Arc<std::sync::Mutex<Option<std::thread::JoinHandle<Result<u64, String>>>>>;
 
 /// `store`'s takeover, begun where a move's open of `partition` has read
