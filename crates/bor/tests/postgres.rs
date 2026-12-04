@@ -8765,10 +8765,12 @@ async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_open
         frozen.lock().unwrap().take().expect("the open was reached");
     let (ones_took, zeros_took) =
         blocking(|| (ones_took.join().unwrap(), zeros_took.join().unwrap()));
+    // The open's bound, one second idle, and three quarters of a second
+    // for the two takeovers after it.
     assert!(
-        waited < meridian_changes::serving::STATEMENT_TIMEOUT,
-        "group 0's takeover, behind group 1's, ended within a serving statement's time of a \
-         mover frozen at its open: {waited:?} ({zeros_took:?}, {ones_took:?})"
+        waited < std::time::Duration::from_millis(1_750),
+        "group 0's takeover, behind group 1's, ended within the open's bound of a mover frozen \
+         at its open: {waited:?} ({zeros_took:?}, {ones_took:?})"
     );
     let raised = ones_took.expect("group 1's takeover in database 1");
     zeros_took.expect("group 0's takeover in database 1");

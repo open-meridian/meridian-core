@@ -221,19 +221,35 @@ pub struct PostgresStore {
 const HEAD_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a move's open ([`PostgresStore::open_at`]) may sit idle in its
-/// transaction, and how long it may wait for a lock: 2 s each. Between its
-/// two statements the open holds the row that keeps its group's epoch
-/// (`group_epoch_held`), which that group's takeover waits for with the
-/// control head held, every other takeover in the database behind it (the
-/// re-review of b496c411, finding 2). So the row is held 4 s at most: 2 s
-/// idle, then the database ends the session; or 2 s waiting for the
-/// partition's head, then the statement fails. That leaves a takeover 1 s
-/// of a serving statement's 5 s ([`meridian_changes::serving::STATEMENT_TIMEOUT`])
-/// for the takeovers queued before it, so none is cancelled waiting, and
-/// each ends inside the 10 s a takeover has (scales-out section 3).
-const OPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+/// transaction each time it does, and how long it may wait for a lock: 1 s
+/// each. From its read to its commit the open holds the row that keeps its
+/// group's epoch (`group_epoch_held`), which that group's takeover waits
+/// for with the control head held, every other takeover in the database
+/// behind it (the re-review of b496c411, finding 2).
+///
+/// A frozen mover, which stops once: the row is held 2 s at most -- 1 s
+/// waiting for the partition's head, then 1 s idle, when the database ends
+/// its session. A takeover has 10 s, 6 s of them the lease (scales-out
+/// section 3), so 4 s for its transaction, the tail and the client's
+/// retry: a frozen mover takes 2 s of them at most, 1 s where the takeover
+/// already waits (nothing then holds the head against the open for long:
+/// each that would takes the control head first).
+///
+/// A mover slow but live is not held to that. The open's session is idle
+/// in its transaction three times with the row held -- before its write,
+/// between the write's two round trips, and before its commit -- and the
+/// database bounds each, not their sum: 3 s idle and 1 s waiting, 4 s at
+/// most. That still leaves a takeover 1 s of a serving statement's 5 s
+/// ([`meridian_changes::serving::STATEMENT_TIMEOUT`]) for the takeovers
+/// queued before it, so none is cancelled waiting (the review of df147bbd,
+/// findings 1 and 2: at 2 s, three such waits passed the 5 s).
+const OPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+/// The times an open's session is idle in its transaction, its group's row
+/// held.
+const OPEN_IDLE_WINDOWS: u128 = 3;
 const _: () = assert!(
-    2 * OPEN_BOUND.as_millis() + 1_000 <= meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
+    OPEN_IDLE_WINDOWS * OPEN_BOUND.as_millis() + OPEN_BOUND.as_millis() + 1_000
+        <= meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
 );
 
 impl PostgresStore {
@@ -5435,10 +5451,11 @@ impl PostgresStore {
     /// named writer group `group`'s at its epoch in this database: a move's
     /// target, once its source let go. Answers the epoch.
     ///
-    /// Bounded ([`OPEN_BOUND`]): a mover frozen or slow here holds its
-    /// group's epoch against a takeover no longer than that. An open that
-    /// runs out fails as any open that fails: the caller's move fails, or
-    /// lets the partition go for the sweep to open.
+    /// Bounded ([`OPEN_BOUND`]): a mover frozen here holds its group's
+    /// epoch against a takeover no longer than that, and one slow but live
+    /// no longer than a serving statement waits. An open that runs out
+    /// fails as any open that fails: the caller's move fails, or lets the
+    /// partition go for the sweep to open.
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
