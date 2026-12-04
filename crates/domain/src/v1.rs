@@ -11783,7 +11783,7 @@ pub struct RestorePause {
 pub struct RecordRestoreResumedRequest {
     #[prost(string, tag = "1")]
     pub restore_id: ::prost::alloc::string::String,
-    /// The restore_id.
+    /// The key for this command: the restore_id.
     #[prost(string, tag = "2")]
     pub idempotency_key: ::prost::alloc::string::String,
 }
@@ -25201,8 +25201,6 @@ pub struct RestoreRecord {
     pub old_generation: u32,
     #[prost(uint32, tag = "9")]
     pub new_generation: u32,
-    /// 10 to 13 are left for census, mismatches, checks and after_target,
-    /// written once each has its own typed message.
     #[prost(enumeration = "RestoreState", tag = "14")]
     pub state: i32,
     /// The deployment admin who resumed it, when, and why; and every line they
@@ -25215,7 +25213,7 @@ pub struct RestoreRecord {
     pub resume_reason: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "18")]
     pub acknowledged_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Each step with its start and end.
+    /// Each step.
     #[prost(message, repeated, tag = "19")]
     pub steps: ::prost::alloc::vec::Vec<RestoreStep>,
     /// The delegation and client a person resumed it through, empty in a
