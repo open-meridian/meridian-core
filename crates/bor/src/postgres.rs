@@ -267,7 +267,20 @@ impl PostgresStore {
         let names: Vec<String> = (0..count.max(1))
             .map(crate::store::partition_named)
             .collect();
-        let made = conn
+        let mut tx = conn.transaction().map_err(unavailable)?;
+        // The control head held while the heads are made at its epoch, as a
+        // move's open holds its group's (`group_epoch_held`): a takeover
+        // either waits and reads the heads made, or commits first and they
+        // are made at the epoch it raised (the review of 6ff9564e, finding
+        // 4: made at the epoch before it, at one group its writer was
+        // refused on them). The lock order (`raise`): the control
+        // head, step 1, then the heads made, step 3.
+        tx.execute(
+            "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR SHARE",
+            &[&CONTROL_PARTITION],
+        )
+        .map_err(unavailable)?;
+        let made = tx
             .execute(
                 "INSERT INTO book_partition_head (partition, sequence, epoch)
                  SELECT p, 0, (SELECT epoch FROM book_partition_head WHERE partition = 'control')
@@ -276,6 +289,7 @@ impl PostgresStore {
                 &[&names],
             )
             .map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
         Ok(made as usize)
     }
 

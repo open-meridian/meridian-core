@@ -8351,6 +8351,48 @@ fn a_look_at_a_new_timeline_and_its_groups_takeover_never_wait_for_each_other() 
     assert_eq!(looked, Ok(Timeline::NotMine(took)));
 }
 
+/// The review of 6ff9564e, finding 4: partitions made while a takeover
+/// raises the control partition's epoch are made at the epoch it raised.
+/// `make_partitions` holds the control head while it makes them, so it
+/// waits for the takeover and reads what that committed. Before, it read
+/// the epoch with no lock: the takeover, which had read the heads already,
+/// raised none of the new ones, and they were left at the epoch before it
+/// -- at one group its writer refused on them, the writer taken over
+/// admitted. The takeover is stopped mid-scan here, at `P1`, by a session
+/// holding that head.
+#[test]
+fn partitions_made_while_a_takeover_raises_the_epoch_are_made_at_the_epoch_it_raised() {
+    let (url, migrated) = isolated();
+    migrated.make_partitions(4).unwrap();
+    let zero = store_of(&url, 0, 2);
+    let (took, made) = one_behind_the_other(&url, &head_held("P1"), takes_over(&zero), {
+        let migrated = Arc::clone(&migrated);
+        move || {
+            migrated
+                .make_partitions(8)
+                .map_err(|failed| format!("{failed:?}"))
+        }
+    });
+    let took = took.unwrap();
+    assert_eq!(made, Ok(4), "P4 to P7");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let row = admin
+        .query_one(
+            "SELECT (SELECT epoch FROM book_partition_head WHERE partition = 'control'),
+                    min(epoch), max(epoch), count(*)
+               FROM book_partition_head
+              WHERE partition IN ('P4', 'P5', 'P6', 'P7')",
+            &[],
+        )
+        .unwrap();
+    let at: [i64; 4] = [row.get(0), row.get(1), row.get(2), row.get(3)];
+    assert_eq!(
+        at,
+        [took as i64, took as i64, took as i64, 4],
+        "the control partition's epoch, the new heads' least and most, and how many"
+    );
+}
+
 type TakingOver = Arc<std::sync::Mutex<Option<std::thread::JoinHandle<Result<u64, String>>>>>;
 
 /// `store`'s takeover, begun where a move's open of `partition` has read
