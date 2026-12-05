@@ -559,7 +559,7 @@ def record_statement(external_account_id):
         operations_pb2.RecordHoldingsStatementParams(
             source=SOURCE, external_statement_id=str(uuid.uuid4()), as_of_date="2026-09-26",
             read_at_ns=time.time_ns(), expected_rows=len(STATEMENT_ROWS),
-            buying_power=money("25000.00")),
+            external_account_id=external_account_id, buying_power=money("25000.00")),
         timeout=10)
     for row, instrument_id in zip(STATEMENT_ROWS, resolved):
         held = operations_pb2.RecordHoldingParams(
