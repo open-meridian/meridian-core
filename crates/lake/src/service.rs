@@ -6099,11 +6099,13 @@ impl Lake {
         // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
         // when v32 binds the sender at the broker by the request's subject.
         if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
+            // The envelope's sender (M5 3.4 step 2), named as config's
+            // same check names it; the request's `instance` is the next.
             return Err(meridian_bus::refusal_naming(
                 meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                &["instance".to_string()],
-                "instance: a take sent by another instance's credential is refused; a sidecar \
-                 takes its own instance's shards alone",
+                &["publisher_instance_id".to_string()],
+                "publisher_instance_id: a take sent by another instance's credential is refused; \
+                 a sidecar takes its own instance's shards alone",
             ));
         }
         if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
