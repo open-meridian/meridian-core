@@ -178,9 +178,9 @@ async fn a_request_carries_its_deadline_beside_its_sending_and_an_event_none() {
 }
 
 /// Contract 31, row 74 (P31b-2): a request core sends for a person names
-/// them as one (SUBJECT_KIND_PERSON); a service account's kind, one named by
-/// its `SA-` subject or by an owner beside it, and a request for nobody,
-/// are stamped as before. Every reader still reads a person so.
+/// them as one (SUBJECT_KIND_PERSON); a service account's given kind, and a
+/// request for nobody, are stamped as before. Every reader still reads a
+/// person so.
 #[tokio::test]
 async fn a_request_for_a_person_is_stamped_as_a_persons() {
     let backend = Arc::new(MemoryBackend::new());
@@ -216,21 +216,6 @@ async fn a_request_for_a_person_is_stamped_as_a_persons() {
         (
             Stamp {
                 acting_for_subject: "SA-7".into(),
-                ..Stamp::default()
-            },
-            SubjectKind::Unspecified,
-        ),
-        (
-            Stamp {
-                acting_for_subject: person.into(),
-                owner_subject: "local|ada".into(),
-                ..Stamp::default()
-            },
-            SubjectKind::Unspecified,
-        ),
-        (
-            Stamp {
-                acting_for_subject: "SA-7".into(),
                 acting_for_kind: SubjectKind::ServiceAccount as i32,
                 owner_subject: "local|ada".into(),
                 ..Stamp::default()
@@ -241,5 +226,45 @@ async fn a_request_for_a_person_is_stamped_as_a_persons() {
     for (stamp, kind) in unchanged {
         let meta = kind_for(stamp.clone()).await;
         assert_eq!(meta.acting_for_kind, kind as i32, "{stamp:?}");
+    }
+}
+
+/// Contract 31, row 74 (review-p31b-2 F2): `SUBJECT_KIND_UNSPECIFIED` means
+/// nobody, so a request core sends for a service account named only by its
+/// `SA-` subject, or by an owner beside its subject, names it as one
+/// (SUBJECT_KIND_SERVICE_ACCOUNT), never unspecified with a subject.
+#[tokio::test]
+async fn a_request_for_a_service_account_named_by_its_subject_or_owner_is_stamped_as_one() {
+    let backend = Arc::new(MemoryBackend::new());
+    let core = bus("dashboard-1", &backend);
+    let topic = "platform.street.query.list-custodial-positions";
+    answer_with_the_meta(&core, topic);
+    let named = [
+        Stamp {
+            acting_for_subject: "SA-7".into(),
+            ..Stamp::default()
+        },
+        Stamp {
+            acting_for_subject: "https://directory.example.org|8812".into(),
+            owner_subject: "local|ada".into(),
+            ..Stamp::default()
+        },
+    ];
+    for stamp in named {
+        let (_, asked) = core
+            .call_stamped(topic, "", Vec::new(), None, None, &stamp)
+            .await
+            .unwrap();
+        let meta = MessageMeta::decode(asked.as_slice()).unwrap();
+        assert_eq!(
+            meta.acting_for_kind,
+            SubjectKind::ServiceAccount as i32,
+            "{stamp:?}"
+        );
+        assert!(meridian_domain::is_service_account(
+            &meta.acting_for_subject,
+            meta.acting_for_kind,
+            &meta.owner_subject
+        ));
     }
 }

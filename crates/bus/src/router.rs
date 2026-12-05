@@ -244,18 +244,17 @@ const OUT_OF_LOCKS: &str = "[sqlstate 53200]";
 const CANCELLED_RETRY_AFTER_SECONDS: u32 = 5;
 
 /// The kind a request names its subject as (contract 31, row 74): the kind
-/// its stamp gives, or, where it gives none, SUBJECT_KIND_PERSON for a
-/// subject no rule reads as a service account. Nobody, or a service
-/// account named only by its `SA-` subject or an owner, is left as given.
+/// its stamp gives, or, where it gives none, SUBJECT_KIND_SERVICE_ACCOUNT
+/// for a subject the rule reads as a service account's (its `SA-` subject,
+/// or an owner beside it) and SUBJECT_KIND_PERSON for any other subject.
+/// Unspecified means nobody: a request naming no subject is left so.
 pub fn kind_of(subject: &str, kind: i32, owner_subject: &str) -> i32 {
-    let unset = kind == meridian_pb::v1::SubjectKind::Unspecified as i32;
-    if unset
-        && !subject.is_empty()
-        && !meridian_domain::is_service_account(subject, kind, owner_subject)
-    {
-        meridian_pb::v1::SubjectKind::Person as i32
-    } else {
+    if kind != meridian_pb::v1::SubjectKind::Unspecified as i32 || subject.is_empty() {
         kind
+    } else if meridian_domain::is_service_account(subject, kind, owner_subject) {
+        meridian_pb::v1::SubjectKind::ServiceAccount as i32
+    } else {
+        meridian_pb::v1::SubjectKind::Person as i32
     }
 }
 
