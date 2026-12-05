@@ -10,4 +10,4 @@
 #     line names a release again;
 #   - a run by hand (workflow_dispatch) gives the `sdk_ref` input, for that
 #     run alone.
-v0.37.1
+contract-31
