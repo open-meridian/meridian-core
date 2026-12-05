@@ -2728,9 +2728,13 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
 /// refused "handed to this writer group, which does not own its
 /// partition". The account stayed closed and never opened, every order on
 /// it refused "found in another partition 4 times", and the sweep, which
-/// answers no request, had nothing to hand its open on).
+/// answers no request, had nothing to hand its open on). The open the sweep
+/// hands on names the person who moved the account as a person, with its
+/// deadline beside its sending (contract 31, rows 74 and 1; review-p31b-2
+/// F6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_asked() {
+async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_sweeps_open_names_a_person_and_a_deadline(
+) {
     use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
     use meridian_changes::groups::{owner, Groups};
     use meridian_domain::v1::{MoveAccountReply, MoveAccountRequest};
@@ -2830,6 +2834,21 @@ async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_aske
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
+    // What reaches group 1's writer from here on, as it reaches it.
+    let reached: Arc<std::sync::Mutex<Vec<meridian_bus::MessageMeta>>> = Arc::default();
+    {
+        let mut groups = broker.groups.lock().unwrap();
+        let key = (INTERNAL_COMMAND.to_string(), 1);
+        let served = groups.get(&key).cloned().expect("group 1's writer serves");
+        let seen = Arc::clone(&reached);
+        let keeping: meridian_bus::Handler = Arc::new(move |envelope: Envelope| {
+            if let Some(meta) = &envelope.meta {
+                seen.lock().unwrap().push(meta.clone());
+            }
+            served(envelope)
+        });
+        groups.insert(key, keeping);
+    }
     // The control group's sweep: the open is group 1's, and asked of it.
     let opened = blocking(|| {
         meridian_bor::moves::finish_opens(
@@ -2841,6 +2860,26 @@ async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_aske
         )
     });
     assert_eq!(opened, 1, "the sweep had its open made by group 1's writer");
+    // Contract 31, rows 74 and 1 (review-p31b-2 F6): the open the sweep
+    // hands on names the person who moved the account as a person, and
+    // says when it stops being waited for beside its sending, at the bus's
+    // default wait.
+    let open = reached
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|meta| {
+            meta.topic == meridian_bor::moves::MOVE_ACCOUNT && meta.message_id.contains(":sweep:")
+        })
+        .cloned()
+        .expect("the sweep's open reached group 1's writer");
+    assert_eq!(open.acting_for_subject, PERSON);
+    assert_eq!(
+        open.acting_for_kind,
+        meridian_pb::v1::SubjectKind::Person as i32
+    );
+    assert!(open.deadline_ns > open.published_at_ns, "{open:?}");
+    assert_eq!(open.deadline_ns, zero.deadline_from(open.published_at_ns));
     send(&zero, SET_ACCOUNT_ATTRIBUTE, &set("third"), Some(PERSON))
         .await
         .expect("written once the sweep opened it");

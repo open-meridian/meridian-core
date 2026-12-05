@@ -2656,6 +2656,34 @@ fn the_assertion_names_the_delegation_a_person_came_through() {
     }
 }
 
+/// Contract 31, row 74 (review-p31b-2 F6): the claims name a person as one
+/// by the subject alone; a service account's `SA-` subject, before any
+/// caller says its kind (W4.15), is named a service account's, never a
+/// person's.
+#[test]
+fn the_claims_for_a_service_accounts_subject_are_never_a_persons() {
+    let opening = Opening {
+        connectivity_instance_ids: Default::default(),
+        demo_connectivity_instance_ids: Default::default(),
+        access: meridian_access::Levels::default(),
+        roles: vec![],
+        deployment_admin: false,
+        level: AccessLevel::Write,
+    };
+    let who = Who {
+        subject: "SA-7".into(),
+        display_name: "Nightly rebalance".into(),
+        directory_groups: Vec::new(),
+        covers: None,
+        delegation: None,
+    };
+    let claims = opening.claims(&who, INSTANCE, 1);
+    assert_eq!(
+        claims.subject_kind,
+        meridian_pb::v1::SubjectKind::ServiceAccount as i32
+    );
+}
+
 /// W6.9 (contract v15): the claims carry the person's level on each role
 /// within the button, its accounts as positions in the read set, beside the
 /// union as before.
