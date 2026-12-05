@@ -69,12 +69,14 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record holds
+v32	crates/runtime/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
 v32	crates/runtime/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
 v32	crates/runtime/tests/it/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/runtime/tests/it/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	deploy/contract/components.json	

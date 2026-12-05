@@ -142,6 +142,18 @@ fn served_past_the_first(topic: &str) -> bool {
         || meridian_changes::shard_fence::is_raise_topic(topic)
 }
 
+/// The requests the bus's tables route by an owner that no store's closure
+/// decides yet: listed, not derived, until the store gives the closure.
+// INTERIM(v32): the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
+const KEPT_STATE_NO_CLOSURE: [&str; 4] = [
+    "DeleteKeptState",
+    "ListKeptState",
+    "ReadKeptState",
+    "WriteKeptState",
+];
+// INTERIM(v32): RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
+const CONTROL_NO_CLOSURE: [&str; 1] = ["RecordRestoreResumed"];
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
 /// decides its owner by -- the book's `account_of_write`, read before its
@@ -237,7 +249,8 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
                 "one-item:account_id" => command && account.as_deref() == Some("ACC-1"),
                 "account:~control" => {
                     let moves = topic == meridian_bor::partition_moves::MOVE_PARTITION;
-                    command && moves && account.is_none()
+                    let listed = CONTROL_NO_CLOSURE.contains(&request.name);
+                    command && (moves || listed) && account.is_none()
                 }
                 "none" => account.is_none(),
                 _ => false,
@@ -264,6 +277,10 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
                 // the closure, and served by group 0 alone.
                 "partition:control" => !write && !past_the_first,
                 "none" => !write && past_the_first,
+                // No lake closure owns by the sender instance: listed.
+                "one-item:sender-instance" => {
+                    KEPT_STATE_NO_CLOSURE.contains(&request.name) && !write && !past_the_first
+                }
                 _ => false,
             }
         } else {
@@ -274,6 +291,8 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         // member serving its reads for a routed read, any member otherwise.
         let form = match (key, topic.contains(".query.")) {
             ("none", _) => "any",
+            // Kept state is answered by its owner group's writer, its reads too.
+            ("one-item:sender-instance", _) => "g<n>",
             (_, true) => "r<n>",
             (_, false) => "g<n>",
         };
@@ -289,7 +308,7 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         Vec::new(),
         "routing keys the stores' closures do not give"
     );
-    assert_eq!(routed, 62, "the requests routed by their owner");
+    assert_eq!(routed, 71, "the requests routed by their owner");
 
     // Pass 1's lines (G8): the table routes these by their rows, and the
     // lake's closure does not.
