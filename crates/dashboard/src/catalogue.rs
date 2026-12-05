@@ -854,6 +854,8 @@ fn status_refused(detail: &str) -> Option<Response> {
         RefusalStatus::NotFound => StatusCode::NOT_FOUND,
         RefusalStatus::FailedPrecondition => StatusCode::CONFLICT,
         RefusalStatus::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        // Contract 31 (F-P6): an operation whose build is v32's.
+        RefusalStatus::Unimplemented => StatusCode::NOT_IMPLEMENTED,
     };
     // The fields the store named, as a tool's refusal carries them in its
     // details (`fields: [{path}]`, accepted 2026-11-15; review finding 12):
@@ -1453,6 +1455,8 @@ fn registry_refused(reason: &str) -> Response {
                 // Contract v29 (616): as the deployment stands, nothing moved.
                 meridian_bus::RefusalStatus::FailedPrecondition => StatusCode::CONFLICT,
                 meridian_bus::RefusalStatus::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                // Contract 31 (F-P6): an operation whose build is v32's.
+                meridian_bus::RefusalStatus::Unimplemented => StatusCode::NOT_IMPLEMENTED,
             },
             serde_json::json!({"error": words, "fields": fields}),
         ),

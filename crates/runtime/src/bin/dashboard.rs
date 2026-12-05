@@ -608,6 +608,9 @@ fn run() -> Result<(), String> {
         // instance its sidecar names (W4.12): the first topics the
         // dashboard answers.
         meridian_dashboard::tickets::plugin::serve(Arc::clone(&app));
+        // Contract 31's operations the dashboard answers whose build is
+        // v32's (F-P6), each UNIMPLEMENTED by a stub of its own.
+        meridian_dashboard::not_served::serve(&app.bus);
         // Core's latency monitor (contract v28; W4.16): every plugin's
         // ReportLatency, merged for the Age tab and dashboard__read_data_age.
         meridian_dashboard::latency::serve(Arc::clone(&app));

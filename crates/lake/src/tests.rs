@@ -24,6 +24,7 @@ use crate::MemoryStore;
 mod changes;
 mod groups;
 mod hot;
+mod not_served;
 mod quality;
 mod read_from_writer;
 mod reader;

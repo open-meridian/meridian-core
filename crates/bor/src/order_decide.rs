@@ -4119,6 +4119,11 @@ fn execution_of(
         // books nothing (a v28 omission, found at v29's stage B).
         multi_leg_reporting_type: request.multi_leg_reporting_type,
         package_execution_id: request.package_execution_id.clone(),
+        // Contract 31 (rows 42 and 43; M8 §9 item 4): whether the venue
+        // stated the execution ID or the sender derived it, and the venue's
+        // own ID for the package's fill, beside the package execution kept.
+        execution_id_source: request.execution_id_source,
+        package_venue_execution_id: request.package_venue_execution_id.clone(),
         // Contract v29 (W11.11; rulings 689, 698, 709 to 723): what a TRACE
         // or an RTRS report needs, as the session or the oms states it.
         price_basis: request.price_basis,

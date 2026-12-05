@@ -103,6 +103,19 @@ pub const SET_DEPLOYMENT_TIME_ZONE: &str = "platform.config.command.set-deployme
 pub const READ_DEPLOYMENT_TIME_ZONE: &str = "platform.config.query.read-deployment-time-zone";
 // Contract v27 (W6.36; ruling 483): the deployment's FX pivot currencies.
 pub const SET_FX_PIVOT_CURRENCIES: &str = "platform.config.command.set-fx-pivot-currencies";
+/// Contract 31's configuration operations whose build is v32's (F-P6): the
+/// owner map's read, the restore operations, the egress approvals and the
+/// access changes' list, each answered `UNIMPLEMENTED` by a handler of its
+/// own until then.
+pub const NOT_SERVED: [&str; 7] = [
+    "ReadOwnerMap",
+    "ListRestores",
+    "ReadRestore",
+    "ResumeAfterRestore",
+    "SetEgressApproval",
+    "ListEgressApprovals",
+    "ListAccessChanges",
+];
 pub const READ_FX_PIVOT_CURRENCIES: &str = "platform.config.query.read-fx-pivot-currencies";
 /// Contract v28 (W6.37; rulings 561 and 589): the series request rule.
 pub const SET_SERIES_REQUEST_RULE: &str = "platform.config.command.set-series-request-rule";
@@ -1503,6 +1516,10 @@ pub fn serve_with(
             }
         }
     });
+
+    for operation in NOT_SERVED {
+        bus.serve_not_yet(operation);
+    }
 
     answer(
         &context,

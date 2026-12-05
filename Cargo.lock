@@ -1763,6 +1763,7 @@ version = "0.1.0"
 dependencies = [
  "meridian-domain",
  "meridian-pb",
+ "sha2 0.10.9",
 ]
 
 [[package]]

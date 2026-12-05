@@ -1307,6 +1307,9 @@ impl Bus {
 mod meta_carried;
 
 #[cfg(test)]
+mod token_vectors;
+
+#[cfg(test)]
 mod expired_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
