@@ -3840,3 +3840,53 @@ async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package(
     assert_eq!(read(&terms.cost.unwrap().amount), "250.00");
     assert_eq!(read(&terms.unit_cost.unwrap().amount), "2.50");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fills_execution_id_source_and_its_packages_venue_execution_id_are_recorded_with_it() {
+    // Contract 31 (rows 42 and 43; M8 §9 item 4): the source of the
+    // execution ID and the venue's ID for the package's fill are kept on the
+    // execution recorded, beside the package execution it names.
+    let w = wired();
+    let order = propose(
+        &w,
+        &ProposeOrderRequest {
+            instrument_id: CALL_230.into(),
+            position_effect: PositionEffect::Open as i32,
+            limit_price: usd("2.50"),
+            ..buy("1")
+        },
+    )
+    .await
+    .unwrap();
+    waits(&w, ACC, false).await;
+    release(&w, &order.order_id).await.unwrap();
+    let placement = place(&w, &order.order_id, "1", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap();
+    let mut leg = fill(
+        &placement.placement_id,
+        "1",
+        "d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3",
+    );
+    leg.price = usd("2.50");
+    leg.multi_leg_reporting_type = MultiLegReportingType::Leg as i32;
+    leg.package_execution_id = "EXE-PACKAGE-1".into();
+    leg.package_venue_execution_id = "VENUE-PACKAGE-1".into();
+    leg.execution_id_source = ExecutionIdSource::Derived as i32;
+    let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
+    let book = w.store.book(ACC).unwrap();
+    let recorded = &book
+        .ledger
+        .executions
+        .get(&reported.execution_id)
+        .expect("recorded")
+        .execution;
+    assert_eq!(
+        recorded.execution_id_source,
+        ExecutionIdSource::Derived as i32
+    );
+    assert_eq!(recorded.package_venue_execution_id, "VENUE-PACKAGE-1");
+    assert_eq!(recorded.package_execution_id, "EXE-PACKAGE-1");
+}
