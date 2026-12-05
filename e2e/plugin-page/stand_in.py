@@ -322,6 +322,13 @@ def register():
         except grpc.RpcError:
             time.sleep(1)
             continue
+        if not reply.admitted and reply.refusal_reason.endswith("register again"):
+            # Its sidecar could not read the declaration its version was
+            # uploaded with -- the conductor is not serving yet -- and says to
+            # register again: so it does, as a plugin its cluster restarts.
+            print(f"refused: {reply.refusal_reason}", flush=True)
+            time.sleep(1)
+            continue
         if not reply.admitted:
             raise SystemExit(f"refused: {reply.refusal_reason}")
         with HELD_LOCK:
