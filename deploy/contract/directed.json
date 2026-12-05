@@ -55,6 +55,11 @@
       "instance_field": "pricing_instance_id",
       "message": "meridian.v1.PriceBatchRequest",
       "role": "pricing"
+    },
+    {
+      "instance_field": "instance_id",
+      "message": "meridian.v1.WantsChangedEvent",
+      "role": "data"
     }
   ]
 }

@@ -1989,6 +1989,12 @@ e2e-dashboard-accounts: network runtime-image
 # and the configuration store's table, here. Not the broker's log: the
 # development broker traces every payload (-DV), the configuration reply that
 # carries a secret to its sidecar included, which a deployment's does not.
+#
+# The plugin and its sidecar start before the conductor: its sidecar cannot
+# yet read the declaration its version was uploaded with, refuses the
+# registration saying to register again, and the stand-in does, admitted once
+# the conductor serves; the conductor starts only once that refusal is in the
+# stand-in's log. Started together, which came first was the machine's.
 E2E_SETTING_SECRET := sk-test-not-a-real-key-e2e-5c1d
 E2E_PLUGIN_PAGE := MERIDIAN_PLUGIN_FRONT_DOOR='http://sidecar-{instance}:9292' \
 	MERIDIAN_FRONT_DOOR_ADDRESS=0.0.0.0:9292 \
@@ -2011,7 +2017,14 @@ e2e-plugin-page: network runtime-image interop-image
 	$(E2E_PLUGIN_PAGE) run --rm -T dashboard meridian-dashboard migrate >>.e2e-plugin-page.log 2>&1; \
 	printf '%s\n' "INSERT INTO dashboard_local_account (name, display_name, password_hash, created_at_ns) VALUES ('bea', 'Bea Stone', :'hash', 0);" \
 		| $(E2E_PLUGIN_PAGE) exec -T postgres psql -v ON_ERROR_STOP=1 -v 'hash=$(E2E_ACCOUNT_HASH)' -U meridian -d meridian >>.e2e-plugin-page.log 2>&1; \
-	$(E2E_PLUGIN_PAGE) up -d conductor street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) up -d street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
+	tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "register again"; do \
+		tries=$$((tries + 1)); \
+		if [ $$tries -ge 60 ]; then $(E2E_PLUGIN_PAGE) logs sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
+			echo "e2e-plugin-page FAILED: with no conductor serving, the stand-in was not told to register again in 60s; see .e2e-plugin-page.log" >&2; \
+			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
+		sleep 1; done; \
+	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
 	status=0; $(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; \
 	if [ $$status -eq 0 ]; then \
 		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner kept-before || status=$$?; fi; \

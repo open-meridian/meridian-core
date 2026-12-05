@@ -231,6 +231,13 @@ async fn harness() -> Harness {
         Arc::new(MemoryBackend::new()),
         Arc::new(SystemClock),
     ));
+    // The conductor's answer to a plugin's configuration.
+    bus.serve("platform.config.query.plugin-configuration", |_| {
+        Ok((
+            "meridian.v1.PluginConfiguration".into(),
+            prost::Message::encode_to_vec(&meridian_domain::v1::PluginConfiguration::default()),
+        ))
+    });
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n",
         "name\tkind\noperations\trole\n",
@@ -244,7 +251,7 @@ async fn harness() -> Harness {
     ));
     let reply = sidecar
         .register(tonic::Request::new(RegisterRequest {
-            schema_version: "v21".into(),
+            schema_version: "v31".into(),
             interface: Some(InterfaceDeclaration {
                 loopback_port: plugin_port.into(),
                 title: "Operations".into(),

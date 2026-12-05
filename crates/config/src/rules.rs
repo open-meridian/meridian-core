@@ -323,7 +323,7 @@ pub fn linkable(
                 request.plugin_instance_id
             )
         })?;
-    let roles = meridian_domain::roles_now(&plugin.roles);
+    let roles = &plugin.roles;
     if !roles.is_empty() && roles.iter().all(|role| role == "connectivity") {
         return Err(format!(
             "plugin_instance_id: {} is a connectivity plugin, which links no accounts and takes no \

@@ -388,14 +388,10 @@ impl Sidecar {
         value: Option<&domain::Money>,
     ) -> Result<(), Status> {
         self.exact(field, value.and_then(|money| money.amount.as_ref()))?;
-        // From contract v18 a Money names its asset (decisions/023 as
-        // amended): a fiat currency by its ISO 4217 code, or its cash
-        // instrument; a token's code in currency_code, or neither, refused.
-        // A plugin built before keeps the code it always sent.
-        let built_at = self
-            .registration()
-            .map_or(0, |held| crate::contract::declared(&held.contract_version));
-        if let Some(money) = value.filter(|_| built_at >= 18) {
+        // A Money names its asset (contract v18; decisions/023 as amended):
+        // a fiat currency by its ISO 4217 code, or its cash instrument; a
+        // token's code in currency_code, or neither, refused.
+        if let Some(money) = value {
             if let Err(refusal) = meridian_domain::money::asset_of(field, money) {
                 self.note_refusal(&refusal);
                 return Err(Status::invalid_argument(refusal));
@@ -652,8 +648,7 @@ impl Sidecar {
             meridian_domain::v1::AgeHop::Sidecar,
             self.clock.now_ns(),
         );
-        // A command naming no account names none: a statement from a plugin
-        // built before v7 is admitted with no account (crate::older).
+        // A command naming no account names none.
         let account = account.filter(|account| !account.is_empty());
         let now = self.clock.now_ns();
         if topic.starts_with(CONFIGURATION) {
@@ -1618,37 +1613,25 @@ pub(crate) fn refused(failed: BusError) -> Status {
         // A component's refusal with a status and no code (contract v22): a
         // command it reads as malformed, naming each field, or a record whose
         // account is outside the write scope stamped on it (W4.9).
-        // An operation of the contract whose build is v32's (contract 31,
-        // F-P6): UNIMPLEMENTED by name, with no Refusal until v32.
-        BusError::HandlerFailed { detail, .. }
-            if matches!(
-                meridian_bus::read_refusal_status(&detail),
-                Some((meridian_bus::RefusalStatus::Unimplemented, _, _))
-            ) =>
-        {
-            let (_, _, words) = meridian_bus::read_refusal_status(&detail).expect("matched above");
-            Status::unimplemented(words)
-        }
         BusError::HandlerFailed { detail, .. }
             if meridian_bus::read_refusal_status(&detail).is_some() =>
         {
             let (status, fields, words) =
                 meridian_bus::read_refusal_status(&detail).expect("matched above");
-            refused_naming(
-                match status {
-                    meridian_bus::RefusalStatus::InvalidArgument => Code::InvalidArgument,
-                    meridian_bus::RefusalStatus::PermissionDenied => Code::PermissionDenied,
-                    meridian_bus::RefusalStatus::NotFound => Code::NotFound,
-                    meridian_bus::RefusalStatus::FailedPrecondition => Code::FailedPrecondition,
-                    // Contract v30 (W4.4, ruled 2026-11-10): a read whose
-                    // read_after its store cannot reach, to be asked again.
-                    meridian_bus::RefusalStatus::Unavailable => Code::Unavailable,
-                    meridian_bus::RefusalStatus::Unimplemented => Code::Unimplemented,
-                },
-                words.to_string(),
-                RefusalReason::Unspecified,
-                fields,
-            )
+            let code = match status {
+                meridian_bus::RefusalStatus::InvalidArgument => Code::InvalidArgument,
+                meridian_bus::RefusalStatus::PermissionDenied => Code::PermissionDenied,
+                meridian_bus::RefusalStatus::NotFound => Code::NotFound,
+                meridian_bus::RefusalStatus::FailedPrecondition => Code::FailedPrecondition,
+                // Contract v30 (W4.4, ruled 2026-11-10): a read whose
+                // read_after its store cannot reach, to be asked again.
+                meridian_bus::RefusalStatus::Unavailable => Code::Unavailable,
+                // An operation of the contract whose build is v32's
+                // (contract 31, F-P6): UNIMPLEMENTED by name, with no
+                // Refusal until v32.
+                meridian_bus::RefusalStatus::Unimplemented => return Status::unimplemented(words),
+            };
+            refused_naming(code, words.to_string(), RefusalReason::Unspecified, fields)
         }
         BusError::HandlerFailed { detail, .. } => match meridian_bus::read_refusal(&detail)
             .and_then(|(reason, words)| Some((RefusalReason::try_from(reason).ok()?, words)))

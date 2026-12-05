@@ -32,6 +32,19 @@ use crate::service::Sidecar;
 pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
 
+/// A test's conductor, answering the configuration of a sidecar no launch
+/// made: nothing linked, nothing set, no declaration to hold a registration
+/// to.
+#[cfg(test)]
+pub(crate) fn answer_unlaunched(bus: &Bus) {
+    bus.serve(PLUGIN_CONFIGURATION, |_| {
+        Ok((
+            "meridian.v1.PluginConfiguration".into(),
+            PluginConfiguration::default().encode_to_vec(),
+        ))
+    });
+}
+
 const SECOND_NS: i64 = 1_000_000_000;
 pub(crate) const REFRESH_NS: i64 = 30 * SECOND_NS;
 const CEILING_NS: i64 = 10 * 60 * SECOND_NS;
@@ -196,17 +209,14 @@ impl Sidecar {
     /// that names what to do: a row or a statement for an unlinked account is
     /// refused, not guessed at, and recorded once somebody links it. The
     /// refusal carries REFUSAL_REASON_EXTERNAL_ACCOUNT_NOT_LINKED, which a
-    /// plugin matches rather than the words. `payload_type` is the message
-    /// it is stamped on: a statement from a plugin built before v7 names no
-    /// external account and is admitted with no account (W2.2).
+    /// plugin matches rather than the words. The message it is stamped on,
+    /// which the generated operations name, changes nothing: every message
+    /// names its external account (W2.2).
     pub(crate) async fn linked_account(
         &self,
-        payload_type: &str,
+        _payload_type: &str,
         external_account_id: &str,
     ) -> Result<String, Status> {
-        if external_account_id.is_empty() && self.names_none_before_v7(payload_type) {
-            return Ok(String::new());
-        }
         if external_account_id.is_empty() {
             return Err(Status::invalid_argument(
                 "external_account_id is required: the account as the rail knows it",

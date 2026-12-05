@@ -11,9 +11,7 @@ use std::sync::Arc;
 use meridian_bus::Bus;
 use meridian_sidecar::front_door::{self, FrontDoor, Verifier};
 use meridian_sidecar::share::{Limits, Share, Shared};
-use meridian_sidecar::{
-    Identity, OlderPagesRead, PluginOperationsServer, Sidecar, SidecarServiceServer,
-};
+use meridian_sidecar::{Identity, PluginOperationsServer, Sidecar, SidecarServiceServer};
 
 use crate::lease::Leases;
 use crate::shards::{self, Served, ShardSet};
@@ -320,10 +318,8 @@ pub async fn serve<L: Leases + 'static>(
     );
     let share = Share::new(limits);
     let surface = tonic::transport::Server::builder()
-        // An older plugin's admin pages, read as pages at `admin` while its
-        // contract is accepted (W4.8).
         .add_service(Shared::new(
-            OlderPagesRead::new(SidecarServiceServer::from_arc(Arc::clone(&sidecar))),
+            SidecarServiceServer::from_arc(Arc::clone(&sidecar)),
             Arc::clone(&share),
         ))
         // The typed operations (spec/typed-sidecar-operations).

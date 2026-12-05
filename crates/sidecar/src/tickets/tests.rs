@@ -116,7 +116,7 @@ async fn registered(roles: &[&str]) -> (Sidecar, Heard) {
         );
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v13".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await

@@ -96,7 +96,7 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
             }
             match instances.iter().find(|instance| instance.id() == user)? {
                 Instance::Plugin { roles, .. } => {
-                    let mut names = meridian_domain::roles_now(roles);
+                    let mut names = roles.clone();
                     names.push("sidecar".to_string());
                     Some((Answering::Plugin, names))
                 }

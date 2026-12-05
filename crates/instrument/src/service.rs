@@ -1153,12 +1153,7 @@ impl Asking {
                 .filter(|launch| {
                     launch.state == meridian_domain::v1::PluginLaunchState::Launched as i32
                 })
-                .map(|launch| {
-                    (
-                        launch.instance_id,
-                        meridian_domain::roles_now(&launch.roles),
-                    )
-                })
+                .map(|launch| (launch.instance_id, launch.roles))
                 .collect();
         }
         held.1 = now_ns;
@@ -3011,7 +3006,7 @@ mod tests {
             ("rep-1", &["reporting"][..], false),
             ("cust-1", &["custody"][..], true),
             ("both-1", &["reporting", "custody"][..], true),
-            ("data-1", &["dgm"][..], true),
+            ("data-1", &["data"][..], true),
             ("unlaunched-1", &[][..], true),
             // Contract v28's fourth amendment (W3.1; rulings 608 and 611):
             // the analytics component, a component the launch records never

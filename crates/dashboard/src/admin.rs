@@ -1386,7 +1386,7 @@ pub(crate) fn roles_of(app: &App, records: &AccessRecords, instance: &str) -> Ve
         .filter(|roles| !roles.is_empty())
         .or_else(|| meridian_access::known_roles(records, instance).map(<[String]>::to_vec))
         .unwrap_or_default();
-    meridian_domain::roles_now(&roles)
+    roles
 }
 
 /// Whether a role of these reads the lake's datasets, and so its steps

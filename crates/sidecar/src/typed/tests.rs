@@ -66,7 +66,7 @@ async fn registered_with(
     roles: &[&str],
     verifier: Option<Arc<Verifier>>,
 ) -> (Sidecar, Arc<Bus>, Arc<Mutex<Vec<RecordHoldingRequest>>>) {
-    registered_at(roles, verifier, "v2").await
+    registered_at(roles, verifier, "v31").await
 }
 
 /// As `registered_with`, by a plugin built against `version`.
@@ -594,6 +594,7 @@ async fn nothing_is_served_before_registration() {
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    crate::configuration::answer_unlaunched(&bus);
     let sidecar = Sidecar::under(
         &contract(),
         bus,
@@ -701,6 +702,24 @@ async fn a_linked_account_nobody_may_write_through_the_plugin_is_refused() {
 #[tokio::test]
 async fn the_configuration_is_read_again_after_30_seconds_and_trusted_for_10_minutes() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
+    // Registering read it by the wall clock; forgotten, so it is read at T0.
+    let mut changes = sidecar.configuration.changes();
+    bus.publish(
+        crate::configuration::PLUGIN_CONFIGURATION_CHANGED,
+        "meridian.v1.PluginConfigurationChangedEvent",
+        PluginConfigurationChangedEvent {
+            plugin_instance_id: "snaptrade-1".into(),
+            changed_at_ns: 1,
+        }
+        .encode_to_vec(),
+        None,
+        None,
+    )
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), changes.changed())
+        .await
+        .expect("the change heard")
+        .unwrap();
     const T0: i64 = 1_790_000_000_000_000_000;
     const SECOND: i64 = 1_000_000_000;
     let scope = |c: meridian_domain::v1::PluginConfiguration| c.write_account_ids;
@@ -1082,25 +1101,28 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
                 .encode_to_vec(),
             ))
         });
-    let statement = |access| RecordHoldingsStatementParams {
-        source: "snaptrade".into(),
-        expected_rows: 1,
-        acting_for: Some(assertion(&key, access)),
-        ..Default::default()
+    // Since contract 31 every statement names its external account, so a
+    // command naming no account is sent by the generic path directly.
+    let send = |access| {
+        sidecar.command_typed::<_, meridian_domain::v1::RecordHoldingsStatementReply>(
+            "platform.street.command.record-statement",
+            "meridian.v1.RecordHoldingsStatementRequest",
+            meridian_domain::v1::RecordHoldingsStatementRequest {
+                source: "snaptrade".into(),
+                expected_rows: 1,
+                ..Default::default()
+            },
+            None,
+            Some(assertion(&key, access)),
+        )
     };
-    let refused = sidecar
-        .record_holdings_statement(Request::new(statement(reading(&["ACC-1"]))))
-        .await
-        .unwrap_err();
+    let refused = send(reading(&["ACC-1"])).await.unwrap_err();
     assert!(
         refused.message().contains("may write nothing"),
         "{}",
         refused.message()
     );
-    sidecar
-        .record_holdings_statement(Request::new(statement(writing(&["ACC-1"]))))
-        .await
-        .expect("admitted");
+    send(writing(&["ACC-1"])).await.expect("admitted");
 }
 
 // ── The deployment's configuration, for a deployment admin (W6.4) ───────────
@@ -1418,6 +1440,7 @@ async fn the_report_carries_the_interface_the_plugin_declared() {
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    crate::configuration::answer_unlaunched(&bus);
     let sidecar = Sidecar::under(
         &contract(),
         bus,
@@ -1448,7 +1471,7 @@ async fn the_report_carries_the_interface_the_plugin_declared() {
     };
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v2".into(),
+            schema_version: "v31".into(),
             interface: Some(declared.clone()),
             ..Default::default()
         }))
@@ -1542,6 +1565,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    crate::configuration::answer_unlaunched(&bus);
     let sidecar = Sidecar::under(
         &contract(),
         bus,
@@ -1551,7 +1575,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
     for levels in [vec![], vec![AccessLevel::Unspecified as i32], vec![9]] {
         let reply = sidecar
             .register(Request::new(RegisterRequest {
-                schema_version: "v5".into(),
+                schema_version: "v31".into(),
                 interface: Some(InterfaceDeclaration {
                     loopback_port: 8000,
                     title: "SnapTrade".into(),
@@ -1621,8 +1645,8 @@ fn statement(external: &str) -> RecordHoldingsStatementParams {
 }
 
 #[tokio::test]
-async fn a_statement_from_a_v7_plugin_is_recorded_against_its_external_accounts_link() {
-    let (sidecar, bus, _) = registered_at(&["custody"], None, "v7").await;
+async fn a_statement_is_recorded_against_its_external_accounts_link() {
+    let (sidecar, bus, _) = registered_at(&["custody"], None, "v31").await;
     let opened = opening(&bus);
     sidecar
         .record_holdings_statement(Request::new(statement("ext-1")))
@@ -1653,32 +1677,8 @@ async fn a_statement_from_a_v7_plugin_is_recorded_against_its_external_accounts_
 }
 
 #[tokio::test]
-async fn a_statement_from_a_plugin_before_v7_is_admitted_with_no_account() {
-    let (sidecar, bus, _) = registered_at(&["custody"], None, "v6").await;
-    let opened = opening(&bus);
-    sidecar
-        .record_holdings_statement(Request::new(RecordHoldingsStatementParams {
-            source: "snaptrade".into(),
-            expected_rows: 1,
-            buying_power: Some(Money {
-                amount: Some(wire("25000.00")),
-                currency_code: "USD".into(),
-                instrument_id: String::new(),
-            }),
-            ..Default::default()
-        }))
-        .await
-        .expect("admitted, as before v7");
-    assert_eq!(
-        opened.lock().unwrap()[0].account_id,
-        "",
-        "its rows will give it one"
-    );
-}
-
-#[tokio::test]
 async fn a_statements_figures_that_cannot_stand_are_refused_naming_the_field() {
-    let (sidecar, bus, _) = registered_at(&["custody"], None, "v7").await;
+    let (sidecar, bus, _) = registered_at(&["custody"], None, "v31").await;
     let opened = opening(&bus);
     let mut both = statement("ext-1");
     both.buying_power = Some(Money {
@@ -1870,7 +1870,7 @@ async fn before_the_book_holds_the_account() -> Sidecar {
     );
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -1947,7 +1947,7 @@ async fn an_incomplete_command_reaches_the_plugin_with_each_missing_field() {
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -2018,7 +2018,7 @@ async fn a_command_the_book_could_not_check_is_unavailable_to_try_again() {
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -2141,7 +2141,7 @@ fn role(
 
 #[tokio::test]
 async fn a_command_is_admitted_by_write_on_the_role_whose_grants_hold_it() {
-    let (sidecar, key, recorded, _) = holding_roles(&["custody", "operations"], "v15").await;
+    let (sidecar, key, recorded, _) = holding_roles(&["custody", "operations"], "v31").await;
     // Write on operations, read on custody: the holding is custody's.
     let operations_writer = by_role(
         &key,
@@ -2225,7 +2225,7 @@ async fn a_command_is_admitted_by_write_on_the_role_whose_grants_hold_it() {
 #[tokio::test]
 async fn claims_with_no_per_role_entry_are_today_s_on_one_role_and_refused_on_two() {
     // A dashboard older than the sidecar signs no roles.
-    let (one, key, recorded, _) = holding_roles(&["custody"], "v14").await;
+    let (one, key, recorded, _) = holding_roles(&["custody"], "v31").await;
     one.record_holding(Request::new(for_person(
         "ext-1",
         assertion(&key, writing(&["ACC-1"])),
@@ -2234,7 +2234,7 @@ async fn claims_with_no_per_role_entry_are_today_s_on_one_role_and_refused_on_tw
     .expect("one role: the claims' sets are that role's");
     assert_eq!(recorded.lock().unwrap().len(), 1);
 
-    let (two, key, recorded, _) = holding_roles(&["custody", "operations"], "v14").await;
+    let (two, key, recorded, _) = holding_roles(&["custody", "operations"], "v31").await;
     let refused = two
         .record_holding(Request::new(for_person(
             "ext-1",
@@ -2253,7 +2253,7 @@ async fn claims_with_no_per_role_entry_are_today_s_on_one_role_and_refused_on_tw
 
 #[tokio::test]
 async fn the_link_is_admitted_by_admin_on_the_role_holding_it_and_refused_naming_it() {
-    let (sidecar, key, _, heard) = holding_roles(&["custody", "operations"], "v15").await;
+    let (sidecar, key, _, heard) = holding_roles(&["custody", "operations"], "v31").await;
     let operations_admin = by_role(
         &key,
         AccessLevel::Admin,
@@ -2297,7 +2297,7 @@ async fn the_link_is_admitted_by_admin_on_the_role_holding_it_and_refused_naming
 }
 
 #[tokio::test]
-async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_before() {
+async fn a_role_less_page_on_two_roles_or_one_naming_a_stranger_is_refused() {
     let page = |roles: Vec<String>| InterfaceDeclaration {
         loopback_port: 8000,
         title: "Ops".into(),
@@ -2308,33 +2308,32 @@ async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_
             roles,
         }],
     };
-    let sidecar = |version: &str| {
-        let _ = version;
+    let sidecar = || {
+        let bus = Arc::new(Bus::single(
+            "ops-1",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        crate::configuration::answer_unlaunched(&bus);
         Sidecar::under(
             &contract(),
-            Arc::new(Bus::single(
-                "ops-1",
-                Arc::new(MemoryBackend::new()),
-                Arc::new(meridian_clock::SystemClock),
-            )),
+            bus,
             "DEP-test",
             Identity::new("ops-1", vec!["custody".into(), "operations".into()]),
         )
     };
     async fn register(
         sc: &Sidecar,
-        version: &str,
         interface: InterfaceDeclaration,
     ) -> Result<tonic::Response<meridian_pb::v1::RegisterReply>, tonic::Status> {
         sc.register(Request::new(RegisterRequest {
-            schema_version: version.into(),
+            schema_version: "v31".into(),
             interface: Some(interface),
             ..Default::default()
         }))
         .await
     }
-    let at_v15 = sidecar("v15");
-    let reply = register(&at_v15, "v15", page(vec![]))
+    let reply = register(&sidecar(), page(vec![]))
         .await
         .unwrap()
         .into_inner();
@@ -2345,8 +2344,7 @@ async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_
         "{}",
         reply.refusal_reason
     );
-    let stranger = sidecar("v15");
-    let reply = register(&stranger, "v15", page(vec!["oms".into()]))
+    let reply = register(&sidecar(), page(vec!["oms".into()]))
         .await
         .unwrap()
         .into_inner();
@@ -2356,26 +2354,13 @@ async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_
         "{}",
         reply.refusal_reason
     );
-
-    let at_v14 = sidecar("v14");
-    let reply = register(&at_v14, "v14", page(vec![]))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(reply.admitted, "{}", reply.refusal_reason);
-    assert_eq!(
-        at_v14.registration().unwrap().interface.unwrap().pages[0].roles,
-        ["custody", "operations"],
-        "built before v15, it serves every role"
-    );
 }
 
-/// Contract v18 (decisions/023 as amended): a plugin built at v18 names a
-/// Money's asset -- a fiat currency by its code, or its cash instrument -- and
-/// a token's code in currency_code, or neither, is refused naming the field;
-/// one built before keeps the code it always sent.
+/// Contract v18 (decisions/023 as amended): a plugin names a Money's asset
+/// -- a fiat currency by its code, or its cash instrument -- and a token's
+/// code in currency_code, or neither, is refused naming the field.
 #[tokio::test]
-async fn a_v18_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
+async fn a_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
     use meridian_pb::plugin::v1::Money;
     let money = |code: &str, instrument: &str| {
         Some(Money {
@@ -2384,7 +2369,7 @@ async fn a_v18_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
             instrument_id: instrument.into(),
         })
     };
-    let (sidecar, _, recorded) = registered_at(&["custody"], None, "v18").await;
+    let (sidecar, _, recorded) = registered_at(&["custody"], None, "v31").await;
     for (said, field) in [
         (money("USDC", ""), "currency_code"),
         (money("", ""), "names no asset"),
@@ -2407,15 +2392,6 @@ async fn a_v18_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
         .await
         .unwrap();
     assert_eq!(recorded.lock().unwrap().len(), 1);
-
-    let (older, _, _) = registered_at(&["custody"], None, "v16").await;
-    older
-        .record_holding(Request::new(RecordHoldingParams {
-            market_value: money("BTC", ""),
-            ..holding("ext-1")
-        }))
-        .await
-        .unwrap();
 }
 
 // ── Contract v18: a data plugin reads an instrument's record (W3.6) ─────────────────
@@ -2490,7 +2466,7 @@ async fn a_data_plugin_resolves_an_instrument_and_a_role_without_the_row_is_stil
         );
         let reply = sidecar
             .register(Request::new(RegisterRequest {
-                schema_version: "v2".into(),
+                schema_version: "v31".into(),
                 ..Default::default()
             }))
             .await
@@ -2810,7 +2786,7 @@ async fn a_component_refusing_for_load_is_resource_exhausted_with_its_retry_afte
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -2887,7 +2863,7 @@ async fn a_write_past_the_plugin_s_share_is_held_and_one_past_its_deadline_is_re
     .with_write_share(Arc::clone(&share));
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -3046,6 +3022,27 @@ fn every_refusal_reason_answers_the_status_the_contracts_table_gives_it() {
     assert!(reasons > 30, "the enum read: {reasons}");
     assert_eq!(answered(meridian_bus::refusal(0, "refused")), Code::Aborted);
     assert_eq!(answered("refused, with no code".to_string()), Code::Aborted);
+}
+
+/// "Not known" is the one reason that is not a refusal (the contract's
+/// refusals table, [`crate::refusals::is_refusal`]); a component answering
+/// it reaches the plugin as the table gives it, UNKNOWN with its reason
+/// beside it, for the SDK to raise as not known.
+#[test]
+fn not_known_alone_is_no_refusal_and_reaches_the_plugin_as_unknown_with_its_reason() {
+    let none_refusals: Vec<RefusalReason> = (0..=i32::from(u8::MAX))
+        .filter_map(|number| RefusalReason::try_from(number).ok())
+        .filter(|reason| !crate::refusals::is_refusal(*reason))
+        .collect();
+    assert_eq!(none_refusals, vec![RefusalReason::OutcomeNotKnown]);
+    let words = "the commit's outcome is not known";
+    let status = super::refused(meridian_bus::BusError::HandlerFailed {
+        topic: "platform.book.command.record-entry".into(),
+        detail: meridian_bus::refusal(RefusalReason::OutcomeNotKnown as i32, words),
+    });
+    assert_eq!(status.code(), Code::Unknown);
+    assert_eq!(status.message(), words);
+    assert_eq!(reason(&status), Some(RefusalReason::OutcomeNotKnown));
 }
 
 /// A component's refusal reaches the plugin with the retry-after the

@@ -23,8 +23,7 @@ account it did not report, and the same read under View, and the conductor a
 link naming both. The plugin's overview then shows the sync state against the
 account it is linked to, with what to do (W2.8, W6.4, W2.1).
 
-The stand-in is a plugin built before contract v5, declaring two admin pages
-in the list v5 retired: the sidecar reads them as pages at `admin`, which the
+The stand-in declares two admin pages, each a page at `admin`, which the
 plugin area opens under Manage, and the plugin serves them there alone.
 
 Granted write, she finds Manage, Open and View on the switch; a command sent for her is
@@ -725,7 +724,7 @@ def main():
     check(frame.status == 303
           and (frame.location or "").startswith(
               f"/plugins/{INSTANCE}/enter?path=%2Fadmin%2Fconnections&level=admin&om-scheme=default"),
-          f"Manage: its first admin page, the older plugin's admin pages read at admin: "
+          f"Manage: its first admin page, its pages at admin: "
           f"{frame.status} {frame.location!r}")
     declared = reports.until(lambda r: r["registered"] and r.get("pages"))
     check([(path, levels) for path, levels in declared.get("pages", [])]

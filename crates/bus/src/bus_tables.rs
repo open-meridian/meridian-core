@@ -2067,7 +2067,7 @@ pub struct Directed {
 }
 
 /// Every directed event, by message and role.
-pub static DIRECTED: [Directed; 11] = [
+pub static DIRECTED: [Directed; 12] = [
     Directed {
         message: "meridian.v1.DerivedSeriesUpdatedEvent",
         role: "compliance",
@@ -2122,5 +2122,10 @@ pub static DIRECTED: [Directed; 11] = [
         message: "meridian.v1.PriceBatchRequest",
         role: "pricing",
         instance_field: "pricing_instance_id",
+    },
+    Directed {
+        message: "meridian.v1.WantsChangedEvent",
+        role: "data",
+        instance_field: "instance_id",
     },
 ];

@@ -145,7 +145,7 @@ pub const NOT_SERVED: [&str; 8] = [
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its
 /// dataset's cadence where that is longer.
-pub use meridian_bus::constants::WANT_LEASE_NS;
+pub use meridian_bus::constants::WANT_LEASE_SECONDS;
 pub const SET_SOURCE_PRIORITY: &str = "platform.lake.command.set-source-priority";
 pub const LIST_PRICES: &str = "platform.lake.query.list-prices";
 /// W10.10 (contract v26): one bounded, read-only query over a kind.
@@ -422,7 +422,7 @@ const UNSETTLED_FOR_NS: i64 = 15 * 1_000_000_000;
 /// How long a read that asked a source for a dataset served, not kept,
 /// waits for the served answer (W10.7, "the lake answers the waiting
 /// reader"; ruling 734): within every reader's own read timeout.
-pub use meridian_bus::constants::SERVED_WAIT;
+pub use meridian_bus::constants::SERVED_WAIT_SECONDS;
 
 /// How many series' records a ListSeries asks the instrument store at once.
 const SERIES_ASKED_AT_ONCE: usize = 32;
@@ -4135,7 +4135,7 @@ impl Lake {
     ///
     /// An ask of a dataset served, not kept, answers a [`Waiting`] where the
     /// read may still hear its want served: the want published by this
-    /// read, or by another within [`SERVED_WAIT`] (ruling 734).
+    /// read, or by another within [`SERVED_WAIT_SECONDS`] (ruling 734).
     fn want(&self, asks: Vec<read::Ask>, reader: &Reader) -> Vec<Waiting> {
         // A want is the writer's act, asked and kept by it (decisions/031):
         // a reader answers what the record holds and asks for nothing.
@@ -4181,7 +4181,7 @@ impl Lake {
                         if again {
                             open.published_at_ns = now;
                         }
-                        recent = now - open.published_at_ns < SERVED_WAIT.as_nanos() as i64;
+                        recent = now - open.published_at_ns < SERVED_WAIT_SECONDS.as_nanos() as i64;
                         (id, again)
                     }
                     None => {
@@ -4295,11 +4295,11 @@ impl Lake {
         }
     }
 
-    /// Wait, at most [`SERVED_WAIT`], for what each want of a dataset
+    /// Wait, at most [`SERVED_WAIT_SECONDS`], for what each want of a dataset
     /// served, not kept, is served, by dataset: until every subject asked is
     /// served or declined.
     fn wait_for_served(&self, waitings: Vec<Waiting>) -> BTreeMap<String, Vec<Observation>> {
-        let until = std::time::Instant::now() + SERVED_WAIT;
+        let until = std::time::Instant::now() + SERVED_WAIT_SECONDS;
         let mut served: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
         for mut waiting in waitings {
             while !waiting.subjects.is_empty() {
@@ -7160,7 +7160,8 @@ fn targeted(
 /// two minutes, as before.
 fn lapses_after(open: &OpenWant) -> i64 {
     if open.renewed_at_ns != 0 && open.renewed_at_ns == open.asked_at_ns {
-        open.cadence_ns.max(2 * WANT_LEASE_NS)
+        open.cadence_ns
+            .max(2 * WANT_LEASE_SECONDS.as_nanos() as i64)
     } else {
         open.cadence_ns.max(ASK_AGAIN_NS) * 2
     }

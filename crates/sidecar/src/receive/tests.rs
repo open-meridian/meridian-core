@@ -66,7 +66,7 @@ async fn registered(roles: &[&str], scope: &[&str]) -> (Sidecar, Arc<Bus>) {
     );
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v7".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -345,7 +345,7 @@ async fn a_reader_hears_its_entitled_datasets_rows_about_its_subjects_stripped()
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v18".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -477,7 +477,7 @@ async fn shard(bus: &Arc<Bus>, mine: u32) -> (Sidecar, Arc<crate::shards::Shards
     .as_shard(Arc::clone(&shards));
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v7".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -912,4 +912,25 @@ async fn a_held_want_is_handed_with_the_message_it_was_heard_in() {
         !meta.message_id.is_empty() && meta.published_at_ns > 0,
         "handed without its message: {meta:?}"
     );
+}
+
+/// The bundle's directed line on WantsChangedEvent (contract 31; role
+/// `data`) is on an event only the sidecar hears: no role a plugin holds
+/// hears its topic and no delivery row carries it, so the line delivers
+/// nothing to a plugin.
+#[test]
+fn a_directed_line_on_an_event_only_the_sidecar_hears_delivers_nothing_to_a_plugin() {
+    let line = meridian_bus::bus_tables::DIRECTED
+        .iter()
+        .find(|line| line.message == "meridian.v1.WantsChangedEvent")
+        .expect("the bundle's directed line");
+    assert_eq!(line.role, "data");
+    let topic = "platform.lake.event.wants-changed";
+    let contract = Contract::embedded();
+    let roles: Vec<String> = contract.roles().map(str::to_string).collect();
+    assert!(roles.contains(&"data".to_string()), "{roles:?}");
+    assert_eq!(contract.roles_hearing(&roles, topic), Vec::<String>::new());
+    assert!(crate::operations::DELIVERED
+        .iter()
+        .all(|row| row.payload_type != line.message && row.topic != topic));
 }

@@ -2,10 +2,10 @@
 //!
 //! A range, not a match. A plugin upgrades independently of the runtime --
 //! ruled 2026-09-20, the way an application does of an operating system -- so
-//! one built against an older contract has to keep registering after the
-//! runtime moves on. Under the equality check this replaced, the first change
-//! to the version string would have refused every plugin in every deployment
-//! at once, with a message saying only what was not supported.
+//! the range is what a sidecar holds, the floor rising only by a recorded
+//! decision. Under the equality check this replaced, the first change to the
+//! version string would have refused every plugin in every deployment at once,
+//! with a message saying only what was not supported.
 //!
 //! The ceiling is this sidecar's own version. A plugin built against a newer
 //! contract is refused as firmly as an old one: it may call an operation the
@@ -19,26 +19,21 @@
 /// The oldest contract a plugin may have been built against.
 ///
 /// Raising it strands every plugin built against anything below it, so it
-/// rises only by a recorded decision that names what it strands. How long an
-/// old version must be honoured before that is allowed is not yet decided:
-/// `sdk-contract/sidecar-version-range` in meridian-design. With the floor
-/// equal to the current version nothing is stranded yet, so the question only
-/// bites the first time somebody wants to raise it.
-///
-/// Raised to 2 by decisions/013, the first such decision, in the release that
-/// deleted the generic operations: it stranded nothing outside our own
-/// repositories.
+/// rises only by a recorded decision that names what it strands. It is the
+/// contract bundle's, as the ceiling is: at contract 31 it is 31, and a plugin
+/// built against an earlier contract is refused at registration, the refusal
+/// naming the range this sidecar accepts.
 pub use meridian_bus::constants::CONTRACT_FLOOR;
 
 /// The contract this sidecar implements.
 ///
 /// Raised by every revision that adds something a plugin can depend on -- an
-/// operation, a field on a stream or a response, a refusal code -- while the
-/// floor stays, so older plugins keep registering and a plugin built for the
-/// newer contract is refused by an older sidecar rather than running without
-/// what it was built to read (sdk-contract/an-addition-raises-the-contract-version,
-/// ruled 2026-09-30, after a plugin reading its links from the account-scope
-/// stream registered with a sidecar that sent none).
+/// operation, a field on a stream or a response, a refusal code -- so a plugin
+/// built for the newer contract is refused by an older sidecar rather than
+/// running without what it was built to read
+/// (sdk-contract/an-addition-raises-the-contract-version, ruled 2026-09-30,
+/// after a plugin reading its links from the account-scope stream registered
+/// with a sidecar that sent none).
 ///
 /// v2 is typed operations, acting-for, and the settings, access and scope
 /// streams (spec/typed-sidecar-operations). v3 is everything a plugin gained
@@ -50,85 +45,71 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// the contract does not define (sdk-contract/asset-class-is-an-enum). v5 is
 /// one list of pages, each with the levels it serves, in place of the admin
 /// pages, and the level a session was opened at in the claims, `admin` beside
-/// `read` and `write` (sdk-contract/a-plugin-has-admins); a plugin built
-/// before keeps its admin pages, read as pages at `admin` ([`crate::legacy`]).
-/// v6 is the figures a plugin reports on its heartbeat, which its report
-/// carries for the dashboard's Summary (sdk-contract/a-plugin-reports-its-figures);
-/// a plugin built before reports none. v7 is typed delivery, the stream of
-/// what a plugin's roles hear with its loss marker; reads within a scope that
-/// is nothing when empty, refused naming an account outside it; the street
-/// read since a watermark and its completed statements; and a statement
-/// naming its external account and institution, its figures per margin
-/// segment with their collateral, and a holding its cost, average cost, lots
-/// and margin requirement (sdk-contract/plugins-read-positions-and-prices,
-/// kernel/reads-are-scoped, sdk-contract/a-holding-carries-its-cost). A
-/// plugin built before names no external account on a statement, which is
-/// admitted with none, and sends its figures flat ([`crate::older`]). v8 is
-/// the book of record (W9): its commands, reads and deliveries, a typed
-/// operation carrying a oneof, a plugin-supplied idempotency key on the
-/// book's commands, and the book's refusal codes carried beside `aborted`
+/// `read` and `write` (sdk-contract/a-plugin-has-admins). v6 is the figures a
+/// plugin reports on its heartbeat, which its report carries for the
+/// dashboard's Summary (sdk-contract/a-plugin-reports-its-figures). v7 is typed
+/// delivery, the stream of what a plugin's roles hear with its loss marker;
+/// reads within a scope that is nothing when empty, refused naming an account
+/// outside it; the street read since a watermark and its completed statements;
+/// and a statement naming its external account and institution, its figures per
+/// margin segment with their collateral, and a holding its cost, average cost,
+/// lots and margin requirement (sdk-contract/plugins-read-positions-and-prices,
+/// kernel/reads-are-scoped, sdk-contract/a-holding-carries-its-cost). v8 is the
+/// book of record (W9): its commands, reads and deliveries, a typed operation
+/// carrying a oneof, a plugin-supplied idempotency key on the book's commands,
+/// and the book's refusal codes carried beside `aborted`
 /// (sdk-contract/the-book-holds-positions). v9 is the book's refusal of an
 /// entry missing what downstream needs, `REFUSAL_REASON_INCOMPLETE` with each
 /// missing field in the refusal's `fields`
 /// (sdk-contract/the-book-refuses-what-downstream-cannot-use), and the
 /// delegation and client a person acted through, named in the claims and
 /// stamped on the envelope beside the person
-/// (sdk-contract/delegations-at-the-deployment-contract); a plugin built
-/// before reads neither, and the book's refusal applies to it all the same.
-/// v10 is a deployment's own instrument identity and its completion
-/// (decisions/030; sdk-contract/a-deployments-instrument-identity-is-its-own,
+/// (sdk-contract/delegations-at-the-deployment-contract). v10 is a deployment's
+/// own instrument identity and its completion (decisions/030;
+/// sdk-contract/a-deployments-instrument-identity-is-its-own,
 /// kernel/a-deployment-completes-its-instrument-records): what a plugin's
-/// source states of a security on its resolve, a resolve answering a record
-/// it minted in place of a placeholder, a record's values with their sources
-/// and offers, the book's refusal of an instrument whose record lacks an
-/// asset class or a currency and of a command it could not check
+/// source states of a security on its resolve, a resolve answering a record it
+/// minted in place of a placeholder, a record's values with their sources and
+/// offers, the book's refusal of an instrument whose record lacks an asset
+/// class or a currency and of a command it could not check
 /// (`REFUSAL_REASON_REFERENCE_UNAVAILABLE`, beside `unavailable`), and the
 /// client beside the delegation on the envelope and in the book's actor
-/// (sdk-contract/the-book-records-the-delegation); a plugin built before
-/// states nothing on its resolve, and the book's refusal applies to it all
-/// the same. v11 is the edge keeping its own (spec/vendor-differences-have-a-
-/// place-in-the-contract, slice A, custody half; sdk-contract/the-edge-keeps-
-/// its-own, sdk-contract/the-street-counts-each-asset-once): a value as
-/// reported beside its not-known value, checked for its shape alone, on an
-/// account's kind and a miss's asset class; a row's raw record and each
-/// closed value's provenance, the settled and pending quantities by value
-/// date, each asset once, and a backfill as an amendment; the instrument type
-/// under the asset class, stated at resolve; and the version's declaration
-/// at registration, in the report, with the names not carried a plugin saw
-/// on its heartbeat ([`crate::edge`]). A plugin built before sends its
-/// account's type, its currency flag and "also counted in cash", accepted for
-/// the notice the stability list gives, and declares nothing. v12 is the
-/// deployment's MCP surface (spec/a-deployment-serves-its-mcp;
-/// sdk-contract/a-deployment-serves-its-mcp-contract): the tools a plugin's
-/// SDK derives from its typed routes, declared at registration, each checked
-/// and refused alone, carried in the report, and the tool a call names in
-/// the claims, admitted only at that tool's route ([`crate::tools`]). A
-/// plugin built before declares none, and is on no agent's list. v13 is
+/// (sdk-contract/the-book-records-the-delegation). v11 is the edge keeping its
+/// own (spec/vendor-differences-have-a- place-in-the-contract, slice A, custody
+/// half; sdk-contract/the-edge-keeps- its-own,
+/// sdk-contract/the-street-counts-each-asset-once): a value as reported beside
+/// its not-known value, checked for its shape alone, on an account's kind and a
+/// miss's asset class; a row's raw record and each closed value's provenance,
+/// the settled and pending quantities by value date, each asset once, and a
+/// backfill as an amendment; the instrument type under the asset class, stated
+/// at resolve; and the version's declaration at registration, in the report,
+/// with the names not carried a plugin saw on its heartbeat ([`crate::edge`]).
+/// v12 is the deployment's MCP surface (spec/a-deployment-serves-its-mcp;
+/// sdk-contract/a-deployment-serves-its-mcp-contract): the tools a plugin's SDK
+/// derives from its typed routes, declared at registration, each checked and
+/// refused alone, carried in the report, and the tool a call names in the
+/// claims, admitted only at that tool's route ([`crate::tools`]). v13 is
 /// tickets inside a deployment (spec/a-problem-seen-in-a-deployment-reaches-
 /// someone-who-can-act, slice 1; sdk-contract/a-problem-reaches-someone-who-
 /// can-act-contract): `SidecarService.FileTicket` and `ListFiledTickets`, by
-/// which a plugin files a ticket for the person it is serving, never as
-/// itself, and reads back what became of what it filed ([`crate::tickets`]).
-/// A plugin built on them would meet `UNIMPLEMENTED` at its first filing on
-/// an older sidecar, rather than a refusal at registration naming both
-/// versions, which is why the version rose. A plugin built before files
-/// nothing. v14 is the custodian's activity (spec/the-custodians-activity-
-/// explains-a-break; sdk-contract/the-custodians-activity-contract): a
-/// custody plugin records each activity as the custodian states it and an
-/// operations plugin reads and hears it, with `history_from` on the sync
-/// status and the read; each sync status the street keeps, heard and read
-/// by an operations plugin; and the book's cause for income the custodian
-/// reinvested, and a cause's link to the activity that explains it. A plugin
-/// built before reports and reads no activity. v15 is a person's access
-/// granted per role of a plugin (spec/access-is-granted-per-role-within-a-
-/// plugin, decisions/033; sdk-contract/access-is-granted-per-role): each
-/// role's level and accounts in the claims, the roles a page, tool and
-/// setting serves at registration and in the report ([`crate::roles`]), the
-/// access table per role, and a person's command admitted by the role whose
-/// grants hold it. A plugin built before names no role on its declarations,
-/// which on a plugin holding several serve every role, and reads the claims'
-/// level and account sets, the union over the roles. v16 is an edge
-/// plugin's older records moving to the archive (spec/an-edge-plugins-older-
+/// which a plugin files a ticket for the person it is serving, never as itself,
+/// and reads back what became of what it filed ([`crate::tickets`]). A plugin
+/// built on them would meet `UNIMPLEMENTED` at its first filing on an older
+/// sidecar, rather than a refusal at registration naming both versions, which
+/// is why the version rose. v14 is the custodian's activity
+/// (spec/the-custodians-activity- explains-a-break;
+/// sdk-contract/the-custodians-activity-contract): a custody plugin records
+/// each activity as the custodian states it and an operations plugin reads and
+/// hears it, with `history_from` on the sync status and the read; each sync
+/// status the street keeps, heard and read by an operations plugin; and the
+/// book's cause for income the custodian reinvested, and a cause's link to the
+/// activity that explains it. v15 is a person's access granted per role of a
+/// plugin (spec/access-is-granted-per-role-within-a- plugin, decisions/033;
+/// sdk-contract/access-is-granted-per-role): each role's level and accounts in
+/// the claims, the roles a page, tool and setting serves at registration and in
+/// the report ([`crate::roles`]), the access table per role, and a person's
+/// command admitted by the role whose grants hold it. v16 is an edge plugin's
+/// older records moving to the archive (spec/an-edge-plugins-older-
 /// records-move-to-the-archive; sdk-contract/an-edge-plugins-older-records-
 /// move-to-the-archive): the kinds of raw record in the declaration, each
 /// kind's window settings' names reserved ([`crate::edge`]), what each kind
@@ -137,142 +118,117 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// archived, restored, returned or deleted, refused inside the hold over its
 /// instance with `REFUSAL_REASON_WITHIN_HOLD` ([`crate::moves`]). A plugin
 /// built on it would meet `UNIMPLEMENTED` at its first move on an older
-/// sidecar, rather than a refusal at registration naming both versions. A
-/// plugin built before declares no kinds and moves nothing. v17 numbered a
-/// revision of core's alone, which no plugin declares (its Q9). v18 is the
-/// lake's 1a (spec/the-lake; sdk-contract/the-lake-prices-the-book-contract):
-/// a data plugin's catalogue in the declaration, held to W4.1's rules at
-/// registration; its prices and bars recorded in batches of 1 to 500, the
-/// wants it hears and declines, resolving securities and venues and
-/// reporting both missing; the reading roles' reads of prices, bars and the
-/// datasets, and the conflated deliveries of each, narrowed to the subjects a
-/// receive names, of the datasets the plugin is entitled to alone, its fields
-/// stripped by its entitlement ([`crate::lake`]); a business date typed and
-/// refused when it is no date; and a Money naming its cash instrument, which
-/// a plugin may still name by its ISO 4217 code alone (decisions/023 as
-/// amended). A plugin built before declares no catalogue and hears no lake
-/// row. v19 is the lake's 1b (sdk-contract/the-lake-trades-and-quotes-
-/// contract): a data plugin's trades and quotes recorded in batches, their reads
-/// and deliveries to `signal` and `ems` -- quotes conflated per subject,
-/// dataset, venue and asset, trades never, every one delivered and a loss
-/// caught up after the watermark last seen -- the binary event contract on a
-/// record a plugin reads, an identifier's window, stamped empty on what a
-/// plugin sends, `reporting` resolving an identifier, and `ems` reading the
-/// datasets. A plugin built before records and hears neither. v20 is a
-/// prepared change waiting for the person (sdk-contract/an-agents-prepared-
-/// change-contract): an act's check tool, the accounts it touches and the
-/// page it is made on in its declaration (`checked_by`, `accounts`,
-/// `made_on`), held at registration; `SidecarService.ReadPreparedCall`, the
-/// prepared change a page was opened from, and the claims' and the
-/// envelope's `prepared_call_id`; a person's own settings, declared
-/// `per_person`, saved with `SidecarService.SetOwnSettings` and handed back
-/// in the claims (`own_settings`); the deployment admin's grant of the
-/// accounts an instance may link to (`REFUSAL_REASON_ACCOUNT_NOT_LINKABLE`);
-/// a data plugin reading its own last recorded trades (`latest_recorded`)
-/// and its datasets' licences; and three roles renamed -- `dgm` to `data`,
-/// `ccm` to `connectivity`, `match` to `confirmation` -- a plugin built
-/// before still declaring the old names, read as the new. A plugin built
-/// before v20 declares no check tool and is handed neither. v21 is a service
-/// account (sdk-contract/a-service-account-runs-a-plugins-autonomous-work):
+/// sidecar, rather than a refusal at registration naming both versions. v17
+/// numbered a revision of core's alone, which no plugin declares (its Q9). v18
+/// is the lake's 1a (spec/the-lake;
+/// sdk-contract/the-lake-prices-the-book-contract): a data plugin's catalogue
+/// in the declaration, held to W4.1's rules at registration; its prices and
+/// bars recorded in batches of 1 to 500, the wants it hears and declines,
+/// resolving securities and venues and reporting both missing; the reading
+/// roles' reads of prices, bars and the datasets, and the conflated deliveries
+/// of each, narrowed to the subjects a receive names, of the datasets the
+/// plugin is entitled to alone, its fields stripped by its entitlement
+/// ([`crate::lake`]); a business date typed and refused when it is no date; and
+/// a Money naming its cash instrument, which a plugin may still name by its ISO
+/// 4217 code alone (decisions/023 as amended). v19 is the lake's 1b
+/// (sdk-contract/the-lake-trades-and-quotes- contract): a data plugin's trades
+/// and quotes recorded in batches, their reads and deliveries to `signal` and
+/// `ems` -- quotes conflated per subject, dataset, venue and asset, trades
+/// never, every one delivered and a loss caught up after the watermark last
+/// seen -- the binary event contract on a record a plugin reads, an
+/// identifier's window, stamped empty on what a plugin sends, `reporting`
+/// resolving an identifier, and `ems` reading the datasets. v20 is a prepared
+/// change waiting for the person (sdk-contract/an-agents-prepared-
+/// change-contract): an act's check tool, the accounts it touches and the page
+/// it is made on in its declaration (`checked_by`, `accounts`, `made_on`), held
+/// at registration; `SidecarService.ReadPreparedCall`, the prepared change a
+/// page was opened from, and the claims' and the envelope's `prepared_call_id`;
+/// a person's own settings, declared `per_person`, saved with
+/// `SidecarService.SetOwnSettings` and handed back in the claims
+/// (`own_settings`); the deployment admin's grant of the accounts an instance
+/// may link to (`REFUSAL_REASON_ACCOUNT_NOT_LINKABLE`); a data plugin reading
+/// its own last recorded trades (`latest_recorded`) and its datasets' licences;
+/// and three roles renamed: `dgm` to `data`, `ccm` to `connectivity`, `match`
+/// to `confirmation`. v21 is a service account
+/// (sdk-contract/a-service-account-runs-a-plugins-autonomous-work):
 /// `SidecarService.CallAsServiceAccount`, by which a plugin's autonomous work
-/// calls its own act as its role's service account, which the dashboard
-/// makes, prepares or refuses ([`crate::service_account`]); the claims'
-/// `subject_kind` and `owner_subject`, and the envelope's `acting_for_kind`
-/// and `owner_subject` stamped from them, so the book records the actor's
-/// service-account arm; and a service account's ticket filed and read back as
-/// a person's. A plugin built before calls nothing as a service account, and
-/// on an older sidecar the call is answered unimplemented. v22 is the order
-/// path's slice A with settlement calendars
-/// (sdk-contract/an-order-reaches-a-venue-contract): the order path's rows
-/// for `portfolio`, `oms`, `ems`, `connectivity`, `compliance`, `operations`
-/// and `reporting` and their refusal codes; a command naming its record by ID
-/// alone stamped with the write scope it is held to; a placement heard by a
+/// calls its own act as its role's service account, which the dashboard makes,
+/// prepares or refuses ([`crate::service_account`]); the claims' `subject_kind`
+/// and `owner_subject`, and the envelope's `acting_for_kind` and
+/// `owner_subject` stamped from them, so the book records the actor's
+/// service-account arm; and a service account's ticket filed and read back as a
+/// person's. v22 is the order path's slice A with settlement calendars
+/// (sdk-contract/an-order-reaches-a-venue-contract): the order path's rows for
+/// `portfolio`, `oms`, `ems`, `connectivity`, `compliance`, `operations` and
+/// `reporting` and their refusal codes; a command naming its record by ID alone
+/// stamped with the write scope it is held to; a placement heard by a
 /// connectivity plugin only at the instance it names; a venue fact's account
-/// from the `ems`'s venue account map; the link of a connectivity plugin to
-/// its `ems` and the map beside the scope; the algorithms a version declares,
+/// from the `ems`'s venue account map; the link of a connectivity plugin to its
+/// `ems` and the map beside the scope; the algorithms a version declares,
 /// checked on a service account's call and stamped (`algorithm_id`); the
 /// calendar read and the date read for every role; and a dataset's calendar.
-/// A plugin built before sends and hears none of them. v23 is venue-originated
-/// fills and the lake's outcomes
+/// v23 is venue-originated fills and the lake's outcomes
 /// (sdk-contract/venue-originated-fills-and-the-lakes-outcomes-contract): a
-/// connectivity plugin's fill on no order and no placement, waiting
-/// unmatched; the `ems`'s accept and DK and their refusal codes; an
-/// execution heard by the connectivity plugin that reported it; the venue
-/// catalogue's execution acknowledgement; an event contract's outcomes
-/// recorded, heard and read; the closed-day flag and its counts; a calendar's
-/// subject and search; and a spot-date rule's counting mode. A plugin built
-/// before sends and hears none of them. v24 is booking and the platform
-/// master's one ID (sdk-contract/an-execution-is-booked-to-its-accounts-contract):
-/// an order's executions booked to its accounts, handed off, corrected and
-/// read; the give-up's answer; a sleeve cross; the post-trade alert raised,
+/// connectivity plugin's fill on no order and no placement, waiting unmatched;
+/// the `ems`'s accept and DK and their refusal codes; an execution heard by the
+/// connectivity plugin that reported it; the venue catalogue's execution
+/// acknowledgement; an event contract's outcomes recorded, heard and read; the
+/// closed-day flag and its counts; a calendar's subject and search; and a
+/// spot-date rule's counting mode. v24 is booking and the platform master's one
+/// ID (sdk-contract/an-execution-is-booked-to-its-accounts-contract): an
+/// order's executions booked to its accounts, handed off, corrected and read;
+/// the give-up's answer; a sleeve cross; the post-trade alert raised,
 /// acknowledged and read; whether an order may name a local record; and, for
 /// every role, an instrument replaced heard and caught up on, and the template
 /// catalogue read. The order path's rows are stable from v24, booking's in
-/// preview. A plugin built before sends and hears none of them. v25 is
-/// plugins shared through registries and carrying their own documentation
-/// (sdk-contract/plugins-are-shared-and-documented-contract): a version's
-/// declaration carries its settings, interface, tools and documentation by
-/// digest, and a plugin declaring v25 registers what its version declared;
-/// a break's unresolved identifiers; a give-up kept unplaced; a venue
-/// resolved by its ID; and a listing identifier's trading currency. A plugin
-/// built before sends none of them and is admitted unchecked. v26 is the
-/// analytics component, event groups and the agents' guard
+/// preview. v25 is plugins shared through registries and carrying their own
+/// documentation (sdk-contract/plugins-are-shared-and-documented-contract): a
+/// version's declaration carries its settings, interface, tools and
+/// documentation by digest, and a plugin declaring v25 registers what its
+/// version declared; a break's unresolved identifiers; a give-up kept unplaced;
+/// a venue resolved by its ID; and a listing identifier's trading currency. v26
+/// is the analytics component, event groups and the agents' guard
 /// (sdk-contract/the-analytics-component-contract): a job run and its answer
 /// read, a pricing plugin's batches, an event group reported and heard, the
-/// guard read, a venue catalogue's environment, the lake's bounded query and
-/// a heartbeat's model tokens. A plugin built before sends none of them.
-/// v27 is the placement type, TCA and FX netting, the lake's rates and
-/// latency and sessions (sdk-contract/the-placement-type-tca-and-fx-netting-contract,
+/// guard read, a venue catalogue's environment, the lake's bounded query and a
+/// heartbeat's model tokens. v27 is the placement type, TCA and FX netting, the
+/// lake's rates and latency and sessions
+/// (sdk-contract/the-placement-type-tca-and-fx-netting-contract,
 /// sdk-contract/the-lake-holds-researchs-kinds,
-/// sdk-contract/sessions-and-data-report-their-latency-contract): a
-/// placement's type and an RFQ's quotes, a net order, rates, a dataset's
-/// liveness, execution costs, a session's latency and a pricing plugin's
-/// declared models. A plugin built before sends none of them.
+/// sdk-contract/sessions-and-data-report-their-latency-contract): a placement's
+/// type and an RFQ's quotes, a net order, rates, a dataset's liveness,
+/// execution costs, a session's latency and a pricing plugin's declared models.
 /// v28 is listed options and futures, the engine's chains and the common
-/// scenario format, the filings slice, quality states and the latency
-/// remainder (sdk-contract/listed-options-and-futures-contract,
+/// scenario format, the filings slice, quality states and the latency remainder
+/// (sdk-contract/listed-options-and-futures-contract,
 /// sdk-contract/the-common-scenario-format-contract and the tasks filed with
-/// them): series and their statistics, a lifecycle event, a package's
-/// legs, derived series and saved scenarios, filings, quality assessments
-/// and the stale-reference setting. A plugin built before sends none of them.
-/// v29 is fixed income held, valued and serviced in the book
-/// (sdk-contract/fixed-income-contract, with the queued items' tasks): the
-/// debt templates' terms, the day counts and quoted yields, the book's
+/// them): series and their statistics, a lifecycle event, a package's legs,
+/// derived series and saved scenarios, filings, quality assessments and the
+/// stale-reference setting. v29 is fixed income held, valued and serviced in
+/// the book (sdk-contract/fixed-income-contract, with the queued items' tasks):
+/// the debt templates' terms, the day counts and quoted yields, the book's
 /// coupon, redemption, paydown, accretion, TBA allocation, strip and
-/// reconstitution records, a debt order's price basis and the reporting
-/// fields, the lake's price basis, capped sizes and factors, quarantined
-/// datasets' counts and a quality assessment's data type. A plugin built
-/// before sends none of them.
-/// v30 is standing analytics and what the deployment survives
+/// reconstitution records, a debt order's price basis and the reporting fields,
+/// the lake's price basis, capped sizes and factors, quarantined datasets'
+/// counts and a quality assessment's data type. v30 is standing analytics and
+/// what the deployment survives
 /// (sdk-contract/standing-analytics-and-resilience-contract, with
-/// standing-analytics-compute-once): a standing job, its refresh, renewal
-/// and figures, a read's `read_after`, the Resilience page's reads and moves,
-/// the takeover, move, switch, gap and integrity records, a version's
-/// most_shards and a launch's shards and standby, a dataset's gap recovery,
-/// terms and pricing and sessions calendar, and the folded items; and it
-/// retires a dataset's licence_default (ruling 1032). A plugin built before
-/// sends none of them.
-/// v31 is one revision of the wire (spec/the-contract-registry-and-bundle): a
-/// refusal's facts and its new reasons; the envelope's deadline, shard
-/// generation, routed tokens, publisher sequence pair and act and scope
-/// statements; a lake write's `already_recorded` and watermark; wants
-/// listed, answered and cancelled; a restore and its pause; egress approvals
-/// and a version's egress hosts; a version's agent; install jobs; an
-/// execution's ID source; an idempotency key on every book command; a
-/// placement's send intent; and `SidecarService`'s kept state, `Now` and
-/// `IssueAgentToken`, which this sidecar answers `UNIMPLEMENTED`. A plugin
-/// built before sends none of them.
+/// standing-analytics-compute-once): a standing job, its refresh, renewal and
+/// figures, a read's `read_after`, the Resilience page's reads and moves, the
+/// takeover, move, switch, gap and integrity records, a version's most_shards
+/// and a launch's shards and standby, a dataset's gap recovery, terms and
+/// pricing and sessions calendar, and the folded items; and it retires a
+/// dataset's licence_default (ruling 1032). v31 is one revision of the wire
+/// (spec/the-contract-registry-and-bundle): a refusal's facts and its new
+/// reasons; the envelope's deadline, shard generation, routed tokens, publisher
+/// sequence pair and act and scope statements; a lake write's
+/// `already_recorded` and watermark; wants listed, answered and cancelled; a
+/// restore and its pause; egress approvals and a version's egress hosts; a
+/// version's agent; install jobs; an execution's ID source; an idempotency key
+/// on every book command; a placement's send intent; and `SidecarService`'s
+/// kept state, `Now` and `IssueAgentToken`, which this sidecar answers
+/// `UNIMPLEMENTED`.
 pub use meridian_bus::constants::CONTRACT_CURRENT;
-
-/// The contract version a plugin registered with, as a number: what the
-/// rules for a plugin built before an addition read. Zero for one that does
-/// not read, which registration has refused already.
-pub fn declared(version: &str) -> u32 {
-    version
-        .strip_prefix('v')
-        .and_then(|number| number.parse().ok())
-        .unwrap_or(0)
-}
 
 /// Admit a plugin's declared contract version, or say why not.
 ///
@@ -336,22 +292,32 @@ mod tests {
 
     #[test]
     fn a_plugin_built_for_the_current_contract_is_admitted() {
-        assert_eq!(admit("v10"), Ok(10));
+        assert_eq!(admit("v31"), Ok(31));
     }
 
     #[test]
-    fn a_plugin_built_before_the_last_addition_still_registers() {
-        // The floor stays when the current version rises: a plugin built on
-        // an SDK declaring v2 through v5 keeps registering with this sidecar.
-        // Under `declared == current` it would be refused.
-        assert_eq!(admit("v2"), Ok(2));
-        assert_eq!(admit("v3"), Ok(3));
-        assert_eq!(admit("v4"), Ok(4));
-        assert_eq!(admit("v5"), Ok(5));
-        assert_eq!(admit("v6"), Ok(6));
-        assert_eq!(admit("v7"), Ok(7));
-        assert_eq!(admit("v8"), Ok(8));
+    fn a_range_admits_every_version_inside_it() {
+        // A range, not a match: where the floor is below the current
+        // version, a plugin built against any version between them
+        // registers. Under `declared == current` it would be refused.
+        assert_eq!(admit_within(2, 8, "v2"), Ok(2));
+        assert_eq!(admit_within(2, 8, "v5"), Ok(5));
+        assert_eq!(admit_within(2, 8, "v8"), Ok(8));
         assert_eq!(admit_within(1, 2, "v1"), Ok(1));
+    }
+
+    /// Contract 31 raised the floor to itself (C8): a plugin built against
+    /// contract 30 is refused as any version under the floor is.
+    #[test]
+    fn a_plugin_built_against_contract_30_is_refused_under_the_floor() {
+        assert_eq!(
+            admit("v30"),
+            Err(
+                "the plugin was built against contract v30, older than this sidecar accepts \
+                 (v31 through v31); rebuild it against v31 or later"
+                    .into()
+            )
+        );
     }
 
     #[test]
@@ -489,13 +455,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_is_read_as_its_number() {
-        assert_eq!(declared("v6"), 6);
-        assert_eq!(declared("v7"), 7);
-        assert_eq!(declared("seven"), 0);
-    }
-
-    #[test]
     fn a_range_refuses_on_both_sides_of_it() {
         assert!(admit_within(2, 3, "v1").unwrap_err().contains("older than"));
         assert!(admit_within(2, 3, "v4").unwrap_err().contains("newer than"));
@@ -510,7 +469,7 @@ mod tests {
             admit("v1"),
             Err(
                 "the plugin was built against contract v1, older than this sidecar accepts \
-                 (v2 through v31); rebuild it against v2 or later"
+                 (v31 through v31); rebuild it against v31 or later"
                     .into()
             )
         );
@@ -522,7 +481,7 @@ mod tests {
             admit("v32"),
             Err(
                 "the plugin was built against contract v32, newer than this sidecar \
-                 (v2 through v31); upgrade the runtime, or rebuild the plugin against \
+                 (v31 through v31); upgrade the runtime, or rebuild the plugin against \
                  v31 or earlier"
                     .into()
             )
@@ -534,7 +493,7 @@ mod tests {
         assert_eq!(
             admit(""),
             Err(
-                "the plugin declared no contract version; this sidecar accepts v2 through v31"
+                "the plugin declared no contract version; this sidecar accepts v31 through v31"
                     .into()
             )
         );

@@ -694,8 +694,6 @@ pub(crate) fn rows_of(kept: &[String]) -> Rows {
         let parts: Vec<&str> = entry.split(':').collect();
         match parts[..] {
             [instance, role, level] => {
-                // A role renamed at v20 read by its new name (one revision).
-                let role = meridian_domain::role_now(role);
                 rows.insert((instance.to_string(), role.to_string(), level.to_string()));
             }
             [instance, level] => {

@@ -1280,7 +1280,7 @@ mod tests {
             source_registry: "community".into(),
             ..Default::default()
         };
-        assert!(runs_here(&installed, &[version("v25")]).is_ok());
+        assert!(runs_here(&installed, &[version("v31")]).is_ok());
         let why = runs_here(&installed, &[version("v99")]).unwrap_err();
         assert!(
             why.starts_with("needs contract v99; this deployment runs v"),

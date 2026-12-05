@@ -179,7 +179,7 @@ pub(crate) fn list_version_1_5(h: &Harness, roles: &[&str]) {
     let signer = &h.platform.signer;
     let statement = signer.statement(LISTING_PREDICATE, &image, json!({
         "listing": LISTING, "version": "1.5.0", "registry": "community",
-        "listed_at": "2026-10-16T13:00:00Z", "signer_key": FINGERPRINT, "roles": roles, "floor": "v25"}));
+        "listed_at": "2026-10-16T13:00:00Z", "signer_key": FINGERPRINT, "roles": roles, "floor": "v31"}));
     let mut catalogue = h.platform.catalogue.lock().unwrap();
     let mut version = catalogue["listings"][0]["versions"][0].clone();
     version["version"] = json!("1.5.0");

@@ -58,6 +58,8 @@ METADATA = "https://open-meridian.dev/attestation/plugin-metadata/v1"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 INDEX = "application/vnd.oci.image.index.v1+json"
 DSSE = "application/vnd.dsse.envelope.v1+json"
+# The contract each version is built against, and its floor: core 31's.
+CONTRACT = "v31"
 BUNDLE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 EMPTY = "application/vnd.oci.empty.v1+json"
 OM_KEY = "SHA256:e2e-open-meridian-release"
@@ -156,7 +158,7 @@ def image(listing, version, signer, tampered=False, bundled=False):
     for predicate_type, predicate in [
         (PROVENANCE, {"repository": f"{listing.split('/')[0]}/plugin-{name}", "tag": f"v{version}",
                       "commit": "c" * 40, "signer": signer}),
-        (METADATA, {"metadata": metadata(name, version), "schema_version": "v25",
+        (METADATA, {"metadata": metadata(name, version), "schema_version": CONTRACT,
                     "documentation": [{"name": s, "text": t} for s, t in texts(version)]}),
     ]:
         signed_statement = statement(predicate_type, digest, predicate)
@@ -192,10 +194,10 @@ def listed(listing, version, signer, pull=None, tampered=False, bundled=False):
     signed = canonical(statement(LISTING, digest, {
         "listing": listing, "version": version, "registry": "community",
         "signer_key": signer, "listed_at": LISTED_AT, "roles": ["custody"],
-        "approved_roles": [], "floor": "v25", "review_id": ""}))
+        "approved_roles": [], "floor": CONTRACT, "review_id": ""}))
     entry = {"listing": listing, "version": version, "registry": "community",
              "image_digest": digest, "metadata": metadata(name, version), "approved_roles": [],
-             "schema_version": "v25", "build": {"signer_fingerprint": signer},
+             "schema_version": CONTRACT, "build": {"signer_fingerprint": signer},
              "listed_at_ns": LISTED_AT_NS, "withdrawn_at_ns": 0, "sequence": 4,
              "listing_statement": signed}
     if pull:

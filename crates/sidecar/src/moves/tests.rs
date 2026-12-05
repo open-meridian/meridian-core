@@ -129,7 +129,7 @@ async fn registered(roles: &[&str]) -> (Sidecar, Heard) {
     )));
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v16".into(),
+            schema_version: "v31".into(),
             // Storage is an edge plugin's alone (decisions/028).
             declaration: roles
                 .iter()
