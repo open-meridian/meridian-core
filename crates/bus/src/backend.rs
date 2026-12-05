@@ -194,6 +194,11 @@ pub enum RefusalStatus {
     /// lost acknowledged rows -- refused with no reason code, which the caller
     /// may ask again.
     Unavailable,
+    /// Contract 31 (F-P6; the P31 plan, ruled 2026-11-30): an operation the
+    /// contract carries whose build is v32's, answered by a handler of its
+    /// own rather than by nothing serving it, with no reason code until v32
+    /// ([`not_served`]).
+    Unimplemented,
 }
 
 impl RefusalStatus {
@@ -204,8 +209,20 @@ impl RefusalStatus {
             RefusalStatus::NotFound => "not-found",
             RefusalStatus::FailedPrecondition => "failed-precondition",
             RefusalStatus::Unavailable => "unavailable",
+            RefusalStatus::Unimplemented => "unimplemented",
         }
     }
+}
+
+/// The answer to an operation of the contract its component does not serve
+/// yet (contract 31, F-P6): `UNIMPLEMENTED`, naming the operation, no reason
+/// code. [`crate::Bus::serve_not_yet`] registers it as the operation's handler.
+pub fn not_served(operation: &str) -> String {
+    refusal_with_status(
+        RefusalStatus::Unimplemented,
+        &[],
+        format!("{operation} is not served yet"),
+    )
 }
 
 /// A handler's refusal with a status and no reason code, naming each field
@@ -250,6 +267,7 @@ pub fn read_refusal_status(detail: &str) -> Option<(RefusalStatus, Vec<String>, 
         "not-found" => RefusalStatus::NotFound,
         "failed-precondition" => RefusalStatus::FailedPrecondition,
         "unavailable" => RefusalStatus::Unavailable,
+        "unimplemented" => RefusalStatus::Unimplemented,
         _ => return None,
     };
     Some((status, fields, words))

@@ -4670,6 +4670,8 @@ async fn a_model_id_is_built_in_until_routed_to_a_running_pricing_instance() {
 
 /// Item 30: the storage copy's record, on the memory store (the Postgres
 /// store's in tests/postgres.rs).
+mod not_served;
+
 mod storage_copied {
     use crate::store::{Ending, Store};
     use meridian_domain::v1::{PluginLaunch, PluginLaunchState};

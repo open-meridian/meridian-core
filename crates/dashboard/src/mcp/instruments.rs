@@ -1235,6 +1235,8 @@ pub(super) async fn ask<R: Message + Default>(
                     meridian_bus::RefusalStatus::NotFound => "not_found",
                     meridian_bus::RefusalStatus::FailedPrecondition => "failed_precondition",
                     meridian_bus::RefusalStatus::Unavailable => "unavailable",
+                    // Contract 31 (F-P6): an operation whose build is v32's.
+                    meridian_bus::RefusalStatus::Unimplemented => "unimplemented",
                 }
                 .into(),
                 words.to_string(),

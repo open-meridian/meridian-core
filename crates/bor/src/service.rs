@@ -1026,8 +1026,16 @@ pub fn serve_shard_raises(bus: &Bus, store: Arc<dyn Store>, group: u32) {
     });
 }
 
+/// Contract 31's book operations whose build is v32's (F-P6): the restore's
+/// resumption, recorded by the conductor (v32 item 11), answered
+/// `UNIMPLEMENTED` by a handler of its own until then.
+pub const NOT_SERVED: [&str; 1] = ["RecordRestoreResumed"];
+
 /// Register every handler the book serves.
 pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
+    for operation in NOT_SERVED {
+        bus.serve_not_yet(operation);
+    }
     // The change log served a page at a time to the book's own members and
     // the analytics component (step 3a; topics.md, "Component topics"); the
     // process wraps its store in a [`crate::writer::Writer`] so every commit

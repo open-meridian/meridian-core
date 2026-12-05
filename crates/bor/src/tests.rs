@@ -15,6 +15,8 @@ use crate::service::*;
 use crate::store::{PositionsRead, Scope, Store};
 use crate::MemoryStore;
 
+mod not_served;
+
 const PERSON: &str = "https://directory.example.org|8812";
 const ACC: &str = "ACC-1";
 const AAPL: &str = "INS-01J8XQ4M7K0000000000AAPL";

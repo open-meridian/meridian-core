@@ -56,3 +56,21 @@ async fn issue_agent_token_is_not_served_yet() {
         .await;
     not_served(answered, "IssueAgentToken");
 }
+
+#[test]
+fn a_components_operation_not_served_yet_reaches_the_plugin_as_unimplemented_with_no_refusal() {
+    // A bus-side stub's answer (contract 31, F-P6), as the sidecar sends it on.
+    let status = crate::typed::refused(meridian_bus::BusError::HandlerFailed {
+        topic: "platform.lake.query.list-wants".into(),
+        detail: meridian_bus::not_served("ListWants"),
+    });
+    assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
+    assert_eq!(status.message(), "ListWants is not served yet");
+    assert!(
+        status
+            .metadata()
+            .get_bin(crate::typed::REFUSAL_METADATA)
+            .is_none(),
+        "no Refusal until v32"
+    );
+}

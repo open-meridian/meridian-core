@@ -129,6 +129,19 @@ pub const DECLINE_WANT: &str = "platform.lake.command.decline-want";
 /// Contract v28, amended 2026-10-30 (W10.7; rulings 834 and 885): a
 /// sidecar's open subscriptions' wants, renewed once per lease.
 pub const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
+/// Contract 31's lake operations whose build is v32's (F-P6): the wants rows
+/// (v32 item 6) and kept state (item 7), each answered `UNIMPLEMENTED` by a
+/// handler of its own until then.
+pub const NOT_SERVED: [&str; 8] = [
+    "RegisterWants",
+    "CancelWants",
+    "ListWants",
+    "AnswerWant",
+    "ReadKeptState",
+    "WriteKeptState",
+    "DeleteKeptState",
+    "ListKeptState",
+];
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its
 /// dataset's cadence where that is longer.
@@ -8835,6 +8848,9 @@ pub fn serve_grouped(
         ),
         |lake, request: RenewWantsRequest, envelope| lake.renew_wants(request, envelope),
     );
+    for operation in NOT_SERVED {
+        bus.serve_not_yet(operation);
+    }
 
     // A reader member's reads that depend on this writer's acts or memory,
     // handed on (contract v30, stage B). A reader serves reads alone, so it
