@@ -180,18 +180,10 @@ pub fn upload(
     contract: &Contract,
     request: &RecordPluginUploadRequest,
 ) -> Result<PluginMetadata, String> {
-    let mut metadata = request
+    let metadata = request
         .metadata
         .clone()
         .ok_or("an upload carries no metadata")?;
-    // A version built before contract v20 names a renamed role by its old
-    // name; it is kept by the new one (decisions/020).
-    metadata.roles = meridian_domain::roles_now(&metadata.roles);
-    if let Some(declaration) = metadata.declaration.as_mut() {
-        for held in &mut declaration.not_carried {
-            held.role = meridian_domain::role_now(&held.role).to_string();
-        }
-    }
     if !is_name(&metadata.name) {
         return Err(format!(
             "`{}` is not a plugin's name: lowercase letters, digits and single hyphens, \
@@ -732,7 +724,7 @@ fn several_refused(
 /// (decisions/028).
 fn keeps_storage(roles: &[String], declaration: Option<&PluginDeclaration>) -> bool {
     let asks = declaration.is_none_or(|declaration| declaration.storage.is_some());
-    asks && meridian_domain::roles_now(roles)
+    asks && roles
         .iter()
         .any(|role| meridian_domain::EDGE_ROLES.contains(&role.as_str()))
 }

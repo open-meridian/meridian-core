@@ -75,7 +75,7 @@ pub fn roles_of(snapshot: &Snapshot, instance: &str) -> Vec<String> {
             .find(|launch| launch.instance_id == instance)
             .map(|launch| launch.roles.clone())
     };
-    meridian_domain::roles_now(&reported.or_else(launched).unwrap_or_default())
+    reported.or_else(launched).unwrap_or_default()
 }
 
 fn holds(snapshot: &Snapshot, instance: &str, role: &str) -> bool {

@@ -44,8 +44,7 @@ pub struct Registration {
     pub settings: Vec<meridian_pb::v1::SettingDeclaration>,
     /// The interface it declared, if it serves one: its report carries it, so
     /// the dashboard learns the plugin's pages and the levels each serves
-    /// (W4.8, W6.9); an older plugin's admin pages among them at `admin`
-    /// ([`crate::legacy`]).
+    /// (W4.8, W6.9).
     pub interface: Option<meridian_pb::v1::InterfaceDeclaration>,
     /// The figures of its last accepted heartbeat, in its order (W4.5): what
     /// its report carries for the dashboard to draw (W4.8). None after a
@@ -99,12 +98,10 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// A role renamed at contract v20 is read by its new name, so a launch
-    /// recorded before the rename still holds its grants (decisions/020).
     pub fn new(instance_id: impl Into<String>, roles: Vec<String>) -> Self {
         Self {
             instance_id: instance_id.into(),
-            roles: meridian_domain::roles_now(&roles),
+            roles,
         }
     }
 }
@@ -385,64 +382,62 @@ impl SidecarService for Sidecar {
             }));
         }
 
-        // Held to the version (W4.1, contract v25): a plugin declaring v25 or
-        // later registers what the version it was launched from was uploaded
-        // with, or is refused naming the first difference, as a version out
-        // of range is; a version uploaded with no declaration cannot be held
-        // to it, and is refused naming that. A live instance on a development
-        // deployment differs by design: the difference is a warning on its
-        // Summary. A sidecar no launch made -- a test harness's -- holds
-        // nothing to compare.
+        // Held to the version (W4.1, contract v25): a plugin registers what
+        // the version it was launched from was uploaded with, or is refused
+        // naming the first difference, as a version out of range is; a
+        // version uploaded with no declaration cannot be held to it, and is
+        // refused naming that. A live instance on a development deployment
+        // differs by design: the difference is a warning on its Summary. A
+        // sidecar no launch made -- a test harness's -- holds nothing to
+        // compare.
         let mut held_warning = None;
-        if crate::contract::declared(&req.schema_version) >= 25 {
-            let configuration = match self.configuration.current(self.clock.now_ns()).await {
-                Ok(configuration) => configuration,
-                Err(failed) => {
-                    return Ok(Response::new(RegisterReply {
-                        admitted: false,
-                        refusal_reason: format!(
-                            "the declaration its version was uploaded with could not be read \
-                             ({}); register again",
-                            failed.message()
-                        ),
-                        ..Default::default()
-                    }));
-                }
-            };
-            let difference = match (&configuration.declaration, configuration.launched) {
-                // A harness's sidecar, given the declaration an upload carries.
-                (_, false) => self.harnessed.as_ref().and_then(|uploaded| {
-                    crate::held::difference(&req, uploaded).map(|first| {
-                        format!("{first}, unlike the declaration its version was uploaded with")
-                    })
-                }),
-                (None, true) => Some(
-                    "its version was uploaded with no declaration, so a plugin declaring v25 \
-                     cannot be held to it; upload the version again with a CLI that sends \
-                     the declaration"
-                        .to_string(),
-                ),
-                (Some(uploaded), true) => crate::held::difference(&req, uploaded).map(|first| {
+        let configuration = match self.configuration.current(self.clock.now_ns()).await {
+            Ok(configuration) => configuration,
+            Err(failed) => {
+                return Ok(Response::new(RegisterReply {
+                    admitted: false,
+                    refusal_reason: format!(
+                        "the declaration its version was uploaded with could not be read \
+                         ({}); register again",
+                        failed.message()
+                    ),
+                    ..Default::default()
+                }));
+            }
+        };
+        let difference = match (&configuration.declaration, configuration.launched) {
+            // A harness's sidecar, given the declaration an upload carries.
+            (_, false) => self.harnessed.as_ref().and_then(|uploaded| {
+                crate::held::difference(&req, uploaded).map(|first| {
                     format!("{first}, unlike the declaration its version was uploaded with")
-                }),
-            };
-            if let Some(difference) = difference {
-                if self.live.get().is_some() {
-                    tracing::warn!(instance = self.identity.instance_id, "{difference}");
-                    held_warning = Some(format!(
-                        "a live instance differing from its version: {difference}"
-                    ));
-                } else {
-                    tracing::warn!(
-                        instance = self.identity.instance_id,
-                        "registration refused: {difference}"
-                    );
-                    return Ok(Response::new(RegisterReply {
-                        admitted: false,
-                        refusal_reason: difference,
-                        ..Default::default()
-                    }));
-                }
+                })
+            }),
+            (None, true) => Some(
+                "its version was uploaded with no declaration, so a plugin declaring v25 \
+                 cannot be held to it; upload the version again with a CLI that sends \
+                 the declaration"
+                    .to_string(),
+            ),
+            (Some(uploaded), true) => crate::held::difference(&req, uploaded).map(|first| {
+                format!("{first}, unlike the declaration its version was uploaded with")
+            }),
+        };
+        if let Some(difference) = difference {
+            if self.live.get().is_some() {
+                tracing::warn!(instance = self.identity.instance_id, "{difference}");
+                held_warning = Some(format!(
+                    "a live instance differing from its version: {difference}"
+                ));
+            } else {
+                tracing::warn!(
+                    instance = self.identity.instance_id,
+                    "registration refused: {difference}"
+                );
+                return Ok(Response::new(RegisterReply {
+                    admitted: false,
+                    refusal_reason: difference,
+                    ..Default::default()
+                }));
             }
         }
 
@@ -481,12 +476,11 @@ impl SidecarService for Sidecar {
         // [`crate::roles`]): one the plugin was not launched with refuses the
         // registration naming it, as a page naming no level does; filled
         // where it names none and may, so the report carries them.
-        let built_at = crate::contract::declared(&req.schema_version);
         let launched = &self.identity.roles;
         let mut interface = req.interface.clone();
         if let Some(declared) = interface.as_mut() {
             for page in &mut declared.pages {
-                match crate::roles::served(&page.roles, launched, built_at) {
+                match crate::roles::served(&page.roles, launched) {
                     Ok(roles) => page.roles = roles,
                     Err(why) => {
                         return Ok(Response::new(RegisterReply {
@@ -520,7 +514,7 @@ impl SidecarService for Sidecar {
         }
         let mut settings = req.settings.clone();
         for setting in &mut settings {
-            match crate::roles::served(&setting.roles, launched, built_at) {
+            match crate::roles::served(&setting.roles, launched) {
                 Ok(roles) => setting.roles = roles,
                 Err(why) => {
                     return Ok(Response::new(RegisterReply {
@@ -588,12 +582,8 @@ impl SidecarService for Sidecar {
                     .collect()
             })
             .unwrap_or_default();
-        let (tools, tool_refusals) = crate::tools::checked(
-            &req.tools,
-            &self.identity.instance_id,
-            &self.identity.roles,
-            built_at,
-        );
+        let (tools, tool_refusals) =
+            crate::tools::checked(&req.tools, &self.identity.instance_id, &self.identity.roles);
         // And what makes an act preparable (contract v20): its check tool,
         // the accounts it touches and the page it is made on, each refused
         // by name with the plugin admitted.

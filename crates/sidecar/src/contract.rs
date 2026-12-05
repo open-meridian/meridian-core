@@ -50,8 +50,7 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// the contract does not define (sdk-contract/asset-class-is-an-enum). v5 is
 /// one list of pages, each with the levels it serves, in place of the admin
 /// pages, and the level a session was opened at in the claims, `admin` beside
-/// `read` and `write` (sdk-contract/a-plugin-has-admins); a plugin built
-/// before keeps its admin pages, read as pages at `admin` ([`crate::legacy`]).
+/// `read` and `write` (sdk-contract/a-plugin-has-admins).
 /// v6 is the figures a plugin reports on its heartbeat, which its report
 /// carries for the dashboard's Summary (sdk-contract/a-plugin-reports-its-figures);
 /// a plugin built before reports none. v7 is typed delivery, the stream of
@@ -61,9 +60,7 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// naming its external account and institution, its figures per margin
 /// segment with their collateral, and a holding its cost, average cost, lots
 /// and margin requirement (sdk-contract/plugins-read-positions-and-prices,
-/// kernel/reads-are-scoped, sdk-contract/a-holding-carries-its-cost). A
-/// plugin built before names no external account on a statement, which is
-/// admitted with none, and sends its figures flat ([`crate::older`]). v8 is
+/// kernel/reads-are-scoped, sdk-contract/a-holding-carries-its-cost). v8 is
 /// the book of record (W9): its commands, reads and deliveries, a typed
 /// operation carrying a oneof, a plugin-supplied idempotency key on the
 /// book's commands, and the book's refusal codes carried beside `aborted`
@@ -263,16 +260,6 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// `IssueAgentToken`, which this sidecar answers `UNIMPLEMENTED`. A plugin
 /// built before sends none of them.
 pub use meridian_bus::constants::CONTRACT_CURRENT;
-
-/// The contract version a plugin registered with, as a number: what the
-/// rules for a plugin built before an addition read. Zero for one that does
-/// not read, which registration has refused already.
-pub fn declared(version: &str) -> u32 {
-    version
-        .strip_prefix('v')
-        .and_then(|number| number.parse().ok())
-        .unwrap_or(0)
-}
 
 /// Admit a plugin's declared contract version, or say why not.
 ///
@@ -496,13 +483,6 @@ mod tests {
                     .into()
             )
         );
-    }
-
-    #[test]
-    fn a_version_is_read_as_its_number() {
-        assert_eq!(declared("v6"), 6);
-        assert_eq!(declared("v7"), 7);
-        assert_eq!(declared("seven"), 0);
     }
 
     #[test]

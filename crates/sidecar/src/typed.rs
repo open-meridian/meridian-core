@@ -388,14 +388,10 @@ impl Sidecar {
         value: Option<&domain::Money>,
     ) -> Result<(), Status> {
         self.exact(field, value.and_then(|money| money.amount.as_ref()))?;
-        // From contract v18 a Money names its asset (decisions/023 as
-        // amended): a fiat currency by its ISO 4217 code, or its cash
-        // instrument; a token's code in currency_code, or neither, refused.
-        // A plugin built before keeps the code it always sent.
-        let built_at = self
-            .registration()
-            .map_or(0, |held| crate::contract::declared(&held.contract_version));
-        if let Some(money) = value.filter(|_| built_at >= 18) {
+        // A Money names its asset (contract v18; decisions/023 as amended):
+        // a fiat currency by its ISO 4217 code, or its cash instrument; a
+        // token's code in currency_code, or neither, refused.
+        if let Some(money) = value {
             if let Err(refusal) = meridian_domain::money::asset_of(field, money) {
                 self.note_refusal(&refusal);
                 return Err(Status::invalid_argument(refusal));
@@ -652,8 +648,7 @@ impl Sidecar {
             meridian_domain::v1::AgeHop::Sidecar,
             self.clock.now_ns(),
         );
-        // A command naming no account names none: a statement from a plugin
-        // built before v7 is admitted with no account (crate::older).
+        // A command naming no account names none.
         let account = account.filter(|account| !account.is_empty());
         let now = self.clock.now_ns();
         if topic.starts_with(CONFIGURATION) {
