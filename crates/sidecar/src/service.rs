@@ -51,7 +51,7 @@ pub struct Registration {
     /// heartbeat that was refused.
     pub figures: Vec<meridian_pb::v1::PluginFigure>,
     /// The version's declaration it registered with (W4.1, contract v11),
-    /// which its report carries (W4.8); none from a plugin before v11.
+    /// which its report carries (W4.8); none where it declared none.
     pub declaration: Option<meridian_pb::v1::PluginDeclaration>,
     /// How often it saw each name it does not carry, as its last accepted
     /// heartbeat gave them (W4.5).
