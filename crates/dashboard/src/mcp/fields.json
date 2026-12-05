@@ -18671,7 +18671,7 @@
       "unit": "numbers in the control partition",
       "empty": "never 0 once an instruction was set",
       "intent": "says where in the control partition they were read",
-      "meaning": "the control partition's sequence; it always equals the control partition's head in the reply's as_of",
+      "meaning": "the control partition's sequence; it always equals the control partition's head in the reply's watermark",
       "not_meaning": "a time",
       "filled": "decided",
       "filled_by": "bor",
@@ -20900,12 +20900,12 @@
     {
       "name": "meridian.v1.Execution.package_execution_id",
       "type": "text",
-      "empty": "empty except on a leg's fill",
-      "intent": "links a leg's fill to its package's (FIX SecondaryExecID, 527)",
-      "meaning": "on a leg reported, the package fill's venue_execution_id as reported; on a leg recorded, the package's execution_id",
-      "not_meaning": "a correction's supersedes",
-      "filled": "as-reported",
-      "filled_by": "connectivity",
+      "empty": "empty except on a leg's execution whose package execution the book held when the leg was recorded",
+      "intent": "links a leg's execution to its package's, by the book's own identifier",
+      "meaning": "on a leg's execution: the execution_id of the package's execution first recorded under the leg's sender and package_venue_execution_id, looked up in the leg's own account when the leg is recorded; empty where the book held no such execution then, and never filled in later: package_venue_execution_id always names the package's fill",
+      "not_meaning": "the venue's identifier for the package fill, which is package_venue_execution_id; or a correction's supersedes",
+      "filled": "decided",
+      "filled_by": "bor",
       "since": "v28",
       "stability": "preview",
       "store": "bor"
@@ -20944,9 +20944,9 @@
     {
       "name": "meridian.v1.ReportExecutionRequest.package_execution_id",
       "type": "text",
-      "empty": "empty except on a leg's fill",
-      "intent": "links a leg's fill to its package's (FIX SecondaryExecID, 527)",
-      "meaning": "on a leg reported, the package fill's venue_execution_id as reported; on a leg recorded, the package's execution_id",
+      "empty": "empty: not accepted from a plugin from contract 31",
+      "intent": "linked a leg's fill to its package's before contract 31 (FIX SecondaryExecID, 527)",
+      "meaning": "before contract 31, the package fill's venue_execution_id as reported; from contract 31 a plugin's value is not accepted: the venue's identifier goes in package_venue_execution_id, and the book sets Execution.package_execution_id",
       "not_meaning": "a correction's supersedes",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -28900,7 +28900,7 @@
       "empty": "never 0",
       "intent": "records when this version's mapping became true in the world",
       "meaning": "effective time: a resolve as of an earlier date reads the version effective then",
-      "not_meaning": "when the store learned it, which is record_time_ns",
+      "not_meaning": "when the store learned it, which is recorded_at_ns",
       "filled": "decided",
       "filled_by": "instrument",
       "since": "v2",
@@ -48066,7 +48066,7 @@
       "type": "text",
       "empty": "never empty",
       "intent": "names the lake partition a deployment admin moves",
-      "meaning": "a dataset's ID for a full range, or <dataset>/<lo>-<hi> for a split range (lowercase hex, hi inclusive); refused FAILED_PRECONDITION naming it while a move or a split of it is under way",
+      "meaning": "a dataset's ID for a full range, or <dataset>/<lo>-<hi> for a split range (lowercase hex, hi inclusive); refused FAILED_PRECONDITION naming it while a move anywhere in its dataset is under way",
       "not_meaning": "an account, which MoveAccount moves, or a book partition",
       "filled": "entered",
       "filled_by": "dashboard",
@@ -48127,7 +48127,7 @@
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
       "intent": "states when the move began",
-      "meaning": "when the target began following the partition's log; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
+      "meaning": "when the move was accepted; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
       "not_meaning": "when it ends",
       "filled": "decided",
       "filled_by": "lake",
@@ -48201,7 +48201,7 @@
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
       "intent": "states when the move began",
-      "meaning": "when the target began following the partition's log; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
+      "meaning": "when the move was accepted; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
       "not_meaning": "when it ends",
       "filled": "decided",
       "filled_by": "bor",
@@ -53805,7 +53805,7 @@
         },
         {
           "value": "REFUSAL_REASON_NOT_THE_OWNER",
-          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: the member asked does not own the item the request is routed by, or owns it under a lower token than the request's; asked again once the asker's map is corrected, the facts saying the owner where known",
+          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: the member asked does not own the item the request is routed by, or owns it under a lower token than the request's; the facts say the owner where known, and the asker's bus asks once more: the owner they name where that owner's token is not lower than its map's (its map corrected), otherwise the owner its own map names",
           "since": "v31"
         },
         {
@@ -60326,6 +60326,19 @@
       "store": "sidecar"
     },
     {
+      "name": "meridian.v1.RefusalFacts.trading_instruction",
+      "type": "message TradingInstructionFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_TRADING_INSTRUCTION",
+      "intent": "carries the facts of REFUSAL_REASON_TRADING_INSTRUCTION",
+      "meaning": "the facts REFUSAL_REASON_TRADING_INSTRUCTION carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
       "name": "meridian.v1.RefusalFacts.send_unresolved",
       "type": "message SendUnresolvedFacts",
       "empty": "unset unless the refusal is REFUSAL_REASON_SEND_UNRESOLVED",
@@ -60625,6 +60638,103 @@
       "intent": "says the user differed from the one first recorded under the key",
       "meaning": "true: the request was sent for another user than the one first recorded under the key",
       "not_meaning": "who the first user was, which is never carried",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.value",
+      "type": "enum TradingInstructionValue",
+      "allowed": [
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_UNSPECIFIED",
+          "meaning": "not said"
+        },
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_ACTIVE",
+          "meaning": "trading as usual"
+        },
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_PAUSE",
+          "meaning": "no new orders"
+        },
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_STOP",
+          "meaning": "no new orders, and working orders cancelled"
+        }
+      ],
+      "empty": "never unspecified",
+      "intent": "says the instruction in force that refused the act",
+      "meaning": "pause or stop; under a restore's hold, pause",
+      "not_meaning": "the act refused",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.target",
+      "type": "message TradingInstructionTarget",
+      "empty": "never unset",
+      "intent": "names what the instruction in force is on",
+      "meaning": "the target the refused act fell under; under a restore's hold, All accounts",
+      "not_meaning": "the act's own account",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.entry",
+      "type": "message JournalRef",
+      "empty": "never unset",
+      "intent": "names the book entry that set the instruction",
+      "meaning": "the entry the instruction was recorded at; under a restore's hold, the restore mark's entry",
+      "not_meaning": "the refused act's entry, which none is",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.setter_level",
+      "type": "enum SetterLevel",
+      "allowed": [
+        {
+          "value": "SETTER_LEVEL_UNSPECIFIED",
+          "meaning": "not said"
+        },
+        {
+          "value": "SETTER_LEVEL_DEPLOYMENT_ADMIN",
+          "meaning": "set by a deployment admin"
+        },
+        {
+          "value": "SETTER_LEVEL_PLUGIN_ADMIN",
+          "meaning": "set by a plugin's admin, within their plugin"
+        }
+      ],
+      "empty": "unspecified under a restore's hold, which no admin set",
+      "intent": "says the level the instruction was set at",
+      "meaning": "the level recorded with the instruction; it is lifted only at that level",
+      "not_meaning": "a person",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.restore_id",
+      "type": "text",
+      "empty": "empty unless a restore's hold refused the act",
+      "intent": "names the restore whose hold refused the act",
+      "meaning": "the restore's ID, RST- and a ULID: covered acts are refused until an admin resumes after it",
+      "not_meaning": "a backup's name",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v31",

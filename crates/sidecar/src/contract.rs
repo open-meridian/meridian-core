@@ -336,22 +336,32 @@ mod tests {
 
     #[test]
     fn a_plugin_built_for_the_current_contract_is_admitted() {
-        assert_eq!(admit("v10"), Ok(10));
+        assert_eq!(admit("v31"), Ok(31));
     }
 
     #[test]
-    fn a_plugin_built_before_the_last_addition_still_registers() {
-        // The floor stays when the current version rises: a plugin built on
-        // an SDK declaring v2 through v5 keeps registering with this sidecar.
-        // Under `declared == current` it would be refused.
-        assert_eq!(admit("v2"), Ok(2));
-        assert_eq!(admit("v3"), Ok(3));
-        assert_eq!(admit("v4"), Ok(4));
-        assert_eq!(admit("v5"), Ok(5));
-        assert_eq!(admit("v6"), Ok(6));
-        assert_eq!(admit("v7"), Ok(7));
-        assert_eq!(admit("v8"), Ok(8));
+    fn a_range_admits_every_version_inside_it() {
+        // A range, not a match: where the floor is below the current
+        // version, a plugin built against any version between them
+        // registers. Under `declared == current` it would be refused.
+        assert_eq!(admit_within(2, 8, "v2"), Ok(2));
+        assert_eq!(admit_within(2, 8, "v5"), Ok(5));
+        assert_eq!(admit_within(2, 8, "v8"), Ok(8));
         assert_eq!(admit_within(1, 2, "v1"), Ok(1));
+    }
+
+    /// Contract 31 raised the floor to itself (C8): a plugin built against
+    /// contract 30 is refused as any version under the floor is.
+    #[test]
+    fn a_plugin_built_against_contract_30_is_refused_under_the_floor() {
+        assert_eq!(
+            admit("v30"),
+            Err(
+                "the plugin was built against contract v30, older than this sidecar accepts \
+                 (v31 through v31); rebuild it against v31 or later"
+                    .into()
+            )
+        );
     }
 
     #[test]
@@ -510,7 +520,7 @@ mod tests {
             admit("v1"),
             Err(
                 "the plugin was built against contract v1, older than this sidecar accepts \
-                 (v2 through v31); rebuild it against v2 or later"
+                 (v31 through v31); rebuild it against v31 or later"
                     .into()
             )
         );
@@ -522,7 +532,7 @@ mod tests {
             admit("v32"),
             Err(
                 "the plugin was built against contract v32, newer than this sidecar \
-                 (v2 through v31); upgrade the runtime, or rebuild the plugin against \
+                 (v31 through v31); upgrade the runtime, or rebuild the plugin against \
                  v31 or earlier"
                     .into()
             )
@@ -534,7 +544,7 @@ mod tests {
         assert_eq!(
             admit(""),
             Err(
-                "the plugin declared no contract version; this sidecar accepts v2 through v31"
+                "the plugin declared no contract version; this sidecar accepts v31 through v31"
                     .into()
             )
         );

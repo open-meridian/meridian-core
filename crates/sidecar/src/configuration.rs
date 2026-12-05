@@ -32,6 +32,19 @@ use crate::service::Sidecar;
 pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
 
+/// A test's conductor, answering the configuration of a sidecar no launch
+/// made: nothing linked, nothing set, no declaration to hold a registration
+/// to.
+#[cfg(test)]
+pub(crate) fn answer_unlaunched(bus: &Bus) {
+    bus.serve(PLUGIN_CONFIGURATION, |_| {
+        Ok((
+            "meridian.v1.PluginConfiguration".into(),
+            PluginConfiguration::default().encode_to_vec(),
+        ))
+    });
+}
+
 const SECOND_NS: i64 = 1_000_000_000;
 pub(crate) const REFRESH_NS: i64 = 30 * SECOND_NS;
 const CEILING_NS: i64 = 10 * 60 * SECOND_NS;

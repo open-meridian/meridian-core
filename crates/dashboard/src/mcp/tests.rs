@@ -163,6 +163,13 @@ async fn harness(deployment_admin: bool) -> Harness {
         Arc::new(MemoryBackend::new()),
         Arc::new(SystemClock),
     ));
+    // The conductor's answer to a plugin's configuration.
+    bus.serve("platform.config.query.plugin-configuration", |_| {
+        Ok((
+            "meridian.v1.PluginConfiguration".into(),
+            prost::Message::encode_to_vec(&meridian_domain::v1::PluginConfiguration::default()),
+        ))
+    });
     let contract = Contract::parse("topic\tkind\tpublisher\tsubscriber\n", "name\tkind\n").unwrap();
     let sidecar = Arc::new(Sidecar::under(
         &contract,
@@ -172,7 +179,7 @@ async fn harness(deployment_admin: bool) -> Harness {
     ));
     let reply = sidecar
         .register(tonic::Request::new(RegisterRequest {
-            schema_version: "v12".into(),
+            schema_version: "v31".into(),
             interface: Some(InterfaceDeclaration {
                 loopback_port: plugin_port.into(),
                 title: "Operations".into(),
@@ -1388,7 +1395,7 @@ fn area_app(held: AccessRecords) -> (Arc<App>, Heard) {
                         listing: "acme/ops".into(),
                         version: "0.3.0".into(),
                         registry: "community".into(),
-                        schema_version: "v25".into(),
+                        schema_version: "v31".into(),
                         metadata: Some(meridian_domain::v1::PluginMetadata {
                             roles: vec!["custody".into(), "operations".into()],
                             ..Default::default()

@@ -158,7 +158,7 @@ async fn world() -> World {
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v28".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -785,11 +785,8 @@ async fn a_job_the_component_no_longer_holds_is_told_as_a_loss_of_its_row() {
 }
 
 /// A sidecar renews its wants on the lease the lake withdraws them by: the
-/// contract's `WANT_LEASE_NS` (ruling 885).
+/// contract's `WANT_LEASE_SECONDS` (ruling 885).
 #[test]
 fn the_want_lease_is_the_contracts() {
-    assert_eq!(
-        super::LEASE.as_nanos(),
-        meridian_bus::constants::WANT_LEASE_NS as u128
-    );
+    assert_eq!(super::LEASE, meridian_bus::constants::WANT_LEASE_SECONDS);
 }

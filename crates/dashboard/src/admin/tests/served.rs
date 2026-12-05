@@ -3386,7 +3386,7 @@ fn pack_listings() -> Vec<meridian_domain::v1::PluginListing> {
                     declaration: Some(declaration),
                     ..Default::default()
                 }),
-                schema_version: "v27".into(),
+                schema_version: "v31".into(),
                 ..Default::default()
             }],
             publisher: "Open Meridian".into(),
@@ -3714,7 +3714,7 @@ fn registry_listings() -> Vec<meridian_domain::v1::PluginListing> {
             } else {
                 Vec::new()
             },
-            schema_version: "v25".into(),
+            schema_version: "v31".into(),
             build: Some(meridian_domain::v1::PluginBuild {
                 repository: format!("https://github.com/{listing}"),
                 commit: "c".repeat(40),

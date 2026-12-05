@@ -3,7 +3,8 @@
 //!
 //! The status a component's refusal answers a plugin with, by its reason,
 //! whether each refusal for it carries its own retry-after, and the fixed
-//! retry-after it carries where the contract gives one.
+//! retry-after it carries where the contract gives one; and whether an
+//! answer with the reason is a refusal at all.
 
 use meridian_pb::v1::RefusalReason;
 use tonic::Code;
@@ -205,5 +206,72 @@ pub fn retry_after_seconds(reason: RefusalReason) -> Option<u32> {
         RefusalReason::TradingInstruction => None,
         RefusalReason::Unspecified => None,
         RefusalReason::WithinHold => None,
+    }
+}
+
+/// Whether an answer with `reason` is a refusal: `false` for the one
+/// answer that says the writer could not learn whether the write was
+/// recorded.
+pub fn is_refusal(reason: RefusalReason) -> bool {
+    match reason {
+        RefusalReason::AccountNotInstructed => true,
+        RefusalReason::AccountNotLinkable => true,
+        RefusalReason::ActorMismatch => true,
+        RefusalReason::ActorRequired => true,
+        RefusalReason::AgentsMayNot => true,
+        RefusalReason::AgentLiveOrder => true,
+        RefusalReason::AllocationUnbalanced => true,
+        RefusalReason::ApprovalRequired => true,
+        RefusalReason::AssertionRefused => true,
+        RefusalReason::BeforeOpeningBalance => true,
+        RefusalReason::BeforeRetention => true,
+        RefusalReason::BookingUnbalanced => true,
+        RefusalReason::BreakState => true,
+        RefusalReason::CheckBlocks => true,
+        RefusalReason::Claimed => true,
+        RefusalReason::ConnectivityLinked => true,
+        RefusalReason::ConnectivityNotAllowed => true,
+        RefusalReason::CoreOnlyField => true,
+        RefusalReason::DatabaseUnavailable => true,
+        RefusalReason::DeadlinePassed => true,
+        RefusalReason::DelegationRequired => true,
+        RefusalReason::EntryUnbalanced => true,
+        RefusalReason::ExecutionsDiffer => true,
+        RefusalReason::ExecutionIdSourceChanged => true,
+        RefusalReason::ExecutionState => true,
+        RefusalReason::ExternalAccountNotLinked => true,
+        RefusalReason::IdempotencyConflict => true,
+        RefusalReason::IdentifierHeld => true,
+        RefusalReason::IdentifierInUse => true,
+        RefusalReason::Incomplete => true,
+        RefusalReason::KeptStateChanged => true,
+        RefusalReason::LaterEntriesStand => true,
+        RefusalReason::LocalRecordNotAllowed => true,
+        RefusalReason::LotsUnbalanced => true,
+        RefusalReason::MakerIsChecker => true,
+        RefusalReason::NotEnoughStandbys => true,
+        RefusalReason::NotTheOwner => true,
+        RefusalReason::NoOpeningBalance => true,
+        RefusalReason::OpeningBalanceRecorded => true,
+        RefusalReason::OrderState => true,
+        RefusalReason::OutcomeNotKnown => false,
+        RefusalReason::OutsideTheAct => true,
+        RefusalReason::OutOfSequence => true,
+        RefusalReason::Overloaded => true,
+        RefusalReason::QuantityExceedsOrder => true,
+        RefusalReason::RateLimited => true,
+        RefusalReason::ReasonRequired => true,
+        RefusalReason::RecordChanged => true,
+        RefusalReason::ReferenceUnavailable => true,
+        RefusalReason::RestoreNotChecked => true,
+        RefusalReason::ScopeNotProven => true,
+        RefusalReason::SecondPairRequired => true,
+        RefusalReason::SenderMismatch => true,
+        RefusalReason::SendUnresolved => true,
+        RefusalReason::ShardFenced => true,
+        RefusalReason::TooWide => true,
+        RefusalReason::TradingInstruction => true,
+        RefusalReason::Unspecified => true,
+        RefusalReason::WithinHold => true,
     }
 }

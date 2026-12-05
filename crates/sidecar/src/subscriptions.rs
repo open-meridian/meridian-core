@@ -66,8 +66,7 @@ pub(crate) const MOST_OPEN: usize =
 
 /// A sidecar's lease on the wants it renews (ruling 885): the contract's,
 /// the lake's own.
-pub(crate) const LEASE: Duration =
-    Duration::from_nanos(meridian_bus::constants::WANT_LEASE_NS as u64);
+pub(crate) const LEASE: Duration = meridian_bus::constants::WANT_LEASE_SECONDS;
 
 /// The most wants one renewal names (RenewWantsRequest.wants).
 const WANTS_AT_ONCE: usize = 500;

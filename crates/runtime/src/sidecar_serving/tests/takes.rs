@@ -323,7 +323,7 @@ async fn plugin_stream(at: SocketAddr) -> tonic::Streaming<meridian_pb::plugin::
         .expect("the plugin reached its sidecar");
     let reply = SidecarServiceClient::new(channel.clone())
         .register(meridian_pb::v1::RegisterRequest {
-            schema_version: "v7".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         })
         .await

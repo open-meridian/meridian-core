@@ -943,7 +943,7 @@ async fn a_read_that_asks_a_dataset_served_not_kept_hears_what_is_served() {
         SourceChoice::default(),
         0,
     );
-    assert!(started.elapsed() >= service::SERVED_WAIT);
+    assert!(started.elapsed() >= service::SERVED_WAIT_SECONDS);
     assert!(again.rows.is_empty());
     let coinbase: Vec<i32> = again
         .unanswered

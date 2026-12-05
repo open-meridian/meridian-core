@@ -4554,7 +4554,7 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
     // The sidecar's check against it: the same registration admitted, one
     // registering another setting refused naming it.
     let registering = |declaration: &meridian_pb::v1::PluginDeclaration| RegisterRequest {
-        schema_version: "v25".into(),
+        schema_version: "v31".into(),
         settings: declaration.settings.clone(),
         interface: declaration.interface.clone(),
         tools: declaration.tools.clone(),

@@ -32,7 +32,12 @@ mod operations;
 // runtime's too, so public.
 #[rustfmt::skip]
 pub mod broker_tables;
+// The generated is_refusal has no caller in core 31: no component sends
+// REFUSAL_REASON_OUTCOME_NOT_KNOWN, the one reason that is not a refusal,
+// and the sidecar passes it on as it does any other (its status UNKNOWN).
+// The expectation lapses, failing the build, once something calls it.
 #[rustfmt::skip]
+#[cfg_attr(not(test), expect(dead_code, reason = "is_refusal: no caller in core 31"))]
 mod refusals;
 mod configuration;
 pub mod edge;

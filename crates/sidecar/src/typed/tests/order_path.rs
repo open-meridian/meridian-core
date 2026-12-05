@@ -128,7 +128,7 @@ async fn plugin(instance: &str, roles: &[&str], map: Option<VenueAccountMap>) ->
     .with_verifier(verifier);
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v22".into(),
+            schema_version: "v31".into(),
             declaration: Some(PluginDeclaration {
                 algorithms: vec![AlgorithmDeclaration {
                     algorithm_id: "drift".into(),

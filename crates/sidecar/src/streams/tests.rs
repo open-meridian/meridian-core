@@ -241,7 +241,7 @@ async fn registered_declaring(
     ));
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v2".into(),
+            schema_version: "v31".into(),
             settings,
             ..Default::default()
         }))
@@ -265,6 +265,17 @@ fn announce(bus: &Bus) {
         None,
     )
     .unwrap();
+}
+
+/// Registering read the configuration and holds it: a change made to what
+/// the conductor answers after that is announced, and forgotten before going on.
+async fn announced(sidecar: &Sidecar, bus: &Bus) {
+    let mut changes = sidecar.configuration.changes();
+    announce(bus);
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .expect("the change heard within two seconds")
+        .expect("the configuration still watched");
 }
 
 async fn next<T>(stream: &mut Following<T>) -> T {
@@ -350,6 +361,7 @@ async fn the_plugins_links_arrive_beside_its_scope_each_with_its_accounts_name()
         held.links = vec![linked("st-4471", "ACC-1")];
         held.linked_accounts = vec![account("ACC-1", "Individual Brokerage")];
     }
+    announced(&sidecar, &bus).await;
     let mut scope = sidecar
         .watch_account_scope(Request::new(WatchAccountScopeRequest {}))
         .await
@@ -499,8 +511,9 @@ async fn a_plugin_whose_required_choice_has_a_default_reports_healthy_with_nothi
     // "personal" by default, and a personal key's api_key set.
     let mut declarations = keyed();
     declarations[0].default_value = "personal".into();
-    let (sidecar, _bus, held) = registered_declaring(declarations).await;
+    let (sidecar, bus, held) = registered_declaring(declarations).await;
     held.lock().unwrap().settings = vec![value("api_key", "k")];
+    announced(&sidecar, &bus).await;
     let report = sidecar.report_now(7).await;
     assert!(report.healthy, "{}", report.health_detail);
     assert!(report.health_detail.is_empty());
