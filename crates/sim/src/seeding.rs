@@ -137,9 +137,12 @@ fn every_model_select_is_biased_and_none_uses_watch() {
 #[test]
 fn the_rule_finds_a_planted_unbiased_select_and_a_watch() {
     let planted = concat!(
-        "tokio::select", "! {\n    biased;\n    _ = a => 0,\n}\n",
-        "tokio::select", "! {\n    _ = a => 0,\n    _ = b => 1,\n}\n",
-        "let (tx, rx) = tokio::sync::", "watch::channel(0);\n",
+        "tokio::select",
+        "! {\n    biased;\n    _ = a => 0,\n}\n",
+        "tokio::select",
+        "! {\n    _ = a => 0,\n    _ = b => 1,\n}\n",
+        "let (tx, rx) = tokio::sync::",
+        "watch::channel(0);\n",
     );
     let broken = unseeded("planted.rs", planted);
     assert_eq!(

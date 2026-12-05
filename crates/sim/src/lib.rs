@@ -17,8 +17,19 @@
 //! - [`timeline`]: scenario 6, a database timeline change during a shard's
 //!   takeover: the epoch fence and the write-ahead replay.
 //!
-//! - [`seeding`]: what a seed decides, and the rule that keeps it so: a
-//!   every select in a model is biased, and no model uses tokio's `watch`.
+//! The wire models, of the design contract 31 publishes (M2 and M5 at
+//! meridian-design `contract-31`), each green with its planted variants red,
+//! on a fake of M2's record ([`record`]):
+//!
+//! - [`token`]: the ownership token -- a stale holder's write is refused
+//!   once a newer generation or epoch exists.
+//! - [`noreplay`]: the publisher incarnation and its sequence -- no write
+//!   recorded twice, out of order, or by an older incarnation after a newer.
+//! - [`routing`]: "not the owner" -- a request is served only by its
+//!   item's owner, with one re-route.
+//!
+//! [`seeding`] holds what a seed decides and the rule that keeps it so:
+//! every select in a model is biased, and no model uses tokio's `watch`.
 //!
 //! Every model runs a fast tier of 32 seeds with the unit tests, and a
 //! longer sweep (`SIM_SEEDS`, ignored by default) run by hand. Scenario 0 --
@@ -35,3 +46,8 @@ mod groups;
 mod moves;
 mod seeding;
 mod timeline;
+
+mod noreplay;
+mod record;
+mod routing;
+mod token;
