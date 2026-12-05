@@ -175,15 +175,22 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
         .unwrap_err()
         .to_string();
     assert!(other.contains("its own instance's shards"), "{other}");
+    assert_eq!(
+        sender_mismatch(&other),
+        vec!["instance".to_string()],
+        "{other}"
+    );
 }
 
 /// v31a, item 3 (the access audit's mismatch 1): a take names its own
 /// instance, and its sender is the credential the request's reply inbox is
 /// under; a take sent by another instance's credential, naming this one, is
-/// refused before anything is numbered or raised.
+/// refused before anything is numbered or raised. It is the envelope's
+/// check (M5 3.4 step 2), so it names `publisher_instance_id`, as config's
+/// does (review-p31b-2 F4).
 /// INTERIM(v32): deleted with the reply-inbox check.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_take_asked_as_another_instance_is_refused() {
+async fn a_take_asked_as_another_instance_is_refused_naming_the_envelopes_sender() {
     let (_bus, _zero, _one, lake) = two_groups();
     let envelope = meridian_bus::Envelope {
         meta: Some(meridian_bus::MessageMeta {
@@ -208,6 +215,10 @@ async fn a_take_asked_as_another_instance_is_refused() {
     .unwrap();
     let refused = forged.expect_err("a take asked as another instance is refused");
     assert!(refused.contains("sent by"), "{refused}");
+    assert_eq!(
+        sender_mismatch(&refused),
+        vec!["publisher_instance_id".to_string()]
+    );
 }
 
 /// The review of v31a-core-2, F1(b): a Lease's transitions are an int32. A

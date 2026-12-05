@@ -44,10 +44,6 @@ fn invalid(field: &str, words: impl std::fmt::Display) -> String {
     refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
 }
 
-fn denied(field: &str, words: impl std::fmt::Display) -> String {
-    refusal_with_status(RefusalStatus::PermissionDenied, &[field.to_string()], words)
-}
-
 /// The kind a request names, as the lake's data type.
 pub fn kind_of(kind: &str) -> Option<DataType> {
     match kind {
@@ -227,8 +223,9 @@ impl Lake {
         let reader = match reader_of(envelope) {
             Reader::Plugin(own) => {
                 if !request.instance_id.is_empty() && request.instance_id != own {
-                    return Err(denied(
-                        "instance_id",
+                    return Err(meridian_bus::refusal_naming(
+                        meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                        &["instance_id".to_string()],
                         "instance_id: a plugin queries as itself",
                     ));
                 }

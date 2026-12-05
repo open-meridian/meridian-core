@@ -27,6 +27,7 @@ mod hot;
 mod quality;
 mod read_from_writer;
 mod reader;
+mod row_24;
 mod shards;
 mod switches;
 mod write_ahead;
@@ -182,6 +183,20 @@ fn envelope(instance: &str, plugin: bool, person: &str) -> Envelope {
         payload_type: String::new(),
         payload: Vec::new(),
     }
+}
+
+/// Contract 31 (P31b-0, item 4): a sender the request's fields do not name
+/// is REFUSAL_REASON_SENDER_MISMATCH, naming the field; the fields the
+/// refusal names, where it carries that reason.
+fn sender_mismatch(refused: &str) -> Vec<String> {
+    let at = refused.find("[refusal-reason").expect("a refusal's reason");
+    let (reason, _) = meridian_bus::read_refusal(&refused[at..]).expect("readable");
+    assert_eq!(
+        reason,
+        meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+        "{refused}"
+    );
+    meridian_bus::refusal_fields(&refused[at..])
 }
 
 fn decimal(text: &str) -> Option<Decimal> {
@@ -2393,7 +2408,7 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
     )
     .unwrap();
     assert_eq!(for_person.prices.len(), 2);
-    assert!(asked(
+    let another = asked(
         "reporting-2",
         true,
         meridian_domain::v1::QueryLakeRequest {
@@ -2401,8 +2416,31 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
             ..request
         },
     )
-    .unwrap_err()
-    .contains("instance_id"));
+    .unwrap_err();
+    assert_eq!(sender_mismatch(&another), vec!["instance_id".to_string()]);
+}
+
+/// Contract 31 (P31b-0, item 4): a row whose source names an instance other
+/// than the one recording it is REFUSAL_REASON_SENDER_MISMATCH, naming the
+/// row's field, and nothing is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_another_instance_s_source_names_is_a_sender_mismatch() {
+    let h = harness();
+    let refused = record(
+        &h,
+        "coinbase-1",
+        vec![close("kraken-1", "d5", BTC, "2026-10-05", "1")],
+        "",
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("not the instance recording it"),
+        "{refused}"
+    );
+    assert_eq!(
+        sender_mismatch(&refused),
+        vec!["prices[0].meta.source.instance_id".to_string()]
+    );
 }
 
 /// Contract v26 (W12.2): the analytics component reads for its client --

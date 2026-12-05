@@ -251,10 +251,11 @@ pub(crate) fn stamp_of(claims: &CallerClaims, with_prepared: bool) -> Stamp {
         } else {
             String::new()
         },
+        // Contract 31, row 74: a person's, said so.
         acting_for_kind: if service_account {
             SubjectKind::ServiceAccount as i32
         } else {
-            SubjectKind::Unspecified as i32
+            SubjectKind::Person as i32
         },
         owner_subject: if service_account {
             claims.owner_subject.clone()
@@ -1067,7 +1068,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         if !matches!(
             AccessLevel::try_from(claims.level),
             Ok(AccessLevel::Admin | AccessLevel::Write | AccessLevel::Read)
@@ -1108,7 +1109,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         if is_service_account(&claims) {
             return refuse(never_administering(topic, &claims));
         }
@@ -1271,7 +1272,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         let refuse = |refusal: String| {
             self.note_refusal(&refusal);
             Err(Status::permission_denied(refusal))
@@ -1543,6 +1544,18 @@ pub const REFUSAL_METADATA: &str = "meridian-refusal-bin";
 /// A refusal with its reason code from the catalogue beside the status.
 pub(crate) fn refused_for(code: Code, words: String, reason: RefusalReason) -> Status {
     refused_naming(code, words, reason, Vec::new())
+}
+
+/// An assertion the sidecar could not vouch for -- unreadable, out of date,
+/// for another instance, or not signed by the dashboard's key: UNAUTHENTICATED,
+/// with REFUSAL_REASON_ASSERTION_REFUSED (contract 31; P31b-0, item 4).
+pub(crate) fn assertion_refused(words: String) -> Status {
+    refused_naming(
+        Code::Unauthenticated,
+        words,
+        RefusalReason::AssertionRefused,
+        Vec::new(),
+    )
 }
 
 /// A refusal with its reason code and, for one naming what the command left

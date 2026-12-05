@@ -999,6 +999,8 @@ async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
+    // Contract 31 (P31b-0, item 4): REFUSAL_REASON_ASSERTION_REFUSED.
+    assert_eq!(reason(&refused), Some(RefusalReason::AssertionRefused));
 
     // Nor does a sidecar given no keys vouch for anybody.
     let (keyless, _, _) = registered(&["custody"]).await;
@@ -1029,6 +1031,35 @@ async fn the_assertion_the_page_was_opened_with_vouches_for_its_commands_too() {
     assert_eq!(subjects.lock().unwrap().len(), 2);
 }
 
+/// Contract 31, row 74 (review-p31b-2 F6): the sidecar's own stamp names a
+/// person as one, before the bus fills an unset kind; a service account's
+/// claims stay a service account's, and the plugin as itself names nobody.
+#[test]
+fn the_sidecars_stamp_names_a_person_as_one_by_itself() {
+    let person = CallerClaims {
+        subject: "local|ada".into(),
+        ..CallerClaims::default()
+    };
+    assert_eq!(
+        crate::typed::stamp_of(&person, false).acting_for_kind,
+        meridian_pb::v1::SubjectKind::Person as i32
+    );
+    let service_account = CallerClaims {
+        subject: "SA-7".into(),
+        subject_kind: meridian_pb::v1::SubjectKind::ServiceAccount as i32,
+        owner_subject: "local|ada".into(),
+        ..CallerClaims::default()
+    };
+    assert_eq!(
+        crate::typed::stamp_of(&service_account, false).acting_for_kind,
+        meridian_pb::v1::SubjectKind::ServiceAccount as i32
+    );
+    assert_eq!(
+        crate::typed::stamp_of(&CallerClaims::default(), false).acting_for_kind,
+        meridian_pb::v1::SubjectKind::Unspecified as i32
+    );
+}
+
 #[tokio::test]
 async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_something() {
     let (sidecar, key, _) = for_people().await;
@@ -1037,6 +1068,11 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
         .serve("platform.street.command.record-statement", |envelope| {
             let meta = envelope.meta.clone().unwrap_or_default();
             assert_eq!(meta.acting_for_subject, "local|ada");
+            // Contract 31, row 74: the person it acts for, stamped as one.
+            assert_eq!(
+                meta.acting_for_kind,
+                meridian_pb::v1::SubjectKind::Person as i32
+            );
             Ok((
                 "meridian.v1.RecordHoldingsStatementReply".into(),
                 meridian_domain::v1::RecordHoldingsStatementReply {
@@ -1270,6 +1306,7 @@ async fn a_link_is_refused_without_a_deployment_admins_assertion() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
+    assert_eq!(reason(&refused), Some(RefusalReason::AssertionRefused));
     assert!(
         heard.lock().unwrap().is_empty(),
         "nothing reaches the conductor"

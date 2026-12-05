@@ -159,9 +159,11 @@ pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
 /// writer's recorded act, or whose answer says what a source declined or a
 /// dataset's liveness, which only the writer's commands set. The answer
 /// never depends on which member takes the read.
+/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const READ_FROM_WRITER: &str = "platform.lake.internal.read-from-writer";
 /// A write handed to the writer group owning its datasets (step 3d; the
 /// resilience spec's section 6.7): the public write, unchanged.
+/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// Whether `topic` is a lake write of datasets' rows, which a member hands
@@ -1939,8 +1941,10 @@ impl Lake {
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
             if source.instance_id != instance {
-                return Err(format!(
-                    "{at}.meta.source.instance is not the instance recording it"
+                return Err(meridian_bus::refusal_naming(
+                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                    &[format!("{at}.meta.source.instance_id")],
+                    format!("{at}.meta.source.instance_id is not the instance recording it"),
                 ));
             }
             if !(1..=128).contains(&meta.row_key.chars().count()) {
@@ -2345,6 +2349,10 @@ impl Lake {
                 datasets = ?said.datasets,
                 "a write is refused: its answer does not account for every row it sent"
             );
+            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+            // With no hand-off (one group, or nothing handed) the short count
+            // is the scale-out spec's 6.7, "an answer accounts for every row",
+            // not row 24's.
             return Err(crate::write_ahead::unaccounted(counted, keys.len() as u32));
         }
         if counted == 0 && !keys.is_empty() {
@@ -2511,6 +2519,7 @@ impl Lake {
             // Past the hold: OVERLOADED with a retry-after, as every
             // write whose rows are not all accounted for (ruled
             // 2026-11-15), so its plugin sends it again.
+            // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
             if taken < handed_rows {
                 return Err(meridian_bus::refusal_retrying(
                     meridian_pb::v1::RefusalReason::Overloaded as i32,
@@ -3084,6 +3093,9 @@ impl Lake {
                         datasets = ?said.datasets,
                         "a write of the stream is refused: its answer does not account for every row it sent"
                     );
+                    // INTERIM(v32): marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
+                    // A short count with no hand-off is the scale-out spec's
+                    // 6.7, "an answer accounts for every row", not row 24's.
                     return Err(crate::write_ahead::unaccounted(counted, write.sent.kept));
                 }
                 for (dataset, rows) in write.unkept {
@@ -6087,16 +6099,18 @@ impl Lake {
         // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
         // when v32 binds the sender at the broker by the request's subject.
         if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
-            return Err(refusal_with_status(
-                RefusalStatus::PermissionDenied,
-                &["instance".to_string()],
-                "instance: a take sent by another instance's credential is refused; a sidecar \
-                 takes its own instance's shards alone",
+            // The envelope's sender (M5 3.4 step 2), named as config's
+            // same check names it; the request's `instance` is the next.
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                &["publisher_instance_id".to_string()],
+                "publisher_instance_id: a take sent by another instance's credential is refused; \
+                 a sidecar takes its own instance's shards alone",
             ));
         }
         if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
-            return Err(refusal_with_status(
-                RefusalStatus::PermissionDenied,
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
                 &["instance".to_string()],
                 "instance: a sidecar takes its own instance's shards alone",
             ));

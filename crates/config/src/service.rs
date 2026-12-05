@@ -1298,8 +1298,8 @@ fn book_reading(envelope: &Envelope) -> bool {
 pub(crate) fn asking_plugin(envelope: &Envelope) -> Result<String, String> {
     let plugin = publisher(envelope);
     if !meridian_bus::inbox::asked_as(&plugin) {
-        return Err(meridian_bus::refusal_with_status(
-            meridian_bus::RefusalStatus::PermissionDenied,
+        return Err(meridian_bus::refusal_naming(
+            meridian_pb::v1::RefusalReason::SenderMismatch as i32,
             &["publisher_instance_id".to_string()],
             "publisher_instance_id: a sidecar asks for its own plugin's configuration alone, \
              with its own credential",
@@ -2555,8 +2555,8 @@ pub fn serve_with(
                 )
             })?;
             if publisher(envelope) != request.plugin_instance_id {
-                return Err(meridian_bus::refusal_with_status(
-                    meridian_bus::RefusalStatus::PermissionDenied,
+                return Err(meridian_bus::refusal_naming(
+                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
                     &["plugin_instance_id".to_string()],
                     format!(
                         "a plugin links only its own external accounts, and this names {}",

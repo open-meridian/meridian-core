@@ -250,6 +250,9 @@ pub struct Sent {
 /// sends it again -- a row is recorded once by its key, and a row some
 /// group did commit is found unchanged. Never a success: a row no group
 /// committed would be lost in silence.
+/// INTERIM(v32): removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
+/// A short count with no hand-off is the scale-out spec's 6.7, "an answer
+/// accounts for every row", not row 24's.
 pub fn unaccounted(counted: u32, sent: u32) -> String {
     meridian_bus::refusal_retrying(
         meridian_pb::v1::RefusalReason::Overloaded as i32,
@@ -1028,6 +1031,7 @@ async fn settle_one(
                     sent = wait.sent.kept,
                     "a write of the stream is refused: its answer does not account for every row it sent"
                 );
+                // INTERIM(v32): removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
                 return Err(unaccounted(counted, wait.sent.kept));
             }
             let again = lake.answer_again(payload, own, others, &wait.dataset)?;
@@ -1053,6 +1057,7 @@ async fn settle_one(
         })
         .map(|again| ("meridian.v1.RecordObservationsReply".to_string(), again))
     } else {
+        // INTERIM(v32): removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
         Err(meridian_bus::refusal_retrying(
             meridian_pb::v1::RefusalReason::Overloaded as i32,
             meridian_changes::moves::HELD_RETRY_SECONDS,

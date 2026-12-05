@@ -15,6 +15,7 @@ v32	crates/bus/src/inbox.rs	the credential that asked the request this thread an
 v32	crates/bus/src/inbox.rs	the credential whose inbox the request being answered
 v32	crates/bus/src/inbox.rs	whether the request this thread answers was asked by
 v32	crates/bus/src/nats.rs	who asked, by the inbox its answer goes
+v32	crates/bus/src/owners.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/bus/src/router.rs	[`crate::inbox::asked_by`]).
 v32	crates/bus/src/write_ahead.rs	
 v32	crates/bus/src/write_ahead.rs	
@@ -44,6 +45,11 @@ v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on 
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/lake/src/postgres/moves.rs	read before every read of a dataset over several
+v32	crates/lake/src/service.rs	marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	sent by the instance's own credential -- the owner
 v32	crates/lake/src/service.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/spread.rs	a stop-gap for a view of the owners read on a timer;
@@ -57,6 +63,9 @@ v32	crates/lake/src/write_ahead.rs
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	the ha write rate is bounded by maxBytes / maxAge, 447 KB/s at the defaults, until v32.2 takes the stream off the lake's write path.
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path, and the lake no
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path.
