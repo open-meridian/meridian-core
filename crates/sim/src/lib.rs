@@ -17,6 +17,9 @@
 //! - [`timeline`]: scenario 6, a database timeline change during a shard's
 //!   takeover: the epoch fence and the write-ahead replay.
 //!
+//! - [`seeding`]: what a seed decides, and the rule that keeps it so: a
+//!   every select in a model is biased, and no model uses tokio's `watch`.
+//!
 //! Every model runs a fast tier of 32 seeds with the unit tests, and a
 //! longer sweep (`SIM_SEEDS`, ignored by default) run by hand. Scenario 0 --
 //! the same seed is the same run -- is a test of each.
@@ -30,4 +33,5 @@ mod world;
 mod f2;
 mod groups;
 mod moves;
+mod seeding;
 mod timeline;
