@@ -51,7 +51,10 @@ pub struct Stamp {
 
     /// The kind of user `acting_for_subject` names (W4.9, contract v21): the
     /// claims' `subject_kind`, `SUBJECT_KIND_SERVICE_ACCOUNT` for a service
-    /// account, unspecified (0) for a person and for nobody.
+    /// account, `SUBJECT_KIND_PERSON` for a person, unspecified (0) for
+    /// nobody. Left unspecified beside a subject, the bus stamps the kind the
+    /// subject reads as on the message's meta (`kind_of`, contract 31,
+    /// row 74).
     pub acting_for_kind: i32,
 
     /// The person answerable for the service account a command was sent
@@ -107,8 +110,10 @@ pub struct Stamp {
     /// Contract v31's further fields of the envelope, carried as given onto
     /// the message's meta and never dropped: the caller's deadline, the
     /// shard generation and routed tokens, the publisher's sequence pair,
-    /// and the act and scope statements' bytes. Core stamps none of them
-    /// itself yet; a stamp that sets one sends it.
+    /// and the act and scope statements' bytes. A stamp that sets one sends
+    /// it. Of these core stamps only the deadline itself: a request's
+    /// `deadline_ns`, beside its sending, where its stamp gives none
+    /// (contract 31, row 1; `Bus::asked`).
     pub deadline_ns: i64,
     pub shard_generation: u32,
     pub routed_tokens: Vec<meridian_pb::v1::RoutedToken>,
