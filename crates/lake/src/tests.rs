@@ -27,6 +27,7 @@ mod hot;
 mod quality;
 mod read_from_writer;
 mod reader;
+mod row_24;
 mod shards;
 mod switches;
 mod write_ahead;

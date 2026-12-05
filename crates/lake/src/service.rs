@@ -2349,6 +2349,10 @@ impl Lake {
                 datasets = ?said.datasets,
                 "a write is refused: its answer does not account for every row it sent"
             );
+            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+            // With no hand-off (one group, or nothing handed) the short count
+            // is the scale-out spec's 6.7, "an answer accounts for every row",
+            // not row 24's.
             return Err(crate::write_ahead::unaccounted(counted, keys.len() as u32));
         }
         if counted == 0 && !keys.is_empty() {
@@ -3089,6 +3093,9 @@ impl Lake {
                         datasets = ?said.datasets,
                         "a write of the stream is refused: its answer does not account for every row it sent"
                     );
+                    // INTERIM(v32): marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
+                    // A short count with no hand-off is the scale-out spec's
+                    // 6.7, "an answer accounts for every row", not row 24's.
                     return Err(crate::write_ahead::unaccounted(counted, write.sent.kept));
                 }
                 for (dataset, rows) in write.unkept {
