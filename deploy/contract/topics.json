@@ -458,8 +458,8 @@
       "interim": null,
       "kind": "command",
       "message": [
-        "MovePartitionRequest",
-        "MovePartitionReply"
+        "MoveBookPartitionRequest",
+        "MoveBookPartitionReply"
       ],
       "publisher": [
         "dashboard"
@@ -1631,8 +1631,8 @@
       "interim": null,
       "kind": "command",
       "message": [
-        "FirstRunConfiguration",
-        "FirstRunApplied"
+        "ApplyFirstRunConfigurationRequest",
+        "ApplyFirstRunConfigurationReply"
       ],
       "publisher": [
         "dashboard"
@@ -2341,7 +2341,7 @@
       "interim": null,
       "kind": "command",
       "message": [
-        "SetReportsUsageRequest",
+        "SetReportsInstrumentUsageRequest",
         "ReportsUsageSetting"
       ],
       "publisher": [
@@ -2481,8 +2481,8 @@
       "interim": null,
       "kind": "command",
       "message": [
-        "WithdrawPermissionRequest",
-        "WithdrawPermissionReply"
+        "RevokePermissionRequest",
+        "RevokePermissionReply"
       ],
       "publisher": [
         "dashboard"
@@ -2534,6 +2534,25 @@
         "launcher"
       ],
       "topic": "platform.config.event.entitlements-changed"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "message": [
+        "OwnerMapChangedEvent"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "sidecar"
+      ],
+      "topic": "platform.config.event.owner-map-changed"
     },
     {
       "also_granted": null,
@@ -2654,7 +2673,7 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "AccessRecordsRequest",
+        "ReadAccessRecordsRequest",
         "AccessRecords"
       ],
       "publisher": [
@@ -2690,8 +2709,8 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "FirstRunCheckRequest",
-        "FirstRunCheckReply"
+        "CheckFirstRunAnswerRequest",
+        "CheckFirstRunAnswerReply"
       ],
       "publisher": [
         "dashboard"
@@ -2710,7 +2729,7 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "EnrolmentStateRequest",
+        "ReadEnrolmentStateRequest",
         "EnrolmentState"
       ],
       "publisher": [
@@ -2730,27 +2749,7 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "ReadFiledTicketsRequest",
-        "ReadFiledTicketsReply"
-      ],
-      "publisher": [
-        "sidecar"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "dashboard",
-      "subject_form": "request",
-      "subscriber": [
-        "dashboard"
-      ],
-      "topic": "platform.config.query.filed-tickets"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "FirstRunSealingKeyRequest",
+        "ReadFirstRunSealingKeyRequest",
         "FirstRunSealingKey"
       ],
       "publisher": [
@@ -2810,6 +2809,26 @@
       "interim": null,
       "kind": "query",
       "message": [
+        "ListFiledTicketsRequest",
+        "ListFiledTicketsReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "dashboard",
+      "subject_form": "request",
+      "subscriber": [
+        "dashboard"
+      ],
+      "topic": "platform.config.query.list-filed-tickets"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
         "ListPluginUsageReportsRequest",
         "ListPluginUsageReportsReply"
       ],
@@ -2850,8 +2869,8 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "ListUsageReportsRequest",
-        "ListUsageReportsReply"
+        "ListInstrumentUsageReportsRequest",
+        "ListInstrumentUsageReportsReply"
       ],
       "publisher": [
         "dashboard"
@@ -2870,8 +2889,8 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "ReadMovesRequest",
-        "ReadMovesReply"
+        "ListMovesRequest",
+        "ListMovesReply"
       ],
       "publisher": [
         "dashboard"
@@ -2890,27 +2909,7 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "PluginAccessRequest",
-        "PluginAccessReply"
-      ],
-      "publisher": [
-        "sidecar"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.plugin-access"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "PluginCatalogueRequest",
+        "ReadPluginCatalogueRequest",
         "PluginCatalogue"
       ],
       "publisher": [
@@ -2932,7 +2931,7 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "PluginConfigurationRequest",
+        "ReadPluginConfigurationRequest",
         "PluginConfiguration"
       ],
       "publisher": [
@@ -3034,6 +3033,26 @@
       "interim": null,
       "kind": "query",
       "message": [
+        "ReadOwnerMapRequest",
+        "ReadOwnerMapReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-owner-map"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
         "ReadPackRequest",
         "PackStatus"
       ],
@@ -3047,6 +3066,26 @@
         "conductor"
       ],
       "topic": "platform.config.query.read-pack"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadPluginAccessRequest",
+        "ReadPluginAccessReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-plugin-access"
     },
     {
       "also_granted": null,
@@ -3441,8 +3480,8 @@
       "interim": null,
       "kind": "command",
       "message": [
-        "MovePartitionRequest",
-        "MovePartitionReply"
+        "MoveLakePartitionRequest",
+        "MoveLakePartitionReply"
       ],
       "publisher": [
         "dashboard"

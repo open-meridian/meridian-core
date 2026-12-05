@@ -518,6 +518,15 @@
       ]
     },
     {
+      "name": "ListFiledTickets",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.config.query.list-filed-tickets"
+    },
+    {
       "name": "ListFilings",
       "owner_form": "r<n>",
       "routing_key": "partition:control",
@@ -1063,15 +1072,6 @@
       "topic": "platform.config.query.enrolment"
     },
     {
-      "name": "ReadFiledTickets",
-      "owner_form": "any",
-      "routing_key": "none",
-      "sender": [
-        "sidecar"
-      ],
-      "topic": "platform.config.query.filed-tickets"
-    },
-    {
       "name": "ReadFirstRunSealingKey",
       "owner_form": "any",
       "routing_key": "none",
@@ -1144,6 +1144,15 @@
       ]
     },
     {
+      "name": "ReadOwnerMap",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "sidecar"
+      ],
+      "topic": "platform.config.query.read-owner-map"
+    },
+    {
       "name": "ReadPack",
       "owner_form": "any",
       "routing_key": "none",
@@ -1159,7 +1168,7 @@
       "sender": [
         "sidecar"
       ],
-      "topic": "platform.config.query.plugin-access"
+      "topic": "platform.config.query.read-plugin-access"
     },
     {
       "name": "ReadPluginCatalogue",

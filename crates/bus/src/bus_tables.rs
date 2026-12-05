@@ -25,7 +25,7 @@ pub struct Request {
 }
 
 /// Every request, by name.
-pub static REQUESTS: [Request; 235] = [
+pub static REQUESTS: [Request; 236] = [
     Request {
         name: "AcceptExecution",
         topic: "platform.book.command.accept-execution",
@@ -497,6 +497,14 @@ pub static REQUESTS: [Request; 235] = [
         routing_key: "partition:control",
         owner_form: "r<n>",
         sender: &["analytics", "bor", "dashboard", "instance"],
+    },
+    Request {
+        name: "ListFiledTickets",
+        topic: "platform.config.query.list-filed-tickets",
+        queue_group: Some("dashboard"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["sidecar"],
     },
     Request {
         name: "ListFilings",
@@ -987,14 +995,6 @@ pub static REQUESTS: [Request; 235] = [
         sender: &["dashboard"],
     },
     Request {
-        name: "ReadFiledTickets",
-        topic: "platform.config.query.filed-tickets",
-        queue_group: Some("dashboard"),
-        routing_key: "none",
-        owner_form: "any",
-        sender: &["sidecar"],
-    },
-    Request {
         name: "ReadFirstRunSealingKey",
         topic: "platform.config.query.first-run-sealing-key",
         queue_group: Some("first-run"),
@@ -1059,6 +1059,14 @@ pub static REQUESTS: [Request; 235] = [
         sender: &["analytics", "instance"],
     },
     Request {
+        name: "ReadOwnerMap",
+        topic: "platform.config.query.read-owner-map",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["sidecar"],
+    },
+    Request {
         name: "ReadPack",
         topic: "platform.config.query.read-pack",
         queue_group: Some("conductor"),
@@ -1068,7 +1076,7 @@ pub static REQUESTS: [Request; 235] = [
     },
     Request {
         name: "ReadPluginAccess",
-        topic: "platform.config.query.plugin-access",
+        topic: "platform.config.query.read-plugin-access",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1919,13 +1927,18 @@ pub struct Stamped {
 /// Every stamped field, by message and field.
 pub static STAMPED: [Stamped; 26] = [
     Stamped {
+        message: "meridian.v1.AnswerPriceBatchRequest",
+        field: "pricing_instance_id",
+        from: "instance",
+    },
+    Stamped {
         message: "meridian.v1.CreatePlacementRequest",
         field: "ems_instance_id",
         from: "instance",
     },
     Stamped {
         message: "meridian.v1.DatasetLiveness",
-        field: "instance",
+        field: "instance_id",
         from: "instance",
     },
     Stamped {
@@ -1974,13 +1987,8 @@ pub static STAMPED: [Stamped; 26] = [
         from: "empty",
     },
     Stamped {
-        message: "meridian.v1.PriceBatchReply",
-        field: "pricing_instance_id",
-        from: "instance",
-    },
-    Stamped {
         message: "meridian.v1.QualityAssessment",
-        field: "assessed_by_instance",
+        field: "assessed_by_instance_id",
         from: "instance",
     },
     Stamped {
@@ -2030,7 +2038,7 @@ pub static STAMPED: [Stamped; 26] = [
     },
     Stamped {
         message: "meridian.v1.Source",
-        field: "instance",
+        field: "instance_id",
         from: "instance",
     },
     Stamped {

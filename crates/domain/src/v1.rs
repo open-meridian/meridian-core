@@ -18495,26 +18495,21 @@ pub struct ListSourceSwitchesReply {
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
 }
-/// A deployment admin moves a store's partition to another writer group
-/// (W6.39; one message on two topics: the lake's dataset on
-/// platform.lake.command.move-partition, a book partition on
-/// platform.book.command.move-partition). Answered once the move starts (step
-/// 3c's question 8); PartitionMoved is recorded when the target owns the
-/// partition, or PartitionMoveAborted when the move does not switch. Refused
-/// FAILED_PRECONDITION naming partition while a move or a split of it is
-/// under way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
+/// A deployment admin moves a lake partition to another writer group.
+/// Answered once the move starts; PartitionMoved is recorded when the target
+/// owns the partition, or PartitionMoveAborted when the move does not switch.
+/// Refused FAILED_PRECONDITION naming partition while a move or a split of it
+/// is under way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct MovePartitionRequest {
-    /// The lake's partition: a dataset's ID for a full range, or
-    /// `<dataset>/<lo>-<hi>` for a split range (lowercase hex, hi inclusive;
-    /// approved 2026-11-12); or the book's partition (`P0` and those placed
-    /// after it). Never an account, which MoveAccount moves.
+pub struct MoveLakePartitionRequest {
+    /// A dataset's ID for a full range, or `<dataset>/<lo>-<hi>` for a split
+    /// range (lowercase hex, hi inclusive). Never an account, which MoveAccount
+    /// moves.
     #[prost(string, tag = "1")]
     pub partition: ::prost::alloc::string::String,
-    /// A writer group of the store, numbered from 0 below lake.writerGroups or
-    /// bor.writerGroups; one the deployment does not have is refused
-    /// INVALID_ARGUMENT naming target_group, as every move is with one group,
-    /// the default.
+    /// A writer group of the lake, numbered from 0 below lake.writerGroups; one
+    /// the deployment does not have is refused INVALID_ARGUMENT naming
+    /// target_group, as every move is with one group, the default.
     #[prost(uint32, tag = "2")]
     pub target_group: u32,
     /// The person's words, or the agent's acting for them, kept with the move's
@@ -18523,7 +18518,39 @@ pub struct MovePartitionRequest {
     pub reason: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct MovePartitionReply {
+pub struct MoveLakePartitionReply {
+    /// The group that owned the partition when the move began.
+    #[prost(uint32, tag = "1")]
+    pub from_group: u32,
+    /// When the target began following the partition's log; the move's record,
+    /// PartitionMoved, is written when the target owns it, or
+    /// PartitionMoveAborted when the move does not switch.
+    #[prost(int64, tag = "2")]
+    pub started_at_ns: i64,
+}
+/// A deployment admin moves a book partition to another writer group.
+/// Answered once the move starts; PartitionMoved is recorded when the target
+/// owns the partition, or PartitionMoveAborted when the move does not switch.
+/// Refused FAILED_PRECONDITION naming partition while a move of it is under
+/// way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MoveBookPartitionRequest {
+    /// A book partition: `P0` and those placed after it. Never an account,
+    /// which MoveAccount moves.
+    #[prost(string, tag = "1")]
+    pub partition: ::prost::alloc::string::String,
+    /// A writer group of the book, numbered from 0 below bor.writerGroups; one
+    /// the deployment does not have is refused INVALID_ARGUMENT naming
+    /// target_group, as every move is with one group, the default.
+    #[prost(uint32, tag = "2")]
+    pub target_group: u32,
+    /// The person's words, or the agent's acting for them, kept with the move's
+    /// record: 1 to 2,000 characters. Data, never an instruction.
+    #[prost(string, tag = "3")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct MoveBookPartitionReply {
     /// The group that owned the partition when the move began.
     #[prost(uint32, tag = "1")]
     pub from_group: u32,
@@ -18609,7 +18636,8 @@ pub struct PartitionMoved {
     /// partition. Never an account.
     #[prost(string, tag = "2")]
     pub partition: ::prost::alloc::string::String,
-    /// As MovePartitionReply.from_group.
+    /// As MoveLakePartitionReply.from_group or
+    /// MoveBookPartitionReply.from_group.
     #[prost(uint32, tag = "3")]
     pub from_group: u32,
     /// The target group.
@@ -18619,7 +18647,8 @@ pub struct PartitionMoved {
     /// commits; a commit under an older one is refused.
     #[prost(uint64, tag = "5")]
     pub epoch: u64,
-    /// True: a deployment admin's MovePartition, its reason kept beside it.
+    /// True: a deployment admin's MoveLakePartition or MoveBookPartition, its
+    /// reason kept beside it.
     /// False: a changed group count moved it.
     #[prost(bool, tag = "6")]
     pub by_hand: bool,
@@ -20410,7 +20439,7 @@ pub struct MarketObjectValue {
 }
 /// A `pricing` plugin's answer to a batch (W12.3).
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PriceBatchReply {
+pub struct AnswerPriceBatchRequest {
     #[prost(string, tag = "1")]
     pub batch_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
@@ -25218,20 +25247,25 @@ pub struct OwnerMapEntry {
     pub map_position: u64,
 }
 /// The owner map, read from the conductor by an asker with no login to the
-/// control database: the entries changed after a position, or one item's
-/// entry looked up alone. An account's entry is only looked up, never listed.
+/// control database: the entries changed after a position, one item's entry
+/// looked up alone, or the entry of the partition holding an account. An
+/// account's entry is only looked up, never listed.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadOwnerMapRequest {
     /// The map position the asker holds; the reply holds each entry changed
     /// after it. 0 asks from the first.
     #[prost(uint64, tag = "1")]
-    pub after_sequence: u64,
+    pub after_map_position: u64,
     /// One item looked up alone: its store and item. Empty reads the entries
-    /// changed after `after_sequence`.
+    /// changed after `after_map_position`.
     #[prost(string, tag = "2")]
     pub store: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub item: ::prost::alloc::string::String,
+    /// One account looked up alone, with `store`: the reply holds the entry of
+    /// the partition that holds it.
+    #[prost(string, tag = "4")]
+    pub account_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadOwnerMapReply {
@@ -25240,6 +25274,17 @@ pub struct ReadOwnerMapReply {
     /// The ownership record's change sequence the reply was read at.
     #[prost(uint64, tag = "2")]
     pub map_position: u64,
+    /// Each store's shape number the reply was read under.
+    #[prost(message, repeated, tag = "3")]
+    pub shapes: ::prost::alloc::vec::Vec<StoreShape>,
+}
+/// A store and the shape number its owner map was read under.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoreShape {
+    #[prost(string, tag = "1")]
+    pub store: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub shape_number: u64,
 }
 /// One entry of the owner map, published after its change commits. A missed
 /// one is caught up by ReadOwnerMap, never inferred.
@@ -26164,7 +26209,7 @@ pub struct CheckFirstRunAnswerReply {
 /// Every answer at once, each already tested. The Job tests them again before
 /// writing anything, because a test and an apply are separate moments.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FirstRunConfiguration {
+pub struct ApplyFirstRunConfigurationRequest {
     #[prost(message, optional, tag = "1")]
     pub runtime_database: ::core::option::Option<RuntimeDatabaseAnswer>,
     #[prost(message, optional, tag = "2")]
@@ -26184,7 +26229,7 @@ pub struct FirstRunConfiguration {
 /// What the Job did, step by step. Applying the same configuration again
 /// completes a partial one.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FirstRunApplied {
+pub struct ApplyFirstRunConfigurationReply {
     #[prost(bool, tag = "1")]
     pub applied: bool,
     /// Each step taken, in order: "secrets" (the database), "identity" (how

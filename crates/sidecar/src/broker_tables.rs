@@ -17,7 +17,7 @@ pub struct Topic {
 }
 
 /// Every row but an internal one, by topic.
-pub static TOPICS: [Topic; 293] = [
+pub static TOPICS: [Topic; 295] = [
     Topic {
         topic: "platform.analytics.command.answer-price-batch",
         kind: "command",
@@ -811,6 +811,12 @@ pub static TOPICS: [Topic; 293] = [
         subscriber: &["lake", "launcher", "sidecar"],
     },
     Topic {
+        topic: "platform.config.event.owner-map-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["sidecar"],
+    },
+    Topic {
         topic: "platform.config.event.person-signed-in",
         kind: "event",
         publisher: &["dashboard"],
@@ -859,12 +865,6 @@ pub static TOPICS: [Topic; 293] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.filed-tickets",
-        kind: "query",
-        publisher: &["sidecar"],
-        subscriber: &["dashboard"],
-    },
-    Topic {
         topic: "platform.config.query.first-run-sealing-key",
         kind: "query",
         publisher: &["dashboard"],
@@ -881,6 +881,12 @@ pub static TOPICS: [Topic; 293] = [
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-filed-tickets",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["dashboard"],
     },
     Topic {
         topic: "platform.config.query.list-plugin-usage-reports",
@@ -904,12 +910,6 @@ pub static TOPICS: [Topic; 293] = [
         topic: "platform.config.query.moves",
         kind: "query",
         publisher: &["dashboard"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.plugin-access",
-        kind: "query",
-        publisher: &["sidecar"],
         subscriber: &["conductor"],
     },
     Topic {
@@ -949,9 +949,21 @@ pub static TOPICS: [Topic; 293] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.query.read-owner-map",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["conductor"],
+    },
+    Topic {
         topic: "platform.config.query.read-pack",
         kind: "query",
         publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-plugin-access",
+        kind: "query",
+        publisher: &["sidecar"],
         subscriber: &["conductor"],
     },
     Topic {

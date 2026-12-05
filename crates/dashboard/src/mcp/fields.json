@@ -413,7 +413,8 @@
     "meridian.v1.AsReported": "shared",
     "meridian.v1.RawRecordRef": "shared",
     "meridian.v1.Provenance": "shared",
-    "meridian.v1.Backfill": "shared"
+    "meridian.v1.Backfill": "shared",
+    "meridian.v1.TradingInstructionTarget": "bor"
   },
   "identifiers": {
     "instrument": "meridian.v1.InstrumentRecord",
@@ -423,8 +424,8 @@
   "operations": {
     "AcceptExecution": "meridian.v1.AcceptExecutionRequest",
     "AcknowledgeAlert": "meridian.v1.AcknowledgeAlertRequest",
-    "AcknowledgeFlag": "meridian.v1.AcknowledgeFlagRequest",
-    "AnswerPriceBatch": "meridian.v1.PriceBatchReply",
+    "AcknowledgeFlag": "meridian.v1.AcknowledgeOrderConditionRequest",
+    "AnswerPriceBatch": "meridian.v1.AnswerPriceBatchRequest",
     "BookOrder": "meridian.v1.BookOrderRequest",
     "CloseBreaksAsCleared": "meridian.v1.CloseBreaksAsClearedRequest",
     "ComputeDate": "meridian.v1.ComputeDateRequest",
@@ -484,12 +485,12 @@
     "QueryLake": "meridian.v1.QueryLakeRequest",
     "RaiseAlert": "meridian.v1.RaiseAlertRequest",
     "ReResolveActivity": "meridian.v1.ReResolveActivityRequest",
-    "ReadAccountsForLinking": "meridian.v1.AccountsRequest",
+    "ReadAccountsForLinking": "meridian.v1.ListAccountsRequest",
     "ReadAgentOrdersDemoOnly": "meridian.v1.ReadAgentOrdersDemoOnlyRequest",
     "ReadCalendar": "meridian.v1.ReadCalendarRequest",
     "ReadJobAnswer": "meridian.v1.ReadJobAnswerRequest",
     "ReadLocalRecordOrders": "meridian.v1.ReadLocalRecordOrdersRequest",
-    "ReadOrderHistory": "meridian.v1.OrderHistoryRequest",
+    "ReadOrderHistory": "meridian.v1.ReadOrderHistoryRequest",
     "ReadStaleReferenceActionsPermitted": "meridian.v1.ReadStaleReferenceActionsPermittedRequest",
     "ReadTemplate": "meridian.v1.ReadTemplateRequest",
     "ReadVenueCatalogue": "meridian.v1.ReadVenueCatalogueRequest",
@@ -557,11 +558,11 @@
     "SidecarHeartbeat": "meridian.v1.HeartbeatRequest",
     "SidecarIssueAgentToken": "meridian.v1.IssueAgentTokenRequest",
     "SidecarLeave": "meridian.v1.LeaveRequest",
+    "SidecarListFiledTickets": "meridian.v1.ListFiledTicketsRequest",
     "SidecarListKeptState": "meridian.v1.ListKeptStateRequest",
     "SidecarNow": "meridian.v1.NowRequest",
-    "SidecarPluginAccess": "meridian.v1.PluginAccessRequest",
-    "SidecarReadFiledTickets": "meridian.v1.ReadFiledTicketsRequest",
     "SidecarReadKeptState": "meridian.v1.ReadKeptStateRequest",
+    "SidecarReadPluginAccess": "meridian.v1.ReadPluginAccessRequest",
     "SidecarReadPreparedCall": "meridian.v1.ReadPreparedCallRequest",
     "SidecarRecordMove": "meridian.v1.RecordMoveRequest",
     "SidecarRegister": "meridian.v1.RegisterRequest",
@@ -1713,7 +1714,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.InputPrice.source_ns",
+      "name": "meridian.v1.InputPrice.source_time_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
@@ -2321,7 +2322,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.batch_id",
+      "name": "meridian.v1.AnswerPriceBatchRequest.batch_id",
       "type": "identifier message",
       "empty": "never empty",
       "intent": "names the batch answered",
@@ -2334,7 +2335,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.values",
+      "name": "meridian.v1.AnswerPriceBatchRequest.values",
       "type": "repeated message PricedUnit",
       "empty": "never empty",
       "intent": "carries a value per unit for each instrument and scenario",
@@ -2347,7 +2348,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.sensitivities",
+      "name": "meridian.v1.AnswerPriceBatchRequest.sensitivities",
       "type": "repeated message Sensitivity",
       "empty": "empty in v26",
       "intent": "carries the sensitivities a model declares (the first release, §3 rule 4)",
@@ -2360,7 +2361,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.pricing_instance_id",
+      "name": "meridian.v1.AnswerPriceBatchRequest.pricing_instance_id",
       "type": "identifier instance",
       "empty": "never empty: the sidecar stamps it",
       "intent": "names the answering instance",
@@ -7780,7 +7781,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListPositionsReply.as_of",
+      "name": "meridian.v1.ListPositionsReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -7910,7 +7911,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListBreaksReply.as_of",
+      "name": "meridian.v1.ListBreaksReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -8061,7 +8062,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListAccountFiguresReply.as_of",
+      "name": "meridian.v1.ListAccountFiguresReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -8420,7 +8421,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListAccountAttributesReply.as_of",
+      "name": "meridian.v1.ListAccountAttributesReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -17383,7 +17384,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.order_id",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.order_id",
       "type": "text",
       "empty": "never empty",
       "intent": "names the order the command is on",
@@ -17396,7 +17397,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.condition",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.condition",
       "type": "enum OrderCondition",
       "allowed": [
         {
@@ -17451,7 +17452,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.reason",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.reason",
       "type": "text",
       "empty": "empty where none is given",
       "intent": "says why",
@@ -17464,7 +17465,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.idempotency_key",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.idempotency_key",
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
@@ -18454,7 +18455,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListOrdersReply.as_of",
+      "name": "meridian.v1.ListOrdersReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered",
@@ -18519,7 +18520,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.account_id",
+      "name": "meridian.v1.ReadOrderHistoryRequest.account_id",
       "type": "identifier account",
       "empty": "never empty",
       "intent": "names the order's account",
@@ -18532,7 +18533,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.order_id",
+      "name": "meridian.v1.ReadOrderHistoryRequest.order_id",
       "type": "text",
       "empty": "never empty",
       "intent": "names the order whose history is read",
@@ -18545,7 +18546,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.page_size",
+      "name": "meridian.v1.ReadOrderHistoryRequest.page_size",
       "type": "integer",
       "bounds": {
         "range": {
@@ -18566,7 +18567,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.cursor",
+      "name": "meridian.v1.ReadOrderHistoryRequest.cursor",
       "type": "text",
       "empty": "empty is the first page",
       "intent": "continues a read where its last page ended",
@@ -18579,7 +18580,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryReply.entries",
+      "name": "meridian.v1.ReadOrderHistoryReply.entries",
       "type": "repeated message EntryMeta",
       "empty": "never empty for an order the book holds",
       "intent": "answers the order's journal from its first entry",
@@ -18592,7 +18593,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryReply.next_cursor",
+      "name": "meridian.v1.ReadOrderHistoryReply.next_cursor",
       "type": "text",
       "empty": "empty when nothing follows",
       "intent": "says where the next page starts",
@@ -18679,7 +18680,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListTradingInstructionsReply.as_of",
+      "name": "meridian.v1.ListTradingInstructionsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered",
@@ -18778,7 +18779,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListLocatesReply.as_of",
+      "name": "meridian.v1.ListLocatesReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered",
@@ -20644,7 +20645,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListBookingsReply.as_of",
+      "name": "meridian.v1.ListBookingsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered (approved 2026-10-14)",
@@ -20704,7 +20705,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListAlertsReply.as_of",
+      "name": "meridian.v1.ListAlertsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered (approved 2026-10-14)",
@@ -21827,7 +21828,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListLifecycleEventsReply.as_of",
+      "name": "meridian.v1.ListLifecycleEventsReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -24725,7 +24726,7 @@
       "store": "conductor"
     },
     {
-      "name": "meridian.v1.SetDatasetEntitlementRequest.instance",
+      "name": "meridian.v1.SetDatasetEntitlementRequest.instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the plugin instance entitled",
@@ -28907,7 +28908,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.InstrumentRecord.record_time_ns",
+      "name": "meridian.v1.InstrumentRecord.recorded_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -30570,7 +30571,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.VenueRecord.record_time_ns",
+      "name": "meridian.v1.VenueRecord.recorded_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -33082,7 +33083,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.EventGroup.record_time_ns",
+      "name": "meridian.v1.EventGroup.recorded_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
@@ -37629,7 +37630,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.Source.instance",
+      "name": "meridian.v1.Source.instance_id",
       "type": "identifier instance",
       "empty": "empty from a plugin: the sidecar stamps it",
       "intent": "names the plugin instance that recorded a row",
@@ -37794,7 +37795,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.DatasetRef.instance",
+      "name": "meridian.v1.DatasetRef.instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the instance serving a dataset",
@@ -40584,7 +40585,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.DatasetEntitlement.instance",
+      "name": "meridian.v1.DatasetEntitlement.instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the plugin instance entitled",
@@ -42214,7 +42215,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.DatasetLiveness.instance",
+      "name": "meridian.v1.DatasetLiveness.instance_id",
       "type": "identifier instance",
       "empty": "empty from a plugin: the sidecar stamps it",
       "intent": "names the instance that recorded a sign of life",
@@ -47008,7 +47009,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.QualityAssessment.assessed_by_instance",
+      "name": "meridian.v1.QualityAssessment.assessed_by_instance_id",
       "type": "identifier instance",
       "empty": "never empty on a record; a plugin leaves it empty",
       "intent": "names the instance that assessed",
@@ -48061,12 +48062,12 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionRequest.partition",
+      "name": "meridian.v1.MoveLakePartitionRequest.partition",
       "type": "text",
       "empty": "never empty",
-      "intent": "names the partition a deployment admin moves (W6.39; the act approved by 1057)",
-      "meaning": "the lake's partition: a dataset's ID for a full range, or <dataset>/<lo>-<hi> for a split range (lowercase hex, hi inclusive); or the book's partition (P0 and those placed after it); refused FAILED_PRECONDITION naming it while a move or a split of it is under way",
-      "not_meaning": "an account, which MoveAccount moves",
+      "intent": "names the lake partition a deployment admin moves",
+      "meaning": "a dataset's ID for a full range, or <dataset>/<lo>-<hi> for a split range (lowercase hex, hi inclusive); refused FAILED_PRECONDITION naming it while a move or a split of it is under way",
+      "not_meaning": "an account, which MoveAccount moves, or a book partition",
       "filled": "entered",
       "filled_by": "dashboard",
       "since": "v30",
@@ -48074,12 +48075,12 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionRequest.target_group",
+      "name": "meridian.v1.MoveLakePartitionRequest.target_group",
       "type": "integer",
       "unit": "writer groups, numbered from 0",
       "empty": "never empty in a move",
-      "intent": "names the writer group a partition moves to (W6.39; approved 2026-11-09)",
-      "meaning": "a writer group of the store, from 0 below lake.writerGroups or bor.writerGroups; one the deployment does not have is refused INVALID_ARGUMENT naming target_group, as every move is with one group, the default",
+      "intent": "names the writer group the partition moves to",
+      "meaning": "a writer group of the lake, from 0 below lake.writerGroups; one the deployment does not have is refused INVALID_ARGUMENT naming target_group, as every move is with one group, the default",
       "not_meaning": "a member or a pod: a group's writer is whoever holds its lease",
       "filled": "entered",
       "filled_by": "dashboard",
@@ -48088,7 +48089,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionRequest.reason",
+      "name": "meridian.v1.MoveLakePartitionRequest.reason",
       "type": "text",
       "bounds": {
         "length": [
@@ -48097,8 +48098,8 @@
         ]
       },
       "empty": "never empty: refused REFUSAL_REASON_REASON_REQUIRED without one",
-      "intent": "says why a partition is moved (W6.39; approved 2026-11-09)",
-      "meaning": "the person's words, or the agent's acting for them, kept with the move's record (decisions/031's why); at most 2,000 characters",
+      "intent": "says why the partition is moved",
+      "meaning": "the person's words, or the agent's acting for them, kept with the move's record; at most 2,000 characters",
       "not_meaning": "an instruction to anyone who reads it: it is data",
       "filled": "entered",
       "filled_by": "dashboard",
@@ -48107,11 +48108,11 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionReply.from_group",
+      "name": "meridian.v1.MoveLakePartitionReply.from_group",
       "type": "integer",
       "unit": "writer groups, numbered from 0",
       "empty": "never empty",
-      "intent": "names the writer group the partition leaves (W6.39; approved 2026-11-09)",
+      "intent": "names the writer group the partition leaves",
       "meaning": "the group that owned it when the move began",
       "not_meaning": "a member",
       "filled": "decided",
@@ -48121,15 +48122,89 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionReply.started_at_ns",
+      "name": "meridian.v1.MoveLakePartitionReply.started_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
-      "intent": "states when the move began (W6.39; approved 2026-11-09)",
+      "intent": "states when the move began",
       "meaning": "when the target began following the partition's log; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
       "not_meaning": "when it ends",
       "filled": "decided",
       "filled_by": "lake",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionRequest.partition",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the book partition a deployment admin moves",
+      "meaning": "a book partition: P0 and those placed after it; refused FAILED_PRECONDITION naming it while a move of it is under way",
+      "not_meaning": "an account, which MoveAccount moves, or a lake partition",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionRequest.target_group",
+      "type": "integer",
+      "unit": "writer groups, numbered from 0",
+      "empty": "never empty in a move",
+      "intent": "names the writer group the partition moves to",
+      "meaning": "a writer group of the book, from 0 below bor.writerGroups; one the deployment does not have is refused INVALID_ARGUMENT naming target_group, as every move is with one group, the default",
+      "not_meaning": "a member or a pod: a group's writer is whoever holds its lease",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionRequest.reason",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          2000
+        ]
+      },
+      "empty": "never empty: refused REFUSAL_REASON_REASON_REQUIRED without one",
+      "intent": "says why the partition is moved",
+      "meaning": "the person's words, or the agent's acting for them, kept with the move's record; at most 2,000 characters",
+      "not_meaning": "an instruction to anyone who reads it: it is data",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionReply.from_group",
+      "type": "integer",
+      "unit": "writer groups, numbered from 0",
+      "empty": "never empty",
+      "intent": "names the writer group the partition leaves",
+      "meaning": "the group that owned it when the move began",
+      "not_meaning": "a member",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionReply.started_at_ns",
+      "type": "moment",
+      "unit": "nanoseconds since the epoch",
+      "empty": "never zero",
+      "intent": "states when the move began",
+      "meaning": "when the target began following the partition's log; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
+      "not_meaning": "when it ends",
+      "filled": "decided",
+      "filled_by": "bor",
       "since": "v30",
       "stability": "preview",
       "store": "lake"
@@ -48211,7 +48286,7 @@
       "unit": "writer groups, numbered from 0",
       "empty": "never empty",
       "intent": "names the writer group the partition left (W6.39; approved 2026-11-09)",
-      "meaning": "as MovePartitionReply.from_group",
+      "meaning": "as MoveLakePartitionReply.from_group or MoveBookPartitionReply.from_group",
       "not_meaning": "a member",
       "filled": "decided",
       "filled_by": "lake",
@@ -48252,7 +48327,7 @@
       "type": "boolean",
       "empty": "false: a changed group count moved it",
       "intent": "says whether a person moved the partition (W6.39; approved 2026-11-09)",
-      "meaning": "true: a deployment admin's MovePartition, its reason kept beside it",
+      "meaning": "true: a deployment admin's MoveLakePartition or MoveBookPartition, its reason kept beside it",
       "not_meaning": "an agent's act: one acting for a person is the person's",
       "filled": "decided",
       "filled_by": "lake",
@@ -52523,7 +52598,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginAccessReply.user_groups",
+      "name": "meridian.v1.ReadPluginAccessReply.user_groups",
       "type": "repeated message UserGroupAccess",
       "empty": "empty when no group may use the plugin",
       "intent": "lists who may use the plugin, group by group",
@@ -52536,7 +52611,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginAccessReply.people",
+      "name": "meridian.v1.ReadPluginAccessReply.people",
       "type": "repeated message PersonAccess",
       "empty": "empty before anybody has signed in",
       "intent": "lists the people who may use the plugin, for shaping an interface",
@@ -53041,7 +53116,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.TicketSubject.instance",
+      "name": "meridian.v1.TicketSubject.instance_id",
       "type": "identifier instance",
       "empty": "empty unless the kind is plugin",
       "intent": "names the plugin instance the ticket concerns",
@@ -53192,7 +53267,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsRequest.ticket_ids",
+      "name": "meridian.v1.ListFiledTicketsRequest.ticket_ids",
       "type": "repeated text",
       "empty": "empty when reading by key or by cursor",
       "intent": "names the tickets to read",
@@ -53205,7 +53280,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsRequest.idempotency_keys",
+      "name": "meridian.v1.ListFiledTicketsRequest.idempotency_keys",
       "type": "repeated text",
       "empty": "empty when reading by identifier or by cursor",
       "intent": "names the tickets to read by the plugin's own keys",
@@ -53218,7 +53293,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsRequest.cursor",
+      "name": "meridian.v1.ListFiledTicketsRequest.cursor",
       "type": "text",
       "empty": "empty reads from the first ticket the instance filed, when no identifier or key is named",
       "intent": "says where a read of everything the plugin filed resumes",
@@ -53231,7 +53306,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsReply.tickets",
+      "name": "meridian.v1.ListFiledTicketsReply.tickets",
       "type": "repeated message FiledTicket",
       "empty": "empty when the instance filed none of those asked for",
       "intent": "answers what became of the tickets asked for",
@@ -53244,7 +53319,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsReply.next_cursor",
+      "name": "meridian.v1.ListFiledTicketsReply.next_cursor",
       "type": "text",
       "empty": "empty when there is nothing further",
       "intent": "says where the next read starts",
@@ -55390,7 +55465,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.page_size",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.page_size",
       "type": "integer",
       "bounds": {
         "range": {
@@ -55411,7 +55486,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.cursor",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.cursor",
       "type": "text",
       "empty": "empty is the first page",
       "intent": "continues a read where its last page ended",
@@ -55424,7 +55499,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.name",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.name",
       "type": "text",
       "empty": "empty for every plugin's",
       "intent": "narrows the read to one plugin",
@@ -55437,7 +55512,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.version",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.version",
       "type": "text",
       "empty": "empty for every version of the plugin named",
       "intent": "narrows the read to one version",
@@ -55450,7 +55525,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.launches_only",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.launches_only",
       "type": "boolean",
       "empty": "false: the versions and the launches",
       "intent": "asks for the launches alone",
@@ -62887,7 +62962,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListCustodialPositionsReply.as_of",
+      "name": "meridian.v1.ListCustodialPositionsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset from v7",
       "intent": "says the point in the street's record the page was read at",
@@ -63119,7 +63194,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListStatementsReply.as_of",
+      "name": "meridian.v1.ListStatementsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says the point in the street's record the page was read at",
@@ -63714,7 +63789,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListActivitiesReply.as_of",
+      "name": "meridian.v1.ListActivitiesReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says the point in the street's record the page was read at",
@@ -64187,7 +64262,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListSyncStatusesReply.as_of",
+      "name": "meridian.v1.ListSyncStatusesReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says the point in the street's record the page was read at",
