@@ -19,126 +19,174 @@
 
 use std::collections::BTreeSet;
 
-use meridian_bus::write_ahead;
+use meridian_bus::{inbox, write_ahead};
+use meridian_sidecar::broker_tables as tables;
 use meridian_sidecar::Contract;
 
-/// Where a reply lands. A caller has to hear its own answer, and a responder
-/// has to be able to reply to whoever asked; the broker scopes the second to
-/// inboxes it actually received, which is tighter than any list.
-const INBOX: &str = "_INBOX.>";
+/// Where a reply lands: each user's own inboxes, `_INBOX.<user>.`, which its
+/// client makes its inboxes under (v31a, item 2; [`inbox`]). A caller hears
+/// its own answers and no other's. Who else may publish into them, to answer
+/// it, is [`answer_grants`]'s to say.
+fn own_inbox(user: &str) -> String {
+    inbox::grant(user)
+}
 
-/// The components this deployment's runtime hosts, sharing one credential.
-const RUNTIME_COMPONENTS: [&str; 4] = ["street", "bor", "lake", "conductor"];
+/// What a credential is, for the inboxes it answers on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answering {
+    /// The runtime's credential, which answers every other.
+    Runtime,
+    /// A component's own credential, or a component instance's.
+    Core,
+    /// A plugin instance's, which answers none.
+    Plugin,
+}
+
+/// Each credential's publish, never subscribe, on the inboxes of those it
+/// answers (v31a, item 2, as restated 2026-11-20; the proposal on answers
+/// refused across a broker reload, option A, approved by consensus).
+///
+/// - A non-runtime core credential -- an own-credential component
+///   (first-run, instrument, analytics) or a component instance (the
+///   dashboard's, the launcher's) -- gets `_INBOX.<asker>.>` for every
+///   credential the contract allows to send a request it serves: each
+///   command or query row whose subscriber column names it, every
+///   credential its publisher column names. From those two columns alone,
+///   never from the rendered grants: a component topic is granted publish
+///   and subscribe alike, which would read every holder as answering every
+///   other.
+/// - The runtime's credential answers every one of them already, so it gets
+///   every other credential's: the lake's writer also answers a write it
+///   took from the write-ahead stream on the inbox the write named (W10.4),
+///   carried there by no request, and answers only an inbox of the instance
+///   whose subject the write came on (`meridian_lake::write_ahead`).
+/// - A plugin credential gets none: no plugin publishes into another's
+///   inboxes.
+///
+/// So an answer never needs the broker's `allow_responses`, the one answer
+/// it admits on a request's reply subject whatever the grants: a
+/// configuration reload -- every plugin launch, removal and entitlement
+/// change makes one -- registers each client's user again and forgets the
+/// replies it was owed, and an answer it would admit leaves a reply entry
+/// on the answering connection until it expires when it is never sent.
+/// `allow_responses` stays, as the fallback ([`tables::ANSWERED_WITHIN`]): `ha`'s
+/// brokers reload one after another. A standing rule, not an interim;
+/// reply rights across a reload are an input to v32's accounts spike
+/// (decision 12).
+///
+/// Subscribe stays each credential's own: only X hears `_INBOX.X.>`, and no
+/// grant holds `_INBOX.>`. Called once every user is made, with the
+/// instances they were made for, and again whenever one is added.
+pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [User]) {
+    // Each user's kind, and the contract's names it holds: the runtime its
+    // components, a component its own name, a plugin instance its roles and
+    // its sidecar's traffic. A user made for none of these answers nobody.
+    let held: Vec<Option<(Answering, Vec<String>)>> = users
+        .iter()
+        .map(|user| {
+            let user = user.user.as_str();
+            if user == tables::RUNTIME_CREDENTIAL {
+                return Some((
+                    Answering::Runtime,
+                    tables::RUNTIME_COMPONENTS.map(String::from).to_vec(),
+                ));
+            }
+            if tables::OWN_CREDENTIAL.contains(&user) {
+                return Some((Answering::Core, vec![user.to_string()]));
+            }
+            match instances.iter().find(|instance| instance.id() == user)? {
+                Instance::Plugin { roles, .. } => {
+                    let mut names = meridian_domain::roles_now(roles);
+                    names.push("sidecar".to_string());
+                    Some((Answering::Plugin, names))
+                }
+                Instance::Component { component, .. } => {
+                    Some((Answering::Core, vec![component.clone()]))
+                }
+            }
+        })
+        .collect();
+    let named = |index: usize, column: &[String]| {
+        held[index]
+            .as_ref()
+            .is_some_and(|(_, names)| names.iter().any(|name| column.contains(name)))
+    };
+    let kind = |index: usize| held[index].as_ref().map(|(kind, _)| *kind);
+    // Whom each core credential answers: by index into `users`.
+    let mut askers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); users.len()];
+    for (asking, serving) in contract.requests() {
+        let sending: Vec<usize> = (0..users.len())
+            .filter(|&index| named(index, asking))
+            .collect();
+        for responder in (0..users.len()).filter(|&index| named(index, serving)) {
+            if kind(responder) == Some(Answering::Core) {
+                askers[responder].extend(&sending);
+            }
+        }
+    }
+    let inboxes: Vec<String> = users.iter().map(|user| own_inbox(&user.user)).collect();
+    for (index, user) in users.iter_mut().enumerate() {
+        let theirs = (0..inboxes.len()).filter(|&other| {
+            other != index
+                && match kind(index) {
+                    Some(Answering::Runtime) => true,
+                    Some(Answering::Core) => askers[index].contains(&other),
+                    Some(Answering::Plugin) | None => false,
+                }
+        });
+        // Each inbox once; [`rendered`] sorts every allow list.
+        for other in theirs {
+            if !user.publish.contains(&inboxes[other]) {
+                user.publish.push(inboxes[other].clone());
+            }
+        }
+    }
+}
 
 /// The segment a lake row's subject names its dataset by (W10.5; topics.md,
 /// "Pattern"): the lake publishes on every dataset's, and a plugin subscribes
 /// to the datasets it is entitled to alone (contract v18, W10.1).
 const DATASET: &str = "{dataset}";
 
-/// Components holding a credential of their own rather than the runtime's.
-///
-/// First run holds the only right in a deployment to change the cluster, and
-/// the wizard seals every credential it sends to it: a shared credential would
-/// let any component receive those, and would give that Job every other
-/// component's rights (spec/installation-and-first-run, ruling 5).
-///
-/// The instrument store holds one too (contract v20, approved by the product
-/// owner 2026-10-11): it reads the launch records, the plugin catalogue, to
-/// know which roles a plugin was launched with, and that read is granted to
-/// it by its own column in the contract, not borrowed from the runtime's.
-///
-/// The analytics component holds one too (contract v26, W12): its rows are
-/// its own column, and its coordinator and workers share their own topic,
-/// below, which no other credential carries.
-const OWN_CREDENTIAL: [&str; 3] = ["first-run", "instrument", "analytics"];
+/// The internal rows a credential holding `components` takes
+/// ([`tables::INTERNAL`]): published where its rows name one of them as
+/// publisher or also granted, subscribed where as subscriber or also
+/// granted. A component's own subjects -- its change log, a write handed to
+/// its writer group, the analytics component's units -- which no plugin
+/// holds, a plugin's credential and a sidecar's taking no internal row.
+fn internal_subjects(components: &[&str]) -> (Vec<String>, Vec<String>) {
+    let holds = |names: &[&str]| names.iter().any(|name| components.contains(name));
+    let (mut publish, mut subscribe) = (Vec::new(), Vec::new());
+    for row in &tables::INTERNAL {
+        if holds(row.publisher) || holds(row.also_granted) {
+            publish.push(row.topic.to_string());
+        }
+        if holds(row.subscriber) || holds(row.also_granted) {
+            subscribe.push(row.topic.to_string());
+        }
+    }
+    (publish, subscribe)
+}
 
-/// A component's own topics, which are not contract rows (topics.md,
-/// "Analytics": "component topics, not rows"): the analytics coordinator
-/// asking its worker pool for a unit (ruling 315, 2026-10-18), granted to
-/// that component's credential alone, publish and subscribe.
+/// JetStream's API and acknowledgements a credential holding `components`
+/// is granted ([`tables::JETSTREAM`]): each component's own stream's, and
+/// only the calls it makes. Published alone, never subscribed: the server
+/// answers each call on the caller's inbox and delivers a consumer's
+/// messages there, so no client hears these subjects, and one that could
+/// would hear other clients' calls and could answer for the server.
 ///
-/// From step 3a, each store's change log (topics.md, "Component topics";
-/// spec/one-data-access-model section 3): its `read-changes` query and its
-/// tail, `changes.{partition}`, held by the store's own members -- the
-/// runtime's credential for the lake, the book, the street store and the
-/// conductor, the instrument store's own for its -- and the lake's and the
-/// book's by the analytics component too, so a standing job can catch up a
-/// gap. Published and subscribed alike: a member asks and answers, tells
-/// and hears.
-///
-/// From step 3b, with JetStream at three for the analytics units' work queue
-/// (spec/a-deployment-scales-out-and-fails-over-by-configuration section 4):
-/// JetStream's API and its acknowledgements, to the analytics component's
-/// credential alone, so its coordinators make and fill the queue and its
-/// workers take and acknowledge from it. No other credential holds either.
-///
-/// From contract v30 (W12.4; the step 3 plan's question 13), the analytics
-/// coordinators' own: each says it is live on `members` and hears the
-/// others there, and is handed a standing job's question by another on
-/// `standing.{member}`, its pod's name (approved 2026-11-10); and the lake's
-/// `read-from-writer`, on which a lake reader hands its writer a read that
-/// depends on the writer's own acts (stage B, approved 2026-11-10).
-///
-/// From contract v30's stage E, in `ha`, the lake's write-ahead stream
-/// (the resilience spec's section 4): JetStream's API for that stream alone,
-/// to the lake's credential, so its writer makes the stream and reads it.
-/// No other stream is reached by it, and the analytics component's stays
-/// its own. A data plugin's credential publishes to the stream's subjects of
-/// its own instance alone ([`write_ahead::instance_subjects`]).
-///
-/// From step 3d (the resilience spec's section 6.7), a write handed to the
-/// writer group owning its partition: the lake's `internal.record` and the
-/// book's `internal.command`, each to its store's members alone.
-///
-/// From step 3d's checkpoint 5 (item 32), a plugin shard's epoch raised in
-/// each writer group: `raise-shard.{group}`, the lake's and the book's,
-/// asked by the lake's control writer of every group before it answers a
-/// take.
-const COMPONENT_TOPICS: [(&str, &str); 24] = [
-    ("analytics", "platform.analytics.internal.compute-unit"),
-    ("analytics", "platform.analytics.internal.members"),
-    ("analytics", "platform.analytics.internal.standing.*"),
-    ("analytics", "$JS.API.>"),
-    ("analytics", "$JS.ACK.>"),
-    ("lake", "platform.lake.internal.read-changes"),
-    ("lake", "platform.lake.internal.changes.*"),
-    ("lake", "platform.lake.internal.read-from-writer"),
-    ("lake", "platform.lake.internal.record"),
-    ("lake", "platform.lake.internal.raise-shard.*"),
-    ("lake", "$JS.API.STREAM.*.LAKE_WRITE_AHEAD"),
-    ("lake", "$JS.API.CONSUMER.*.LAKE_WRITE_AHEAD"),
-    ("lake", "$JS.API.CONSUMER.*.LAKE_WRITE_AHEAD.>"),
-    ("lake", "$JS.API.CONSUMER.MSG.NEXT.LAKE_WRITE_AHEAD.*"),
-    ("bor", "platform.book.internal.read-changes"),
-    ("bor", "platform.book.internal.changes.*"),
-    ("bor", "platform.book.internal.command"),
-    ("bor", "platform.book.internal.raise-shard.*"),
-    ("instrument", "platform.reference.internal.read-changes"),
-    ("instrument", "platform.reference.internal.changes.*"),
-    ("street", "platform.street.internal.read-changes"),
-    ("street", "platform.street.internal.changes.*"),
-    ("conductor", "platform.config.internal.read-changes"),
-    ("conductor", "platform.config.internal.changes.*"),
-];
-
-/// Who else holds a component's topic (topics.md's "Who else is granted
-/// it"): the analytics component, the lake's and the book's change logs;
-/// and the lake, the book's `raise-shard.{group}` (step 3d, item 32).
-const COMPONENT_TOPICS_ALSO: [(&str, &str); 5] = [
-    ("analytics", "platform.lake.internal.read-changes"),
-    ("analytics", "platform.lake.internal.changes.*"),
-    ("analytics", "platform.book.internal.read-changes"),
-    ("analytics", "platform.book.internal.changes.*"),
-    ("lake", "platform.book.internal.raise-shard.*"),
-];
-
-/// Every component topic a credential holding `components` is granted.
-fn component_topics(components: &[&str]) -> Vec<&'static str> {
-    COMPONENT_TOPICS
+/// Every credential is in one account, so a grant over JetStream's whole API
+/// is a grant over every stream in the deployment: the analytics component
+/// holding `$JS.API.>` could delete or purge the lake's write-ahead stream
+/// (review C, 2026-11-20, X1). So each grant names its stream. A data
+/// plugin's credential publishes to the lake's stream's subjects of its own
+/// instance alone ([`write_ahead::instance_subjects`]), in
+/// [`permissions_entitled`].
+fn jetstream_subjects(components: &[&str]) -> Vec<String> {
+    tables::JETSTREAM
         .iter()
-        .chain(COMPONENT_TOPICS_ALSO.iter())
-        .filter(|(owner, _)| components.contains(owner))
-        .map(|(_, topic)| *topic)
+        .filter(|(component, _)| components.contains(component))
+        .flat_map(|(_, subjects)| subjects.iter().map(|subject| subject.to_string()))
         .collect()
 }
 
@@ -356,7 +404,8 @@ fn variable(user: &str) -> String {
     format!("MERIDIAN_NATS_{}", user.to_uppercase().replace('-', "_"))
 }
 
-/// Every user this deployment's broker admits, in the order they are written.
+/// Every user this deployment's broker admits; [`rendered`] writes them by
+/// name.
 ///
 /// Refuses an instance launched with a name that is not a role, or as a name
 /// that is not one of the deployment's components: said here, where the
@@ -365,17 +414,17 @@ fn variable(user: &str) -> String {
 pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, String> {
     let mut users = Vec::new();
 
-    for component in OWN_CREDENTIAL {
+    for component in tables::OWN_CREDENTIAL {
         let (mut publish, mut subscribe) = component_subjects(contract, &[component]);
         if publish.is_empty() && subscribe.is_empty() {
             continue;
         }
-        for topic in component_topics(&[component]) {
-            publish.push(topic.to_string());
-            subscribe.push(topic.to_string());
-        }
-        publish.push(INBOX.to_string());
-        subscribe.push(INBOX.to_string());
+        let (internal_published, internal_subscribed) = internal_subjects(&[component]);
+        publish.extend(internal_published);
+        subscribe.extend(internal_subscribed);
+        publish.extend(jetstream_subjects(&[component]));
+        publish.push(own_inbox(component));
+        subscribe.push(own_inbox(component));
         users.push(User {
             user: component.to_string(),
             password: Password::Env(variable(component)),
@@ -385,16 +434,17 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
         });
     }
 
-    let (mut publish, mut subscribe) = component_subjects(contract, &RUNTIME_COMPONENTS);
-    for topic in component_topics(&RUNTIME_COMPONENTS) {
-        publish.push(topic.to_string());
-        subscribe.push(topic.to_string());
-    }
-    publish.push(INBOX.to_string());
-    subscribe.push(INBOX.to_string());
+    let runtime = tables::RUNTIME_CREDENTIAL;
+    let (mut publish, mut subscribe) = component_subjects(contract, &tables::RUNTIME_COMPONENTS);
+    let (internal_published, internal_subscribed) = internal_subjects(&tables::RUNTIME_COMPONENTS);
+    publish.extend(internal_published);
+    subscribe.extend(internal_subscribed);
+    publish.extend(jetstream_subjects(&tables::RUNTIME_COMPONENTS));
+    publish.push(own_inbox(runtime));
+    subscribe.push(own_inbox(runtime));
     users.push(User {
-        user: "runtime".to_string(),
-        password: Password::Env(variable("runtime")),
+        user: runtime.to_string(),
+        password: Password::Env(variable(runtime)),
         publish,
         subscribe,
         note: "The runtime's components, from the contract's own columns.".to_string(),
@@ -407,6 +457,7 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
             Password::Env(variable(instance.id())),
         )?);
     }
+    answer_grants(contract, instances, &mut users);
 
     Ok(users)
 }
@@ -454,8 +505,8 @@ pub fn instance_user(
             )
         }
     };
-    publish.push(INBOX.to_string());
-    subscribe.push(INBOX.to_string());
+    publish.push(own_inbox(instance.id()));
+    subscribe.push(own_inbox(instance.id()));
     Ok(User {
         user: instance.id().to_string(),
         password,
@@ -465,15 +516,21 @@ pub fn instance_user(
     })
 }
 
-/// The users, as the broker's own configuration.
+/// The users, as the broker's own configuration, in one order: users by
+/// name, and each allow list sorted with each subject once. The broker reads
+/// an allow list as a set, so the order says nothing; it is the one a file
+/// built from the contract alone can have, with no order of anybody's kept
+/// beside it.
 pub fn rendered(header: &str, users: &[User]) -> String {
+    let mut users: Vec<&User> = users.iter().collect();
+    users.sort_by(|a, b| a.user.cmp(&b.user));
     let mut out = String::from(header);
     out.push_str("\nauthorization {\n  users = [\n");
     for user in users {
         out.push_str(&format!("    # {}\n", user.note));
         out.push_str(&format!(
             "    {{ user: {}, password: {}, permissions: {{ publish: {{ allow: {} }}, \
-             subscribe: {{ allow: {} }}, allow_responses: true }} }}\n",
+             subscribe: {{ allow: {} }}, allow_responses: {{ max: 1, expires: \"{}s\" }} }} }}\n",
             user.user,
             match &user.password {
                 Password::Env(variable) => format!("${variable}"),
@@ -483,16 +540,20 @@ pub fn rendered(header: &str, users: &[User]) -> String {
             },
             list(&user.publish),
             list(&user.subscribe),
+            tables::ANSWERED_WITHIN.as_secs(),
         ));
     }
     out.push_str("  ]\n}\n");
     out
 }
 
-/// A subject list, spelled as the broker's own examples do.
+/// A subject list, spelled as the broker's own examples do: sorted, each
+/// subject once.
 fn list(subjects: &[String]) -> String {
     let quoted: Vec<String> = subjects
         .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|subject| format!("\"{subject}\""))
         .collect();
     format!("[{}]", quoted.join(", "))

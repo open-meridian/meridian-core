@@ -1032,7 +1032,7 @@ pub(crate) fn heard(payload_type: &str, payload: &[u8]) -> Option<Heard> {
     }
 }
 
-/// The topics a coordinator hears for its standing jobs (topics.tsv: the
+/// The topics a coordinator hears for its standing jobs (topics.json: the
 /// analytics component subscribes to each, contract v30).
 pub const HEARD: [&str; 4] = [
     "platform.lake.*.event.prices-recorded",
@@ -1042,8 +1042,8 @@ pub const HEARD: [&str; 4] = [
 ];
 
 /// The component topic each coordinator says it is live on, and hears the
-/// others on. A component topic, not a contract row (topics.md, "Component
-/// topics"; approved 2026-11-10).
+/// others on. An internal row of the contract, no plugin holding it
+/// (approved 2026-11-10).
 pub const MEMBERS: &str = "platform.analytics.internal.members";
 
 /// The component topic a coordinator is asked a standing job's question on

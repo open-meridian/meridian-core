@@ -42,15 +42,9 @@ pub struct KeyPair {
 /// A new key, named for when it was made so a rotation's two keys are told
 /// apart at a glance, and made unique by what follows the date.
 pub fn generate(now_ns: i64) -> Result<KeyPair, String> {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
-    let private_pem = key
-        .to_pkcs8_pem(Default::default())
-        .map_err(|failed| format!("the key could not be written: {failed}"))?
-        .to_string();
-    let public_pem = key
-        .verifying_key()
-        .to_public_key_pem(Default::default())
-        .map_err(|failed| format!("the public half could not be written: {failed}"))?;
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    let (private_pem, public_pem) = pems(&SigningKey::from_bytes(&seed))?;
     let seconds = now_ns / 1_000_000_000;
     let days = seconds.div_euclid(86_400);
     let (year, month) = year_month(days);
@@ -68,6 +62,20 @@ pub fn generate(now_ns: i64) -> Result<KeyPair, String> {
         private_pem,
         public_pem,
     })
+}
+
+/// A key's two halves as PEM: the private half as PKCS#8, the public half as
+/// SubjectPublicKeyInfo.
+fn pems(key: &SigningKey) -> Result<(String, String), String> {
+    let private_pem = key
+        .to_pkcs8_pem(Default::default())
+        .map_err(|failed| format!("the key could not be written: {failed}"))?
+        .to_string();
+    let public_pem = key
+        .verifying_key()
+        .to_public_key_pem(Default::default())
+        .map_err(|failed| format!("the public half could not be written: {failed}"))?;
+    Ok((private_pem, public_pem))
 }
 
 /// Days since 1970 to a civil year and month, UTC.

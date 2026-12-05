@@ -43,6 +43,159 @@ use crate::backend::{Answer, Backend, BusError, Handler, Subscription};
 /// The stream's name.
 pub const STREAM: &str = "LAKE_WRITE_AHEAD";
 
+/// The words the lake's writer says its stream is stuck full with, first in
+/// its member's report (`ComponentReport.detail`; v31a item 5, 0-J): what
+/// the dashboard's judge files its standing notice from, and `meridian
+/// status` shows. The lake's guard says it (`meridian_lake::write_ahead::guard`).
+pub const STUCK_FULL: &str = "the lake's write-ahead stream is stuck full";
+
+/// How the stuck-full words say since when, after [`STUCK_FULL`] and for
+/// how long: `, since 2026-11-24T10:00:00Z`. The refused words say it the
+/// same way, after [`REFUSED`].
+const STUCK_SINCE: &str = ", since ";
+
+/// The words the lake's writer says the broker refuses its write-ahead
+/// stream with, or does not answer it -- every look its guard took at the
+/// stream for 30 s refused or unanswered -- in its member's report
+/// (`ComponentReport.detail`), after the stuck-full words where both are
+/// said: what the dashboard's judge files `component-write-ahead-refused`
+/// from, and `meridian status` shows (INTERIM(v32): v32 takes the stream
+/// off the lake's write path; the proposal of 2026-11-27, A1). Why
+/// the broker refuses is not inferred here.
+pub const REFUSED: &str = "the lake's write-ahead writes are refused or not answered by the broker";
+
+/// The words the lake's writer says its stream is at its rate limit with,
+/// first in its member's report (`ComponentReport.detail`): the stream at
+/// its byte bound while the lake keeps up with it. A write the lake has
+/// recorded leaves the stream only at its age bound, so the stream takes
+/// no more than its byte bound every age bound, however fast the lake is.
+/// Never said with [`STUCK_FULL`]: stuck full is the stream at a bound with
+/// the lake behind. What the dashboard's judge files
+/// `component-write-ahead-rate-limited` from, and `meridian status` shows.
+/// INTERIM(v32): this state and its notices go when v32 takes the stream off the lake's write path.
+pub const RATE_LIMITED: &str = "the lake's write-ahead stream is at its rate limit";
+
+/// A plugin's refusal where the stream has no room for its write
+/// (`full_words`).
+const FULL: &str = "overloaded: the lake's write-ahead stream is full and takes a new write \
+                        only as the oldest writes it holds reach its maximum age and leave";
+
+/// The words a stuck-full stream is said with open so: [`STUCK_FULL`], for
+/// how long, and the time it went stuck, to the second, UTC. That time
+/// names the stuck spell: every copy of the dashboard reads the same one
+/// from the same member, and files the spell's notices once
+/// ([`stuck_since`]).
+pub fn stuck_full_since(stuck_for_s: u64, since_ns: i64) -> String {
+    said_since(STUCK_FULL, stuck_for_s, since_ns)
+}
+
+/// The words a refused stream is said with open so: [`REFUSED`], for how
+/// long, and the time of the first refusal of the spell, to the second,
+/// UTC, which names the spell as the stuck-full time names its
+/// ([`refused_since`]). INTERIM(v32).
+pub fn refused_for(refused_for_s: u64, since_ns: i64) -> String {
+    said_since(REFUSED, refused_for_s, since_ns)
+}
+
+/// The words a stream at its rate limit is said with open so:
+/// [`RATE_LIMITED`], for how long, and the time of the first look that
+/// found it so, to the second, UTC, which names the spell as the stuck-full
+/// time names its ([`rate_limited_since`]).
+pub fn rate_limited_for(limited_for_s: u64, since_ns: i64) -> String {
+    said_since(RATE_LIMITED, limited_for_s, since_ns)
+}
+
+/// `said`, for how long and since when ([`stuck_full_since`]).
+fn said_since(said: &str, for_s: u64, since_ns: i64) -> String {
+    let seconds = since_ns.div_euclid(1_000_000_000);
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Days since 1970 to a civil date (Howard Hinnant's civil-from-days).
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted.div_euclid(146_097), shifted.rem_euclid(146_097));
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{said} for {for_s}s{STUCK_SINCE}{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3_600,
+        of_day % 3_600 / 60,
+        of_day % 60
+    )
+}
+
+/// The time a member's words say its stream went stuck, ns since the
+/// epoch ([`stuck_full_since`]): none where they do not say it stuck full,
+/// or say no time that reads.
+pub fn stuck_since(detail: &str) -> Option<i64> {
+    since_of(detail.strip_prefix(STUCK_FULL)?)
+}
+
+/// Whether a member's words say its stream is at its rate limit
+/// ([`RATE_LIMITED`]), first in them as the stuck-full words are.
+pub fn says_rate_limited(detail: &str) -> bool {
+    detail.starts_with(RATE_LIMITED)
+}
+
+/// The time a member's words say its stream came to its rate limit, ns
+/// since the epoch ([`rate_limited_for`]): none where they do not say so,
+/// or say no time that reads.
+pub fn rate_limited_since(detail: &str) -> Option<i64> {
+    since_of(detail.strip_prefix(RATE_LIMITED)?)
+}
+
+/// Whether a member's words say the broker refuses its write-ahead stream,
+/// or does not answer it ([`REFUSED`]): first, or after the stuck-full
+/// words. INTERIM(v32).
+pub fn says_refused(detail: &str) -> bool {
+    detail.contains(REFUSED)
+}
+
+/// The time a member's words say the broker's refusals began, ns since the
+/// epoch ([`refused_for`]): none where they do not say it refused, or say
+/// no time that reads. INTERIM(v32).
+pub fn refused_since(detail: &str) -> Option<i64> {
+    let at = detail.find(REFUSED)?;
+    since_of(&detail[at + REFUSED.len()..])
+}
+
+/// The time said after `for <n>s` in `said`, the words after what was said.
+fn since_of(said: &str) -> Option<i64> {
+    let at = said.split_once(STUCK_SINCE)?.1.get(..20)?;
+    let digits = |from: usize, to: usize| at.get(from..to)?.parse::<i64>().ok();
+    let marks = at.as_bytes();
+    if [
+        marks[4], marks[7], marks[10], marks[13], marks[16], marks[19],
+    ] != *b"--T::Z"
+    {
+        return None;
+    }
+    let (year, month, day) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
+    let (hour, minute, second) = (digits(11, 13)?, digits(14, 16)?, digits(17, 19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // A civil date to days since 1970 (Howard Hinnant's days-from-civil).
+    let year = year - i64::from(month <= 2);
+    let (era, year_of_era) = (year.div_euclid(400), year.rem_euclid(400));
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000_000_000)
+}
+
 /// Where a dataset's writes go: its instance and its key, one subject a
 /// dataset; a plugin's credential publishes on its own instance's alone.
 /// Spelled as the topic registry names it.
@@ -639,7 +792,9 @@ fn refused(
 }
 
 /// Where the stream refused a write because it is full -- JetStream's store
-/// refusing it at a bound, `discard: new` -- the plugin's words.
+/// refusing it at a bound, `discard: new` -- the plugin's words. True
+/// whatever the lake has recorded: a recorded write leaves the stream only
+/// at its age bound, so recording frees no room.
 fn full_words(failed: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut said = failed.to_string();
     let mut cause = failed.source();
@@ -652,11 +807,7 @@ fn full_words(failed: &(dyn std::error::Error + 'static)) -> Option<String> {
         || said.contains("maximum messages exceeded")
         || said.contains("insufficient resources")
         || said.contains("resource limits exceeded");
-    full.then(|| {
-        "overloaded: the lake's write-ahead stream is full and holds no more writes until the \
-         lake records what it holds"
-            .to_string()
-    })
+    full.then(|| FULL.to_string())
 }
 
 /// The writer's answer, as the broker's request path reads one: a refusal
@@ -966,6 +1117,97 @@ mod tests {
         ] {
             assert_eq!(subject_of(bad), None, "{bad}");
         }
+    }
+
+    /// The time a stream went stuck is said to the second and read back
+    /// as it was said; words saying none, or not stuck full, give none.
+    #[test]
+    fn the_time_a_stream_went_stuck_is_read_back_as_it_was_said() {
+        for (seconds, said) in [
+            (1_793_000_000, "2026-10-26T07:33:20Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (0, "1970-01-01T00:00:00Z"),
+        ] {
+            let words = stuck_full_since(30, seconds * 1_000_000_000 + 999);
+            assert_eq!(words, format!("{STUCK_FULL} for 30s, since {said}"));
+            let detail = format!("{words}: holds 256.0 MiB of its 256.0 MiB bound");
+            assert_eq!(stuck_since(&detail), Some(seconds * 1_000_000_000));
+        }
+        assert_eq!(stuck_since(&format!("{STUCK_FULL} for 30s: holds")), None);
+        assert_eq!(
+            stuck_since(&format!("{STUCK_FULL} for 30s, since soon")),
+            None
+        );
+        assert_eq!(stuck_since("ready, since 2026-10-26T07:33:20Z"), None);
+    }
+
+    /// The time the broker's refusals began is said as the stuck time is,
+    /// and read back first in a member's words or after its stuck-full
+    /// words; words not saying it refused give none (INTERIM(v32), A1).
+    #[test]
+    fn the_time_the_brokers_refusals_began_is_read_back_first_or_after_the_stuck_words() {
+        let words = refused_for(35, 1_793_000_000 * 1_000_000_000 + 7);
+        assert_eq!(
+            words,
+            format!("{REFUSED} for 35s, since 2026-10-26T07:33:20Z")
+        );
+        let alone = format!("{words}: every look at the stream refused or not answered");
+        let after = format!("{}: holds 1.0 MiB; {alone}", stuck_full_since(30, 0));
+        for detail in [&alone, &after] {
+            assert!(says_refused(detail), "{detail}");
+            assert_eq!(refused_since(detail), Some(1_793_000_000 * 1_000_000_000));
+        }
+        assert_eq!(
+            stuck_since(&after),
+            Some(0),
+            "the stuck time first, as ever"
+        );
+        assert_eq!(stuck_since(&alone), None);
+        let stuck = stuck_full_since(30, 0);
+        assert!(!says_refused(&stuck));
+        assert_eq!(refused_since(&stuck), None);
+        assert_eq!(refused_since(&format!("{REFUSED} for 35s: no time")), None);
+    }
+
+    /// The time a stream came to its rate limit is said as the stuck time
+    /// is and read back; its words are never the stuck-full ones, nor the
+    /// stuck-full words its own.
+    #[test]
+    fn the_time_a_stream_came_to_its_rate_limit_is_read_back_and_is_not_the_stuck_time() {
+        let words = rate_limited_for(30, 1_793_000_000 * 1_000_000_000 + 7);
+        assert_eq!(
+            words,
+            format!("{RATE_LIMITED} for 30s, since 2026-10-26T07:33:20Z")
+        );
+        let detail = format!("{words}: holds 256.0 MiB of its 256.0 MiB bound");
+        assert!(says_rate_limited(&detail));
+        assert_eq!(
+            rate_limited_since(&detail),
+            Some(1_793_000_000 * 1_000_000_000)
+        );
+        assert_eq!(stuck_since(&detail), None);
+        let stuck = stuck_full_since(30, 0);
+        assert!(!says_rate_limited(&stuck));
+        assert_eq!(rate_limited_since(&stuck), None);
+    }
+
+    /// The refusal a plugin reads says what frees room in the stream: the
+    /// age of the writes it holds, never the lake recording them (a
+    /// recorded write stays until its age bound).
+    #[test]
+    fn a_full_streams_refusal_does_not_say_the_lake_recording_frees_room() {
+        #[derive(Debug)]
+        struct Said;
+        impl std::fmt::Display for Said {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("maximum bytes exceeded")
+            }
+        }
+        impl std::error::Error for Said {}
+        let said = full_words(&Said).expect("full");
+        assert!(!said.contains("until the lake records"), "{said}");
+        assert!(said.contains("reach its maximum age"), "{said}");
     }
 
     #[test]

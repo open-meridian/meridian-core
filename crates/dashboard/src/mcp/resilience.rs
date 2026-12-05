@@ -29,7 +29,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::instruments::{ask, bus_refused, integer, object, only, stamp_said, text, Problems};
-use super::{Area, Caller, Spec};
+use super::{Caller, Spec};
 use crate::admin::resilience as page;
 use crate::web::App;
 use meridian_domain::v1::{
@@ -79,17 +79,14 @@ const fn spec(
     name: &'static str,
     title: &'static str,
     description: &'static str,
-    reads: bool,
     input_schema: fn() -> Value,
 ) -> Spec {
     Spec {
         name,
         title,
         description,
-        reads,
         open_world: false,
         input_schema,
-        area: Area::Resilience,
     }
 }
 
@@ -106,19 +103,18 @@ its value, nodes or zones to add, a standby) and its cost; a class or tier is me
 tests that configuration; and never blind per live data type (a second source, standby pods, age \
 and source shown). It changes nothing: a change it names is made by meridian upgrade-deployment \
 --set, or at Plugins and Data sources. Answers `unchanged`.",
-        true,
         nothing_schema,
     ),
     spec(
         "read_resilience",
         "Read the deployment's members, partitions and history",
         "each member of each component as it reported last (its mode writer, standby or reader, \
-zone, lag behind its writer in ms, partitions and restarts), each partition of the lake and the \
-book with its writer and epoch, and a page of the history, newest first: each takeover of a \
-writer, integrity finding and switch of a default read's source (cursor: next_cursor from the \
-page before), the book's own among them, and each plugin shard's take with its epoch. Answers \
-`unchanged`.",
-        true,
+zone, lag behind its writer in ms, partitions and restarts, its health -- serving, degraded, \
+stopping or not said -- and its detail, the words it said that health with), each partition of \
+the lake and the book with its writer and epoch, and a page of the history, newest first: each \
+takeover of a writer, integrity finding and switch of a default read's source (cursor: \
+next_cursor from the page before), the book's own among them, and each plugin shard's take with \
+its epoch. Answers `unchanged`.",
         history_schema,
     ),
     spec(
@@ -132,7 +128,6 @@ staying with its writer group. Nothing is copied and it cannot abort; writes to 
 for that one commit. Refused naming partition for the control partition, a book partition, a \
 range the lake has not open and a range of one hash value. Answers the split as recorded: the \
 parent, its children, N, who split it, why and when.",
-        false,
         split_schema,
     ),
     spec(
@@ -151,7 +146,6 @@ cause: lag, timeout or digest. Refused naming partition for the control partitio
 it is under way; naming target_group for the group that owns it and one the deployment does \
 not have. Answers the group it moves from and when it began; the Resilience history holds its \
 record, PartitionMoved or PartitionMoveAborted.",
-        false,
         move_partition_schema,
     ),
     spec(
@@ -165,7 +159,6 @@ Refused naming target_partition for its own partition and one the book does not 
 account_id for one the book does not hold, and while a move of it elsewhere is under way. \
 Answers the move as recorded: the account, the partitions, the closing and opening sequences, \
 who moved it, why and when.",
-        false,
         move_account_schema,
     ),
 ];
@@ -322,6 +315,10 @@ fn member_json(m: &ComponentReport) -> Value {
         "partitions": m.partitions,
         "restarts": m.restarts,
         "last_restart_reason": m.last_restart_reason,
+        // Its health and the words it said it with (v31a item 5): the
+        // lake's writer, its write-ahead stream stuck full, with its figures.
+        "health": page::health_word(m.health),
+        "detail": m.detail,
     })
 }
 
@@ -559,6 +556,7 @@ pub const PARITY: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::Area;
 
     fn names_tools(by: &str) -> bool {
         let tools: Vec<&str> = SPECS.iter().map(|spec| spec.name).collect();
@@ -597,12 +595,17 @@ mod tests {
             assert!(PARITY
                 .iter()
                 .any(|(_, by)| by.split(' ').any(|w| w == spec.name)));
-            assert_eq!(spec.area, Area::Resilience, "{}", spec.name);
+            assert_eq!(spec.area(), Area::Resilience, "{}", spec.name);
             // Each a read but the split and the two moves (step 3d), each
             // preparable.
-            assert_eq!(spec.reads, spec.name.starts_with("read_"), "{}", spec.name);
             assert_eq!(
-                !spec.reads,
+                spec.reads(),
+                spec.name.starts_with("read_"),
+                "{}",
+                spec.name
+            );
+            assert_eq!(
+                !spec.reads(),
                 crate::prepared::CORE_PREPARABLE
                     .contains(&format!("dashboard__{}", spec.name).as_str()),
                 "{}",
@@ -664,6 +667,58 @@ mod tests {
             read.get("not_listed").is_none(),
             "the book's records are in it"
         );
+    }
+
+    /// v31a item 5 (0-J): a member's health and the words it says it with
+    /// -- the lake's writer saying its write-ahead stream is stuck full, with
+    /// its figures -- are in the read `meridian status` and an agent show,
+    /// as the Members tab draws them.
+    #[test]
+    fn a_members_health_and_its_words_are_read_as_the_page_draws_them() {
+        let words = format!(
+            "{} for 30s: holds 256.0 MiB of its 256.0 MiB bound",
+            meridian_bus::write_ahead::STUCK_FULL
+        );
+        let member = ComponentReport {
+            component: "lake".into(),
+            member: "om-lake-0".into(),
+            mode: "writer".into(),
+            health: meridian_domain::v1::ComponentHealth::Degraded as i32,
+            detail: words.clone(),
+            ..Default::default()
+        };
+        let read = resilience_json(&ReadResilienceReply {
+            members: vec![member.clone()],
+            ..Default::default()
+        });
+        assert_eq!(read["members"][0]["health"], "degraded");
+        assert_eq!(read["members"][0]["detail"], words.as_str());
+        // Its stream at its rate limit, the same way: degraded, in its
+        // words.
+        let limited = format!(
+            "{} for 30s: holds 256.0 MiB of its 256.0 MiB bound",
+            meridian_bus::write_ahead::RATE_LIMITED
+        );
+        let read = resilience_json(&ReadResilienceReply {
+            members: vec![ComponentReport {
+                detail: limited.clone(),
+                ..member.clone()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(read["members"][0]["health"], "degraded");
+        assert_eq!(read["members"][0]["detail"], limited.as_str());
+        let serving = resilience_json(&ReadResilienceReply {
+            members: vec![ComponentReport {
+                health: meridian_domain::v1::ComponentHealth::Serving as i32,
+                ..member.clone()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(serving["members"][0]["health"], "serving");
+        let row = page::member_row(&member);
+        assert!(row.contains("writer, degraded"), "{row}");
+        assert!(row.contains(&crate::html::escape(&words)), "{row}");
     }
 
     /// A book partition's move goes to the book, a lake range's to the lake.

@@ -418,28 +418,28 @@ fn vendor_section(page: &Page, section: &str, present: &[&str]) -> (String, Stri
 // ── The Reference ───────────────────────────────────────────────────────
 
 /// What each role reads, hears and publishes: the contract's rows naming
-/// it, as the runtime holds them (decisions/020).
+/// it, as the runtime holds them (decisions/020). A query it publishes it
+/// reads; an event it subscribes to it hears; a command, or an event it
+/// publishes and does not hear, it publishes.
 fn role_rows(role: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    const TOPICS: &str = include_str!("../../../deploy/topics.tsv");
+    let contract = meridian_sidecar::Contract::embedded();
+    let named = contract.component(role);
     let (mut reads, mut hears, mut publishes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for line in TOPICS.lines() {
-        if line.starts_with('#') || line.starts_with("topic\t") || line.trim().is_empty() {
-            continue;
+    for topic in &named.subscribe {
+        if contract.kind(topic) == Some("event") {
+            hears.insert(topic.clone());
         }
-        let cells: Vec<&str> = line.split('\t').collect();
-        let [topic, kind, publisher, subscriber, ..] = cells[..] else {
-            continue;
-        };
-        let names = |cell: &str| cell.split(',').any(|name| name.trim() == role);
-        match kind {
-            "query" if names(publisher) => {
-                reads.insert(topic.to_string());
+    }
+    for topic in &named.publish {
+        match contract.kind(topic) {
+            Some("query") => {
+                reads.insert(topic.clone());
             }
-            "event" if names(subscriber) => {
-                hears.insert(topic.to_string());
+            Some("command") => {
+                publishes.insert(topic.clone());
             }
-            "command" | "event" if names(publisher) => {
-                publishes.insert(topic.to_string());
+            Some("event") if !hears.contains(topic) => {
+                publishes.insert(topic.clone());
             }
             _ => {}
         }

@@ -48,6 +48,11 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub struct KnownPlugin {
     pub plugin_instance_id: String,
     pub roles: Vec<String>,
+    /// When the report that was last kept was made. In Postgres that is its
+    /// first, or the one that changed its roles: a report saying what is
+    /// kept already writes nothing (item 210), so this is not its latest
+    /// report's time, which the dashboard's health holds. The memory store,
+    /// which keeps no change log, keeps every report's.
     pub last_reported_at_ns: i64,
 }
 
@@ -782,8 +787,20 @@ pub trait Store: Send + Sync {
 
     /// Insert or replace, by identifier.
     fn put_account(&self, account: &AccountRecord) -> Result<()>;
-    fn put_user_group(&self, group: &UserGroup) -> Result<()>;
-    fn put_account_group(&self, group: &AccountGroup) -> Result<()>;
+    /// Insert or replace a user group, and record the change as its own
+    /// record in the same step (decision 47, decisions/031): defined or
+    /// changed, what it was and what it became, by `author` at `at_ns`.
+    /// Nothing is recorded when nothing changed.
+    fn put_user_group(&self, group: &UserGroup, author: &Author, at_ns: i64) -> Result<()>;
+    /// As [`Store::put_user_group`], for an account group.
+    fn put_account_group(&self, group: &AccountGroup, author: &Author, at_ns: i64) -> Result<()>;
+    /// Every change recorded for one user group or account group, its
+    /// backfilled record included, in the order recorded.
+    fn group_changes(
+        &self,
+        group: crate::groups::GroupKind,
+        group_id: &str,
+    ) -> Result<Vec<crate::groups::GroupChangeRecord>>;
     /// Insert or replace an access group, and record the change as its own
     /// record, in one step (W6.7, decisions/031): defined or changed, what it
     /// was and what it became, by `author` at `at_ns`. Nothing is recorded
@@ -848,11 +865,14 @@ pub trait Store: Send + Sync {
     /// The latest sign-in stands; groups are never merged across sign-ins.
     fn record_sign_in(&self, record: &SignInRecord) -> Result<()>;
 
+    /// Keep a plugin heard reporting. In Postgres, written when it is first
+    /// heard and when its roles change, and not otherwise (item 210).
     fn record_plugin(&self, plugin: &KnownPlugin) -> Result<()>;
 
     /// Replace what a plugin declared it needs. Written only from the report
     /// of a registered plugin, so one that is between registrations keeps
-    /// what it last declared.
+    /// what it last declared; and only where it differs from what is kept,
+    /// so a report declaring the same again writes nothing (item 210).
     ///
     /// In the same step, a value held for a setting [`redeclared`] is
     /// cleared, the clear its own change record naming the re-declaration,

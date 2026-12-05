@@ -208,7 +208,49 @@ pub struct PostgresStore {
     /// database holding further on under its group (step 3d; ruled
     /// 2026-11-14): written here from then on, never asked again.
     home_settled: Mutex<std::collections::BTreeSet<String>>,
+    /// How many times a read asked this database a partition's head before
+    /// its answer ([`Self::head_at`]): what a test counts.
+    head_asks: std::sync::atomic::AtomicU64,
 }
+
+/// How long a read waits for a connection to ask a database a partition's
+/// head, where it is not the database the read is sent to
+/// ([`PostgresStore::head_at`]): a constant, short beside the pool's own
+/// 30 s, so a database out of reach holds no read of a partition another
+/// writes that long (the review of 2026-11-23, finding 4).
+const HEAD_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a move's open ([`PostgresStore::open_at`]) may sit idle in its
+/// transaction each time it does, and how long it may wait for a lock: 1 s
+/// each. From its read to its commit the open holds the row that keeps its
+/// group's epoch (`group_epoch_held`), which that group's takeover waits
+/// for with the control head held, every other takeover in the database
+/// behind it (the re-review of b496c411, finding 2).
+///
+/// A frozen mover, which stops once: the row is held 2 s at most -- 1 s
+/// waiting for the partition's head, then 1 s idle, when the database ends
+/// its session. A takeover has 10 s, 6 s of them the lease (scales-out
+/// section 3), so 4 s for its transaction, the tail and the client's
+/// retry: a frozen mover takes 2 s of them at most, 1 s where the takeover
+/// already waits (nothing then holds the head against the open for long:
+/// each that would takes the control head first).
+///
+/// A mover slow but live is not held to that. The open's session is idle
+/// in its transaction three times with the row held -- before its write,
+/// between the write's two round trips, and before its commit -- and the
+/// database bounds each, not their sum: 3 s idle and 1 s waiting, 4 s at
+/// most. That still leaves a takeover 1 s of a serving statement's 5 s
+/// ([`meridian_changes::serving::STATEMENT_TIMEOUT`]) for the takeovers
+/// queued before it, so none is cancelled waiting (the review of df147bbd,
+/// findings 1 and 2: at 2 s, three such waits passed the 5 s).
+const OPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+/// The times an open's session is idle in its transaction, its group's row
+/// held.
+const OPEN_IDLE_WINDOWS: u128 = 3;
+const _: () = assert!(
+    OPEN_IDLE_WINDOWS * OPEN_BOUND.as_millis() + OPEN_BOUND.as_millis() + 1_000
+        <= meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
+);
 
 impl PostgresStore {
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
@@ -237,6 +279,7 @@ impl PostgresStore {
             partitions: 1,
             databases: std::sync::OnceLock::new(),
             home_settled: Mutex::default(),
+            head_asks: Default::default(),
         })
     }
 
@@ -256,7 +299,20 @@ impl PostgresStore {
         let names: Vec<String> = (0..count.max(1))
             .map(crate::store::partition_named)
             .collect();
-        let made = conn
+        let mut tx = conn.transaction().map_err(unavailable)?;
+        // The control head held while the heads are made at its epoch, as a
+        // move's open holds its group's (`group_epoch_held`): a takeover
+        // either waits and reads the heads made, or commits first and they
+        // are made at the epoch it raised (the review of 6ff9564e, finding
+        // 4: made at the epoch before it, at one group its writer was
+        // refused on them). The lock order (`raise`): the control
+        // head, step 1, then the heads made, step 3.
+        tx.execute(
+            "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR SHARE",
+            &[&CONTROL_PARTITION],
+        )
+        .map_err(unavailable)?;
+        let made = tx
             .execute(
                 "INSERT INTO book_partition_head (partition, sequence, epoch)
                  SELECT p, 0, (SELECT epoch FROM book_partition_head WHERE partition = 'control')
@@ -265,6 +321,7 @@ impl PostgresStore {
                 &[&names],
             )
             .map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
         Ok(made as usize)
     }
 
@@ -410,7 +467,7 @@ impl PostgresStore {
         let mut tx = conn.transaction().map_err(unavailable)?;
         let anchor = match seen {
             Some(seen) => Some(seen.to_string()),
-            None => anchor_of(&mut tx, self.groups)?,
+            None => anchor_of(&mut tx, self.groups, Some(mine))?,
         };
         let Some(anchor) = anchor else {
             return Ok(Timeline::Same);
@@ -421,6 +478,48 @@ impl PostgresStore {
         // after it was read carries its new group's epoch, which is never
         // this member's deposer: looked at again at the next look.
         if !self.groups.holds_control() {
+            // As it is, with no lock: the same, as it nearly always is,
+            // takes none, as the first group's look takes none
+            // (`timeline::follow`). One statement reads whose it is, its
+            // epoch and the identity kept, so a move's switch is wholly
+            // before it or after it.
+            let identity =
+                meridian_changes::timeline::database_identity(&mut tx).map_err(unavailable)?;
+            let as_it_is = tx
+                .query_opt(
+                    "SELECT partition, writer_group, epoch, database_identity
+                       FROM book_partition_head WHERE partition = $1 AND epoch <> -1",
+                    &[&anchor],
+                )
+                .map_err(unavailable)?
+                .filter(|row| owned_in_row(self.groups, row));
+            let Some(as_it_is) = as_it_is else {
+                return Ok(Timeline::Same);
+            };
+            if !identity.is_empty()
+                && as_it_is.get::<_, i64>(2) as u64 == mine
+                && as_it_is.get::<_, String>(3) == identity
+            {
+                tx.commit().map_err(unavailable)?;
+                self.watch.settled(&identity);
+                return Ok(Timeline::Same);
+            }
+            // Not the same: this look may raise, and `raise` takes the
+            // control head, then this group's own row, then the heads. So
+            // both are taken here, in the lock order (`raise`), before
+            // the anchor, a head, is held (the review of 6ff9564e, finding
+            // 1, case D: the look held the anchor and waited for the
+            // group's row, its group's takeover the other way round).
+            tx.execute(
+                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                &[&CONTROL_PARTITION],
+            )
+            .map_err(unavailable)?;
+            tx.execute(
+                "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
+                &[&(self.groups.mine() as i32)],
+            )
+            .map_err(unavailable)?;
             let still = tx
                 .query_opt(
                     "SELECT partition, writer_group FROM book_partition_head
@@ -1725,6 +1824,28 @@ fn again(failed: &StoreError) -> StoreError {
     }
 }
 
+/// Where the record holds an account, as [`PostgresStore::found`] read it.
+enum Found {
+    /// In the partition this database's row names.
+    Here(String),
+    /// In no database's row: the partition an account starts in.
+    Nowhere(String),
+    /// In the partition another database's row names, that database its
+    /// home: placed or opened there.
+    Elsewhere(String),
+    /// Closed in another database toward this partition, and not opened
+    /// in it yet.
+    Opening(String),
+}
+
+/// An account's placement not read from every database of the book: its
+/// act is refused to be asked again, never decided on what was read.
+fn unread(account_id: &str, why: impl std::fmt::Display) -> StoreError {
+    StoreError::Unavailable(format!(
+        "account {account_id}'s placement was not read from every database of the book ({why}): ask again in a moment"
+    ))
+}
+
 impl PostgresStore {
     /// The partition `account_id` was last found in by this store; where it
     /// has not been, the partition an account starts in.
@@ -1737,9 +1858,20 @@ impl PostgresStore {
             .unwrap_or_else(|| first_partition_of(account_id).to_string())
     }
 
-    /// The partition the record holds `account_id` in now; where it holds
-    /// none, the partition an account starts in.
-    fn found(&self, account_id: &str) -> Result<String> {
+    /// Where the record holds `account_id` now (section 6.8: a writer
+    /// group hands a command on only after reading the record). Its row
+    /// here is the record where it names a partition this database is home
+    /// to. A row naming another database's partition is a close's: toward
+    /// it and not opened there yet, or opened there and not let go here (a
+    /// let-go that failed) -- so that database's row is read, and of two
+    /// rows that each name the other's database the one whose close no
+    /// database holds an open of is the account's (the review of
+    /// 2026-11-24, finding 2). Asked before any batch's transaction, never
+    /// under a partition's lock, and each other database for
+    /// [`HEAD_CHECKOUT`] at most (finding 3); one that does not answer
+    /// refuses the act to be asked again, never taken for holding no row
+    /// (finding 1).
+    fn found(&self, account_id: &str) -> Result<Found> {
         let here: Option<String> = self
             .conn()?
             .query_opt(
@@ -1748,17 +1880,184 @@ impl PostgresStore {
             )
             .map_err(unavailable)?
             .map(|row| row.get(0));
-        // Placed in another database (step 3d; section 6.4): found there.
-        let found = here.or_else(|| {
-            self.databases.get().and_then(|stores| {
-                stores
+        // Only an account moves between partitions, and only where the
+        // book has several: any other key's row here, or none, is its
+        // record, and no other database is asked for it.
+        if !crate::store::is_account(account_id) || self.partitions < 2 {
+            return Ok(match here {
+                Some(here) => Found::Here(here),
+                None => Found::Nowhere(first_partition_of(account_id).to_string()),
+            });
+        }
+        let others = self.other_databases();
+        let Some(here) = here else {
+            // No row here: every other database is asked.
+            let mut held = Vec::new();
+            for other in &others {
+                if let Some(named) = other.account_row_asked(account_id)? {
+                    held.push((other, named));
+                }
+            }
+            if held.is_empty() {
+                return Ok(Found::Nowhere(first_partition_of(account_id).to_string()));
+            }
+            if let Some((_, named)) = held.iter().find(|(other, named)| other.is_home_of(named)) {
+                return Ok(Found::Elsewhere(named.clone()));
+            }
+            // Closes' rows alone: the one not opened is where it goes.
+            if held.len() == 1 {
+                return Ok(Found::Opening(held.remove(0).1));
+            }
+            for (other, named) in &held {
+                if other.closed_unopened(account_id, named)? {
+                    return Ok(Found::Opening(named.clone()));
+                }
+            }
+            return Err(unread(
+                account_id,
+                "its databases' rows name no one partition",
+            ));
+        };
+        let Some(home) = self
+            .home_of(&here)
+            .filter(|home| !std::ptr::eq(home.as_ref(), self))
+        else {
+            return Ok(Found::Here(here));
+        };
+        match home.account_row_asked(account_id)? {
+            // Closed toward it, not opened there yet.
+            None => Ok(Found::Here(here)),
+            // Opened there, not let go here.
+            Some(there) if home.is_home_of(&there) => Ok(Found::Elsewhere(there)),
+            // Each names another's: the close not opened is the account's.
+            Some(_) if self.closed_unopened(account_id, &here)? => Ok(Found::Here(here)),
+            Some(there) if home.closed_unopened(account_id, &there)? => Ok(Found::Opening(there)),
+            Some(_) => Err(unread(
+                account_id,
+                "its databases' rows name no one partition",
+            )),
+        }
+    }
+
+    /// The book's other databases' stores; none where it has one database.
+    fn other_databases(&self) -> Vec<Arc<PostgresStore>> {
+        self.databases
+            .get()
+            .map(|linked| {
+                linked
                     .iter()
                     .filter_map(std::sync::Weak::upgrade)
                     .filter(|store| !std::ptr::eq(store.as_ref(), self))
-                    .find_map(|store| store.placement_held(account_id))
+                    .collect()
             })
-        });
-        Ok(found.unwrap_or_else(|| first_partition_of(account_id).to_string()))
+            .unwrap_or_default()
+    }
+
+    /// The store of the database `partition`'s writer group is at home in;
+    /// none where the book has one database.
+    fn home_of(&self, partition: &str) -> Option<Arc<PostgresStore>> {
+        let linked = self.databases.get().filter(|linked| linked.len() > 1)?;
+        let home = meridian_changes::databases::of_group(
+            self.groups.owner(partition),
+            linked.len() as u32,
+        );
+        linked.get(home as usize)?.upgrade()
+    }
+
+    /// Whether this database is the one `partition`'s writer group is at
+    /// home in.
+    fn is_home_of(&self, partition: &str) -> bool {
+        self.home_of(partition)
+            .is_some_and(|home| std::ptr::eq(home.as_ref(), self))
+    }
+
+    /// A read asked of this database for another's act (the review of
+    /// 2026-11-24, findings 1 and 3): on a connection waited for
+    /// [`HEAD_CHECKOUT`] at most, each statement given as long, and any
+    /// failure the act's refusal to be asked again -- never an answer.
+    fn asked<T>(
+        &self,
+        account_id: &str,
+        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>,
+    ) -> Result<T> {
+        let failed = |failed: &dyn std::fmt::Display| unread(account_id, failed);
+        let mut conn = self
+            .pool
+            .get_timeout(HEAD_CHECKOUT)
+            .map_err(|refused| failed(&refused))?;
+        let mut tx = conn.transaction().map_err(|refused| failed(&refused))?;
+        tx.batch_execute(&format!(
+            "SET LOCAL statement_timeout = {}",
+            HEAD_CHECKOUT.as_millis()
+        ))
+        .map_err(|refused| failed(&refused))?;
+        read(&mut tx).map_err(|refused| failed(&refused))
+    }
+
+    /// [`Self::account_row`], asked for another database's act.
+    fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
+        self.asked(account_id, |tx| {
+            Ok(tx
+                .query_opt(
+                    "SELECT partition FROM book_account WHERE account_id = $1",
+                    &[&account_id],
+                )?
+                .map(|row| row.get(0)))
+        })
+    }
+
+    /// Whether this database holds a close of `account_id` toward
+    /// `partition` that no database of the book holds the open of: the
+    /// account is between that close and its open. A close is an entry of
+    /// the account-moved kind, read by what it carries -- never told by
+    /// its key's shape, which a caller's command kept before such keys
+    /// were refused may have (the second review of #149, 2026-11-24).
+    fn closed_unopened(&self, account_id: &str, partition: &str) -> Result<bool> {
+        let rows = self.asked(account_id, |tx| {
+            tx.query(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1 AND kind = $2"
+                ),
+                &[&account_id, &crate::journal::ACCOUNT_MOVED],
+            )
+        })?;
+        let mut closes = Vec::new();
+        for row in &rows {
+            let entry = entry_of(row)?;
+            if crate::journal::closes(&entry).as_deref() != Some(partition) {
+                continue;
+            }
+            if let Some(moved) = crate::journal::moved_of(&entry) {
+                closes.push((moved.from_partition, moved.closing_sequence));
+            }
+        }
+        if closes.is_empty() {
+            return Ok(false);
+        }
+        let Some(linked) = self.databases.get() else {
+            return Ok(false);
+        };
+        let databases: Vec<Arc<PostgresStore>> =
+            linked.iter().filter_map(std::sync::Weak::upgrade).collect();
+        for (from, closing) in closes {
+            let key = crate::moves::open_key(account_id, &from, closing);
+            let mut opened = false;
+            for database in &databases {
+                opened |= database.asked(account_id, |tx| {
+                    Ok(tx
+                        .query_opt(
+                            "SELECT 1 FROM book_entry
+                              WHERE account_id = $1 AND idempotency_key = $2 AND kind = $3",
+                            &[&account_id, &key, &crate::journal::ACCOUNT_MOVED],
+                        )?
+                        .is_some())
+                })?;
+            }
+            if !opened {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn place(&self, account_id: &str, partition: &str) {
@@ -1936,13 +2235,19 @@ impl PostgresStore {
         // 43626539705, an account's move into P1 refused "fenced ... this
         // writer's 2, the partition's 1"). No entry is under it to protect,
         // and a deposed writer of the group, its epoch not the group's, is
-        // still fenced.
+        // still fenced. So is this writer by a head another group's
+        // takeover raised (`raised_by_a_takeover`): that writer's now. And
+        // by a head that names another group, one past this member's count
+        // (a raised count's rollout, section 6.3; below it, the batch was
+        // handed on above): the switch gave it that group, at its epoch.
         let mine = self.fence.epoch();
         if held.get::<_, i64>(0) == 0
             && epoch != mine
             && self.groups.several()
             && self.groups.owns(partition)
+            && named.is_none_or(|group| group == self.groups.mine())
             && own_epoch(&mut tx, self.groups.mine()).map_err(Unbatched::Whole)? == Some(mine)
+            && !raised_by_a_takeover(&mut tx, partition, epoch).map_err(Unbatched::Whole)?
         {
             tx.execute(
                 "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
@@ -2035,14 +2340,32 @@ impl PostgresStore {
         } = &pending.command;
         // Its account's partition read again under the partition's lock
         // (section 6.3): an account found in another is acted on there.
-        let now: String = tx
+        let here: Option<String> = tx
             .query_opt(
                 "SELECT partition FROM book_account WHERE account_id = $1",
                 &[account_id],
             )
             .map_err(unavailable)?
-            .map(|row| row.get(0))
-            .unwrap_or_else(|| first_partition_of(account_id).to_string());
+            .map(|row| row.get(0));
+        // No row here, and the book has other databases (step 3d; section
+        // 6.8; PR CI 45339243058): closed in another toward this partition
+        // and not opened here yet -- this database holds no row of it
+        // until its open copies it -- or in none. Which, the other
+        // databases' rows say, and they are read before a transaction,
+        // never under this partition's lock (the review of 2026-11-24,
+        // findings 1 and 3): so it is answered moved to no partition,
+        // and its act asks them and comes again. Never taken for one in
+        // its first partition unasked.
+        if here.is_none()
+            && !pending.command.nowhere_else
+            && !crate::moves::is_open_key(idempotency_key)
+            && crate::store::is_account(account_id)
+            && self.partitions > 1
+            && self.databases.get().is_some_and(|linked| linked.len() > 1)
+        {
+            return Ok(Err(StoreError::Moved(String::new())));
+        }
+        let now = here.unwrap_or_else(|| first_partition_of(account_id).to_string());
         if now != partition {
             return Ok(Err(StoreError::Moved(now)));
         }
@@ -2188,11 +2511,43 @@ impl PostgresStore {
     /// the writer's start, else at a store's first act or rebuild.
     fn adopt_epoch(&self, starting: bool) -> Result<u64> {
         let mut conn = self.conn()?;
-        conn.execute(
-            "UPDATE book_partition_head SET origin = $1 WHERE origin = '' AND $1 <> ''",
-            &[&meridian_changes::origin()],
-        )
-        .map_err(unavailable)?;
+        // Each head made with no origin -- a raised `bor.partitions`' new
+        // ones (`make_partitions`) -- stamped with this deployment's. In
+        // the lock order (`raise`): the control head, step 1, held
+        // before the heads stamped, step 3, which the statement takes as
+        // the table holds them, not by partition. So a takeover, a look
+        // that raises or a rebuild, which take the heads by partition, is
+        // wholly before the stamp or after it (the re-review of b496c411,
+        // finding 1: with no lock before it, the stamp held `P4` and
+        // waited for `P10`, a takeover the other way round).
+        // Asked first with no lock, and the control head taken only where
+        // there is one to stamp: at nearly every start, first act and
+        // rebuild there is none, and it waits for nothing (the review of
+        // df147bbd, finding 5). A head made after the asking is stamped by
+        // the next adopt.
+        let origin = meridian_changes::origin();
+        let unstamped = !origin.is_empty()
+            && conn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM book_partition_head WHERE origin = '')",
+                    &[],
+                )
+                .map_err(unavailable)?
+                .get::<_, bool>(0);
+        if unstamped {
+            let mut tx = conn.transaction().map_err(unavailable)?;
+            tx.execute(
+                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                &[&CONTROL_PARTITION],
+            )
+            .map_err(unavailable)?;
+            tx.execute(
+                "UPDATE book_partition_head SET origin = $1 WHERE origin = ''",
+                &[&origin],
+            )
+            .map_err(unavailable)?;
+            tx.commit().map_err(unavailable)?;
+        }
         if !self.groups.several() {
             let epoch: i64 = conn
                 .query_one(
@@ -2208,6 +2563,10 @@ impl PostgresStore {
             // does, so it writes them under its own epoch and the writer
             // that held them is fenced. Never at a store's first act: a
             // store a tool opens at one group takes nothing over.
+            // INTERIM(v32): it can't tell a lowered count from a raised one
+            // with this member the stale one (run 46082830508); gone when
+            // v32 items 1 and 3 record the count, ordered, in the ownership
+            // record.
             let _alone = starting.then(|| self.adopting.lock().expect("adopting poisoned"));
             if starting && self.fence.epoch() == 0 {
                 let held_apart: bool = conn
@@ -2269,6 +2628,31 @@ impl PostgresStore {
         }
     }
 
+    /// The partition the record holds `command`'s account in
+    /// ([`Self::found`]), for its act. Closed in another database toward a
+    /// partition this group writes and not opened in it: held but for the
+    /// open, as an account between its close and its open within one
+    /// database is (section 6.8). In no database's row: noted on the
+    /// command, so its batch takes it for one in its first partition.
+    fn found_for(&self, command: &mut Command) -> Result<String> {
+        match self.found(&command.account_id)? {
+            Found::Opening(to)
+                if self.groups.owns(&to)
+                    && !crate::moves::is_open_key(&command.idempotency_key) =>
+            {
+                Err(StoreError::Held(format!(
+                    "account {} is moving to {to}: ask again in a moment",
+                    command.account_id
+                )))
+            }
+            Found::Nowhere(first) => {
+                command.nowhere_else = true;
+                Ok(first)
+            }
+            Found::Here(now) | Found::Elsewhere(now) | Found::Opening(now) => Ok(now),
+        }
+    }
+
     /// One try of [`Store::act`].
     fn act_once(
         &self,
@@ -2284,12 +2668,13 @@ impl PostgresStore {
         if self.fence.epoch() == 0 {
             self.adopt_epoch(false)?;
         }
-        let command = Command {
+        let mut command = Command {
             account_id: account_id.to_string(),
             message_id: message_id.to_string(),
             idempotency_key: idempotency_key.to_string(),
             request: request.to_vec(),
             shard: shard.cloned(),
+            nowhere_else: false,
         };
         // An account never placed, with several partitions: placed by its
         // owner label first, never by its ID instead (step 3d; ruled
@@ -2315,7 +2700,7 @@ impl PostgresStore {
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
                 // handed on: the account may have moved to this group's.
-                let found = self.found(account_id)?;
+                let found = self.found_for(&mut command)?;
                 if found != partition {
                     self.place(account_id, &found);
                     partition = found;
@@ -2337,6 +2722,13 @@ impl PostgresStore {
                     self.batch(&partition, batch, decider)
                 });
             match acted {
+                // No row of it here: where the other databases hold it,
+                // read outside its batch's transaction.
+                Err(StoreError::Moved(now)) if now.is_empty() => {
+                    let found = self.found_for(&mut command)?;
+                    self.place(account_id, &found);
+                    partition = found;
+                }
                 Err(StoreError::Moved(now)) => {
                     self.place(account_id, &now);
                     partition = now;
@@ -2412,6 +2804,12 @@ impl Store for PostgresStore {
 
     fn writes(&self, account_id: &str) -> bool {
         self.groups.owns(&self.placed(account_id))
+    }
+
+    fn owner_changes(&self) -> u64 {
+        (0..self.partitions)
+            .map(|n| self.groups.changes_of(&crate::store::partition_named(n)))
+            .sum()
     }
 
     fn owe_control(&self, record: &crate::control::Owed, kept_at_ns: i64) -> Result<()> {
@@ -2665,7 +3063,7 @@ impl Store for PostgresStore {
             // A group past the first: its own row's (step 3d).
             return Ok(own_epoch(&mut *conn, self.groups.mine())?.unwrap_or(0));
         }
-        let anchor = anchor_of(&mut *conn, self.groups)?;
+        let anchor = anchor_of(&mut *conn, self.groups, None)?;
         let Some(anchor) = anchor else {
             return Ok(0);
         };
@@ -3132,7 +3530,14 @@ impl Store for PostgresStore {
         }
         // Rebuilt only by the writer whose epoch every partition holds.
         let epochs = tx
-            .query("SELECT epoch FROM book_partition_head FOR UPDATE", &[])
+            // The lock order (`raise`): the control head first, by
+            // name, then the other heads by partition, as `raise` takes
+            // them.
+            .query(
+                "SELECT epoch FROM book_partition_head
+                  ORDER BY partition <> $1, partition FOR UPDATE",
+                &[&CONTROL_PARTITION],
+            )
             .map_err(unavailable)?;
         for row in epochs {
             self.fence.admits(row.get::<_, i64>(0) as u64)?;
@@ -3734,11 +4139,56 @@ fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
 /// who raised it and why (step 3b, `WriterTookOver`): answer the epoch. What
 /// a takeover does, and a writer on a new database timeline (contract v30,
 /// stage C). Another group's partitions keep theirs (step 3d).
+///
+/// # The lock order
+///
+/// The one order in which a transaction of the book takes more than one of
+/// the rows that keep an epoch (the review of 6ff9564e, finding 1), kept
+/// here and named at each other place that takes them:
+///
+/// 1. the control partition's head;
+/// 2. the `book_writer_group` rows, ascending by group;
+/// 3. the other heads, by partition.
+///
+/// A transaction may pass a step over; it never goes back to an earlier
+/// one. The control head is taken by name -- by its own statement, or put
+/// first in an `ORDER BY` -- never by where a database's collation sorts
+/// `control` among `P0..Pn`: after them in the chart's database, before
+/// them under glibc's or ICU's `en_US`.
 fn raise(
     tx: &mut postgres::Transaction<'_>,
     by: &meridian_changes::TookOver,
     groups: Groups,
 ) -> std::result::Result<u64, postgres::Error> {
+    // The lock order (above), whichever group raises. First the
+    // control partition's head: every raise in a database waits here for
+    // the one before it, holding nothing, so no two wait for each other
+    // further on (the review of 6ff9564e, finding 1: group 0's raise took
+    // it first and another group's last, where the database sorts
+    // `control` after `P0`).
+    tx.execute(
+        "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+        &[&CONTROL_PARTITION],
+    )?;
+    // Second, each `book_writer_group` row this raise sets, ascending:
+    // every group's at one group, this group's own past group 0 (group
+    // 0's epoch is the control head's, held above). A move's open reads
+    // its group's epoch under the same lock (`group_epoch_held`), so the
+    // two are in order: the open first, and its head is read here and
+    // raised; or this first, and the open is at the epoch raised.
+    if !groups.several() {
+        tx.execute(
+            "SELECT 1 FROM book_writer_group ORDER BY writer_group FOR UPDATE",
+            &[],
+        )?;
+    } else if !groups.holds_control() {
+        tx.execute(
+            "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
+            &[&(groups.mine() as i32)],
+        )?;
+    }
+    // Third, the other heads, by partition. The control head is among
+    // them wherever the database sorts it, and is held already.
     let owned: Vec<String> = tx
         .query(
             "SELECT partition, writer_group FROM book_partition_head ORDER BY partition FOR UPDATE",
@@ -3863,23 +4313,122 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
 /// The partition `groups`' group reads its epoch from: `control` with one
 /// group or for group 0, else the first partition it owns; none where it
 /// owns none.
+///
+/// For a writer at epoch `mine`, never a head never written at another
+/// epoch while its group's own epoch is `mine`: made at the control
+/// partition's for a partition this group owns (`make_partitions`, a raised
+/// `bor.partitions`), it is taken at the group's epoch by its first batch,
+/// by this same rule under its head's lock (`try_batch`), and names no
+/// deposer until then (step 3d; section 6.8; PR CI 46568176771, failover
+/// tolerant: P0 moved to group 0 by hand left P1, never written at the
+/// control partition's epoch, the first group 1 owned, and its writer
+/// stepped down on "the store's epoch is 1, another writer's"). A takeover
+/// of the group raises its own row with every partition it owns, so a
+/// writer taken over, its epoch not its group's, still reads that head as
+/// another's; and a head another group's takeover raised
+/// ([`taken_over`]) is read as that writer's. So is a head that names
+/// another group ([`names_no_other`]): one past this member's count, which
+/// `owned_in_row` reads as its rendezvous owner's, given it by the switch
+/// at its own epoch while a raised count rolls out (section 6.3; the review
+/// of 1dffd174, point 2).
 fn anchor_of(
     client: &mut impl GenericClient,
     groups: meridian_changes::groups::Groups,
+    mine: Option<u64>,
 ) -> Result<Option<String>> {
     if groups.holds_control() {
         return Ok(Some(CONTROL_PARTITION.to_string()));
     }
+    let heads = client
+        .query(
+            "SELECT partition, writer_group, sequence, epoch FROM book_partition_head
+              WHERE epoch <> -1 ORDER BY partition",
+            &[],
+        )
+        .map_err(unavailable)?;
+    let owned: Vec<&Row> = heads
+        .iter()
+        .filter(|head| owned_in_row(groups, head))
+        .collect();
+    let unwritten_at_another = |head: &Row| {
+        head.get::<_, i64>(2) == 0 && mine.is_some_and(|mine| head.get::<_, i64>(3) as u64 != mine)
+    };
+    // The first head it owns decides, unless it was never written and is
+    // at another epoch while the group's own is the writer's: only then
+    // are the group's own epoch and the takeovers' records read, once each.
+    let Some(first) = owned.first() else {
+        return Ok(None);
+    };
+    if !unwritten_at_another(first) || own_epoch(client, groups.mine())? != mine {
+        return Ok(Some(first.get(0)));
+    }
+    let epochs: Vec<i64> = owned
+        .iter()
+        .filter(|head| unwritten_at_another(head))
+        .map(|head| head.get(3))
+        .collect();
+    let taken = taken_over(client, &epochs)?;
+    Ok(owned
+        .iter()
+        .find(|head| {
+            !unwritten_at_another(head)
+                || !names_no_other(groups, head)
+                || taken.contains(&(head.get(3), head.get(0)))
+        })
+        .map(|head| head.get(0)))
+}
+
+/// Whether the head `row` (its partition, then its `writer_group`) names
+/// no group but `groups`' own: none, as `make_partitions` makes it, or
+/// this one.
+fn names_no_other(groups: Groups, row: &Row) -> bool {
+    row.get::<_, Option<i32>>(1)
+        .is_none_or(|group| group as u32 == groups.mine())
+}
+
+/// The heads the recorded takeovers at `epochs` raised, each as its epoch
+/// and its partition: what [`raised_by_a_takeover`] reads of one head,
+/// read of a look's every head in one query (the review of 1dffd174, point
+/// 6: a raised `bor.partitions` leaves a group tens of heads never written,
+/// each asked of at every look).
+fn taken_over(
+    client: &mut impl GenericClient,
+    epochs: &[i64],
+) -> Result<std::collections::HashSet<(i64, String)>> {
     Ok(client
         .query(
-            "SELECT partition, writer_group FROM book_partition_head WHERE epoch <> -1
-              ORDER BY partition",
-            &[],
+            "SELECT epoch, unnest(partitions) FROM book_writer_took_over WHERE epoch = ANY ($1)",
+            &[&epochs],
         )
         .map_err(unavailable)?
         .iter()
-        .find(|row| owned_in_row(groups, row))
-        .map(|row| row.get::<_, String>(0)))
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+/// Whether a recorded takeover raised `partition`'s head to `epoch`: the
+/// takeover's record at that epoch names the partition
+/// (`book_writer_took_over`, written by `raise` with the heads it raises
+/// and by `record_adopted`). A head never written at an epoch not its
+/// group's writer's is that writer's to take at its own only where none
+/// did. Made at the control partition's epoch (`make_partitions`), after
+/// that epoch's takeover, it is named by none. Raised by another group's
+/// writer -- one at another count, which a lowered count or a raised one's
+/// rollout leaves beside this one (section 6.3) and whose takeover raises
+/// no row of this group's -- it is named by that writer's, and is its (the
+/// review of 9c382a7f, finding 3). A record read, nothing written.
+fn raised_by_a_takeover(
+    client: &mut impl GenericClient,
+    partition: &str,
+    epoch: u64,
+) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM book_writer_took_over WHERE epoch = $1 AND $2 = ANY (partitions)",
+            &[&(epoch as i64), &partition],
+        )
+        .map_err(unavailable)?
+        .is_some())
 }
 
 /// Whether `groups`' group owns the head `row` (its partition, then its
@@ -4047,26 +4596,47 @@ fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip
 /// "commit(s) at an epoch no takeover recorded"). Its move waits at the
 /// gate until its writer has taken over ([`PostgresStore::group_ready`]).
 fn group_epoch(client: &mut impl GenericClient, group: u32) -> Result<u64> {
-    own_epoch(client, group)?.ok_or_else(|| {
-        StoreError::Unavailable(format!(
-            "writer group {group} has no epoch in this database yet: its writer has not taken over, \
-             so nothing is moved to it"
-        ))
-    })
+    own_epoch(client, group)?.ok_or_else(|| no_epoch_yet(group))
+}
+
+fn no_epoch_yet(group: u32) -> StoreError {
+    StoreError::Unavailable(format!(
+        "writer group {group} has no epoch in this database yet: its writer has not taken over, \
+         so nothing is moved to it"
+    ))
 }
 
 /// Writer group `group`'s own epoch in this database: the control
 /// partition's for group 0, its `book_writer_group` row's past it; none
 /// where it has no row yet.
 fn own_epoch(client: &mut impl GenericClient, group: u32) -> Result<Option<u64>> {
+    epoch_row(client, group, "")
+}
+
+/// [`group_epoch`], its row held against a takeover until `tx` ends: read
+/// `FOR SHARE`, which waits for a takeover raising it and reads what that
+/// committed, and which a takeover's `raise` waits for, locking the row
+/// before it reads the heads. So a head written in `tx` at this epoch is
+/// never under one a takeover raised meanwhile without raising the head
+/// (the review of 9c382a7f, finding 4: a move's open read the epoch, a
+/// takeover of its group committed, and the open wrote the head at the
+/// epoch before it -- the writer taken over admitted, its successor
+/// fenced). Steps 1 and 2 of the lock order (`raise`): group 0's is
+/// the control head, a later group's its own row, and the head the caller
+/// then writes is step 3. So never asked for while `tx` holds a head.
+fn group_epoch_held(tx: &mut postgres::Transaction<'_>, group: u32) -> Result<u64> {
+    epoch_row(tx, group, " FOR SHARE")?.ok_or_else(|| no_epoch_yet(group))
+}
+
+fn epoch_row(client: &mut impl GenericClient, group: u32, held: &str) -> Result<Option<u64>> {
     let row = if group == 0 {
         client.query_opt(
-            "SELECT epoch FROM book_partition_head WHERE partition = $1",
+            &format!("SELECT epoch FROM book_partition_head WHERE partition = $1{held}"),
             &[&CONTROL_PARTITION],
         )
     } else {
         client.query_opt(
-            "SELECT epoch FROM book_writer_group WHERE writer_group = $1",
+            &format!("SELECT epoch FROM book_writer_group WHERE writer_group = $1{held}"),
             &[&(group as i32)],
         )
     }
@@ -4147,6 +4717,45 @@ impl PostgresStore {
     pub fn tip(&self, partition: &str) -> Result<Option<Tip>> {
         let mut conn = self.conn()?;
         tip_of(&mut *conn, partition)
+    }
+
+    /// This database's head of `partition`: its sequence, and whether it is
+    /// written here -- never a move's pointer, where a move let it go
+    /// (its epoch `POINTER_EPOCH`); none where it holds no head of it. The
+    /// head row alone, for a read that asks before every answer
+    /// ([`crate::spread::Spread`]): it commits nothing, so follows no
+    /// timeline first. Asked on a connection waited for as any read's is
+    /// where the read is `sent` here -- it reads here next, and a pool busy
+    /// for a moment refuses nothing (the review of 2026-11-23 of this
+    /// routing, finding 2) -- and for [`HEAD_CHECKOUT`] at most in any
+    /// other database.
+    ///
+    /// INTERIM(v32): asked before every read naming an account only because
+    /// a member's view of the writer groups is read on a timer; gone when
+    /// v32 holds that a read with `read_after` is never answered from a
+    /// copy a move let go.
+    pub fn head_at(&self, partition: &str, sent: bool) -> Result<Option<(u64, bool)>> {
+        self.head_asks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let conn = if sent {
+            self.pool.get()
+        } else {
+            self.pool.get_timeout(HEAD_CHECKOUT)
+        };
+        Ok(conn
+            .map_err(unavailable)?
+            .query_opt(
+                "SELECT sequence, epoch <> -1 FROM book_partition_head WHERE partition = $1",
+                &[&partition],
+            )
+            .map_err(unavailable)?
+            .map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
+    }
+
+    /// How many heads [`Self::head_at`] has been asked here.
+    #[doc(hidden)]
+    pub fn heads_asked(&self) -> u64 {
+        self.head_asks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The accounts this database places in `partition`.
@@ -4854,10 +5463,24 @@ impl PostgresStore {
     /// `partition`'s head here opened at `closing`, its digest `digest`,
     /// named writer group `group`'s at its epoch in this database: a move's
     /// target, once its source let go. Answers the epoch.
+    ///
+    /// Bounded ([`OPEN_BOUND`]): a mover frozen here holds its group's
+    /// epoch against a takeover no longer than that, and one slow but live
+    /// no longer than a serving statement waits. An open that runs out
+    /// fails as any open that fails: the caller's move fails, or lets the
+    /// partition go for the sweep to open.
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
-        let epoch = group_epoch(&mut tx, group)?;
+        tx.batch_execute(&format!(
+            "SET LOCAL lock_timeout = {bound};
+             SET LOCAL idle_in_transaction_session_timeout = {bound}",
+            bound = OPEN_BOUND.as_millis()
+        ))
+        .map_err(unavailable)?;
+        let epoch = group_epoch_held(&mut tx, group)?;
+        meridian_changes::moves::points::reached("book.open.epoch", partition)
+            .map_err(StoreError::Unavailable)?;
         tx.execute(
             "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
                                               last_digest, writer_group)

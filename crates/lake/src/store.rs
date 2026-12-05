@@ -46,6 +46,8 @@ pub enum StoreError {
     /// A write to a range a move is switching (step 3d; section 6.8, the
     /// hold): tried again until the switch ends, at most
     /// `moves.holdSeconds`, then refused OVERLOADED with a retry-after.
+    /// And a batch refused twice for more month tables than its
+    /// transaction makes (v31a.17): they are made before it is asked again.
     #[error("{0}")]
     Held(String),
 
@@ -73,6 +75,13 @@ pub enum StoreError {
     /// the part is recorded, and its sidecar exits.
     #[error("{0}")]
     ShardFenced(#[from] ShardFenced),
+
+    /// A well-formed act the store's state refuses until a person changes
+    /// it, naming the field (the second review of v31a-core-2, finding 3):
+    /// a shard's take whose epoch is held at the most one is.
+    /// FAILED_PRECONDITION.
+    #[error("{words}")]
+    FailedPrecondition { field: &'static str, words: String },
 }
 
 impl StoreError {
@@ -81,7 +90,8 @@ impl StoreError {
     /// epoch passed, SHARD_FENCED, and its sidecar exits (step 3d,
     /// checkpoint 5, item 32); this writer fenced, UNAVAILABLE with
     /// retry-after 1, to be asked again (items 110 and 120; review-c5n5
-    /// F1); every other failure as the store said it.
+    /// F1); a precondition, FAILED_PRECONDITION naming its field; every
+    /// other failure as the store said it.
     pub fn on_the_bus(self) -> String {
         match self {
             StoreError::Held(words) => meridian_bus::refusal_retrying(
@@ -93,6 +103,11 @@ impl StoreError {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
+            StoreError::FailedPrecondition { field, words } => meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::FailedPrecondition,
+                &[field.to_string()],
+                words,
+            ),
             other => other.to_string(),
         }
     }
@@ -1090,8 +1105,23 @@ pub trait Store: Send + Sync {
     /// Each partition's head.
     fn heads(&self) -> Result<BTreeMap<String, u64>>;
 
-    /// Rows kept per dataset, and of them those carrying a value as reported.
+    /// Rows kept per dataset, and of them those carrying a value as reported:
+    /// every row kept is read to count it, in every month of every dataset,
+    /// so never on a timer (v31a.17) -- [`Store::rows_in_force`] is.
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>>;
+
+    /// Per dataset holding any, its rows in force -- its row keys, each at
+    /// its version in force -- as the catalogue keeps the figure
+    /// (`lake_partition.in_force`): what the lake says of its size on a
+    /// timer, reading no row (v31a.17, the lake's lock budget). The sum of
+    /// [`Store::quality_counts`]' three, which reads the flagged rows too.
+    fn rows_in_force(&self) -> Result<BTreeMap<String, u64>> {
+        Ok(self
+            .quality_counts()?
+            .into_iter()
+            .map(|(dataset, (valid, suspicious, invalid))| (dataset, valid + suspicious + invalid))
+            .collect())
+    }
 
     /// Per dataset holding any, the rows in force carrying a value as
     /// reported -- each row key at its version in force ([`force_order`];

@@ -187,6 +187,94 @@ fn a_launched_plugin_is_admitted_by_a_hash_and_its_roles_topics() {
     );
 }
 
+/// A plugin launched after install is answered on its inboxes as a chart's
+/// is (the second review of v31a-core-2, finding 2): the runtime's
+/// credential publishes on them, whatever its roles -- a data plugin's
+/// write-ahead answers among them -- and hears none of them.
+#[test]
+fn the_runtime_answers_a_launched_plugin_on_its_inboxes() {
+    let contract = meridian_sidecar::Contract::embedded();
+    let launched = [
+        Launched {
+            instance_id: "kraken-2".into(),
+            roles: vec!["data".into()],
+            datasets: vec![],
+        },
+        Launched {
+            instance_id: "snaptrade-2".into(),
+            roles: vec!["custody".into()],
+            datasets: vec![],
+        },
+    ];
+    let hashes = BTreeMap::from([
+        ("kraken-2".to_string(), "$2b$12$abc".to_string()),
+        ("snaptrade-2".to_string(), "$2b$12$def".to_string()),
+    ]);
+    let (written, _) = configuration("", contract, &[], &launched, &hashes).unwrap();
+    let runtime = written
+        .lines()
+        .find(|line| line.contains("user: runtime,"))
+        .expect("admitted");
+    let list = |side: &str| {
+        runtime
+            .split(&format!("{side}: {{ allow: "))
+            .nth(1)
+            .and_then(|rest| rest.split(" }").next())
+            .expect("a list")
+            .to_string()
+    };
+    let (publish, subscribe) = (list("publish"), list("subscribe"));
+    for theirs in ["\"_INBOX.kraken-2.>\"", "\"_INBOX.snaptrade-2.>\""] {
+        assert!(publish.contains(theirs), "{publish}");
+        assert!(!subscribe.contains(theirs), "{subscribe}");
+    }
+    assert!(!written.contains("\"_INBOX.>\""), "{written}");
+}
+
+/// A plugin launched after install is answered as a chart's is by each core
+/// credential serving a request it may send (v31a, item 2, as restated
+/// 2026-11-20): the dashboard's, which every sidecar files a ticket with,
+/// and the instrument store's, which custody asks to resolve an identifier
+/// -- so their answers need no reply right a reload would forget. A data
+/// plugin, which asks the dashboard but not first run, is not answered by
+/// first run.
+#[test]
+fn a_launched_plugin_is_answered_on_its_inboxes_by_the_core_credentials_it_may_ask() {
+    let contract = meridian_sidecar::Contract::embedded();
+    let launched = [Launched {
+        instance_id: "snaptrade-2".into(),
+        roles: vec!["custody".into()],
+        datasets: vec![],
+    }];
+    let hashes = BTreeMap::from([("snaptrade-2".to_string(), "$2b$12$def".to_string())]);
+    let chart = [crate::broker::Instance::component(
+        "dashboard-1",
+        "dashboard",
+    )];
+    let (written, _) = configuration("", contract, &chart, &launched, &hashes).unwrap();
+    let publish = |user: &str| {
+        written
+            .lines()
+            .find(|line| line.contains(&format!("user: {user},")))
+            .and_then(|line| line.split("publish: { allow: ").nth(1))
+            .and_then(|rest| rest.split(" }").next())
+            .unwrap_or_else(|| panic!("{user} is admitted"))
+            .to_string()
+    };
+    for answering in ["dashboard-1", "instrument", "runtime"] {
+        assert!(
+            publish(answering).contains("\"_INBOX.snaptrade-2.>\""),
+            "{answering}: {}",
+            publish(answering)
+        );
+    }
+    assert!(
+        !publish("first-run").contains("\"_INBOX.snaptrade-2.>\""),
+        "{}",
+        publish("first-run")
+    );
+}
+
 #[test]
 fn a_launched_plugins_entitled_datasets_are_read_from_its_annotation() {
     let mut entitled = deployment(Some("reporting-1"), Some("reporting"));
@@ -201,4 +289,27 @@ fn a_launched_plugins_entitled_datasets_are_read_from_its_annotation() {
         Instance::Plugin { datasets, .. } => assert_eq!(datasets.len(), 2),
         other => panic!("{other:?}"),
     }
+}
+
+/// The cost field of a launched credential's hash, as the broker reads it:
+/// `$2b$<cost>$<salt and hash>`.
+fn cost_of(hash: &str) -> u32 {
+    let fields: Vec<&str> = hash.split('$').collect();
+    assert_eq!(fields.len(), 4, "not a bcrypt hash: {hash}");
+    fields[2].parse().expect("a cost")
+}
+
+/// A launched credential is hashed at bcrypt's minimum cost: a minted
+/// password is too long to guess at any cost, and the broker hashes each one
+/// before it starts.
+#[test]
+fn a_launched_credential_is_hashed_at_bcrypts_minimum_cost() {
+    let password = mint();
+    let hashed = hash(&password).unwrap();
+    assert_eq!(cost_of(&hashed), LAUNCHED_HASH_COST, "{hashed}");
+    assert!(bcrypt::verify(&password, &hashed).unwrap());
+    assert!(
+        bcrypt::hash(&password, LAUNCHED_HASH_COST - 1).is_err(),
+        "{LAUNCHED_HASH_COST} is not bcrypt's minimum"
+    );
 }

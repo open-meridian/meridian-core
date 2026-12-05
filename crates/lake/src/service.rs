@@ -132,7 +132,7 @@ pub const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its
 /// dataset's cadence where that is longer.
-pub const WANT_LEASE_NS: i64 = 30 * 1_000_000_000;
+pub use meridian_bus::constants::WANT_LEASE_NS;
 pub const SET_SOURCE_PRIORITY: &str = "platform.lake.command.set-source-priority";
 pub const LIST_PRICES: &str = "platform.lake.query.list-prices";
 /// W10.10 (contract v26): one bounded, read-only query over a kind.
@@ -407,7 +407,7 @@ const UNSETTLED_FOR_NS: i64 = 15 * 1_000_000_000;
 /// How long a read that asked a source for a dataset served, not kept,
 /// waits for the served answer (W10.7, "the lake answers the waiting
 /// reader"; ruling 734): within every reader's own read timeout.
-pub const SERVED_WAIT: Duration = Duration::from_secs(3);
+pub use meridian_bus::constants::SERVED_WAIT;
 
 /// How many series' records a ListSeries asks the instrument store at once.
 const SERIES_ASKED_AT_ONCE: usize = 32;
@@ -744,6 +744,17 @@ fn row_keys(rows: &[Observation]) -> Vec<(i16, String)> {
 fn refusal_of(failed: crate::store::StoreError, field: &str, keys: &[(i16, String)]) -> String {
     if let Some(refused) = crate::store::key_fixed_refusal(&failed, field, keys) {
         return refused;
+    }
+    failed.on_the_bus()
+}
+
+/// One of the listing's counts refused: for load with its retry-after where
+/// one read of it was under way and this request's wait for it ended, or
+/// that read failed (the hot layer's `Count`), counted as a refusal for
+/// load; as the store said it otherwise.
+fn count_refused(failed: crate::store::StoreError) -> String {
+    if matches!(failed, crate::store::StoreError::Held(_)) {
+        meridian_budget::count_refusal();
     }
     failed.on_the_bus()
 }
@@ -3096,6 +3107,79 @@ impl Lake {
         })
     }
 
+    /// A write-ahead stream lost under its writer, marked
+    /// ([`crate::write_ahead::Writer::lost`]; the consensus of 2026-11-28,
+    /// run 46090125342): what it held between `after_at_ns` and
+    /// `until_at_ns` that the lake had not recorded is lost, which rows and
+    /// whether any not known. A gap for each dataset of `valid_before` --
+    /// those the store keeps as written through the stream under `stream`,
+    /// the writer's key -- from the earlier of the window's start and the
+    /// dataset's latest valid time recorded, to the window's end, over
+    /// every subject (none named); or, where none is kept, the one gap
+    /// that names no dataset. Committed as one under the writer's place
+    /// `position`, which does not move; a writer with no place commits none
+    /// (the review's finding 7), each gap then its own record.
+    ///
+    /// Every one is unrecovered, a dataset's that declares `backfill` too:
+    /// a want asks for 1 to 500 subjects, and nobody can say whose rows the
+    /// stream held, so nothing can be asked again within the contract
+    /// (stopped for a proposal, 2026-11-28).
+    ///
+    /// INTERIM(v32): v32 takes the stream off the write path.
+    pub fn record_lost(
+        &self,
+        stream: &str,
+        position: Option<crate::store::WriteAheadPosition>,
+        after_at_ns: i64,
+        until_at_ns: i64,
+        valid_before: &BTreeMap<String, i64>,
+    ) -> Result<Vec<meridian_domain::v1::DatasetGap>, crate::store::StoreError> {
+        use meridian_domain::v1::{GapCause, GapState};
+        let now = self.clock.now_ns();
+        let gap = |dataset: &str, valid_from_ns: i64| meridian_domain::v1::DatasetGap {
+            gap_id: gap_id(now),
+            dataset: dataset.to_string(),
+            subjects: Vec::new(),
+            valid_from_ns: valid_from_ns.min(until_at_ns),
+            valid_until_ns: until_at_ns,
+            cause: GapCause::WriteAheadBound as i32,
+            state: GapState::Unrecovered as i32,
+            recorded_at_ns: now,
+            found_in_gap_id: String::new(),
+        };
+        let gaps: Vec<meridian_domain::v1::DatasetGap> = if valid_before.is_empty() {
+            vec![gap("", after_at_ns)]
+        } else {
+            valid_before
+                .iter()
+                .map(|(dataset, valid_ns)| gap(dataset, after_at_ns.min(*valid_ns)))
+                .collect()
+        };
+        match position {
+            Some(at) => {
+                self.store.record_write_ahead(
+                    crate::store::WriteAheadBatch {
+                        stream: stream.to_string(),
+                        after: Some(at),
+                        through: at,
+                        gaps: gaps.clone(),
+                        ..Default::default()
+                    },
+                    now,
+                )?;
+            }
+            None => {
+                for gap in &gaps {
+                    self.store.record_gap(gap)?;
+                }
+            }
+        }
+        for gap in gaps.clone() {
+            self.gap_recorded(gap);
+        }
+        Ok(gaps)
+    }
+
     /// A new gap's ID, at the lake's time.
     pub fn new_gap_id(&self) -> String {
         gap_id(self.clock.now_ns())
@@ -4304,7 +4388,7 @@ impl Lake {
     /// Rows past each dataset's retention removed, each removal recorded.
     pub fn apply_retention(&self) {
         for (dataset, rows) in self.rows_per_dataset() {
-            tracing::info!(dataset, lake_rows_per_dataset = rows, "rows kept");
+            tracing::info!(dataset, lake_rows_per_dataset = rows, "rows in force");
         }
         let now = self.clock.now_ns();
         let config = self.config();
@@ -5991,6 +6075,18 @@ impl Lake {
         until: std::time::Instant,
     ) -> Result<meridian_domain::v1::ShardTookOver, String> {
         let meta = envelope.meta.clone().unwrap_or_default();
+        // INTERIM(v32): sent by the instance's own credential -- the owner
+        // of the inbox the take is answered on -- or refused before anything
+        // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
+        // when v32 binds the sender at the broker by the request's subject.
+        if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
+            return Err(refusal_with_status(
+                RefusalStatus::PermissionDenied,
+                &["instance".to_string()],
+                "instance: a take sent by another instance's credential is refused; a sidecar \
+                 takes its own instance's shards alone",
+            ));
+        }
         if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
             return Err(refusal_with_status(
                 RefusalStatus::PermissionDenied,
@@ -6010,6 +6106,16 @@ impl Lake {
                 RefusalStatus::InvalidArgument,
                 &["lease_uid".to_string()],
                 "lease_uid: the uid of the Lease the sidecar took",
+            ));
+        }
+        // A Lease's transitions are an int32: more is no Lease's, and would
+        // number an epoch past the most one is (the review of v31a-core-2,
+        // F1(b)).
+        if request.lease_transitions > meridian_changes::shard_fence::EPOCH_MOST {
+            return Err(refusal_with_status(
+                RefusalStatus::InvalidArgument,
+                &["lease_transitions".to_string()],
+                "lease_transitions: a Lease's transitions are an int32, and these are past it",
             ));
         }
         if std::time::Instant::now() >= until {
@@ -6314,24 +6420,15 @@ impl Lake {
         // 816: one listing took 1,068 ms on dev counting a chain's rows), and
         // each of the rows in force, as the quality counts are (ruling 1006
         // (c)).
-        let unconverted = self
-            .store
-            .unconverted_counts()
-            .map_err(|failed| failed.to_string())?;
+        let unconverted = self.store.unconverted_counts().map_err(count_refused)?;
         let misses = self
             .store
             .miss_counts()
             .map_err(|failed| failed.to_string())?;
-        let flagged = self
-            .store
-            .closed_day_counts()
-            .map_err(|failed| failed.to_string())?;
+        let flagged = self.store.closed_day_counts().map_err(count_refused)?;
         // Contract v29 (W10.9; ruling 619 (2)): the rows in force by
         // effective state.
-        let quality = self
-            .store
-            .quality_counts()
-            .map_err(|failed| failed.to_string())?;
+        let quality = self.store.quality_counts().map_err(count_refused)?;
         let mut reply = ListDatasetsReply::default();
         for (dataset, held) in &config.datasets {
             // A data plugin learns its own datasets' licences (contract v20,
@@ -8869,12 +8966,13 @@ impl Lake {
         per_second
     }
 
-    /// Rows kept per dataset: what the `lake_rows_per_dataset` band reads.
+    /// Rows in force per dataset -- its row keys, each at its version in
+    /// force -- from the catalogue's figure: what the `lake_rows_per_dataset`
+    /// band reads, on retention's timer. Not every version kept, which only
+    /// reading every month of every dataset counts (v31a.17, the lake's
+    /// lock budget: that read was the first refused on dev).
     pub fn rows_per_dataset(&self) -> BTreeMap<String, u64> {
-        self.store
-            .counts()
-            .map(|c| c.into_iter().map(|(d, (rows, _))| (d, rows)).collect())
-            .unwrap_or_default()
+        self.store.rows_in_force().unwrap_or_default()
     }
 
     /// The business date a moment falls on in UTC: a convenience for a

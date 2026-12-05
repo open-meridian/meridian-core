@@ -66,11 +66,13 @@ fn inputs(url: &str) -> Inputs {
             ("dashboard", url.to_string()),
         ],
         volume: Some(64 * 1024 * 1024 * 1024),
+        filesystem: None,
         memory_limit: None,
         max_connections: None,
         max_payload: 1024 * 1024,
         backups: None,
         backup_configured: false,
+        sidecars: None,
         now_ns: 1_792_800_000_000_000_000,
         database_waits_at_most: Duration::from_secs(30),
     }

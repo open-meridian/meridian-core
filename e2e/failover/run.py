@@ -51,7 +51,10 @@ for 30 s under the driver's load: no takeover, no write outage, no
 readiness flap); `write-ahead-bound` (HA only, stage C: the lake's writer
 cut from the broker past a short `lake.writeAhead.maxAge`, so the stream
 drops what it held: the gap recorded with the next batch, asked again
-where its dataset declares backfill, and read where the dataset is).
+where its dataset declares backfill, and read where the dataset is);
+`broker-crash-loop` (v31a item 6a, a NIGHT class in no profile's default:
+the broker's server killed outright five times in a row, each back within
+60 s, nothing acknowledged lost and nothing doubled).
 
 The buy-side trust targets (contract v30, stage C; the resilience spec's
 section 15), after every class: the data driver reads its own price back
@@ -87,6 +90,7 @@ and no job keeps. No platform: the conductor waits for an enrolment
 nobody gives. No value of a secret, a key or a password is ever printed.
 """
 
+import atexit
 import base64
 import datetime
 import http.client
@@ -292,7 +296,7 @@ SCALE_FIGURES = os.environ.get("E2E_WRITE_SCALE_FIGURES", ".e2e-write-scale.json
 
 # The classes that read RPO through the stores themselves, and say it in
 # their claims; after every other, the driver's rows are held all the same.
-RPO_IN_CLASS = {"db-primary", "torn-write", "zone"}
+RPO_IN_CLASS = {"db-primary", "torn-write", "zone", "broker-crash-loop", "broker-disk-full"}
 # The oms driver's history (Jepsen's invoke/ok/fail/info), kept for Elle.
 HISTORY = os.environ.get("E2E_FAILOVER_HISTORY", ".e2e-failover-history.edn")
 
@@ -524,6 +528,7 @@ def claim(s, failure, component, seconds, bound, extra=None):
         s.check(True, f"{failure}: {component} measured (no bound is set for it yet)")
     else:
         s.check(line["held"], f"{failure}: {component} answered again within {bound}s")
+    return line["held"]
 
 
 def figure(what, **measured):
@@ -608,6 +613,15 @@ def install(s):
         if TLS:
             values += ["--set", "tls.internal.enabled=true"]
         values += ["--set", "zones={" + ",".join(ZONES) + "}"]
+        if broker_disk_asked():
+            # The JetStream servers' stores on the bounded filesystem, in
+            # volumes of the class's own (broker_disk_volumes), made once
+            # the servers' first claims are let go, below.
+            if not BROKER_DISK or not os.path.ismount(BROKER_DISK):
+                raise SystemExit(f"broker-disk-full needs a bounded filesystem mounted on this machine and on "
+                                 f"every node at E2E_BROKER_DISK ('{BROKER_DISK}'): failover-repeat's step "
+                                 "\"The broker's bounded disk\", and E2E_K3D_BROKER_DISK to e2e-cluster-k3d")
+            values += ["--set", f"broker.jetstream.storageClassName={BROKER_DISK_CLASS}"]
         values += ["--set", f"database.brought.patroniImage={POSTGRES_IMAGE}"]
     public = None
     if DRIVEN:
@@ -683,6 +697,8 @@ def install(s):
         kubectl("delete", "pvc", "--ignore-not-found", "--wait", "--timeout=120s",
                 *[f"jetstream-{broker_set()}-{i}" for i in range(servers)])
         kubectl("patch", "statefulset", broker_set(), "--type", "merge", "-p", pin)
+        if broker_disk_asked():
+            broker_disk_volumes(servers)
         kubectl("scale", "statefulset", broker_set(), f"--replicas={servers}")
         # Formed again before first run starts the stores, which make their
         # streams on it: CI run 43185314225's lake write-ahead stream, made
@@ -1342,8 +1358,11 @@ def served_between(since, until=None):
 
 def served_once(s, when, seconds=120):
     """Each subject served by one shard alone: within `seconds`, a moment
-    at which the pods' served sets of the last SERVING_S cover all of the
-    subjects, and none of them twice; then each held."""
+    at which SHARDS pods served in the last SERVING_S, their sets cover all
+    of the subjects, and none of them twice; then each held. The wait asks
+    what the checks ask (PR 147's CI, after the scale back: the pod that
+    stayed still covered all of them within the window, the wait passed
+    on its first look, and the check then found one pod serving)."""
     now = {}
 
     def once():
@@ -1351,7 +1370,8 @@ def served_once(s, when, seconds=120):
         now.clear()
         now.update(served_between(time.time() - SERVING_S))
         sets = list(now.values())
-        return (set().union(*sets) >= set(SHARD_SUBJECTS)
+        return (len(now) == SHARDS
+                and set().union(*sets) >= set(SHARD_SUBJECTS)
                 and all(sum(subject in held for held in sets) == 1 for subject in SHARD_SUBJECTS))
     happens(once, seconds, every=1.0)
     sets = list(now.values())
@@ -2046,6 +2066,39 @@ def write_ahead_made():
     return seen
 
 
+def broker_set_ready():
+    """Whether the broker's StatefulSet has finished rolling: every copy on
+    its current revision and ready."""
+    said = json.loads(out("get", f"statefulset/{broker_set()}", "-o", "json", check=False) or "{}")
+    status, want = said.get("status", {}), said.get("spec", {}).get("replicas")
+    return (want is not None and status.get("readyReplicas") == want and status.get("updatedReplicas") == want
+            and status.get("currentRevision") == status.get("updateRevision"))
+
+
+def broker_rolled_late(s):
+    """The broker's roll outlived its 300 s, and its check has failed
+    (PR #147's scaled run: a JetStream server sat "not current with the
+    meta leader" until its startup probe restarted it, so a three-server
+    roll took over six minutes). Before anything else: each server's
+    previous container's last lines and its health, which a run that moved
+    on had lost; then the run waits, once more and bounded as the roll was,
+    for the set to finish rolling and be ready, so the shard section after
+    begins on a whole broker rather than failing for the roll's sake."""
+    for server in broker_servers():
+        previous = kubectl("logs", server, "--previous", "--all-containers", "--tail=40", check=False)
+        status, health = monitored(server, ("/healthz",))["/healthz"]
+        print(f"    broker {server}: healthz {status} {health.strip()[:200]}; its previous container's last "
+              f"lines{':' if previous.returncode == 0 else ': none (no previous container)'}", flush=True)
+        for line in previous.stdout.decode(errors="replace").splitlines()[-40:] if previous.returncode == 0 else []:
+            print(f"      {line}", flush=True)
+    finished = kubectl("rollout", "status", f"statefulset/{broker_set()}", "--timeout=300s",
+                       check=False).returncode == 0
+    ready = finished and happens(broker_set_ready, 120)
+    print(f"    broker: after its check failed, the roll {'finished, every server ready' if ready else 'had still not finished'}"
+          f"; the shard section goes on", flush=True)
+    return ready
+
+
 def jetstream_rolled(s):
     """The broker's servers restarted one at a time, as an upgrade rolls
     them, and JetStream still there after: each analytics copy restarted
@@ -2063,6 +2116,8 @@ def jetstream_rolled(s):
     rolled = kubectl("rollout", "status", f"statefulset/{broker_set()}", "--timeout=300s",
                      check=False).returncode == 0
     s.check(rolled, "broker: its servers restarted one at a time")
+    if not rolled:
+        broker_rolled_late(s)
     if PROFILE == "ha":
         servers = len(broker_servers())
         happens(lambda: len(write_ahead_made()) == servers, 120)
@@ -2392,30 +2447,63 @@ def rpo_extra(rpo):
             "lake_rpo_s": rpo["lake"]["lost_s"]}
 
 
-def driver_rpo_held(s, after, rpo=None, lake_may_lose=False):
-    """Every acknowledged order kept, after a class; and every price, unless
-    the caller says the lake may lose some (no class does since the lake's
-    write-ahead stream, contract v30 stage E)."""
+def driver_rpo_held(s, after, rpo=None):
+    """Every acknowledged order and every acknowledged price kept, after a
+    class and for the whole run, in every profile. No caller may allow
+    loss (roadmap v31a item 10: the ha whole-run check once passed the
+    lake's losses as a note, fault 7's allowance)."""
     rpo = rpo or store_rpo()
     book, lake = rpo["book"], rpo["lake"]
     # Lost is in none of the store's databases; each one's count said.
     s.check(not book["lost"], f"{after}: every order and placement the book acknowledged is in it "
             f"({len(book['lost'])} lost{': ' + ', '.join(book['lost'][:5]) if book['lost'] else ''}; "
             f"{kept_words('held by', book['by_database'])})")
-    if lake_may_lose:
-        s.note(f"{after}: the lake lost {len(lake['lost'])} acknowledged row(s), within {lake['lost_s']}s "
-               f"(its commits are local; {kept_words('held by', lake['by_database'])})")
-    else:
-        s.check(not lake["lost"], f"{after}: every price the lake acknowledged is in it "
-                f"({len(lake['lost'])} lost{': ' + ', '.join(lake['lost'][:5]) if lake['lost'] else ''}; "
-                f"{kept_words('held by', lake['by_database'])})")
+    s.check(not lake["lost"], f"{after}: every price the lake acknowledged is in it "
+            f"({len(lake['lost'])} lost{': ' + ', '.join(lake['lost'][:5]) if lake['lost'] else ''}; "
+            f"{kept_words('held by', lake['by_database'])})")
     return rpo
+
+
+def acked_since(began_ms):
+    """Whether both stores have acknowledged the driver's writes since `began_ms`."""
+    return all(any(at > began_ms for at in driver_acked().get(kind, {}).values())
+               for kind in ("price", "order"))
 
 
 def acks_again(began_ms, seconds=90):
     """The driver acknowledged by both stores again after `began_ms`."""
-    return happens(lambda: all(any(at > began_ms for at in driver_acked().get(kind, {}).values())
-                               for kind in ("price", "order")), seconds, every=2)
+    return happens(lambda: acked_since(began_ms), seconds, every=2)
+
+
+BOOK_SAID = ".e2e-failover-book.log"
+
+
+def book_said():
+    """The book's members' logs -- its writers, standbys and readers, each
+    container's and its previous one's, timestamped -- kept beside the
+    driver's history (.e2e-failover-book.log, which CI keeps with
+    .e2e-cluster.log when any step fails). Elle checks the history after
+    the run has passed and its cluster is gone, and a read it refuses was
+    answered by a member whose log went with the cluster (merge-queue run
+    45104369464: which member answered was inferred, never shown). Never
+    decides the run: a log that cannot be read is said so in its place."""
+    parts = [f"== the book's members at the run's end, {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}"]
+    listed = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json",
+                            check=False) or "{}").get("items", [])
+    for pod in listed:
+        if not pod["metadata"].get("labels", {}).get("meridian.dev/component", "").startswith("bor"):
+            continue
+        pod_name = pod["metadata"]["name"]
+        spec = pod.get("spec", {})
+        for container in [c["name"] for c in spec.get("initContainers", []) + spec.get("containers", [])]:
+            for previous in ((), ("--previous",)):
+                said = kubectl("logs", pod_name, "-c", container, "--timestamps", f"--tail={SAID_LINES}",
+                               *previous, check=False, quiet=True)
+                parts.append(f"== {pod_name}, {container}{', before, if it restarted' if previous else ''}")
+                parts.append((said.stdout or said.stderr).decode(errors="replace"))
+    with open(BOOK_SAID, "w", encoding="utf-8") as kept:
+        kept.write("\n".join(parts))
+    print(f"R: the book's members' logs, kept in {BOOK_SAID}", flush=True)
 
 
 def driver_history(s):
@@ -2436,6 +2524,7 @@ def driver_history(s):
     history = driver_file("drive-oms", "/tmp/history.edn")
     with open(HISTORY, "w", encoding="utf-8") as kept:
         kept.write(history)
+    book_said()
     counts = {}
     for line in history.splitlines():
         kind = line.split(":type :", 1)[-1].split(",", 1)[0]
@@ -3046,6 +3135,85 @@ def broker_lost(s):
     s.check(healed, "broker: the killed server back")
     if PROFILE == "ha":
         made_again_since(s, began, "broker: a server cut off and killed")
+
+
+# The broker's server crashed this many times in a row (v31a item 6a).
+CRASH_LOOP = 5
+
+
+def doubled(history):
+    """Each order the driver's history read twice in one account, as
+    `key: number`: what an acknowledged write recorded twice looks like
+    there, from its acknowledged reads alone."""
+    found = set()
+    for line in history.splitlines():
+        if ":type :ok" not in line:
+            continue
+        read = re.search(r'\[\[:r "([^"]+)" \[([0-9 ]*)\]\]\]', line)
+        if not read:
+            continue
+        seen = set()
+        for number in read.group(2).split():
+            if number in seen:
+                found.add(f"{read.group(1)}: {number}")
+            seen.add(number)
+    return sorted(found)
+
+
+def broker_crash_loop(s):
+    """The broker's server killed outright five times in a row (v31a item
+    6a), each as soon as the last is answered for: a NIGHT class, run by
+    failover-repeat by hand (FAILURE=broker-crash-loop), in no profile's
+    default list. Each crash is held to the tolerant broker bound (60 s):
+    the server restarted, the book answering, and both stores acknowledging
+    the driver's writes again. Then nothing acknowledged is lost and no
+    order is in its account twice. The first crash not answered for ends
+    the loop, named and claimed as not held. The kubelet's restart backoff
+    grows with each crash (10, 20, 40, 80 s; the fault-injection report of
+    2026-11-20: 6.8 s to 90.7 s over five), so the fifth is past the bound
+    by construction until the broker's restart backoff is bounded: a
+    proposal, not yet a ruled design, and why no schedule runs this yet."""
+    print(f"F: broker-crash-loop: the broker's server killed outright {CRASH_LOOP} times in a row", flush=True)
+    wait_for("bor settled", lambda: members_settled("bor"), seconds=300)
+    bound = TOLERANT_BROKER
+    for n in range(1, CRASH_LOOP + 1):
+        what = f"broker-crash-loop: crash {n} of {CRASH_LOOP}"
+        servers = [p["metadata"]["name"] for p in pods("broker")]
+        victim = servers[0]
+        before = restarts(victim)
+        began = time.time()
+        crash(victim, "broker")
+        said = {}
+
+        def back():
+            said["restarted"] = restarts(victim) > before
+            said["book"] = said["restarted"] and answering("bor") is not None
+            said["acknowledged"] = said["book"] and (not DRIVEN or acked_since(int(began * 1000)))
+            return said["acknowledged"]
+        recovered = happens(back, bound, every=0.5)
+        took = time.time() - began
+        s.check(recovered, f"{what}: the broker's server restarted, the book answering and both stores "
+                f"acknowledging the driver's writes again within {bound}s"
+                + ("" if recovered else f" (restarted {said.get('restarted', False)}, the book answering "
+                   f"{said.get('book', False)}, writes acknowledged {said.get('acknowledged', False)})"))
+        if not recovered:
+            # Claimed too, so the ledger holds the crash that missed its
+            # bound and not only those that made it: how long it was waited
+            # on, past the bound, and that it was not back by then.
+            claim(s, "broker-crash-loop", "bor", took, bound,
+                  {"crash": n, "servers": len(servers), "recovered": False})
+            return
+        claim(s, "broker-crash-loop", "bor", took, bound, {"crash": n, "servers": len(servers)})
+        if DRIVEN:
+            driver_rpo_held(s, what)
+            twice = doubled(driver_file("drive-oms", "/tmp/history.edn"))
+            s.check(not twice, f"{what}: no order the driver was told was recorded is in its account twice "
+                    f"({len(twice)}{': ' + ', '.join(twice[:5]) if twice else ''})")
+        # Ready again before the next crash.
+        healed = happens(lambda: len(pods("broker")) == len(servers) and all(ready(p) for p in pods("broker")), 180)
+        s.check(healed, f"{what}: the broker's server ready again")
+        if not healed:
+            return
 
 
 # ── Storage: bit rot, a torn write, a volume lost (step 3b part 2) ─────────
@@ -4154,9 +4322,24 @@ def not_answered(began_ms, ended_ms):
     T's review, finding 7)."""
     found = []
     for p in driver_lines("/tmp/refused"):
-        if len(p) >= 5 and p[3].isdigit() and began_ms <= int(p[3]) <= ended_ms:
-            found.append((int(p[3]), p[1], " ".join(p[4:])))
+        said = refusal(p)
+        if said and began_ms <= said[1] <= ended_ms:
+            found.append((said[1], said[2], said[3]))
     return sorted(found)
+
+
+def refusal(p):
+    """A driver's refusal line (`REFUSED <kind> <id> <unix ms refused> <ms
+    taken> <words>`, driver.py) as (when its write began, when it was
+    refused, its kind, its words), or None for a line that is not one. A
+    line with no time taken (a driver from before PR CI 45225932982) began
+    when it was refused."""
+    if len(p) < 4 or not p[3].isdigit():
+        return None
+    at = int(p[3])
+    if len(p) >= 5 and p[4].isdigit():
+        return at - int(p[4]), at, p[1], " ".join(p[5:])
+    return at, at, p[1], " ".join(p[4:])
 
 
 # Two writes not answered this far apart or nearer are one stretch: the
@@ -4192,13 +4375,21 @@ def rollout_served(s, what, began_ms, groups, held):
     group's writer throughout."""
     every = not_answered(began_ms, int(time.time() * 1000))
     found = [refused for refused in every if UNSERVED in refused[2]]
+    missed = []
     for kind, component in SERVED_BY:
         mine = [at for at, said, _ in every if said == kind]
         span, stretches = longest_stretch(mine)
-        claim(s, f"rollout-{what}", component, span, TOLERANT_POD if SHAPE == "tolerant" else HA[component],
-              {"not_answered": len(mine), "stretches": stretches,
-               "unserved_refusals": len([at for at, said, _ in found if said == kind]),
-               "writer_groups": groups, "shape": SHAPE})
+        kept = claim(s, f"rollout-{what}", component, span, TOLERANT_POD if SHAPE == "tolerant" else HA[component],
+                     {"not_answered": len(mine), "stretches": stretches,
+                      "unserved_refusals": len([at for at, said, _ in found if said == kind]),
+                      "writer_groups": groups, "shape": SHAPE})
+        if kept is False:
+            missed.append(component)
+    rollout_takeovers(f"rollout-{what}", began_ms * 1_000_000, missed)
+    if missed:
+        # The members that survived the rollout; the old ones' were
+        # followed through it where it changed a count (follow_store_logs).
+        keep_store_logs(f"rollout-{what}: {', '.join(missed)} past its bound")
     if held:
         for at, kind, words in found[:10]:
             print(f"      unserved: {kind} at {at}: {words}", flush=True)
@@ -4213,6 +4404,44 @@ def store_databases(store):
     and each the chart brings past it."""
     component = {"book": "bor"}.get(store, store)
     return [(0, primary())] + [(d, database_pod(component, d)) for c, d, _, _ in extra_databases() if c == component]
+
+
+def takeovers_since(store, since_ns):
+    """Each of `store`'s databases' takeovers recorded since `since_ns`:
+    (the database, how many, each as `epoch member seconds-since why`)."""
+    said = []
+    for d, pod in store_databases(store):
+        row = psql(f"select count(*) || '|' || coalesce(string_agg(epoch || ' ' || member || ' ' || "
+                   f"round((at_ns - {since_ns}) / 1e9, 1) || ' ' || why, '; ' order by epoch), '') "
+                   f"from {store}_writer_took_over where at_ns >= {since_ns}", pod=pod)
+        count, _, rows = row.partition("|")
+        said.append((d, int(count or 0), rows))
+    return said
+
+
+def rollout_takeovers(what, since_ns, missed):
+    """How many takeovers each store recorded since a rollout began, over
+    its databases, printed and kept as a figure on every run (merge-queue
+    run 46082830508: the book fenced 8 times through "ha groups raised",
+    the passing runs before it twice). Where a store's claim `missed` its
+    bound, every one of them, in every database of each store, printed:
+    the record is durable and names each taker, where the members that
+    took them are gone with the rollout (the CTO's check of 2026-11-27).
+    A read that fails is said, never the run's end."""
+    for store in ("book", "lake"):
+        try:
+            took = takeovers_since(store, since_ns)
+        except (Exception, SystemExit) as failed:
+            print(f"      {what}: the {store}'s takeovers since the rollout began were not read: {failed}", flush=True)
+            continue
+        count = sum(n for _, n, _ in took)
+        print(f"      {what}: the {store}'s takeovers since the rollout began: {count}, over {len(took)} "
+              "database(s)", flush=True)
+        figure(f"{what}: the {store}'s takeovers since the rollout began", took_over=count, databases=len(took))
+        if missed:
+            for d, _, rows in took:
+                print(f"      {what}: the {store}'s takeovers in database {d} (epoch, member, seconds from the "
+                      f"rollout's start, why): {rows or 'none'}", flush=True)
 
 
 def no_lease_lapsed(s, what, since_ns, groups=1):
@@ -4314,6 +4543,8 @@ def groups_upgraded(s, what, groups, held, *sets):
     print(f"T: {what}", flush=True)
     before = record_now()
     began = time.time()
+    if changes_a_count(sets):
+        follow_store_logs(f"{what}: the upgrade to {' '.join(sets)}")
     upgraded = upgrade(*sets)
     s.check(upgraded.returncode == 0, f"{what}: the upgrade applied"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
@@ -5485,7 +5716,7 @@ def gap_notices():
         # first, the subject whole after them.
         parts = line.split("|", 2)
         if len(parts) == 3 and parts[0].startswith("GAP-") and parts[1].strip().isdigit():
-            found.setdefault(parts[0].split()[0], []).append((int(parts[1]), parts[2].strip()))
+            found.setdefault(parts[0].split()[0].rstrip(":"), []).append((int(parts[1]), parts[2].strip()))
     return found
 
 
@@ -5622,6 +5853,296 @@ def write_ahead_bound(s):
     # Nothing acknowledged was lost: the driver's rows held as every class's.
     acks = acks_again(int(let_go * 1000), seconds=180)
     s.check(acks, "write-ahead-bound: the driver acknowledged by the lake again")
+
+
+# ── The broker's disk full (fault 1; ha only; ruled 2026-11-27) ─────────
+#
+# Every JetStream server's store on one bounded filesystem (BROKER_DISK):
+# a loop-mounted ext4 of 1 GiB the runner made before the cluster
+# (failover-repeat's "The broker's bounded disk"), mounted on every node at
+# the same path, the servers' volumes static ones of a class of the run's
+# own on it. The databases stay on the nodes' own disk. The class fills it
+# from this machine's side, as a disk fills, holds it, and gives the room
+# back; no person acts.
+BROKER_DISK = os.environ.get("E2E_BROKER_DISK", "")
+BROKER_DISK_CLASS = "meridian-e2e-broker-disk"
+
+
+def broker_disk_asked():
+    """Whether this run injects the broker's disk full: asked for by name
+    (in no profile's default), in ha, where JetStream runs."""
+    return PROFILE == "ha" and "broker-disk-full" in os.environ.get("FAILURE", "").split(",")
+
+
+def broker_disk_volumes(servers):
+    """The JetStream servers' volumes on the bounded filesystem: a directory
+    each, any user's to write (the broker runs with every capability
+    dropped), and a static volume each bound ahead to its server's claim
+    (`jetstream-<set>-<n>`), so the claims the install made again find
+    them. Called with the servers stopped and their first claims gone."""
+    volumes = []
+    for n in range(servers):
+        path = os.path.join(BROKER_DISK, f"jetstream-{n}")
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, 0o777)
+        volumes.append({
+            "apiVersion": "v1", "kind": "PersistentVolume",
+            "metadata": {"name": f"{NAMESPACE}-jetstream-{n}"},
+            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+                     "persistentVolumeReclaimPolicy": "Retain", "storageClassName": BROKER_DISK_CLASS,
+                     "hostPath": {"path": path, "type": "Directory"},
+                     "claimRef": {"namespace": NAMESPACE, "name": f"jetstream-{broker_set()}-{n}"}}})
+    run("kubectl", "apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "List",
+                                                          "items": volumes}).encode())
+
+
+def disk_of(pod_name):
+    """The filesystem a broker server's JetStream store is on, as `df` in
+    its pod says it: (total bytes, available bytes, its source), or None."""
+    done = kubectl("exec", pod_name, "-c", "broker", "--", "df", "-P", "-B1", "/data/jetstream", check=False)
+    lines = done.stdout.decode(errors="replace").splitlines()
+    parts = lines[-1].split() if done.returncode == 0 and len(lines) >= 2 else []
+    if len(parts) < 6 or not parts[1].isdigit() or not parts[3].isdigit():
+        return None
+    return int(parts[1]), int(parts[3]), parts[0]
+
+
+def host_disk():
+    """The bounded filesystem as this machine sees it: (total, available) bytes."""
+    held = os.statvfs(BROKER_DISK)
+    return held.f_blocks * held.f_frsize, held.f_bavail * held.f_frsize
+
+
+def broker_disk_mounted(s):
+    """Every JetStream server's store on the bounded filesystem: `df` in each
+    of the three servers' pods names a filesystem of the size this
+    machine's mount has, byte for byte."""
+    total, _ = host_disk()
+    servers = jetstream_servers()
+    said = {pod: disk_of(pod) for pod in servers}
+    for pod, disk in said.items():
+        s.note(f"broker-disk-full: {pod}'s /data/jetstream: "
+               + (f"{disk[0]} bytes, {disk[1]} free, on {disk[2]}" if disk else "df said nothing"))
+    s.note(f"broker-disk-full: this machine's {BROKER_DISK}: {total} bytes")
+    on_it = len(servers) == 3 and all(disk and disk[0] == total for disk in said.values())
+    s.check(on_it, f"broker-disk-full: each of the {len(servers)} JetStream servers' stores on the bounded "
+            f"filesystem, {total} bytes (df in each pod)")
+    return on_it
+
+
+# The fault's times: held this long from the broker's first refusal; the
+# candidate bounds of the spec's row (stated once CI shows them): the
+# standing notice within 2 minutes of the first refusal, the lake's writes
+# acknowledged again within 2 minutes of the room given back. Filled, the
+# broker is given this long to refuse a write; given room, the class
+# watches this long for what it measures, past either bound, so a late
+# answer is a figure and not only "not within".
+DISK_FULL_HELD_S = 90
+DISK_FULL_NOTICE_S = 120
+DISK_FULL_BACK_S = 120
+DISK_FULL_REFUSED_S = 180
+DISK_FULL_WATCH_S = 600
+BROKER_DISK_FILLER = "e2e-broker-disk-filler"
+REFUSED_NOTICE = "component-write-ahead-refused"
+# What a broker server says of its store full, and of a stream it deleted
+# as orphaned (fault 1: "Detected orphaned stream '$G > LAKE_WRITE_AHEAD',
+# will cleanup").
+BROKER_DISK_WORDS = ("no space", "insufficient", "resources", "orphaned", "out of", "JetStream")
+
+
+def fill_disk():
+    """The bounded filesystem filled from this machine's side, as a disk
+    fills: one filler file taking every free block, in steps halved down
+    to a block until the filesystem has none. Called again as the store
+    frees what it held, it takes that too. The bytes it holds."""
+    path = os.path.join(BROKER_DISK, BROKER_DISK_FILLER)
+    with open(path, "ab") as filler:
+        size = os.fstat(filler.fileno()).st_size
+        step = 64 << 20
+        while step >= 4096:
+            try:
+                os.posix_fallocate(filler.fileno(), size, step)
+                size += step
+            except OSError:
+                step //= 2
+    return size
+
+
+def give_room():
+    """The filler removed: the fault ending, by nobody's act."""
+    try:
+        os.remove(os.path.join(BROKER_DISK, BROKER_DISK_FILLER))
+    except FileNotFoundError:
+        pass
+
+
+def refused_notices(since_ns):
+    """When each standing refused notice was filed since `since_ns`
+    (dashboard_notice.changed_ns, one a deployment admin), oldest first."""
+    try:
+        said = psql(f"select changed_ns from dashboard_notice where kind = '{REFUSED_NOTICE}' "
+                    f"and changed_ns >= {since_ns} order by changed_ns", quiet=True)
+    except SystemExit:
+        return []
+    return [int(line) for line in said.split() if line.strip().isdigit()]
+
+
+def prices_refused(began_ms):
+    """The data driver's prices refused or answered by nothing since
+    `began_ms`: (when refused, ms; its words) each, oldest first."""
+    return [(at, words) for at, kind, words in not_answered(began_ms, int(time.time() * 1000) + 1)
+            if kind == "price"]
+
+
+def price_acked_after(at_ms):
+    """When the lake first acknowledged a price after `at_ms`, or None."""
+    after = [at for at in driver_acked().get("price", {}).values() if at > at_ms]
+    return min(after) if after else None
+
+
+def broker_disk_said(began):
+    """What each broker server said since `began` of its store, and before
+    it restarted: each line with BROKER_DISK_WORDS, by server."""
+    said = {}
+    for pod in broker_servers():
+        lines = []
+        for previous in ((), ("--previous",)):
+            done = kubectl("logs", pod, "-c", "broker", *previous, f"--since={int(time.time() - began) + 30}s",
+                           check=False, quiet=True)
+            lines += [line for line in done.stdout.decode(errors="replace").splitlines()
+                      if any(w.lower() in line.lower() for w in BROKER_DISK_WORDS)]
+        said[pod] = lines
+    return said
+
+
+def orphaned(said):
+    """Whether a broker server deleted the lake's write-ahead stream as
+    orphaned, by what the servers said (broker_disk_said)."""
+    return any("orphaned" in line and WRITE_AHEAD_STREAM in line for lines in said.values() for line in lines)
+
+
+def gap_windows(dataset, since_ns):
+    """Each gap of `dataset` recorded since `since_ns`, as the valid time
+    it marks: (valid_from_ns, valid_until_ns), from its latest record."""
+    said = psql("select encode((array_agg(body order by change_id desc))[1], 'hex') from lake_dataset_gap "
+                f"where dataset = '{dataset}' and recorded_at_ns >= {since_ns} group by gap_id", quiet=True)
+    windows = []
+    for line in said.split():
+        body = bytes.fromhex(line.strip())
+        windows.append((varint_field(body, 4) or 0, varint_field(body, 5) or 0))
+    return windows
+
+
+def outside_gaps(lost, acked, windows, written_s=60):
+    """Of the prices lost (in no database of the lake), those inside no
+    marked gap: a price's valid time is when it was written, within
+    `written_s` before it was acknowledged, so a gap marks it where its
+    window meets that span."""
+    outside = []
+    for ident in lost:
+        at_ns = acked.get(ident, 0) * 1_000_000
+        if not any(start <= at_ns and until >= at_ns - written_s * 1_000_000_000 for start, until in windows):
+            outside.append(ident)
+    return outside
+
+
+def broker_disk_full(s):
+    """FAILURE=broker-disk-full (ha; fault 1, the fault-injection report of
+    2026-11-20, finding 1; the resilience spec's section 10 class table,
+    its bounds candidates): every JetStream server's store on one bounded
+    filesystem (broker_disk_mounted), filled from this machine's side
+    until the broker refuses the lake's writes, held so DISK_FULL_HELD_S,
+    then given its room back, by nobody's act. Held to: the standing
+    refused notice within DISK_FULL_NOTICE_S of the first refusal; the
+    lake acknowledging the driver's prices again within DISK_FULL_BACK_S
+    of the room given back; every acknowledged price recorded or inside a
+    marked gap, none silently missing, and every acknowledged order kept;
+    and where a server deleted the write-ahead stream as orphaned, the
+    writes it held come out as a marked gap. The databases are on the
+    nodes' own disk, never on the filled one."""
+    print("F: broker-disk-full: every JetStream server's store on one bounded filesystem, filled", flush=True)
+    if PROFILE != "ha" or not BROKER_DISK or not DRIVEN:
+        s.check(False, "broker-disk-full: runs in ha alone, driven, on the bounded filesystem (E2E_BROKER_DISK)")
+        return
+    if not broker_disk_mounted(s):
+        return
+    wait_for("lake settled", lambda: members_settled("lake"), seconds=300)
+    dataset = "drive-data:drive"
+    began = time.time()
+    began_ms, since_ns = int(began * 1000), int(began * 1e9)
+    try:
+        held = fill_disk()
+        s.note(f"broker-disk-full: the filler holds {held} bytes; {host_disk()[1]} free")
+        first = None
+        until = time.time() + DISK_FULL_REFUSED_S
+        while time.time() < until:
+            fill_disk()
+            refused = prices_refused(began_ms)
+            if refused:
+                first = refused[0]
+                break
+            time.sleep(2)
+        s.check(first is not None, f"broker-disk-full: the broker refused the lake's writes within "
+                f"{DISK_FULL_REFUSED_S}s of its disk full"
+                + (f" ({round(first[0] / 1000 - began, 1)}s: {first[1][:200]})" if first else ""))
+        first_s = first[0] / 1000 if first else time.time()
+        if first:
+            store_logs_at_first_refusal("broker-disk-full", "the broker's disk full")
+        notices = []
+        while time.time() < first_s + DISK_FULL_HELD_S:
+            fill_disk()
+            notices = notices or refused_notices(since_ns)
+            time.sleep(2)
+    finally:
+        give_room()
+    room = time.time()
+    room_ms = int(room * 1000)
+    s.note(f"broker-disk-full: room given back {round(room - first_s, 1)}s after the first refusal; "
+           f"{host_disk()[1]} free")
+    back = None
+    until = room + DISK_FULL_WATCH_S
+    while time.time() < until and not (notices and back):
+        notices = notices or refused_notices(since_ns)
+        back = back or price_acked_after(room_ms)
+        time.sleep(3)
+    noticed_s = round(notices[0] / 1e9 - first_s, 1) if notices else None
+    s.check(noticed_s is not None and noticed_s <= DISK_FULL_NOTICE_S,
+            f"broker-disk-full: the standing notice ({REFUSED_NOTICE}) within {DISK_FULL_NOTICE_S}s of the "
+            "first refusal (" + (f"{noticed_s}s" if noticed_s is not None else
+                                 f"none within {round(until - first_s)}s") + ")")
+    figure("broker-disk-full: the standing notice after the first refusal", noticed_s=noticed_s)
+    back_s = (back / 1000 - room) if back else time.time() - room
+    # Said, as the claim's public line keeps no figure (dispatch 46054350057
+    # read its 211 s from the driver's log).
+    s.note(f"broker-disk-full: the lake acknowledged a price again {round(back_s, 1)}s after the room given back"
+           if back else f"broker-disk-full: the lake acknowledged no price within {round(back_s)}s of the room")
+    claim(s, "broker-disk-full", "lake", back_s, DISK_FULL_BACK_S,
+          {"what": "from the room given back to the lake acknowledging a price again",
+           "acknowledged_again": back is not None, "held_s": round(room - first_s, 1),
+           "notice_s": noticed_s})
+    said = broker_disk_said(began)
+    for pod, lines in said.items():
+        for line in lines[-8:]:
+            s.note(f"broker-disk-full: {pod}: {line[-300:]}")
+    made_again = sorted(name for name, log in lake_said_since(began).items() if MADE_AGAIN in log)
+    gaps = gap_windows(dataset, since_ns)
+    unattributed = gaps_found_in("", since_ns)
+    if orphaned(said) or made_again:
+        s.check(bool(gaps) or bool(unattributed),
+                "broker-disk-full: the write-ahead stream deleted as orphaned "
+                f"({'made again: ' + ', '.join(made_again) if made_again else 'the broker said so'}), "
+                f"the writes it held come out as a marked gap ({len(gaps)} of {dataset}, "
+                f"{len(unattributed)} unattributed)")
+    else:
+        s.note("broker-disk-full: no server deleted the write-ahead stream as orphaned")
+    rpo = store_rpo()
+    book, lake = rpo["book"], rpo["lake"]
+    s.check(not book["lost"], f"broker-disk-full: every order and placement the book acknowledged is in it "
+            f"({len(book['lost'])} lost{': ' + ', '.join(book['lost'][:5]) if book['lost'] else ''})")
+    outside = outside_gaps(lake["lost"], driver_acked().get("price", {}), gaps)
+    s.check(not outside, f"broker-disk-full: every price the lake acknowledged recorded or inside a marked "
+            f"gap, none silently missing ({len(lake['lost'])} not recorded, {len(outside)} of them in no gap"
+            f"{': ' + ', '.join(outside[:5]) if outside else ''}; {len(gaps)} gap(s) of {dataset})")
 
 
 STANDBY_LOST = {}
@@ -6096,14 +6617,212 @@ def driver_lines(path):
             for line in driver_file(instance, path).splitlines()]
 
 
+# Each move's window as window_held read it, (began ms, until ms), in turn:
+# what refused_between reads the stretches between moves from.
+WINDOWS = []
+
+# The lake's and the book's members, whose logs say why a write was refused:
+# kept before each of the rebalance class's upgrades rolls them, and at a
+# class's first refused write, in one file the job keeps when it fails
+# (.e2e-*.log; never from a stalled runner, whose check run is its channel)
+# and the next run clears (.e2e-said-*.log). PR CI 45225932982: the class
+# rolled every member for two databases before any log was taken, and the
+# book's logs of a refused order were lost with them.
+STORE_MEMBERS = GROUP_COMPONENTS + ("lake-reader", "bor-reader")
+STORE_LOGS = ".e2e-said-stores.log"
+# Each kubectl call's own bound: an API server that does not answer costs
+# the run this per call, never the job's limit.
+STORE_LOGS_TIMEOUT = "20s"
+# The classes whose first refused write's logs are kept.
+STORE_LOGS_KEPT = set()
+
+
+def store_members():
+    """The lake's and the book's members' pods, listed (`kubectl get pods
+    -o name`), the call bounded by STORE_LOGS_TIMEOUT."""
+    selector = f"app.kubernetes.io/instance={RELEASE},meridian.dev/component in ({','.join(STORE_MEMBERS)})"
+    return kubectl("get", "pods", "-l", selector, "-o", "name", f"--request-timeout={STORE_LOGS_TIMEOUT}",
+                   check=False)
+
+
+def store_containers(components=STORE_MEMBERS):
+    """Each container of the lake's and the book's members (`components`
+    of them, every one of `STORE_MEMBERS` unless given) as the kubelet
+    says it (its `containerStatuses` entry), by `<pod>/<container>`, the
+    call bounded by STORE_LOGS_TIMEOUT; None where the members were not
+    read."""
+    selector = f"app.kubernetes.io/instance={RELEASE},meridian.dev/component in ({','.join(components)})"
+    said = kubectl("get", "pods", "-l", selector, "-o", "json", f"--request-timeout={STORE_LOGS_TIMEOUT}",
+                   check=False)
+    if said.returncode != 0:
+        return None
+    try:
+        listed = json.loads(said.stdout or b"{}").get("items", [])
+    except ValueError:
+        return None
+    return {f"{pod['metadata']['name']}/{container['name']}": container
+            for pod in listed for container in pod.get("status", {}).get("containerStatuses", [])}
+
+
+def store_restarts(components=STORE_MEMBERS):
+    """How many times each container of `store_containers` has started
+    again, by `<pod>/<container>`; None where the members were not read."""
+    listed = store_containers(components)
+    return None if listed is None else {member: said.get("restartCount", 0) for member, said in listed.items()}
+
+
+def keep_store_logs(when):
+    """Every lake and book member's logs (`STORE_MEMBERS`, all containers,
+    timestamped, the last SAID_LINES of each), appended to STORE_LOGS under
+    `when`, and after them the run before of each container that started
+    again (`kubectl logs --previous`): a writer that stepped down exited,
+    and why is its last run's last line, which its new run's log does not
+    hold (PR CI 46568176771: the book's group 1 writer started again a
+    second after a move, and the step-down's line was in no artifact). Each
+    call bounded by STORE_LOGS_TIMEOUT; what is not answered is said in the
+    file."""
+    bound = f"--request-timeout={STORE_LOGS_TIMEOUT}"
+    listed = store_members()
+    parts = [f"== {when}, at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}"]
+    if listed.returncode != 0:
+        parts.append(f"(the members were not listed: {listed.stderr.decode(errors='replace').strip()})")
+    for name in listed.stdout.decode(errors="replace").split():
+        said = kubectl("logs", name, "--all-containers", "--prefix", "--timestamps", f"--tail={SAID_LINES}",
+                       bound, check=False)
+        parts.append(f"== {name}")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    restarted = store_restarts()
+    if restarted is None:
+        parts.append("(the members' restarts were not read: no run before is kept)")
+    for member, count in sorted((restarted or {}).items()):
+        if not count:
+            continue
+        pod, container = member.split("/", 1)
+        said = kubectl("logs", f"pod/{pod}", "-c", container, "--previous", "--timestamps",
+                       f"--tail={SAID_LINES}", bound, check=False)
+        parts.append(f"== pod/{pod}, {container}, its run before (started again {count} time(s))")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    with open(STORE_LOGS, "a", encoding="utf-8") as kept:
+        kept.write("\n".join(parts) + "\n")
+    print(f"R: {when}: the lake's and the book's members' logs, kept in {STORE_LOGS}", flush=True)
+
+
+def store_logs_at_first_refusal(failure, what):
+    """The members' logs kept at `failure`'s first refused write, once."""
+    if failure not in STORE_LOGS_KEPT:
+        STORE_LOGS_KEPT.add(failure)
+        keep_store_logs(f"{failure}: the first refused write, {what}")
+
+
+# The settings whose change rolls a store's members out at a new count
+# while the old ones still run: its writer groups, databases or partitions.
+COUNT_SETTINGS = ("writerGroups", "databases", "partitions")
+# Through such an upgrade, each member listed at its start is followed
+# (`kubectl logs -f`) until its pod ends -- the old members', which the
+# rollout deletes before any read after it (the CTO's check of 2026-11-27:
+# merge-queue run 46082830508 kept nothing of the members that took the
+# book's partitions from group 1) -- or this bound, a member the rollout
+# left. Each kept, whole, in FOLLOWED_LOGS as its follower ends.
+FOLLOW_SECONDS = 1200
+FOLLOWED_LOGS = ".e2e-said-followed.log"
+FOLLOWED_LOCK = threading.Lock()
+# Each follower's thread and its kubectl, while it runs: ended at the run's
+# end (`stop_following`), whatever ended the run.
+FOLLOWERS = []
+
+
+def changes_a_count(sets):
+    """Whether an upgrade's `--set`s change a store's count of writer
+    groups, databases or partitions."""
+    return any(value.split("=", 1)[0].rsplit(".", 1)[-1] in COUNT_SETTINGS for value in sets)
+
+
+def follow_logs_of(name, sink):
+    """`kubectl logs -f` of pod `name`, every container, timestamped, from
+    its last SAID_LINES on, into the file `sink`: its own process, which
+    ends when the pod's containers do."""
+    return subprocess.Popen(["kubectl", "--namespace", NAMESPACE, "logs", "-f", name, "--all-containers",
+                             "--prefix", "--timestamps", f"--tail={SAID_LINES}"],
+                            stdout=sink, stderr=subprocess.STDOUT)
+
+
+def followed(when, name, began):
+    """One member's logs followed: until its follower ends -- its pod gone
+    -- or FOLLOW_SECONDS, then kept in FOLLOWED_LOGS under `when`."""
+    with tempfile.TemporaryFile() as sink:
+        try:
+            process = follow_logs_of(name, sink)
+        except OSError as failed:
+            ended, process = f"not followed: {failed}", None
+        if process is not None:
+            FOLLOWERS.append(process)
+            try:
+                ended = f"its follower ended, status {process.wait(timeout=FOLLOW_SECONDS)}"
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                ended = f"its bound of {FOLLOW_SECONDS} s"
+        sink.seek(0)
+        said = sink.read().decode(errors="replace")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with FOLLOWED_LOCK, open(FOLLOWED_LOGS, "a", encoding="utf-8") as kept:
+        kept.write(f"== {when}: {name}, followed from {began} until {stamp} ({ended})\n{said}\n")
+
+
+def follow_store_logs(when):
+    """Every lake and book member listed now, its logs followed through the
+    rollout (`followed`), each in a thread of its own. Says how many."""
+    listed = store_members()
+    began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if listed.returncode != 0:
+        with FOLLOWED_LOCK, open(FOLLOWED_LOGS, "a", encoding="utf-8") as kept:
+            kept.write(f"== {when}: the members were not listed, at {began}: "
+                       f"{listed.stderr.decode(errors='replace').strip()}\n")
+        return 0
+    names = listed.stdout.decode(errors="replace").split()
+    for name in names:
+        thread = threading.Thread(target=followed, args=(when, name, began), daemon=True)
+        FOLLOWERS.append(thread)
+        thread.start()
+    print(f"R: {when}: {len(names)} store member(s)' logs followed through the rollout, kept in {FOLLOWED_LOGS}",
+          flush=True)
+    return len(names)
+
+
+def stop_following():
+    """Every follower still running ended, and its member's logs kept."""
+    for follower in list(FOLLOWERS):
+        if not isinstance(follower, threading.Thread) and follower.poll() is None:
+            follower.kill()
+    for follower in list(FOLLOWERS):
+        if isinstance(follower, threading.Thread):
+            follower.join(timeout=30)
+    FOLLOWERS.clear()
+
+
+atexit.register(stop_following)
+
+
+def upgrade_kept(*sets):
+    """An upgrade (`upgrade`), the members' logs kept before it rolls them,
+    and followed through its rollout where it changes a count."""
+    keep_store_logs(f"before the upgrade to {' '.join(sets)}")
+    if changes_a_count(sets):
+        follow_store_logs(f"the upgrade to {' '.join(sets)}")
+    return upgrade(*sets)
+
+
 def window_held(s, what, began_ms, ended_ms):
     """The driver's writes while a move ran, and through the hold after it
     began: their p99 time within the hold, and none refused. A move shorter
     than the driver's pace began no write of its own (CI 43626539705, ha:
     "None ms of 0 writes"), so the window is at least the hold."""
     until_ms = max(ended_ms, began_ms + HOLD_SECONDS * 1000) + 1000
+    WINDOWS.append((began_ms, until_ms))
     # Each write by when it began (its answer's time less its own), never
-    # by its answer alone: a write begun in the window and answered after it
+    # by its answer alone, refused or answered alike (PR CI 45225932982: an
+    # order begun before a move's window, timed out 5 s later inside it,
+    # was charged to it): a write begun in the window and answered after it
     # is counted with its whole time (CI 43636763392, ha: "None ms of 0
     # writes" through a range's move -- writes answered past the window's
     # end were not counted at all). Read once the window's writes had the
@@ -6115,7 +6834,7 @@ def window_held(s, what, began_ms, ended_ms):
                   if len(p) == 4 and p[2].isdigit() and p[3].isdigit()
                   and began_ms <= int(p[2]) - int(p[3]) <= until_ms)
     refused = [p for p in driver_lines("/tmp/refused")
-               if len(p) >= 4 and p[3].isdigit() and began_ms <= int(p[3]) <= until_ms]
+               if refusal(p) and began_ms <= refusal(p)[0] <= until_ms]
     p99 = took[min(len(took) - 1, int(len(took) * 0.99))] if took else None
     s.check(bool(took) and p99 <= HOLD_SECONDS * 1000,
             f"rebalance: {what}: the driver's p99 write time while it moved within moves.holdSeconds "
@@ -6123,6 +6842,7 @@ def window_held(s, what, began_ms, ended_ms):
     # Each refusal's whole words, in the job's log and the run's artifact
     # (.e2e-refused.log): the next red names its cause (CI 43626539705).
     if refused:
+        store_logs_at_first_refusal("rebalance", what)
         with open(".e2e-refused.log", "a") as kept:
             kept.write(f"== {what}\n")
             for p in refused:
@@ -6137,22 +6857,203 @@ def window_held(s, what, began_ms, ended_ms):
               {"move_s": round((ended_ms - began_ms) / 1000, 2), "writes": len(took)})
 
 
-def committed_before(store, d, kind, name, before_ns):
-    """What was committed before `before_ns` of a moved thing, in database
-    `d`: how many, and a digest of them, each by its key and place."""
+def refused_between(s, what, windows):
+    """The driver's writes refused between moves: begun after one of a
+    phase's move windows ended and before the next began (`windows`, the
+    phase's in turn), with nothing moved, upgraded or aborted meanwhile. A
+    write refused there is refused in steady state, which no write may be,
+    as none may within a move's window: the class fails, each named, and
+    kept with the window's in .e2e-refused.log."""
+    found = []
+    if windows:
+        first, last = windows[0][0], max(until for _, until in windows)
+        for p in driver_lines("/tmp/refused"):
+            said = refusal(p)
+            if said and first <= said[0] <= last and not any(b <= said[0] <= u for b, u in windows):
+                found.append(p)
+    if found:
+        store_logs_at_first_refusal("rebalance", f"refused between moves, {what}")
+        with open(".e2e-refused.log", "a") as kept:
+            kept.write(f"== refused between moves, {what}\n")
+            for p in found:
+                kept.write(" ".join(p) + "\n")
+        for p in found:
+            print(f"      refused between moves: {' '.join(p)}", flush=True)
+    s.check(not found, f"rebalance: {what}: no write refused between moves ({len(found)}: "
+                       f"{[' '.join(p[:3]) for p in found[:3]]}; each in full above and in .e2e-refused.log)")
+
+
+# A writer a move deposes steps down at its next look at its database's
+# timeline, one every TIMELINE_LOOK_SECONDS (crates/runtime/src/member.rs,
+# TIMELINE_LOOK_EVERY), and its container starts again a second or two
+# later: neither has happened yet as a phase's last move returns (the
+# review of 9c382a7f, finding 1). The writers' restarts are read once they
+# have stayed the same for two looks and a start, within a bound.
+TIMELINE_LOOK_SECONDS = 5
+RESTARTS_SETTLED_SECONDS = 2 * TIMELINE_LOOK_SECONDS + 5
+RESTARTS_SETTLED_WITHIN = 90
+# A listing the API server did not answer is asked again for this long
+# before the class fails on it.
+RESTARTS_READ_WITHIN = 60
+
+
+def writers_restarts():
+    """`store_restarts` of the stores' writers (`GROUP_COMPONENTS`; a reader
+    writes nothing, and a move deposes none) and when the listing that
+    answered was asked, the beginning of the phase held to them
+    (`none_restarted`); a listing not answered asked again for
+    RESTARTS_READ_WITHIN; None where none was answered."""
+    said = []
+
+    def read():
+        began = time.time()
+        said[:] = [(store_restarts(GROUP_COMPONENTS), began)]
+        return said[0][0] is not None
+    happens(read, RESTARTS_READ_WITHIN)
+    return said[0] if said and said[0][0] is not None else None
+
+
+def writers_runs():
+    """Each writer's container (`store_containers` of `GROUP_COMPONENTS`)
+    as one listing shows it, by `<pod>/<container>`: how many times it has
+    started again; what it is doing where it is not running ("" where it
+    is); and when its run before ended, in seconds (None where it had
+    none, infinity where the time did not read). None where the listing
+    was not answered. A container that exited waits out the kubelet's
+    back-off before its next start, its count not raised until then (the
+    review of 1dffd174, point 5): what it is doing says so, and so does
+    its run before's end."""
+    listed = store_containers(GROUP_COMPONENTS)
+    if listed is None:
+        return None
+    runs = {}
+    for member, said in listed.items():
+        state = said.get("state") or {}
+        doing = "" if "running" in state else next(iter(state), "no state")
+        if doing in state:
+            doing = f"{doing} {(state[doing] or {}).get('reason', '')}".strip()
+        ended = ((said.get("lastState") or {}).get("terminated") or {}).get("finishedAt")
+        if ended:
+            try:
+                ended = datetime.datetime.strptime(ended, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                ended = float("inf")
+        runs[member] = (said.get("restartCount", 0), doing, ended or None)
+    return runs
+
+
+def settled_restarts():
+    """The writers' runs (`writers_runs`) once two listings
+    RESTARTS_SETTLED_SECONDS apart or more, and each between them, read
+    the same, and True; or the last read (None where no listing was
+    answered) and False where they did not within RESTARTS_SETTLED_WITHIN
+    -- never answered, or never the same that long. A listing not answered
+    is asked again and settles nothing."""
+    started = time.time()
+    last, since = None, started
+    while True:
+        now, at = writers_runs(), time.time()
+        if now is not None and now != last:
+            last, since = now, at
+        elif now is not None and at - since >= RESTARTS_SETTLED_SECONDS:
+            return last, True
+        if at - started >= RESTARTS_SETTLED_WITHIN:
+            return last, False
+        time.sleep(3)
+
+
+def started_again(member, before, began, run):
+    """How writer container `member` started again in a phase that began
+    at `began`, its count `before` it and its `run` after (`writers_runs`),
+    in words; None where it did not: its count is higher; or it is not
+    running; or its run before ended after the phase began."""
+    count, doing, ended = run
+    if count > before:
+        return f"{member} ({before} to {count})"
+    if doing:
+        return f"{member} (not running: {doing})"
+    if ended is not None and ended > began:
+        at = "a time not read" if ended == float("inf") else time.strftime("%H:%M:%SZ", time.gmtime(ended))
+        return f"{member} (its run before ended at {at}, after the phase began)"
+    return None
+
+
+def none_restarted(s, what, before):
+    """No container of a lake or book writer started again while a phase's
+    moves ran, against its counts `before` them (`writers_restarts`): a
+    move is never a fence (section 6.8), so no writer steps down on one. A
+    writer that does exits and its container starts again within a second
+    or two, which the driver sees only where a write was in flight at it
+    (PR CI 46568176771: one order timed out; a run with none in flight is
+    green with the same step-down). `before` is the counts and when the
+    phase began. Read once the writers' runs have settled after the
+    phase's last move (`settled_restarts`); a writer not running then, or
+    whose run before ended after the phase began, started again in it
+    too (`started_again`). The class fails, each named, and every
+    member's logs, the readers' too, are kept with each one's run before
+    -- also where the runs never settled, the last read named."""
+    if before is None:
+        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves")
+        return
+    (before, began), (now, settled) = before, settled_restarts()
+    if not settled:
+        keep_store_logs(f"rebalance: the stores' writers' restarts did not settle, {what}")
+        last = "no listing answered" if now is None else ", ".join(
+            f"{member} {count}{f' ({doing})' if doing else ''}" for member, (count, doing, _) in sorted(now.items()))
+        s.check(False, f"rebalance: {what}: the stores' writers' restarts read the same for "
+                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after its moves "
+                       f"(the last read: {last}; the members' logs in {STORE_LOGS})")
+        return
+    again = sorted(filter(None, (started_again(member, before.get(member, 0), began, run)
+                                 for member, run in now.items())))
+    if again:
+        keep_store_logs(f"rebalance: a store's container started again, {what}")
+    s.check(not again, f"rebalance: {what}: no container of a store's writer started again while its moves ran "
+                       f"({len(again)}: {again}; its run before in {STORE_LOGS})")
+
+
+def committed_cut(store, d, kind, name):
+    """Where a thing about to move stands in database `d`, as a condition on
+    its rows: a range's rows to its last sequence, a partition's entries
+    (or an account's, in each partition it has been in) to its last. Each
+    is written by one writer in turn under its head's lock, so every row to
+    there is committed and none is added to them later.
+
+    Never a time: `committed_at_ns` and `recorded_at_ns` are stamped as a
+    write is received, before it waits its turn, and merge-queue run
+    44726786526 (ha) had an order received 0.2 s before a move's check
+    began and committed 4.3 s later, after the check's first read -- "7869
+    and 7870", nothing changed."""
+    if kind == "range":
+        said = psql(f"select coalesce(max(sequence), 0) from lake_row where dataset = '{name.split('/')[0]}' "
+                    f"and coalesce(partition, dataset) = '{name}'", pod=database_pod(store, d))
+        return f"sequence <= {int(said)}"
+    whose = f"partition = '{name}'" if kind == "partition" else f"account_id = '{name}'"
+    said = psql(f"select partition, max(last_sequence) from book_entry where {whose} "
+                f"group by partition order by partition", pod=database_pod(store, d))
+    stood = [line.rsplit("|", 1) for line in said.splitlines()]
+    return "(" + " or ".join(f"(partition = '{partition}' and first_sequence <= {int(last)})"
+                             for partition, last in stood) + ")" if stood else "false"
+
+
+def committed_before(store, d, kind, name, cut):
+    """What was committed of a moved thing to `cut` (committed_cut, read
+    before its move), in database `d`: how many, and a digest of them, each
+    by its key and place."""
     if kind == "range":
         dataset = name.split("/")[0]
         sql = (f"select count(*), coalesce(md5(string_agg(row_key || ':' || sequence || ':' || version, ',' "
                f"order by sequence, row_key)), '') from lake_row where dataset = '{dataset}' "
-               f"and coalesce(partition, dataset) = '{name}' and recorded_at_ns < {before_ns}")
+               f"and coalesce(partition, dataset) = '{name}' and {cut}")
     elif kind == "partition":
         sql = (f"select count(*), coalesce(md5(string_agg(entry_id || ':' || encode(digest, 'hex'), ',' "
                f"order by first_sequence)), '') from book_entry where partition = '{name}' "
-               f"and committed_at_ns < {before_ns}")
+               f"and {cut}")
     else:
         sql = (f"select count(*), coalesce(md5(string_agg(entry_id || ':' || encode(digest, 'hex'), ',' "
                f"order by partition, first_sequence)), '') from book_entry where account_id = '{name}' "
-               f"and committed_at_ns < {before_ns}")
+               f"and {cut}")
     return psql(sql, pod=database_pod(store, d))
 
 
@@ -6291,7 +7192,8 @@ def a_move(s, dash, store, kind, name, target, where, by_dialog=False):
     what = f"{store} {kind} {name} to {'group ' + str(target) if kind != 'account' else target}, {where_said(where)}"
     since_ns = time.time_ns()
     time.sleep(1)
-    before = committed_before(store, where[0], kind, name, since_ns)
+    cut = committed_cut(store, where[0], kind, name)
+    before = committed_before(store, where[0], kind, name, cut)
     began_ms = int(time.time() * 1000)
     if kind == "account":
         answer = dash.call("dashboard__move_account", {
@@ -6322,7 +7224,7 @@ def a_move(s, dash, store, kind, name, target, where, by_dialog=False):
         s.check(ended == "moved", f"rebalance: {what}: switched, its digests equal ({ended})")
     ended_ms = int(time.time() * 1000)
     window_held(s, what, began_ms, ended_ms)
-    after = committed_before(store, where[1], kind, name, since_ns)
+    after = committed_before(store, where[1], kind, name, cut)
     s.check(before == after and not before.startswith("0|"),
             f"rebalance: {what}: what was committed before it reads the same after it ({before} and {after})")
     if kind != "account":
@@ -6392,7 +7294,7 @@ def rebalance(s):
     """The rebalance class (step 3d; section 15), after writer_groups."""
     print("R: rebalance: a range, a partition and an account moved under load", flush=True)
     began = time.time()
-    upgraded = upgrade(f"bor.partitions={BOOK_PARTITIONS}")
+    upgraded = upgrade_kept(f"bor.partitions={BOOK_PARTITIONS}")
     s.check(upgraded.returncode == 0, "rebalance: the book at four partitions")
     # Every workload rolled out before her forward is made: the dashboard's
     # among them, handed the chart's values, which replaces its two copies
@@ -6440,16 +7342,20 @@ def moves(s, dash):
             f"rebalance: the driver's half and P0 each held by a group ({half_from} and {p0_from})")
     if half_from not in (0, 1) or p0_from not in (0, 1) or len(accounts) < 2:
         return
+    phase = len(WINDOWS)
+    restarts_before = writers_restarts()
     a_move(s, dash, "lake", "range", loaded, 1 - half_from, (0, 0))
     a_move(s, dash, "book", "partition", "P0", 1 - p0_from, (0, 0), by_dialog=True)
     others = sorted(p for p, g in owners.items() if p != "P0" and int(g) == p0_from) or \
         sorted(p for p in owners if p != "P0")
     a_move(s, dash, "book", "account", accounts[0], others[0], (0, 0))
+    refused_between(s, "within one database", WINDOWS[phase:])
+    none_restarted(s, "within one database", restarts_before)
     # Across two databases: each store's second database brought by an
     # upgrade, group 1 writing to it; its partitions moved there by the
     # count's change; then the driver's half, P0 and an account moved from
     # group 0's database to group 1's.
-    upgraded = upgrade("lake.databases=2", "bor.databases=2")
+    upgraded = upgrade_kept("lake.databases=2", "bor.databases=2")
     s.check(upgraded.returncode == 0, "rebalance: the lake and the book at two databases")
     if upgraded.returncode != 0:
         return
@@ -6483,6 +7389,10 @@ def moves(s, dash):
     # tool call, "Remote end closed connection without response"). Her
     # client's grant is the dashboard's record, not the pod's.
     s.check(dash.forwarded(), "rebalance: the dashboard, restarted with the chart's new values, answers her again")
+    # The writers' restarts before the count's moves home, which begin as
+    # the rollout ends: read before the wait for the driver's writes, in
+    # which they already run (the review of 9c382a7f, finding 5).
+    restarts_before = writers_restarts()
     since_ms = int(time.time() * 1000)
     writing = happens(lambda: all(sum(1 for at in driver_acked().get(kind, {}).values() if at > since_ms) >= 10
                                   for kind in ("price", "order")), 300, every=3)
@@ -6493,6 +7403,7 @@ def moves(s, dash):
     # pod was ready (CI 43636763392, 20:36:43-45, the lake's and the book's
     # at once, before any move began) -- the restart's, not a move's.
     since_ms = int(time.time() * 1000)
+    phase = len(WINDOWS)
     in_one = happens(lambda: int(psql("select count(*) from book_entry where account_id <> '~control'",
                                       pod=database_pod("bor", 1)) or 0) > 0, 300, every=5)
     s.check(in_one, "rebalance: group 1's book partitions moved to database 1 by the count's change")
@@ -6525,6 +7436,8 @@ def moves(s, dash):
     moved_p0 = "P0" in zeros and a_move(s, dash, "book", "partition", "P0", 1, (0, 1))
     if "P0" not in zeros:
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
+    refused_between(s, "across two databases", WINDOWS[phase:])
+    none_restarted(s, "across two databases", restarts_before)
     # The aborts, from group 1's database back towards group 0's: the
     # lake's range by an injected digest mismatch, the book's P0 by an
     # injected lag (the gate held shut for moves.switchSeconds).
@@ -6547,6 +7460,7 @@ FAILURES = {
     "network-policy": network_policy,
     "db-primary": db_primary,
     "broker": broker_lost,
+    "broker-crash-loop": broker_crash_loop,
     "bit-rot": bit_rot,
     "torn-write": torn_write,
     "volume-lost": volume_lost,
@@ -6558,6 +7472,7 @@ FAILURES = {
     "standing-coordinator": standing_coordinator,
     "apiserver": apiserver_lost,
     "write-ahead-bound": write_ahead_bound,
+    "broker-disk-full": broker_disk_full,
 }
 
 
@@ -7044,7 +7959,7 @@ def main():
                 s.check(False, f"{failure}: the stores' rows could not be read against the driver's: {stopped}")
     if DRIVEN:
         try:
-            driver_rpo_held(s, "the whole run", lake_may_lose=PROFILE == "ha")
+            driver_rpo_held(s, "the whole run")
         except SystemExit as stopped:
             s.check(False, f"the write driver's record could not be read: {stopped}")
         # Two writer groups (step 3d, stage G), last of the tolerant run's

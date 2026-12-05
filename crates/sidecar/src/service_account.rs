@@ -30,8 +30,7 @@
 //! object. The 1 MiB bound and the tool name's length are this sidecar's
 //! alone.
 
-use std::time::Duration;
-
+use meridian_bus::constants::SERVICE_ACCOUNT_ANSWERED_WITHIN;
 use meridian_bus::{BusError, Stamp};
 use meridian_domain::text;
 use meridian_pb::v1::{CallAsServiceAccountReply, CallAsServiceAccountRequest, RefusalReason};
@@ -50,10 +49,6 @@ pub const CALL_AS_SERVICE_ACCOUNT: &str = "platform.config.command.call-as-servi
 pub const TOOL_NAME_MOST: usize = 61;
 pub const ARGUMENTS_MOST: usize = 1 << 20;
 pub const REASON_MOST: usize = 4_000;
-
-/// How long the sidecar waits for the dashboard: the act's route has 30
-/// seconds to answer the dashboard (W6.20), and the dashboard its checks.
-pub const ANSWERED_WITHIN: Duration = Duration::from_secs(45);
 
 fn at_path(code: Code, path: &str, words: String) -> Status {
     refused_naming(
@@ -243,7 +238,10 @@ impl Sidecar {
                 "meridian.v1.CallAsServiceAccountRequest",
                 asked.encode_to_vec(),
                 None,
-                Some(ANSWERED_WITHIN),
+                // How long the sidecar waits for the dashboard: the act's
+                // route has 30 seconds to answer the dashboard (W6.20), and
+                // the dashboard its checks.
+                Some(SERVICE_ACCOUNT_ANSWERED_WITHIN),
                 // As itself: nothing a plugin sends here names a person.
                 &Stamp::default(),
             )

@@ -825,7 +825,7 @@ fn reading(accounts: &[&str]) -> Held {
 /// A sidecar holding the dashboard's key, and a street store that keeps whom
 /// each row was recorded for.
 async fn for_people() -> (Sidecar, SigningKey, Arc<Mutex<Vec<String>>>) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -883,7 +883,7 @@ async fn a_command_sent_for_a_person_who_may_write_the_account_is_stamped_with_t
 /// nobody.
 #[tokio::test]
 async fn a_person_through_a_client_is_stamped_with_their_delegation() {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -990,7 +990,7 @@ async fn a_person_is_refused_an_account_they_may_only_read_or_not_reach_at_all()
 #[tokio::test]
 async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
     let (sidecar, _, subjects) = for_people().await;
-    let stranger = SigningKey::generate(&mut rand::rngs::OsRng);
+    let stranger = SigningKey::from_bytes(&rand::random());
     let refused = sidecar
         .record_holding(Request::new(for_person(
             "ext-1",
@@ -1002,7 +1002,7 @@ async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
 
     // Nor does a sidecar given no keys vouch for anybody.
     let (keyless, _, _) = registered(&["custody"]).await;
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let refused = keyless
         .record_holding(Request::new(for_person(
             "ext-1",
@@ -1079,7 +1079,7 @@ type Heard = Arc<Mutex<Vec<(LinkExternalAccountRequest, String)>>>;
 /// and a conductor that links as asked -- making ACC-NEW for a new account's
 /// name -- and answers the accounts it holds, keeping whom each was for.
 async fn linking(reported: &[&str]) -> (Sidecar, SigningKey, Heard, Arc<Mutex<Vec<String>>>) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -1261,7 +1261,7 @@ async fn a_link_is_refused_without_a_deployment_admins_assertion() {
     }
     // One the dashboard did not sign is not an admin's however it reads.
     let forged = signed(
-        &SigningKey::generate(&mut rand::rngs::OsRng),
+        &SigningKey::from_bytes(&rand::random()),
         Held::default(),
         true,
     );
@@ -2021,7 +2021,7 @@ async fn holding_roles(
     Arc<Mutex<Vec<RecordHoldingRequest>>>,
     Heard,
 ) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -2529,7 +2529,7 @@ fn service_account(key: &SigningKey, access: Held, level: AccessLevel) -> Caller
 
 #[tokio::test]
 async fn a_service_accounts_command_is_admitted_as_a_persons_and_stamped_with_its_kind_and_owner() {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let verifier = Arc::new(Verifier::holding(
         "snaptrade-1",
         KEY_ID,
@@ -2955,10 +2955,84 @@ async fn a_write_refused_as_fenced_is_failed_precondition_and_the_sidecar_is_tol
         detail: meridian_bus::refusal(RefusalReason::ShardFenced as i32, words),
     });
     assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        crate::refusals::status_of(RefusalReason::ShardFenced),
+        Some(status.code()),
+        "the contract's refusals table gives the same"
+    );
     assert_eq!(status.message(), words);
     assert_eq!(reason(&status), Some(RefusalReason::ShardFenced));
     assert!(crate::shards::was_fenced());
     tokio::time::timeout(std::time::Duration::from_secs(1), crate::shards::fenced())
         .await
         .expect("the process is told");
+}
+
+/// A component's refusal reaches the plugin with the status the contract's
+/// refusals table gives its reason (`refusals.json`, generated into
+/// `refusals.rs`), every reason but the unspecified one having one; a
+/// refusal with reason 0, read as no code, or with none at all, is ABORTED,
+/// as the table's UNSPECIFIED row lists. The shard-fenced reason, whose
+/// refusal also tells the process it is fenced, is held to the table in its
+/// own test above.
+#[test]
+fn every_refusal_reason_answers_the_status_the_contracts_table_gives_it() {
+    let answered = |detail: String| {
+        super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: "platform.street.command.record-holding".into(),
+            detail,
+        })
+        .code()
+    };
+    let mut reasons = 0;
+    for number in 0..=i32::from(u8::MAX) {
+        let Ok(refusal) = RefusalReason::try_from(number) else {
+            continue;
+        };
+        reasons += 1;
+        if refusal == RefusalReason::Unspecified {
+            assert_eq!(crate::refusals::status_of(refusal), None);
+            continue;
+        }
+        let status = crate::refusals::status_of(refusal)
+            .unwrap_or_else(|| panic!("{} has no status", refusal.as_str_name()));
+        if refusal == RefusalReason::ShardFenced {
+            continue;
+        }
+        assert_eq!(
+            answered(meridian_bus::refusal(number, "refused")),
+            status,
+            "{}",
+            refusal.as_str_name()
+        );
+    }
+    assert!(reasons > 30, "the enum read: {reasons}");
+    assert_eq!(answered(meridian_bus::refusal(0, "refused")), Code::Aborted);
+    assert_eq!(answered("refused, with no code".to_string()), Code::Aborted);
+}
+
+/// The two reasons whose status the contract's refusals table changed from
+/// the hand-kept match it replaced (ABORTED there), held by value rather
+/// than against the table. No component's refusal reaches a plugin with
+/// either through this path today: the sidecar answers WITHIN_HOLD's before
+/// it (moves.rs), and EXTERNAL_ACCOUNT_NOT_LINKED is the sidecar's own
+/// (configuration.rs). A component that begins to send either is answered
+/// FAILED_PRECONDITION, and this test names the change.
+#[test]
+fn within_hold_and_external_account_not_linked_answer_failed_precondition() {
+    for reason in [
+        RefusalReason::WithinHold,
+        RefusalReason::ExternalAccountNotLinked,
+    ] {
+        let status = super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: "platform.config.command.record-move".into(),
+            detail: meridian_bus::refusal(reason as i32, "refused"),
+        });
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "{}",
+            reason.as_str_name()
+        );
+    }
 }

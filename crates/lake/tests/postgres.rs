@@ -752,6 +752,74 @@ fn the_rows_carrying_a_value_as_reported_are_counted_per_dataset() {
     assert_eq!(store.unconverted_counts().unwrap().get(&empty), None);
 }
 
+/// A serving session never compiles a statement (`jit` off, beside its
+/// statement_timeout; the resilience spec's section 10a). Found on the
+/// development deployment, 2026-11-28: one dataset's 44,700 rows as reported
+/// priced this count's plan past the database's `jit_above_cost`, the plan
+/// held every month table the lake keeps (about 1,530), and compiling it --
+/// 18,356 functions, which no statement_timeout interrupts -- took 25 to 35
+/// s against the session's 5 s, every time, where the count itself took 0.2
+/// s. No listing of the datasets was answered.
+///
+/// Here one month's rows as reported price the plan past the database's own
+/// `jit_above_cost`, no threshold set: a session as the database gives it
+/// plans to compile it, and the lake's, a serving component's, does not.
+/// Its count is answered within the statement_timeout either way with one
+/// month table to compile for; it is the plan that says what a lake with
+/// its every month would do.
+#[test]
+fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
+    const ROWS: usize = 20_000;
+    meridian_changes::serving::serve_as("lake", Some(256 * 1024 * 1024));
+    let (url, store) = isolated("never_compiled");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    for batch in 0..ROWS / 2_000 {
+        let rows = (0..2_000)
+            .map(|row| {
+                let key = format!("as-reported-{batch}-{row}");
+                let mut reported = close(&dataset, &key, &subject, "2026-10-13", 10);
+                reported.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+                    scheme: "coinbase".into(),
+                    code: "X".into(),
+                    text: "a value as reported".into(),
+                }];
+                reported
+            })
+            .collect();
+        store.record(&dataset, rows, 1_000).unwrap();
+    }
+
+    let (statement, plan) = store.unconverted_counts_planned().unwrap();
+    // The fixture does what it is for: the database's own session, with no
+    // option of ours, plans to compile this statement.
+    let mut plain = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let as_given: Vec<String> = plain
+        .query(&format!("EXPLAIN {statement}"), &[])
+        .unwrap()
+        .iter()
+        .map(|line| line.get(0))
+        .collect();
+    assert!(
+        as_given.iter().any(|line| line.trim() == "JIT:"),
+        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session as \
+         the database gives it, so this test proves nothing: {as_given:#?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.trim() == "JIT:"),
+        "the lake's own session plans to compile the count: {plan:#?}"
+    );
+
+    let began = std::time::Instant::now();
+    let counted = store.unconverted_counts().unwrap();
+    let took = began.elapsed();
+    assert_eq!(counted.get(&dataset), Some(&(ROWS as u64)));
+    assert!(
+        took < meridian_changes::serving::STATEMENT_TIMEOUT,
+        "counted within the session's statement_timeout, not in {took:?}"
+    );
+}
+
 /// Ruling 1006 (c): the rows carrying a value as reported and those flagged
 /// on a closed day are counted in force -- a row key once, at the version a
 /// default read serves -- as the quality counts are; a re-check of a
@@ -4992,6 +5060,242 @@ fn writes_from_the_stream_commit_with_its_position_or_not_at_all() {
     assert_eq!(store.write_ahead_position(&stream).unwrap(), Some(at(4)));
 }
 
+/// v31a, item 7.4, the remaining class: a write the lake refused, its
+/// caller answered the refusal, is never recorded after. The refusal is
+/// kept nowhere but in the lake's place having passed the write: a place
+/// taken back -- a failover that lost the commit which passed it -- has the
+/// write taken again and judged afresh, and a dataset its instance's
+/// catalogue declares by then is recorded, after its caller was told it
+/// was not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "v31a item 7.4: placed in v32 lake (2)"]
+async fn a_write_refused_and_answered_is_not_recorded_when_the_lakes_place_is_taken_back() {
+    use meridian_domain::v1::{DatasetEntitlement, DatasetRef, RecordTradesRequest};
+    use meridian_lake::service;
+    use meridian_lake::write_ahead::{taken_past_a_switch, Taken, Writer};
+    use meridian_pb::v1::{DatasetDeclaration, ObservationMode};
+    use prost::Message;
+    const STREAM: &str = "LAKE_WRITE_AHEAD";
+    // Each dropped off the runtime, a failed run's too, its schema with it.
+    let (url, store) = tokio::task::block_in_place(|| isolated("i74"));
+    let store = OffRuntime::new(Arc::new(store));
+    let kept = unique("coinbase-1:i74-kept");
+    let late = unique("coinbase-1:i74-late");
+    let subject = unique("LCL-BTC");
+    // The catalogue declares `kept` alone.
+    let lake = OffRuntime::new(tokio::task::block_in_place(|| {
+        ha_lake(&store, "lake-1", &kept)
+    }));
+    let write = |n: u64, dataset: &str| Taken {
+        sequence: n,
+        at_ns: 1_000 + n as i64,
+        topic: service::RECORD_TRADES.into(),
+        reply_to: Some(format!("_INBOX.i74.{n}")),
+        after: None,
+        envelope: meridian_bus::Envelope {
+            meta: Some(meridian_bus::MessageMeta {
+                publisher_instance_id: "coinbase-1".into(),
+                account_scope_applies: true,
+                published_at_ns: SystemClock.now_ns(),
+                message_id: format!("i74-{n}"),
+                ..Default::default()
+            }),
+            payload_type: "meridian.v1.RecordTradesRequest".into(),
+            payload: RecordTradesRequest {
+                trades: vec![
+                    match trade(dataset, &format!("p{n}"), &subject, 7_000 + n as i64) {
+                        Observation::Trade(trade) => *trade,
+                        _ => unreachable!(),
+                    },
+                ],
+                want_id: String::new(),
+            }
+            .encode_to_vec(),
+        },
+        dataset: dataset.to_string(),
+        timeout_ms: None,
+    };
+    let mut writer = OffRuntime::new(
+        tokio::task::block_in_place(|| Writer::start(lake.clone(), STREAM, 0)).unwrap(),
+    );
+    // Write 1, declared, is recorded: the lake's place is 1.
+    let answered = taken_past_a_switch(&mut writer, vec![write(1, &kept)])
+        .await
+        .unwrap();
+    assert!(answered[0].1.is_ok(), "{answered:?}");
+    // Write 2 is refused -- its dataset is none its instance's catalogue
+    // declares -- and its caller answered so: the place passes it.
+    let answered = taken_past_a_switch(&mut writer, vec![write(2, &late)])
+        .await
+        .unwrap();
+    assert_eq!(answered[0].0.as_deref(), Some("_INBOX.i74.2"));
+    let why = answered[0].1.clone().expect_err("write 2 is refused");
+    assert!(why.contains("catalogue declares"), "{why}");
+    assert_eq!(writer.next(), 3);
+    assert!(!tokio::task::block_in_place(|| store.heads())
+        .unwrap()
+        .contains_key(&late));
+    // A failover that lost the commit which passed write 2: the place is 1.
+    let mut client = OffRuntime::new(
+        tokio::task::block_in_place(|| postgres::Client::connect(&url, postgres::NoTls)).unwrap(),
+    );
+    let back = tokio::task::block_in_place(|| {
+        client.execute(
+            "UPDATE lake_write_ahead SET sequence = 1, at_ns = 1001 WHERE sequence = 2",
+            &[],
+        )
+    })
+    .unwrap();
+    assert_eq!(back, 1, "the lake's one place, taken back");
+    // The catalogue declares the dataset.
+    let declared = |dataset: &str| DatasetRef {
+        dataset: dataset.to_string(),
+        instance: "coinbase-1".into(),
+        vendor: "Coinbase".into(),
+        declaration: Some(DatasetDeclaration {
+            key: dataset.split_once(':').unwrap().1.into(),
+            vendor: "Coinbase".into(),
+            data_types: vec!["meridian.v1.Trade".into()],
+            modes: vec![ObservationMode::Pull as i32],
+            history: 3650,
+            day_time_zone: "Etc/UTC".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    tokio::task::block_in_place(|| {
+        lake.configured(&EntitlementsChangedEvent {
+            datasets: vec![declared(&kept), declared(&late)],
+            licences: vec![],
+            entitlements: vec![DatasetEntitlement {
+                dataset: kept.clone(),
+                instance: "reporting-1".into(),
+                allowed: true,
+                ..Default::default()
+            }],
+            changed_at_ns: SystemClock.now_ns(),
+        })
+    });
+    // The writer reads its place again and takes write 2 again, as the
+    // stream gives it.
+    tokio::task::block_in_place(|| writer.reread()).unwrap();
+    assert_eq!(writer.next(), 2);
+    let again = taken_past_a_switch(&mut writer, vec![write(2, &late)])
+        .await
+        .unwrap();
+    let heads = tokio::task::block_in_place(|| store.heads()).unwrap();
+    assert!(
+        !heads.contains_key(&late),
+        "write 2, refused and its caller answered so, was recorded when taken again: its \
+         dataset's head is {:?}, and it was answered {again:?}",
+        heads.get(&late)
+    );
+}
+
+/// The consensus of 2026-11-28 and its review (findings 2 and 7), on
+/// Postgres: a write-ahead stream lost under its writer is marked in one
+/// commit under the writer's place, which does not move -- a gap for the
+/// dataset the store keeps as written through the stream, unrecovered --
+/// and a writer with no place in its stream marks the one gap that names
+/// no dataset and commits no place.
+///
+/// INTERIM(v32): v32 takes the stream off the write path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_write_ahead_stream_is_marked_under_the_writers_place_which_does_not_move() {
+    use meridian_domain::v1::{GapState, RecordTradesRequest};
+    use meridian_lake::service;
+    use meridian_lake::write_ahead::{
+        position_key, stream_key, taken_past_a_switch, Taken, Writer,
+    };
+    use prost::Message;
+    const STREAM: &str = "LAKE_WRITE_AHEAD";
+    // Each dropped off the runtime, a failed run's too, its schema with it.
+    let (_url, store) = tokio::task::block_in_place(|| isolated("sl2"));
+    let store = OffRuntime::new(Arc::new(store));
+    let kept = unique("coinbase-1:sl2-kept");
+    let subject = unique("LCL-BTC");
+    let lake = OffRuntime::new(tokio::task::block_in_place(|| {
+        ha_lake(&store, "lake-1", &kept)
+    }));
+    let write = |n: u64| Taken {
+        sequence: n,
+        at_ns: 1_000 + n as i64,
+        topic: service::RECORD_TRADES.into(),
+        reply_to: Some(format!("_INBOX.sl2.{n}")),
+        after: None,
+        envelope: meridian_bus::Envelope {
+            meta: Some(meridian_bus::MessageMeta {
+                publisher_instance_id: "coinbase-1".into(),
+                account_scope_applies: true,
+                published_at_ns: SystemClock.now_ns(),
+                message_id: format!("sl2-{n}"),
+                ..Default::default()
+            }),
+            payload_type: "meridian.v1.RecordTradesRequest".into(),
+            payload: RecordTradesRequest {
+                trades: vec![
+                    match trade(&kept, &format!("p{n}"), &subject, 7_000 + n as i64) {
+                        Observation::Trade(trade) => *trade,
+                        _ => unreachable!(),
+                    },
+                ],
+                want_id: String::new(),
+            }
+            .encode_to_vec(),
+        },
+        dataset: kept.clone(),
+        timeout_ms: None,
+    };
+    let made = 500;
+    let mut writer = OffRuntime::new(
+        tokio::task::block_in_place(|| Writer::start(lake.clone(), STREAM, made)).unwrap(),
+    );
+    let answered = taken_past_a_switch(&mut writer, vec![write(1)])
+        .await
+        .unwrap();
+    assert!(answered[0].1.is_ok(), "{answered:?}");
+    let key = position_key(&stream_key(STREAM, made), lake.groups());
+    let place = tokio::task::block_in_place(|| store.write_ahead_position(&key)).unwrap();
+    assert_eq!(place.map(|at| at.sequence), Some(1));
+    // Lost: one gap, the dataset's, from its latest valid time recorded to
+    // the lake's time; the place where it was.
+    let lost = tokio::task::block_in_place(|| writer.lost(None)).unwrap();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(lost[0].dataset, kept);
+    assert_eq!(lost[0].state, GapState::Unrecovered as i32);
+    assert!(lost[0].valid_from_ns <= 1_001 && lost[0].valid_until_ns > 1_001);
+    let kept_gaps = tokio::task::block_in_place(|| store.dataset_gaps()).unwrap();
+    assert_eq!(kept_gaps, lost, "recorded as marked, once");
+    assert_eq!(
+        tokio::task::block_in_place(|| store.write_ahead_position(&key)).unwrap(),
+        place,
+        "the place does not move"
+    );
+    assert_eq!(writer.next(), 2);
+    // A writer with no place in its stream: the gap that names no dataset,
+    // from the stream's making, and no place committed.
+    let other = 900;
+    let mut unplaced = OffRuntime::new(
+        tokio::task::block_in_place(|| Writer::start(lake.clone(), STREAM, other)).unwrap(),
+    );
+    let lost = tokio::task::block_in_place(|| unplaced.lost(None)).unwrap();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].dataset.is_empty());
+    assert_eq!(lost[0].valid_from_ns, other);
+    let other_key = position_key(&stream_key(STREAM, other), lake.groups());
+    assert_eq!(
+        tokio::task::block_in_place(|| store.write_ahead_position(&other_key)).unwrap(),
+        None,
+        "no place committed where there was none"
+    );
+    assert_eq!(
+        tokio::task::block_in_place(|| store.dataset_gaps())
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 /// Contract v30, stage E (W10.14): what a batch from the write-ahead stream
 /// found -- the runs the stream dropped, each dataset's latest valid time,
 /// each gap -- commits with it, and each gap's next state is its own
@@ -5849,8 +6153,12 @@ fn lake_rows_are_partitioned_online_under_write_load_with_equal_answers() {
 /// a failed test's too, and one made before the other failed (m9 and PO 65:
 /// runs left their `lake2_*` databases behind).
 fn two_databases() -> Vec<Scratch> {
+    databases(2)
+}
+
+fn databases(count: usize) -> Vec<Scratch> {
     let tag = unique("lake2").replace([':', '-'], "_");
-    (0..2)
+    (0..count)
         .map(|d| {
             let made = Scratch::database(&test_database(), &format!("{tag}_{d}"));
             PostgresStore::connect(&made, 2)
@@ -6446,6 +6754,286 @@ fn a_lake_range_moved_under_load_keeps_its_chain_and_its_sibling_writes_on() {
         .expect("group 0 writes the range moved back, never fenced");
 }
 
+/// A range switched to another writer group as a batch reads its ranges
+/// (step 3d; section 6.8; main's ha range-move flake, "fenced: ... this
+/// writer's 2, the partition's 1"): the batch takes each open range's row
+/// where no switch holds it, and reads the group and the epoch the row names
+/// from the row it took. Read beside it from the statement's snapshot, a
+/// switch that committed between the snapshot and the take left the batch
+/// the group the range was, on a row it held that named the other: the
+/// write went on to the head's epoch check and was refused as fenced by a
+/// newer writer, where it is the other group's to commit. The range is
+/// switched back and forth under its writes: every one is committed once,
+/// by the group that owns the range then; none is refused.
+#[test]
+fn a_range_switched_as_a_batch_reads_it_is_handed_on_never_fenced() {
+    use meridian_lake::postgres::Switched;
+    use meridian_lake::store::StoreError;
+    const SWITCHES: u32 = 1_500;
+    let (url, zero, one, dataset, _lower, upper, _low, high) =
+        two_groups_and_a_split_of("lake-sw", 1);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = |tag: &'static str| {
+        let (zero, one, dataset, high, stop) = (
+            zero.clone(),
+            one.clone(),
+            dataset.clone(),
+            high.clone(),
+            stop.clone(),
+        );
+        std::thread::spawn(move || {
+            let (mut written, mut refused) = (0u64, Vec::new());
+            let mut to = 1u32;
+            let mut n = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                n += 1;
+                let rows = vec![trade(&dataset, &format!("{tag}{n}"), &high, 100 + n as i64)];
+                let store = if to == 0 { &zero } else { &one };
+                match store.record(&dataset, rows, 2_000 + n as i64) {
+                    Ok(_) => written += 1,
+                    Err(StoreError::Held(_)) => n -= 1,
+                    Err(StoreError::NotOwned { group, .. }) => {
+                        n -= 1;
+                        to = group;
+                    }
+                    Err(failed) => {
+                        refused.push(format!("group {to}'s write {tag}{n}: {failed}"));
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            (written, refused)
+        })
+    };
+    let writers = [writer("a"), writer("b")];
+    let mut switched = 0;
+    while switched < SWITCHES && !stop.load(Ordering::SeqCst) {
+        let target = switched % 2;
+        let ended = zero
+            .switch_range(
+                &zero,
+                &upper,
+                target,
+                std::time::Duration::from_secs(5),
+                false,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(ended, Switched::Moved { .. }), "{ended:?}");
+        switched += 1;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let mut written = 0;
+    let mut refused = Vec::new();
+    for writer in writers {
+        let (rows, failed) = writer.join().unwrap();
+        written += rows;
+        refused.extend(failed);
+    }
+    assert!(
+        refused.is_empty(),
+        "after {switched} switches and {written} writes: {refused:?}"
+    );
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "a switch is never a fence: no member steps down for one"
+    );
+    assert!(written > 20, "{written} writes under {switched} switches");
+    // Every write once: each key held by one row of the record.
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let keys: Vec<i64> = admin
+        .query(
+            "SELECT count(*) FROM lake_row WHERE dataset = $1 AND subject = $2 GROUP BY row_key",
+            &[&dataset, &high],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(keys.iter().all(|rows| *rows == 1), "a key held twice");
+    // And the one the split's setup wrote.
+    assert_eq!(
+        keys.len() as u64,
+        written + 1,
+        "every write is in the record"
+    );
+}
+
+/// The statement a batch takes its ranges with, read across a switch that
+/// commits between its snapshot and its take (step 3d; section 6.8; the
+/// review of c503f16d, finding 2), each step in turn: a cursor over it is
+/// declared in a READ COMMITTED transaction -- its snapshot --, the range is
+/// switched and committed from another session, and the cursor is fetched --
+/// its take. The row is taken, and the group is the one the row taken
+/// names. The statement as it was (1fb33efd's) names the group the range
+/// was, beside the same row taken: main's ha range-move flake.
+#[test]
+fn the_ranges_a_batch_takes_name_the_group_of_the_row_taken_across_a_switch() {
+    use meridian_lake::postgres::Switched;
+    const BEFORE: &str =
+        "SELECT p.dataset, p.lo, p.hi, p.writer_group, l.taken IS NOT NULL, p.head,
+                p.epoch = $2
+           FROM lake_partition p
+           LEFT JOIN LATERAL (SELECT true AS taken FROM lake_partition q
+                               WHERE q.dataset = p.dataset
+                                 FOR UPDATE SKIP LOCKED) AS l ON true
+          WHERE (p.dataset = $1 OR starts_with(p.dataset, $1 || '/'))
+            AND p.closed_at IS NULL";
+    let (url, zero, _one, dataset, _lower, upper, _low, _high) =
+        two_groups_and_a_split_of("lake-sq", 0);
+    // What `statement` says of the upper range, switched to `target` between
+    // its snapshot and its take: the group, and whether the row was taken.
+    let across = |statement: &str, target: u32| -> (Option<i32>, bool) {
+        let mut session = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let mut tx = session
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .unwrap();
+        tx.execute(
+            &format!("DECLARE taken NO SCROLL CURSOR FOR {statement}"),
+            &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+        )
+        .unwrap();
+        let ended = zero
+            .switch_range(
+                &zero,
+                &upper,
+                target,
+                std::time::Duration::from_secs(5),
+                false,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(ended, Switched::Moved { .. }), "{ended:?}");
+        let rows = tx.query("FETCH ALL FROM taken", &[]).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.get::<_, String>(0) == upper)
+            .expect("the upper range is open");
+        (row.get(3), row.get(4))
+    };
+    assert_eq!(
+        across(BEFORE, 1),
+        (Some(0), true),
+        "as it was: the row taken names group 1, and the batch is told group 0"
+    );
+    assert_eq!(
+        across(meridian_lake::postgres::OPEN_RANGES_TAKEN, 0),
+        (Some(0), true),
+        "switched to group 0 under the statement"
+    );
+    assert_eq!(
+        across(meridian_lake::postgres::OPEN_RANGES_TAKEN, 1),
+        (Some(1), true),
+        "switched to group 1 under the statement"
+    );
+}
+
+/// A range's head taken where its row names another group (step 3d; section
+/// 6.8; the review of c503f16d, finding 1): handed on to the group the row
+/// names, read under the row's lock, whatever this member's view of the
+/// assignments says -- a view another thread's read of the owners can set
+/// back between a batch's look and its head. Never a fence: the row's
+/// epoch is the other group's, and no member steps down for it. A writer of
+/// the range's own group that was deposed is fenced still.
+#[test]
+fn a_head_whose_row_names_another_group_is_handed_on_never_fenced() {
+    use meridian_changes::groups::Groups;
+    use meridian_lake::postgres::Switched;
+    use meridian_lake::store::StoreError;
+    let (url, zero, _one, _dataset, lower, upper, _low, _high) =
+        two_groups_and_a_split_of("lake-hd", 0);
+    let ended = zero
+        .switch_range(
+            &zero,
+            &upper,
+            1,
+            std::time::Duration::from_secs(5),
+            false,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(ended, Switched::Moved { .. }), "{ended:?}");
+    // The member's view set back, as a read of the owners from before the
+    // switch leaves it.
+    zero.groups().assign(&upper, Some(0));
+    match zero.head_taken(&upper) {
+        Err(StoreError::NotOwned { partition, group }) => {
+            assert_eq!((partition.as_str(), group), (upper.as_str(), 1));
+        }
+        other => panic!("the row names group 1: {other:?}"),
+    }
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "another group's range is never a fence"
+    );
+    // Its own group's range, its writer deposed: fenced, and said so.
+    let standby = PostgresStore::connect(&url, 1)
+        .unwrap()
+        .with_groups(Groups::new(0, 2).unwrap());
+    standby
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap();
+    match zero.head_taken(&lower) {
+        Err(StoreError::Fenced(_)) => {}
+        other => panic!("group 0's deposed writer is fenced: {other:?}"),
+    }
+    assert!(
+        meridian_changes::fenced_seen(),
+        "a deposed writer steps down"
+    );
+}
+
+/// A batch for a range another group owns, as another thread sets this
+/// member's view of the range back (step 3d; section 6.8; the review of
+/// c503f16d, finding 1): a read of the owners made before a switch, written
+/// after the batch's own look. The batch decides by the row it took, so
+/// every one is handed on to the group the row names; none goes on to the
+/// head's epoch check, and no member steps down.
+#[test]
+fn a_batch_decides_its_ranges_group_by_the_row_taken_whatever_the_view_says() {
+    use meridian_lake::postgres::Switched;
+    use meridian_lake::store::StoreError;
+    let (_url, zero, _one, dataset, _lower, upper, _low, high) =
+        two_groups_and_a_split_of("lake-vw", 0);
+    let ended = zero
+        .switch_range(
+            &zero,
+            &upper,
+            1,
+            std::time::Duration::from_secs(5),
+            false,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(ended, Switched::Moved { .. }), "{ended:?}");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stale = {
+        let (groups, upper, stop) = (zero.groups(), upper.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                groups.assign(&upper, Some(0));
+            }
+        })
+    };
+    let mut answered = Vec::new();
+    for n in 0..2_000i64 {
+        let rows = vec![trade(&dataset, &format!("v{n}"), &high, 100 + n)];
+        match zero.record(&dataset, rows, 2_000 + n) {
+            Err(StoreError::NotOwned { group: 1, .. }) => {}
+            other => answered.push(format!("write v{n}: {other:?}")),
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    stale.join().unwrap();
+    assert!(answered.is_empty(), "{answered:?}");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "another group's range is never a fence"
+    );
+}
+
 /// Every cause a range's move aborts for (section 6.8; MoveAbortCause): the
 /// injected lag before anything is held, a switch that cannot finish
 /// within moves.switchSeconds (a batch holds the range's row), and the
@@ -6830,6 +7418,384 @@ fn a_lake_range_moved_between_databases_is_copied_and_its_chain_reads_whole() {
     }
     // The moved range's head is the target's: past the source's close.
     assert!(one.heads().unwrap()[&lower] > zeros[0].heads().unwrap()[&lower]);
+}
+
+/// A read of a dataset, made through a member whose view of the writer
+/// groups was read before one of its ranges moved to another group's
+/// database and not since, answers the range from the database it is
+/// written in now (step 3d; sections 5 and 6.4; the book's stale read of
+/// merge-queue run 45104369464, the same shape here). A reader reads the
+/// writer groups at its start and every few seconds; its `read_after` is
+/// held to every database's heads, the target's among them, while the read
+/// went by the view to the range's source, which holds it as it closed.
+#[test]
+fn a_read_follows_a_range_past_a_stale_view_of_its_owner() {
+    use meridian_changes::groups::Groups;
+    use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+    let urls = two_databases();
+    let stores = |group: u32| -> Vec<Arc<PostgresStore>> {
+        let groups = Groups::new(group, 2).unwrap();
+        urls.iter()
+            .enumerate()
+            .map(|(d, url)| {
+                Arc::new(
+                    PostgresStore::connect(url, 4)
+                        .unwrap()
+                        .with_groups(groups)
+                        .with_databases(2)
+                        .in_database(d as u32),
+                )
+            })
+            .collect()
+    };
+    // A reader's stores are a member's of its own: its own view.
+    let (zeros, ones, readers) = (stores(0), stores(1), stores(0));
+    let member = |stores: &[Arc<PostgresStore>]| {
+        meridian_lake::spread::Spread::new(stores.to_vec(), stores[0].groups())
+    };
+    let (zero, one, reader) = (member(&zeros), member(&ones), member(&readers));
+    zero.adopt().unwrap();
+    one.adopt().unwrap();
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:s{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 0)
+        .unwrap();
+    let (low, high) = halves_of("lake-stale");
+    zero.record(
+        &dataset,
+        vec![
+            trade(&dataset, "l0", &low, 10),
+            trade(&dataset, "h0", &high, 11),
+        ],
+        1_000,
+    )
+    .unwrap();
+    zero.split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .unwrap();
+    zero.record(&dataset, vec![trade(&dataset, "l1", &low, 12)], 1_200)
+        .unwrap();
+    zeros[0].pin_owners().unwrap();
+    for store in zeros.iter().chain(&ones) {
+        store.read_owners().unwrap();
+    }
+    let lower = format!("{dataset}/0000-7fff");
+    let keys = |member: &meridian_lake::spread::Spread| -> Vec<String> {
+        let mut keys: Vec<String> = member
+            .read(&Query {
+                datasets: vec![dataset.clone()],
+                data_type: DataType::Trade,
+                subjects: vec![low.clone()],
+                kinds: vec![],
+                interval_ns: 0,
+                when: When::Latest { at_ns: 0 },
+                as_of_ns: 0,
+                published_as_of_ns: 0,
+                latest_only: false,
+            })
+            .unwrap()
+            .iter()
+            .map(|row| row.meta().row_key.clone())
+            .collect();
+        keys.sort();
+        keys
+    };
+    // The reader's one look at the writer groups, and a read by it.
+    reader.read_owners_again().unwrap();
+    assert_eq!(keys(&reader), ["l0", "l1"]);
+    assert_eq!(reader.of(&lower), 0);
+    let mover = Mover::new(
+        zeros.clone(),
+        zeros[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        Arc::new(SystemClock),
+    );
+    assert!(mover.begin(&lower));
+    let ended = mover.run(&lower, 1, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    for store in ones.iter() {
+        store.read_owners().unwrap();
+    }
+    one.record(&dataset, vec![trade(&dataset, "l2", &low, 13)], 1_300)
+        .unwrap();
+    // What the read names: the head its row was committed at, in database
+    // 1; the reader's `read_after` passes on every database's heads.
+    let written = one.heads().unwrap()[&lower];
+    assert!(written > zeros[0].heads().unwrap()[&lower]);
+    assert!(reader.heads().unwrap()[&lower] >= written);
+    // Its view of the owner is not read again by any timer here.
+    assert_eq!(
+        keys(&reader),
+        ["l0", "l1", "l2"],
+        "a read after the row was acknowledged answered without it"
+    );
+    // For that read alone: a read writes no view of the owners (the review
+    // of 2026-11-23, finding 3).
+    assert_eq!(reader.of(&lower), 0);
+}
+
+/// Both writer groups' members over two databases, each with its own view
+/// of the writer groups.
+struct Members {
+    zeros: Vec<Arc<PostgresStore>>,
+    ones: Vec<Arc<PostgresStore>>,
+    zero: meridian_lake::spread::Spread,
+    one: meridian_lake::spread::Spread,
+}
+
+/// A member's stores of both databases, sharing `groups`.
+fn stores_of(
+    urls: &[Scratch],
+    groups: meridian_changes::groups::Groups,
+    pool: u32,
+) -> Vec<Arc<PostgresStore>> {
+    urls.iter()
+        .enumerate()
+        .map(|(d, url)| {
+            Arc::new(
+                PostgresStore::connect(url, pool)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_databases(urls.len() as u32)
+                    .in_database(d as u32),
+            )
+        })
+        .collect()
+}
+
+fn members(urls: &[Scratch]) -> Members {
+    use meridian_changes::groups::Groups;
+    let count = urls.len() as u32;
+    let zeros = stores_of(urls, Groups::new(0, count).unwrap(), 4);
+    let ones = stores_of(urls, Groups::new(1, count).unwrap(), 4);
+    let zero = meridian_lake::spread::Spread::new(zeros.clone(), zeros[0].groups());
+    let one = meridian_lake::spread::Spread::new(ones.clone(), ones[0].groups());
+    zero.adopt().unwrap();
+    one.adopt().unwrap();
+    Members {
+        zeros,
+        ones,
+        zero,
+        one,
+    }
+}
+
+/// A dataset group 0 of two owns, named from `tag`.
+fn owned_by_zero(tag: &str) -> String {
+    owned_by_zero_of(tag, 2)
+}
+
+/// A dataset group 0 of `count` owns, named from `tag`.
+fn owned_by_zero_of(tag: &str, count: u32) -> String {
+    (0..)
+        .map(|n| unique(&format!("{tag}{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, count) == 0)
+        .unwrap()
+}
+
+/// `dataset` written and split in two halves in database 0, `l0` and `l1`
+/// in its lower: answers the lower range.
+fn halved(m: &Members, dataset: &str, low: &str, high: &str) -> String {
+    m.zero
+        .record(
+            dataset,
+            vec![
+                trade(dataset, "l0", low, 10),
+                trade(dataset, "h0", high, 11),
+            ],
+            1_000,
+        )
+        .unwrap();
+    m.zero
+        .split_partition(dataset, "admin-1", "two halves", 1_100)
+        .unwrap();
+    m.zero
+        .record(dataset, vec![trade(dataset, "l1", low, 12)], 1_200)
+        .unwrap();
+    m.zeros[0].pin_owners().unwrap();
+    for store in m.zeros.iter().chain(&m.ones) {
+        store.read_owners().unwrap();
+    }
+    format!("{dataset}/0000-7fff")
+}
+
+/// `range` moved from group 0 to group 1, so from database 0 to 1.
+fn moved_to_one(m: &Members, range: &str) {
+    use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+    let mover = Mover::new(
+        m.zeros.clone(),
+        m.zeros[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        Arc::new(SystemClock),
+    );
+    assert!(mover.begin(range));
+    let ended = mover.run(range, 1, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    for store in m.ones.iter() {
+        store.read_owners().unwrap();
+    }
+}
+
+/// The keys a latest read of `dataset`'s `subject` answers through `member`.
+fn latest_keys(
+    member: &meridian_lake::spread::Spread,
+    dataset: &str,
+    subject: &str,
+) -> meridian_lake::store::Result<Vec<String>> {
+    let mut keys: Vec<String> = member
+        .read(&Query {
+            datasets: vec![dataset.to_string()],
+            data_type: DataType::Trade,
+            subjects: vec![subject.to_string()],
+            kinds: vec![],
+            interval_ns: 0,
+            when: When::Latest { at_ns: 0 },
+            as_of_ns: 0,
+            published_as_of_ns: 0,
+            latest_only: false,
+        })?
+        .iter()
+        .map(|row| row.meta().row_key.clone())
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// A read answered from a reader's replicas never writes the member's view
+/// of the writer groups (the review of 2026-11-23, finding 3): the replicas
+/// share that view with the member's own stores, and one behind a move
+/// holds the ranges' rows as they were before it. Following a range there
+/// by reading the owners again wrote the owner before the move into the
+/// view every read and write of the member's goes by. A read is routed by
+/// the rows it just read, for itself alone: the replica's answer is its own
+/// state, and the view still names the owner the record does.
+#[test]
+fn a_read_from_a_replica_behind_a_move_never_writes_the_members_view_of_the_owner() {
+    use meridian_changes::groups::Groups;
+    // The record, and what its replicas hold: the state before the move.
+    let (urls, behind) = (two_databases(), two_databases());
+    let dataset = owned_by_zero("coinbase-1:b");
+    let (low, high) = halves_of("lake-behind");
+    let record = members(&urls);
+    let lower = halved(&record, &dataset, &low, &high);
+    halved(&members(&behind), &dataset, &low, &high);
+    moved_to_one(&record, &lower);
+    record
+        .one
+        .record(&dataset, vec![trade(&dataset, "l2", &low, 13)], 1_300)
+        .unwrap();
+    // A reader member: one view, its own stores' and its replicas'.
+    let groups = Groups::new(0, 2).unwrap();
+    let primary = meridian_lake::spread::Spread::new(stores_of(&urls, groups, 2), groups);
+    let replica = meridian_lake::spread::Spread::new(stores_of(&behind, groups, 2), groups);
+    primary.read_owners_again().unwrap();
+    assert_eq!(groups.owner_by(&lower, &dataset), 1, "the view, read after");
+    assert_eq!(
+        latest_keys(&replica, &dataset, &low).unwrap(),
+        ["l0", "l1"],
+        "the replica's own state, the range as it was before the move"
+    );
+    assert_eq!(
+        groups.owner_by(&lower, &dataset),
+        1,
+        "a read from a replica behind the move wrote the owner before it into the member's view"
+    );
+    // And the record's, where the range is written now.
+    assert_eq!(
+        latest_keys(&primary, &dataset, &low).unwrap(),
+        ["l0", "l1", "l2"]
+    );
+}
+
+/// A database that cannot be reached slows no read of a dataset written in
+/// another, split or not, and a read of a dataset one of whose ranges it
+/// may hold is refused UNAVAILABLE at once, never answered without the
+/// range (the review of 2026-11-23, findings 4 and 7: every database's
+/// rows were read before every read of a dataset, so one database's outage
+/// held each for its pool's 30 s and then answered it by the view).
+/// Unreachable here as a pool finds it: every connection held, the next
+/// checkout waiting.
+#[test]
+fn a_database_out_of_reach_slows_no_read_of_a_dataset_written_in_another() {
+    use meridian_changes::groups::Groups;
+    use meridian_lake::store::StoreError;
+    let urls = two_databases();
+    let m = members(&urls);
+    let (stays, moves) = (owned_by_zero("coinbase-1:r"), owned_by_zero("coinbase-1:m"));
+    let (low, high) = halves_of("lake-reach");
+    halved(&m, &stays, &low, &high);
+    let gone = halved(&m, &moves, &low, &high);
+    // A reader member: its view of the writer groups read once, before the
+    // move.
+    let groups = Groups::new(0, 2).unwrap();
+    let stores = stores_of(&urls, groups, 2);
+    let reader = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    reader.read_owners_again().unwrap();
+    for dataset in [&stays, &moves] {
+        assert_eq!(latest_keys(&reader, dataset, &low).unwrap(), ["l0", "l1"]);
+    }
+    // Another, which has read nothing yet: where each range is, it has not
+    // found (the review of the book's fix, finding 3).
+    let fresh_stores = stores_of(&urls, groups, 2);
+    let fresh = meridian_lake::spread::Spread::new(fresh_stores.clone(), groups);
+    moved_to_one(&m, &gone);
+    // Database 1 out of this member's reach: both connections of its pool
+    // taken, each waiting on a lock held here.
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let held: Vec<_> = [&stores[1], &stores[1], &fresh_stores[1], &fresh_stores[1]]
+        .into_iter()
+        .map(|store| {
+            let (store, range) = (store.clone(), gone.clone());
+            std::thread::spawn(move || drop(store.range_tip(&range)))
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // With no read before it: its home, asked first, holds its ranges, and
+    // database 1 is not asked at all.
+    let started = std::time::Instant::now();
+    let read = latest_keys(&fresh, &stays, &low);
+    let took = started.elapsed();
+    assert_eq!(read.ok(), Some(vec!["l0".to_string(), "l1".to_string()]));
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "a member's first read of a dataset database 0 writes waited {took:?} on database 1"
+    );
+    let started = std::time::Instant::now();
+    let read = latest_keys(&reader, &stays, &low);
+    let took = started.elapsed();
+    assert_eq!(read.ok(), Some(vec!["l0".to_string(), "l1".to_string()]));
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "a read of a dataset database 0 writes waited {took:?} on database 1"
+    );
+    // Its range's row in database 0 a move's pointer, and the database it
+    // may have gone to not read: refused, within the bound.
+    let started = std::time::Instant::now();
+    let refused = latest_keys(&reader, &moves, &low);
+    let took = started.elapsed();
+    assert!(
+        matches!(refused, Err(StoreError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(3),
+        "refused only after {took:?}"
+    );
+    admin.batch_execute("ROLLBACK").unwrap();
+    for holder in held {
+        holder.join().unwrap();
+    }
+    // In reach again: read where it is written, the view as it was.
+    assert_eq!(latest_keys(&reader, &moves, &low).unwrap(), ["l0", "l1"]);
+    assert_eq!(groups.owner_by(&gone, &moves), 0);
 }
 
 /// A dataset whose ranges sit in two groups and two databases (step 3d;
@@ -12075,6 +13041,193 @@ fn a_count_lowered_to_one_writes_what_group_one_held_on_the_same_timeline() {
     assert_eq!(again.adopt().unwrap(), epoch);
 }
 
+/// The writer-group raise, a known gap until v32 item 1 (merge-queue run
+/// 46082830508, "rollout-ha-groups-raised"; ruled 2026-11-27), the lake's
+/// side: the count raised from one group to two, group 1's writer has taken
+/// its ranges and records them. A member still at one group then starts --
+/// an old pod restarted, or its standby taking group 0's lease before the
+/// rollout has removed it -- and, at one group, takes over every range held
+/// at an epoch not the control partition's (`held_apart`, ruled 2026-11-18
+/// for a lowered count): group 1's writer is fenced, starts again and takes
+/// them back, twice over. Every write refused is tried once more on the
+/// other writer, as a caller's retry reaches whichever serves.
+///
+/// Two checks, in this order:
+/// - **no loss, no double** (the CTO's condition of 2026-11-27): every row
+///   acknowledged is recorded exactly once, nothing at an epoch no takeover
+///   recorded. Red here is harm, not this gap;
+/// - **the gap:** group 1's writer is never fenced by the member at the
+///   count before the raise. The store reads the same rows here as after a
+///   lowering (the test above), so nothing it holds today tells a stale
+///   member from the one writer left; v32's ownership record, the count
+///   recorded and ordered in it, answers a member at another count "not the
+///   owner". It turns this green, and the ignore is removed.
+#[test]
+#[ignore = "known gap until v32 item 1: writer-group raise"]
+fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_row_is_kept_once() {
+    use meridian_changes::groups::Groups;
+    let (url, dataset, subject, zero, mover) = lake_raised_to_two("lake-raise-stale");
+    let group_one = || {
+        let store = PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap());
+        let epoch = store.adopt();
+        (store, epoch)
+    };
+    let at_one_group = || {
+        let store = PostgresStore::connect(&url, 2)
+            .unwrap()
+            .with_groups(Groups::new(0, 1).unwrap());
+        let epoch = store.adopt();
+        (store, epoch)
+    };
+    // The row `lake_raised_to_two` recorded at one group, acknowledged.
+    let mut acked = vec!["before".to_string()];
+    let mut refused: Vec<String> = Vec::new();
+    let mut fenced_one: Vec<String> = Vec::new();
+    let mut at = 2_000;
+    let (mut one, taken) = group_one();
+    let held = taken.unwrap();
+    mover.rebalance();
+    one.read_owners().unwrap();
+    // A write by `first`, tried once more on `then` if refused; what was
+    // acknowledged, and each refusal, noted.
+    let mut put = |key: String,
+                   first: (&PostgresStore, &str),
+                   then: (&PostgresStore, &str),
+                   acked: &mut Vec<String>,
+                   refused: &mut Vec<String>,
+                   fenced_one: &mut Vec<String>| {
+        for (store, who) in [first, then] {
+            at += 100;
+            match store.record(&dataset, vec![trade(&dataset, &key, &subject, at)], at) {
+                Ok(_) => {
+                    acked.push(key.clone());
+                    return;
+                }
+                Err(e) => {
+                    if who == "group 1" {
+                        fenced_one.push(format!("{key}: {e}"));
+                    }
+                    refused.push(format!("{key} by {who}: {e}"));
+                }
+            }
+        }
+    };
+    put(
+        "one-0".into(),
+        (&one, "group 1"),
+        (&one, "group 1"),
+        &mut acked,
+        &mut refused,
+        &mut fenced_one,
+    );
+    assert_eq!(
+        acked.len(),
+        2,
+        "group 1 records before the stale member: {refused:?}"
+    );
+    assert_eq!(
+        zero.range_tip(&dataset).unwrap().unwrap().writer_group,
+        Some(1)
+    );
+    let mut adopts = vec![format!("group 1 took epoch {held}")];
+    for round in 0..2 {
+        // A member at the count before the raise starts.
+        let (stale, taken) = at_one_group();
+        adopts.push(format!("round {round}: the member at one group {taken:?}"));
+        put(
+            format!("one-{round}-next"),
+            (&one, "group 1"),
+            (&stale, "stale"),
+            &mut acked,
+            &mut refused,
+            &mut fenced_one,
+        );
+        put(
+            format!("stale-{round}"),
+            (&stale, "stale"),
+            (&one, "group 1"),
+            &mut acked,
+            &mut refused,
+            &mut fenced_one,
+        );
+        // Group 1's writer, fenced, starts again and takes its ranges back.
+        drop(one);
+        let (back, taken) = group_one();
+        adopts.push(format!("round {round}: group 1 again {taken:?}"));
+        let _ = back.read_owners();
+        one = back;
+        put(
+            format!("stale-{round}-after"),
+            (&stale, "stale"),
+            (&one, "group 1"),
+            &mut acked,
+            &mut refused,
+            &mut fenced_one,
+        );
+        put(
+            format!("one-{round}-back"),
+            (&one, "group 1"),
+            (&stale, "stale"),
+            &mut acked,
+            &mut refused,
+            &mut fenced_one,
+        );
+        drop(stale);
+    }
+    drop((one, zero, mover));
+    // No loss, no double: each key acknowledged held by one row, none held
+    // that was not acknowledged.
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let rows: Vec<(String, i64)> = admin
+        .query(
+            "SELECT row_key, count(*) FROM lake_row WHERE dataset = $1 GROUP BY row_key",
+            &[&dataset],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let took_over: Vec<(i64, String, String)> = admin
+        .query(
+            "SELECT epoch, member, why FROM lake_writer_took_over ORDER BY epoch",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let twice: Vec<&(String, i64)> = rows.iter().filter(|(_, n)| *n > 1).collect();
+    let held_keys: std::collections::BTreeSet<&String> = rows.iter().map(|(k, _)| k).collect();
+    let missed: Vec<&String> = acked.iter().filter(|k| !held_keys.contains(k)).collect();
+    let unasked: Vec<&String> = held_keys
+        .iter()
+        .copied()
+        .filter(|k| !acked.contains(*k))
+        .collect();
+    eprintln!(
+        "GROUP-RAISE lake: {} acknowledged, {} keys held ({} rows), twice {twice:?}, missed \
+         {missed:?}, held unacknowledged {unasked:?}; {} takeovers {took_over:?}; adopts \
+         {adopts:?}; refused {refused:?}",
+        acked.len(),
+        rows.len(),
+        rows.iter().map(|(_, n)| n).sum::<i64>(),
+        took_over.len(),
+    );
+    assert!(
+        twice.is_empty() && missed.is_empty(),
+        "LOSS OR DOUBLE across the raise's takeovers: twice {twice:?}, missed {missed:?}"
+    );
+    assert_eq!(unrecorded_lake_epochs(&url), Vec::<String>::new());
+    // The gap.
+    assert!(
+        fenced_one.is_empty(),
+        "group 1's writer, at epoch {held}, was refused by a member at one group started after \
+         the raise: {fenced_one:?}; takeovers recorded: {took_over:?}"
+    );
+}
+
 /// A range's move by hand to a writer group whose writer has not taken
 /// over in its database waits at the gate, and aborts for lag past
 /// moves.switchSeconds with nothing held: the source still owns it, and
@@ -12361,6 +13514,74 @@ fn a_shard_s_fence_commits_on_the_synchronous_standby() {
         (row.get(0), row.get(1))
     };
     assert_eq!((epoch, through), (2, 9));
+}
+
+/// v31a, item 7.5: a batch from the write-ahead stream commits on the
+/// synchronous standby. The lake's place in the stream commits with the
+/// batch's rows, and the stream drops a write by its age: a batch committed
+/// locally alone, lost with its database's failover after the stream
+/// dropped its writes, is lost for good, each answered as recorded. Read at
+/// the commit itself, by a trigger deferred to it on the lake's place, on a
+/// store connected as a lake connects.
+#[test]
+#[ignore = "v31a item 7.5: placed in v32 lake (2)"]
+fn a_batch_from_the_stream_commits_on_the_synchronous_standby() {
+    use meridian_lake::store::{WriteAheadBatch, WriteAheadPosition};
+    let (url, store) = isolated("i75");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE i75_seen (setting text NOT NULL);
+             CREATE FUNCTION i75_see() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO i75_seen VALUES (current_setting('synchronous_commit'));
+                 RETURN NEW;
+             END $$;
+             CREATE CONSTRAINT TRIGGER i75_at_commit AFTER INSERT OR UPDATE ON lake_write_ahead
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION i75_see();",
+        )
+        .unwrap();
+    let stream = unique("STREAM");
+    let dataset = unique("coinbase-1:i75");
+    let subject = unique("LCL-BTC");
+    let at = |sequence: u64| WriteAheadPosition {
+        sequence,
+        at_ns: 1_000 + sequence as i64,
+    };
+    // The stream's first batch, and one after it: the place made, then moved.
+    for (after, through, amount) in [(None, at(1), 10), (Some(at(1)), at(2), 11)] {
+        let done = store
+            .record_write_ahead(
+                WriteAheadBatch {
+                    stream: stream.clone(),
+                    after,
+                    through,
+                    parts: vec![(
+                        dataset.clone(),
+                        vec![close(&dataset, "x", &subject, "2026-10-07", amount)],
+                    )],
+                    ..Default::default()
+                },
+                5_000,
+            )
+            .unwrap();
+        assert!(done[0].is_ok(), "{done:?}");
+    }
+    assert_eq!(store.write_ahead_position(&stream).unwrap(), Some(at(2)));
+    let seen: Vec<String> = client
+        .query("SELECT setting FROM i75_seen", &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(seen.len(), 2, "each batch's commit of the place: {seen:?}");
+    assert!(
+        seen.iter()
+            .all(|setting| setting == "on" || setting == "remote_apply"),
+        "a batch from the stream committed with synchronous_commit {seen:?}: never waiting on \
+         the synchronous standby, so lost with a failover, and past the stream's bound for good"
+    );
+    drop((client, store, url));
 }
 
 /// Review c5a2 N6: a take is numbered by the shard's row, which holds the
@@ -12755,6 +13976,217 @@ fn a_lease_made_again_is_taken_past_the_old_lease_s_floor() {
     );
     let late = store.take_shard(took(&instance, 1), &again(1));
     assert!(matches!(late, Err(StoreError::ShardFenced(_))), "{late:?}");
+}
+
+/// The review of v31a-core-2, F1(b): a Lease's transitions are an int32, and
+/// the fence keeps them as a bigint. A take sent with more -- 2^63 -- was
+/// kept as i64::MIN and read back as 2^63, so every later take of the Lease
+/// was refused below it: the shard locked out. Refused now, before anything
+/// is numbered or kept, and the Lease's next take is numbered.
+#[test]
+fn a_take_past_an_int32_of_lease_transitions_is_refused_and_locks_no_take_out() {
+    let store = store();
+    let instance = unique("feed");
+    let extreme = store.take_shard(took(&instance, 1), &lease(1 << 63));
+    let next = store.take_shard(took(&instance, 1), &lease(5));
+    assert_eq!(
+        next.map(|t| t.epoch).ok(),
+        Some(5),
+        "the take past an int32 locked the Lease's next take out: {extreme:?}"
+    );
+    assert!(extreme.is_err(), "numbered past an int32: {extreme:?}");
+    let past = store.take_shard(took(&instance, 1), &lease(i32::MAX as u64 + 1));
+    assert!(past.is_err(), "numbered past an int32: {past:?}");
+}
+
+/// The review of v31a-core-2, F1(b): a write's shard epoch, its sidecar's to
+/// stamp, raised the fence whatever it was. u64::MAX was kept as -1 and read
+/// back as u64::MAX, so the shard's next take could number nothing past it;
+/// an epoch past i64 compared below every epoch in SQL, and one past an
+/// int32 left the takes nothing to number within the Lease's transitions.
+/// Each is refused now and raises nothing, and the shard's holder writes on.
+#[test]
+fn a_write_stamped_past_an_int32_epoch_is_refused_and_raises_nothing() {
+    use meridian_lake::store::{ShardStamp, StoreError};
+    let store = store();
+    let instance = unique("feed");
+    let dataset = unique("feed:prices");
+    let subject = unique("LCL-BTC");
+    let stamp = |epoch: u64| ShardStamp::of(&instance, 1, epoch);
+    let fenced = |done: &Result<meridian_lake::store::Recorded, StoreError>| {
+        matches!(done, Err(StoreError::ShardFenced(_)))
+    };
+
+    let forged = store.record_parts(
+        &dataset,
+        vec![vec![close(&dataset, "a", &subject, "2026-11-20", 1)]],
+        &[stamp(u64::MAX)],
+        1_000,
+    );
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.take_shard(took(&instance, 1), &lease(0))
+    }));
+    assert!(
+        matches!(&taken, Ok(Ok(t)) if t.epoch == 1),
+        "the shard's take after a write stamped u64::MAX: {:?}, the write {:?}",
+        taken.as_ref().map(|t| t.as_ref().map(|t| t.epoch)),
+        forged[0]
+    );
+    assert!(fenced(&forged[0]), "{:?}", forged[0]);
+
+    for epoch in [i32::MAX as u64 + 1, i64::MAX as u64, 1 << 63, u64::MAX] {
+        let done = store.record_parts(
+            &dataset,
+            vec![vec![close(&dataset, "b", &subject, "2026-11-20", 2)]],
+            &[stamp(epoch)],
+            2_000,
+        );
+        assert!(fenced(&done[0]), "{epoch}: {:?}", done[0]);
+    }
+    let done = store.record_parts(
+        &dataset,
+        vec![vec![close(&dataset, "c", &subject, "2026-11-20", 3)]],
+        &[stamp(1)],
+        3_000,
+    );
+    assert_eq!(
+        done[0].as_ref().map(|recorded| recorded.recorded).ok(),
+        Some(1),
+        "the holder's write at its epoch: {:?}",
+        done[0]
+    );
+    assert_eq!(
+        store
+            .take_shard(took(&instance, 1), &lease(0))
+            .unwrap()
+            .epoch,
+        2,
+        "nothing raised it"
+    );
+}
+
+/// The final review of v31a-core-2 (review-core-2c), finding 4: a write
+/// stamped past `EPOCH_MOST` raises nothing, so its shard's row was never
+/// read, and its refusal said the epoch held was 0. It names the epoch the
+/// shard holds.
+#[test]
+fn a_write_stamped_past_the_most_epoch_names_the_epoch_held() {
+    use meridian_lake::store::{ShardStamp, StoreError};
+    let store = store();
+    let instance = unique("feed");
+    let dataset = unique("feed:prices");
+    let subject = unique("LCL-BTC");
+    assert_eq!(
+        store
+            .take_shard(took(&instance, 1), &lease(5))
+            .unwrap()
+            .epoch,
+        5
+    );
+    let done = store.record_parts(
+        &dataset,
+        vec![vec![close(&dataset, "a", &subject, "2026-11-20", 1)]],
+        &[ShardStamp::of(&instance, 1, u64::MAX)],
+        1_000,
+    );
+    match &done[0] {
+        Err(StoreError::ShardFenced(fenced)) => assert_eq!(fenced.held, 5, "{fenced}"),
+        other => panic!("a write stamped u64::MAX: {other:?}"),
+    }
+}
+
+/// The review of v31a-core-2, F1(b): a shard whose row a forged write raised
+/// past an int32 before the check above -- kept as -1, or as i64::MAX -- is
+/// refused its take, never numbered an epoch that wraps: u64::MAX + 1
+/// overflowed, and 2^63 was kept as i64::MIN, below every epoch in SQL.
+/// Refused as a shard held at the most (the second review, finding 3).
+#[test]
+fn a_shard_held_past_an_int32_epoch_refuses_a_take_rather_than_wrap() {
+    let store = store();
+    let instance = unique("feed");
+    let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for (shard, held) in [(1u32, -1i64), (2, i64::MAX)] {
+        admin
+            .execute(
+                "INSERT INTO lake_shard_fence (instance, shard, epoch) VALUES ($1, $2, $3)",
+                &[&instance, &i64::from(shard), &held],
+            )
+            .unwrap();
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.take_shard(took(&instance, shard), &lease(0))
+        }));
+        assert!(
+            matches!(
+                &taken,
+                Ok(Err(meridian_lake::store::StoreError::FailedPrecondition {
+                    field: "shard",
+                    ..
+                }))
+            ),
+            "held {held}: {:?}",
+            taken.as_ref().map(|t| t.as_ref().map(|t| t.epoch))
+        );
+    }
+}
+
+/// The second review of v31a-core-2, finding 3: a shard whose row holds
+/// exactly the most an epoch is -- as a write stamped there leaves it -- is
+/// refused its take FAILED_PRECONDITION naming the shard, the instance, the
+/// shard's number and the epoch held, and saying a person must reset its
+/// fence; a take whose transitions are past an int32 is still refused
+/// naming `lease_transitions`.
+#[test]
+fn a_take_of_a_shard_held_at_the_most_epoch_names_the_epoch_and_the_shard() {
+    use meridian_changes::shard_fence::EPOCH_MOST;
+    use meridian_lake::store::StoreError;
+    let store = store();
+    let instance = unique("feed");
+    let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "INSERT INTO lake_shard_fence (instance, shard, epoch) VALUES ($1, 1, $2)",
+            &[&instance, &(EPOCH_MOST as i64)],
+        )
+        .unwrap();
+    let refused = store
+        .take_shard(took(&instance, 1), &lease(5))
+        .expect_err("no take numbers past the most");
+    assert!(
+        matches!(
+            &refused,
+            StoreError::FailedPrecondition { field: "shard", .. }
+        ),
+        "{refused:?}"
+    );
+    let detail = refused.on_the_bus();
+    let at = detail.find("[refusal-status").expect("a refusal's status");
+    let (said, fields, words) = meridian_bus::read_refusal_status(&detail[at..]).expect("readable");
+    assert_eq!(
+        said,
+        meridian_bus::RefusalStatus::FailedPrecondition,
+        "{detail}"
+    );
+    assert_eq!(fields, ["shard"], "{detail}");
+    for named in [
+        format!("instance {instance} shard 1"),
+        format!("epoch {EPOCH_MOST}"),
+        "a person must reset the shard's fence".to_string(),
+    ] {
+        assert!(words.contains(&named), "{named} in {words}");
+    }
+    let past = store.take_shard(took(&instance, 1), &lease(EPOCH_MOST + 1));
+    assert!(
+        matches!(
+            &past,
+            Err(StoreError::Invalid {
+                field: "lease_transitions",
+                ..
+            })
+        ),
+        "{past:?}"
+    );
 }
 
 /// PR CI 44283011761 (reconfigure, groups lowered, tolerant): the store's
@@ -13285,5 +14717,1331 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
     assert!(
         took.is_ok(),
         "the takeover ended by a deadlock was given up on: {took:?}"
+    );
+}
+
+/// A range moved to another database between a read's routing and its
+/// rows is never answered without the range's rows (the review of
+/// 2026-11-23, finding 1): the source, read after it let the range go,
+/// answers nothing of it, and the read was sent nowhere else -- rows
+/// committed long before the move lost, whatever the member's view. The
+/// read is refused UNAVAILABLE, and asked again answers whole.
+#[test]
+fn a_range_moved_under_a_read_is_never_answered_without_its_rows() {
+    use meridian_changes::groups::Groups;
+    use meridian_changes::moves::points;
+    use meridian_lake::store::StoreError;
+    let urls = two_databases();
+    let m = Arc::new(members(&urls));
+    let dataset = owned_by_zero("coinbase-1:u");
+    let (low, high) = halves_of("lake-under");
+    let lower = halved(&m, &dataset, &low, &high);
+    let groups = Groups::new(0, 2).unwrap();
+    let reader = meridian_lake::spread::Spread::new(stores_of(&urls, groups, 2), groups);
+    reader.read_owners_again().unwrap();
+    assert_eq!(latest_keys(&reader, &dataset, &low).unwrap(), ["l0", "l1"]);
+    // Between the read's routing and its rows, once: the range moves.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mover, range, once) = (m.clone(), lower.clone(), moved.clone());
+    points::arm(
+        "lake.read.routed",
+        &dataset,
+        Arc::new(move |_| {
+            if !once.swap(true, Ordering::SeqCst) {
+                moved_to_one(&mover, &range);
+            }
+            Ok(())
+        }),
+    );
+    let read = latest_keys(&reader, &dataset, &low);
+    points::disarm("lake.read.routed", &dataset);
+    assert!(
+        moved.load(Ordering::SeqCst),
+        "the range moved under the read"
+    );
+    match read {
+        Err(StoreError::Unavailable(_)) => {}
+        Ok(keys) => assert_eq!(
+            keys,
+            ["l0", "l1"],
+            "a read a move went by answered without the range's rows"
+        ),
+        Err(failed) => panic!("{failed:?}"),
+    }
+    assert_eq!(latest_keys(&reader, &dataset, &low).unwrap(), ["l0", "l1"]);
+    assert_eq!(groups.owner_by(&lower, &dataset), 0, "the view, as it was");
+}
+
+/// A written row a failed move left behind never stands for a range past
+/// a move's pointer of it (the review of the book's fix, finding 1): the
+/// databases a read's view names hold a pointer of the range at its close
+/// and, in another, a row written long before and never taken away. The
+/// leftover is behind the pointer, so the range is looked for in every
+/// database, and read where it went.
+#[test]
+fn a_leftover_written_row_behind_a_moves_pointer_sends_the_read_on() {
+    use meridian_changes::groups::Groups;
+    let urls = databases(3);
+    let m = members(&urls);
+    let dataset = owned_by_zero_of("coinbase-1:o", 3);
+    let (low, high) = halves_of("lake-leftover");
+    let lower = halved(&m, &dataset, &low, &high);
+    moved_to_one(&m, &lower);
+    // Left in database 2 by a move that failed, long ago: written, behind.
+    postgres::Client::connect(&urls[2], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO lake_partition (dataset, head, epoch, lo, hi, writer_group)
+             VALUES ($1, 1, 1, 0, 32767, 2)",
+            &[&lower],
+        )
+        .unwrap();
+    // A member whose view names database 2's group for the range.
+    let groups = Groups::new(0, 3).unwrap();
+    let reader = meridian_lake::spread::Spread::new(stores_of(&urls, groups, 2), groups);
+    reader.read_owners_again().unwrap();
+    groups.assign(&lower, Some(2));
+    assert_eq!(
+        latest_keys(&reader, &dataset, &low).unwrap(),
+        ["l0", "l1"],
+        "a leftover row behind the move's pointer stood for the range"
+    );
+}
+
+/// A read waits for its own database's pool as it always has (the review
+/// of the book's fix, finding 2): the short bound is for a database the
+/// read may not need, so its own under load refuses nothing it answered
+/// before.
+#[test]
+fn a_read_waits_for_its_own_databases_pool_as_before() {
+    use meridian_changes::groups::Groups;
+    let urls = two_databases();
+    let m = members(&urls);
+    let dataset = owned_by_zero("coinbase-1:p");
+    let (low, high) = halves_of("lake-pool");
+    let lower = halved(&m, &dataset, &low, &high);
+    let groups = Groups::new(0, 2).unwrap();
+    let stores = stores_of(&urls, groups, 2);
+    let reader = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    reader.read_owners_again().unwrap();
+    assert_eq!(latest_keys(&reader, &dataset, &low).unwrap(), ["l0", "l1"]);
+    // Database 0's pool taken whole for a second and a half.
+    let mut admin = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let held: Vec<_> = (0..2)
+        .map(|_| {
+            let (store, range) = (stores[0].clone(), lower.clone());
+            std::thread::spawn(move || drop(store.range_tip(&range)))
+        })
+        .collect();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        admin.batch_execute("ROLLBACK").unwrap();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        latest_keys(&reader, &dataset, &low).unwrap(),
+        ["l0", "l1"],
+        "a read its own database's pool held for a moment was refused"
+    );
+    release.join().unwrap();
+    for holder in held {
+        holder.join().unwrap();
+    }
+}
+
+/// The keys a read of every row of `dataset`'s `subjects` answers through
+/// `member`.
+fn range_keys(
+    member: &meridian_lake::spread::Spread,
+    dataset: &str,
+    subjects: &[&str],
+) -> meridian_lake::store::Result<Vec<String>> {
+    let mut keys: Vec<String> = member
+        .read(&Query {
+            datasets: vec![dataset.to_string()],
+            data_type: DataType::Trade,
+            subjects: subjects.iter().map(|s| s.to_string()).collect(),
+            kinds: vec![],
+            interval_ns: 0,
+            when: When::Range {
+                from_ns: 0,
+                until_ns: i64::MAX,
+            },
+            as_of_ns: 0,
+            published_as_of_ns: 0,
+            latest_only: false,
+        })?
+        .iter()
+        .map(|row| row.meta().row_key.clone())
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// Every connection of `stores`' pools taken, each waiting on a lock held
+/// by what is answered: the database out of those members' reach until it
+/// is rolled back and the holders joined.
+fn out_of_reach(
+    url: &Scratch,
+    stores: &[&Arc<PostgresStore>],
+    partition: &str,
+) -> (postgres::Client, Vec<std::thread::JoinHandle<()>>) {
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let held = stores
+        .iter()
+        .flat_map(|store| [*store, *store])
+        .map(|store| {
+            let (store, partition) = (store.clone(), partition.to_string());
+            std::thread::spawn(move || drop(store.range_tip(&partition)))
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    (admin, held)
+}
+
+/// A range split in the database it moved to sends no read on to every
+/// database (the review of 2026-11-23 of the lake's routing, finding 4):
+/// its row there is closed and stands at or past the pointer its source
+/// keeps, which it satisfies. Counted as held nowhere, the pointer sent
+/// every read of the dataset to every database for good, and refused it
+/// while any was out of reach -- here a third, which holds nothing of it.
+#[test]
+fn a_range_split_where_it_moved_to_sends_no_read_to_every_database() {
+    use meridian_changes::groups::Groups;
+    let urls = databases(3);
+    let m = members(&urls);
+    let dataset = owned_by_zero_of("coinbase-1:t", 3);
+    let (low, high) = halves_of("lake-split-after");
+    let lower = halved(&m, &dataset, &low, &high);
+    moved_to_one(&m, &lower);
+    m.one
+        .split_partition(&lower, "admin-1", "busier where it went", 1_300)
+        .unwrap();
+    m.one
+        .record(&dataset, vec![trade(&dataset, "l2", &low, 13)], 1_400)
+        .unwrap();
+    m.zeros[0].pin_owners().unwrap();
+    // A member whose view was read after all of it.
+    let groups = Groups::new(0, 3).unwrap();
+    let stores = stores_of(&urls, groups, 2);
+    let reader = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    reader.read_owners_again().unwrap();
+    assert_eq!(
+        range_keys(&reader, &dataset, &[&low, &high]).unwrap(),
+        ["h0", "l0", "l1", "l2"]
+    );
+    let (mut admin, held) = out_of_reach(&urls[2], &[&stores[2]], &lower);
+    let started = std::time::Instant::now();
+    let read = range_keys(&reader, &dataset, &[&low, &high]);
+    let took = started.elapsed();
+    admin.batch_execute("ROLLBACK").unwrap();
+    for holder in held {
+        holder.join().unwrap();
+    }
+    assert_eq!(
+        read.ok(),
+        Some(
+            ["h0", "l0", "l1", "l2"]
+                .iter()
+                .map(|key| key.to_string())
+                .collect()
+        ),
+        "a range split where it moved to sent the read to a database holding nothing of it"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(500),
+        "it waited {took:?} on that database"
+    );
+}
+
+/// A dataset held away from its group's home -- the database count raised,
+/// the dataset not moved home yet -- is read where it is held on that
+/// pool's own wait, as on main (the review of 2026-11-23 of the lake's
+/// routing, finding 1; its probe P1): its home, asked first, has begun
+/// nothing of it, so the database holding it is one the read needs, never
+/// one asked for 1 s at most and then gone without.
+#[test]
+fn a_dataset_held_away_from_its_home_is_read_while_its_databases_pool_is_busy() {
+    use meridian_changes::groups::Groups;
+    let urls = two_databases();
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:pa{n}")))
+        .find(|d| meridian_changes::groups::owner(d, 2) == 1)
+        .unwrap();
+    let subject = unique("LCL-PA");
+    {
+        let member = |group: u32| {
+            let store = PostgresStore::connect(&urls[0], 4)
+                .unwrap()
+                .with_groups(Groups::new(group, 2).unwrap());
+            store.adopt().unwrap();
+            store
+        };
+        let (zero, one) = (member(0), member(1));
+        zero.pin_owners().unwrap();
+        one.record(
+            &dataset,
+            vec![trade(&dataset, "before", &subject, 10)],
+            1_000,
+        )
+        .unwrap();
+    }
+    let groups = Groups::new(0, 2).unwrap();
+    let stores: Vec<Arc<PostgresStore>> = urls
+        .iter()
+        .enumerate()
+        .map(|(d, url)| {
+            Arc::new(
+                PostgresStore::connect(url, 2)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_databases(2)
+                    .in_database(d as u32),
+            )
+        })
+        .collect();
+    let reader = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    reader.read_owners_again().unwrap();
+    assert_eq!(
+        range_keys(&reader, &dataset, &[&subject]).ok(),
+        Some(vec!["before".to_string()])
+    );
+    let mut admin = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let held: Vec<_> = (0..2)
+        .map(|_| {
+            let (store, d) = (stores[0].clone(), dataset.clone());
+            std::thread::spawn(move || drop(store.range_tip(&d)))
+        })
+        .collect();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(3_000));
+        admin.batch_execute("ROLLBACK").unwrap();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let busy = range_keys(&reader, &dataset, &[&subject]);
+    release.join().unwrap();
+    for h in held {
+        h.join().unwrap();
+    }
+    assert_eq!(
+        busy.ok(),
+        Some(vec!["before".to_string()]),
+        "a dataset held away from its home was not read while its database's pool was busy"
+    );
+}
+
+/// A member that has read nothing, another database out of reach for as
+/// long, waits on it in no read of a dataset its home writes (the review of
+/// 2026-11-23 of the lake's routing, finding 2; its probe P3): the home is
+/// asked first and holds the dataset's ranges, so no other is asked -- not
+/// for 1 s in each of a read's two looks, on every read, as nothing was
+/// settled by a look that could not ask every database.
+#[test]
+fn a_member_that_has_read_nothing_waits_on_no_database_out_of_reach() {
+    use meridian_changes::groups::Groups;
+    let urls = two_databases();
+    let m = members(&urls);
+    let dataset = owned_by_zero("coinbase-1:c");
+    let (low, high) = halves_of("lake-cold");
+    halved(&m, &dataset, &low, &high);
+    let groups = Groups::new(0, 2).unwrap();
+    let stores = stores_of(&urls, groups, 2);
+    let fresh = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let held: Vec<_> = (0..2)
+        .map(|_| {
+            let (store, d) = (stores[1].clone(), dataset.clone());
+            std::thread::spawn(move || drop(store.range_tip(&d)))
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut took = Vec::new();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let read = latest_keys(&fresh, &dataset, &low);
+        took.push(t.elapsed());
+        assert_eq!(read.ok(), Some(vec!["l0".to_string(), "l1".to_string()]));
+    }
+    admin.batch_execute("ROLLBACK").unwrap();
+    for h in held {
+        h.join().unwrap();
+    }
+    assert!(
+        took[2] < std::time::Duration::from_millis(500),
+        "each read of a dataset database 0 writes waited on database 1: {took:?}"
+    );
+}
+
+/// A dataset no database has begun is answered by its home, empty, and
+/// once every database has been asked and holds nothing of it, by its home
+/// alone (the review of 2026-11-23 of the lake's routing, finding 6; main
+/// answered so once it had looked). Its home having begun nothing of it,
+/// every other database is asked once, on its pool's own wait, for a
+/// dataset held there away from home; none holding any, the member keeps
+/// that, as a write's routing does, and another database out of reach
+/// afterwards neither slows nor refuses the read.
+#[test]
+fn a_dataset_never_written_is_answered_empty_by_its_home() {
+    use meridian_changes::groups::Groups;
+    let urls = two_databases();
+    let m = members(&urls);
+    let (written, never) = (owned_by_zero("coinbase-1:n"), owned_by_zero("coinbase-1:e"));
+    let (low, high) = halves_of("lake-never");
+    halved(&m, &written, &low, &high);
+    let groups = Groups::new(0, 2).unwrap();
+    let stores = stores_of(&urls, groups, 2);
+    let reader = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    reader.read_owners_again().unwrap();
+    assert_eq!(latest_keys(&reader, &never, &low).unwrap(), [""; 0]);
+    let (mut admin, held) = out_of_reach(&urls[1], &[&stores[1]], &never);
+    let started = std::time::Instant::now();
+    let read = latest_keys(&reader, &never, &low);
+    let took = started.elapsed();
+    admin.batch_execute("ROLLBACK").unwrap();
+    for holder in held {
+        holder.join().unwrap();
+    }
+    assert_eq!(
+        read.ok(),
+        Some(Vec::new()),
+        "a dataset no database has begun was not answered by its home"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(500),
+        "it waited {took:?} on another database"
+    );
+}
+
+/// A range two of a read's databases would both answer is refused
+/// UNAVAILABLE, never answered twice (the review of 2026-11-23 of the
+/// lake's routing, finding 3; its probe P2; on main too). Between a
+/// switch's pointing the range in at its target and its source's letting it
+/// go, the source's row is written and the target's a pointer to its own
+/// group: each database answers the range, and a mover that dies there
+/// leaves it so. Planted here as that window stands.
+#[test]
+fn a_range_two_databases_would_both_answer_is_refused_never_doubled() {
+    use meridian_changes::groups::Groups;
+    let urls = two_databases();
+    let m = members(&urls);
+    let dataset = owned_by_zero("coinbase-1:w");
+    let (low, high) = halves_of("lake-window");
+    let lower = halved(&m, &dataset, &low, &high);
+    let upper = format!("{dataset}/8000-ffff");
+    moved_to_one(&m, &upper);
+    moved_to_one(&m, &lower);
+    let mut c0 = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+    let mut c1 = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    let g0_epoch: i64 = c0
+        .query_one(
+            "SELECT max(epoch) FROM lake_partition WHERE epoch >= 0",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    c0.execute(
+        "UPDATE lake_partition SET epoch = $2, writer_group = 0 WHERE dataset = $1",
+        &[&lower, &g0_epoch],
+    )
+    .unwrap();
+    c1.execute(
+        "UPDATE lake_partition SET epoch = -1 WHERE dataset = $1",
+        &[&lower],
+    )
+    .unwrap();
+    let groups = Groups::new(0, 2).unwrap();
+    let reader = meridian_lake::spread::Spread::new(stores_of(&urls, groups, 2), groups);
+    reader.read_owners_again().unwrap();
+    let read = range_keys(&reader, &dataset, &[&low, &high]);
+    assert!(
+        matches!(read, Err(meridian_lake::store::StoreError::Unavailable(_))),
+        "a range read in two databases was answered: {read:?}"
+    );
+}
+
+/// A member's view of the writer groups read again under a read refuses
+/// nothing (the review of 2026-11-23 of the lake's routing, finding 5). A
+/// range gone on from the database it first moved to leaves a pointer
+/// there; a read by a view from before either move finds that database
+/// only by following the first pointer, and reads nothing from it. Looked
+/// at again after its rows by the view read since, the read was not sent
+/// there, so the ranges let go differed and it was refused though nothing
+/// moved. What a read is held to is what the databases it read answered.
+#[test]
+fn a_view_read_again_under_a_read_refuses_nothing() {
+    use meridian_changes::groups::Groups;
+    use meridian_changes::moves::points;
+    let urls = databases(3);
+    let m = members(&urls);
+    let dataset = owned_by_zero_of("coinbase-1:v", 3);
+    let (low, high) = halves_of("lake-view-again");
+    let lower = halved(&m, &dataset, &low, &high);
+    // A member whose view was read before the range moved.
+    let groups = Groups::new(0, 3).unwrap();
+    let reader = Arc::new(meridian_lake::spread::Spread::new(
+        stores_of(&urls, groups, 2),
+        groups,
+    ));
+    reader.read_owners_again().unwrap();
+    moved_to_one(&m, &lower);
+    // What a move on from database 2, long ago, left there: its pointer.
+    postgres::Client::connect(&urls[2], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO lake_partition (dataset, head, epoch, lo, hi, writer_group)
+             VALUES ($1, 1, -1, 0, 32767, 1)",
+            &[&lower],
+        )
+        .unwrap();
+    assert_eq!(
+        groups.owner_by(&lower, &dataset),
+        0,
+        "the view, from before"
+    );
+    let again = reader.clone();
+    points::arm(
+        "lake.read.routed",
+        &dataset,
+        Arc::new(move |_| {
+            again
+                .read_owners_again()
+                .map_err(|failed| failed.to_string())?;
+            Ok(())
+        }),
+    );
+    let read = latest_keys(&reader, &dataset, &low);
+    points::disarm("lake.read.routed", &dataset);
+    assert_eq!(groups.owner_by(&lower, &dataset), 1, "the view, read again");
+    assert_eq!(
+        read.ok(),
+        Some(vec!["l0".to_string(), "l1".to_string()]),
+        "a read whose member's view was read again under it was refused"
+    );
+}
+
+/// The lake's lock budget (v31a.17; the proposal of 2026-11-23): Postgres
+/// takes a lock a relation a statement touches and holds it to commit, a
+/// month's table is 14 relations, and the lock table is the whole
+/// cluster's, 64 a connection unless the database is told otherwise. So a
+/// statement whose locks grow with the months a dataset keeps fails every
+/// other statement beside it once the history is long enough: dev's lake
+/// answered 53200, out of shared memory, at a fund's 29 years.
+///
+/// A history of 32 years of months is written here as a backfill sends it,
+/// a few months a batch, while the lake's own month-less reads run beside
+/// it: its rows per dataset, read on retention's timer, and the subject's
+/// latest. Nothing is refused, and the most locks a backend of each
+/// statement class held is read from `pg_locks`:
+///
+/// - the rows per dataset hold the catalogue's alone, whatever the
+///   history's length (they read every month of every dataset before, and
+///   were the first refused on dev);
+/// - the write and the latest read are KNOWN GAPS, held here to what they
+///   take today so neither grows. A write reads its subject's last
+///   sequence across its range's every month (`previous_of_each`; M4's
+///   subject head, v32). The latest read looks in the rows of every month
+///   for a row naming the subject after its first: `lake_latest` keeps no
+///   later subject, so a split into places and bodies bounds nothing yet.
+///   Each is 14 relations a month of history, where its budget is the
+///   leaves it touches.
+///
+/// On a database of its own: the budget is read from `pg_locks` by
+/// database, and the lock table it would exhaust is the cluster's.
+///
+/// Ignored until the two gaps close (run it alone with `-- --ignored`):
+/// beside the suite's other tests, on one cluster, the write's and the
+/// latest read's locks together fill the lock table, and it -- or a test
+/// beside it -- is answered 53200. That is the failure it is here to show.
+/// What holds today whatever the history's length is asserted, not
+/// ignored, by `a_statement_holds_its_own_months_locks_beside_a_long_history`.
+#[test]
+#[ignore = "known gaps (v31a.17): the write's subject read and the latest read lock every month"]
+fn a_long_history_written_under_reads_stays_within_its_lock_budget() {
+    use std::sync::atomic::AtomicBool;
+    // A month's table, its TOAST table and index, and its 13 indexes, each
+    // under the two modes a write that makes it takes.
+    const A_LEAF: i64 = 2 * 16;
+    // The catalogue's tables and their indexes a statement reads beside.
+    const BESIDE: i64 = 80;
+    // A write makes and writes at most eight months a transaction.
+    const A_WRITE: i64 = 8 * A_LEAF + BESIDE;
+    // The rows per dataset are the catalogue's figures: no leaf.
+    const ROWS: i64 = BESIDE;
+    // A subject's latest is one row of one month.
+    const LATEST: i64 = A_LEAF + BESIDE;
+    // A known gap's read: a month's table and its 13 indexes, each month.
+    const A_MONTH_READ: i64 = 14;
+    const MONTHS: i64 = 384;
+
+    let made = databases(1);
+    let named = |name: &str| {
+        let joined = if made[0].contains('?') { "&" } else { "?" };
+        PostgresStore::connect(&format!("{}{joined}application_name={name}", &*made[0]), 2).unwrap()
+    };
+    let (writer, rows, latest) = (named("llb_write"), named("llb_rows"), named("llb_latest"));
+    let dataset = unique("lockbudget");
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Each class's backends' most locks held at once, sampled while the
+    // history is written.
+    let sampler = {
+        let (url, done) = (made[0].to_string(), done.clone());
+        std::thread::spawn(move || {
+            let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            let mut most: std::collections::BTreeMap<String, i64> = Default::default();
+            while !done.load(Ordering::SeqCst) {
+                for row in raw
+                    .query(
+                        "SELECT a.application_name, max(l.held)
+                           FROM (SELECT pid, count(*) AS held FROM pg_locks
+                                  WHERE locktype = 'relation'
+                                    AND database = (SELECT oid FROM pg_database
+                                                     WHERE datname = current_database())
+                                  GROUP BY pid) l
+                           JOIN pg_stat_activity a USING (pid)
+                          WHERE a.application_name LIKE 'llb_%'
+                          GROUP BY 1",
+                        &[],
+                    )
+                    .unwrap()
+                {
+                    let at = most.entry(row.get(0)).or_default();
+                    *at = (*at).max(row.get::<_, i64>(1));
+                }
+            }
+            most
+        })
+    };
+    let reading = |read: Box<dyn Fn() -> Option<String> + Send>| {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut refused = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                refused.extend(read());
+            }
+            refused
+        })
+    };
+    let readers = vec![
+        reading(Box::new(move || {
+            rows.rows_in_force()
+                .err()
+                .map(|failed| format!("{failed:?}"))
+        })),
+        reading({
+            let query = latest_query(&dataset, "INS-1", true);
+            Box::new(move || {
+                latest
+                    .read(&query)
+                    .err()
+                    .map(|failed| format!("{failed:?}"))
+            })
+        }),
+    ];
+
+    // One row a month, six months a batch, oldest first: 2_629_800 s is a
+    // mean month, from 1990-01-15.
+    let month_ns = 2_629_800_i64 * 1_000_000_000;
+    let from_ns = 631_152_000_i64 * 1_000_000_000 + 14 * 86_400 * 1_000_000_000;
+    let mut refused = Vec::new();
+    for batch in 0..MONTHS / 6 {
+        let rows = (batch * 6..batch * 6 + 6)
+            .map(|m| trade(&dataset, &format!("m{m}"), "INS-1", from_ns + m * month_ns))
+            .collect();
+        if let Err(failed) = writer.record(&dataset, rows, 1) {
+            refused.push(format!("batch {batch}: {failed:?}"));
+        }
+    }
+    done.store(true, Ordering::SeqCst);
+    for reader in readers {
+        refused.extend(reader.join().unwrap());
+    }
+    let most = sampler.join().unwrap();
+    eprintln!("LOCKS lake: the most a backend held, by statement class: {most:?}");
+
+    let mut raw = postgres::Client::connect(&made[0], postgres::NoTls).unwrap();
+    let leaves: i64 = raw
+        .query_one(
+            "SELECT count(*) FROM pg_class WHERE relkind = 'r' AND relname ~ '^lake_row_[0-9a-f]{16}_'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        leaves >= 360,
+        "the history is {leaves} months, short of 30 years"
+    );
+    refused.truncate(3);
+    assert!(
+        refused.is_empty(),
+        "refused under its own locks: {refused:?}"
+    );
+    assert_eq!(
+        writer
+            .read(&latest_query(&dataset, "INS-1", false))
+            .unwrap()
+            .len() as i64,
+        MONTHS,
+        "every month's row is kept"
+    );
+    let gap = leaves * A_MONTH_READ;
+    for (class, budget) in [
+        ("llb_rows", ROWS),
+        ("llb_write", A_WRITE + gap),
+        ("llb_latest", LATEST + gap),
+    ] {
+        let held = most.get(class).copied().unwrap_or(0);
+        assert!(
+            held <= budget,
+            "{class} held {held} locks at once over {leaves} months; it is held to {budget} \
+             ({most:?})"
+        );
+    }
+}
+
+/// The relation locks the backend of `application` holds while it waits
+/// on a lock, by mode: read from `pg_locks` once it is seen waiting.
+fn locks_held_waiting(
+    raw: &mut postgres::Client,
+    application: &str,
+) -> std::collections::BTreeMap<String, i64> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let pid: i32 = loop {
+        let waiting = raw
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity
+                  WHERE application_name = $1 AND wait_event_type = 'Lock' LIMIT 1",
+                &[&application],
+            )
+            .unwrap();
+        if let Some(row) = waiting {
+            break row.get(0);
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "{application} was never seen waiting on a lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    raw.query(
+        "SELECT mode, count(*) FROM pg_locks
+          WHERE pid = $1 AND locktype = 'relation' AND granted GROUP BY mode",
+        &[&pid],
+    )
+    .unwrap()
+    .iter()
+    .map(|row| (row.get(0), row.get(1)))
+    .collect()
+}
+
+/// `url` with its sessions named `application`.
+fn named_store(url: &str, application: &str) -> PostgresStore {
+    let joined = if url.contains('?') { "&" } else { "?" };
+    PostgresStore::connect(&format!("{url}{joined}application_name={application}"), 2).unwrap()
+}
+
+/// The locks only a month's making takes, of those `held` by mode: on its
+/// table, its TOAST table and index and its 13 indexes, ACCESS EXCLUSIVE.
+fn making(held: &std::collections::BTreeMap<String, i64>) -> i64 {
+    held.get("AccessExclusiveLock").copied().unwrap_or(0)
+}
+
+/// A batch spanning more months than one transaction makes has them made
+/// before it, a few a transaction (v31a.17), and is recorded whole: its
+/// own transaction makes none, and holds no lock of a month's making.
+///
+/// The batch is held at its end -- one of its keys is held already, and
+/// its row of `lake_latest` locked here -- and its backend's locks read
+/// from `pg_locks`. Its 40 months' rows are still written, and its
+/// subject's last sequence read, in the one transaction: 14 relations a
+/// month each, the KNOWN GAPS `insert_all` and `previous_of_each` of the
+/// inventory (`leaves.rs`), so the whole is said and not held to a budget.
+#[test]
+fn a_batch_of_many_months_is_recorded_its_months_made_before_it() {
+    // A month's table, its TOAST table and index, and its 13 indexes.
+    const A_MONTH_MADE: i64 = 16;
+    let (url, setup) = isolated("manymonths");
+    let store = named_store(&url, "llb_manymonths");
+    let dataset = unique("manymonths");
+    let month_ns = 2_629_800_i64 * 1_000_000_000;
+    let row = |m: i64| {
+        trade(
+            &dataset,
+            &format!("m{m}"),
+            "INS-1",
+            (240 + m) * month_ns + 14 * 86_400 * 1_000_000_000,
+        )
+    };
+    setup.record(&dataset, vec![row(0)], 1).unwrap();
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut held = raw.transaction().unwrap();
+    held.execute(
+        "SELECT 1 FROM lake_latest WHERE dataset = $1 AND row_key = 'm0' FOR UPDATE",
+        &[&dataset],
+    )
+    .unwrap();
+    let rows: Vec<Observation> = std::iter::once(restate(row(0)))
+        .chain((1..40).map(row))
+        .collect();
+    let writing = {
+        let dataset = dataset.clone();
+        std::thread::spawn(move || {
+            let done = store.record(&dataset, rows, 2);
+            (store, done)
+        })
+    };
+    let mut beside = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let locks = locks_held_waiting(&mut beside, "llb_manymonths");
+    held.commit().unwrap();
+    let (store, done) = writing.join().unwrap();
+    let done = done.unwrap();
+    assert_eq!((done.recorded, done.restated), (39, 1));
+    eprintln!(
+        "LOCKS lake: a batch of 40 months held {} at its end: {locks:?}",
+        locks.values().sum::<i64>()
+    );
+    assert!(
+        making(&locks) <= 8 * A_MONTH_MADE,
+        "the batch's own transaction held {} locks of months' making, past the eight months \
+         one makes: {locks:?}",
+        making(&locks)
+    );
+    let leaves: i64 = raw
+        .query_one(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relkind = 'r'
+                AND c.relname ~ '^lake_row_[0-9a-f]{16}_'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        leaves >= 39,
+        "{leaves} months made for 40 rows a month apart"
+    );
+    assert_eq!(
+        store
+            .read(&latest_query(&dataset, "INS-1", false))
+            .unwrap()
+            .len(),
+        40
+    );
+}
+
+/// The most relation locks a backend of each `llb_*` application held at
+/// once in `url`'s database, sampled from `pg_locks` until `done`.
+fn most_locks_held(
+    url: &str,
+    done: &Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<std::collections::BTreeMap<String, i64>> {
+    let (url, done) = (url.to_string(), done.clone());
+    std::thread::spawn(move || {
+        let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let mut most: std::collections::BTreeMap<String, i64> = Default::default();
+        while !done.load(Ordering::SeqCst) {
+            for row in raw
+                .query(
+                    "SELECT a.application_name, max(l.held)
+                       FROM (SELECT pid, count(*) AS held FROM pg_locks
+                              WHERE locktype = 'relation'
+                                AND database = (SELECT oid FROM pg_database
+                                                 WHERE datname = current_database())
+                              GROUP BY pid) l
+                       JOIN pg_stat_activity a USING (pid)
+                      WHERE a.application_name LIKE 'llb_%'
+                      GROUP BY 1",
+                    &[],
+                )
+                .unwrap()
+            {
+                let at = most.entry(row.get(0)).or_default();
+                *at = (*at).max(row.get::<_, i64>(1));
+            }
+        }
+        most
+    })
+}
+
+/// The lake's lock budget (v31a.17), where it holds whatever the history's
+/// length: a statement's locks are its own months', never those of a long
+/// history beside it, nor of the months its window leaves out.
+///
+/// One dataset keeps 32 years of months. Beside it, on a database of its
+/// own, each statement class runs again and again while the most locks its
+/// backend held is read from `pg_locks`:
+///
+/// - the rows per dataset, on retention's timer: the catalogue's alone;
+/// - a write to another dataset, a year of months: its own months' (its
+///   subject's last sequence is read across its own range's months, the
+///   known gap M4's subject head closes in v32, and no other range's);
+/// - the latest read of that other dataset: its own months' (it looks in
+///   each for a row naming the subject after its first, the known gap
+///   `lake_latest` closes once it keeps later subjects), and no other's;
+/// - a read of one month of the long history, by its window: that month's.
+///   Its rows in force were chosen within the window and then fetched from
+///   every month the dataset keeps, 14 relations each.
+#[test]
+fn a_statement_holds_its_own_months_locks_beside_a_long_history() {
+    use std::sync::atomic::AtomicBool;
+    // A month's table, its TOAST table and index, and its 13 indexes, each
+    // under the two modes a write that makes it takes.
+    const A_LEAF: i64 = 2 * 16;
+    // The catalogue's tables and their indexes a statement reads beside.
+    const BESIDE: i64 = 80;
+    // A month's table and its 13 indexes, read.
+    const A_MONTH_READ: i64 = 14;
+    // A write makes and writes at most eight months a transaction, and
+    // reads its subject's last sequence across its own range's months
+    // (KNOWN GAP: M4's subject head, v32).
+    const OWN_MONTHS: i64 = 12;
+    const A_WRITE: i64 = 8 * A_LEAF + BESIDE + A_MONTH_READ * OWN_MONTHS;
+    const ROWS: i64 = BESIDE;
+    // One row of one month.
+    const ONE_MONTH: i64 = A_LEAF + BESIDE;
+    // The latest read finds its row by `lake_latest`, and looks in its own
+    // datasets' every month for a row naming the subject after its first
+    // (KNOWN GAP: `lake_latest` keeps no later subject).
+    const A_LATEST: i64 = ONE_MONTH + A_MONTH_READ * OWN_MONTHS;
+    const MONTHS: i64 = 384;
+
+    let made = databases(1);
+    let named = |name: &str| {
+        let joined = if made[0].contains('?') { "&" } else { "?" };
+        PostgresStore::connect(&format!("{}{joined}application_name={name}", &*made[0]), 2).unwrap()
+    };
+    let (long, short) = (unique("lockbudget-long"), unique("lockbudget-short"));
+    // 2_629_800 s is a mean month, from 1990-01-15.
+    let month_ns = 2_629_800_i64 * 1_000_000_000;
+    let from_ns = 631_152_000_i64 * 1_000_000_000 + 14 * 86_400 * 1_000_000_000;
+
+    // The long history: its range and first month made by its first row,
+    // every later month by the function a write makes one with.
+    named("lake_setup")
+        .record(&long, vec![trade(&long, "m0", "INS-1", from_ns)], 1)
+        .unwrap();
+    let mut raw = postgres::Client::connect(&made[0], postgres::NoTls).unwrap();
+    for m in 1..MONTHS {
+        let month = format!("{:04}-{:02}", 1990 + m / 12, m % 12 + 1);
+        raw.execute("SELECT lake_make_month($1, $2)", &[&long, &month])
+            .unwrap();
+    }
+    let leaves: i64 = raw
+        .query_one(
+            "SELECT count(*) FROM pg_class WHERE relkind = 'r' AND relname ~ '^lake_row_[0-9a-f]{16}_'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        leaves >= 360,
+        "the history is {leaves} months, short of 30 years"
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = most_locks_held(&made[0], &done);
+    let reading = |read: Box<dyn Fn() -> Option<String> + Send>| {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut refused = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                refused.extend(read());
+            }
+            refused
+        })
+    };
+    let (writer, rows, latest, window) = (
+        named("llb_write"),
+        named("llb_rows"),
+        named("llb_latest"),
+        named("llb_window"),
+    );
+    let readers = vec![
+        reading(Box::new(move || {
+            rows.rows_in_force()
+                .err()
+                .map(|failed| format!("{failed:?}"))
+        })),
+        reading({
+            let query = latest_query(&short, "INS-1", true);
+            Box::new(move || {
+                latest
+                    .read(&query)
+                    .err()
+                    .map(|failed| format!("{failed:?}"))
+            })
+        }),
+        reading({
+            // The long history's first month, and no other.
+            let mut query = latest_query(&long, "INS-1", false);
+            query.when = When::Range {
+                from_ns: from_ns - 86_400 * 1_000_000_000,
+                until_ns: from_ns + 86_400 * 1_000_000_000,
+            };
+            Box::new(move || match window.read(&query) {
+                Ok(read) if read.len() == 1 => None,
+                other => Some(format!("the window's read: {other:?}")),
+            })
+        }),
+    ];
+    let mut refused = Vec::new();
+    // The short dataset's keys written, then sent again and again with
+    // their values changed: each a key held, whose latest version is read
+    // from the month it is in (`latest_of_each`'s second statement).
+    for pass in 0..12_i64 {
+        for batch in 0..OWN_MONTHS / 6 {
+            let rows = (batch * 6..batch * 6 + 6)
+                .map(|m| {
+                    let mut row = trade(&short, &format!("s{m}"), "INS-1", from_ns + m * month_ns);
+                    row.meta_mut().valid_until_ns += pass;
+                    row
+                })
+                .collect();
+            match writer.record(&short, rows, 1 + pass) {
+                Ok(done) if pass > 0 && done.restated != 6 => {
+                    refused.push(format!("pass {pass}, batch {batch}: {done:?}"))
+                }
+                Ok(_) => {}
+                Err(failed) => refused.push(format!("pass {pass}, batch {batch}: {failed:?}")),
+            }
+        }
+    }
+    // Each read sampled many times over.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    done.store(true, Ordering::SeqCst);
+    for reader in readers {
+        refused.extend(reader.join().unwrap());
+    }
+    let most = sampler.join().unwrap();
+    eprintln!("LOCKS lake: the most a backend held beside {leaves} months: {most:?}");
+    refused.truncate(3);
+    assert!(refused.is_empty(), "refused: {refused:?}");
+    for (class, budget) in [
+        ("llb_rows", ROWS),
+        ("llb_write", A_WRITE),
+        ("llb_latest", A_LATEST),
+        ("llb_window", ONE_MONTH),
+    ] {
+        let held = most.get(class).copied().unwrap_or(0);
+        assert!(held > 0, "{class} was never seen holding a lock ({most:?})");
+        assert!(
+            held <= budget,
+            "{class} held {held} locks at once beside {leaves} months; its budget is {budget} \
+             ({most:?})"
+        );
+    }
+}
+
+/// A range's months' lock, as `leaves.rs` takes it to make one.
+fn months_lock(partition: &str) -> i64 {
+    let digest = meridian_changes::integrity::digest(partition.as_bytes());
+    i64::from_be_bytes([
+        0x6c, 0x61, 0x6b, 0x66, digest[0], digest[1], digest[2], digest[3],
+    ])
+}
+
+/// The lake's lock budget (v31a.17; the review's F1): a transaction makes
+/// at most eight months whatever its datasets and ranges, not eight a
+/// range. One write-ahead batch of 20 datasets, each with one row in a
+/// month not made yet, has every one made before it, and its own
+/// transaction makes none.
+///
+/// The batch is held at its end -- on the head of a 21st dataset, the last
+/// by name, locked here -- and its backend's locks read from `pg_locks`.
+/// Its 20 months' rows are still written in the one transaction, 14
+/// relations a month and as many again read (the KNOWN GAPS `insert_all`
+/// and `previous_of_each`), so the whole is said and not held to a budget.
+#[test]
+fn a_write_ahead_batch_of_many_datasets_has_its_months_made_before_it() {
+    use meridian_lake::store::{WriteAheadBatch, WriteAheadPosition};
+    // A month's table, its TOAST table and index, and its 13 indexes.
+    const A_MONTH_MADE: i64 = 16;
+    let made = databases(1);
+    let store = named_store(&made[0], "llb_stream");
+    let stream = unique("STREAM");
+    let last = unique("lockbudget-z");
+    store
+        .record(&last, vec![trade(&last, "z", "INS-1", 10)], 1)
+        .unwrap();
+    let mut raw = postgres::Client::connect(&made[0], postgres::NoTls).unwrap();
+    let mut held = raw.transaction().unwrap();
+    held.execute(
+        "SELECT 1 FROM lake_partition WHERE dataset = $1 FOR UPDATE",
+        &[&last],
+    )
+    .unwrap();
+    let mut parts: Vec<(String, Vec<Observation>)> = (0..20)
+        .map(|n| {
+            let dataset = unique(&format!("lockbudget-a{n:02}"));
+            let rows = vec![trade(&dataset, "k", "INS-1", 10)];
+            (dataset, rows)
+        })
+        .collect();
+    parts.push((last.clone(), vec![restate(trade(&last, "z", "INS-1", 10))]));
+    let writing = std::thread::spawn(move || {
+        store.record_write_ahead(
+            WriteAheadBatch {
+                stream,
+                after: None,
+                through: WriteAheadPosition {
+                    sequence: 1,
+                    at_ns: 1_000,
+                },
+                parts,
+                ..Default::default()
+            },
+            5_000,
+        )
+    });
+    let mut beside = postgres::Client::connect(&made[0], postgres::NoTls).unwrap();
+    let locks = locks_held_waiting(&mut beside, "llb_stream");
+    held.commit().unwrap();
+    let done = writing.join().unwrap().unwrap();
+    assert_eq!(
+        done.iter()
+            .map(|part| part.as_ref().map(|part| part.recorded + part.restated).ok())
+            .collect::<Vec<_>>(),
+        vec![Some(1); 21],
+        "every part is recorded"
+    );
+    eprintln!(
+        "LOCKS lake: a write-ahead batch of 20 datasets held {} at its end: {locks:?}",
+        locks.values().sum::<i64>()
+    );
+    assert!(
+        making(&locks) <= 8 * A_MONTH_MADE,
+        "the batch's own transaction held {} locks of months' making, past the eight months \
+         one makes: {locks:?}",
+        making(&locks)
+    );
+}
+
+/// `months` keys of a new dataset recorded under a subject across as many
+/// months, the dataset then split so that subject's hash and another's
+/// fall in different children, and the first subject merged into the
+/// other: the dataset, and the keys restated under the subject that
+/// stays. Each is anchored by the first subject, so it is written in that
+/// subject's child, where no month is made yet -- and placed by the hash
+/// of the subject it now names, in the other, before its batch.
+fn keys_anchored_by_a_merged_subject(
+    store: &PostgresStore,
+    tag: &str,
+    months: i64,
+) -> (String, Vec<Observation>) {
+    let dataset = unique(tag);
+    let (merged, stays) = halves_of(&format!("LCL-{tag}"));
+    let month_ns = 2_629_800_i64 * 1_000_000_000;
+    let rows = |subject: &str| -> Vec<Observation> {
+        (0..months)
+            .map(|m| trade(&dataset, &format!("k{m}"), subject, (300 + m) * month_ns))
+            .collect()
+    };
+    assert_eq!(
+        store
+            .record(&dataset, rows(&merged), 1_000)
+            .unwrap()
+            .recorded as i64,
+        months
+    );
+    store
+        .split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .unwrap();
+    store.keep_alias(&merged, &stays, 1_200).unwrap();
+    let again = rows(&stays).into_iter().map(restate).collect();
+    (dataset, again)
+}
+
+/// The review's F2 (v31a.17): a batch refused for more month tables than
+/// its transaction makes -- its keys anchored by a subject merged into the
+/// one they now name, so their months were not those made before it -- is
+/// recorded all the same: the months it was refused for are made and it is
+/// recorded again, once, inside the store. Its caller is not answered the
+/// refusal as words with no retry-after.
+#[test]
+fn a_batch_whose_keys_a_merged_subject_anchors_is_recorded_its_months_owed_made() {
+    let (_url, store) = isolated("owedmonths");
+    let (dataset, again) = keys_anchored_by_a_merged_subject(&store, "owed", 10);
+    let done = store.record(&dataset, again, 1_300).unwrap();
+    assert_eq!((done.recorded, done.restated), (0, 10));
+}
+
+/// The review's F1 (v31a.17), the bound itself: the months a transaction
+/// makes are counted across its datasets. A write-ahead batch of two
+/// datasets, five months of each not made where its keys are anchored (as
+/// [`keys_anchored_by_a_merged_subject`]: six keys' months, the first two
+/// in one), is refused whole -- ten in one transaction, five a range --
+/// and recorded when taken again, the months it was refused for made
+/// before it.
+#[test]
+fn a_write_ahead_batch_is_refused_past_eight_months_made_across_its_datasets() {
+    use meridian_lake::store::{WriteAheadBatch, WriteAheadPosition};
+    let (_url, store) = isolated("acrossdatasets");
+    let stream = unique("STREAM");
+    let parts: Vec<(String, Vec<Observation>)> = ["across-a", "across-b"]
+        .into_iter()
+        .map(|tag| keys_anchored_by_a_merged_subject(&store, tag, 6))
+        .collect();
+    let batch = || WriteAheadBatch {
+        stream: stream.clone(),
+        after: None,
+        through: WriteAheadPosition {
+            sequence: 1,
+            at_ns: 1_000,
+        },
+        parts: parts.clone(),
+        ..Default::default()
+    };
+    let refused = store.record_write_ahead(batch(), 5_000);
+    assert!(
+        matches!(&refused, Err(meridian_lake::StoreError::Unavailable(said)) if said.contains("month tables")),
+        "ten months made in one transaction: {refused:?}"
+    );
+    assert_eq!(store.write_ahead_position(&stream).unwrap(), None);
+    let done = store.record_write_ahead(batch(), 5_001).unwrap();
+    assert_eq!(
+        done.iter()
+            .map(|part| part.as_ref().map(|part| part.restated).ok())
+            .collect::<Vec<_>>(),
+        vec![Some(6), Some(6)]
+    );
+}
+
+/// The review's F4 (v31a.17): months made before a batch are made a range
+/// a transaction, so their making holds one range's months' lock at a
+/// time. Holding two, taken in the locks' own order, it waited on the
+/// second while a session holding that one -- a batch making its ranges'
+/// months in its ranges' order -- waited on the first: a deadlock, one of
+/// the two ended by the database.
+///
+/// Here another session holds the greater of two ranges' locks; a batch of
+/// ten months across both ranges makes them first and waits on it; the
+/// session then takes the lesser. Both are given, and the batch recorded.
+#[test]
+fn months_made_before_a_batch_hold_one_ranges_lock_at_a_time() {
+    let (url, setup) = isolated("onerange");
+    let store = named_store(&url, "llb_onerange");
+    let dataset = unique("onerange");
+    let (low, high) = halves_of("LCL-ONERANGE");
+    setup
+        .record(&dataset, vec![trade(&dataset, "first", &low, 10)], 1_000)
+        .unwrap();
+    setup
+        .split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .unwrap();
+    let mut locks = [
+        months_lock(&format!("{dataset}/0000-7fff")),
+        months_lock(&format!("{dataset}/8000-ffff")),
+    ];
+    locks.sort_unstable();
+    let [lesser, greater] = locks;
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut other = raw.transaction().unwrap();
+    other
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&greater])
+        .unwrap();
+    let month_ns = 2_629_800_i64 * 1_000_000_000;
+    let rows: Vec<Observation> = (0..10)
+        .map(|m| {
+            let subject = if m % 2 == 0 { &low } else { &high };
+            trade(&dataset, &format!("k{m}"), subject, (300 + m) * month_ns)
+        })
+        .collect();
+    let writing = {
+        let dataset = dataset.clone();
+        std::thread::spawn(move || store.record(&dataset, rows, 1_200))
+    };
+    let mut beside = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    locks_held_waiting(&mut beside, "llb_onerange");
+    let taken = other.execute("SELECT pg_advisory_xact_lock($1)", &[&lesser]);
+    assert!(
+        taken.is_ok(),
+        "the session holding one range's lock was not given the other's: {taken:?}"
+    );
+    other.commit().unwrap();
+    let done = writing.join().unwrap();
+    assert_eq!(
+        done.as_ref().map(|done| done.recorded).ok(),
+        Some(10),
+        "{done:?}"
+    );
+}
+
+/// The review's F5 (v31a.17): the write-ahead stream's batch waits without
+/// the serving session's `statement_timeout`, and so do the months made
+/// before it. A range's months' lock held six seconds by another session
+/// -- past the five a serving session's statement is given -- is waited
+/// for, and the part, spanning more months than a transaction makes, is
+/// recorded.
+#[test]
+fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
+    use meridian_lake::store::{WriteAheadBatch, WriteAheadPosition};
+    let made = databases(1);
+    let mut raw = postgres::Client::connect(&made[0], postgres::NoTls).unwrap();
+    let database: String = raw
+        .query_one("SELECT quote_ident(current_database())", &[])
+        .unwrap()
+        .get(0);
+    // Every session of this database a serving session's, from here on.
+    raw.batch_execute(&format!(
+        "ALTER DATABASE {database} SET statement_timeout = '5s'"
+    ))
+    .unwrap();
+    let store = PostgresStore::connect(&made[0], 2).unwrap();
+    let dataset = unique("streamwait");
+    store
+        .record(&dataset, vec![trade(&dataset, "first", "INS-1", 10)], 1_000)
+        .unwrap();
+    let mut other = raw.transaction().unwrap();
+    other
+        .batch_execute("SET LOCAL statement_timeout = 0")
+        .unwrap();
+    other
+        .execute(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&months_lock(&dataset)],
+        )
+        .unwrap();
+    let month_ns = 2_629_800_i64 * 1_000_000_000;
+    let rows: Vec<Observation> = (0..10)
+        .map(|m| trade(&dataset, &format!("k{m}"), "INS-1", (300 + m) * month_ns))
+        .collect();
+    let writing = {
+        let (dataset, stream) = (dataset.clone(), unique("STREAM"));
+        std::thread::spawn(move || {
+            store.record_write_ahead(
+                WriteAheadBatch {
+                    stream,
+                    after: None,
+                    through: WriteAheadPosition {
+                        sequence: 1,
+                        at_ns: 1_000,
+                    },
+                    parts: vec![(dataset, rows)],
+                    ..Default::default()
+                },
+                5_000,
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    other.commit().unwrap();
+    let done = writing.join().unwrap();
+    assert_eq!(
+        done.as_ref()
+            .ok()
+            .and_then(|done| done[0].as_ref().map(|part| part.recorded).ok()),
+        Some(10),
+        "{done:?}"
     );
 }

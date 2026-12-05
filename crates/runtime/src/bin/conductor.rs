@@ -265,6 +265,19 @@ fn run() -> Result<(), String> {
                 )
             })?;
             tracing::info!(epoch, "the configuration store writes under its epoch");
+            // A group the release before defined or changed while the
+            // upgrade ran, and nobody changed since, given its gap record
+            // (decisions/031; review-core-3b B); tried again until it is
+            // done (review-core-3c N7).
+            let comparing = Arc::clone(postgres);
+            meridian_runtime::background(meridian_runtime::blocking_until_it_succeeds(
+                "the groups could not be compared with their records",
+                move || {
+                    comparing
+                        .backfill_group_records(now_ns())
+                        .map_err(|failed| failed.to_string())
+                },
+            ));
             let watched = Arc::clone(postgres);
             let writing = Arc::clone(postgres);
             holding.keep(
@@ -739,7 +752,12 @@ async fn enrol_with_code(
                 fingerprint = enrolled.fingerprint,
                 "this deployment enrolled its key"
             );
-            if let Err(failed) = std::fs::write(&marker, &enrolled.fingerprint) {
+            // Whole and synced, as the key beside it is: a marker lost or
+            // emptied by a power loss is an enrolled deployment that reads as
+            // not enrolled, or as enrolled under no fingerprint.
+            if let Err(failed) =
+                meridian_runtime::durable::write_whole(&marker, enrolled.fingerprint.as_bytes())
+            {
                 tracing::warn!(
                     %failed,
                     "the key is enrolled and the marker could not be written; \

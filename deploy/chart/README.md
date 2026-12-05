@@ -85,7 +85,7 @@ set up: the wizard is what a fresh install serves. The address your staff
 reach it at is one of the things the wizard asks for, so it is not a value you
 set.
 
-This deployment runs no identity server (decision 018). It signs people in one
+This deployment runs no identity server. It signs people in one
 of three ways, chosen in the wizard rather than here:
 
 - **Your OpenID Connect provider.** The dashboard federates to it, and nothing
@@ -248,14 +248,25 @@ the write and the lake has recorded it; the lake's writer records each batch
 with its place in the stream in one transaction, and after a database
 failover goes back to the place the promoted standby holds, so no
 acknowledged row is lost. `lake.writeAhead.maxAge` (10m) is how long the
-stream holds a write the lake has not recorded, and `lake.writeAhead.maxBytes`
-(256MB) how much it holds: full, it refuses a new write, the plugin refused
-for load with a retry-after, and drops none it holds. A writer gone longer
+stream holds a write, whether or not the lake has recorded it, and
+`lake.writeAhead.maxBytes` (256MB) how much it holds: full, it refuses a new
+write, the plugin refused for load with a retry-after, and drops none it
+holds. A write leaves the stream only at `maxAge`, so the two values together
+bound what the lake takes in `ha`: `maxBytes` every `maxAge`, which is 447 KB
+a second at the defaults (268,435,456 bytes every 600 seconds). Above that
+rate plugins are refused until writes the stream holds reach `maxAge`; a
+higher `maxBytes`, with a `broker.jetstream.size` to hold it, raises the
+rate. A writer gone longer
 than `maxAge` leaves a gap in each dataset whose writes the stream dropped,
 recorded, asked again of the data plugin where its dataset declares
 `backfill`, and marked unrecovered otherwise. Each server's JetStream store
 is sized to hold `maxBytes` beside the analytics units' queue, and the chart
-refuses a `broker.jetstream.size` too small for it.
+refuses a `broker.jetstream.size` too small for it. `maxBytes` must be at least 16
+times `broker.limits.maxPayload`, the broker's largest message, and the chart
+refuses less. A `maxBytes` lowered to less than the stream holds plus one
+largest message is not applied: the stream keeps its bound, the lake's log
+says why, and the lower bound is applied when the lake's writer next starts
+with room for it.
 
 A profile is changed on a live install by an upgrade (`meridian
 upgrade-deployment --set resilience.profile=ha`, and back). A StatefulSet's
@@ -337,7 +348,8 @@ and a blocked check stops `helm upgrade` -- and `meridian upgrade-deployment`
   additive or not;
 - the stored templates this release would read differently: fields it does
   not know, or a model its engine does not have;
-- the launched plugins, which keep their sidecar until relaunched;
+- each launched plugin's sidecar: one launched before per-credential inboxes
+  blocks the upgrade; stop that plugin, upgrade, then launch it again;
 - the newest backup's age, where backups are kept on the chart's own volume.
 
 It changes nothing: its database sessions are read-only, it holds no RBAC and

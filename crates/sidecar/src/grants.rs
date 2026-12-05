@@ -4,13 +4,15 @@
 //! instance-scoped topic would otherwise need a grant minted per instance.
 //!
 //! A plugin's grants are never written by anybody. It holds one or more roles
-//! from a fixed list, and a role holds a topic exactly when the contract's
-//! matrix names it as that topic's publisher or subscriber. meridian-design
-//! generates both halves into this repository -- `deploy/topics.tsv`, who
-//! publishes and subscribes to what, and `deploy/roles.tsv`, which names are
-//! roles -- and they are compiled in here, so the grants a sidecar enforces
-//! are the ones the runtime was built against, with no file a deployment
-//! could forget to mount or edit to disagree.
+//! from a fixed list, and a role holds a topic exactly when the contract
+//! names it as that topic's publisher or subscriber. The contract is
+//! meridian-schema's bundle at the workspace's pin, generated into
+//! [`crate::broker_tables`] (`make codegen`, held there by
+//! `make check-contract`): its topics, each with its kind and who publishes
+//! and subscribes to it; the role list; and its components. They are
+//! compiled in here, so the grants a sidecar enforces are the ones the
+//! runtime was built against, with no file a deployment could forget to
+//! mount or edit to disagree.
 //!
 //! People are not here. What a person may do through a plugin is their access
 //! groups', at a level on each of its roles (W6.7, decisions/026, 033), and
@@ -22,6 +24,8 @@ use std::sync::OnceLock;
 
 use meridian_bus::topic;
 use serde::{Deserialize, Serialize};
+
+use crate::broker_tables;
 
 /// The patterns one role may publish on and subscribe to.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,16 +92,23 @@ pub struct Contract {
     components: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     /// With `*` for an instance segment, as the grant grammar has it.
     topic: String,
+    /// `command`, `query` or `event`. A command or a query is a request,
+    /// which its subscriber answers on the asker's inbox; an event is
+    /// answered by nobody.
+    kind: String,
     publishers: Vec<String>,
     subscribers: Vec<String>,
 }
 
-const TOPICS: &str = include_str!("../../../deploy/topics.tsv");
-const ROLES: &str = include_str!("../../../deploy/roles.tsv");
+impl Row {
+    fn request(&self) -> bool {
+        matches!(self.kind.as_str(), "command" | "query")
+    }
+}
 
 fn lines(file: &str) -> impl Iterator<Item = Vec<&str>> {
     file.lines()
@@ -111,11 +122,30 @@ impl Contract {
     pub fn embedded() -> &'static Contract {
         static EMBEDDED: OnceLock<Contract> = OnceLock::new();
         EMBEDDED.get_or_init(|| {
-            Contract::parse(TOPICS, ROLES).expect("the contract compiled into this runtime parses")
+            fn names<C: FromIterator<String>>(names: &[&str]) -> C {
+                names.iter().map(|name| name.to_string()).collect()
+            }
+            Contract {
+                rows: broker_tables::TOPICS
+                    .iter()
+                    .map(|row| Row {
+                        topic: row.topic.to_string(),
+                        kind: row.kind.to_string(),
+                        publishers: names(row.publisher),
+                        subscribers: names(row.subscriber),
+                    })
+                    .collect(),
+                roles: names(&broker_tables::ROLES),
+                components: names(&broker_tables::COMPONENTS),
+            }
         })
     }
 
-    /// A contract from its two generated files.
+    /// For tests: a contract from literal rows, a topic table
+    /// (`topic`, `kind`, `publisher`, `subscriber`, tab-separated, names
+    /// comma-separated) and a name list (`name`, `role` or `component`).
+    /// The runtime reads only the published contract ([`Self::embedded`]).
+    #[doc(hidden)]
     pub fn parse(topics: &str, roles: &str) -> Result<Contract, String> {
         let mut contract = Contract::default();
         for columns in lines(roles) {
@@ -130,7 +160,7 @@ impl Contract {
             };
         }
         for columns in lines(topics) {
-            let [topic, _kind, publishers, subscribers] = columns[..] else {
+            let [topic, kind, publishers, subscribers] = columns[..] else {
                 return Err(format!("a topic line is not four columns: {columns:?}"));
             };
             let names = |column: &str| -> Vec<String> {
@@ -143,11 +173,36 @@ impl Contract {
             };
             contract.rows.push(Row {
                 topic: topic.to_string(),
+                kind: kind.to_string(),
                 publishers: names(publishers),
                 subscribers: names(subscribers),
             });
         }
         Ok(contract)
+    }
+
+    /// The names a plugin may hold as roles.
+    pub fn roles(&self) -> impl Iterator<Item = &str> {
+        self.roles.iter().map(String::as_str)
+    }
+
+    /// The deployment's own components' names.
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.components.iter().map(String::as_str)
+    }
+
+    /// Every row's topic, in order, with `*` for an instance segment.
+    pub fn topics(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().map(|row| row.topic.as_str())
+    }
+
+    /// A row's kind -- `command`, `query` or `event` -- by its topic as
+    /// [`Self::topics`] gives it.
+    pub fn kind(&self, topic: &str) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|row| row.topic == topic)
+            .map(|row| row.kind.as_str())
     }
 
     pub fn is_role(&self, name: &str) -> bool {
@@ -206,7 +261,19 @@ impl Contract {
         Ok(self.named(&names))
     }
 
-    /// A component's own rows. `sidecar` is every sidecar's.
+    /// Each request row's askers and answerers, as its publisher and
+    /// subscriber columns name them: who may send a command or a query, and
+    /// who serves it. Events are left out, as nobody answers one.
+    pub fn requests(&self) -> impl Iterator<Item = (&[String], &[String])> {
+        self.rows
+            .iter()
+            .filter(|row| row.request())
+            .map(|row| (row.publishers.as_slice(), row.subscribers.as_slice()))
+    }
+
+    /// A component's own rows. `sidecar` is every sidecar's. Given a role's
+    /// name, the rows naming that role as written: no renamed role read and
+    /// none refused, as [`Self::grants_for`] does.
     pub fn component(&self, name: &str) -> Grants {
         self.named(&[name])
     }
@@ -427,6 +494,30 @@ platform.config.command.file-ticket\tcommand\tcustody,operations\tdashboard
         // Narrower than the grant, in both concrete and wildcard form.
         assert!(g.may_subscribe("platform.street.event.position-updated"));
         assert!(g.may_subscribe("platform.street.event.*"));
+    }
+
+    /// The request rows, with who asks and who answers each, as the columns
+    /// name them; an event, answered by nobody, is not one.
+    #[test]
+    fn the_request_rows_are_the_commands_and_queries_with_their_columns() {
+        let contract = contract();
+        let requests: Vec<(Vec<&str>, Vec<&str>)> = contract
+            .requests()
+            .map(|(asking, answering)| {
+                (
+                    asking.iter().map(String::as_str).collect(),
+                    answering.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            vec![
+                (vec!["custody"], vec!["street"]),
+                (vec!["reporting", "dashboard"], vec!["street"]),
+                (vec!["sidecar"], vec!["conductor"]),
+            ]
+        );
     }
 
     #[test]

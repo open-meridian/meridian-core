@@ -7,14 +7,18 @@
 //!
 //! **It changes nothing.** Every database session it opens is read-only
 //! (`default_transaction_read_only`), it holds no Kubernetes right, it calls
-//! nothing on the bus, and what it reads of backups is a directory listing.
+//! nothing on the bus, what it reads of backups is a directory listing, and
+//! of the database's volume, where the chart mounts it, the size and free
+//! space of its filesystem.
 //! Its report holds no deployment data: counts, sizes, versions and the
 //! names of stores and templates, never an account or a person.
 //!
 //! Each check answers **ready**, **warning** or **blocked**, with its reason,
 //! or **not checked** with why; the whole answers the worst of them.
 //!
-//! - **Headroom:** the database's size against its volume, its memory as
+//! - **Headroom:** the database's size against its volume (or, where its
+//!   storage does not hold it to that size, against the free space of the
+//!   filesystem it is on), its memory as
 //!   configured against the container's limit, its connections in use
 //!   against `max_connections`; the largest bus answer core builds from
 //!   stored records -- the dashboard's AccessRecords -- against the broker's
@@ -28,7 +32,8 @@
 //!   named as not: a rollback to the release before cannot read what it
 //!   leaves.
 //! - **Plugins:** the launched instances, each keeping the sidecar it runs
-//!   until relaunched.
+//!   until relaunched: one launched before per-credential inboxes is
+//!   blocked, since this release's broker refuses its inboxes (INTERIM(v33)).
 //! - **Backups:** the newest backup's age.
 
 use std::path::Path;
@@ -159,8 +164,68 @@ pub fn quantity(said: &str) -> Option<u64> {
     Some((number * factor) as u64)
 }
 
+/// The filesystem the database's volume is on, as the check's own pod reads
+/// it where the chart mounts that volume for it: its size, and what of it is
+/// free to the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Filesystem {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// How far past its volume's declared size a filesystem may be and still be
+/// the volume's own: a filesystem made for a volume is its size or a little
+/// under, never well over.
+const OWN_FILESYSTEM_AT_MOST: f64 = 1.05;
+
+impl Filesystem {
+    /// Read where `path` is mounted; none where it cannot be read.
+    pub fn at(path: &str) -> Option<Filesystem> {
+        let path = std::ffi::CString::new(path).ok()?;
+        let mut read = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call,
+        // and statvfs writes one whole `statvfs` where it answers 0, which
+        // is the only case it is read in.
+        let read = unsafe {
+            if libc::statvfs(path.as_ptr(), read.as_mut_ptr()) != 0 {
+                return None;
+            }
+            read.assume_init()
+        };
+        let block = read.f_frsize as u64;
+        Some(Filesystem {
+            total: (read.f_blocks as u64).saturating_mul(block),
+            // What one who is not root may still write, as Postgres is not.
+            free: (read.f_bavail as u64).saturating_mul(block),
+        })
+    }
+
+    /// Whether the storage holds the database to its volume's declared
+    /// size: the filesystem is the volume's own. A node's directory (a
+    /// `local-path` volume and the like) is on the node's disk, larger than
+    /// the volume and shared, and nothing stops the database growing past
+    /// what was declared.
+    fn holds_to(&self, volume: u64) -> bool {
+        self.total as f64 <= volume as f64 * OWN_FILESYSTEM_AT_MOST
+    }
+}
+
+/// The share of a node's filesystem left to the node: the kubelet evicts
+/// pods as its filesystem's free space nears a tenth (`nodefs.available`,
+/// 10% by default), so a database on a node's disk is never promised it.
+const LEFT_TO_THE_NODE: u64 = 10;
+
 /// The database's size against its volume.
-pub fn judge_disk(used: u64, volume: Option<u64>) -> Finding {
+///
+/// Where the filesystem was not read, the volume's declared size. Where it
+/// was and the storage holds the database to its volume, the stricter of
+/// the declared size and what the database could reach on its filesystem --
+/// what it holds and what is free there -- since a volume also holds the
+/// server's WAL and other databases. Where the storage does not hold it to
+/// its volume (item 211), what it could reach on the node's filesystem
+/// alone, less the tenth of that filesystem left to the node. The same
+/// shares throughout.
+pub fn judge_disk(used: u64, volume: Option<u64>, filesystem: Option<Filesystem>) -> Finding {
     let Some(volume) = volume else {
         return finding(
             "database_disk",
@@ -171,13 +236,42 @@ pub fn judge_disk(used: u64, volume: Option<u64>) -> Finding {
             ),
         );
     };
-    let s = share(used, volume);
-    let why = format!(
-        "the database holds {} of its {} volume ({})",
-        bytes_said(used),
-        bytes_said(volume),
-        percent(used, volume)
-    );
+    let unheld = filesystem.filter(|filesystem| !filesystem.holds_to(volume));
+    // What is free to the database, where the filesystem binds: on a node's
+    // disk, past what is left to the node; on its own volume, all of it,
+    // and only where that is stricter than the declared size.
+    let free = match (unheld, filesystem) {
+        (Some(node), _) => Some(node.free.saturating_sub(node.total / LEFT_TO_THE_NODE)),
+        (None, Some(own)) if used.saturating_add(own.free) < volume => Some(own.free),
+        _ => None,
+    };
+    let limit = free.map_or(volume, |free| used.saturating_add(free));
+    let s = share(used, limit);
+    let why = match (unheld, free) {
+        (Some(node), Some(free)) => format!(
+            "the database holds {}, and the filesystem it is on has {} free, {} of it past the \
+             tenth left to its node ({} of what it holds and that); its storage does not hold it \
+             to its {} volume",
+            bytes_said(used),
+            bytes_said(node.free),
+            bytes_said(free),
+            percent(used, limit),
+            bytes_said(volume)
+        ),
+        (None, Some(free)) => format!(
+            "the database holds {}, and its {} volume has {} free ({} of the two)",
+            bytes_said(used),
+            bytes_said(volume),
+            bytes_said(free),
+            percent(used, limit)
+        ),
+        _ => format!(
+            "the database holds {} of its {} volume ({})",
+            bytes_said(used),
+            bytes_said(volume),
+            percent(used, volume)
+        ),
+    };
     let verdict = if s >= BLOCK_AT {
         Verdict::Blocked
     } else if s >= WARN_AT {
@@ -185,9 +279,14 @@ pub fn judge_disk(used: u64, volume: Option<u64>) -> Finding {
     } else {
         Verdict::Ready
     };
+    let grow = if unheld.is_some() {
+        "free space on that filesystem"
+    } else {
+        "grow the volume"
+    };
     let why = match verdict {
-        Verdict::Blocked => format!("{why}: a migration may not fit; grow the volume first"),
-        Verdict::Warning => format!("{why}: grow the volume soon"),
+        Verdict::Blocked => format!("{why}: a migration may not fit; {grow} first"),
+        Verdict::Warning => format!("{why}: {grow} soon"),
         _ => why,
     };
     finding("database_disk", verdict, why)
@@ -511,21 +610,116 @@ pub fn judge_backups(
     }
 }
 
-/// The launched plugins: each keeps the sidecar it runs until relaunched.
-pub fn judge_plugins(launched: &[String]) -> Finding {
+/// The label the launcher's template stamps on a launched Deployment whose
+/// sidecar asks on per-credential inboxes, and its value.
+pub const SIDECAR_INBOXES: (&str, &str) = ("meridian.dev/sidecar-inboxes", "per-credential");
+
+/// A launched plugin's sidecar, as the chart reads it from its Deployment
+/// when it renders the hook: a launched plugin is its own Deployment, made
+/// from the launcher's template at its launch, and Helm does not move it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sidecar {
+    pub instance: String,
+    pub image: String,
+    /// Its Deployment's [`SIDECAR_INBOXES`] label; empty where it has none.
+    pub inboxes: String,
+}
+
+/// The launched plugins' sidecars, where the chart read them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sidecars {
+    pub running: Vec<Sidecar>,
+}
+
+impl Sidecars {
+    /// `MERIDIAN_PREFLIGHT_SIDECARS_READ` and
+    /// `MERIDIAN_PREFLIGHT_LAUNCHED_SIDECARS`, `<instance>=<image>=<label>`
+    /// apart by spaces; None unless the chart said it read them, as it does
+    /// only where a cluster answered its lookup.
+    pub fn read(read: bool, running: Option<String>) -> Option<Sidecars> {
+        read.then(|| Sidecars {
+            running: running
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|each| {
+                    let (instance, rest) = each.split_once('=')?;
+                    let (image, inboxes) = rest.rsplit_once('=')?;
+                    Some(Sidecar {
+                        instance: instance.to_string(),
+                        image: image.to_string(),
+                        inboxes: inboxes.to_string(),
+                    })
+                })
+                .collect(),
+        })
+    }
+}
+
+/// The launched plugins and the sidecar each runs. INTERIM(v33): gone once
+/// no deployment can hold a plugin launched before per-credential inboxes.
+///
+/// From this release a sidecar asks on inboxes named for its credential,
+/// `_INBOX.<user>`, the only ones the broker's grants allow; a sidecar
+/// launched before asks on async-nats's default `_INBOX.<nuid>`, which they
+/// refuse, so every call it makes would time out once the broker takes the
+/// new grants. A launched plugin keeps the sidecar it was launched with
+/// until it is relaunched, and the launcher's template stamps
+/// [`SIDECAR_INBOXES`] on each it launches from this release: one launched
+/// without it blocks the upgrade, named with the way through. Nothing is
+/// relaunched for the person. Without the sidecars read -- run by hand, or
+/// rendered where no cluster answered -- it is not checked.
+pub fn judge_plugins(launched: &[String], sidecars: Option<&Sidecars>) -> Finding {
     if launched.is_empty() {
-        finding("plugins_relaunch", Verdict::Ready, "no plugin is launched")
-    } else {
-        finding(
+        return finding("plugins_relaunch", Verdict::Ready, "no plugin is launched");
+    }
+    let Some(sidecars) = sidecars else {
+        return finding(
+            "plugins_relaunch",
+            Verdict::NotChecked,
+            format!(
+                "{} launched plugin(s); their sidecars were not read: the chart's hook reads them \
+                 from their Deployments",
+                launched.len()
+            ),
+        );
+    };
+    let before: Vec<&Sidecar> = launched
+        .iter()
+        .filter_map(|instance| {
+            sidecars
+                .running
+                .iter()
+                .find(|each| &each.instance == instance && each.inboxes != SIDECAR_INBOXES.1)
+        })
+        .collect();
+    if before.is_empty() {
+        return finding(
             "plugins_relaunch",
             Verdict::Ready,
             format!(
-                "{} launched plugin(s) keep the sidecar they run until each is relaunched; \
-                 `meridian upgrade-deployment` lists them afterwards",
+                "{} launched plugin(s), each on a sidecar with per-credential inboxes or not running",
                 launched.len()
             ),
-        )
+        );
     }
+    let named = before
+        .iter()
+        .map(|each| format!("{} (sidecar {})", each.instance, each.image))
+        .collect::<Vec<_>>()
+        .join(", ");
+    finding(
+        "plugins_relaunch",
+        Verdict::Blocked,
+        format!(
+            "{} launched plugin(s) run a sidecar launched before per-credential inboxes: {named}. \
+             This release's broker allows a sidecar's answers only on inboxes named for its \
+             credential, which an earlier sidecar does not ask on, so every call it makes would \
+             time out. Stop them, upgrade, launch them again: `meridian plugin stop <instance>` \
+             for each, then once upgraded `meridian plugin launch <name> <version> --instance \
+             <instance>`",
+            before.len()
+        ),
+    )
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────
@@ -536,6 +730,9 @@ pub struct Inputs {
     /// Each store and its database URL; a store with none is skipped.
     pub stores: Vec<(&'static str, String)>,
     pub volume: Option<u64>,
+    /// The filesystem the database's volume is on, where the chart mounted
+    /// that volume for the check (item 211).
+    pub filesystem: Option<Filesystem>,
     pub memory_limit: Option<u64>,
     /// The brought database's max_connections once the upgrade is applied,
     /// counted by the chart from what it deploys: the memory is judged by
@@ -545,6 +742,8 @@ pub struct Inputs {
     /// The backups' directory, mounted read-only, where backups are kept.
     pub backups: Option<String>,
     pub backup_configured: bool,
+    /// The launched plugins' sidecars, where the chart read them.
+    pub sidecars: Option<Sidecars>,
     pub now_ns: i64,
     /// How long, in all, a database is waited for before it is said not to
     /// answer: [`DATABASE_WAITS_AT_MOST`] from the chart's hook; nothing, one
@@ -570,6 +769,8 @@ impl Inputs {
         Inputs {
             stores,
             volume: var("MERIDIAN_PREFLIGHT_DATABASE_VOLUME").and_then(|q| quantity(&q)),
+            filesystem: var("MERIDIAN_PREFLIGHT_DATABASE_FILESYSTEM")
+                .and_then(|path| Filesystem::at(&path)),
             memory_limit: var("MERIDIAN_PREFLIGHT_DATABASE_MEMORY").and_then(|q| quantity(&q)),
             max_connections: var("MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS")
                 .and_then(|n| n.parse().ok()),
@@ -578,6 +779,10 @@ impl Inputs {
                 .unwrap_or(1024 * 1024),
             backups: var("MERIDIAN_PREFLIGHT_BACKUPS"),
             backup_configured: var("MERIDIAN_PREFLIGHT_BACKUP_CONFIGURED").is_some(),
+            sidecars: Sidecars::read(
+                var("MERIDIAN_PREFLIGHT_SIDECARS_READ").is_some(),
+                var("MERIDIAN_PREFLIGHT_LAUNCHED_SIDECARS"),
+            ),
             now_ns,
             database_waits_at_most: DATABASE_WAITS_AT_MOST,
         }
@@ -604,10 +809,6 @@ impl Inputs {
 /// inside the hook's five-minute deadline; a database that is truly not
 /// there still blocks, after it, saying why.
 pub const DATABASE_WAITS_AT_MOST: Duration = Duration::from_secs(180);
-
-/// One attempt's limit: a connection the network drops rather than refuses
-/// fails in this, not in the minutes the system's own retries take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An error and its causes. The Postgres client's own words name only the
 /// kind -- "error connecting to server" -- and keep why (refused, timed out,
@@ -671,22 +872,17 @@ pub fn answering<T>(
 /// passes. Only the connection is waited for: a session that connects and
 /// then fails fails at once.
 fn read_only(store: &str, url: &str, deadline: Instant) -> Result<postgres::Client, String> {
-    let mut config: postgres::Config = url
+    let _: postgres::Config = url
         .parse()
         .map_err(|failed| format!("its URL is unreadable: {}", with_causes(&failed)))?;
-    config.connect_timeout(CONNECT_TIMEOUT);
-    let (config, tls) =
-        meridian_changes::tls::secured(config, meridian_changes::tls::names_ssl_mode(url))
-            .map_err(|failed| format!("the database's TLS: {failed}"))?;
+    // Each attempt bounded start to finish, so a server that accepts and
+    // says nothing does not hold this past its deadline.
+    let attempt = crate::reach::Attempt::at(url).map_err(|unusable| unusable.to_string())?;
     let mut client = answering(
         &format!("the {store}'s database"),
         deadline,
         crate::WAIT_AGAIN_AFTER,
-        || {
-            config
-                .connect(tls.clone())
-                .map_err(|failed| with_causes(&failed))
-        },
+        || attempt.blocking(|failed| with_causes(failed)),
     )?;
     client
         .batch_execute("SET default_transaction_read_only = on")
@@ -816,6 +1012,7 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                 Ok(row) => findings.push(judge_disk(
                     row.get::<_, i64>(0).max(0) as u64,
                     inputs.volume,
+                    inputs.filesystem,
                 )),
                 Err(failed) => findings.push(finding(
                     "database_disk",
@@ -914,7 +1111,7 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                         })
                         .map(|l| l.instance_id.clone())
                         .collect();
-                    findings.push(judge_plugins(&launched));
+                    findings.push(judge_plugins(&launched, inputs.sidecars.as_ref()));
                     let records = meridian_config::access_records_of(snapshot, inputs.now_ns);
                     findings.push(judge_answer(
                         "the dashboard's access records",

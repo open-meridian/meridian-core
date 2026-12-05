@@ -9,19 +9,22 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: bench-book ci-tier-check migrate test-broker nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-interims check-pins check-licences check-size check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
-        interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen advisories e2e-first-run claims-check claims-ledger e2e-harness-check
+        interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen check-contract check-breaking advisories e2e-first-run claims-check claims-ledger e2e-harness-check
 
 help:
 	@echo "  make pre-push       the fast gate the pre-push hook runs: lint, build, the changed crates' tests, the stages a path selects"
 	@echo "  make ci-local       every stage, as CI runs them: optional, for when CI is down (CI and the merge queue decide)"
 	@echo "  make ci-stage STAGE=<stage>  one CI stage, as its job runs it (reproduce a failing job before pushing again)"
-	@echo "  make codegen        regenerate the domain bindings from proto/"
-	@echo "  make check-codegen  fail if crates/domain/src/v1.rs or the book's transition table is stale"
+	@echo "  make codegen        regenerate the domain bindings, the typed operations and deploy/contract/"
+	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
+	@echo "  make check-contract the checker's self-test, then check-codegen"
+	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
+	@echo "  make check-structure  the code-structure rules: S3, S4, S5, S10, and S2 as a warning"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
 	@echo "  make test-store     run the Postgres store's tests against Postgres"
@@ -159,7 +162,7 @@ ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
-stage-checks:     gate-begin-checks check-leftovers contract-diff ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-codegen advisories chart-check claims-check e2e-harness-check
+stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
 	@$(GATE) end checks
 # The images at once (the CI images job is the run's critical path; step 3b
 # part 5): the release build beside the SDK's image and the harness's, which
@@ -171,7 +174,7 @@ stage-images:     gate-begin-images
 	@$(GATE) end images
 stage-compile:    gate-begin-compile test-images build
 	@$(GATE) end compile
-stage-tests:      gate-begin-tests gate-mark-tests test test-store test-broker test-directory
+stage-tests:      gate-begin-tests gate-mark-tests test test-store test-broker test-jetstream test-directory
 	@$(GATE) release tests
 	@$(GATE) end tests --drop $(GATE_DROP_tests)
 stage-settings-page: gate-begin-settings-page e2e-settings-page
@@ -217,8 +220,10 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 #             (Dockerfile.rust's fast). `crate` maps a path to the crate it is
 #             in, or else to the crates whose sources name it; `workspace` to
 #             every crate.
-#   codegen   check-codegen: the generated domain bindings, transitions and
-#             dictionary against a fresh generation
+#   codegen   check-contract: the generated domain bindings, transitions,
+#             dictionary and typed operations, and deploy/contract/, against a
+#             fresh generation at the schema pin; core's protos against the
+#             bundle's digests
 #   chart     chart-check: helm lint, the renders and the refusals
 #   contract  the SDK stage: the reference cases, interop and e2e-book, the
 #             Python SDK against this runtime (SDK, beside this checkout)
@@ -246,10 +251,26 @@ PRE_PUSH_MAP := \
 	crates/domain/src/v1.rs=codegen \
 	crates/bor/src/transitions.rs=codegen \
 	crates/dashboard/src/mcp/fields.json=codegen \
+	crates/sidecar/src/operations.rs=codegen \
+	crates/sidecar/src/broker_tables.rs=codegen \
+	crates/sidecar/src/refusals.rs=codegen \
+	crates/sidecar/src/contract.rs=codegen \
+	crates/bus/src/constants.rs=codegen \
+	crates/bus/src/bus_tables.rs=codegen \
+	crates/dashboard/src/mcp/core_tools.rs=codegen \
+	deploy/chart/files/database-logins.json=codegen \
+	deploy/chart/files/kubernetes-roles.json=codegen \
+	deploy/contract/*=codegen \
+	tools/check_contract.py=codegen \
+	tools/check_internal_topics.py=codegen \
+	tools/test_check_internal_topics.py=codegen \
+	tools/check_breaking.py=codegen \
+	tools/check_breaking_findings.jsonl=codegen \
 	e2e/interop/*=contract \
 	e2e/book/*=contract \
 	crates/analytics-engine/reference_cases/*=contract \
 	deploy/chart/*=chart \
+	tools/check_kubernetes_rights.py=chart \
 	Dockerfile=image \
 	deploy/nats/*=image
 # The fast gate's budgets, GB above the start as GATE_BUDGETS; the rust stage
@@ -275,11 +296,11 @@ pre-push-run: GATE_BUDGETS_COLD = $(PRE_PUSH_BUDGETS_COLD)
 pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 	@$(GATE) finish
 
-pre-push-checks:   gate-begin-checks contract-diff ci-mirror-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
+pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
 	@$(GATE) end rust
-pre-push-codegen:  gate-begin-codegen check-codegen
+pre-push-codegen:  gate-begin-codegen check-contract check-breaking
 	@$(GATE) end codegen
 pre-push-chart:    gate-begin-chart chart-check
 	@$(GATE) end chart
@@ -327,7 +348,7 @@ gate-begin-%:
 # binary it serves from Dockerfile.rust's settings-binary, compiled over the
 # cargo caches the gate keeps, not from the whole set.
 gate-mark-tests:
-	@$(GATE) mark tests postgres nats ldap ldap-tls
+	@$(GATE) mark tests postgres nats jetstream-a jetstream-b jetstream-c ldap ldap-tls
 
 ci-local-deep: ci-local
 
@@ -349,6 +370,47 @@ ci-mirror-check:
 # fake GitHub and no network.
 licence-check-test:
 	@$(PY) -m unittest discover -b -s .github/actions/licence-check -p 'test_*.py'
+
+# The code-structure rules (CLAUDE.md, "Code structure"), each red on a
+# planted violation in the self-test that runs first. Settings, baselines and
+# allowlists are in tools/code-structure.toml and the files it names:
+#   S3  generated is generated: check-codegen and check-nats-permissions
+#       regenerate and diff, check-reference-cases compares with the SDK's,
+#       and check-interims regenerates its register;
+#   S4  check-interims: every INTERIM(vNN): reason marker, in the register
+#       tools/interims.tsv, and none due at the roadmap version;
+#   S5  check-pins: Cargo, pyproject and workflow refs to another repository
+#       at a release or a full SHA, or listed in tools/pins-allowlist.txt;
+#   S10 check-licences: no GPL or AGPL text in, or AGPL crate under, a crate
+#       of another licence, and each published image ships its licence and
+#       notice files and those of what it bundles;
+#   S2  check-size: a warning until v31b, for a hand-written file over 1,500
+#       lines that is new or has grown past tools/size-baseline.tsv;
+#   and check-baselines: a baseline or allowlist changed only with a
+#       `Baseline-Change:` trailer, a ratchet only lowered, and an INTERIM
+#       marker moved to a later version only with a trailer naming it.
+# CI's checks job gives the pull request's or merge group's base as
+# CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
+# tools/code_structure.py is the same in every repository that runs it.
+check-structure: check-structure-selftest check-interims check-pins check-licences check-size check-baselines
+
+check-structure-selftest:
+	@$(PY) tools/code_structure.py --self-test
+
+check-interims:
+	@$(PY) tools/code_structure.py interims
+
+check-pins:
+	@$(PY) tools/code_structure.py pins
+
+check-licences:
+	@$(PY) tools/code_structure.py licences
+
+check-size:
+	@$(PY) tools/code_structure.py size
+
+check-baselines:
+	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 
 # Storage separation without API separation is decorative: two stores fuse into
 # one the moment a second component links against either, because from then on
@@ -413,42 +475,71 @@ TRANSITIONS_RS := crates/bor/src/transitions.rs
 FIELDS_JSON := crates/dashboard/src/mcp/fields.json
 SCRATCH   := .codegen-scratch
 # The meridian-schema revision the workspace links, whose protos a domain
-# proto may import (bus.proto takes MessageMeta from there).
+# proto may import (bus.proto takes MessageMeta from there), and whose
+# contract bundle (contract/) core vendors into deploy/contract/ and
+# generates the sidecar's typed operations from.
 SCHEMA_REV   := $(shell sed -n 's/^meridian-pb = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
-SCHEMA_PROTO := --build-context schema-proto=https://github.com/open-meridian/meridian-schema.git\#$(SCHEMA_REV):proto
-SCHEMA_BOUNDARIES := --build-context schema-boundaries=https://github.com/open-meridian/meridian-schema.git\#$(SCHEMA_REV):boundaries
+SCHEMA_GIT   := https://github.com/open-meridian/meridian-schema.git\#$(SCHEMA_REV)
+SCHEMA_PROTO := --build-context schema-proto=$(SCHEMA_GIT):proto
+SCHEMA_BOUNDARIES := --build-context schema-boundaries=$(SCHEMA_GIT):boundaries
+SCHEMA_CONTRACT := --build-context schema-contract=$(SCHEMA_GIT):contract
+SCHEMA_CODEGEN := --build-context schema-codegen=$(SCHEMA_GIT):codegen
+GENERATE = $(DOCKER) build $(SCHEMA_PROTO) $(SCHEMA_BOUNDARIES) $(SCHEMA_CONTRACT) $(SCHEMA_CODEGEN) \
+	-f Dockerfile.codegen $(FETCHED) --target export --output type=local,dest=$(SCRATCH) .
 
-# Regenerate in place. The only sanctioned way to change $(DOMAIN_RS).
+# Regenerate in place: the only sanctioned way to change $(DOMAIN_RS),
+# $(TRANSITIONS_RS), $(FIELDS_JSON), crates/sidecar/src/operations.rs or
+# deploy/contract/.
 codegen:
 	@rm -rf $(SCRATCH)
-	@$(DOCKER) build $(SCHEMA_PROTO) $(SCHEMA_BOUNDARIES) -f Dockerfile.codegen $(FETCHED) --target export \
-		--output type=local,dest=$(SCRATCH) .
-	@mv $(SCRATCH)/v1.rs $(DOMAIN_RS) && mv $(SCRATCH)/transitions.rs $(TRANSITIONS_RS) \
-		&& mv $(SCRATCH)/fields.json $(FIELDS_JSON) && rm -rf $(SCRATCH)
-	@echo "codegen: wrote $(DOMAIN_RS), $(TRANSITIONS_RS) and $(FIELDS_JSON)"
+	@$(GENERATE)
+	@$(PY) tools/check_contract.py --schema $(SCRATCH) --write; status=$$?; rm -rf $(SCRATCH); exit $$status
 
-# Generate into a scratch directory and compare. A vendored file that does not
-# match a fresh generation is a stale checkout or a hand-edit, and both are the
-# same bug: the runtime building against types proto/ does not describe.
+# Generate into a scratch directory and compare. A generated or vendored file
+# that does not match a fresh generation at the pin is a stale checkout or a
+# hand-edit, and both are the same bug: the runtime building against a
+# contract its pin does not give. tools/check_contract.py also holds
+# deploy/contract/ to the bundle's manifest, core's protos to the digests the
+# bundle was built with, and CONTRACT_CURRENT to the bundle's contract.
 check-codegen:
 	@rm -rf $(SCRATCH)
 	@$(PY) tools/generate_transitions.py --self-test >/dev/null
-	@$(DOCKER) build $(SCHEMA_PROTO) $(SCHEMA_BOUNDARIES) -f Dockerfile.codegen $(FETCHED) --target export \
-		--output type=local,dest=$(SCRATCH) . >/dev/null 2>&1 \
-		|| { echo "check-codegen: generation failed; run 'make codegen' to see why" >&2; exit 1; }
-	@for pair in "$(DOMAIN_RS) v1.rs" "$(TRANSITIONS_RS) transitions.rs" "$(FIELDS_JSON) fields.json"; do \
-		set -- $$pair; \
-		if ! diff -q $$1 $(SCRATCH)/$$2 >/dev/null 2>&1; then \
-			echo "check-codegen FAILED: $$1 is stale or hand-edited" >&2; \
-			diff $$1 $(SCRATCH)/$$2 | head -40 >&2; \
-			rm -rf $(SCRATCH); \
-			echo >&2; \
-			echo "Run 'make codegen' and commit the result. Never edit $$1 by hand." >&2; \
-			exit 1; \
-		fi; \
-	done
-	@rm -rf $(SCRATCH)
-	@echo "check-codegen OK: $(DOMAIN_RS), $(TRANSITIONS_RS) and $(FIELDS_JSON) match a fresh generation from the protos and the schema's boundaries"
+	@$(GENERATE) >/dev/null 2>&1 \
+		|| { rm -rf $(SCRATCH); echo "check-codegen: generation failed; run 'make codegen' to see why" >&2; exit 1; }
+	@$(PY) tools/check_contract.py --schema $(SCRATCH); status=$$?; rm -rf $(SCRATCH); exit $$status
+
+# Core's own check of the contract at its pin: the checker's planted edits
+# each fail, then check-codegen; and every internal topic core's code names
+# is a row of the vendored bundle (tools/check_internal_topics.py).
+check-contract:
+	@$(PY) tools/check_contract.py --self-test
+	@$(MAKE) --no-print-directory check-codegen
+	@$(PY) tools/check_internal_topics.py --self-test
+	@$(PY) tools/check_internal_topics.py
+
+# buf breaking over proto/, against the base: the merge base of HEAD and
+# BREAKING_MAIN, which must be one commit. The base's descriptor set is taken
+# out on the host by git show and copied into the image as a build context,
+# never bind-mounted; the steps' output comes back in the build's tar on
+# stdout, of which only /out is kept. tools/check_breaking.py compares it with
+# proto/expected-breaks.txt. A stale origin/main can miss a break here; CI
+# fetches it fresh.
+BREAKING_MAIN ?= origin/main
+BREAKING_SCRATCH := .breaking-scratch
+
+check-breaking:
+	@$(PY) tools/check_breaking.py --self-test
+	@set -o pipefail; \
+	base=$$($(PY) tools/check_breaking.py --resolve --main $(BREAKING_MAIN)) || exit 1; \
+	rm -rf $(BREAKING_SCRATCH) && mkdir -p $(BREAKING_SCRATCH)/base $(BREAKING_SCRATCH)/out \
+	&& git show "$$base:deploy/contract/descriptors.binpb" > $(BREAKING_SCRATCH)/base/descriptors.binpb \
+	&& $(DOCKER) build $(SCHEMA_PROTO) --build-context breaking-base=$(BREAKING_SCRATCH)/base \
+		-f Dockerfile.codegen --target breaking --output type=tar,dest=- . 2>$(BREAKING_SCRATCH)/build.log \
+		| tar -x -C $(BREAKING_SCRATCH)/out --strip-components=1 out \
+	|| { echo "check-breaking: the pinned buf's image did not build; the end of what the build said:" >&2; \
+	     tail -n 20 $(BREAKING_SCRATCH)/build.log | cut -c1-300 >&2; rm -rf $(BREAKING_SCRATCH); exit 1; }; \
+	$(PY) tools/check_breaking.py --base "$$base" --results $(BREAKING_SCRATCH)/out; \
+	status=$$?; rm -rf $(BREAKING_SCRATCH); exit $$status
 
 # A build whose result is a verdict, not an image: kept as build cache, which
 # the gate frees, rather than left behind as an untagged image holding its
@@ -531,7 +622,7 @@ test-store: network tests-image
 	@# Postgres, on their own: a filter after -- applies to every binary a run
 	@# selects, and would select none of the postgres suites' tests above.
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-runtime --test it -- grants:: waiting:: preflight:: probe:: serving:: scratch:: \
+		run-tests -p meridian-runtime --test it -- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
 		>>.test-store.log 2>&1 \
 		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		     tail -40 .test-store.log >&2; \
@@ -759,7 +850,7 @@ e2e-cluster: network runtime-image analytics-image
 	@# backup and failover runs hand it: a node pulling it from Docker Hub
 	@# itself was refused for the rate limit, 429 for six minutes, and the
 	@# database never came (PR CI 43648472142, k3s v1.33.13).
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) postgres:16-alpine $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) $(E2E_CHART_IMAGES) $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
 	# A pod calls the platform host.docker.internal, so the platform has to
 	# admit that name and expect it as the audience a deployment signs for.
 	# Django refuses an unlisted Host before any view runs, which is a 400 with
@@ -968,6 +1059,13 @@ K3D ?= k3d
 # E2E_K3S_IMAGE (.github/workflows/ci.yaml).
 KUBERNETES_VERSION := 1.36.5
 E2E_K3S_IMAGE ?= rancher/k3s:v$(KUBERNETES_VERSION)-k3s1
+# The k3s release's airgap tarball of its system images, for E2E_K3S_IMAGE's
+# version and this machine's architecture, handed to every node, where k3s
+# imports it before it starts a pod, so nothing in kube-system is pulled
+# from Docker Hub. CI's cluster jobs set it (.github/actions/k3s-images,
+# tools/ci-k3s-images.sh), with the node image loaded beside it; empty, the
+# system images are pulled as k3s pulls them.
+E2E_K3S_AIRGAP ?=
 E2E_K3D_CLUSTER ?= meridian-e2e
 E2E_K3D_NETWORK ?= meridian-k3d
 E2E_K3D_SUBNET ?= 172.28.0.0/16
@@ -978,6 +1076,12 @@ E2E_CLUSTER_TARGET ?= e2e-cluster
 # Set to anything to keep the cluster afterwards, for reading.
 E2E_K3D_KEEP ?=
 E2E_K3D_READY_SECONDS ?= 300
+# How long every node container must have run without a restart, Ready at the
+# end, before the cluster counts as ready (e2e/cluster/nodes-steady.sh, v31a
+# item 11): longer than the 15-20 s restart loop of queue run 45395079443's
+# agent-2. Timed from the cluster's making, so a cluster that never restarted
+# has it by the last wait; asked within the ready wait's own bound.
+E2E_K3D_STEADY_SECONDS ?= 30
 E2E_K3D_SYSTEM ?= coredns local-path-provisioner metrics-server traefik
 # This machine's port the cluster's port 80 is published on, and the one
 # e2e/cluster/run.py reaches the dashboard's Ingress at: 80 by default, as CI
@@ -1005,6 +1109,13 @@ E2E_K3D_ZONES ?=
 # e2e/failover/run.py's archive is a hostPath volume under.
 E2E_K3D_SHARED = $(if $(or $(filter e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(filter reconfigure,$(PROFILE))),$(E2E_K3D_CLUSTER)-shared)
 E2E_K3D_SHARED_PATH = /var/lib/meridian-e2e-shared
+# The broker's disk full (fault 1; FAILURE=broker-disk-full, ha only): a
+# bounded filesystem this machine already mounts at this path, which
+# failover-repeat loop-mounts before the cluster is made (its step "The
+# broker's bounded disk"). Mounted on every node at the same path; the
+# class's volumes for the JetStream servers' stores are on it, the
+# databases' are not. Empty, as by default: none.
+E2E_K3D_BROKER_DISK ?=
 # How much of each container's log .e2e-cluster.log keeps when a run fails,
 # timestamped, and e2e/failover/run.py's dump as a class fails: ten minutes
 # and more of every quiet container (a database member under Patroni says
@@ -1013,12 +1124,23 @@ E2E_K3D_SHARED_PATH = /var/lib/meridian-e2e-shared
 E2E_K3D_LOG_LINES ?= 5000
 
 # `ready <what> <command...>`: the command, every two seconds until it
-# succeeds or E2E_K3D_READY_SECONDS have passed.
+# succeeds or E2E_K3D_READY_SECONDS have passed. Sooner where a kube-system
+# pod's sandbox is stuck: in ContainerCreating with its sandbox not made for
+# more than 60 s by this machine's clock (e2e/cluster/stuck-sandbox.sh, which
+# says the pod, its node and how long, then `kubectl describe pod`,
+# kube-system's events and every pod). A sandbox starts in seconds; about 1%
+# of cluster jobs from 2026-11-17 had one stuck until the wait gave up at
+# 300 s, and their runner then hung. $$seen, made by the recipe, keeps the
+# pods each turn found so.
 K3D_READY = ready() { \
 	  what="$$1"; shift; start=$$(date +%s); \
 	  echo "e2e-cluster-k3d: waiting for $$what, at most $(E2E_K3D_READY_SECONDS)s"; \
 	  until "$$@" >/dev/null 2>&1; do \
-	    if [ $$(( $$(date +%s) - start )) -ge $(E2E_K3D_READY_SECONDS) ]; then \
+	    if ! e2e/cluster/stuck-sandbox.sh "$$seen" "$$what" "$$start" >&2; then \
+	      echo "e2e-cluster-k3d: the cluster is left; remove it with: $(K3D) cluster delete $(E2E_K3D_CLUSTER)" >&2; \
+	      return 1; \
+	    fi; \
+	    if [ $$(($$(date +%s) - start )) -ge $(E2E_K3D_READY_SECONDS) ]; then \
 	      echo "e2e-cluster-k3d: gave up on $$what after $(E2E_K3D_READY_SECONDS)s. It said:" >&2; \
 	      "$$@" >&2 || true; \
 	      echo "e2e-cluster-k3d: and the cluster's pods:" >&2; \
@@ -1031,21 +1153,64 @@ K3D_READY = ready() { \
 	  echo "e2e-cluster-k3d:   ready after $$(( $$(date +%s) - start ))s"; \
 	}
 
+# What the host's Docker pulled while the cluster was made (k3d's own
+# loadbalancer and tools images, the node image), as `docker events` heard
+# it from just before `k3d cluster create` until the cluster was ready: CI
+# loads each of them first (tools/ci-k3s-images.sh), and its cluster jobs
+# fail a run where this line is not none, and warn where the kube-system
+# one before it is not (tools/ci-watchdog.sh proof pulls). Run 45300919431 died making the
+# cluster when its runner could not pull k3d's images. The listener ends
+# with the cluster ready, or when making it fails.
+# Where kube-system did pull, who: each Pulling event's time, node and pod,
+# kube-system's pods, and what each node's k3s said of importing the airgap
+# tarball and holds of the image now. The line above only names the image,
+# and the cluster is gone by the time the job is read: runs 45265929792,
+# 45273067565, 45300919431 and 45333826556 each pulled CoreDNS in a
+# three-agent cluster that had the tarball, and kept nothing saying which
+# node or why. Said to stderr; it never fails the make.
+E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message):"; \
+	kubectl get events -A --field-selector reason=Pulling -o jsonpath='{range .items[*]}{.metadata.creationTimestamp}{" "}{.source.host}{" "}{.involvedObject.namespace}{"/"}{.involvedObject.name}{" "}{.message}{"\n"}{end}'; \
+	kubectl -n kube-system get pods -o wide; \
+	for node in $$(docker ps --filter label=k3d.cluster=$(E2E_K3D_CLUSTER) --format '{{.Names}}' | grep -e '-server-' -e '-agent-' | sort); do \
+	  echo "e2e-cluster-k3d: $$node, its k3s on importing images (the last 20 lines), and the images it holds now:"; \
+	  docker logs "$$node" 2>&1 | grep -i -e import -e 'agent/images' | tail -n 20; \
+	  docker exec "$$node" crictl images 2>&1 | sed 's/^/    /'; \
+	done
+
+# The images the chart takes from Docker Hub, as its values pin them: the
+# brought database's, the broker's and the plugin registry's. Each cluster
+# run hands them to every node (E2E_IMAGE_LOAD) with the images built here,
+# so no node pulls one itself: the host pulls each once, tries again where
+# Docker Hub's rate limit refuses it, and stops the run saying so where it
+# still does. PR CI 46182498533's ha failover run had the database's handed
+# over and not the other two: every node's pull of the broker's and the
+# registry's was refused, 429, for five minutes, no broker server started,
+# and the run ended in its wait for the servers to form. Held to the chart's
+# values by tools/test_ci_scripts.py.
+E2E_CHART_IMAGES := postgres:16-alpine nats:2.10.29-alpine registry:2.8.3
+
+E2E_K3D_PULLS_END = kill $$(cat .e2e-k3d-pulls.pid 2>/dev/null) 2>/dev/null; rm -f .e2e-k3d-pulls.pid
+
 e2e-cluster-k3d:
 	@docker network inspect $(E2E_K3D_NETWORK) >/dev/null 2>&1 \
 		|| docker network create --subnet $(E2E_K3D_SUBNET) --gateway $(E2E_K3D_GATEWAY) $(E2E_K3D_NETWORK) >/dev/null
 	@$(K3D) cluster delete $(E2E_K3D_CLUSTER) >/dev/null 2>&1 || true
 	@$(if $(E2E_K3D_SHARED),docker volume rm -f $(E2E_K3D_SHARED) >/dev/null && docker volume create $(E2E_K3D_SHARED) >/dev/null,:)
-	@echo "e2e-cluster-k3d: a cluster for $(E2E_CLUSTER_TARGET), on $(E2E_K3S_IMAGE)"
+	@echo "e2e-cluster-k3d: a cluster for $(E2E_CLUSTER_TARGET), on $(E2E_K3S_IMAGE)$(if $(E2E_K3S_AIRGAP), with its system images from $(E2E_K3S_AIRGAP))"
+	@$(if $(E2E_K3S_AIRGAP),test -s "$(E2E_K3S_AIRGAP)" || { echo "e2e-cluster-k3d: E2E_K3S_AIRGAP names $(E2E_K3S_AIRGAP): it is not there" >&2; exit 1; },:)
+	@rm -f .e2e-k3d-pulls.log; { docker events --filter type=image --filter event=pull --format '{{.Actor.ID}}' \
+		>.e2e-k3d-pulls.log 2>&1 & echo $$! >.e2e-k3d-pulls.pid; }; sleep 1
 	@: >.e2e-k3d.log; made=; nodes=; at=0; \
 	if [ "$(E2E_K3D_AGENTS)" != 0 ]; then nodes="--agents $(E2E_K3D_AGENTS)"; fi; \
 	$(if $(E2E_K3D_SHARED),nodes="$$nodes --volume $(E2E_K3D_SHARED):$(E2E_K3D_SHARED_PATH)@server:*;agent:*";) \
+	$(if $(E2E_K3D_BROKER_DISK),nodes="$$nodes --volume $(E2E_K3D_BROKER_DISK):$(E2E_K3D_BROKER_DISK)@server:*;agent:*";) \
 	for zone in $(E2E_K3D_ZONES); do \
 	  nodes="$$nodes --k3s-node-label topology.kubernetes.io/zone=$$zone@agent:$$at"; at=$$((at + 1)); \
 	done; \
 	for attempt in 1 2; do \
 	  if $(K3D) cluster create $(E2E_K3D_CLUSTER) --image $(E2E_K3S_IMAGE) --network $(E2E_K3D_NETWORK) $$nodes \
 		--host-alias $(E2E_K3D_GATEWAY):host.docker.internal \
+		$(if $(E2E_K3S_AIRGAP),--volume "$(abspath $(E2E_K3S_AIRGAP)):/var/lib/rancher/k3s/agent/images/$(notdir $(E2E_K3S_AIRGAP))@server:*;agent:*") \
 		--api-port $(E2E_K3D_API) -p "$(E2E_K3D_HTTP):80@loadbalancer" \
 		--kubeconfig-update-default=false --kubeconfig-switch-context=false \
 		--wait --timeout $(E2E_K3D_READY_SECONDS)s >>.e2e-k3d.log 2>&1; then made=yes; break; fi; \
@@ -1053,9 +1218,11 @@ e2e-cluster-k3d:
 	  tail -20 .e2e-k3d.log >&2; \
 	  $(K3D) cluster delete $(E2E_K3D_CLUSTER) >/dev/null 2>&1 || true; \
 	done; \
-	[ -n "$$made" ] || { echo "e2e-cluster-k3d: the cluster could not be made, twice" >&2; exit 1; }
+	[ -n "$$made" ] || { $(E2E_K3D_PULLS_END); echo "e2e-cluster-k3d: the cluster could not be made, twice" >&2; exit 1; }
 	@$(K3D) kubeconfig get $(E2E_K3D_CLUSTER) > $(E2E_K3D_KUBECONFIG)
 	@$(K3D_READY); export KUBECONFIG=$(E2E_K3D_KUBECONFIG); began=$$(date +%s); \
+	seen=$$(mktemp); steady=$$(mktemp); trap 'rm -f "$$seen" "$$steady"; $(E2E_K3D_PULLS_END)' EXIT; \
+	e2e/cluster/nodes-steady.sh $(E2E_K3D_CLUSTER) "$$steady" >/dev/null 2>&1; \
 	ready "the API server (/readyz)" kubectl get --raw /readyz \
 	&& ready "the default service account" kubectl -n default get serviceaccount default \
 	&& ready "kube-system's deployments to exist: $(E2E_K3D_SYSTEM)" kubectl -n kube-system get deployment $(E2E_K3D_SYSTEM) \
@@ -1063,7 +1230,15 @@ e2e-cluster-k3d:
 	&& ready "every API group to be discoverable" kubectl api-resources \
 	&& kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
 	&& ready "CoreDNS to come back from its restart" kubectl -n kube-system rollout status deploy/coredns --timeout=10s \
-	&& echo "e2e-cluster-k3d: the cluster is ready, $$(( $$(date +%s) - began ))s after it was made"
+	&& ready "every node Ready, its container running and not restarting for $(E2E_K3D_STEADY_SECONDS)s" \
+		env E2E_K3D_STEADY_SECONDS=$(E2E_K3D_STEADY_SECONDS) e2e/cluster/nodes-steady.sh $(E2E_K3D_CLUSTER) "$$steady" \
+	&& echo "e2e-cluster-k3d: the cluster is ready, $$(( $$(date +%s) - began ))s after it was made" \
+	&& pulled=$$(kubectl get events -A --field-selector reason=Pulling \
+		-o jsonpath='{range .items[*]}{.message}{"; "}{end}' 2>/dev/null | sed 's/Pulling image //g'; true) \
+	&& echo "e2e-cluster-k3d: images pulled while it was made: $${pulled:-none}" \
+	&& { [ -z "$$pulled" ] || { $(E2E_K3D_WHO_PULLED); } >&2 || true; } \
+	&& host=$$($(E2E_K3D_PULLS_END); sort -u .e2e-k3d-pulls.log 2>/dev/null | paste -sd ' ' -) \
+	&& echo "e2e-cluster-k3d: images the host pulled while it was made: $${host:-none}"
 	@KUBECONFIG=$(E2E_K3D_KUBECONFIG) $(MAKE) --no-print-directory $(E2E_CLUSTER_TARGET) \
 		E2E_IMAGE_LOAD="e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER)" E2E_CLUSTER_HTTP_PORT=$(E2E_K3D_HTTP); \
 	  held=$$?; \
@@ -1120,7 +1295,7 @@ e2e-cluster-backup: backup-cli-image $(if $(E2E_BACKUP_RUNTIME),,runtime-image a
 	@echo "e2e-cluster-backup: building the backup image, and the database's with pgBackRest for its WAL archive"
 	@$(DOCKER) build -q -t $(E2E_BACKUP_IMAGE) deploy/backup >/dev/null
 	@$(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_BACKUP_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_BACKUP_IMAGE) $(E2E_POSTGRES_IMAGE) postgres:16-alpine,:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_BACKUP_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_BACKUP_IMAGE) $(E2E_POSTGRES_IMAGE) $(E2E_CHART_IMAGES),:)
 	@kubectl delete namespace $(E2E_BACKUP_NAMESPACE) --ignore-not-found --wait >/dev/null 2>&1
 	@rm -f .e2e-backup-claims.jsonl .e2e-backup-figures.jsonl
 	@E2E_NAMESPACE=$(E2E_BACKUP_NAMESPACE) E2E_IMAGE=$(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) \
@@ -1169,8 +1344,9 @@ CLAIMS ?= $(wildcard .e2e-*-claims.jsonl)
 # CI's two tiers (the PO's ruling of 2026-11-08; tools/ci_tier.py): the
 # merge queue's plan runs every stage of ci-local, every harness group and
 # every cluster run, and ci.yaml takes each tiered job from the plan and
-# fails a queue run where a job did not succeed. `ci_tier.py table` lists
-# every job by event.
+# fails a queue run where a job did not succeed, unless an earlier run of
+# every job recorded its proof of the tree, and ci-local reads it again
+# (`ci_tier.py reuse`). `ci_tier.py table` lists every job by event.
 ci-tier-check:
 	@$(PY) tools/ci_tier.py --self-test >/dev/null
 	@$(PY) tools/ci_tier.py check
@@ -1178,12 +1354,17 @@ ci-tier-check:
 # The cluster harnesses' own tests, no cluster (PR CI 44604574060): what a
 # finished rollout is (e2e/cluster/rollout.py), and the failover run's waits
 # after an upgrade and its client of the dashboard, whose forward ends with
-# the pod it landed on (e2e/failover/self_test.py).
+# the pod it landed on (e2e/failover/self_test.py). And the cluster jobs'
+# own scripts with stand-ins (tools/test_ci_scripts.py): k3s's and k3d's
+# images, the pulls proof and a failed job's last line.
 e2e-harness-check:
 	@$(PY) e2e/cluster/rollout.py --self-test
 	@said="$$($(PY) e2e/failover/self_test.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED" >&2; exit 1; }
 	@echo "failover harness: self-test OK"
+	@said="$$($(PY) tools/test_ci_scripts.py 2>&1)" \
+		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED: the cluster jobs' scripts" >&2; exit 1; }
+	@echo "cluster jobs' scripts (tools/test_ci_scripts.py): self-test OK"
 
 claims-check:
 	@$(PY) tools/claims.py --self-test >/dev/null
@@ -1249,13 +1430,13 @@ e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-imag
 	case "$$ctx" in k3d-*|kind-*) ;; \
 	*) echo "e2e-cluster-failover: the kube context is '$$ctx', which is not a k3d or kind cluster's. It stops, pauses and cuts nodes: run it on a cluster made for it, make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-failover" >&2; exit 1;; esac
 	@$(if $(filter tolerant,$(PROFILE)),:,echo "e2e-cluster-failover: building the database's image under Patroni" && $(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null)
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) postgres:16-alpine $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(INTEROP_IMAGE)),:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_CHART_IMAGES) $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(INTEROP_IMAGE)),:)
 	@kubectl delete namespace $(E2E_FAILOVER_NAMESPACE) --ignore-not-found --wait >/dev/null 2>&1
-	@rm -f .e2e-failover-claims.jsonl .e2e-failover-figures.jsonl .e2e-failover-history.edn .e2e-said-*.log .e2e-shards-*.log
+	@rm -f .e2e-failover-claims.jsonl .e2e-failover-figures.jsonl .e2e-failover-history.edn .e2e-failover-book.log .e2e-elle-*.log .e2e-said-*.log .e2e-shards-*.log
 	@E2E_NAMESPACE=$(E2E_FAILOVER_NAMESPACE) E2E_INTEROP_IMAGE=$(INTEROP_IMAGE) E2E_IMAGE=$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) \
 	 E2E_POSTGRES_IMAGE=$(E2E_POSTGRES_IMAGE) PROFILE=$(PROFILE) FAILURE=$(FAILURE) E2E_K3D_CLUSTER=$(E2E_K3D_CLUSTER) E2E_K3D_SUBNET=$(E2E_K3D_SUBNET) \
 	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) \
-	 E2E_SHARED_PATH=$(if $(E2E_K3D_SHARED),$(E2E_K3D_SHARED_PATH)) \
+	 E2E_SHARED_PATH=$(if $(E2E_K3D_SHARED),$(E2E_K3D_SHARED_PATH)) E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK) \
 		$(PY) e2e/failover/run.py; \
 	  held=$$?; \
 	  if [ $$held -ne 0 ] || [ -n "$(E2E_CLUSTER_KEEP)" ]; then \
@@ -1492,7 +1673,158 @@ test-broker: network runtime-image tests-image
 		>.test-broker.log 2>&1 \
 		|| { echo "test-broker FAILED. The last 40 lines, and the whole of it in .test-broker.log:" >&2; \
 		     tail -40 .test-broker.log >&2; exit 1; }
-	@echo "test-broker OK: messages cross a process boundary through the broker"
+	@# Answers in flight across a configuration reload (v31a, item 2): the
+	@# test, alone, puts its requests in flight and says RELOAD-NOW; the
+	@# broker is then given the configuration a launch would give it -- one
+	@# more custody instance, so its users change -- and reloaded while the
+	@# test waits, and the test answers after. dev.conf is put back after,
+	@# and reloaded again, however the step ends -- a failure or an
+	@# interrupt -- and a failure to put it back fails the step; the wait
+	@# for RELOAD-NOW ends when the test has (review-core-2c, finding 3).
+	@sed 's|"instances": \[|"instances": [{"instance_id": "launched-test-1", "roles": ["custody"]},|' \
+		deploy/nats/dev-instances.json >.test-broker-launched.json
+	@grep -q launched-test-1 .test-broker-launched.json \
+		|| { echo "test-broker FAILED: the launched instance was not added for the reload" >&2; exit 1; }
+	@restore() { \
+		$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
+			--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf \
+		&& $(COMPOSE_TEST) kill -s HUP nats >/dev/null \
+		|| { echo "test-broker FAILED: deploy/nats/dev.conf was not put back and the broker reloaded after the reload test" >&2; return 1; }; \
+	}; \
+	trap 'restore || exit 1' EXIT; trap 'exit 130' INT TERM HUP; \
+	$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-bus --test nats -- --ignored --exact answers_in_flight_across_a_configuration_reload --nocapture \
+		>.test-broker-reload.log 2>&1 & asking=$$!; \
+	for i in $$(seq 1 120); do grep -q RELOAD-NOW .test-broker-reload.log && break; kill -0 $$asking 2>/dev/null || break; sleep 1; done; \
+	if grep -q RELOAD-NOW .test-broker-reload.log; then \
+		$(BROKER_CONFIG) --instances /w/.test-broker-launched.json \
+			--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf \
+		&& $(COMPOSE_TEST) kill -s HUP nats >/dev/null; \
+	fi; \
+	wait $$asking; status=$$?; \
+	[ $$status = 0 ] \
+		|| { echo "test-broker FAILED: answers across a configuration reload. The last 40 lines, and the whole of it in .test-broker-reload.log:" >&2; \
+		     tail -40 .test-broker-reload.log >&2; exit 1; }
+	@grep -q 'answers_in_flight_across_a_configuration_reload' .test-broker-reload.log \
+		|| { echo "test-broker FAILED: the reload's test did not run (.test-broker-reload.log)" >&2; exit 1; }
+	@# No answer rides allow_responses (v31a item 2's condition; review-core-2c,
+	@# finding 6): every answer is granted by name, and allow_responses is
+	@# kept only as the fallback for ha's brokers reloading one after another.
+	@# The suite again on dev.conf with every allow_responses removed, so an
+	@# answer that needs the fallback fails here, on every run, not once by
+	@# hand. dev.conf is generated again and the broker restarted after,
+	@# however the step ends, and a failure to do so fails it.
+	@restore() { \
+		$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
+			--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf \
+		&& $(COMPOSE_TEST) restart nats >/dev/null \
+		&& $(COMPOSE_TEST) exec -T nats sh -c 'for i in $$(seq 1 30); do nc -z localhost 4222 && exit 0; sleep 0.5; done; exit 1' \
+		|| { echo "test-broker FAILED: deploy/nats/dev.conf was not put back and the broker restarted after the no-fallback run" >&2; return 1; }; \
+	}; \
+	trap 'restore || exit 1' EXIT; trap 'exit 130' INT TERM HUP; \
+	granted=$$(grep -c 'allow_responses' deploy/nats/dev.conf); users=$$(grep -c '{ user:' deploy/nats/dev.conf); \
+	sed -E 's/, allow_responses: \{[^}]*\}//g' deploy/nats/dev.conf >.test-broker-no-fallback.conf \
+		&& mv -f .test-broker-no-fallback.conf deploy/nats/dev.conf || exit 1; \
+	[ "$$granted" -gt 0 ] && [ "$$(grep -c 'allow_responses' deploy/nats/dev.conf)" = 0 ] \
+		&& [ "$$(grep -c '{ user:' deploy/nats/dev.conf)" = "$$users" ] \
+		|| { echo "test-broker FAILED: dev.conf's allow_responses ($$granted) were not all removed, its $$users users kept" >&2; exit 1; }; \
+	$(COMPOSE_TEST) restart nats >/dev/null; \
+	$(COMPOSE_TEST) exec -T nats sh -c 'for i in $$(seq 1 30); do nc -z localhost 4222 && exit 0; sleep 0.5; done; exit 1' \
+		|| { echo "test-broker FAILED: the broker did not come back without allow_responses" >&2; exit 1; }; \
+	$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-bus --test nats \
+		>.test-broker-no-fallback.log 2>&1 \
+		|| { echo "test-broker FAILED: an answer needs allow_responses, the fallback alone. The last 40 lines, and the whole of it in .test-broker-no-fallback.log:" >&2; \
+		     tail -40 .test-broker-no-fallback.log >&2; exit 1; }; \
+	grep -qE '[1-9][0-9]* tests run: [1-9][0-9]* passed' .test-broker-no-fallback.log \
+		|| { echo "test-broker FAILED: the no-fallback run passed no test (.test-broker-no-fallback.log)" >&2; exit 1; }
+	@echo "test-broker OK: messages cross a process boundary through the broker, answers in flight across a configuration reload reach their askers, and no answer needs allow_responses"
+
+# The analytics units' work queue end to end on three JetStream servers, as
+# `ha` runs them, under the analytics component's own credential and the
+# permissions generated a moment ago (review C, X1; the review of #132, item
+# 3): its stream and consumer made, every unit delivered and acknowledged,
+# and the lake's write-ahead stream not answered to it. As test-broker's
+# cluster: the servers made afresh on the new config, so it is the one in
+# force, and their routes made before the test starts.
+#
+# Then on the same servers, after the queue's test has waited out their
+# group's forming, the lake's writer against a real write-ahead stream (the
+# second review of v31a-core-2, finding 1): a write on one instance's subject
+# naming another instance's inbox is recorded and answered to nobody, and the
+# write after it, naming its own, is answered. Under the tests credential,
+# which may publish anywhere, so the refusal proven is the lake's own and not
+# the broker's.
+#
+# Last, the lake's guard on a stream that has lost its quorum: a look at the
+# lake's stream kept on all three servers names its leader; then two of the
+# three are stopped, and the guard's looks at the one left -- answered from
+# what it holds, no leader named, no write taken -- are said refused after
+# the guard's bound. Last because it leaves two servers stopped; the next run
+# makes all three afresh.
+test-jetstream: network runtime-image tests-image
+	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
+		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
+	@$(COMPOSE_TEST) --profile tests up -d --force-recreate jetstream-a jetstream-b jetstream-c >/dev/null
+	@$(COMPOSE_TEST) --profile tests exec -T jetstream-b sh -c 'for i in $$(seq 1 60); do [ "$$(wget -qO- http://localhost:8222/routez 2>/dev/null | grep remote_name | sort -u | wc -l)" -ge 2 ] && exit 0; sleep 0.5; done; exit 1' \
+		|| { echo "test-jetstream FAILED: the three JetStream servers did not find each other" >&2; exit 1; }
+	@# Each of the three one of JetStream's metadata group's peers before a
+	@# test asks for a stream kept on all three, as the chart's ha probes
+	@# ask (/raftz): started at once, the group can stay at two of three,
+	@# and a stream is then refused "no suitable peers for placement"
+	@# (CI 46608186743; nats-server#8898). 60 s each by the clock (a read
+	@# of /raftz takes seconds while the group is short, and is given 5 s
+	@# at most, so one that hangs can't pass the 60 s by more than that),
+	@# then its /raftz said.
+	@for s in a b c; do \
+		$(COMPOSE_TEST) --profile tests exec -T jetstream-$$s sh -c 'end=$$(( $$(date +%s) + 60 )); while [ "$$(date +%s)" -lt "$$end" ]; do group=$$(wget -T 5 -qO- "http://localhost:8222/raftz?group=_meta_" 2>/dev/null); size=$$(echo "$$group" | sed -nE "s/^ *.size.: *([0-9]+).*/\1/p" | head -1); [ "$$size" = 3 ] && [ "$$(echo "$$group" | grep -cE "known.: *true")" -eq 2 ] && exit 0; sleep 0.5; done; echo "$$group"; exit 1' \
+			|| { echo "test-jetstream FAILED: jetstream-$$s is not one of the three peers of JetStream's metadata group after 60 s (what its /raftz said is above)" >&2; exit 1; }; \
+	done
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-queue tests \
+		run-tests -p meridian-analytics --lib -- --ignored --exact queue::tests::the_queue_runs_end_to_end_under_the_analytics_credential \
+		>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'the_queue_runs_end_to_end_under_the_analytics_credential' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the queue's test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-another-inbox tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_write_naming_another_instances_inbox_is_recorded_and_answered_to_nobody \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_write_naming_another_instances_inbox_is_recorded_and_answered_to_nobody' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the lake's write-ahead test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-refused-write tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_write_refused_at_the_writer_is_never_recorded_once_its_dataset_is_declared_or_the_writer_starts_again \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_write_refused_at_the_writer_is_never_recorded_once_its_dataset_is_declared_or_the_writer_starts_again' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the lake's refused-write test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-lost-stream tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the lake's lost-stream test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-leader-named tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_three_servers_names_its_leader \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_look_at_a_stream_on_three_servers_names_its_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the guard's leader-named test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) --profile tests stop jetstream-b jetstream-c >/dev/null 2>&1 \
+		|| { echo "test-jetstream FAILED: two of the three JetStream servers were not stopped" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-lost-quorum tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact --nocapture write_ahead::guard::tests::a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound \
+		>>.test-jetstream.log 2>&1 \
+		|| { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+		     tail -40 .test-jetstream.log >&2; exit 1; }
+	@grep -q 'a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the guard's lost-quorum test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, and a stream left on one server of three is said refused after the guard's bound"
 
 # Signing in against a real directory. Its own target rather than part of
 # `test`, for the reason `test-broker` is: it needs a server standing up, and
@@ -2845,7 +3177,14 @@ chart-check:
 			|| { echo "chart-check FAILED: lake.writeAhead $${flag:-unset} does not tell the lake MERIDIAN_LAKE_WRITE_AHEAD_$$name=$$want" >&2; exit 1; }; \
 	done; \
 	! $(HELM_TEMPLATE) check deploy/chart $$base --set lake.writeAhead.maxAge=ten >/dev/null 2>&1 \
-		|| { echo "chart-check FAILED: lake.writeAhead.maxAge=ten rendered; it takes a whole number of s, m or h" >&2; exit 1; }
+		|| { echo "chart-check FAILED: lake.writeAhead.maxAge=ten rendered; it takes a whole number of s, m or h" >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set lake.writeAhead.maxBytes=16MB 2>/dev/null \
+		| grep -A1 'name: MERIDIAN_LAKE_WRITE_AHEAD_MAX_BYTES$$' | grep -q 'value: "16MB"' \
+		|| { echo "chart-check FAILED: lake.writeAhead.maxBytes=16MB, 16 times the broker's 1MB largest message, does not reach the lake" >&2; exit 1; }; \
+	for small in "--set lake.writeAhead.maxBytes=15MB" "--set lake.writeAhead.maxBytes=64MB --set broker.limits.maxPayload=8MB" "--set lake.writeAhead.maxBytes=1GB --set broker.limits.maxPayload=1GB"; do \
+		! $(HELM_TEMPLATE) check deploy/chart $$base $$small >/dev/null 2>&1 \
+			|| { echo "chart-check FAILED: $$small rendered; the write-ahead stream holds at least 16 of the broker's largest message (broker.limits.maxPayload)" >&2; exit 1; }; \
+	done
 	@# Ruling 972: lake.mallocMmapThreshold reaches the lake as glibc's
 	@# MALLOC_MMAP_THRESHOLD_, 131072 by default, and only a whole number of
 	@# bytes above 0 renders.
@@ -2879,6 +3218,25 @@ chart-check:
 		echo "$$said" | grep -q 'serviceAccountName: check-meridian-runtime-conductor$$' \
 			|| { echo "chart-check FAILED: the conductor does not run under its own account ($${profile:-tolerant})" >&2; exit 1; }; \
 	done
+	@# T-K (the registry's table L; G7 pass 1, B8): the Roles and bindings
+	@# rendered at the defaults are deploy/chart/files/kubernetes-roles.json,
+	@# cell for cell both ways, and the ha profile's are the file plus the ha
+	@# cells table L does not carry yet, each pinned in
+	@# tools/check_kubernetes_rights.py (a known gap for v32.8). F15: a
+	@# rendered Role with a verb the table lacks fails -- planted here in the
+	@# real render, as well as in the check's own self-test.
+	@$(PY) tools/check_kubernetes_rights.py --self-test
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
+		|| { echo "chart-check FAILED: the defaults did not render: $$plain" >&2; exit 1; }; \
+	echo "$$plain" | $(PY) tools/check_kubernetes_rights.py default || exit 1; \
+	ha="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false 2>&1)" \
+		|| { echo "chart-check FAILED: the ha profile did not render: $$ha" >&2; exit 1; }; \
+	echo "$$ha" | $(PY) tools/check_kubernetes_rights.py ha || exit 1; \
+	for plant in 's/verbs: \["get", "list"\]$$/verbs: ["get", "list", "delete"]/' 's/verbs: \["get", "patch"\]$$/verbs: ["get"]/'; do \
+		echo "$$plain" | sed "$$plant" | $(PY) tools/check_kubernetes_rights.py default 2>/dev/null \
+			&& { echo "chart-check FAILED: T-K passed the defaults' render with a verb planted ($$plant), so it proves nothing" >&2; exit 1; }; \
+	done; true
 	@# Stage D (W6.39; approved 2026-11-11) and step 3d (item 34, approved
 	@# 2026-11-15): the chart's values the resilience profile reads reach
 	@# the conductor and the dashboard -- which offers shards and a standby
@@ -3127,7 +3485,7 @@ chart-check:
 			|| { echo "chart-check FAILED: $$store.replicaCount=1 did not render" >&2; exit 1; }; \
 		said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set $$store.replicaCount=2 2>&1 >/dev/null)" \
 			&& { echo "chart-check FAILED: $$store.replicaCount=2 rendered; two writers over one partition corrupt its order (ruling 1060)" >&2; exit 1; }; \
-		echo "$$said" | grep -q "$$store.replicaCount is 2; it takes 0 or 1.*ruling 1060" \
+		echo "$$said" | grep -q "$$store.replicaCount is 2; it takes 0 or 1.*corrupts the order its change log keeps\. Add a warm standby" \
 			|| { echo "chart-check FAILED: $$store.replicaCount=2 was refused without saying why: $$said" >&2; exit 1; }; \
 	done
 	@# Step 3b: a warm standby is a value. With `<component>.standby: 1` a
@@ -3315,10 +3673,22 @@ chart-check:
 		|| { echo "chart-check FAILED: a database made by a fresh install has no page checksums" >&2; exit 1; }; \
 	said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha 2>&1 >/dev/null)" \
 		&& { echo "chart-check FAILED: the ha profile rendered with a generated key (ruling 1074)" >&2; exit 1; }; \
-	echo "$$said" | grep -q "ruling 1074" \
+	echo "$$said" | grep -q "could not start\. Put the key in a Kubernetes Secret" \
 		|| { echo "chart-check FAILED: the ha profile with a generated key was refused without saying why: $$said" >&2; exit 1; }; \
 	said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=warm 2>&1 >/dev/null)" \
 		&& { echo "chart-check FAILED: resilience.profile=warm rendered" >&2; exit 1; }; true
+	@# JetStream never syncs each write to disk (v31a item 5; PO 2026-11-20:
+	@# its cost measured, the exposure until v32 accepted): neither the
+	@# values nor either profile's render says sync_interval: always, or the
+	@# older sync_always. The broker's configuration refuses it too
+	@# (meridian-broker-config, never_syncs_always).
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set key.generate=false --set key.existingSecret=k"; \
+	for profile in tolerant ha; do \
+		said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=$$profile 2>/dev/null)" \
+			|| { echo "chart-check FAILED: the $$profile profile did not render" >&2; exit 1; }; \
+		{ echo "$$said"; cat deploy/chart/values.yaml; } | tr -d ' "\t' | grep -qiE 'sync_interval[:=]always|sync_always[:=]true' \
+			&& { echo "chart-check FAILED: the $$profile profile or the values have JetStream sync every write (sync_interval: always), which is never set (PO 2026-11-20)" >&2; exit 1; }; \
+	done; true
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set key.generate=false --set key.existingSecret=k"; \
 	ha="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha 2>/dev/null)" \
 		|| { echo "chart-check FAILED: the ha profile did not render with the key in a Secret" >&2; exit 1; }; \
@@ -3491,6 +3861,108 @@ chart-check:
 		&& { echo "chart-check FAILED: Patroni's REST API is given TLS with internal TLS off" >&2; exit 1; }; \
 	echo "$$plain" | grep -qF 'value: "$$(POD_IP):8008"' \
 		|| { echo "chart-check FAILED: without internal TLS Patroni's members no longer reach each other by address" >&2; exit 1; }
+	@# Who may connect to the brought database (v31a item 6): pg_hba.conf
+	@# from a ConfigMap, never from the data directory, where the image's
+	@# entrypoint wrote its line unsynced and a power loss took it (LazyFS
+	@# run 2). database.brought.pgHba's lines after the pod's own, in order;
+	@# a change restarts the server alone (checksum/access) and is in
+	@# Patroni's pg_hba; a line that is not pg_hba.conf's, or one admitting a
+	@# connection in the clear under internal TLS, is refused.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set key.generate=false --set key.existingSecret=k"; \
+	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null)" \
+		|| { echo "chart-check FAILED: the chart did not render by default" >&2; exit 1; }; \
+	hba="$$(echo "$$plain" | awk '/^---/{c=0;p=0} /^kind: ConfigMap$$/{c=1} c&&/^  name: check-meridian-runtime-database-hba$$/{p=1} p&&/^    /{sub(/^    /,""); print}')"; \
+	[ "$$(echo "$$hba" | tail -n 1)" = "host all all all scram-sha-256" ] && echo "$$hba" | grep -qx "local all all trust" \
+		|| { echo "chart-check FAILED: alone, without TLS, the database's access rules are not in a ConfigMap, its own pod's then every role by password: $$hba" >&2; exit 1; }; \
+	echo "$$plain" | grep -qx -- "            - hba_file=/etc/meridian-hba/pg_hba.conf" \
+		|| { echo "chart-check FAILED: alone, without TLS, the database does not read its access rules from the ConfigMap (hba_file)" >&2; exit 1; }; \
+	echo "$$plain" | grep -A1 -x -- "        - name: hba" | grep -q "configMap:" \
+		|| { echo "chart-check FAILED: alone, without TLS or an archive, the database mounts its access rules (hba) but its pod defines no hba volume, so the API server refuses the StatefulSet" >&2; exit 1; }; \
+	first="$$(echo "$$plain" | sed -n 's/^ *checksum\/access: //p')"; \
+	[ -n "$$first" ] || { echo "chart-check FAILED: alone, the database's pods carry no checksum/access, so a change to its rules is never read" >&2; exit 1; }; \
+	set="$$($(HELM_TEMPLATE) check deploy/chart $$base --set 'database.brought.pgHba[0]=host all e2e_hba_refused all reject' --set 'database.brought.pgHba[1]=host all all 10.0.0.0/8 scram-sha-256' 2>/dev/null)" \
+		|| { echo "chart-check FAILED: database.brought.pgHba of two lines did not render" >&2; exit 1; }; \
+	hba="$$(echo "$$set" | awk '/^---/{c=0;p=0} /^kind: ConfigMap$$/{c=1} c&&/^  name: check-meridian-runtime-database-hba$$/{p=1} p&&/^    /{sub(/^    /,""); print}')"; \
+	[ "$$(echo "$$hba" | tail -n 2 | tr '\n' '|')" = "host all e2e_hba_refused all reject|host all all 10.0.0.0/8 scram-sha-256|" ] \
+		&& ! echo "$$hba" | grep -qx "host all all all scram-sha-256" \
+		|| { echo "chart-check FAILED: database.brought.pgHba's lines are not the rules, in order, after the pod's own: $$hba" >&2; exit 1; }; \
+	[ -n "$$(echo "$$set" | sed -n 's/^ *checksum\/access: //p')" ] && [ "$$(echo "$$set" | sed -n 's/^ *checksum\/access: //p')" != "$$first" ] \
+		|| { echo "chart-check FAILED: a change to database.brought.pgHba leaves checksum/access as it was, so the server never restarts with it" >&2; exit 1; }; \
+	ha="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set 'database.brought.pgHba[0]=host replication postgres 10.0.0.0/8 scram-sha-256' --set 'database.brought.pgHba[1]=host all all 10.0.0.0/8 scram-sha-256' 2>/dev/null)" \
+		|| { echo "chart-check FAILED: database.brought.pgHba did not render in the ha profile" >&2; exit 1; }; \
+	[ "$$(echo "$$ha" | grep -A4 '^      pg_hba:$$' | sed -n 's/^        - //p' | tr '\n' '|')" = "local all all trust|host all all 127.0.0.1/32 trust|host replication postgres 10.0.0.0/8 scram-sha-256|host all all 10.0.0.0/8 scram-sha-256|" ] \
+		|| { echo "chart-check FAILED: under Patroni, pg_hba is not the members' own lines then database.brought.pgHba's" >&2; exit 1; }; \
+	for refused in "allow all all" "trust all all all"; do \
+		$(HELM_TEMPLATE) check deploy/chart $$base --set "database.brought.pgHba[0]=$$refused" >/dev/null 2>&1 \
+			&& { echo "chart-check FAILED: database.brought.pgHba rendered \"$$refused\", not a pg_hba.conf line" >&2; exit 1; }; \
+	done; \
+	said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set tls.internal.enabled=true --set 'database.brought.pgHba[0]=host all all all scram-sha-256' 2>&1 >/dev/null)" \
+		&& { echo "chart-check FAILED: with internal TLS, database.brought.pgHba rendered a line admitting a connection in the clear" >&2; exit 1; }; \
+	echo "$$said" | grep -q "admits a connection in the clear" \
+		|| { echo "chart-check FAILED: a line in the clear under internal TLS was refused without saying so: $$said" >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set tls.internal.enabled=true --set 'database.brought.pgHba[0]=host all all 10.0.0.0/8 reject' --set 'database.brought.pgHba[1]=hostssl all all all scram-sha-256' >/dev/null 2>&1 \
+		|| { echo "chart-check FAILED: with internal TLS, a rejecting host line and a hostssl line were refused" >&2; exit 1; }
+	@# The 4b-restarts review, finding 2: a line was judged by its last word,
+	@# so "host all all all trust # reject" passed under internal TLS, and so
+	@# did a second line inside one item. An item is one whole line -- no #,
+	@# no line break, no \ at its end -- and its method is read where
+	@# pg_hba.conf has it; trust is for local lines only.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set key.generate=false --set key.existingSecret=k"; \
+	refused() { said="$$($(HELM_TEMPLATE) check deploy/chart $$base $$1 --set-json "database.brought.pgHba=$$2" 2>&1 >/dev/null)" \
+			&& { echo "chart-check FAILED: database.brought.pgHba rendered $$2: $$3" >&2; exit 1; }; \
+		echo "$$said" | grep -qF -- "$$4" \
+			|| { echo "chart-check FAILED: database.brought.pgHba's $$2 was refused without saying \"$$4\": $$said" >&2; exit 1; }; }; \
+	tls="--set tls.internal.enabled=true"; \
+	refused "$$tls" '["host all all all trust # reject"]' "under internal TLS a comment hid its method, trust, in the clear" "no #"; \
+	refused "$$tls" '["hostssl all all all scram-sha-256\nhost all all all trust"]' "under internal TLS a second line rode in one item" "no line break"; \
+	refused "" '["host all all all scram-sha-256\r"]' "a carriage return in an item" "no line break"; \
+	refused "" '["host all all all \\"]' "a line joined to the next" "at its end"; \
+	refused "$$tls" '["host all all all scram-sha-256 x=reject"]' "under internal TLS its last word, not its method, was reject" "admits a connection in the clear"; \
+	refused "" '["host all all all trust"]' "a remote line with no credential asked" "trust is for local lines only"; \
+	refused "" '["hostssl all all 10.0.0.0 255.0.0.0 trust"]' "a remote line, by address and mask, with no credential asked" "trust is for local lines only"; \
+	refused "" '["host all all all allow"]' "a method pg_hba.conf does not have" "whose method"; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set-json 'database.brought.pgHba=["local all all trust","hostssl all all 10.0.0.0 255.0.0.0 cert clientcert=verify-full","host all all all reject"]' >/dev/null 2>&1 \
+		|| { echo "chart-check FAILED: database.brought.pgHba refused a local trust line, a line by address and mask, or a rejecting line" >&2; exit 1; }
+	@# Finding 3: a line Postgres cannot read is a server that does not
+	@# start. Refused at render: a missing field, an address that is none of
+	@# pg_hba.conf's shapes, an IP address with no mask or a mask that is
+	@# not one, a word past the method that is not name=value, and a quoted
+	@# word or an @file among its fields.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set key.generate=false --set key.existingSecret=k"; \
+	refused() { said="$$($(HELM_TEMPLATE) check deploy/chart $$base $$1 --set-json "database.brought.pgHba=$$2" 2>&1 >/dev/null)" \
+			&& { echo "chart-check FAILED: database.brought.pgHba rendered $$2: $$3" >&2; exit 1; }; \
+		echo "$$said" | grep -qF -- "$$4" \
+			|| { echo "chart-check FAILED: database.brought.pgHba's $$2 was refused without saying \"$$4\": $$said" >&2; exit 1; }; }; \
+	refused "" '["hostssl all all scram-sha-256"]' "a line with no address" "too few fields"; \
+	refused "" '["local all all"]' "a local line with no method" "too few fields"; \
+	refused "" '["host all all 10.0.0.1 scram-sha-256"]' "an IP address with no mask" "too few fields"; \
+	refused "" '["host all all 10.0.0.1 scram-sha-256 md5"]' "a mask that is not one" "followed by its mask"; \
+	refused "" '["host all all 10.0.0.0/8/8 md5"]' "an address of no shape" "whose address"; \
+	refused "" '["host all all trust md5"]' "a method where the address is" "whose address"; \
+	refused "" '["host all all all scram-sha-256 bogus"]' "a word past the method that is no option" "name=value"; \
+	refused "" '["local all all md5 extra"]' "a word past a local line's method that is no option" "name=value"; \
+	refused "" '["host @dbs all all md5"]' "a file the pod does not hold" "no @file"; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set-json 'database.brought.pgHba=["local all all peer map=m","host db1,db2 +grp,u ::1/128 md5","host all all .example.com scram-sha-256","host all all samenet scram-sha-256","hostssl all all 10.0.0.0 255.0.0.0 cert clientcert=verify-full"]' >/dev/null 2>&1 \
+		|| { echo "chart-check FAILED: database.brought.pgHba refused a well-formed line: a local line with an option, lists of databases and users, an IPv6 range, a domain suffix, samenet, or an address and mask" >&2; exit 1; }
+	@# Finding 4: under Patroni the members copy the primary as the postgres
+	@# role, by a replication line. A value without one left every standby
+	@# behind, and then every commit waiting on one (synchronous ANY 1): it
+	@# is refused, with standbys and with a read replica alone.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set key.generate=false --set key.existingSecret=k"; \
+	refused() { said="$$($(HELM_TEMPLATE) check deploy/chart $$base $$1 --set-json "database.brought.pgHba=$$2" 2>&1 >/dev/null)" \
+			&& { echo "chart-check FAILED: database.brought.pgHba rendered $$2: $$3" >&2; exit 1; }; \
+		echo "$$said" | grep -qF -- "$$4" \
+			|| { echo "chart-check FAILED: database.brought.pgHba's $$2 was refused without saying \"$$4\": $$said" >&2; exit 1; }; }; \
+	for patroni in "--set resilience.profile=ha" "--set database.brought.readReplicas=1"; do \
+		refused "$$patroni" '["host all all 10.0.0.0/8 scram-sha-256"]' "under Patroni ($$patroni), no replication line" "no line admitting the postgres role's replication"; \
+		refused "$$patroni" '["host replication postgres all reject","host all all all scram-sha-256"]' "under Patroni ($$patroni), replication only rejected" "no line admitting the postgres role's replication"; \
+		refused "$$patroni" '["host replication other all scram-sha-256","host all all all scram-sha-256"]' "under Patroni ($$patroni), replication for another role only" "no line admitting the postgres role's replication"; \
+		refused "$$patroni" '["local replication postgres peer","host all all all scram-sha-256"]' "under Patroni ($$patroni), replication over the pod's own socket only" "no line admitting the postgres role's replication"; \
+		$(HELM_TEMPLATE) check deploy/chart $$base $$patroni --set-json 'database.brought.pgHba=["host replication,all all 10.0.0.0/8 scram-sha-256"]' >/dev/null 2>&1 \
+			|| { echo "chart-check FAILED: under Patroni ($$patroni), a line admitting replication to every role was refused" >&2; exit 1; }; \
+	done; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set-json 'database.brought.pgHba=["host all all 10.0.0.0/8 scram-sha-256"]' >/dev/null 2>&1 \
+		|| { echo "chart-check FAILED: alone, where nothing replicates, a value with no replication line was refused" >&2; exit 1; }
 	@# An external database's private CA (database.caSecret, ruled
 	@# 2026-11-08): its Secret's ca.crt mounted, and named to the runtime,
 	@# in every pod that connects to the database -- the five stores, the

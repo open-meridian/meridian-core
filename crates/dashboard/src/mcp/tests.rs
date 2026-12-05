@@ -155,7 +155,7 @@ async fn harness(deployment_admin: bool) -> Harness {
     let plugin_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, plugin).await.unwrap() });
 
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random());
     let bus = Arc::new(Bus::single(
         INSTANCE,
         Arc::new(MemoryBackend::new()),
@@ -3366,4 +3366,237 @@ async fn a_lake_query_is_asked_as_the_instance_named_and_the_dictionary_answers_
     )
     .await;
     assert_eq!(structured(&said)["data"]["since"], "v26", "{said}");
+}
+
+/// PARITY's "plugin status": list_plugins says of each instance what
+/// Settings › Plugins draws for it -- its status and its reason -- and
+/// whether the home page lists it, from the one judgement both use.
+#[tokio::test]
+async fn list_plugins_says_each_status_as_settings_plugins_draws_it() {
+    let h = harness(true).await;
+    let now = h.app.clock.now_ns();
+    h.app.health.hear(
+        "ops-2",
+        PluginReport {
+            plugin_instance_id: "ops-2".into(),
+            registered: true,
+            healthy: false,
+            health_detail: "The venue refused the key.".into(),
+            reported_at_ns: now,
+            ..Default::default()
+        },
+    );
+    let bearer = token(&h.app, covering(&["write"], true), Resource::Mcp).await;
+    let (_, said, _) = rpc(
+        &h.app,
+        Some(&bearer),
+        &[],
+        call("dashboard__list_plugins", json!({})),
+    )
+    .await;
+    let plugins = structured(&said)["data"]["plugins"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{said}"))
+        .clone();
+    let session = h.app.sessions.start(ADA, "Ada", vec![], now);
+    let response = router(Arc::clone(&h.app))
+        .oneshot(
+            HttpRequest::get("/admin")
+                .header(
+                    COOKIE,
+                    format!("__Host-{}={session}", crate::web::SESSION_COOKIE),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let ids: Vec<&str> = plugins
+        .iter()
+        .map(|p| p["plugin_instance_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&INSTANCE) && ids.contains(&"ops-2"), "{ids:?}");
+    for plugin in &plugins {
+        let id = plugin["plugin_instance_id"].as_str().unwrap();
+        let status = plugin["status"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{plugin}"));
+        let row = page
+            .split(&format!("<tr data-id=\"{id}\""))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{id} is on Settings › Plugins"))
+            .split("</tr>")
+            .next()
+            .unwrap();
+        assert!(
+            row.contains(&format!("data-status=\"{status}\"")),
+            "{id} is {status}: {row}"
+        );
+        let reason = crate::html::escape(plugin["reason"].as_str().unwrap());
+        assert!(row.contains(&format!("detail=\"{reason}")), "{id}: {row}");
+        assert_eq!(
+            plugin["on_home"],
+            json!(!matches!(status, "stopped" | "setting-up")),
+            "{plugin}"
+        );
+    }
+    let ops2 = plugins
+        .iter()
+        .find(|p| p["plugin_instance_id"] == "ops-2")
+        .unwrap();
+    assert_eq!(ops2["status"], "not-healthy");
+    assert_eq!(ops2["reason"], "The venue refused the key.");
+}
+
+/// Pass 1 of the contract registry for tools (G5): core's own tools, as the
+/// dashboard serves them -- each SPECS entry's name, who its area's gate
+/// opens it to and at what level (the generated AREA_GATES), whether it only
+/// reads, and whether it may be prepared (CORE_PREPARABLE, by its name on the
+/// surface) -- are the rows of the vendored contract's tools.json, exactly;
+/// and every area the gates name is one of core's.
+#[test]
+fn core_tools_are_the_contracts_tools_rows() {
+    use std::collections::BTreeSet;
+
+    use crate::mcp::core_tools::AREA_GATES;
+    use crate::mcp::Area;
+
+    const TOOLS: &str = include_str!("../../../../deploy/contract/tools.json");
+    type Row = (String, Vec<&'static str>, Option<&'static str>, bool, bool);
+    let served: BTreeSet<Row> = super::instruments::SPECS
+        .iter()
+        .chain(super::tickets::SPECS)
+        .chain(super::plugin_area::SPECS)
+        .chain(super::data_sources::SPECS)
+        .chain(super::prepared::SPECS)
+        .chain(super::service_accounts::SPECS)
+        .chain(super::book::SPECS)
+        .chain(super::data_use::SPECS)
+        .chain(super::resilience::SPECS)
+        .map(|spec| {
+            let gate = AREA_GATES
+                .iter()
+                .find(|gate| gate.area == spec.row().area)
+                .unwrap_or_else(|| panic!("{}'s area has no gate", spec.name));
+            (
+                spec.name.to_string(),
+                gate.opens_to.to_vec(),
+                gate.level,
+                spec.reads(),
+                crate::prepared::CORE_PREPARABLE
+                    .contains(&format!("dashboard__{}", spec.name).as_str()),
+            )
+        })
+        .collect();
+    for gate in &AREA_GATES {
+        Area::named(gate.area);
+    }
+
+    let listed: Value = serde_json::from_str(TOOLS).expect("tools.json reads");
+    let rows = listed["rows"].as_array().expect("tools.json has rows");
+    let words = |value: &Value| -> Vec<&'static str> {
+        value
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|word| match word.as_str().expect("a word") {
+                "plugin-access" => "plugin-access",
+                "deployment-admin" => "deployment-admin",
+                other => panic!("tools.json opens a tool to {other}"),
+            })
+            .collect()
+    };
+    let contract: BTreeSet<Row> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["tool"].as_str().expect("a tool").to_string(),
+                words(&row["opens_to"]),
+                row["level"].as_str().map(|level| match level {
+                    "any" => "any",
+                    "admin" => "admin",
+                    other => panic!("tools.json opens a tool at {other}"),
+                }),
+                row["read_only"].as_bool().expect("read_only"),
+                row["preparable"].as_bool().expect("preparable"),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), contract.len(), "a tool listed twice");
+    assert_eq!(
+        served.difference(&contract).collect::<Vec<_>>(),
+        Vec::<&Row>::new(),
+        "served and not as tools.json lists it"
+    );
+    assert_eq!(
+        contract.difference(&served).collect::<Vec<_>>(),
+        Vec::<&Row>::new(),
+        "listed in tools.json and not served so"
+    );
+}
+
+/// Pass 1 of the contract registry for tools: each area's gate as the
+/// dashboard decides it ([`Area::open_to`](crate::mcp::Area::open_to)) opens
+/// to whom, and at what level, its row of the generated AREA_GATES says --
+/// for a deployment admin alone, a person holding `read` on a plugin, an
+/// admin of a plugin, and a person holding nothing.
+#[test]
+fn each_areas_gate_opens_as_its_generated_row() {
+    use meridian_access::{Access, Held, PluginHeld};
+
+    use crate::mcp::core_tools::AREA_GATES;
+    use crate::mcp::Area;
+
+    let on_a_plugin = |held: Held| {
+        let mut access = Access::default();
+        access.plugins.insert(
+            "ops-1".to_string(),
+            PluginHeld {
+                roles: [("ems".to_string(), held)].into(),
+            },
+        );
+        access
+    };
+    let deployment_admin = Access {
+        deployment_admin: true,
+        ..Default::default()
+    };
+    let reads = on_a_plugin(Held {
+        data: Some(AccessLevel::Read),
+        ..Default::default()
+    });
+    let administers = on_a_plugin(Held {
+        admin: true,
+        ..Default::default()
+    });
+    let nothing = Access::default();
+
+    let mut differ = Vec::new();
+    for gate in &AREA_GATES {
+        let to_plugins = gate.opens_to.contains(&"plugin-access");
+        let row = [
+            gate.opens_to.contains(&"deployment-admin"),
+            to_plugins && gate.level == Some("any"),
+            to_plugins,
+            false,
+        ];
+        let area = Area::named(gate.area);
+        let opens =
+            [&deployment_admin, &reads, &administers, &nothing].map(|access| area.open_to(access));
+        if opens != row {
+            differ.push((gate.area, opens, row));
+        }
+    }
+    assert_eq!(
+        differ,
+        Vec::new(),
+        "an area's gate opens otherwise than its row (deployment admin, read, admin, nothing)"
+    );
 }

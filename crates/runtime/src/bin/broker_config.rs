@@ -8,7 +8,8 @@
 //!
 //! Passwords are never read here. Each user names the environment variable the
 //! broker reads its own password from, so this writes a file nobody has to
-//! protect.
+//! protect. The one exception is a test identity in `--dev-users`, which is
+//! written as a hash, as a launched plugin's password is.
 //!
 //! `meridian-broker-config serve` is the bundled broker's own process: it
 //! runs `nats-server` as its child, and watches for plugins launched after
@@ -249,12 +250,9 @@ mod serve {
             let key = (instance.clone(), password.clone());
             if !hashes.contains_key(&key) {
                 let hashing = password.clone();
-                let hash = tokio::task::spawn_blocking(move || {
-                    bcrypt::hash(hashing, bcrypt::DEFAULT_COST)
-                })
-                .await
-                .map_err(|failed| failed.to_string())?
-                .map_err(|failed| failed.to_string())?;
+                let hash = tokio::task::spawn_blocking(move || launched::hash(&hashing))
+                    .await
+                    .map_err(|failed| failed.to_string())??;
                 hashes.insert(key.clone(), hash);
             }
             by_instance.insert(instance.clone(), hashes[&key].clone());
@@ -296,8 +294,10 @@ mod serve {
         let api = ApiServer::in_cluster(meridian_runtime::clock()).map_err(|failed| failed.0)?;
         let mut hashes = Hashes::new();
 
-        // The broker starts whatever the cluster's API says, with the chart's
-        // instances at least: the components are not held up by a plugin.
+        // The broker starts with whatever the cluster's API says, and with the
+        // chart's instances at least: an API it cannot read yet does not hold
+        // the components up. Each launched plugin costs a hash before the
+        // start, at bcrypt's minimum cost (`LAUNCHED_HASH_COST`).
         let mut current = match reconciled(&api, &args, &chart, &mut hashes).await {
             Ok(configuration) => configuration,
             Err(failed) => {
@@ -312,6 +312,7 @@ mod serve {
                 .0
             }
         };
+        crate::never_syncs_always(&current)?;
         std::fs::write(&args.out, &current)
             .map_err(|failed| format!("{} could not be written: {failed}", args.out))?;
 
@@ -342,6 +343,7 @@ mod serve {
                 _ = every.tick() => {
                     match reconciled(&api, &args, &chart, &mut hashes).await {
                         Ok(configuration) if configuration != current => {
+                            crate::never_syncs_always(&configuration)?;
                             std::fs::write(&args.out, &configuration)
                                 .map_err(|failed| format!("{} could not be written: {failed}", args.out))?;
                             signal_child(pid, libc::SIGHUP);
@@ -443,6 +445,36 @@ fn bounded(max_pending: &str, max_payload: &str) -> String {
          # is served. Read by a port-forward when a failover check fails.\n\
          http: \"127.0.0.1:8222\"\n\n"
     )
+}
+
+/// Refused: a configuration that has JetStream sync each write to disk
+/// (`sync_interval: always`, or the older `sync_always: true`; v31a item 5,
+/// PO 2026-11-20: its cost was measured and the exposure until v32
+/// accepted). Checked on what is about to be written, whoever wrote it.
+fn never_syncs_always(configuration: &str) -> Result<(), String> {
+    let said = configuration.to_ascii_lowercase();
+    let syncs = said.lines().any(|line| {
+        let line: String = line
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '"')
+            .collect();
+        [
+            "sync_interval:always",
+            "sync_interval=always",
+            "sync_always:true",
+            "sync_always=true",
+        ]
+        .iter()
+        .any(|refused| line.contains(refused))
+    });
+    if syncs {
+        return Err(
+            "the broker's configuration sets JetStream to sync every write (sync_interval: \
+                    always), which this deployment doesn't support; remove it"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn clustered(
@@ -610,14 +642,22 @@ fn run() -> Result<(), String> {
                     .unwrap_or_default()
             };
             let name = user["user"].as_str().unwrap_or_default().to_string();
-            admitted.push(meridian_runtime::broker::User {
-                note: format!("{name}: a development identity, from {dev_users}"),
-                password: meridian_runtime::broker::Password::Env(
+            let password = match user["launched_password"].as_str() {
+                // Admitted as a launched plugin's password is, by its hash:
+                // what proves the broker takes one at that cost.
+                Some(password) => meridian_runtime::broker::Password::Bcrypt(
+                    meridian_runtime::launched::hash(password)?,
+                ),
+                None => meridian_runtime::broker::Password::Env(
                     user["password_env"]
                         .as_str()
                         .unwrap_or_default()
                         .to_string(),
                 ),
+            };
+            admitted.push(meridian_runtime::broker::User {
+                note: format!("{name}: a development identity, from {dev_users}"),
+                password,
                 user: name,
                 publish: listed("publish"),
                 subscribe: listed("subscribe"),
@@ -626,6 +666,7 @@ fn run() -> Result<(), String> {
     }
 
     let configuration = rendered(HEADER, &admitted);
+    never_syncs_always(&configuration)?;
     match out.as_str() {
         "" => print!("{configuration}"),
         path => std::fs::write(path, configuration)
@@ -636,6 +677,33 @@ fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// v31a item 5 (PO 2026-11-20): JetStream never syncs each write to
+    /// disk (`sync_interval: always`, or its older `sync_always`), so a
+    /// configuration that says so is refused before it is written, naming
+    /// the ruling; the one this binary writes says neither.
+    #[test]
+    fn a_configuration_that_syncs_every_write_is_refused() {
+        for said in [
+            "jetstream {\n  store_dir: \"/data/jetstream\"\n  sync_interval: always\n}\n",
+            "jetstream {\n  sync_interval: \"always\"\n}\n",
+            "jetstream {\n  sync_always: true\n}\n",
+            "jetstream: { SYNC_INTERVAL = always }\n",
+        ] {
+            let refused = super::never_syncs_always(said).unwrap_err();
+            assert!(refused.contains("sync_interval: always"), "{refused}");
+            assert!(
+                refused.ends_with("which this deployment doesn't support; remove it"),
+                "{refused}"
+            );
+        }
+        let written = super::clustered("b", &[], "256MB", "/data/jetstream", "16MB", "");
+        assert_eq!(super::never_syncs_always(&written), Ok(()));
+        assert_eq!(
+            super::never_syncs_always("jetstream {\n  sync_interval: 2m\n}\n"),
+            Ok(())
+        );
+    }
+
     #[test]
     fn the_brokers_bounds_are_the_charts_and_a_size_it_cannot_read_is_refused_naming_it() {
         let said = super::bounded("32MB", "1MB");

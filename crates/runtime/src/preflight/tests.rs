@@ -18,12 +18,12 @@ fn quantities_read_as_the_chart_and_the_broker_write_them() {
 
 #[test]
 fn disk_warns_at_three_quarters_and_blocks_at_nine_tenths() {
-    assert_eq!(judge_disk(GIB, Some(8 * GIB)).verdict, Verdict::Ready);
+    assert_eq!(judge_disk(GIB, Some(8 * GIB), None).verdict, Verdict::Ready);
     assert_eq!(
-        judge_disk(6 * GIB + MIB, Some(8 * GIB)).verdict,
+        judge_disk(6 * GIB + MIB, Some(8 * GIB), None).verdict,
         Verdict::Warning
     );
-    let blocked = judge_disk(7 * GIB + 600 * MIB, Some(8 * GIB));
+    let blocked = judge_disk(7 * GIB + 600 * MIB, Some(8 * GIB), None);
     assert_eq!(blocked.verdict, Verdict::Blocked);
     assert!(
         blocked.why.contains("grow the volume first"),
@@ -31,7 +31,118 @@ fn disk_warns_at_three_quarters_and_blocks_at_nine_tenths() {
         blocked.why
     );
     // A database the chart does not bring: its operator's to watch.
-    assert_eq!(judge_disk(GIB, None).verdict, Verdict::NotChecked);
+    assert_eq!(judge_disk(GIB, None, None).verdict, Verdict::NotChecked);
+}
+
+/// Item 211: the dev deployment's database held 23.1 GiB on a `local-path`
+/// volume declared 20 GiB, with 30 GiB free on the node's disk it is a
+/// directory of, and its upgrade was blocked at 116% of a size nothing
+/// enforces.
+#[test]
+fn disk_is_judged_by_the_free_space_where_storage_does_not_hold_it_to_its_volume() {
+    let declared = 20 * GIB;
+    let node = |free: u64| {
+        Some(Filesystem {
+            total: 100 * GIB,
+            free,
+        })
+    };
+    let held = 23 * GIB + 100 * MIB;
+    let ready = judge_disk(held, Some(declared), node(30 * GIB));
+    assert_eq!(ready.verdict, Verdict::Ready, "{}", ready.why);
+    assert!(
+        ready.why.contains("30.0 GiB free")
+            && ready
+                .why
+                .contains("does not hold it to its 20.0 GiB volume"),
+        "{}",
+        ready.why
+    );
+    // The same shares, of what it holds and what is free to it: a migration
+    // that will not fit still blocks.
+    let warned = judge_disk(held, Some(declared), node(16 * GIB));
+    assert_eq!(warned.verdict, Verdict::Warning, "{}", warned.why);
+    let blocked = judge_disk(held, Some(declared), node(11 * GIB));
+    assert_eq!(blocked.verdict, Verdict::Blocked, "{}", blocked.why);
+    assert!(
+        blocked.why.contains("free space on that filesystem first"),
+        "{}",
+        blocked.why
+    );
+    // And a small database on a full node is blocked, whatever was declared.
+    assert_eq!(
+        judge_disk(GIB, Some(declared), node(50 * MIB)).verdict,
+        Verdict::Blocked
+    );
+    // No volume of the chart's: its operator's to watch, read or not.
+    assert_eq!(
+        judge_disk(GIB, None, node(GIB)).verdict,
+        Verdict::NotChecked
+    );
+}
+
+/// Review finding 3: the kubelet evicts pods as a node's filesystem nears a
+/// tenth free, so that tenth is not the database's to grow into. 23 GiB with
+/// 12 GiB free of 100 was called ready at 66%; 2 GiB of it is the database's.
+#[test]
+fn a_tenth_of_a_nodes_filesystem_is_left_to_the_node() {
+    let judged = judge_disk(
+        23 * GIB,
+        Some(20 * GIB),
+        Some(Filesystem {
+            total: 100 * GIB,
+            free: 12 * GIB,
+        }),
+    );
+    assert_eq!(judged.verdict, Verdict::Blocked, "{}", judged.why);
+    assert!(
+        judged.why.contains("2.0 GiB of it past the tenth"),
+        "{}",
+        judged.why
+    );
+}
+
+/// Review finding 4: a volume holds more than the database -- its WAL,
+/// another database -- so one that is the database's own and nearly full
+/// blocks though the database is under half its declared size.
+#[test]
+fn a_volume_of_its_own_is_judged_by_the_stricter_of_its_size_and_its_free_space() {
+    let declared = 20 * GIB;
+    let nearly_full = Some(Filesystem {
+        total: 18 * GIB + 600 * MIB,
+        free: 800 * MIB,
+    });
+    let blocked = judge_disk(9 * GIB, Some(declared), nearly_full);
+    assert_eq!(blocked.verdict, Verdict::Blocked, "{}", blocked.why);
+    assert!(
+        blocked
+            .why
+            .contains("its 20.0 GiB volume has 800.0 MiB free")
+            && blocked.why.contains("grow the volume first"),
+        "{}",
+        blocked.why
+    );
+    // Where the declared size binds -- the database alone on a filesystem a
+    // little over it -- today's check, word for word.
+    for held in [GIB, 16 * GIB, 19 * GIB] {
+        let alone = Some(Filesystem {
+            total: declared + 500 * MIB,
+            free: declared + 500 * MIB - held,
+        });
+        assert_eq!(
+            judge_disk(held, Some(declared), alone),
+            judge_disk(held, Some(declared), None),
+            "today's check, word for word"
+        );
+    }
+}
+
+/// The filesystem is read where a path is mounted, and not where none is.
+#[test]
+fn a_filesystem_is_read_where_it_is_mounted() {
+    let here = Filesystem::at("/").expect("the root filesystem reads");
+    assert!(here.total > 0 && here.free <= here.total);
+    assert_eq!(Filesystem::at("/no/such/mount"), None);
 }
 
 #[test]
@@ -358,5 +469,114 @@ fn a_component_login_not_made_is_named_with_the_sql_that_makes_it_and_warns() {
             && missing.why.contains("IN ROLE meridian_app"),
         "{}",
         missing.why
+    );
+}
+
+/// The review of v31a-core-2 (review-core-2c, finding 1): a launched plugin
+/// keeps the sidecar it was launched with, and one launched before
+/// per-credential inboxes asks on `_INBOX.<nuid>`, which this release's
+/// grants refuse. Preflight answered Ready over it. It blocks on exactly
+/// those, told by the label the launcher's template stamps, whatever the
+/// image: a later upgrade over a labelled plugin is not blocked.
+#[test]
+fn a_launched_plugin_from_before_per_credential_inboxes_blocks_the_upgrade() {
+    let sidecar = |instance: &str, image: &str, inboxes: &str| Sidecar {
+        instance: instance.into(),
+        image: image.into(),
+        inboxes: inboxes.into(),
+    };
+    let older = "ghcr.io/open-meridian/meridian-core:a1b2c3d";
+    let launched = vec!["custody-1".to_string(), "reporting-1".to_string()];
+    let sidecars = Sidecars {
+        running: vec![
+            sidecar("custody-1", older, ""),
+            sidecar("reporting-1", older, "per-credential"),
+        ],
+    };
+    let blocked = judge_plugins(&launched, Some(&sidecars));
+    assert_eq!(blocked.verdict, Verdict::Blocked, "{}", blocked.why);
+    assert!(
+        blocked
+            .why
+            .contains(&format!("custody-1 (sidecar {older})")),
+        "{}",
+        blocked.why
+    );
+    assert!(!blocked.why.contains("reporting-1"), "{}", blocked.why);
+    assert!(
+        blocked
+            .why
+            .contains("Stop them, upgrade, launch them again"),
+        "{}",
+        blocked.why
+    );
+
+    // Labelled on an older image, or with no Deployment running: Ready.
+    let labelled = Sidecars {
+        running: vec![sidecar("reporting-1", older, "per-credential")],
+    };
+    assert_eq!(
+        judge_plugins(&launched, Some(&labelled)).verdict,
+        Verdict::Ready
+    );
+    // None launched.
+    assert_eq!(judge_plugins(&[], Some(&sidecars)).verdict, Verdict::Ready);
+    // Run by hand, nothing read of the cluster: not checked, never Ready.
+    assert_eq!(judge_plugins(&launched, None).verdict, Verdict::NotChecked);
+}
+
+#[test]
+fn the_sidecars_read_as_the_chart_writes_them() {
+    assert_eq!(Sidecars::read(false, Some("a=b=".into())), None);
+    assert_eq!(
+        Sidecars::read(
+            true,
+            Some("custody-1=r:old=  reporting-1=r@sha256:00=per-credential nonsense".into())
+        ),
+        Some(Sidecars {
+            running: vec![
+                Sidecar {
+                    instance: "custody-1".into(),
+                    image: "r:old".into(),
+                    inboxes: "".into(),
+                },
+                Sidecar {
+                    instance: "reporting-1".into(),
+                    image: "r@sha256:00".into(),
+                    inboxes: "per-credential".into(),
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        Sidecars::read(true, None),
+        Some(Sidecars { running: vec![] })
+    );
+}
+
+/// Review-within: each attempt at a store's database had its TCP connect
+/// bounded and nothing after it, so a server that accepted and said nothing
+/// held the preflight past its deadline, for good.
+#[test]
+fn a_database_that_accepts_and_says_nothing_is_given_up_on_by_the_deadline() {
+    let (port, _ended) = crate::reach::fakes::silent();
+    let url = format!("postgres://nobody@127.0.0.1:{port}/none?sslmode=disable");
+    let (tell, told) = std::sync::mpsc::channel();
+    let began = Instant::now();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let _ = tell.send(read_only("configuration store", &url, deadline).map(drop));
+    });
+    let read = told
+        .recv_timeout(Duration::from_secs(8))
+        .expect("the attempt was still out 7 s past the deadline: nothing bounds it");
+    assert!(
+        began.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        read.unwrap_err(),
+        "no connection within 5s: the attempt was given up on"
     );
 }

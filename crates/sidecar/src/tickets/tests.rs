@@ -469,16 +469,10 @@ async fn only_the_two_ticket_topics_are_sent_for_a_person_below_admin() {
     let (sidecar, _) = registered(&["operations"]).await;
     let viewing = URL_SAFE_NO_PAD.decode(ben_viewing()).unwrap();
     let viewing = CallerAssertion::decode(viewing.as_slice()).unwrap();
-    let topics = include_str!("../../../../deploy/topics.tsv");
     let mut checked = 0;
-    for topic in topics
-        .lines()
-        .filter_map(|line| line.split('\t').next())
-        .filter(|topic| {
-            topic.starts_with("platform.config.command.")
-                || topic.starts_with("platform.config.query.")
-        })
-    {
+    for topic in Contract::embedded().topics().filter(|topic| {
+        topic.starts_with("platform.config.command.") || topic.starts_with("platform.config.query.")
+    }) {
         let vouched = sidecar.vouched_for_configuration(topic, "", Some(&viewing), now());
         if topic == FILE_TICKET || topic == FILED_TICKETS {
             assert!(vouched.is_ok(), "{topic}");

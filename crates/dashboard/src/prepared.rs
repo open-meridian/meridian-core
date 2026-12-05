@@ -57,60 +57,9 @@ pub const KEPT_AFTER_SETTLING_NS: i64 = 90 * 24 * 3_600 * 1_000_000_000;
 const DAY_NS: i64 = 24 * 3_600 * 1_000_000_000;
 
 /// Core's acts that can be prepared (the plan's Q13; from contract v22 the
-/// order path's two, Q44), by their names on the surface.
-pub const CORE_PREPARABLE: [&str; 38] = [
-    "dashboard__set_plugin_settings",
-    "dashboard__allow_archive",
-    "dashboard__withdraw_archive",
-    "dashboard__set_hold",
-    "dashboard__launch_plugin",
-    "dashboard__stop_plugin",
-    "dashboard__set_dataset_licence",
-    "dashboard__set_dataset_entitlement",
-    "dashboard__set_source_priority",
-    "dashboard__complete_instruments",
-    "dashboard__accept_offered_values",
-    "dashboard__merge_instruments",
-    "dashboard__ask_platform_for_instrument",
-    "dashboard__set_account_attribute",
-    "dashboard__set_trading_instruction",
-    // Contract v24 (W6.20, W11.36, W3.28).
-    "dashboard__set_local_record_orders",
-    "dashboard__set_reports_usage",
-    // Contract v24 (W3.26, W6.3, W6.26; approved 2026-10-15).
-    "dashboard__apply_migration",
-    "dashboard__close_account",
-    // Contract v25 (W8.15, W6.20, W6.26).
-    "dashboard__retire_plugin_version",
-    "dashboard__set_licensed_schemes",
-    // Contract v25 (W8.10 to W8.12, W5.19, W6.26).
-    "dashboard__install_plugin",
-    "dashboard__update_plugin",
-    "dashboard__acknowledge_pull",
-    "dashboard__set_reports_plugin_usage",
-    // Contract v26 (W11.38): preparable by an agent, made by a person.
-    "dashboard__set_agent_orders_demo_only",
-    // Contract v26 (W6.35).
-    "dashboard__set_deployment_time_zone",
-    // Contract v26 (W12.6).
-    "dashboard__set_model_routing",
-    // Contract v27 (W6.36).
-    "dashboard__set_fx_pivot_currencies",
-    // Contract v28 (W6.37, W6.38, W3.31).
-    "dashboard__set_series_request_rule",
-    "dashboard__set_stale_reference_actions_permitted",
-    "dashboard__request_series_records",
-    // Contract v27's wire, built in v28 (W8.18, W8.19): a starter pack's
-    // install, Update all and Remove pack, as a plugin's install.
-    "dashboard__install_pack",
-    "dashboard__update_pack",
-    "dashboard__remove_pack",
-    // Contract v30 (W6.39; step 3d): the Resilience page's acts, each
-    // preparable.
-    "dashboard__split_partition",
-    "dashboard__move_partition",
-    "dashboard__move_account",
-];
+/// order path's two, Q44), by their names on the surface, in name order: the
+/// contract's tools table's.
+pub use crate::mcp::core_tools::CORE_PREPARABLE;
 
 /// v20's own tools, never prepared and never levelled but for the three on
 /// a prepared change.
@@ -231,6 +180,23 @@ pub fn access_of(records: &AccessRecords, subject: &str) -> Access {
         .map(|p| p.directory_groups.clone())
         .unwrap_or_default();
     meridian_access::person_access(records, subject, &groups)
+}
+
+/// Every subject the records name: each person who has signed in, and each
+/// login a user group names -- so one who has not signed in since is found,
+/// and a notice is in their inbox at their first sign-in.
+pub fn subjects_named(records: &AccessRecords) -> BTreeSet<String> {
+    records
+        .people
+        .iter()
+        .map(|person| person.subject.clone())
+        .chain(
+            records
+                .user_groups
+                .iter()
+                .flat_map(|group| group.logins.iter().cloned()),
+        )
+        .collect()
 }
 
 /// The values a JSON object names at each path (`account_id`,
@@ -514,7 +480,7 @@ impl Prepared {
         let access = access_of(records, subject);
         match act {
             Act::Core(spec) => {
-                spec.area.open_to(&access)
+                spec.area().open_to(&access)
                     && match instance_named(kept) {
                         Some(instance) => {
                             crate::mcp::plugin_area::gate_holds(spec, &access, &instance)
@@ -673,7 +639,11 @@ impl Prepared {
     }
 
     /// Move it from pending to `to`, its step and notices with it: false
-    /// when it had settled already.
+    /// when it had settled already. Dated when it settles: the clock read
+    /// again here, never earlier than `now_ns`, the time its caller read
+    /// before the act -- a slow act's settle is not dated back past
+    /// migration 17's skew allowance, which the database refuses
+    /// (review-core-3d F5).
     #[allow(clippy::too_many_arguments)]
     pub async fn settle(
         &self,
@@ -685,6 +655,7 @@ impl Prepared {
         note: &str,
         now_ns: i64,
     ) -> Result<bool, String> {
+        let now_ns = now_ns.max(app.clock.now_ns());
         let records = app
             .records
             .current(now_ns)
@@ -1593,7 +1564,11 @@ pub fn serve(app: Arc<App>) {
             // read is the deployment's configuration, which it does not reach.
             if !crate::plugins::is_instance(&instance)
                 || meta.acting_for_subject.is_empty()
-                || meta.acting_for_kind == meridian_pb::v1::SubjectKind::ServiceAccount as i32
+                || meridian_domain::is_service_account(
+                    &meta.acting_for_subject,
+                    meta.acting_for_kind,
+                    &meta.owner_subject,
+                )
             {
                 return Err(
                     "permission_denied: a prepared change is read only for a person a plugin acts for"

@@ -779,3 +779,13 @@ async fn a_job_the_component_no_longer_holds_is_told_as_a_loss_of_its_row() {
         vec![job]
     );
 }
+
+/// A sidecar renews its wants on the lease the lake withdraws them by: the
+/// contract's `WANT_LEASE_NS` (ruling 885).
+#[test]
+fn the_want_lease_is_the_contracts() {
+    assert_eq!(
+        super::LEASE.as_nanos(),
+        meridian_bus::constants::WANT_LEASE_NS as u128
+    );
+}

@@ -13,7 +13,7 @@
 use serde_json::{json, Map, Value};
 
 use super::instruments::{ask, bus_refused, object, only, text, Problems};
-use super::{refused, Area, Caller, Spec};
+use super::{refused, Caller, Spec};
 use crate::data_use::{self, Answering, Status, STANDARD};
 use crate::web::App;
 use meridian_domain::v1::{ListDatasetsReply, ListDatasetsRequest};
@@ -32,10 +32,8 @@ category; the service accounts able to read it, on the non-display meter. `by` `
 per underlying source instead, each once however many of its datasets it could use. Persons \
 served and devices are not counted yet (null). Never a price; never sent to the platform. \
 Answers `unchanged`, with the months kept.",
-        reads: true,
         open_world: false,
         input_schema: read_schema,
-        area: Area::DataUse,
     },
     Spec {
         name: "export_data_use",
@@ -44,10 +42,8 @@ Answers `unchanged`, with the months kept.",
 line per dataset and who could use it, in the report's fields: month, dataset, underlying source, \
 meter, kind, who, name, classification, activated, deactivated, quantity and timeliness. The \
 deployment admin files it with the vendor; the deployment never sends it. Answers `unchanged`.",
-        reads: true,
         open_world: false,
         input_schema: export_schema,
-        area: Area::DataUse,
     },
     Spec {
         name: "answer_professional_test",
@@ -63,10 +59,8 @@ adviser, for example); and does not use it in a trade or business or to manage a
 money. Anyone else is a professional, and unanswered counts as professional. An agent answers \
 only what its person says. A deployment admin may name another person's `subject` to change \
 their status. Each answer is its own record. Answers the record.",
-        reads: false,
         open_world: false,
         input_schema: answer_schema,
-        area: Area::ProfessionalTest,
     },
 ];
 

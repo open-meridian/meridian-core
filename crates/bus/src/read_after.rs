@@ -114,7 +114,7 @@ const LOOK_MOST: Duration = Duration::from_millis(100);
 /// to the caller. At the default 5 s bound and 5 s call timeout a read waits
 /// at most 4 s, so its caller hears the answer or the refusal, never
 /// DEADLINE_EXCEEDED.
-pub const MARGIN: Duration = Duration::from_secs(1);
+pub use crate::constants::MARGIN;
 
 thread_local! {
     /// When the call being answered on this thread stops being waited for:

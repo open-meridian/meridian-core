@@ -48,17 +48,7 @@ fn gap_id_of(about: &str) -> Option<&str> {
 /// so every dashboard copy and every restart files the same notice, which
 /// the store keeps once (ha runs two copies, each its own judge).
 pub fn notice_id(gap: &DatasetGap, subject: &str) -> String {
-    use sha2::Digest;
-    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let digest = sha2::Sha256::digest(format!("{}\0{subject}", gap.gap_id).as_bytes());
-    let mut rest = [0u8; 16];
-    rest.copy_from_slice(&digest[..16]);
-    let ms = (gap.recorded_at_ns.max(0) / 1_000_000) as u128;
-    let value: u128 = (ms << 80) | (u128::from_be_bytes(rest) & ((1u128 << 80) - 1));
-    (0..26)
-        .rev()
-        .map(|i| CROCKFORD[((value >> (i * 5)) & 31) as usize] as char)
-        .collect()
+    crate::latency::notices::keyed_id(gap.recorded_at_ns, &gap.gap_id, subject)
 }
 
 /// A time as a person reads it, to the second, in UTC.
@@ -66,27 +56,49 @@ fn at(ns: i64) -> String {
     crate::custody::utc(ns)
 }
 
-/// The dashboard's words for a gap.
+/// The dashboard's words for a gap: true of a run the stream dropped at
+/// its bound and of a stream lost whole under its writer alike (the
+/// consensus of 2026-11-28; its review's finding 1) -- rows lost before the
+/// lake took them, which rows not known, possibly none. A gap that names
+/// no dataset says its window, by the stream's time, as a dataset's says
+/// its valid range.
 pub fn about(gap: &DatasetGap) -> String {
-    let cause = match GapCause::try_from(gap.cause).unwrap_or(GapCause::Unspecified) {
-        GapCause::WriteAheadBound => "the lake's writer was away past its write-ahead bound",
-        GapCause::Unspecified => "its cause was not said",
-    };
+    let cause = GapCause::try_from(gap.cause).unwrap_or(GapCause::Unspecified);
     if gap.dataset.is_empty() {
-        format!(
-            "{} in the lake's write-ahead stream: rows the stream dropped before the lake took them, \
-             dataset not yet known; each dataset is named as it writes next ({cause})",
-            gap.gap_id
-        )
+        match cause {
+            GapCause::WriteAheadBound => format!(
+                "{}: rows held in the lake's write-ahead stream from {} to {} (stream time) \
+                 were lost before the lake recorded them. Which datasets is not yet known, \
+                 possibly none; each is named when it next writes.",
+                gap.gap_id,
+                at(gap.valid_from_ns),
+                at(gap.valid_until_ns)
+            ),
+            GapCause::Unspecified => format!(
+                "{} in the lake's write-ahead stream, from {} to {} by the stream's time, \
+                 dataset not yet known: a dataset whose next write follows it is named then \
+                 (its cause was not said)",
+                gap.gap_id,
+                at(gap.valid_from_ns),
+                at(gap.valid_until_ns)
+            ),
+        }
     } else {
         let state = match GapState::try_from(gap.state).unwrap_or(GapState::Unspecified) {
             GapState::Refetching => "asked again of its source",
             GapState::Recovered => "recovered",
-            GapState::Unrecovered => "unrecovered: its source cannot be asked again",
+            GapState::Unrecovered => "unrecovered: its source is not asked again",
             GapState::Unspecified => "its state not said",
         };
+        let said = match cause {
+            GapCause::WriteAheadBound => {
+                ". Rows held in the lake's write-ahead stream were lost \
+                 before the lake recorded them; which rows is not known, possibly none."
+            }
+            GapCause::Unspecified => " (its cause was not said)",
+        };
         format!(
-            "{} in {}, valid from {} to {}: {state} ({cause})",
+            "{} in {}, valid from {} to {}: {state}{said}",
             gap.gap_id,
             gap.dataset,
             at(gap.valid_from_ns),
@@ -99,16 +111,8 @@ pub fn about(gap: &DatasetGap) -> String {
 /// has signed in, and each login a user group names -- so an admin who has
 /// not signed in since finds it in their inbox.
 pub fn told(records: &AccessRecords) -> BTreeSet<String> {
-    records
-        .people
-        .iter()
-        .map(|person| person.subject.clone())
-        .chain(
-            records
-                .user_groups
-                .iter()
-                .flat_map(|group| group.logins.iter().cloned()),
-        )
+    crate::prepared::subjects_named(records)
+        .into_iter()
         .filter(|subject| crate::prepared::access_of(records, subject).deployment_admin)
         .collect()
 }
@@ -237,6 +241,45 @@ mod tests {
         }
     }
 
+    /// The review of the lost stream's gap, finding 1: a gap that names no
+    /// dataset says its window, both times, and its words are true of a
+    /// stream lost whole too -- which rows not known, possibly none --
+    /// never that a writer was away past a bound.
+    #[test]
+    fn a_gap_naming_no_dataset_says_its_window_and_that_its_rows_are_not_known() {
+        let mut lost = gap("GAP-01L", "", 5, GapState::Unrecovered);
+        lost.valid_from_ns = 1_795_834_034_000_000_000;
+        lost.valid_until_ns = 1_795_834_099_000_000_000;
+        let words = about(&lost);
+        for said in [
+            at(lost.valid_from_ns),
+            at(lost.valid_until_ns),
+            "possibly none".to_string(),
+            "Which datasets is not yet known".to_string(),
+            "GAP-01L: rows held in the lake's write-ahead stream from".to_string(),
+        ] {
+            assert!(words.contains(&said), "{said}: {words}");
+        }
+        assert_ne!(at(lost.valid_from_ns), at(lost.valid_until_ns));
+        assert!(!words.contains("away past"), "{words}");
+        // A dataset's own, of a lost stream: the same cause's words.
+        let mut named = lost.clone();
+        named.dataset = "drive-data:drive".into();
+        let words = about(&named);
+        assert!(
+            words.contains("possibly none") && !words.contains("away past"),
+            "{words}"
+        );
+        assert!(
+            words.ends_with(
+                "unrecovered: its source is not asked again. Rows held in the lake's \
+                 write-ahead stream were lost before the lake recorded them; which rows \
+                 is not known, possibly none."
+            ),
+            "{words}"
+        );
+    }
+
     /// Once per gap, oldest first: the unattributed one, then the dataset's;
     /// its recovery files nothing; read back from the notices' words.
     #[test]
@@ -246,7 +289,7 @@ mod tests {
         let new = unfiled(&first, &mut filed);
         assert_eq!(new.len(), 1);
         assert!(
-            about(&new[0]).contains("dataset not yet known"),
+            about(&new[0]).contains("Which datasets is not yet known"),
             "{}",
             about(&new[0])
         );

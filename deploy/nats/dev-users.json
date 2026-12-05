@@ -1,5 +1,5 @@
 {
-  "_note": "Identities that exist only where this repository's tests run. Never in a deployment: the generated permissions.conf is what a chart ships, and this file is merged in only by `make test-broker` and `make up`, into a config that is not committed. The harness is broad because it publishes on scratch topics no component owns, and NATS wildcards match whole tokens, so a prefix like `platform.test-*` is a literal name rather than a pattern. Nothing is weakened by it: every refusal test uses a component's or a plugin's own credential, which is where the enforcement being proved lives.",
+  "_note": "Identities that exist only where this repository's tests run. Never in a deployment: the generated permissions.conf is what a chart ships, and this file is merged in only by `make test-broker` and `make up`, into a config that is not committed. The harness is broad because it publishes on scratch topics no component owns, and NATS wildcards match whole tokens, so a prefix like `platform.test-*` is a literal name rather than a pattern. Nothing is weakened by it: every refusal test uses a component's or a plugin's own credential, which is where the enforcement being proved lives. A user with `launched_password` is admitted by its bcrypt hash, as a launched plugin is, which proves the broker takes a hash at that cost.",
   "users": [
     {
       "user": "tests",
@@ -9,6 +9,16 @@
       ],
       "subscribe": [
         ">"
+      ]
+    },
+    {
+      "user": "launched-hashed",
+      "launched_password": "launched-hashed-dev-only",
+      "publish": [
+        "platform.test-launched-hashed.said"
+      ],
+      "subscribe": [
+        "platform.test-launched-hashed.said"
       ]
     }
   ]

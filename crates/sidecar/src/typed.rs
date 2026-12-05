@@ -216,9 +216,10 @@ const CONNECTIVITY: &str = "connectivity";
 const EXTERNAL_ACCOUNTS: &str = "meridian.v1.ExternalAccountsEvent";
 
 /// Whether claims are a service account's (W4.9, contract v21): set only by
-/// the dashboard, for a call it admitted through the act's door (W4.15).
+/// the dashboard, for a call it admitted through the act's door (W4.15); by
+/// the one rule ([`meridian_domain::is_service_account`]).
 pub(crate) fn is_service_account(claims: &CallerClaims) -> bool {
-    claims.subject_kind == SubjectKind::ServiceAccount as i32
+    meridian_domain::is_service_account(&claims.subject, claims.subject_kind, &claims.owner_subject)
 }
 
 /// What the sidecar stamps on what it sends with `claims` (W4.9): the
@@ -1625,8 +1626,10 @@ pub(crate) fn refused(failed: BusError) -> Status {
             .and_then(|(reason, words)| Some((RefusalReason::try_from(reason).ok()?, words)))
         {
             // A component's budget full (contract v30; W4.4): refused for
-            // load, with its retry-after, nothing recorded.
-            Some((reason @ (RefusalReason::Overloaded | RefusalReason::RateLimited), words)) => {
+            // load, with its retry-after, nothing recorded -- each reason
+            // whose every refusal carries its own, as the contract's
+            // refusals table says ([`crate::refusals::retry_after_per_refusal`]).
+            Some((reason, words)) if crate::refusals::retry_after_per_refusal(reason) => {
                 refused_for_load(
                     reason,
                     meridian_bus::refusal_retry_after(&detail).unwrap_or(1),
@@ -1646,22 +1649,20 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     Vec::new(),
                 )
             }
-            // A store that could not check the command, nothing recorded:
-            // to be tried again, so the status a caller retries (contract
-            // v10). Every other refusal of a component's is `aborted`.
+            // Every other refusal of a component's: the status the
+            // contract's refusals table gives its reason (`refusals.json`,
+            // generated into [`crate::refusals`]), or `aborted` for the
+            // unspecified reason, which a refusal with a reason never
+            // carries.
             Some((reason, words)) => refused_naming(
-                match reason {
-                    RefusalReason::ReferenceUnavailable => Code::Unavailable,
-                    // An account not granted the instance, for a link or an
-                    // `ems`'s mapping: the admin asks a deployment admin to
-                    // grant it (W6.4, W6.30, W11.22).
-                    RefusalReason::AccountNotLinkable => Code::FailedPrecondition,
-                    _ => Code::Aborted,
-                },
+                crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
                 words.to_string(),
                 reason,
                 meridian_bus::refusal_fields(&detail),
             ),
+            // No reason code -- reason 0 is read as none
+            // (`meridian_bus::read_refusal`) -- is `aborted`, as the
+            // contract's UNSPECIFIED row lists it.
             None => Status::aborted(detail),
         },
         BusError::NotPublishable(topic) => {

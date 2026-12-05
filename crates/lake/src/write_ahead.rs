@@ -24,6 +24,7 @@
 //! stream and nothing here runs.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ use prost::Message as _;
 
 use crate::service::Lake;
 use crate::store::{Dropped, StoreError, WriteAheadBatch, WriteAheadPosition};
+
+pub mod guard;
 
 /// The database connections the writer adds to the lake's pool in `ha`:
 /// its batch's transaction and its position's read (ruled 2026-11-08: the
@@ -178,6 +181,35 @@ pub fn group_key(stream: &str, group: u32) -> String {
         0 => stream.to_string(),
         group => format!("{stream}.group-{group}"),
     }
+}
+
+/// The lowest place any writer group takes the stream kept as `base` from
+/// next, this group's being `mine` (the review of 4c, fix B item 2): what
+/// the stream's age bound is held to, since a write is dropped unrecorded
+/// where any group whose rows it carries has not passed it. Each group's
+/// position as its database keeps it -- a group with none takes the stream
+/// from its first -- and any place kept under a group's key beside a
+/// move's pointer in another's: where a switch between databases takes its
+/// target back to, at its open. One group, `mine`. Read through
+/// [`Lake::group_position`], as an answer spanning groups reads them.
+pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreError> {
+    let groups = lake.groups();
+    let mut lowest = mine;
+    for group in 0..groups.count() {
+        let key = group_key(base, group);
+        for kept_by in 0..groups.count() {
+            if (group, kept_by) == (groups.mine(), groups.mine()) {
+                continue;
+            }
+            let place = match lake.group_position(&key, kept_by)? {
+                Some(at) => at.sequence + 1,
+                None if kept_by == group => 1,
+                None => continue,
+            };
+            lowest = lowest.min(place);
+        }
+    }
+    Ok(lowest)
 }
 
 /// An answer this group gives once other groups have committed their own
@@ -674,6 +706,31 @@ pub fn stream_config(bounds: &Bounds) -> stream::Config {
     }
 }
 
+/// Where a write taken from the stream is answered: the inbox its write
+/// named, where that is an inbox of the credential that wrote it -- the
+/// instance its subject names, which alone may publish there (v31a, item 2;
+/// the access audit's point 10). Any other reply-to is refused: the write is
+/// recorded and answered to nobody, and said so, so no plugin has the lake
+/// publish into another's inbox as the runtime.
+pub(crate) fn answered_to(subject: &str, reply_to: Option<String>) -> Option<String> {
+    let to = reply_to.filter(|to| !to.is_empty())?;
+    let sender = meridian_bus::write_ahead::dataset_of_subject(subject).and_then(|dataset| {
+        dataset
+            .split_once(':')
+            .map(|(instance, _)| instance.to_string())
+    });
+    if sender.is_some() && meridian_bus::inbox::owner(&to) == sender.as_deref() {
+        return Some(to);
+    }
+    tracing::warn!(
+        subject,
+        reply_to = to,
+        "a write-ahead write named a reply-to outside its sender's inboxes: refused, its rows \
+         recorded and answered to nobody"
+    );
+    None
+}
+
 /// A write as the stream sent it, or why it could not be read.
 fn taken(message: &jetstream::Message) -> Result<Taken, String> {
     let info = message.info().map_err(|failed| failed.to_string())?;
@@ -688,7 +745,7 @@ fn taken(message: &jetstream::Message) -> Result<Taken, String> {
         sequence: info.stream_sequence,
         at_ns: info.published.unix_timestamp_nanos() as i64,
         topic: header(TOPIC_HEADER).unwrap_or_default(),
-        reply_to: header(REPLY_HEADER).filter(|to| !to.is_empty()),
+        reply_to: answered_to(&message.subject, header(REPLY_HEADER)),
         after: header(AFTER_HEADER).and_then(|said| said.parse().ok()),
         envelope: Envelope::decode(message.payload.clone()).unwrap_or_default(),
         dataset: meridian_bus::write_ahead::dataset_of_subject(&message.subject)
@@ -706,6 +763,60 @@ impl Writer {
     /// The stream's key every group's position is kept by ([`stream_key`]).
     pub fn stream_name(&self) -> &str {
         &self.base
+    }
+
+    /// The stream this writer follows is gone from the broker, or made
+    /// again under its name: the writes it held past the writer's place
+    /// are lost, and nobody can say which, or whether there were any. It
+    /// is marked with the existing gap record (W10.14), in one commit
+    /// under the writer's place, which stays where it is: a gap for each
+    /// dataset the lake keeps as written through this stream under this
+    /// place's key (the safe reading: any of them may have had a write in
+    /// it), or, where it keeps none, the one gap that names no dataset.
+    /// None is named later -- the stream that takes its place numbers its
+    /// writes anew, so no write's chain reaches into this one (item 191
+    /// holds for the numbering; what this stream held is unknown, and
+    /// marked).
+    ///
+    /// The window is by time: from the stream's time of the last write the
+    /// lake recorded from it -- from when the stream was made, where it
+    /// recorded none -- to the lake's time now. Two clocks: the start is
+    /// the broker's, the end the lake's (the review's finding 9). A write
+    /// the stream held is inside the window only where the lake's clock,
+    /// when the loss is marked, is past the broker's when it took the
+    /// write. On the gone path the broker has by then said so for
+    /// [`GONE_AFTER`], so the two may differ by that much; where the stream
+    /// was made again, `made_again_ns` is the new stream's making on the
+    /// broker's own clock, which every write of the old one precedes, and
+    /// the window never ends before it. It never ends before it starts:
+    /// a lake's clock behind the broker's leaves a window of the start
+    /// alone, not one moved back before it.
+    ///
+    /// A writer that had no place in the stream commits none with the
+    /// mark (the review's finding 7): a place before the stream's first
+    /// write would stop group 0 counting the stream's own sequences from
+    /// 1 if the stream were then found still there (item 203).
+    ///
+    /// No run of sequences is kept for it: it names none.
+    ///
+    /// INTERIM(v32): v32 takes the stream off the write path.
+    pub fn lost(
+        &mut self,
+        made_again_ns: Option<i64>,
+    ) -> Result<Vec<meridian_domain::v1::DatasetGap>, StoreError> {
+        let after_at_ns = self.placed().map_or(self.identity, |at| at.at_ns);
+        let until_at_ns = self
+            .lake
+            .now_ns()
+            .max(made_again_ns.unwrap_or(0))
+            .max(after_at_ns);
+        self.lake.record_lost(
+            &self.stream,
+            self.position,
+            after_at_ns,
+            until_at_ns,
+            &self.valid,
+        )
     }
 
     /// The identity of the stream the writer was started in.
@@ -1002,21 +1113,35 @@ pub struct Bounds {
 /// minutes), and the bound a write is held within at a low rate.
 pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
-/// `lake.writeAhead.maxBytes` where the chart says nothing: 256 MB, about
-/// 2.2 million rows at the 117 bytes a row a 100-row batch takes in the
-/// stream (measured), so ten minutes at 3,600 rows a second and 3 minutes
-/// at the lake's 12,000 -- past the zone's two -- before a plugin is
-/// refused for load. The bound a write is held within at a high rate.
+/// `lake.writeAhead.maxBytes` where the chart says nothing: 256 MB. The
+/// stream keeps a write the lake has recorded until [`MAX_AGE`] as it does
+/// one it has not, so the two bounds together are the most the lake takes
+/// in `ha`, sustained: `maxBytes / maxAge`, 447 KB/s at these defaults
+/// (268,435,456 bytes every 600 s). Stated in bytes: the rows that is
+/// depends on a batch's shape. Above that rate the stream stands at its
+/// byte bound and a plugin is refused for load until writes it holds age
+/// out ([`guard::RATE_LIMITED`]).
+/// INTERIM(v32): the ha write rate is bounded by maxBytes / maxAge, 447 KB/s at the defaults, until v32.2 takes the stream off the lake's write path.
 pub const MAX_BYTES: i64 = 256 << 20;
+
+/// The least the stream's byte bound holds: this many of the broker's
+/// largest message (`broker.limits.maxPayload`). The chart refuses less
+/// too (`meridian-runtime.writeAheadMiB`).
+pub const LEAST_WRITES: u64 = 16;
 
 impl Bounds {
     /// The chart's bounds, `lake.writeAhead.maxAge` as `30s`, `10m` or `1h`
     /// and `lake.writeAhead.maxBytes` as `256MB` or `1GB`, each above 0;
-    /// this module's where it says nothing. Refused naming the value.
+    /// this module's where it says nothing. Refused naming the value. A
+    /// byte bound under [`LEAST_WRITES`] of the broker's largest message
+    /// (`max_payload` bytes, as the broker says it) is refused too: a
+    /// stream with less room than one write is at its bound for that
+    /// write, and one of a few writes is full at once.
     pub fn from_said(
         max_age: Option<&str>,
         max_bytes: Option<&str>,
         replicas: usize,
+        max_payload: u64,
     ) -> Result<Bounds, String> {
         let max_age = match max_age.map(str::trim).filter(|said| !said.is_empty()) {
             None => MAX_AGE,
@@ -1036,6 +1161,14 @@ impl Bounds {
                 )
             })?,
         };
+        let least = LEAST_WRITES.saturating_mul(max_payload);
+        if u64::try_from(max_bytes).unwrap_or(0) < least {
+            return Err(format!(
+                "lake.writeAhead.maxBytes is {max_bytes} bytes; at least {least}, {LEAST_WRITES} \
+                 times the broker's largest message (broker.limits.maxPayload, {max_payload} \
+                 bytes)"
+            ));
+        }
         Ok(Bounds {
             max_age,
             max_bytes,
@@ -1166,6 +1299,97 @@ pub async fn taken_past_a_switch(
     }
 }
 
+/// How long the broker must have said, at every look, that it holds no
+/// write-ahead stream before a writer that was following one makes it
+/// again: longer than the broker's own cleanup of a stream its servers
+/// still hold the files of (30 s after a server starts, NATS 2.10).
+///
+/// A margin, not a guarantee (the review's finding 4): it is counted from
+/// the broker's first "stream not found", which its metadata leader can
+/// say once two servers are up. A third server that starts more than
+/// about 30 s after that still holds the old stream's files when the
+/// lake makes the stream. What NATS 2.10.29 then does is not shown: the
+/// three-server test that restarts them with such a stagger is not built
+/// yet. Counting from when every peer of the metadata group is current
+/// is not built either: no JetStream request the lake already makes says
+/// it while the broker holds no stream. Whatever the broker does there,
+/// the gap is marked first, and a write taken again is recorded once, by
+/// its row key.
+///
+/// INTERIM(v32): v32 takes the stream off the write path, and the lake no
+/// longer makes it again (the consensus of 2026-11-28, run 46090125342).
+pub const GONE_AFTER: Duration = Duration::from_secs(60);
+
+/// For how long the broker has said, at every look, that it holds no
+/// write-ahead stream (its definite "stream not found", 10059). Anything
+/// else -- a timeout, no servers, the stream itself -- ends it: only the
+/// broker's own word that the stream is gone counts, and only while it
+/// stands.
+///
+/// INTERIM(v32): gone with the stream on the write path.
+#[derive(Debug, Default)]
+pub struct Gone {
+    since: Option<tokio::time::Instant>,
+}
+
+impl Gone {
+    /// A look the broker answered "stream not found" at `now`: whether it
+    /// has now said so for `after`.
+    pub fn not_found(&mut self, now: tokio::time::Instant, after: Duration) -> bool {
+        now.duration_since(*self.since.get_or_insert(now)) >= after
+    }
+
+    /// A look answered any other way.
+    pub fn other(&mut self) {
+        self.since = None;
+    }
+}
+
+/// The gap marked for a write-ahead stream the broker no longer holds, or
+/// holds made again under its name (`made_again_ns`, the new one's making),
+/// while this writer followed it ([`Writer::lost`]): tried until the store
+/// keeps it, since the stream is never made again, or taken as another,
+/// with nothing marked. A fenced writer's is not tried again: it is no
+/// longer the lake's writer, and says so (the review's finding 6).
+///
+/// INTERIM(v32): gone with the stream on the write path.
+pub(crate) async fn lost_marked(
+    writer: &mut Writer,
+    made_again_ns: Option<i64>,
+) -> Result<(), String> {
+    loop {
+        match tokio::task::block_in_place(|| writer.lost(made_again_ns)) {
+            Ok(gaps) => {
+                for gap in &gaps {
+                    tracing::warn!(
+                        stream = STREAM,
+                        identity = writer.identity(),
+                        gap_id = gap.gap_id,
+                        dataset = gap.dataset,
+                        valid_from_ns = gap.valid_from_ns,
+                        valid_until_ns = gap.valid_until_ns,
+                        "the lake's write-ahead stream is gone from the broker: a write it held \
+                         that the lake had not recorded is lost; a gap recorded over the time \
+                         since the lake's place in it, its writes unknown, possibly none"
+                    );
+                }
+                return Ok(());
+            }
+            Err(StoreError::Fenced(fenced)) => {
+                return Err(format!("the lake's writer was fenced: {fenced}"));
+            }
+            Err(failed) => {
+                tracing::warn!(%failed, "the gap for the lost write-ahead stream could not be recorded yet");
+                tokio::time::sleep(AGAIN_AFTER).await;
+                // A place a move's switch took back is read again.
+                if let Err(failed) = tokio::task::block_in_place(|| writer.reread()) {
+                    tracing::warn!(%failed, "the write-ahead position could not be read yet");
+                }
+            }
+        }
+    }
+}
+
 /// The writer started in the stream whose identity is `identity`, its
 /// place read again until the store answers; said where the lake has none
 /// in it (item 191, ruled 2026-11-19): a stream made again under its name,
@@ -1200,25 +1424,66 @@ pub async fn write_forever(
     lake: Arc<Lake>,
     client: async_nats::Client,
     bounds: Bounds,
-    waiting: impl Fn(Option<String>),
+    waiting: impl Fn(Option<String>) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let waiting = Arc::new(waiting);
+    let mut first = true;
+    loop {
+        let waiting = Arc::clone(&waiting);
+        written_until_gone(
+            Arc::clone(&lake),
+            client.clone(),
+            bounds,
+            std::mem::take(&mut first),
+            move |said| waiting(said),
+        )
+        .await?;
+    }
+}
+
+/// The writer from its start until the stream it followed is gone from the
+/// broker and its gap is marked.
+///
+/// A writer following the stream that the broker then says, definitely
+/// and for the whole of [`GONE_AFTER`], it no longer holds -- its servers'
+/// JetStream state lost, the stream cleaned up as orphaned (run
+/// 46090125342) -- marks a gap ([`Writer::lost`]) and only then starts
+/// again as a writer does: the stream made, taken as another. Never the
+/// second without the first, which would turn a writer loudly stopped into
+/// writes silently lost. This is not a stream made again while it holds
+/// unrecorded writes (v31a item 5): the broker holds no such stream any
+/// more. A writer that was not running when the stream went still starts
+/// in the next one with nothing marked: it cannot tell that from `ha`
+/// left and taken again (item 191; a known gap until v32).
+///
+/// INTERIM(v32): v32 takes the stream off the write path.
+async fn written_until_gone(
+    lake: Arc<Lake>,
+    client: async_nats::Client,
+    bounds: Bounds,
+    first: bool,
+    waiting: impl Fn(Option<String>) + Send + Sync + 'static,
 ) -> Result<(), String> {
     let context = jetstream::new(client.clone());
     let config = stream_config(&bounds);
-    // Made, or brought to the bounds this release sets: never with fewer
-    // replicas than set, to get past a broker not yet ready (step 3d). Until
-    // then the lake takes no write, and says why in its report.
+    // Made where the broker says there is none: never with fewer replicas
+    // than set, to get past a broker not yet ready (step 3d), and never
+    // over one it could not say of (v31a item 5): a stream made again is
+    // another stream, and the writes the one before held would be passed
+    // by. Brought to this release's bounds once the writer knows its place
+    // (below). Until then the lake takes no write, and says why in its
+    // report.
     loop {
         let made = match context.get_stream(STREAM).await {
-            Ok(_) => context
-                .update_stream(config.clone())
-                .await
-                .map(|_| ())
-                .map_err(|f| f.to_string()),
-            Err(_) => context
+            Ok(_) => Ok(()),
+            Err(failed) if not_found(&failed) => context
                 .create_stream(config.clone())
                 .await
                 .map(|_| ())
                 .map_err(|f| f.to_string()),
+            Err(failed) => Err(format!(
+                "the broker did not say whether it holds it ({failed})"
+            )),
         };
         match made {
             Ok(()) => {
@@ -1248,10 +1513,26 @@ pub async fn write_forever(
         }
     };
     let mut writer = started(&lake, identity).await;
+    // The room a write needs: the broker's largest message, as it says it.
+    let largest_write = u64::try_from(client.server_info().max_payload).unwrap_or(u64::MAX);
+    let kept = bring_to_bounds(&lake, &context, &config, &bounds, largest_write, &writer).await;
+    let place = Arc::new(AtomicU64::new(writer.next()));
+    let guarding = tokio::spawn(guard_forever(
+        context.clone(),
+        largest_write,
+        Arc::clone(&lake),
+        Arc::clone(&place),
+        writer.stream_name().to_string(),
+        kept,
+        waiting,
+    ));
+    let _guarding = AbortOnDrop(guarding);
     // The gaps the last writer was asking for again, asked again by this
-    // one (W10.14): their wants were in its memory.
+    // one (W10.14): their wants were in its memory. At the process's first start alone
+    // (`first`), not at each start in a stream made again, where the wants
+    // it asked are still in its memory (the review's finding 5).
     // Group 0's, which holds the lake's wants (step 3d).
-    let resumed = if lake.groups().holds_control() {
+    let resumed = if first && lake.groups().holds_control() {
         tokio::task::block_in_place(|| lake.resume_gaps())
     } else {
         Ok(0)
@@ -1267,10 +1548,32 @@ pub async fn write_forever(
         max_bytes = bounds.max_bytes,
         "the lake takes its writes from the write-ahead stream"
     );
+    let mut gone = Gone::default();
     loop {
         let mut stream = match context.get_stream(STREAM).await {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                gone.other();
+                stream
+            }
+            // The broker's own word that it holds no such stream, standing
+            // for the bound: the gap marked, then the start again.
+            Err(failed)
+                if not_found(&failed)
+                    && gone.not_found(tokio::time::Instant::now(), GONE_AFTER) =>
+            {
+                tracing::warn!(
+                    %failed,
+                    stood_s = GONE_AFTER.as_secs(),
+                    "the broker holds no write-ahead stream and has said so for the bound: \
+                     its gap is marked, and the stream is made again"
+                );
+                lost_marked(&mut writer, None).await?;
+                return Ok(());
+            }
             Err(failed) => {
+                if !not_found(&failed) {
+                    gone.other();
+                }
                 tracing::warn!(%failed, "the write-ahead stream could not be read");
                 tokio::time::sleep(AGAIN_AFTER).await;
                 continue;
@@ -1290,8 +1593,16 @@ pub async fn write_forever(
                     "the write-ahead stream was made again under its name: the lake takes it \
                      as another stream"
                 );
-                writer = started(&lake, identity).await;
-                continue;
+                // The stream this writer held a place in is gone, whoever
+                // made this one: what it held past the place is unknown,
+                // and marked before the other is taken (the consensus of
+                // 2026-11-28).
+                // INTERIM(v32): gone with the stream on the write path.
+                // Then the start again, as on the gone path: the guard and
+                // this release's bounds are the new stream's (the review's
+                // finding 8).
+                lost_marked(&mut writer, Some(identity)).await?;
+                return Ok(());
             }
             Ok((messages, _, identity)) => {
                 lake.with_stream(identity);
@@ -1306,6 +1617,7 @@ pub async fn write_forever(
         let mut stall = Stall::new(STALL_AFTER);
         loop {
             let next = writer.next();
+            place.store(next, Ordering::Relaxed);
             let batch = match read(&mut messages, &mut stall, next, &mut stream, &writer).await {
                 Read::Batch(batch) => batch,
                 Read::TakenBack => {
@@ -1391,6 +1703,320 @@ pub async fn write_forever(
                     break;
                 }
             }
+        }
+    }
+}
+
+/// Whether the broker said it holds no stream of that name: only then is
+/// one made (v31a item 5).
+fn not_found(failed: &jetstream::context::GetStreamError) -> bool {
+    matches!(
+        failed.kind(),
+        jetstream::context::GetStreamErrorKind::JetStream(said)
+            if said.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND
+    )
+}
+
+/// The stream as it stands from the lake's place `next`
+/// ([`guard::Standing::from_place`]): where its oldest write is one the
+/// lake recorded and it holds writes the lake has not, the write at the
+/// place is read from it for its time -- the oldest write the lake has not
+/// recorded, whose age the age bound is held to.
+async fn from_place(
+    stream: &stream::Stream,
+    standing: guard::Standing,
+    next: u64,
+) -> Result<guard::Standing, String> {
+    if !standing.oldest_is_recorded(next) {
+        return Ok(standing);
+    }
+    let at = stream
+        .direct_get(next)
+        .await
+        .map_err(|failed| failed.to_string())?;
+    let at_ns = i64::try_from(at.time.unix_timestamp_nanos()).unwrap_or(0);
+    Ok(standing.from_place(next, at_ns))
+}
+
+/// The stream brought to this release's bounds where they differ from its
+/// own, unless that would drop a write past the writer's place
+/// ([`guard::bounds_drop`], v31a item 5), or the broker refuses them: then
+/// it is kept as it is, and the refusal said naming it -- here, and in the
+/// member's report (the words returned) -- until the writer starts again.
+/// A byte bound the stream would have no room for a write under is not
+/// applied either ([`guard::bytes_kept`]): the stream keeps its own byte bound, said the
+/// same way, and the next writer's start applies it once it fits.
+async fn bring_to_bounds(
+    lake: &Arc<Lake>,
+    context: &jetstream::Context,
+    config: &stream::Config,
+    bounds: &Bounds,
+    largest_write: u64,
+    writer: &Writer,
+) -> Option<String> {
+    let Ok(mut stream) = context.get_stream(STREAM).await else {
+        tracing::warn!("the write-ahead stream could not be read to bring it to its bounds");
+        return None;
+    };
+    let info = match stream.info().await {
+        Ok(info) => info.clone(),
+        Err(failed) => {
+            tracing::warn!(%failed, "the write-ahead stream could not be read to bring it to its bounds");
+            return None;
+        }
+    };
+    let held = &info.config;
+    let same = |config: &stream::Config| {
+        (held.max_age, held.max_bytes, held.num_replicas)
+            == (config.max_age, config.max_bytes, config.num_replicas)
+    };
+    if same(config) {
+        return None;
+    }
+    let standing = guard::Standing::of(&info.state);
+    // A byte bound under what the stream holds and the broker's largest
+    // write is not applied: the stream keeps its own, and the rest of the
+    // bounds are brought as ever.
+    let mut config = config.clone();
+    let bytes_kept = guard::bytes_kept(STREAM, &standing, held.max_bytes, bounds, largest_write);
+    if let Some(kept) = &bytes_kept {
+        tracing::warn!(stream = STREAM, "{kept}");
+        config.max_bytes = held.max_bytes;
+        if same(&config) {
+            return bytes_kept;
+        }
+    }
+    // The oldest write past the place is the one whose age a lower age
+    // bound is held to, where the stream's oldest is one the lake recorded:
+    // the lowest place among the writer groups, never this one's alone.
+    let lowest =
+        tokio::task::block_in_place(|| lowest_place(lake, writer.stream_name(), writer.next()));
+    let next = match lowest {
+        Ok(next) => next,
+        Err(failed) => {
+            tracing::warn!(
+                %failed,
+                "the write-ahead stream kept at its bounds: the writer groups' places could \
+                 not be read"
+            );
+            return bytes_kept;
+        }
+    };
+    let standing = match from_place(&stream, standing, next).await {
+        Ok(standing) => standing,
+        Err(failed) => {
+            tracing::warn!(
+                %failed,
+                next,
+                "the write-ahead stream kept at its bounds: its write at the lake's place \
+                 could not be read"
+            );
+            return bytes_kept;
+        }
+    };
+    if let Some(refused) = guard::bounds_drop(STREAM, &standing, next, bounds, lake.now_ns()) {
+        tracing::warn!(stream = STREAM, next, "{refused}");
+        return guard::said(Some(refused), bytes_kept.as_deref());
+    }
+    match context.update_stream(config.clone()).await {
+        Ok(_) => {
+            tracing::info!(
+                max_age_s = config.max_age.as_secs(),
+                max_bytes = config.max_bytes,
+                "the write-ahead stream brought to this release's bounds"
+            );
+            bytes_kept
+        }
+        Err(failed) => {
+            tracing::warn!(%failed, "the write-ahead stream kept at its bounds");
+            guard::said(
+                Some(format!(
+                    "the write-ahead stream {STREAM} is kept as it is, not brought to this \
+                     release's bounds: the broker refused them ({failed})"
+                )),
+                bytes_kept.as_deref(),
+            )
+        }
+    }
+}
+
+/// One look of the guard's at the stream, the lake's place `next`: how it
+/// stands, its own bounds, and whether the answer names a leader for it
+/// ([`guard::has_leader`]). Taken from the lake's place
+/// ([`from_place`]): once the stream has dropped or the lake recorded its
+/// oldest, the age held to its bound is the write's at the place. That
+/// write is not read from a stream with no leader: the look says nothing
+/// of the stream's bounds, and such a stream is unlikely to answer the
+/// read, which would hold the look for its request's timeout. The
+/// broker's words where it refused the look, or did not answer it.
+async fn look(
+    context: &jetstream::Context,
+    next: u64,
+) -> Result<(guard::Standing, stream::Config, bool), String> {
+    let mut stream = context
+        .get_stream(STREAM)
+        .await
+        .map_err(|failed| failed.to_string())?;
+    let (state, held, leader) = stream
+        .info()
+        .await
+        .map(|info| {
+            (
+                info.state.clone(),
+                info.config.clone(),
+                guard::has_leader(info.cluster.as_ref()),
+            )
+        })
+        .map_err(|failed| failed.to_string())?;
+    let standing = guard::Standing::of(&state);
+    if !leader {
+        return Ok((standing, held, leader));
+    }
+    // Its write at the place not read, it is judged by its bytes alone at
+    // this look.
+    let standing = match from_place(&stream, standing, next).await {
+        Ok(standing) => standing,
+        Err(failed) => {
+            tracing::debug!(%failed, next, "the write at the lake's place was not read");
+            standing
+        }
+    };
+    Ok((standing, held, leader))
+}
+
+/// A task ended when this is dropped: the guard ends with its writer.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The stream looked at every [`guard::LOOK_EVERY`] against the writer's
+/// place (v31a item 5): stuck full, or at its rate limit, its member says
+/// so, degraded, with its figures ([`guard::Full::looked`]); below its
+/// bounds, it says so no longer. The place is the lowest among
+/// the writer groups' ([`lowest_place`]). Judged at each look by the
+/// stream's own bounds, as its leader says them then, its age bound held
+/// to the oldest write the lake has not recorded ([`from_place`]) -- never
+/// the chart's,
+/// which the stream does not hold where it was kept as it was (`kept`, the
+/// refusal [`bring_to_bounds`] gave, which the member says for as long as
+/// this writer runs). A look the broker does not answer, or answers for a
+/// stream with no leader ([`guard::has_leader`]), changes nothing said of
+/// the stream's bounds. Every look for [`guard::REFUSED_AFTER`] refused,
+/// not answered or answered so, the member says that, its own state, until a
+/// look finds a write accepted again ([`guard::Refused`]; INTERIM(v32), the
+/// proposal of 2026-11-27, A1): after the stuck-full words where both are
+/// said.
+async fn guard_forever(
+    context: jetstream::Context,
+    largest_write: u64,
+    lake: Arc<Lake>,
+    place: Arc<AtomicU64>,
+    base: String,
+    kept: Option<String>,
+    waiting: impl Fn(Option<String>) + Send + Sync + 'static,
+) {
+    let mut full = guard::Full::new(guard::STUCK_AFTER, largest_write);
+    let mut refused = guard::Refused::new(guard::REFUSED_AFTER);
+    // What the member says of the stream: stuck full or at its rate limit,
+    // and refused.
+    let (mut stuck, mut refusal) = (None::<String>, None::<String>);
+    if kept.is_some() {
+        waiting(kept.clone());
+    }
+    loop {
+        tokio::time::sleep(guard::LOOK_EVERY).await;
+        // The lowest place among the writer groups: the age bound drops a
+        // write another group has not recorded as it does this one's.
+        let mine = place.load(Ordering::Relaxed);
+        let next = if lake.groups().several() {
+            let (lake, base) = (Arc::clone(&lake), base.clone());
+            let lowest =
+                tokio::task::spawn_blocking(move || lowest_place(&lake, &base, mine)).await;
+            match lowest {
+                Ok(Ok(next)) => next,
+                _ => {
+                    tracing::debug!("the writer groups' places were not read at this look");
+                    continue;
+                }
+            }
+        } else {
+            mine
+        };
+        let looked = look(&context, next);
+        let was = (stuck.is_some(), refusal.is_some());
+        // Which of its two states the stream was said in: stuck full, or
+        // at its rate limit.
+        let was_said = stuck
+            .as_deref()
+            .map(|words| words.starts_with(guard::STUCK_FULL));
+        // When the look was sent: a spell of refusals is dated from then,
+        // not from an unanswered look's return at its timeout.
+        let (sent, sent_ns) = (tokio::time::Instant::now(), lake.now_ns());
+        match looked.await {
+            Err(failed) => {
+                tracing::debug!(%failed, "the write-ahead stream's guard could not look at it");
+                refusal = refused.refused_look(sent, sent_ns, tokio::time::Instant::now(), &failed);
+                if let (Some(words), false) = (&refusal, was.1) {
+                    tracing::warn!(stream = STREAM, "{words}");
+                }
+            }
+            // Answered for a stream with no leader: as a look not answered.
+            Ok((standing, _, false)) => {
+                let returned = tokio::time::Instant::now();
+                refusal = refused.answered_look(sent, sent_ns, returned, standing.last, false);
+                if let (Some(words), false) = (&refusal, was.1) {
+                    tracing::warn!(stream = STREAM, "{words}");
+                }
+            }
+            Ok((standing, held, _)) => {
+                let returned = tokio::time::Instant::now();
+                refusal = refused.answered_look(sent, sent_ns, returned, standing.last, true);
+                if refusal.is_none() && was.1 {
+                    tracing::info!(
+                        stream = STREAM,
+                        last = standing.last,
+                        "the lake's write-ahead stream takes writes again: a write accepted"
+                    );
+                }
+                let bounds = Bounds {
+                    max_age: held.max_age,
+                    max_bytes: held.max_bytes,
+                    replicas: held.num_replicas,
+                };
+                stuck = full.looked(
+                    tokio::time::Instant::now(),
+                    &standing,
+                    next,
+                    &bounds,
+                    lake.now_ns(),
+                );
+                // Logged as it is first said, as it passes from one state
+                // to the other, and as it clears.
+                let says = stuck
+                    .as_deref()
+                    .map(|words| words.starts_with(guard::STUCK_FULL));
+                match (&stuck, says == was_said) {
+                    (Some(words), false) => tracing::warn!(stream = STREAM, "{words}"),
+                    (None, false) => tracing::info!(
+                        stream = STREAM,
+                        bytes = standing.bytes,
+                        past = standing.past(next),
+                        "the lake's write-ahead stream is below its bounds: no longer at one"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        // Said while either stands, and once more as the last clears.
+        if stuck.is_some() || refusal.is_some() || was.0 || was.1 {
+            waiting(guard::said(
+                guard::said(stuck.clone(), refusal.as_deref()),
+                kept.as_deref(),
+            ));
         }
     }
 }
@@ -2027,18 +2653,18 @@ mod tests {
 
     #[test]
     fn the_bounds_are_the_charts_or_these_and_a_bound_that_is_none_is_refused() {
-        let said = Bounds::from_said(Some("90s"), Some("64MB"), 3).unwrap();
+        let said = Bounds::from_said(Some("90s"), Some("64MB"), 3, 1 << 20).unwrap();
         assert_eq!(
             (said.max_age, said.max_bytes),
             (Duration::from_secs(90), 64 << 20)
         );
         assert_eq!(
-            Bounds::from_said(Some("2h"), Some("1GB"), 3)
+            Bounds::from_said(Some("2h"), Some("1GB"), 3, 1 << 20)
                 .unwrap()
                 .max_age,
             Duration::from_secs(7_200)
         );
-        let none = Bounds::from_said(None, Some(""), 3).unwrap();
+        let none = Bounds::from_said(None, Some(""), 3, 1 << 20).unwrap();
         assert_eq!((none.max_age, none.max_bytes), (MAX_AGE, MAX_BYTES));
         for (age, bytes, named) in [
             ("0s", "", "maxAge"),
@@ -2048,8 +2674,29 @@ mod tests {
             ("", "256Mi", "maxBytes"),
             ("", "lots", "maxBytes"),
         ] {
-            let refused = Bounds::from_said(Some(age), Some(bytes), 3).unwrap_err();
+            let refused = Bounds::from_said(Some(age), Some(bytes), 3, 1 << 20).unwrap_err();
             assert!(refused.contains(named), "{age} {bytes}: {refused}");
         }
+    }
+
+    /// The review of the stream guard, finding 5: a byte bound under 16 of
+    /// the broker's largest message is refused, naming both.
+    #[test]
+    fn a_byte_bound_under_sixteen_of_the_brokers_largest_message_is_refused() {
+        for small in ["512KB", "15MB", "16777215"] {
+            let refused = Bounds::from_said(None, Some(small), 3, 1 << 20).unwrap_err();
+            assert!(
+                refused.contains("lake.writeAhead.maxBytes")
+                    && refused.contains("broker.limits.maxPayload, 1048576 bytes"),
+                "{small}: {refused}"
+            );
+        }
+        let least = Bounds::from_said(None, Some("16MB"), 3, 1 << 20).unwrap();
+        assert_eq!(least.max_bytes, 16 << 20);
+        // The broker's largest message as the broker says it: 8 MiB takes
+        // 128 MiB, and this module's 256 MiB where the chart says nothing.
+        assert!(Bounds::from_said(None, Some("64MB"), 3, 8 << 20).is_err());
+        assert!(Bounds::from_said(None, None, 3, 8 << 20).is_ok());
+        assert!(Bounds::from_said(None, None, 3, 32 << 20).is_err());
     }
 }

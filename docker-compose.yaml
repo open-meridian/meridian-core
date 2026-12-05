@@ -49,7 +49,7 @@ services:
     # Its monitoring endpoint (-m) for the tests' own reads of why a client
     # was closed (a slow consumer, section 10a); on this network alone.
     command: ["-c", "/etc/nats/dev.conf", "-DV", "-m", "8222"]
-    environment:
+    environment: &broker-dev-passwords
       # Development passwords, and obviously so. A deployment's come from a
       # secret, one per identity, mounted into that container alone.
       MERIDIAN_NATS_RUNTIME: runtime-dev-only
@@ -61,7 +61,11 @@ services:
       MERIDIAN_NATS_OPERATIONS_TEST_1: operations-test-1-dev-only
       MERIDIAN_NATS_OPERATIONS_TEST_2: operations-test-2-dev-only
       MERIDIAN_NATS_REPORTING_TEST_1: reporting-test-1-dev-only
+      MERIDIAN_NATS_DATA_TEST_1: data-test-1-dev-only
       MERIDIAN_NATS_DASHBOARD_1: dashboard-1-dev-only
+      MERIDIAN_NATS_LAUNCHER_1: launcher-1-dev-only
+      # The plugin `make test-broker`'s reload step adds, as a launch does.
+      MERIDIAN_NATS_LAUNCHED_TEST_1: launched-test-1-dev-only
       MERIDIAN_NATS_FIRST_RUN: first-run-dev-only
       MERIDIAN_NATS_TESTS: tests-dev-only
     volumes:
@@ -107,6 +111,41 @@ services:
     networks:
       meridian:
         aliases: [core-test-nats-c]
+
+  # Three JetStream servers on the generated permissions, dev.conf, as `ha`
+  # runs JetStream (broker.jetstream.replicas: 3): the analytics units'
+  # queue end to end under the analytics component's own
+  # credential (review C, X1; the review of #132, item 3). Started afresh
+  # by `make test-jetstream`, their streams kept in the container and gone
+  # with it; never part of a deployment.
+  jetstream-a: &test-jetstream-server
+    profiles: [tests]
+    image: nats:2.10.29-alpine
+    command: ["-c", "/etc/nats/dev.conf", "-js", "-sd", "/tmp/jetstream", "-n", "core-test-jetstream-a",
+              "-m", "8222", "--cluster_name", "core-test-jetstream", "--cluster", "nats://0.0.0.0:6222",
+              "--routes", "nats://core-test-jetstream-a:6222,nats://core-test-jetstream-b:6222,nats://core-test-jetstream-c:6222"]
+    environment: *broker-dev-passwords
+    volumes:
+      - ./deploy/nats:/etc/nats:ro
+    networks:
+      meridian:
+        aliases: [core-test-jetstream-a]
+  jetstream-b:
+    <<: *test-jetstream-server
+    command: ["-c", "/etc/nats/dev.conf", "-js", "-sd", "/tmp/jetstream", "-n", "core-test-jetstream-b",
+              "-m", "8222", "--cluster_name", "core-test-jetstream", "--cluster", "nats://0.0.0.0:6222",
+              "--routes", "nats://core-test-jetstream-a:6222,nats://core-test-jetstream-b:6222,nats://core-test-jetstream-c:6222"]
+    networks:
+      meridian:
+        aliases: [core-test-jetstream-b]
+  jetstream-c:
+    <<: *test-jetstream-server
+    command: ["-c", "/etc/nats/dev.conf", "-js", "-sd", "/tmp/jetstream", "-n", "core-test-jetstream-c",
+              "-m", "8222", "--cluster_name", "core-test-jetstream", "--cluster", "nats://0.0.0.0:6222",
+              "--routes", "nats://core-test-jetstream-a:6222,nats://core-test-jetstream-b:6222,nats://core-test-jetstream-c:6222"]
+    networks:
+      meridian:
+        aliases: [core-test-jetstream-c]
 
   # The street store. Its own process, its own database credential, and no key:
   # it does not talk to the platform, which is why it cannot.
@@ -548,6 +587,12 @@ services:
       # Two servers of the three-server test cluster: a member at the first,
       # its caller at the second (stage T's review, finding 5).
       MERIDIAN_TEST_BROKER_CLUSTER_URLS: nats://core-test-nats-a:4222,nats://core-test-nats-b:4222
+      # The three JetStream servers, under the analytics component's own
+      # credential (`make test-jetstream`).
+      MERIDIAN_TEST_JETSTREAM_CLUSTER_URL_ANALYTICS: nats://analytics:analytics-dev-only@core-test-jetstream-a:4222
+      # The same servers under the tests credential, for the lake's writer
+      # against a real write-ahead stream (`make test-jetstream`).
+      MERIDIAN_TEST_JETSTREAM_URL: nats://tests:tests-dev-only@core-test-jetstream-a:4222
       # The firm's directory, which the dashboard now binds to itself rather
       # than having an identity server broker for it (decisions/018).
       MERIDIAN_TEST_LDAP_URL: ldap://ldap:1389
@@ -557,6 +602,9 @@ services:
       MERIDIAN_TEST_BROKER_URL_RUNTIME: nats://runtime:runtime-dev-only@nats:4222
       # The instrument store's own (contract v20).
       MERIDIAN_TEST_BROKER_URL_INSTRUMENT: nats://instrument:instrument-dev-only@nats:4222
+      # The analytics component's own (contract v26): its own JetStream
+      # stream's calls, and none on the lake's (review C, X1).
+      MERIDIAN_TEST_BROKER_URL_ANALYTICS: nats://analytics:analytics-dev-only@nats:4222
       # A plugin's sidecar, with only what the custody role may do. The tests
       # that matter most use this one and expect to be refused.
       MERIDIAN_TEST_BROKER_URL_CUSTODY: nats://custody-test-1:custody-test-1-dev-only@nats:4222
@@ -566,6 +614,18 @@ services:
       # The reference plugin's, holding no role: its sidecar's own traffic
       # and nothing else.
       MERIDIAN_TEST_BROKER_URL_REFERENCE: nats://reference-1:reference-1-dev-only@nats:4222
+      # A data plugin's, which publishes on the lake's write-ahead subjects of
+      # its own instance alone.
+      MERIDIAN_TEST_BROKER_URL_DATA: nats://data-test-1:data-test-1-dev-only@nats:4222
+      # The dashboard's own, the one credential that may publish an access
+      # change (v31a, item 14).
+      MERIDIAN_TEST_BROKER_URL_DASHBOARD: nats://dashboard-1:dashboard-1-dev-only@nats:4222
+      # The launcher's own, which answers the conductor's create-plugin and
+      # remove-plugin on the runtime's inboxes (v31a, item 2).
+      MERIDIAN_TEST_BROKER_URL_LAUNCHER: nats://launcher-1:launcher-1-dev-only@nats:4222
+      # A test identity the broker admits by a hash, as it admits a launched
+      # plugin (deploy/nats/dev-users.json).
+      MERIDIAN_TEST_BROKER_URL_LAUNCHED_HASHED: nats://launched-hashed:launched-hashed-dev-only@nats:4222
       MERIDIAN_TEST_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}
       MERIDIAN_TEST_DEPLOYMENT_ID: ${MERIDIAN_DEPLOYMENT_ID:-}
       # Read-only, and the same key the runtime generated. The end-to-end test

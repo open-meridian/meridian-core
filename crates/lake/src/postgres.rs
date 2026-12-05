@@ -23,7 +23,7 @@ use meridian_domain::v1::{
 };
 
 mod moves;
-pub use moves::{RangeTip, SwitchTimes, Switched};
+pub use moves::{RangeTip, Standing, SwitchTimes, Switched};
 
 use crate::memory::{as_of, number, number_parts, served_of};
 use crate::migrations;
@@ -48,6 +48,28 @@ thread_local! {
     /// than one.
     static SNAPSHOT_HEADS: std::cell::RefCell<Option<BTreeMap<String, u64>>> =
         const { std::cell::RefCell::new(None) };
+    /// The rows of the partitions the reads on this thread chose what they
+    /// answer by, where one asked ([`standing_during`]).
+    static STANDING: std::cell::RefCell<Option<Vec<Standing>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `read`, with each of its datasets' rows in `lake_partition` as its reads
+/// on this thread found them, and whether each answered the range: from
+/// the look each read chose what it answers by, in its own transaction, so
+/// the snapshot its rows came from (step 3d; the review of 2026-11-23 of
+/// the lake's routing, findings 3, 5 and 6). For a lake over several
+/// databases ([`crate::spread::Spread`]), which holds what its databases
+/// answered together; with one, nothing is noted. A read made inside
+/// another's notes its own.
+///
+/// INTERIM(v32): gone when v32's ownership record says where a range is
+/// read.
+pub(crate) fn standing_during<T>(read: impl FnOnce() -> T) -> (T, Vec<Standing>) {
+    let outer = STANDING.with(|noted| noted.borrow_mut().replace(Vec::new()));
+    let answer = read();
+    let noted = STANDING.with(|noted| std::mem::replace(&mut *noted.borrow_mut(), outer));
+    (answer, noted.unwrap_or_default())
 }
 
 /// The next reads on this thread say the heads of the snapshot each answers
@@ -64,6 +86,15 @@ pub fn stamp_from_snapshot() {
 pub fn snapshot_heads() -> Option<BTreeMap<String, u64>> {
     STAMPING.with(|stamping| stamping.set(false));
     SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take())
+}
+
+/// A read's own transaction on `conn`: one snapshot, nothing written.
+fn read_only(conn: &mut Connection) -> Result<Transaction<'_>> {
+    conn.build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(unavailable)
 }
 
 /// In a read's repeatable-read transaction, where its thread asked: the
@@ -139,6 +170,15 @@ pub struct PostgresStore {
     /// The month tables this store's batches first wrote, to be analysed
     /// once their batch commits (migration 24; step 3d).
     unanalysed: std::sync::Mutex<std::collections::BTreeSet<(String, crate::leaves::Month)>>,
+    /// The month tables a batch was refused for, more than its transaction
+    /// makes (v31a.17): made before the next batch's begins.
+    owed: std::sync::Mutex<std::collections::BTreeSet<(String, crate::leaves::Month)>>,
+    /// Each dataset's open ranges as its last batch here read them, under
+    /// its lock: where [`Self::months_first`] places the next batch's rows
+    /// to make their months before it. Only ever a prediction -- a range
+    /// split since is found by the batch itself -- and let go whenever a
+    /// batch fails.
+    ranges_seen: std::sync::Mutex<std::collections::HashMap<String, Vec<crate::range::Open>>>,
     /// When this store last let go of its group's parts of writes kept
     /// past their time (`lake_write_ahead_part`): once a minute at most.
     parts_let_go_at: std::sync::atomic::AtomicI64,
@@ -262,10 +302,37 @@ fn open_ranges(client: &mut impl GenericClient, dataset: &str) -> Result<Vec<cra
     Ok(open)
 }
 
+/// [`open_ranges_taken`]'s statement: a dataset's open ranges ($1), each
+/// with the group, the head and whether the epoch is a move's pointer ($2)
+/// of the row taken, and whether it was taken. Named for the test that
+/// reads it across a switch committing between its snapshot and its take.
+pub const OPEN_RANGES_TAKEN: &str =
+    "SELECT p.dataset, p.lo, p.hi, l.writer_group, l.taken IS NOT NULL,
+            coalesce(l.head, p.head), coalesce(l.epoch = $2, false)
+       FROM lake_partition p
+       LEFT JOIN LATERAL (SELECT true AS taken, q.writer_group, q.head, q.epoch
+                            FROM lake_partition q
+                           WHERE q.dataset = p.dataset
+                             FOR UPDATE SKIP LOCKED) AS l ON true
+      WHERE (p.dataset = $1 OR starts_with(p.dataset, $1 || '/'))
+        AND p.closed_at IS NULL";
+
 /// [`open_ranges`], each range's row taken for the rest of `tx` where no
 /// move's switch holds it (step 3d; section 6.8), skipped where one does:
 /// with the group each names and whether `tx` holds it. Under the
 /// dataset's lock, so the ranges stand still.
+///
+/// The group, the head and the epoch are the taken row's own (`l`), never
+/// the statement's snapshot's (`p`): a switch takes the row alone, not the
+/// dataset's lock, and one that commits between this statement's snapshot
+/// and its take leaves the snapshot naming the group the range was, on a
+/// row taken that names the other. Read from the snapshot, the batch went
+/// on as the range's owner to the head's epoch check, and its write was
+/// refused as fenced by a newer writer where it is the other group's to
+/// commit (main's ha range-move flake: "this writer's 2, the partition's
+/// 1"). A row not taken is held by a switch, or was deleted since the
+/// snapshot by a move between databases (`moved_in`), and its parts wait
+/// whatever it named.
 #[allow(clippy::type_complexity)]
 fn open_ranges_taken(
     client: &mut impl GenericClient,
@@ -276,14 +343,7 @@ fn open_ranges_taken(
 )> {
     let rows = client
         .query(
-            "SELECT p.dataset, p.lo, p.hi, p.writer_group, l.taken IS NOT NULL, p.head,
-                    p.epoch = $2
-               FROM lake_partition p
-               LEFT JOIN LATERAL (SELECT true AS taken FROM lake_partition q
-                                   WHERE q.dataset = p.dataset
-                                     FOR UPDATE SKIP LOCKED) AS l ON true
-              WHERE (p.dataset = $1 OR starts_with(p.dataset, $1 || '/'))
-                AND p.closed_at IS NULL",
+            OPEN_RANGES_TAKEN,
             &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
         )
         .map_err(unavailable)?;
@@ -399,6 +459,8 @@ impl PostgresStore {
             made: std::sync::Mutex::new(std::collections::HashSet::new()),
             ranges_made: std::sync::Mutex::new(std::collections::HashSet::new()),
             unanalysed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            owed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            ranges_seen: std::sync::Mutex::new(std::collections::HashMap::new()),
             parts_let_go_at: std::sync::atomic::AtomicI64::new(0),
             stream: std::sync::atomic::AtomicI64::new(0),
             datasets_made: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -619,6 +681,10 @@ impl PostgresStore {
             // it writes them under its own epoch and the writer that held
             // them is fenced. Never at a store's first batch: a store a
             // tool opens at one group takes nothing over.
+            // INTERIM(v32): it can't tell a lowered count from a raised one
+            // with this member the stale one (run 46082830508); gone when
+            // v32 items 1 and 3 record the count, ordered, in the ownership
+            // record.
             let _alone = starting.then(|| self.adopting.lock().expect("adopting poisoned"));
             if starting && self.fence.epoch() == 0 {
                 let held_apart: bool = conn
@@ -669,6 +735,18 @@ impl PostgresStore {
             0 => self.adopt_epoch(false),
             epoch => Ok(epoch),
         }
+    }
+
+    /// The group that owns `partition` by what its row's `writer_group`
+    /// names, as just read under the row's lock: that group where the store
+    /// has it, else its dataset's rendezvous owner. What
+    /// [`meridian_changes::groups::Groups::owner_by`] answers from the
+    /// member's view, answered from the row.
+    fn named_owner(&self, partition: &str, named: Option<u32>) -> u32 {
+        let count = self.groups.count();
+        named.filter(|group| *group < count).unwrap_or_else(|| {
+            meridian_changes::groups::owner(crate::range::dataset_of(partition), count)
+        })
     }
 
     /// Refused where another writer group owns `dataset` (step 3d): its
@@ -742,6 +820,32 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// [`Store::unconverted_counts`]' statement and the plan one of this
+    /// store's own sessions gives it, a line each: for the test that a
+    /// serving session never compiles it.
+    #[doc(hidden)]
+    pub fn unconverted_counts_planned(&self) -> Result<(String, Vec<String>)> {
+        let mut conn = self.conn()?;
+        let statement = unconverted_counts_statement(self.superseded(&mut *conn)?);
+        let plan = conn
+            .query(&format!("EXPLAIN {statement}"), &[])
+            .map_err(unavailable)?
+            .iter()
+            .map(|line| line.get(0))
+            .collect();
+        Ok((statement, plan))
+    }
+
+    /// The head a batch would number `partition` from, taken in a
+    /// transaction of its own and let go: for the tests of what
+    /// [`Self::head`] refuses, and as what.
+    #[doc(hidden)]
+    pub fn head_taken(&self, partition: &str) -> Result<u64> {
+        let mut conn = self.conn()?;
+        let mut tx = conn.transaction().map_err(unavailable)?;
+        self.head(&mut tx, partition)
+    }
+
     /// The partition's head, taken under its lock, its epoch checked against
     /// the writer's (step 3a): a batch commits only while the head row's
     /// epoch is its own. A dataset begun here takes the writer's epoch, the
@@ -755,7 +859,8 @@ impl PostgresStore {
         self.epoch_now()?;
         let held = |tx: &mut Transaction<'_>| {
             tx.query_opt(
-                "SELECT head, epoch, closed_at FROM lake_partition WHERE dataset = $1 FOR UPDATE",
+                "SELECT head, epoch, closed_at, writer_group FROM lake_partition
+                  WHERE dataset = $1 FOR UPDATE",
                 &[&dataset],
             )
             .map_err(unavailable)
@@ -794,6 +899,22 @@ impl PostgresStore {
                 })?
             }
         };
+        // The group the row names, read under its lock, before its epoch
+        // is checked: another group's epoch is never this writer's fence.
+        // `owned` above read this member's view, which a read of the owners
+        // from before a switch can set back (the review of c503f16d,
+        // finding 1); the write is the group's the row names.
+        if self.groups.several() {
+            let named = row.get::<_, Option<i32>>(3).map(|group| group as u32);
+            let group = self.named_owner(dataset, named);
+            if group != self.groups.mine() {
+                meridian_bus::owners::hand_to(group);
+                return Err(StoreError::NotOwned {
+                    partition: dataset.to_string(),
+                    group,
+                });
+            }
+        }
         // A move's pointer: never written under, never a fence (C3).
         if row.get::<_, i64>(1) == meridian_changes::moves::POINTER_EPOCH {
             return Err(StoreError::Held(format!(
@@ -884,21 +1005,71 @@ fn latest_of_each<'a>(
         partitions_of(client, &[dataset.to_string()])?
     };
     let found = if from_latest {
-        client.query(
-            "SELECT k.data_type, k.row_key, r.body, l.anchor
-               FROM unnest($2::smallint[], $3::text[]) AS k(data_type, row_key)
-              CROSS JOIN LATERAL (
-                    SELECT partition, sequence, valid_from_ns, anchor FROM lake_latest
-                     WHERE row_key = k.row_key AND (dataset || '') = $1
-                       AND data_type = k.data_type
-                     LIMIT 1) AS l
-              CROSS JOIN LATERAL (
-                    SELECT body FROM lake_row
-                     WHERE partition = l.partition AND valid_from_ns = l.valid_from_ns
-                       AND dataset = $1 AND sequence = l.sequence AND row_key = k.row_key
-                     LIMIT 1) AS r",
-            &[&dataset, &types, &keys],
-        )
+        // In two statements, both under the dataset's lock (v31a.17, the
+        // lake's lock budget): where each key's latest version is, then
+        // its row, the ranges and valid times found named to the second as
+        // values. Named only by the first's rows, in one statement, no
+        // month was ruled out before it ran, and it locked every month
+        // table of every dataset the lake keeps -- 14 relations each, held
+        // until the batch committed -- to read one row a key.
+        let at = client
+            .query(
+                "SELECT k.data_type, k.row_key, l.partition, l.sequence, l.valid_from_ns, l.anchor
+                   FROM unnest($2::smallint[], $3::text[]) AS k(data_type, row_key)
+                  CROSS JOIN LATERAL (
+                        SELECT partition, sequence, valid_from_ns, anchor FROM lake_latest
+                         WHERE row_key = k.row_key AND (dataset || '') = $1
+                           AND data_type = k.data_type
+                         LIMIT 1) AS l",
+                &[&dataset, &types, &keys],
+            )
+            .map_err(unavailable)?;
+        if at.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let column = |n: usize| {
+                at.iter()
+                    .map(|row| row.get::<_, i64>(n))
+                    .collect::<Vec<i64>>()
+            };
+            let (types, keys): (Vec<i16>, Vec<String>) = at
+                .iter()
+                .map(|row| (row.get::<_, i16>(0), row.get::<_, String>(1)))
+                .unzip();
+            let (ranges, anchors): (Vec<String>, Vec<i32>) = at
+                .iter()
+                .map(|row| (row.get::<_, String>(2), row.get::<_, i32>(5)))
+                .unzip();
+            let (sequences, valid) = (column(3), column(4));
+            let in_ranges: Vec<String> = ranges
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let at_times: Vec<i64> = valid
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            client.query(
+                "SELECT k.data_type, k.row_key, r.body, k.anchor
+                   FROM unnest($2::smallint[], $3::text[], $4::text[], $5::bigint[], $6::bigint[],
+                               $7::integer[])
+                        AS k(data_type, row_key, partition, sequence, valid_from_ns, anchor)
+                  CROSS JOIN LATERAL (
+                        SELECT body FROM lake_row
+                         WHERE partition = k.partition AND valid_from_ns = k.valid_from_ns
+                           AND partition = ANY($8::text[]) AND valid_from_ns = ANY($9::bigint[])
+                           AND dataset = $1 AND sequence = k.sequence AND row_key = k.row_key
+                         LIMIT 1) AS r",
+                &[
+                    &dataset, &types, &keys, &ranges, &sequences, &valid, &anchors, &in_ranges,
+                    &at_times,
+                ],
+            )
+        }
     } else {
         client.query(
             "SELECT k.data_type, k.row_key, r.body, r.anchor
@@ -1440,8 +1611,16 @@ SELECT r.body FROM (SELECT DISTINCT dataset, partition, sequence, row_key, valid
      WHERE f.dataset = c.dataset AND f.sequence = c.sequence
        AND f.row_key = c.row_key AND f.valid_from_ns = c.valid_from_ns
        AND coalesce(f.partition, f.dataset) = c.partition
-       AND (f.partition = ANY($11) OR f.partition IS NULL)) r
+       AND (f.partition = ANY($11) OR f.partition IS NULL){within}) r
  ORDER BY r.dataset, r.sequence",
+        within = if from_latest {
+            // Chosen from `lake_latest`, now and unwindowed.
+            ""
+        } else {
+            // Every row chosen is within the read's window: named to the
+            // fetch too, so the months after it are not locked (v31a.17).
+            " AND f.valid_from_ns >= $8 AND f.valid_from_ns < $9 AND f.valid_from_ns <= $10"
+        },
         first = next_key("d.dataset", "s.subject", "r.latest_key IS NOT NULL"),
         next = next_key(
             "k.dataset",
@@ -1476,6 +1655,18 @@ const SUPERSEDED_NOW: &str = "NOT EXISTS (
     SELECT 1 FROM lake_latest l
      WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
        AND l.force_version = r.version)";
+
+/// The count of each dataset's rows carrying a value as reported and in
+/// force ([`Store::unconverted_counts`]), `superseded` being [`SUPERSEDED`]
+/// or [`SUPERSEDED_NOW`]. It names no range and no month, so its plan holds
+/// every month table the lake keeps.
+fn unconverted_counts_statement(superseded: &str) -> String {
+    format!(
+        "SELECT r.dataset, count(*) FROM lake_row r
+          WHERE r.unconverted AND NOT {superseded}
+          GROUP BY r.dataset"
+    )
+}
 
 /// How many rows a backfill of `latest_key` and `quality` reads at a time.
 const BACKFILL_BATCH: i64 = 2000;
@@ -1716,6 +1907,11 @@ SELECT body FROM lake_row
 /// force (found on dev 2026-11-09: a chain's statistics over its dates, 49,412
 /// rows in force of 358,688 versions, every version read and decoded to
 /// choose them, a page at a time, took the lake past its 1 GiB twice).
+/// Each row in force is chosen within the read's window and fetched by its
+/// own place. The window is named to the fetch too (v31a.17, the lake's
+/// lock budget): every row chosen is within it, and named only by the rows
+/// chosen, the fetch ruled no month out before it ran and locked every
+/// month its datasets keep -- 5,043 locks to read one month of thirty years.
 const IN_FORCE: &str = "
 SELECT r.body FROM lake_row r
   JOIN (SELECT DISTINCT ON (dataset, row_key) dataset, sequence, row_key, valid_from_ns
@@ -1731,6 +1927,7 @@ SELECT r.body FROM lake_row r
     ON r.dataset = f.dataset AND r.sequence = f.sequence AND r.row_key = f.row_key
    AND r.valid_from_ns = f.valid_from_ns
  WHERE (r.partition = ANY($11) OR r.partition IS NULL)
+   AND r.valid_from_ns >= $8 AND r.valid_from_ns < $9 AND r.valid_from_ns <= $10
  ORDER BY r.dataset, r.sequence";
 
 /// [`IN_FORCE`] as published by a time (contract v27, W10.6): a rate's row
@@ -1758,6 +1955,7 @@ SELECT r.body FROM lake_row r
     ON r.dataset = f.dataset AND r.sequence = f.sequence AND r.row_key = f.row_key
    AND r.valid_from_ns = f.valid_from_ns
  WHERE (r.partition = ANY($11) OR r.partition IS NULL)
+   AND r.valid_from_ns >= $8 AND r.valid_from_ns < $9 AND r.valid_from_ns <= $10
  ORDER BY r.dataset, r.sequence";
 
 /// [`EVERY_VERSION`] a row key at a time, each key's versions together:
@@ -1803,6 +2001,10 @@ fn again(failed: &StoreError) -> StoreError {
             words: words.clone(),
         },
         StoreError::ShardFenced(fenced) => StoreError::ShardFenced(fenced.clone()),
+        StoreError::FailedPrecondition { field, words } => StoreError::FailedPrecondition {
+            field,
+            words: words.clone(),
+        },
     }
 }
 
@@ -1853,21 +2055,63 @@ fn shards_checked<'a>(
 
 /// A take refused: the Lease's transitions it was sent with are below the
 /// highest a take of the shard was numbered with (review c5a M2), so a
-/// later take holds the Lease. FAILED_PRECONDITION,
-/// REFUSAL_REASON_SHARD_FENCED, and the sidecar gives up and exits.
-pub(crate) fn take_behind(
+/// later take holds the Lease -- FAILED_PRECONDITION,
+/// REFUSAL_REASON_SHARD_FENCED, and the sidecar gives up and exits; or its
+/// transitions are past the most an epoch is (the review of v31a-core-2,
+/// F1(b)), refused naming `lease_transitions`; or the shard's epoch is held
+/// at the most already, so no take numbers past it (the second review,
+/// finding 3): FAILED_PRECONDITION naming `shard`, the instance, the shard
+/// and the epoch held, until a person resets the shard's fence.
+pub(crate) fn take_refused(
     took: &meridian_domain::v1::ShardTookOver,
     taking: &meridian_changes::shard_fence::Taking,
-    behind: meridian_changes::shard_fence::TakeBehind,
+    refused: meridian_changes::shard_fence::TakeRefused,
 ) -> StoreError {
     let lease_transitions = taking.lease_transitions;
+    let seen = match refused {
+        meridian_changes::shard_fence::TakeRefused::Behind { seen } => seen,
+        meridian_changes::shard_fence::TakeRefused::Beyond => {
+            tracing::warn!(
+                instance = took.instance,
+                shard = took.shard,
+                lease_transitions,
+                "a shard's take refused: its Lease's transitions are past an int32"
+            );
+            return StoreError::Invalid {
+                field: "lease_transitions",
+                words: "lease_transitions: a shard's epoch is numbered within an int32, the \
+                        Lease's transitions' type, and this take's transitions are past it"
+                    .into(),
+            };
+        }
+        meridian_changes::shard_fence::TakeRefused::AtTheMost { held } => {
+            tracing::error!(
+                instance = took.instance,
+                shard = took.shard,
+                held,
+                "a shard's take refused: its epoch is held at the most one is, and a person must \
+                 reset its fence"
+            );
+            return StoreError::FailedPrecondition {
+                field: "shard",
+                words: format!(
+                    "shard: instance {} shard {} holds epoch {held}, at or past the most a \
+                     shard's epoch is ({}, an int32), so no take numbers past it; a person must \
+                     reset the shard's fence",
+                    took.instance,
+                    took.shard,
+                    meridian_changes::shard_fence::EPOCH_MOST
+                ),
+            };
+        }
+    };
     tracing::warn!(
         instance = took.instance,
         shard = took.shard,
         holder = took.holder,
         lease_transitions,
         lease_uid = taking.lease_uid,
-        seen = behind.seen,
+        seen,
         "a shard's take refused: a later take of its Lease was numbered already"
     );
     StoreError::ShardFenced(ShardFenced {
@@ -1878,7 +2122,7 @@ pub(crate) fn take_behind(
             in_stream: 0,
             stream: 0,
         },
-        held: behind.seen,
+        held: seen,
     })
 }
 
@@ -1934,15 +2178,33 @@ impl PostgresStore {
         self.epoch_now()?;
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &[dataset])?;
+        // Kept to be recorded again where its transaction can be refused
+        // for the months it would make (v31a.17).
+        let kept = self.may_owe_months(dataset, &parts).then(|| parts.clone());
         // How long the dataset's lane was busy (step 3d; the profile's
         // advice on writer groups, approved 2026-11-14).
         let began = std::time::Instant::now();
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // Each part's plugin shard's epoch checked first, its row held for
-        // the transaction (step 3d, checkpoint 5, item 32).
-        let done = shards_checked(&mut tx, (0..parts.len()).map(|at| shard_at(shards, at)))
-            .and_then(|fenced| self.record_dataset(&mut tx, dataset, parts, &fenced, now_ns))
-            .and_then(|done| tx.commit().map_err(unavailable).map(|()| done));
+        let (mut done, mut owed) = self.record_once(&mut conn, dataset, parts, shards, now_ns);
+        if owed {
+            // Refused for more month tables than its transaction makes:
+            // those its rows were not placed in before it (a key anchored
+            // by a subject merged into the one it now names; a range split
+            // since its ranges were read). They are owed: made, a few a
+            // transaction, and the batch recorded again, once, here.
+            self.forget_made();
+            if let Some(parts) = kept {
+                (done, owed) = self.record_once(&mut conn, dataset, parts, shards, now_ns);
+            }
+            if owed {
+                // Refused again, or not kept: for load, with a retry-after
+                // ([`StoreError::on_the_bus`]). What it was owed is made
+                // before the batch that asks again.
+                done = Err(StoreError::Held(format!(
+                    "dataset {dataset}'s batch needs more month tables than one transaction \
+                     makes: they are made before it; ask again in a moment"
+                )));
+            }
+        }
         meridian_changes::busy::record(dataset, began.elapsed(), meridian_changes::now_ns());
         if done.is_err() {
             self.forget_made();
@@ -1950,6 +2212,67 @@ impl PostgresStore {
             self.analyse_months(&mut *conn);
         }
         done
+    }
+
+    /// [`Self::record_together`]'s batch, its months made first and then
+    /// its one transaction: what it did, and whether it was refused for
+    /// more month tables than its transaction makes ([`Self::leaves_for`]),
+    /// nothing committed.
+    fn record_once(
+        &self,
+        conn: &mut Connection,
+        dataset: &str,
+        parts: Vec<Vec<Observation>>,
+        shards: &[Option<ShardStamp>],
+        now_ns: i64,
+    ) -> (Result<Vec<Result<Recorded>>>, bool) {
+        let rows = parts.iter().map(|rows| (dataset, rows.as_slice()));
+        if let Err(failed) = self.months_first(conn, rows, false) {
+            return (Err(failed), false);
+        }
+        let mut tx = match conn.transaction().map_err(unavailable) {
+            Ok(tx) => tx,
+            Err(failed) => return (Err(failed), false),
+        };
+        let mut months = MonthsMade::default();
+        // Each part's plugin shard's epoch checked first, its row held for
+        // the transaction (step 3d, checkpoint 5, item 32).
+        let done = shards_checked(&mut tx, (0..parts.len()).map(|at| shard_at(shards, at)))
+            .and_then(|fenced| {
+                self.record_dataset(&mut tx, dataset, parts, &fenced, now_ns, &mut months)
+            })
+            .and_then(|done| tx.commit().map_err(unavailable).map(|()| done));
+        let owed = done.is_err() && months.refused;
+        (done, owed)
+    }
+
+    /// Whether `parts`' transaction could be refused for the month tables
+    /// it would make: its rows' months, one in each range the dataset's
+    /// last batch here read open, more than a transaction makes. Where no
+    /// batch of the dataset has been seen, by its rows' number.
+    fn may_owe_months(&self, dataset: &str, parts: &[Vec<Observation>]) -> bool {
+        let most = crate::leaves::MONTHS_A_TRANSACTION;
+        let rows: usize = parts.iter().map(Vec::len).sum();
+        if rows <= most {
+            return false;
+        }
+        let Some(ranges) = self
+            .ranges_seen
+            .lock()
+            .expect("seen poisoned")
+            .get(dataset)
+            .map(Vec::len)
+        else {
+            return true;
+        };
+        let mut months = std::collections::BTreeSet::new();
+        for row in parts.iter().flatten() {
+            months.insert(crate::leaves::Month::of(row.meta().valid_from_ns));
+            if months.len() * ranges.max(1) > most {
+                return true;
+            }
+        }
+        false
     }
 
     /// One dataset's parts recorded in `tx` (step 3d; sections 6.1 and 6.5):
@@ -1970,6 +2293,7 @@ impl PostgresStore {
         parts: Vec<Vec<Observation>>,
         fenced: &[Option<ShardFenced>],
         now_ns: i64,
+        months: &mut MonthsMade,
     ) -> Result<Vec<Result<Recorded>>> {
         lock_dataset_to_record(tx, dataset)?;
         // With several groups, each open range's row taken for the batch
@@ -1981,6 +2305,7 @@ impl PostgresStore {
         } else {
             (open_ranges(tx, dataset)?, BTreeMap::new())
         };
+        self.ranges_seen_are(dataset, &ranges);
         let from_latest = self.latest_all(tx)?;
         let latest = latest_of_each(tx, dataset, parts.iter().flatten(), from_latest)?;
         // The aliases, read only where a key held names another subject.
@@ -2071,7 +2396,7 @@ impl PostgresStore {
                 .iter()
                 .flat_map(|part| part.rows.iter().cloned())
                 .collect();
-            self.leaves_for(tx, &partition, &numbered)?;
+            self.leaves_for(tx, &partition, &numbered, months)?;
             insert_all(tx, dataset, &partition, &anchors, &numbered, epoch)?;
             // A key `lake_latest` held no version of, read under the
             // dataset's lock, is new to it: inserted, never upserted.
@@ -2114,8 +2439,14 @@ impl PostgresStore {
                     "range {partition} is switching to another writer group: ask again in a moment"
                 ))),
                 Some((named, true, here, pointer)) => {
+                    // The group by the row taken, never by this member's
+                    // view read back: a read of the owners from before a
+                    // switch, written between the two, set it back, and
+                    // the batch went on as the owner to be fenced at the
+                    // head (the review of c503f16d, finding 1). The view
+                    // is only told.
                     self.groups.assign(partition, *named);
-                    let group = self.groups.owner_by(partition, dataset);
+                    let group = self.named_owner(partition, *named);
                     if group != mine || self.headed_elsewhere(partition, *here) {
                         Some(StoreError::NotOwned {
                             partition: partition.clone(),
@@ -2192,12 +2523,16 @@ impl PostgresStore {
     }
 
     /// The month tables `rows` need in `partition`, made where they are not
-    /// (step 3d; section 6.2), in `tx`.
+    /// (step 3d; section 6.2), in `tx`: with those `months` counts made in
+    /// it already -- in its other ranges, and its other datasets -- at most
+    /// [`crate::leaves::MONTHS_A_TRANSACTION`] (v31a.17). Past that the
+    /// batch is refused, `months` saying so, and these are owed.
     fn leaves_for(
         &self,
         tx: &mut Transaction<'_>,
         partition: &str,
         rows: &[Observation],
+        months: &mut MonthsMade,
     ) -> Result<()> {
         let needed: std::collections::BTreeSet<(String, crate::leaves::Month)> = rows
             .iter()
@@ -2225,7 +2560,23 @@ impl PostgresStore {
                 "range {partition}'s table is not made yet: ask again"
             )));
         }
-        let made = crate::leaves::ensure_months(tx, &needed).map_err(unavailable)?;
+        // At most a few made in the batch's own transaction, whatever its
+        // ranges and datasets, which holds each one's locks until it
+        // commits (v31a.17): more are owed, made before the batch that asks
+        // again ([`Self::months_first`]).
+        let missing = crate::leaves::months_missing(tx, &needed).map_err(unavailable)?;
+        if months.made + missing.len() > crate::leaves::MONTHS_A_TRANSACTION {
+            let (owed, made) = (missing.len(), months.made);
+            months.refused = true;
+            self.owed.lock().expect("owed poisoned").extend(missing);
+            return Err(StoreError::Unavailable(format!(
+                "range {partition} needs {owed} month tables not made yet, with the {made} \
+                 its batch's transaction has made more than one transaction makes: they are \
+                 made before the batch, ask again"
+            )));
+        }
+        let made = crate::leaves::ensure_months(tx, &missing).map_err(unavailable)?;
+        months.made += made;
         if made > 0 {
             tracing::info!(partition, made, "the lake made its range's month tables");
         }
@@ -2235,6 +2586,110 @@ impl PostgresStore {
             .extend(needed.iter().cloned());
         self.made.lock().expect("made poisoned").extend(needed);
         Ok(())
+    }
+
+    /// The month tables a batch's `parts` -- each a dataset and its rows,
+    /// the whole batch's, whatever its datasets -- need made before its
+    /// transaction begins, a few a transaction of their own (v31a.17;
+    /// [`crate::leaves::make_months`]): those a batch refused for was owed,
+    /// and each row's month in the open range its first subject's hash is
+    /// placed in -- a new key's range -- by the ranges its dataset's last
+    /// batch here read open ([`Self::ranges_now`]). A batch of no more
+    /// rows than a transaction makes months is not looked at: its own
+    /// transaction makes them within its bound. A key held keeps its valid
+    /// time (the lake's rule 5), so its month was made with its first
+    /// version; one whose range split since, or whose key is anchored by
+    /// another subject, is found by the batch itself, which makes the few
+    /// and is refused for more, owed to the next. Only in ranges whose
+    /// table is made here and this member's group owns. `unbounded` for
+    /// the write-ahead stream's batch, which waits without the serving
+    /// session's `statement_timeout`.
+    fn months_first<'a>(
+        &self,
+        conn: &mut Connection,
+        parts: impl Iterator<Item = (&'a str, &'a [Observation])> + Clone,
+        unbounded: bool,
+    ) -> Result<()> {
+        use crate::leaves::Month;
+        let mut needed: std::collections::BTreeSet<(String, Month)> =
+            std::mem::take(&mut *self.owed.lock().expect("owed poisoned"));
+        let rows: usize = parts.clone().map(|(_, rows)| rows.len()).sum();
+        if rows > crate::leaves::MONTHS_A_TRANSACTION {
+            // Each dataset's parts together; a subject's month looked at
+            // once.
+            let mut by_dataset: BTreeMap<&str, std::collections::HashSet<(&str, Month)>> =
+                BTreeMap::new();
+            for (dataset, rows) in parts {
+                let months = by_dataset.entry(dataset).or_default();
+                for row in rows {
+                    months.insert((row.subject(), Month::of(row.meta().valid_from_ns)));
+                }
+            }
+            let mine = self.groups.mine();
+            for (dataset, months) in by_dataset {
+                let ranges = self.ranges_now(conn, dataset)?;
+                let mut hashed: std::collections::HashMap<&str, u16> =
+                    std::collections::HashMap::new();
+                let made = self.made.lock().expect("made poisoned");
+                for (subject, month) in months {
+                    let hash = *hashed
+                        .entry(subject)
+                        .or_insert_with(|| crate::range::hash(subject));
+                    let partition = crate::range::placed(dataset, &ranges, hash);
+                    let need = (partition.into_owned(), month);
+                    if made.contains(&need)
+                        || self.groups.several() && self.groups.owner_by(&need.0, dataset) != mine
+                    {
+                        continue;
+                    }
+                    needed.insert(need);
+                }
+            }
+        }
+        needed.retain(|need| !self.made.lock().expect("made poisoned").contains(need));
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let mut made_ranges = std::collections::BTreeMap::new();
+        for (partition, _) in &needed {
+            if !made_ranges.contains_key(partition) {
+                let made =
+                    crate::leaves::range_made(&mut **conn, partition).map_err(unavailable)?;
+                made_ranges.insert(partition.clone(), made);
+            }
+        }
+        needed.retain(|(partition, _)| made_ranges[partition]);
+        let made =
+            crate::leaves::make_months(&mut **conn, &needed, unbounded).map_err(unavailable)?;
+        if made > 0 {
+            tracing::info!(made, "the lake made month tables before their batch");
+        }
+        self.unanalysed
+            .lock()
+            .expect("unanalysed poisoned")
+            .extend(needed.iter().cloned());
+        self.made.lock().expect("made poisoned").extend(needed);
+        Ok(())
+    }
+
+    /// `dataset`'s open ranges as its last batch here read them, read now
+    /// where none has: a prediction's, for [`Self::months_first`].
+    fn ranges_now(&self, conn: &mut Connection, dataset: &str) -> Result<Vec<crate::range::Open>> {
+        if let Some(seen) = self.ranges_seen.lock().expect("seen poisoned").get(dataset) {
+            return Ok(seen.clone());
+        }
+        let ranges = open_ranges(&mut **conn, dataset)?;
+        self.ranges_seen_are(dataset, &ranges);
+        Ok(ranges)
+    }
+
+    /// `dataset`'s open ranges as a batch just read them, kept for the
+    /// next's months ([`Self::ranges_now`]).
+    fn ranges_seen_are(&self, dataset: &str, ranges: &[crate::range::Open]) {
+        let mut seen = self.ranges_seen.lock().expect("seen poisoned");
+        if seen.get(dataset).map(Vec::as_slice) != Some(ranges) {
+            seen.insert(dataset.to_string(), ranges.to_vec());
+        }
     }
 
     /// Each month table a committed batch first wrote analysed, where it
@@ -2281,6 +2736,7 @@ impl PostgresStore {
     fn forget_made(&self) {
         self.made.lock().expect("made poisoned").clear();
         self.ranges_made.lock().expect("ranges poisoned").clear();
+        self.ranges_seen.lock().expect("seen poisoned").clear();
         self.datasets_made
             .lock()
             .expect("datasets poisoned")
@@ -2430,8 +2886,9 @@ impl PostgresStore {
         let mut tx = conn.transaction().map_err(unavailable)?;
         crate::leaves::ensure_ranges(&mut tx, &ranges).map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
+        // A few months a transaction, before the page's own (v31a.17).
+        crate::leaves::make_months(&mut *conn, &needed, false).map_err(unavailable)?;
         let mut tx = conn.transaction().map_err(unavailable)?;
-        crate::leaves::ensure_months(&mut tx, &needed).map_err(unavailable)?;
         let columns: String = tx
             .query_one(
                 "SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
@@ -2674,6 +3131,15 @@ fn offer_latest(
     Ok(())
 }
 
+/// The month tables one batch's transaction has made, across its ranges
+/// and its datasets, and whether it was refused for more than a
+/// transaction makes ([`crate::leaves::MONTHS_A_TRANSACTION`]; v31a.17).
+#[derive(Default)]
+struct MonthsMade {
+    made: usize,
+    refused: bool,
+}
+
 /// What refuses a write-ahead batch whole (step 3d): a part held by a
 /// move's switch, or a part with a range another writer group owns.
 pub(crate) fn write_ahead_refusal<'a>(
@@ -2702,6 +3168,17 @@ impl PostgresStore {
             .map(|(dataset, _)| dataset.as_str())
             .collect();
         self.prepare(&mut conn, &datasets.into_iter().collect::<Vec<_>>())?;
+        // The whole batch's months, every dataset's, before its one
+        // transaction, and as unbounded as it is (v31a.17).
+        self.months_first(
+            &mut conn,
+            batch
+                .parts
+                .iter()
+                .map(|(dataset, rows)| (dataset.as_str(), rows.as_slice())),
+            true,
+        )?;
+        let mut months = MonthsMade::default();
         let mut tx = conn.transaction().map_err(unavailable)?;
         // The stream's batch is written whatever its size, and waits on its
         // position's lock: without the serving session's statement_timeout
@@ -2756,7 +3233,8 @@ impl PostgresStore {
                 .iter()
                 .map(|place| fenced.get(*place).cloned().flatten())
                 .collect();
-            let done = self.record_dataset(&mut tx, &dataset, rows, &theirs, now_ns)?;
+            let done =
+                self.record_dataset(&mut tx, &dataset, rows, &theirs, now_ns, &mut months)?;
             for (place, part) in places.into_iter().zip(done) {
                 answered[place] = part;
             }
@@ -3211,7 +3689,7 @@ impl Store for PostgresStore {
         .map_err(unavailable)?;
         took.epoch = match numbered {
             Ok(epoch) => epoch,
-            Err(behind) => return Err(take_behind(&took, taking, behind)),
+            Err(refused) => return Err(take_refused(&took, taking, refused)),
         };
         tx.commit().map_err(unavailable)?;
         Ok(took)
@@ -3997,6 +4475,29 @@ impl Store for PostgresStore {
         Ok(out)
     }
 
+    fn rows_in_force(&self) -> Result<BTreeMap<String, u64>> {
+        // The catalogue's own figure, kept as each batch commits: no row
+        // read, no month table locked (v31a.17).
+        let mut conn = self.conn()?;
+        let served = self.served_everywhere(&mut *conn)?;
+        let mut out: BTreeMap<String, u64> = BTreeMap::new();
+        for row in conn
+            .query(
+                "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0",
+                &[],
+            )
+            .map_err(unavailable)?
+        {
+            let partition: String = row.get(0);
+            if served.as_ref().is_some_and(|served| !served(&partition)) {
+                continue;
+            }
+            *out.entry(crate::range::dataset_of(&partition).to_string())
+                .or_default() += row.get::<_, i64>(1) as u64;
+        }
+        Ok(out)
+    }
+
     fn unconverted_counts(&self) -> Result<BTreeMap<String, u64>> {
         // Read from lake_row_unconverted, which holds only these rows
         // (migration 6), each counted while it is its row key's version in
@@ -4004,14 +4505,7 @@ impl Store for PostgresStore {
         let mut conn = self.conn()?;
         let superseded = self.superseded(&mut *conn)?;
         Ok(conn
-            .query(
-                &format!(
-                    "SELECT r.dataset, count(*) FROM lake_row r
-                      WHERE r.unconverted AND NOT {superseded}
-                      GROUP BY r.dataset"
-                ),
-                &[],
-            )
+            .query(&unconverted_counts_statement(superseded), &[])
             .map_err(unavailable)?
             .iter()
             .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))
@@ -4555,8 +5049,11 @@ impl Store for PostgresStore {
             as_assessed(&mut out, &assessments, as_of_ns);
             return Ok(out);
         }
-        let partitions = self.served_partitions(&mut *conn, &[dataset.to_string()])?;
-        let rows = conn
+        // One snapshot, as every other read of a dataset's rows has: what
+        // it answers is chosen from the rows it reads beside them.
+        let mut tx = read_only(&mut conn)?;
+        let partitions = self.served_partitions(&mut tx, &[dataset.to_string()])?;
+        let rows = tx
             .query(
                 "SELECT body FROM lake_row
                   WHERE dataset = $1 AND data_type = $2 AND recorded_at_ns <= $3
@@ -4571,7 +5068,8 @@ impl Store for PostgresStore {
             out.push(Observation::decode(data_type, &body).map_err(unreadable)?);
         }
         let mut out = as_of(out, as_of_ns);
-        let assessments = assessments_of(&mut *conn, &out)?;
+        let assessments = assessments_of(&mut tx, &out)?;
+        tx.commit().map_err(unavailable)?;
         as_assessed(&mut out, &assessments, as_of_ns);
         Ok(out)
     }
@@ -4636,8 +5134,9 @@ impl Store for PostgresStore {
         data_type: crate::row::DataType,
     ) -> Result<Vec<Observation>> {
         let mut conn = self.conn()?;
-        let partitions = self.served_partitions(&mut *conn, &[dataset.to_string()])?;
-        let rows = conn
+        let mut tx = read_only(&mut conn)?;
+        let partitions = self.served_partitions(&mut tx, &[dataset.to_string()])?;
+        let rows = tx
             .query(
                 "SELECT body FROM lake_row
                   WHERE dataset = $1 AND data_type = $2
@@ -4651,7 +5150,8 @@ impl Store for PostgresStore {
             let body: Vec<u8> = row.get(0);
             out.push(Observation::decode(data_type, &body).map_err(unreadable)?);
         }
-        let assessments = assessments_of(&mut *conn, &out)?;
+        let assessments = assessments_of(&mut tx, &out)?;
+        tx.commit().map_err(unavailable)?;
         as_assessed(&mut out, &assessments, 0);
         Ok(out)
     }
@@ -4929,8 +5429,9 @@ impl Store for PostgresStore {
 
     fn row_version(&self, dataset: &str, row_key: &str, version: u64) -> Result<Vec<Observation>> {
         let mut conn = self.conn()?;
-        let partitions = self.served_partitions(&mut *conn, &[dataset.to_string()])?;
-        let rows = conn
+        let mut tx = read_only(&mut conn)?;
+        let partitions = self.served_partitions(&mut tx, &[dataset.to_string()])?;
+        let rows = tx
             .query(
                 "SELECT data_type, body FROM lake_row
                   WHERE dataset = $1 AND row_key = $2 AND version = $3
@@ -4947,7 +5448,8 @@ impl Store for PostgresStore {
                 .ok_or_else(|| StoreError::Unavailable(format!("data type {code} unknown")))?;
             out.push(Observation::decode(data_type, &body).map_err(unreadable)?);
         }
-        let assessments = assessments_of(&mut *conn, &out)?;
+        let assessments = assessments_of(&mut tx, &out)?;
+        tx.commit().map_err(unavailable)?;
         as_assessed(&mut out, &assessments, 0);
         Ok(out)
     }
@@ -5940,19 +6442,42 @@ impl PostgresStore {
         if self.databases <= 1 {
             return Ok(every);
         }
-        let named: BTreeMap<String, Option<i32>> = client
+        // Each one's row, and whether it is answered here: what a read
+        // over several databases is held to ([`standing_during`]).
+        let mut rows: Vec<Standing> = client
             .query(
-                "SELECT dataset, writer_group FROM lake_partition WHERE dataset = ANY($1)",
-                &[&every],
+                "SELECT dataset, head, epoch <> $2, writer_group, closed_at IS NOT NULL
+                   FROM lake_partition WHERE dataset = ANY($1)",
+                &[&every, &meridian_changes::moves::POINTER_EPOCH],
             )
             .map_err(unavailable)?
             .iter()
-            .map(|row| (row.get(0), row.get(1)))
+            .map(|row| self.standing_from(row))
             .collect();
-        Ok(every
-            .into_iter()
-            .filter(|partition| self.serves(partition, named.get(partition).copied().flatten()))
-            .collect())
+        for row in &mut rows {
+            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+        }
+        // One with no row here is its group's by its dataset, as before.
+        let answered: BTreeMap<&str, bool> = rows
+            .iter()
+            .map(|row| (row.partition.as_str(), row.served))
+            .collect();
+        let served = every
+            .iter()
+            .filter(|partition| {
+                answered
+                    .get(partition.as_str())
+                    .copied()
+                    .unwrap_or_else(|| self.serves(partition, None))
+            })
+            .cloned()
+            .collect();
+        STANDING.with(|noted| {
+            if let Some(noted) = noted.borrow_mut().as_mut() {
+                noted.extend(rows);
+            }
+        });
+        Ok(served)
     }
 
     /// The writer group of `partition` as this database's row names it

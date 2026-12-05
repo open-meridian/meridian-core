@@ -34,7 +34,7 @@
 {{- $full := include "meridian-runtime.fullname" . }}
 {{- /* A database past the first a store's writer groups write to (step
        3d; the resilience spec's section 6.4, `<store>.databases`): the
-       same, as `<release>-<store>-database-<d>` (approved 2026-11-12), its
+       same, as `<release>-<store>-database-<d>`, its
        pods labelled with that name, its WAL in its own stanza of the same
        archive, and a Secret of its URLs beside its passwords. */}}
 {{- $extra := dig "brought" "name" "" . }}
@@ -96,7 +96,7 @@
 {{- $synchronous := ternary 0 $standbys $converting }}
 {{- $scope := $name | trunc 63 | trimSuffix "-" }}
 {{- $archive := include "meridian-runtime.walArchive" . }}
-{{- /* Internal TLS (tls.internal; ruling 1084): served from the chart's
+{{- /* Internal TLS (tls.internal): served from the chart's
        certificate, copied where the server's user alone reads its key, and
        every remote connection held to TLS. */}}
 {{- $tls := .Values.tls.internal.enabled }}
@@ -138,7 +138,7 @@ data:
   # and the chart's start-up asks to hold the dynamic settings to the
   # chart's. Made beside the others on any install, used under Patroni.
   patroni: {{ $passwords.patroni }}
-  # The WAL archive's passphrase (backup.walArchive, ruling 1084), unless
+  # The WAL archive's passphrase (backup.walArchive), unless
   # backup.walArchive.cipherSecret names the administrator's own. Made on
   # any install, used where the archive is on, and carried sealed in every
   # backup with the rest of this Secret.
@@ -206,7 +206,7 @@ spec:
 ---
 # Member {{ $i }} by a name of its own (`<name>-{{ $i }}.<namespace>.svc`), which its
 # certificate carries: Patroni's members reach each other's REST API by it
-# over TLS, each verified by that name (ruled 2026-11-08); and a record-read
+# over TLS, each verified by that name; and a record-read
 # replica's Postgres, which the chart points the stores' readers at
 # (MERIDIAN_READ_DATABASE_HOST; contract v30, stage C2, approved
 # 2026-11-11). A Service per member, because a StatefulSet's pods have DNS
@@ -278,7 +278,7 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 ---
 # How Patroni runs this database: the static half. Its timing is set for
-# the database tier, a primary lost answered for within 30 s (ruling 1048):
+# the database tier, a primary lost answered for within 30 s:
 # its leader key lasts `ttl` (Patroni's least, 20 s) unrenewed, renewed every
 # `loop_wait` (2 s). The dynamic half -- synchronous, strict, the timings --
 # lives in Patroni's ConfigMap once it has started, and is held to these
@@ -350,7 +350,7 @@ data:
         archive_timeout: {{ .Values.backup.walArchive.timeoutSeconds | default 60 | int }}
         {{- end }}
         {{- if $tls }}
-        # Internal TLS (ruling 1084): the chart's certificate, copied by
+        # Internal TLS: the chart's certificate, copied by
         # database.sh where the server's user alone reads its key.
         ssl: "on"
         ssl_cert_file: /run/meridian-tls/tls.crt
@@ -377,28 +377,24 @@ data:
           sslmode: verify-ca
           sslrootcert: /run/meridian-tls/ca.crt
           {{- end }}
+      # Who may connect (database.brought.pgHba, or the chart's own): the
+      # members' own pods first, then the value's lines in order. Patroni
+      # writes them to pg_hba.conf at every start.
       pg_hba:
         - local all all trust
         - host all all 127.0.0.1/32 trust
-        {{- if $tls }}
-        # Over TLS or not at all, from anywhere but this pod.
-        - hostnossl all all 0.0.0.0/0 reject
-        - hostnossl all all ::/0 reject
-        - hostnossl replication all 0.0.0.0/0 reject
-        - hostssl replication postgres 0.0.0.0/0 scram-sha-256
-        - hostssl all all 0.0.0.0/0 scram-sha-256
-        - hostssl all all ::/0 scram-sha-256
-        {{- else }}
-        - host replication postgres 0.0.0.0/0 scram-sha-256
-        - host all all 0.0.0.0/0 scram-sha-256
-        - host all all ::/0 scram-sha-256
+        {{- range (include "meridian-runtime.databaseAccess" (dict "top" . "patroni" true "tls" $tls) | fromJsonArray) }}
+        - {{ . }}
         {{- end }}
 {{- end }}
-{{- if and $tls (not $patroni) }}
+{{- if not $patroni }}
 ---
-# Who may connect, alone and over TLS (tls.internal; ruling 1084): the
-# server's own pod as the image's initdb admits it, and everyone else over
-# TLS or not at all.
+# Who may connect: the server's own pod, as the image's initdb
+# admits it, then database.brought.pgHba's lines, or the chart's own -- under
+# internal TLS everyone else over TLS or not at all. Read from
+# here, never from the data directory, where the image's entrypoint wrote
+# its line unsynced and a power loss took it (in a crash test, every
+# connection was refused). A change restarts the server with it.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -407,15 +403,7 @@ metadata:
     {{- include "meridian-runtime.labels" . | nindent 4 }}
 data:
   pg_hba.conf: |
-    local all all trust
-    host all all 127.0.0.1/32 trust
-    host all all ::1/128 trust
-    local replication all trust
-    host replication all 127.0.0.1/32 trust
-    host replication all ::1/128 trust
-    hostnossl all all all reject
-    hostnossl replication all all reject
-    hostssl all all all scram-sha-256
+    {{- include "meridian-runtime.databaseHbaFile" (dict "top" . "tls" $tls) | nindent 4 }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -458,10 +446,16 @@ spec:
       meridian.dev/component: {{ $component }}
   template:
     metadata:
-      {{- if $archive }}
-      # The database's own container for `kubectl exec`, beside the archive's.
+      {{- if or $archive (not $patroni) }}
       annotations:
+        {{- if $archive }}
+        # The database's own container for `kubectl exec`, beside the archive's.
         kubectl.kubernetes.io/default-container: postgres
+        {{- end }}
+        {{- if not $patroni }}
+        # Its access rules read at start: a change restarts it with them.
+        checksum/access: {{ include "meridian-runtime.databaseHbaFile" (dict "top" . "tls" $tls) | sha256sum }}
+        {{- end }}
       {{- end }}
       # Not the release's version: postgres is the same image whichever
       # release this is, and a label that changes restarts it (see _helpers).
@@ -533,7 +527,7 @@ spec:
             # from it by its pod's address, and Patroni asks its REST API
             # there too -- or, with internal TLS, by its own Service's name,
             # over TLS, its certificate verified by that name against the
-            # internal CA (ruled 2026-11-08). Patroni asks the other members
+            # internal CA. Patroni asks the other members
             # with the same CA (its ctl cacert).
             - name: PATRONI_POSTGRESQL_CONNECT_ADDRESS
               value: "$(POD_IP):5432"
@@ -623,7 +617,7 @@ spec:
             {{- include "meridian-runtime.databaseResources" . | nindent 12 }}
           {{- else }}
           {{- if $tls }}
-          # Internal TLS (ruling 1084): the chart's certificate copied where
+          # Internal TLS: the chart's certificate copied where
           # the server's user alone reads its key, as Postgres requires of
           # one, then the image's own entrypoint.
           command:
@@ -638,7 +632,7 @@ spec:
             - --
           {{- end }}
           # Its connections counted from what this chart deploys
-          # (databaseMaxConnections, ruled 2026-11-08), not Postgres's 100.
+          # (databaseMaxConnections), not Postgres's 100.
           args:
             - postgres
             - -c
@@ -662,9 +656,10 @@ spec:
             - ssl_key_file=/run/meridian-tls/tls.key
             - -c
             - ssl_ca_file=/run/meridian-tls/ca.crt
+            {{- end }}
+            # Who may connect, from the ConfigMap beside it.
             - -c
             - hba_file=/etc/meridian-hba/pg_hba.conf
-            {{- end }}
           env:
             - name: POSTGRES_USER
               value: postgres
@@ -693,7 +688,7 @@ spec:
             # Page checksums on a database made here (step 3b, 5j), read
             # only by initdb on an empty volume: one made before keeps what
             # it had, and `meridian upgrade-deployment --enable-checksums`
-            # turns them on (ruling 1058).
+            # turns them on.
             - name: POSTGRES_INITDB_ARGS
               value: --data-checksums
             {{- end }}
@@ -710,10 +705,10 @@ spec:
             - name: internal-tls-server
               mountPath: /etc/meridian-internal-tls-server
               readOnly: true
+            {{- end }}
             - name: hba
               mountPath: /etc/meridian-hba
               readOnly: true
-            {{- end }}
             {{- if $archive }}
             - name: socket
               mountPath: /var/run/postgresql
@@ -766,7 +761,8 @@ spec:
             limits:
               memory: 256Mi
         {{- end }}
-      {{- if or $patroni $archive $tls }}
+      {{- /* Every shape has a volume now: Patroni's config, or the lone
+             server's access rules (hba), so the list is never empty. */}}
       volumes:
         {{- if $patroni }}
         - name: patroni
@@ -774,7 +770,7 @@ spec:
             name: {{ $name }}-patroni
         {{- end }}
         {{- with (include "meridian-runtime.internalTlsServerVolume" (dict "top" . "server" "database")) }}{{ . | nindent 8 }}{{- end }}
-        {{- if and $tls (not $patroni) }}
+        {{- if not $patroni }}
         - name: hba
           configMap:
             name: {{ $name }}-hba
@@ -793,7 +789,6 @@ spec:
             secretName: {{ $name }}-tls
         {{- include "meridian-runtime.walArchiveVolumes" (dict "top" . "role" "database") | nindent 8 }}
         {{- end }}
-      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data

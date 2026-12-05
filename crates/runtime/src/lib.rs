@@ -11,6 +11,7 @@
 //! sitting, which is the point of them being separate.
 
 pub mod broker;
+pub mod durable;
 pub mod launched;
 pub mod launcher;
 pub mod lease;
@@ -18,6 +19,7 @@ pub mod member;
 pub mod preflight;
 pub mod probe;
 pub mod provision;
+mod reach;
 pub mod replicas;
 pub mod resilience;
 pub mod scrub;
@@ -333,37 +335,34 @@ fn a_primary(in_recovery: bool) -> Result<(), Wait> {
 /// [`database_answers`], and on the database the chart brings, the server
 /// this release starts ([`as_released`]): one connection, made and closed.
 fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<(), Wait> {
-    let mut config: postgres::Config = url
-        .parse()
-        .map_err(|failed| Wait::Refused(format!("the database URL is unreadable: {failed}")))?;
-    config.connect_timeout(Duration::from_secs(5));
-    let hosts: Vec<String> = config
-        .get_hosts()
-        .iter()
-        .filter_map(|host| match host {
-            postgres::config::Host::Tcp(name) => Some(name.clone()),
-            _ => None,
+    let attempt = attempt_at(url)?;
+    let hosts = attempt.hosts();
+    // Asked inside the attempt's bound, with the connection: a server that
+    // connects and then answers nothing is given up on as one that never
+    // connected is.
+    let (in_recovery, allows) = attempt
+        .asked(async |client| {
+            let in_recovery: bool = client
+                .query_one("select pg_is_in_recovery()", &[])
+                .await
+                .map_err(|failed| preflight::with_causes(&failed))?
+                .get(0);
+            if in_recovery || as_released(&hosts, brought, None).is_ok() {
+                return Ok((in_recovery, None));
+            }
+            let allows: String = client
+                .query_one("show max_connections", &[])
+                .await
+                .map_err(|failed| preflight::with_causes(&failed))?
+                .get(0);
+            Ok((in_recovery, Some(allows)))
         })
-        .collect();
-    let (config, tls) =
-        meridian_changes::tls::secured(config, meridian_changes::tls::names_ssl_mode(url))
-            .map_err(|failed| Wait::Refused(format!("the database's TLS: {failed}")))?;
-    let mut client = config
-        .connect(tls)
-        .map_err(|failed| Wait::NotYet(failed.to_string()))?;
-    let in_recovery: bool = client
-        .query_one("select pg_is_in_recovery()", &[])
-        .map_err(|failed| Wait::NotYet(failed.to_string()))?
-        .get(0);
+        .map_err(Wait::NotYet)?;
     a_primary(in_recovery)?;
-    if as_released(&hosts, brought, None).is_ok() {
-        return Ok(());
+    match allows {
+        None => Ok(()),
+        allows => as_released(&hosts, brought, allows.as_deref()).map_err(Wait::NotYet),
     }
-    let allows: String = client
-        .query_one("show max_connections", &[])
-        .map_err(|failed| Wait::NotYet(failed.to_string()))?
-        .get(0);
-    as_released(&hosts, brought, Some(&allows)).map_err(Wait::NotYet)
 }
 
 fn migrate_once_connected<S>(
@@ -431,17 +430,18 @@ fn cut_off(failed: &str) -> bool {
 /// as an error, and says only that it timed out. This fails in seconds and
 /// says why.
 pub fn database_answers(url: &str) -> Result<(), Wait> {
-    let mut config: postgres::Config = url
-        .parse()
-        .map_err(|failed| Wait::Refused(format!("the database URL is unreadable: {failed}")))?;
-    config.connect_timeout(Duration::from_secs(5));
-    let (config, tls) =
-        meridian_changes::tls::secured(config, meridian_changes::tls::names_ssl_mode(url))
-            .map_err(|failed| Wait::Refused(format!("the database's TLS: {failed}")))?;
-    config
-        .connect(tls)
-        .map(drop)
-        .map_err(|failed| Wait::NotYet(failed.to_string()))
+    attempt_at(url)?
+        .asked(async |_| Ok(()))
+        .map_err(Wait::NotYet)
+}
+
+/// One attempt at the database at `url` ([`reach::Attempt`]): bounded start
+/// to finish, and a failure said with its cause -- the client's own words
+/// are only "error connecting to server", and the cause, refused or no such
+/// host, is what the waiting line is read for. A URL no attempt can be made
+/// at is refused: waiting does not fix it.
+fn attempt_at(url: &str) -> Result<reach::Attempt, Wait> {
+    reach::Attempt::at(url).map_err(|unusable| Wait::Refused(unusable.to_string()))
 }
 
 /// A store, once its database answers and holds the schema this binary
@@ -542,6 +542,77 @@ where
     keep(tokio::spawn(async move {
         work.await;
     }));
+}
+
+/// `attempt` tried until it succeeds: a failure said, and tried again after a
+/// pause that doubles from `first` to at most `most` (review-core-3c N7: a
+/// start's one-off work that failed was only warned of, and never done).
+/// Answers how many tries it took.
+pub async fn until_it_succeeds<F, A>(
+    what: &str,
+    first: Duration,
+    most: Duration,
+    mut attempt: F,
+) -> u32
+where
+    F: FnMut() -> A,
+    A: std::future::Future<Output = Result<(), String>>,
+{
+    let mut pause = first;
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        match attempt().await {
+            Ok(()) => return tries,
+            Err(failed) => {
+                tracing::warn!(%failed, tries, retry_in_s = pause.as_secs_f64(), "{what}: tried again");
+            }
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(most);
+    }
+}
+
+/// The pause before work that failed is first tried again, and the most a
+/// pause grows to, for a component's own work in the background
+/// ([`until_it_succeeds`], [`again_every`]).
+pub const TRIED_AGAIN_FIRST: Duration = Duration::from_secs(1);
+pub const TRIED_AGAIN_AT_MOST: Duration = Duration::from_secs(60);
+
+/// `attempt` asked for now and every `every` after, for as long as the
+/// component runs: each ask tried until it succeeds ([`until_it_succeeds`],
+/// from [`TRIED_AGAIN_FIRST`] to [`TRIED_AGAIN_AT_MOST`]), the next `every`
+/// after it did (review-core-3d F1: the dashboard's removals owed, which the
+/// release before goes on making after this release starts).
+pub async fn again_every<F, A>(what: &str, every: Duration, mut attempt: F)
+where
+    F: FnMut() -> A,
+    A: std::future::Future<Output = Result<(), String>>,
+{
+    loop {
+        until_it_succeeds(what, TRIED_AGAIN_FIRST, TRIED_AGAIN_AT_MOST, &mut attempt).await;
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Blocking start-up work -- a store's, on a thread of its own -- tried until
+/// it succeeds ([`until_it_succeeds`], from [`TRIED_AGAIN_FIRST`] to
+/// [`TRIED_AGAIN_AT_MOST`]): the conductor's comparison of every group with
+/// its latest record (review-core-3c N7). Answers how many tries it took.
+pub async fn blocking_until_it_succeeds<W>(what: &str, work: W) -> u32
+where
+    W: Fn() -> Result<(), String> + Send + Sync + 'static,
+{
+    let work = std::sync::Arc::new(work);
+    until_it_succeeds(what, TRIED_AGAIN_FIRST, TRIED_AGAIN_AT_MOST, || {
+        let work = std::sync::Arc::clone(&work);
+        async move {
+            tokio::task::spawn_blocking(move || work())
+                .await
+                .map_err(|failed| failed.to_string())?
+        }
+    })
+    .await
 }
 
 /// A task a library started, kept to be ended with the component's own.
@@ -1165,37 +1236,53 @@ pub fn names_from(raw: Option<String>) -> Vec<String> {
 /// Generated here rather than handed in, because the private half has no reason
 /// to exist anywhere else. The platform never sees one and has nowhere to put
 /// one.
+///
+/// "None" is only a file that is not there. A key that is there and cannot be
+/// read -- damaged, not this user's to read, a failing disk -- is an error
+/// naming the path, and is left as it is: a new key in its place would be
+/// another deployment.
 pub fn key_at(path: &str) -> Result<DeploymentKey, String> {
-    if let Ok(pem) = std::fs::read_to_string(path) {
-        return DeploymentKey::from_pkcs8_pem(&pem)
-            .map_err(|failed| format!("the key at {path} could not be read: {failed}"));
+    match std::fs::read(path) {
+        Ok(pem) => return key_from(path, &pem),
+        Err(none) if none.kind() == std::io::ErrorKind::NotFound => {}
+        Err(failed) => return Err(format!("the key at {path} could not be read: {failed}")),
     }
+
+    // What a start killed part-way left beside it: each a whole private key
+    // that no deployment uses.
+    let target = std::path::Path::new(path);
+    durable::remove_stale_parts(target).map_err(|failed| {
+        format!("could not remove what an earlier start left beside {path}: {failed}")
+    })?;
 
     let key = DeploymentKey::generate();
     let pem = key.private_key_pem().map_err(|failed| failed.to_string())?;
 
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|failed| format!("could not create {}: {failed}", parent.display()))?;
+    // Whole and synced before it is used, its owner's alone (0o600): a key
+    // handed out and then lost to a power loss is a deployment that cannot
+    // start, and a new one would be another deployment. Made only if none is
+    // there: where another start wrote one first, that key is the
+    // deployment's, and the one made here is dropped.
+    let on_disk = durable::create_whole(target, pem.as_bytes())
+        .map_err(|failed| format!("could not write {path}: {failed}"))?;
+    if on_disk != pem.as_bytes() {
+        tracing::info!(
+            path,
+            "another start wrote the deployment key first; using it"
+        );
+        return key_from(path, &on_disk);
     }
-    std::fs::write(path, &pem).map_err(|failed| format!("could not write {path}: {failed}"))?;
-    restrict(path)?;
 
     tracing::info!(path, "generated a deployment key");
     Ok(key)
 }
 
-#[cfg(unix)]
-fn restrict(path: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|failed| format!("could not restrict {path}: {failed}"))
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &str) -> Result<(), String> {
-    Ok(())
+/// The key these bytes are, or an error that names the path and never them.
+fn key_from(path: &str, pem: &[u8]) -> Result<DeploymentKey, String> {
+    let unreadable =
+        |failed: &dyn std::fmt::Display| format!("the key at {path} could not be read: {failed}");
+    let pem = std::str::from_utf8(pem).map_err(|failed| unreadable(&failed))?;
+    DeploymentKey::from_pkcs8_pem(pem).map_err(|failed| unreadable(&failed))
 }
 
 /// Stop on either signal, because compose sends one and a terminal sends the
@@ -1585,24 +1672,23 @@ pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
             Err(format!("{name} is not a name this can grant to"))
         }
     };
-    let mut config = serving.clone();
-    config
-        .user(&superuser)
-        .password(password.as_bytes())
-        .connect_timeout(Duration::from_secs(5));
-    let (config, tls) =
-        meridian_changes::tls::secured(config, meridian_changes::tls::names_ssl_mode(serving_url))
-            .map_err(|failed| format!("the database's TLS: {failed}"))?;
+    let mut config: tokio_postgres::Config = serving_url
+        .parse()
+        .map_err(|failed| format!("the serving database URL is unreadable: {failed}"))?;
+    config.user(&superuser).password(password.as_bytes());
+    let attempt = reach::Attempt::held(config, meridian_changes::tls::names_ssl_mode(serving_url))
+        .map_err(|unusable| unusable.to_string())?;
     let (role, database) = (named(role)?, named(database)?);
     std::thread::scope(|threads| {
-        threads
-            .spawn(|| {
-                let mut client = config.connect(tls).map_err(|failed| {
-                    format!(
-                        "the brought database could not be reached as its superuser: {}",
-                        meridian_changes::serving::described(&failed)
-                    )
-                })?;
+        std::thread::Builder::new()
+            .spawn_scoped(threads, || {
+                let mut client = attempt
+                    .blocking(|failed| meridian_changes::serving::described(failed))
+                    .map_err(|failed| {
+                        format!(
+                            "the brought database could not be reached as its superuser: {failed}"
+                        )
+                    })?;
                 meridian_changes::serving::ensure_logins(
                     &mut client,
                     &role,
@@ -1610,6 +1696,7 @@ pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
                     &database,
                 )
             })
+            .map_err(|failed| format!("no thread to make the components' logins on: {failed}"))?
             .join()
             .unwrap_or_else(|_| Err("the components' logins could not be made".into()))
     })?;
@@ -1643,13 +1730,11 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
     }
     let role = format!("\"{role}\"");
 
-    let (migrating, tls) = meridian_changes::tls::secured(
-        migrating,
-        meridian_changes::tls::names_ssl_mode(migrating_url),
-    )
-    .map_err(|failed| format!("the database's TLS: {failed}"))?;
-    let mut client = migrating
-        .connect(tls)
+    // The connection within an attempt's bound, its failure said with its
+    // cause; the grants after it wait as long as the database has them wait.
+    let mut client = reach::Attempt::at(migrating_url)
+        .map_err(|unusable| unusable.to_string())?
+        .blocking(|failed| preflight::with_causes(failed))
         .map_err(|failed| format!("the migrating role could not connect: {failed}"))?;
 
     // The schema the migration just wrote into, rather than `public` by name:
@@ -1693,7 +1778,96 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
 }
 
 #[cfg(test)]
+mod parity;
+
+#[cfg(test)]
 mod tests {
+    /// Review-core-3c N7: a start's one-off work that fails is tried again,
+    /// each pause twice the last up to its most, until it succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn work_that_fails_is_tried_again_with_a_growing_pause() {
+        use std::time::Duration;
+        let started = tokio::time::Instant::now();
+        let mut failing = 4;
+        let tries = super::until_it_succeeds(
+            "the work",
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+            || {
+                failing -= 1;
+                let left = failing;
+                async move {
+                    if left >= 0 {
+                        Err("not yet".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(tries, 5);
+        // 1 + 2 + 4 + 4 seconds of pauses.
+        assert_eq!(started.elapsed(), Duration::from_secs(11));
+    }
+
+    /// Review-core-3d F1: work asked for again and again is asked now,
+    /// tried again after a failure with the first pause, and asked again
+    /// each period after it succeeded.
+    #[tokio::test(start_paused = true)]
+    async fn work_asked_again_and_again_is_retried_then_asked_each_period() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let started = tokio::time::Instant::now();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&asked);
+        let every = Duration::from_secs(15 * 60);
+        let task = tokio::spawn(super::again_every("the work", every, move || {
+            let mut noted = noted.lock().unwrap();
+            noted.push(started.elapsed());
+            let first = noted.len() == 1;
+            async move {
+                if first {
+                    Err("not yet".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(1) + every * 2 + Duration::from_millis(1)).await;
+        task.abort();
+        let one = Duration::from_secs(1);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Duration::ZERO, one, one + every, one + every * 2]
+        );
+    }
+
+    /// Review-core-3d (N7's residual): the conductor's start-up comparison,
+    /// against a store that fails once and then answers, is tried again
+    /// after the first pause and done.
+    #[tokio::test]
+    async fn blocking_work_against_a_store_that_fails_once_is_tried_again() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let asked = Arc::new(AtomicU32::new(0));
+        let store = Arc::clone(&asked);
+        let tries = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::blocking_until_it_succeeds("the groups could not be compared", move || {
+                if store.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("the store is not answering yet".to_string())
+                } else {
+                    Ok(())
+                }
+            }),
+        )
+        .await
+        .expect("done after one pause");
+        assert_eq!(tries, 2);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
     /// Review finding 6, shown both ways: a SIGTERM that lands while
     /// nothing waits is heard by [`stopping`], asked once before; a
     /// [`shutdown`] first asked after it never hears it.
@@ -2125,6 +2299,252 @@ mod tests {
             "it did not say what it gave up on, or why: {said}"
         );
         assert!(tried.get() > 1, "it gave up without trying again");
+    }
+
+    /// LazyFS run 3 (2026-11-27): the cluster's DNS was down for six minutes
+    /// and every store said only "error connecting to server", the Postgres
+    /// client's kind, its cause dropped. A name that cannot be looked up is
+    /// said as that, by the wait and by the migration's.
+    #[test]
+    fn a_database_whose_name_cannot_be_looked_up_is_waited_for_saying_so() {
+        let url = "postgres://meridian@no-such-host.invalid:5432/meridian";
+        for (asked, waits) in [
+            ("database_answers", super::database_answers(url)),
+            (
+                "database_as_released",
+                super::database_as_released(url, None),
+            ),
+        ] {
+            match waits {
+                Err(Wait::NotYet(said)) => assert!(
+                    said.contains("failed to lookup address information"),
+                    "{asked} did not say why: {said}"
+                ),
+                other => {
+                    panic!("{asked}: a name that cannot be looked up is waited for: {other:?}")
+                }
+            }
+        }
+    }
+
+    /// `asked` on a thread, and its answer where it comes within eight
+    /// seconds: an attempt is bounded, so one still out then never is.
+    fn within_eight_seconds<T: Send + 'static>(
+        asked: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, Duration) {
+        let (tell, told) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let _ = tell.send(asked());
+        });
+        let answer = told
+            .recv_timeout(Duration::from_secs(8))
+            .expect("the attempt was still out after 8 s: nothing bounds it but the TCP connect");
+        (answer, began.elapsed())
+    }
+
+    fn not_yet(waits: Result<(), Wait>) -> String {
+        match waits {
+            Err(Wait::NotYet(said)) => said,
+            other => panic!("it is waited for: {other:?}"),
+        }
+    }
+
+    /// One attempt is given five seconds start to finish. The client's own
+    /// connect timeout covers each address's TCP connect and nothing else:
+    /// here a server accepts and never says a word, which held an attempt,
+    /// and the component's whole wait, for good. The component's wait and
+    /// the migration's both, and the step said is the connection, not the
+    /// lookup of a name that was never slow.
+    #[test]
+    fn a_server_that_accepts_and_says_nothing_is_given_up_on_within_the_attempts_five_seconds() {
+        let (port, _ended) = super::reach::fakes::silent();
+        let url = format!("postgres://meridian@127.0.0.1:{port}/meridian?sslmode=disable");
+        for (asked, attempt) in [
+            (
+                "database_answers",
+                super::database_answers as fn(&str) -> Result<(), Wait>,
+            ),
+            ("database_as_released", |url: &str| {
+                super::database_as_released(url, None)
+            }),
+        ] {
+            let url = url.clone();
+            let (waits, took) = within_eight_seconds(move || attempt(&url));
+            assert!(took >= Duration::from_secs(4), "{asked}: {took:?}");
+            let said = not_yet(waits);
+            assert!(
+                said.contains("no connection within 5s") && !said.contains("lookup"),
+                "{asked}: {said}"
+            );
+        }
+    }
+
+    /// Review-within, finding 1: the migration's wait asks two things of the
+    /// connection it made, and they were outside the attempt's bound: a
+    /// server that started the session and then froze held it for good.
+    #[test]
+    fn a_server_that_connects_and_then_answers_nothing_is_given_up_on_within_the_same_bound() {
+        let port = super::reach::fakes::starts_and_says_no_more();
+        let url = format!("postgres://meridian@127.0.0.1:{port}/meridian?sslmode=disable");
+        let (waits, took) = within_eight_seconds(move || super::database_as_released(&url, None));
+        assert!(took >= Duration::from_secs(4), "{took:?}");
+        let said = not_yet(waits);
+        assert!(
+            said.starts_with(
+                "connected, and what was asked of the database had no answer within 5s"
+            ),
+            "it did not say which step was out: {said}"
+        );
+    }
+
+    /// Review-within, findings 2 and 3: an attempt given up on was left on a
+    /// thread of its own, its socket open, for as long as the server kept
+    /// silent -- one more every seven seconds of a wait that has no end.
+    /// Given up on, an attempt now closes its connection and leaves no
+    /// thread behind.
+    #[test]
+    fn an_attempt_given_up_on_closes_its_connection_and_leaves_no_thread() {
+        let threads = || std::fs::read_dir("/proc/self/task").map(|tasks| tasks.count());
+        let (port, ended) = super::reach::fakes::silent();
+        let url = format!("postgres://meridian@127.0.0.1:{port}/meridian?sslmode=disable");
+        let before = threads();
+        for _ in 0..2 {
+            not_yet(super::database_answers(&url));
+        }
+        for _ in 0..2 {
+            ended
+                .recv_timeout(Duration::from_secs(1))
+                .expect("an attempt given up on kept its connection open");
+        }
+        // The silent server's own two threads end with their connections.
+        std::thread::sleep(Duration::from_millis(200));
+        if let (Ok(before), Ok(after)) = (before, threads()) {
+            assert!(after <= before, "{} threads were left", after - before);
+        }
+    }
+
+    /// Review-within, finding 4: the bound is five seconds for each host the
+    /// URL names, so a first host that drops what it is sent leaves the
+    /// second its share, as it did before one attempt was bounded whole.
+    #[test]
+    fn a_url_of_two_hosts_reaches_the_second_when_the_first_drops_what_it_is_sent() {
+        let (dead, _kept) = super::reach::fakes::drops_connections();
+        let live = super::reach::fakes::starts_and_says_no_more();
+        let url = format!(
+            "postgres://meridian@127.0.0.1:{dead},127.0.0.1:{live}/meridian?sslmode=disable"
+        );
+        let began = std::time::Instant::now();
+        let waits = super::database_answers(&url);
+        assert!(waits.is_ok(), "the second host was not reached: {waits:?}");
+        assert!(
+            began.elapsed() >= Duration::from_secs(4),
+            "the first host did not drop what it was sent: {:?}",
+            began.elapsed()
+        );
+    }
+
+    /// The same bound and the same cause where the migration's grant
+    /// connects: it had no bound at all, and said only the client's kind.
+    #[test]
+    fn the_grant_gives_up_on_a_silent_server_within_the_bound_and_says_why_it_cannot_connect() {
+        let (port, _ended) = super::reach::fakes::silent();
+        let (migrating, serving) = (
+            format!("postgres://migrator@127.0.0.1:{port}/meridian?sslmode=disable"),
+            "postgres://serving@127.0.0.1/meridian",
+        );
+        let (granted, took) =
+            within_eight_seconds(move || super::grant_serving(&migrating, serving));
+        assert!(took >= Duration::from_secs(4), "{took:?}");
+        assert_eq!(
+            granted.unwrap_err(),
+            "the migrating role could not connect: no connection within 5s: the attempt was \
+             given up on"
+        );
+        let said = super::grant_serving(
+            "postgres://migrator@no-such-host.invalid:5432/meridian",
+            serving,
+        )
+        .unwrap_err();
+        assert!(
+            said.contains("failed to lookup address information"),
+            "the grant did not say why: {said}"
+        );
+    }
+
+    /// And where the components' logins are made on the brought database:
+    /// its connect was bounded an address at a time, and a server that
+    /// accepted and said nothing held the migration for good.
+    #[test]
+    fn the_components_logins_give_up_on_a_silent_server_within_the_bound() {
+        let (port, _ended) = super::reach::fakes::silent();
+        for (name, value) in [
+            ("MERIDIAN_FIRST_RUN_BROUGHT_HOST", "127.0.0.1"),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER", "postgres"),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER_PASSWORD", "not-used"),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SERVING_PASSWORD", "not-used"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let url = format!("postgres://serving@127.0.0.1:{port}/meridian?sslmode=disable");
+        let (made, took) = within_eight_seconds(move || super::component_logins_on_brought(&url));
+        assert!(took >= Duration::from_secs(4), "{took:?}");
+        assert_eq!(
+            made.unwrap_err(),
+            "the brought database could not be reached as its superuser: no connection within \
+             5s: the attempt was given up on"
+        );
+    }
+
+    /// The blocking client's attempt, on a thread of its own: one that would
+    /// take a minute is given up on within its limit, and one that answers
+    /// in time is answered as it was, a failure said with its cause.
+    #[test]
+    fn a_blocking_attempt_is_given_up_on_within_its_limit_and_a_failure_keeps_its_cause() {
+        #[derive(Debug)]
+        struct Failed(std::io::Error);
+        impl std::fmt::Display for Failed {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error connecting to server")
+            }
+        }
+        impl std::error::Error for Failed {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let said = |failed: &Failed| super::preflight::with_causes(failed);
+        let began = std::time::Instant::now();
+        let slow = super::reach::within(
+            Duration::from_millis(50),
+            || {
+                std::thread::sleep(Duration::from_secs(60));
+                Ok::<(), Failed>(())
+            },
+            said,
+        );
+        assert_eq!(
+            slow.unwrap_err(),
+            "no connection within 50ms: the attempt was given up on"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(
+            super::reach::within(AT_MOST, || Ok::<u8, Failed>(7), said),
+            Ok(7)
+        );
+        let failed = super::reach::within(
+            AT_MOST,
+            || Err::<(), _>(Failed(std::io::Error::other("no such host"))),
+            said,
+        );
+        assert_eq!(
+            failed.unwrap_err(),
+            "error connecting to server: no such host"
+        );
     }
 
     #[test]

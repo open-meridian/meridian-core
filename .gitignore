@@ -25,6 +25,11 @@ target/
 .interop.positions
 .e2e-book.before
 .e2e-book.after
+# Written by `make test-broker`'s reload step: the harness's instances and
+# the one a launch adds.
+.test-broker-launched.json
+# And by its no-fallback step, for the moment before it replaces dev.conf.
+.test-broker-no-fallback.conf
 # Written by `make harness-check`: the harness copied out of the image, and
 # the street store it printed.
 .harness/
@@ -32,10 +37,14 @@ deploy/nats/dev.conf
 
 # Written and removed by `make check-codegen`.
 .codegen-scratch/
+# And by `make check-breaking`.
+.breaking-scratch/
 
 # Written and removed by `make e2e-cluster-k3d`: the throwaway cluster's
 # credentials, which outlive it only if the run is interrupted.
 .e2e-k3d.kubeconfig
+# The host's pull listener while the cluster is made: its process id.
+.e2e-k3d-pulls.pid
 
 # Made and replaced by `make test-directory`: a throwaway CA and the ldaps://
 # test directory's certificate, trusted by nothing.
