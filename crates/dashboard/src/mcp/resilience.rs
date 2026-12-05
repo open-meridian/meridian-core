@@ -34,9 +34,10 @@ use crate::admin::resilience as page;
 use crate::web::App;
 use meridian_domain::v1::{
     AccountMoved, ComponentReport, MoveAccountReply, MoveAccountRequest, MoveBookPartitionReply,
-    MoveBookPartitionRequest, MoveLakePartitionReply, MoveLakePartitionRequest, PartitionOwner, PartitionSplit, ReadResilienceProfileReply,
-    ReadResilienceProfileRequest, ReadResilienceReply, ReadResilienceRequest, ResilienceChange,
-    ResilienceLine, SplitPartitionReply, SplitPartitionRequest,
+    MoveBookPartitionRequest, MoveLakePartitionReply, MoveLakePartitionRequest, PartitionOwner,
+    PartitionSplit, ReadResilienceProfileReply, ReadResilienceProfileRequest, ReadResilienceReply,
+    ReadResilienceRequest, ResilienceChange, ResilienceLine, SplitPartitionReply,
+    SplitPartitionRequest,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -226,7 +227,6 @@ impl MoveRequest {
             })
         }
     }
-
 }
 
 /// The group a partition's move began from, and when: the book's reply or

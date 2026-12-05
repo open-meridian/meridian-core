@@ -2437,10 +2437,10 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         use meridian_domain::v1::{
             resilience_history_item::Item, AccountMoved, ComponentReport, DatasetGap,
             IntegrityFinding, ListDatasetGapsReply, ListSourceSwitchesReply, MoveAccountReply,
-            MoveBookPartitionReply, MoveLakePartitionReply, NeverBlindLine, PartitionMoved, PartitionOwner, PartitionSplit,
-            ReadResilienceProfileReply, ReadResilienceReply, ResilienceChange,
-            ResilienceHistoryItem, ResilienceLine, SourceSwitched, SplitPartitionReply,
-            WriterTookOver,
+            MoveBookPartitionReply, MoveLakePartitionReply, NeverBlindLine, PartitionMoved,
+            PartitionOwner, PartitionSplit, ReadResilienceProfileReply, ReadResilienceReply,
+            ResilienceChange, ResilienceHistoryItem, ResilienceLine, SourceSwitched,
+            SplitPartitionReply, WriterTookOver,
         };
         let now = meridian_clock::SystemClock.now_ns();
         let line =

@@ -22,8 +22,9 @@
 use std::sync::Arc;
 
 use meridian_domain::v1::{
-    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, ApplyFirstRunConfigurationReply,
-    ApplyFirstRunConfigurationRequest, FirstRunSealingKey, LdapDirectoryAnswer, OidcProviderAnswer,
+    ApplyFirstRunConfigurationReply, ApplyFirstRunConfigurationRequest, CheckFirstRunAnswerReply,
+    CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunSealingKey, LdapDirectoryAnswer,
+    OidcProviderAnswer,
 };
 use meridian_first_run::cluster::ApiServer;
 use meridian_first_run::{
@@ -134,7 +135,8 @@ fn run() -> Result<(), String> {
 
             // Applying is the one thing here that changes anything, and the
             // one thing that ends this Job: it replies, then stops serving.
-            let (done, mut finished) = tokio::sync::mpsc::channel::<ApplyFirstRunConfigurationReply>(1);
+            let (done, mut finished) =
+                tokio::sync::mpsc::channel::<ApplyFirstRunConfigurationReply>(1);
             // Signalled when the answer is on the wire, which is not the same
             // moment as the handler returning: the handler composes the reply
             // and the bus sends it afterwards. Exiting on the first lost the
@@ -145,9 +147,13 @@ fn run() -> Result<(), String> {
             bus.serve_delivered(
                 APPLY,
                 move |envelope| {
-                    expect(&envelope.payload_type, "meridian.v1.ApplyFirstRunConfigurationRequest")?;
-                    let configuration = ApplyFirstRunConfigurationRequest::decode(&envelope.payload[..])
-                        .map_err(|failed| format!("undecodable configuration: {failed}"))?;
+                    expect(
+                        &envelope.payload_type,
+                        "meridian.v1.ApplyFirstRunConfigurationRequest",
+                    )?;
+                    let configuration =
+                        ApplyFirstRunConfigurationRequest::decode(&envelope.payload[..])
+                            .map_err(|failed| format!("undecodable configuration: {failed}"))?;
 
                     let applying = Arc::clone(&applying);
                     let done = done.clone();

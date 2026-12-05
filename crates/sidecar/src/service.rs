@@ -13,9 +13,10 @@ use meridian_bus::Bus;
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
     AccountScopeDelivery, FileTicketReply, FileTicketRequest, HeartbeatReply, HeartbeatRequest,
-    LeaveReply, LeaveRequest, ListFiledTicketsReply, ListFiledTicketsRequest, ReadPluginAccessReply,
-    ReadPluginAccessRequest, RecordMoveReply, RecordMoveRequest, RegisterReply, RegisterRequest,
-    SettingsDelivery, WatchAccountScopeRequest, WatchSettingsRequest,
+    LeaveReply, LeaveRequest, ListFiledTicketsReply, ListFiledTicketsRequest,
+    ReadPluginAccessReply, ReadPluginAccessRequest, RecordMoveReply, RecordMoveRequest,
+    RegisterReply, RegisterRequest, SettingsDelivery, WatchAccountScopeRequest,
+    WatchSettingsRequest,
 };
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};

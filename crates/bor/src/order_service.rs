@@ -1441,7 +1441,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 order_id: request.order_id.clone(),
                 limit: page_limit(
                     request.page_size,
-                    bounds::ORDER_HISTORY_REQUEST_PAGE_SIZE_RANGE,
+                    bounds::READ_ORDER_HISTORY_REQUEST_PAGE_SIZE_RANGE,
                 ),
                 cursor: request.cursor.clone(),
             })

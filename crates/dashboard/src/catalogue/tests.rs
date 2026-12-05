@@ -1235,12 +1235,18 @@ async fn the_moves_the_split_and_the_resilience_read_are_a_deployment_admins_fro
         h.app.bus.serve(topic, move |envelope| {
             stamped(&envelope)?;
             let (partition, target_group) = if book {
-                assert_eq!(envelope.payload_type, "meridian.v1.MoveBookPartitionRequest");
+                assert_eq!(
+                    envelope.payload_type,
+                    "meridian.v1.MoveBookPartitionRequest"
+                );
                 let request =
                     domain::MoveBookPartitionRequest::decode(&envelope.payload[..]).unwrap();
                 (request.partition, request.target_group)
             } else {
-                assert_eq!(envelope.payload_type, "meridian.v1.MoveLakePartitionRequest");
+                assert_eq!(
+                    envelope.payload_type,
+                    "meridian.v1.MoveLakePartitionRequest"
+                );
                 let request =
                     domain::MoveLakePartitionRequest::decode(&envelope.payload[..]).unwrap();
                 (request.partition, request.target_group)

@@ -215,7 +215,11 @@ impl Sidecar {
                     concerns.instance_id
                 );
                 self.note_refusal(&format!("concerns.instance_id: {words}"));
-                return Err(at_path(Code::InvalidArgument, "concerns.instance_id", words));
+                return Err(at_path(
+                    Code::InvalidArgument,
+                    "concerns.instance_id",
+                    words,
+                ));
             }
             concerns.instance_id = own;
         } else if !concerns.instance_id.is_empty() {
@@ -224,7 +228,11 @@ impl Sidecar {
                 concerns.instance_id, concerns.kind
             );
             self.note_refusal(&format!("concerns.instance_id: {words}"));
-            return Err(at_path(Code::InvalidArgument, "concerns.instance_id", words));
+            return Err(at_path(
+                Code::InvalidArgument,
+                "concerns.instance_id",
+                words,
+            ));
         }
         // The deployment's to set, from the instance's launch: never the
         // filer's choice.
