@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use meridian_bus::Bus;
 use meridian_domain::v1::{
-    PluginConfiguration, PluginConfigurationChangedEvent, PluginConfigurationRequest,
+    PluginConfiguration, PluginConfigurationChangedEvent, ReadPluginConfigurationRequest,
 };
 use meridian_pb::v1::RefusalReason;
 use prost::Message;
@@ -123,8 +123,8 @@ impl Configuration {
             .bus
             .call(
                 PLUGIN_CONFIGURATION,
-                "meridian.v1.PluginConfigurationRequest",
-                PluginConfigurationRequest {}.encode_to_vec(),
+                "meridian.v1.ReadPluginConfigurationRequest",
+                ReadPluginConfigurationRequest {}.encode_to_vec(),
                 None,
                 Some(Duration::from_secs(5)),
             )

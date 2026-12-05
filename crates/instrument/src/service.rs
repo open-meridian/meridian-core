@@ -987,10 +987,10 @@ pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
 /// each request to the conductor.
 fn launches_in_pages(
     ask: impl Fn(
-        meridian_domain::v1::PluginCatalogueRequest,
+        meridian_domain::v1::ReadPluginCatalogueRequest,
     ) -> Result<meridian_domain::v1::PluginCatalogue, String>,
 ) -> Result<meridian_domain::v1::PluginCatalogue, String> {
-    let mut asked = meridian_domain::v1::PluginCatalogueRequest {
+    let mut asked = meridian_domain::v1::ReadPluginCatalogueRequest {
         launches_only: true,
         ..Default::default()
     };
@@ -1141,7 +1141,7 @@ impl Asking {
         let read = launches_in_pages(|asked| {
             self.ask(
                 PLUGIN_CATALOGUE,
-                "meridian.v1.PluginCatalogueRequest",
+                "meridian.v1.ReadPluginCatalogueRequest",
                 asked,
             )
         });

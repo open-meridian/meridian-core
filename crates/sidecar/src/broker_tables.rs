@@ -17,7 +17,7 @@ pub struct Topic {
 }
 
 /// Every row but an internal one, by topic.
-pub static TOPICS: [Topic; 275] = [
+pub static TOPICS: [Topic; 295] = [
     Topic {
         topic: "platform.analytics.command.answer-price-batch",
         kind: "command",
@@ -244,6 +244,12 @@ pub static TOPICS: [Topic; 275] = [
         topic: "platform.book.command.record-order",
         kind: "command",
         publisher: &["oms"],
+        subscriber: &["bor"],
+    },
+    Topic {
+        topic: "platform.book.command.record-restore-resumed",
+        kind: "command",
+        publisher: &["conductor"],
         subscriber: &["bor"],
     },
     Topic {
@@ -601,6 +607,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.command.issue-agent-token",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["dashboard"],
+    },
+    Topic {
         topic: "platform.config.command.launch-plugin",
         kind: "command",
         publisher: &["dashboard"],
@@ -649,6 +661,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.command.resume-after-restore",
+        kind: "command",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
         topic: "platform.config.command.retire-plugin-version",
         kind: "command",
         publisher: &["dashboard"],
@@ -680,6 +698,12 @@ pub static TOPICS: [Topic; 275] = [
     },
     Topic {
         topic: "platform.config.command.set-deployment-time-zone",
+        kind: "command",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.command.set-egress-approval",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -775,10 +799,22 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.event.egress-approvals-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["launcher"],
+    },
+    Topic {
         topic: "platform.config.event.entitlements-changed",
         kind: "event",
         publisher: &["conductor"],
         subscriber: &["lake", "launcher", "sidecar"],
+    },
+    Topic {
+        topic: "platform.config.event.owner-map-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["sidecar"],
     },
     Topic {
         topic: "platform.config.event.person-signed-in",
@@ -829,19 +865,37 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.filed-tickets",
-        kind: "query",
-        publisher: &["sidecar"],
-        subscriber: &["dashboard"],
-    },
-    Topic {
         topic: "platform.config.query.first-run-sealing-key",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["first-run"],
     },
     Topic {
+        topic: "platform.config.query.list-access-changes",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-egress-approvals",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-filed-tickets",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["dashboard"],
+    },
+    Topic {
         topic: "platform.config.query.list-plugin-usage-reports",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-restores",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -856,12 +910,6 @@ pub static TOPICS: [Topic; 275] = [
         topic: "platform.config.query.moves",
         kind: "query",
         publisher: &["dashboard"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.plugin-access",
-        kind: "query",
-        publisher: &["sidecar"],
         subscriber: &["conductor"],
     },
     Topic {
@@ -901,13 +949,31 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.query.read-owner-map",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["conductor"],
+    },
+    Topic {
         topic: "platform.config.query.read-pack",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.query.read-plugin-access",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["conductor"],
+    },
+    Topic {
         topic: "platform.config.query.read-resilience",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-restore",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -997,9 +1063,27 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.lake.command.answer-want",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.command.cancel-wants",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.command.decline-want",
         kind: "command",
         publisher: &["data"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.command.delete-kept-state",
+        kind: "command",
+        publisher: &["sidecar"],
         subscriber: &["lake"],
     },
     Topic {
@@ -1129,6 +1213,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["lake"],
     },
     Topic {
+        topic: "platform.lake.command.register-wants",
+        kind: "command",
+        publisher: &["analytics", "bor", "dashboard", "instrument", "sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.command.renew-wants",
         kind: "command",
         publisher: &["sidecar"],
@@ -1153,6 +1243,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["lake"],
     },
     Topic {
+        topic: "platform.lake.command.write-kept-state",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.event.observations-wanted",
         kind: "event",
         publisher: &["lake"],
@@ -1163,6 +1259,12 @@ pub static TOPICS: [Topic; 275] = [
         kind: "event",
         publisher: &["lake"],
         subscriber: &["data"],
+    },
+    Topic {
+        topic: "platform.lake.event.wants-changed",
+        kind: "event",
+        publisher: &["lake"],
+        subscriber: &["sidecar"],
     },
     Topic {
         topic: "platform.lake.query.list-bars",
@@ -1222,6 +1324,12 @@ pub static TOPICS: [Topic; 275] = [
         topic: "platform.lake.query.list-holdings",
         kind: "query",
         publisher: &["dashboard", "portfolio", "reporting", "signal"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.query.list-kept-state",
+        kind: "query",
+        publisher: &["sidecar"],
         subscriber: &["lake"],
     },
     Topic {
@@ -1297,9 +1405,21 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["lake"],
     },
     Topic {
+        topic: "platform.lake.query.list-wants",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.query.query-lake",
         kind: "query",
         publisher: &["compliance", "dashboard", "data", "ems", "operations", "portfolio", "reporting", "signal"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.query.read-kept-state",
+        kind: "query",
+        publisher: &["sidecar"],
         subscriber: &["lake"],
     },
     Topic {

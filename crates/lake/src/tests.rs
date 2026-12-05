@@ -136,14 +136,14 @@ fn declaration(key: &str, cadence: u32) -> DatasetDeclaration {
 fn configuration(kept: bool, bar_fields: &[&str]) -> EntitlementsChangedEvent {
     let dataset = |instance: &str, key: &str| DatasetRef {
         dataset: format!("{instance}:{key}"),
-        instance: instance.into(),
+        instance_id: instance.into(),
         vendor: "Coinbase".into(),
         declaration: Some(declaration(key, 0)),
         ..Default::default()
     };
     let entitled = |dataset: &str, fields: &[&str]| DatasetEntitlement {
         dataset: dataset.into(),
-        instance: "reporting-1".into(),
+        instance_id: "reporting-1".into(),
         allowed: true,
         fields: fields.iter().map(|f| f.to_string()).collect(),
         ..Default::default()
@@ -223,7 +223,7 @@ fn close(instance: &str, row_key: &str, subject: &str, date: &str, amount: &str)
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: instance.into(),
+                instance_id: instance.into(),
                 dataset: format!("{instance}:daily"),
                 ..Default::default()
             }),
@@ -613,7 +613,7 @@ async fn a_read_not_answered_is_wanted_once_for_two_readers_answered_and_a_decli
         let mut c = configuration(true, &[]);
         c.entitlements.push(DatasetEntitlement {
             dataset: "coinbase-1:daily".into(),
-            instance: "reporting-2".into(),
+            instance_id: "reporting-2".into(),
             allowed: true,
             ..Default::default()
         });
@@ -1278,7 +1278,7 @@ async fn a_read_with_an_invalid_date_or_two_times_is_refused_and_misses_are_coun
         listed
             .datasets
             .iter()
-            .find(|d| d.instance == "coinbase-1")
+            .find(|d| d.instance_id == "coinbase-1")
             .unwrap()
             .miss_count,
         1
@@ -1301,7 +1301,7 @@ fn live_configuration() -> EntitlementsChangedEvent {
     let mut c = configuration(true, &[]);
     c.datasets.push(DatasetRef {
         dataset: "coinbase-1:live".into(),
-        instance: "coinbase-1".into(),
+        instance_id: "coinbase-1".into(),
         vendor: "Coinbase".into(),
         declaration: Some(DatasetDeclaration {
             key: "live".into(),
@@ -1315,7 +1315,7 @@ fn live_configuration() -> EntitlementsChangedEvent {
     });
     c.entitlements.push(DatasetEntitlement {
         dataset: "coinbase-1:live".into(),
-        instance: "signal-1".into(),
+        instance_id: "signal-1".into(),
         allowed: true,
         ..Default::default()
     });
@@ -1330,7 +1330,7 @@ fn live_meta(row_key: &str, valid_from_ns: i64) -> Option<ObservationMeta> {
             ..Default::default()
         }],
         source: Some(Source {
-            instance: "coinbase-1".into(),
+            instance_id: "coinbase-1".into(),
             dataset: "coinbase-1:live".into(),
             venue_id: VENUE.into(),
             ..Default::default()
@@ -1613,7 +1613,7 @@ async fn the_latest_is_chosen_per_asset_for_prices_and_quotes() {
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "coinbase-1".into(),
+                instance_id: "coinbase-1".into(),
                 dataset: "coinbase-1:daily".into(),
                 venue_id: VENUE.into(),
                 ..Default::default()
@@ -1789,7 +1789,7 @@ fn outcomes_configuration() -> EntitlementsChangedEvent {
     let mut c = configuration(true, &[]);
     c.datasets.push(DatasetRef {
         dataset: "kalshi-1:outcomes".into(),
-        instance: "kalshi-1".into(),
+        instance_id: "kalshi-1".into(),
         vendor: "Kalshi".into(),
         declaration: Some(DatasetDeclaration {
             key: "outcomes".into(),
@@ -1804,7 +1804,7 @@ fn outcomes_configuration() -> EntitlementsChangedEvent {
     for reader in ["reporting-1", "portfolio-1", "compliance-1", "operations-1"] {
         c.entitlements.push(DatasetEntitlement {
             dataset: "kalshi-1:outcomes".into(),
-            instance: reader.into(),
+            instance_id: reader.into(),
             allowed: true,
             ..Default::default()
         });
@@ -1826,7 +1826,7 @@ fn outcome(
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "kalshi-1".into(),
+                instance_id: "kalshi-1".into(),
                 dataset: "kalshi-1:outcomes".into(),
                 ..Default::default()
             }),
@@ -2438,7 +2438,7 @@ async fn a_row_another_instance_s_source_names_is_a_sender_mismatch() {
     );
     assert_eq!(
         sender_mismatch(&refused),
-        vec!["prices[0].meta.source.instance".to_string()]
+        vec!["prices[0].meta.source.instance_id".to_string()]
     );
 }
 
@@ -2599,7 +2599,7 @@ async fn a_datasets_liveness_is_kept_published_and_listed() {
         dataset: dataset.into(),
         venue_id: "VEN-01JA0000000000000CBEXC".into(),
         alive_at_ns: at,
-        instance: "someone-else".into(),
+        instance_id: "someone-else".into(),
     };
     let record = |items: Vec<DatasetLiveness>| {
         tokio::task::block_in_place(|| {
@@ -2616,7 +2616,10 @@ async fn a_datasets_liveness_is_kept_published_and_listed() {
         .liveness
         .unwrap();
     assert_eq!(event.alive_at_ns, NOW - 5);
-    assert_eq!(event.instance, "coinbase-1", "whose it is, the lake's word");
+    assert_eq!(
+        event.instance_id, "coinbase-1",
+        "whose it is, the lake's word"
+    );
     // An earlier one heard late changes nothing.
     assert_eq!(
         record(vec![alive("coinbase-1:daily", NOW - 9)])

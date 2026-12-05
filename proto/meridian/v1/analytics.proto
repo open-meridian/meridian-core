@@ -336,7 +336,7 @@ message InputPrice {
   string row_key = 4;
   uint64 version = 5;
   // Its source time: the `event` time where present, else the earliest.
-  int64 source_ns = 6;
+  int64 source_time_ns = 6;
 }
 
 // One conversion leg (contract v27; ruling 462): from one cash instrument to
@@ -473,7 +473,7 @@ message MarketObjectValue {
 }
 
 // A `pricing` plugin's answer to a batch (W12.3).
-message PriceBatchReply {
+message AnswerPriceBatchRequest {
   string batch_id = 1;
   repeated PricedUnit values = 2;
   // Sensitivities its model declares: empty until v28 (the first

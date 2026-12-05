@@ -34,8 +34,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use meridian_bus::BusError;
 use meridian_domain::v1::{
-    AccessRecords, AllowArchiveRequest, PluginArchive, PluginReport, ReadMovesReply,
-    ReadMovesRequest, WithdrawArchiveRequest,
+    AccessRecords, AllowArchiveRequest, ListMovesReply, ListMovesRequest, PluginArchive,
+    PluginReport, WithdrawArchiveRequest,
 };
 use meridian_domain::{thousands, EDGE_ROLES};
 use meridian_pb::v1::{MoveOutcome, RawRecordKind, StoredSpan};
@@ -79,13 +79,13 @@ pub fn keeps_records(report: Option<&PluginReport>) -> bool {
 
 /// The instance's moves and archive, as the conductor answers them, from
 /// `cursor` (empty for the newest); or why they could not be read.
-pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ReadMovesReply, String> {
+pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ListMovesReply, String> {
     let (_, bytes) = app
         .bus
         .call(
             READ_MOVES,
-            "meridian.v1.ReadMovesRequest",
-            ReadMovesRequest {
+            "meridian.v1.ListMovesRequest",
+            ListMovesRequest {
                 plugin_instance_id: instance.to_string(),
                 cursor: cursor.to_string(),
             }
@@ -95,7 +95,7 @@ pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ReadMovesRe
         )
         .await
         .map_err(|failed| failed.to_string())?;
-    ReadMovesReply::decode(&bytes[..]).map_err(|failed| failed.to_string())
+    ListMovesReply::decode(&bytes[..]).map_err(|failed| failed.to_string())
 }
 
 /// The day a time falls on.
@@ -245,7 +245,7 @@ pub struct Panel<'a> {
     pub instance: &'a str,
     pub report: Option<&'a PluginReport>,
     pub records: &'a AccessRecords,
-    pub moves: &'a Result<ReadMovesReply, String>,
+    pub moves: &'a Result<ListMovesReply, String>,
     /// A deployment admin, who alone allows or withdraws its archive.
     pub deployment_admin: bool,
     pub token: &'a str,

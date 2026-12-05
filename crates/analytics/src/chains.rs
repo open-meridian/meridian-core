@@ -1259,7 +1259,7 @@ mod tests {
                     ListDatasetsReply {
                         datasets: vec![DatasetRef {
                             dataset: DATASET.into(),
-                            instance: "tradier-1".into(),
+                            instance_id: "tradier-1".into(),
                             declaration: Some(declared.clone()),
                             ..Default::default()
                         }],

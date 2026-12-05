@@ -178,7 +178,7 @@ fn the_lake_serving_role_makes_its_partitions_through_the_owners_functions() {
                     ..Default::default()
                 }],
                 source: Some(Source {
-                    instance: "coinbase-1".into(),
+                    instance_id: "coinbase-1".into(),
                     dataset: "live".into(),
                     ..Default::default()
                 }),

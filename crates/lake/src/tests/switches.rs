@@ -101,7 +101,7 @@ fn alive(h: &Harness, at: i64) {
                     dataset: COINBASE.into(),
                     venue_id: String::new(),
                     alive_at_ns: at,
-                    instance: String::new(),
+                    instance_id: String::new(),
                 }],
             },
             &envelope("coinbase-1", true, ""),

@@ -95,7 +95,7 @@ fn entitled(fields: &[&str]) -> Vec<u8> {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: DATASET.into(),
-            instance: "signal-1".into(),
+            instance_id: "signal-1".into(),
             allowed: true,
             fields: fields.iter().map(|f| f.to_string()).collect(),
             ..Default::default()

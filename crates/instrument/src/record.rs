@@ -45,7 +45,7 @@ pub fn to_wire(instrument: &Instrument) -> PbInstrument {
         lifecycle_state: lifecycle_value(&instrument.lifecycle_state),
         version: instrument.version,
         valid_from_ns: instrument.valid_from_ns,
-        record_time_ns: instrument.record_time_ns,
+        recorded_at_ns: instrument.record_time_ns,
         sources: instrument.sources.iter().map(source_to_wire).collect(),
         offers,
         instrument_type: type_value(&instrument.instrument_type),

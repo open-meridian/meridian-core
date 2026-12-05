@@ -106,7 +106,7 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// plugin built before declares none, and is on no agent's list. v13 is
 /// tickets inside a deployment (spec/a-problem-seen-in-a-deployment-reaches-
 /// someone-who-can-act, slice 1; sdk-contract/a-problem-reaches-someone-who-
-/// can-act-contract): `SidecarService.FileTicket` and `FiledTickets`, by
+/// can-act-contract): `SidecarService.FileTicket` and `ListFiledTickets`, by
 /// which a plugin files a ticket for the person it is serving, never as
 /// itself, and reads back what became of what it filed ([`crate::tickets`]).
 /// A plugin built on them would meet `UNIMPLEMENTED` at its first filing on

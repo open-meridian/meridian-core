@@ -482,7 +482,7 @@ fn calendar(value: &Value) -> Result<CalendarRecord, String> {
         trading_sessions: trading_sessions(value)?,
         version: number(value, "version")?,
         valid_time_ns: number(value, "valid_time_ns")?,
-        record_time_ns: number(value, "record_time_ns")?,
+        recorded_at_ns: number(value, "record_time_ns")?,
         note: text(value, "note"),
         lifecycle_state: named(value, "lifecycle_state", |n| {
             InstrumentLifecycleState::from_str_name(n).map(|s| s as i32)
@@ -545,7 +545,7 @@ fn rule(value: &Value) -> Result<DateRuleVersion, String> {
         parameters,
         sources: sources(value)?,
         note: text(value, "note"),
-        record_time_ns: number(value, "record_time_ns")?,
+        recorded_at_ns: number(value, "record_time_ns")?,
     })
 }
 

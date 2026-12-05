@@ -13,7 +13,7 @@ use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 use meridian_pb::plugin::v1::RecordHoldingParams;
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
-    LinkedExternalAccount, PluginAccessReply, RegisterRequest, SettingChoice, SettingCondition,
+    LinkedExternalAccount, ReadPluginAccessReply, RegisterRequest, SettingChoice, SettingCondition,
     SettingType, UserGroupAccess, WatchAccountScopeRequest, WatchSettingsRequest,
 };
 use tokio_stream::StreamExt;
@@ -213,8 +213,8 @@ async fn registered_declaring(
     });
     bus.serve(PLUGIN_ACCESS, |_| {
         Ok((
-            "meridian.v1.PluginAccessReply".into(),
-            PluginAccessReply {
+            "meridian.v1.ReadPluginAccessReply".into(),
+            ReadPluginAccessReply {
                 user_groups: vec![UserGroupAccess {
                     user_group_id: "UG-1".into(),
                     name: "Operations".into(),
@@ -417,7 +417,7 @@ fn a_link_whose_account_the_conductor_did_not_name_is_still_delivered_unnamed() 
 async fn the_access_table_is_the_conductors_asked_as_the_plugin() {
     let (sidecar, _, _) = registered().await;
     let table = sidecar
-        .plugin_access(Request::new(PluginAccessRequest {}))
+        .read_plugin_access(Request::new(ReadPluginAccessRequest {}))
         .await
         .unwrap()
         .into_inner();
@@ -448,7 +448,7 @@ async fn nothing_is_learned_before_registering() {
     );
     assert_eq!(
         sidecar
-            .plugin_access(Request::new(PluginAccessRequest {}))
+            .read_plugin_access(Request::new(ReadPluginAccessRequest {}))
             .await
             .unwrap_err()
             .code(),

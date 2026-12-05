@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
-    AccessEntry, AccessGroup, AccessRecords, AccessRecordsRequest, AccountGroup, AccountRecord,
-    AccountState, Accounts, AccountsRequest, ClaimCodePurpose, CloseAccountRequest,
-    DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
-    DefineUserGroupRequest, DiagnosticBundle, DiagnosticBundleReceipt, ExternalAccountLink,
-    GrantPermissionRequest, LinkExternalAccountRequest, Permission, PluginConfiguration,
-    PluginConfigurationChangedEvent, PluginConfigurationRequest, PluginReport, PluginSettingValue,
-    PluginSettingsRecord, RedeemClaimCodeReply, RedeemClaimCodeRequest, SetPluginSettingsRequest,
-    SignInRecord, UserGroup, WithdrawPermissionReply, WithdrawPermissionRequest,
+    AccessEntry, AccessGroup, AccessRecords, AccountGroup, AccountRecord, AccountState, Accounts,
+    ClaimCodePurpose, CloseAccountRequest, DefineAccessGroupRequest, DefineAccountGroupRequest,
+    DefineAccountRequest, DefineUserGroupRequest, DiagnosticBundle, DiagnosticBundleReceipt,
+    ExternalAccountLink, GrantPermissionRequest, LinkExternalAccountRequest, ListAccountsRequest,
+    Permission, PluginConfiguration, PluginConfigurationChangedEvent, PluginReport,
+    PluginSettingValue, PluginSettingsRecord, ReadAccessRecordsRequest,
+    ReadPluginConfigurationRequest, RedeemClaimCodeReply, RedeemClaimCodeRequest,
+    RevokePermissionReply, RevokePermissionRequest, SetPluginSettingsRequest, SignInRecord,
+    UserGroup,
 };
 use meridian_pb::v1::{AccessLevel, SettingChoice, SettingDeclaration, SettingType};
 use prost::Message;
@@ -262,8 +263,8 @@ async fn a_link_names_only_an_account_granted_its_instance_and_the_accounts_read
     let read: Accounts = ask(
         &h,
         ACCOUNTS,
-        "meridian.v1.AccountsRequest",
-        AccountsRequest {},
+        "meridian.v1.ListAccountsRequest",
+        ListAccountsRequest {},
     )
     .await
     .unwrap();
@@ -414,8 +415,8 @@ async fn records(h: &Harness) -> AccessRecords {
     ask(
         h,
         ACCESS_RECORDS,
-        "meridian.v1.AccessRecordsRequest",
-        AccessRecordsRequest {},
+        "meridian.v1.ReadAccessRecordsRequest",
+        ReadAccessRecordsRequest {},
     )
     .await
     .unwrap()
@@ -784,11 +785,11 @@ async fn the_last_permission_to_deployment_admin_cannot_be_withdrawn() {
     let withdraw = |id: String| {
         let h = &h;
         async move {
-            ask::<_, WithdrawPermissionReply>(
+            ask::<_, RevokePermissionReply>(
                 h,
                 WITHDRAW_PERMISSION,
-                "meridian.v1.WithdrawPermissionRequest",
-                WithdrawPermissionRequest {
+                "meridian.v1.RevokePermissionRequest",
+                RevokePermissionRequest {
                     permission_id: id,
                     note: "no longer needed".into(),
                 },
@@ -1022,8 +1023,8 @@ async fn a_sidecar_is_told_its_own_plugins_configuration_and_no_other() {
     let configured: PluginConfiguration = ask(
         &h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap();
@@ -1120,8 +1121,8 @@ async fn a_sidecar_is_told_the_accounts_its_links_name_and_when_one_is_renamed()
         ask(
             h,
             PLUGIN_CONFIGURATION,
-            "meridian.v1.PluginConfigurationRequest",
-            PluginConfigurationRequest {},
+            "meridian.v1.ReadPluginConfigurationRequest",
+            ReadPluginConfigurationRequest {},
         )
         .await
         .unwrap()
@@ -1335,8 +1336,8 @@ async fn a_link_naming_a_new_account_creates_and_links_it_in_one_step() {
     let configured: PluginConfiguration = ask(
         &h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap();
@@ -1575,8 +1576,8 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
     let read: Accounts = ask(
         &h,
         ACCOUNTS,
-        "meridian.v1.AccountsRequest",
-        AccountsRequest {},
+        "meridian.v1.ListAccountsRequest",
+        ListAccountsRequest {},
     )
     .await
     .unwrap();
@@ -1608,8 +1609,8 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
         .bus
         .call(
             ACCOUNTS,
-            "meridian.v1.AccountsRequest",
-            AccountsRequest {}.encode_to_vec(),
+            "meridian.v1.ListAccountsRequest",
+            ListAccountsRequest {}.encode_to_vec(),
             None,
             None,
         )
@@ -1656,8 +1657,8 @@ async fn the_book_reads_every_account_as_itself_and_no_one_else_reads_them_for_n
             .bus
             .call(
                 ACCOUNTS,
-                "meridian.v1.AccountsRequest",
-                AccountsRequest {}.encode_to_vec(),
+                "meridian.v1.ListAccountsRequest",
+                ListAccountsRequest {}.encode_to_vec(),
                 None,
                 None,
             )
@@ -2033,8 +2034,8 @@ async fn told(h: &Harness) -> PluginConfiguration {
     ask(
         h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap()
@@ -3181,11 +3182,11 @@ async fn all_plugins_admin_and_all_accounts_are_built_in() {
     )
     .await
     .unwrap();
-    let withdrawn: WithdrawPermissionReply = ask(
+    let withdrawn: RevokePermissionReply = ask(
         &h,
         WITHDRAW_PERMISSION,
-        "meridian.v1.WithdrawPermissionRequest",
-        WithdrawPermissionRequest {
+        "meridian.v1.RevokePermissionRequest",
+        RevokePermissionRequest {
             permission_id: linked.permission_id,
             note: "no longer needed".into(),
         },
@@ -3504,11 +3505,11 @@ async fn every_grant_change_is_its_own_record_naming_who_and_when() {
     )
     .await
     .unwrap();
-    let withdrawn: WithdrawPermissionReply = ask(
+    let withdrawn: RevokePermissionReply = ask(
         &h,
         WITHDRAW_PERMISSION,
-        "meridian.v1.WithdrawPermissionRequest",
-        WithdrawPermissionRequest {
+        "meridian.v1.RevokePermissionRequest",
+        RevokePermissionRequest {
             permission_id: permission.permission_id.clone(),
             note: "no longer needed".into(),
         },
@@ -4087,11 +4088,11 @@ async fn the_stale_reference_actions_permitted_are_refuse_only_until_a_deploymen
 async fn a_permission_withdrawn_says_why_or_is_refused() {
     // Contract v28 (W6.7, ruling 549): the note is required.
     let h = harness("dashboard-1");
-    let refused = ask::<_, WithdrawPermissionReply>(
+    let refused = ask::<_, RevokePermissionReply>(
         &h,
         WITHDRAW_PERMISSION,
-        "meridian.v1.WithdrawPermissionRequest",
-        WithdrawPermissionRequest {
+        "meridian.v1.RevokePermissionRequest",
+        RevokePermissionRequest {
             permission_id: "PRM-1".into(),
             note: "  ".into(),
         },
@@ -4223,8 +4224,8 @@ async fn the_usage_report_is_on_until_a_deployment_admin_turns_it_off_saying_why
         ask::<_, meridian_domain::v1::ReportsUsageSetting>(
             &h,
             crate::service::SET_REPORTS_USAGE,
-            "meridian.v1.SetReportsUsageRequest",
-            meridian_domain::v1::SetReportsUsageRequest {
+            "meridian.v1.SetReportsInstrumentUsageRequest",
+            meridian_domain::v1::SetReportsInstrumentUsageRequest {
                 reports_usage: on,
                 reason: reason.into(),
             },
@@ -4240,11 +4241,11 @@ async fn the_usage_report_is_on_until_a_deployment_admin_turns_it_off_saying_why
             .reports_usage
     );
     assert!(!h.store.reports_usage().unwrap());
-    let listed: meridian_domain::v1::ListUsageReportsReply = ask(
+    let listed: meridian_domain::v1::ListInstrumentUsageReportsReply = ask(
         &h,
         crate::service::LIST_USAGE_REPORTS,
-        "meridian.v1.ListUsageReportsRequest",
-        meridian_domain::v1::ListUsageReportsRequest {},
+        "meridian.v1.ListInstrumentUsageReportsRequest",
+        meridian_domain::v1::ListInstrumentUsageReportsRequest {},
     )
     .await
     .unwrap();
@@ -4281,11 +4282,11 @@ async fn the_licensed_schemes_are_declared_from_the_licence_list_saying_why() {
     assert_eq!(setting.licensed_schemes, vec!["cusip", "sedol"]);
     assert!(setting.reports_usage);
     assert_eq!(h.store.licensed_schemes().unwrap(), vec!["cusip", "sedol"]);
-    let listed: meridian_domain::v1::ListUsageReportsReply = ask(
+    let listed: meridian_domain::v1::ListInstrumentUsageReportsReply = ask(
         &h,
         crate::service::LIST_USAGE_REPORTS,
-        "meridian.v1.ListUsageReportsRequest",
-        meridian_domain::v1::ListUsageReportsRequest {},
+        "meridian.v1.ListInstrumentUsageReportsRequest",
+        meridian_domain::v1::ListInstrumentUsageReportsRequest {},
     )
     .await
     .unwrap();
@@ -4400,11 +4401,11 @@ async fn unlink_all_and_close_withdraws_each_grant_and_closes_or_changes_nothing
 async fn the_reports_read_answers_the_setting_in_force() {
     let h = harness("dashboard-1");
     let read = || async {
-        ask::<_, meridian_domain::v1::ListUsageReportsReply>(
+        ask::<_, meridian_domain::v1::ListInstrumentUsageReportsReply>(
             &h,
             crate::service::LIST_USAGE_REPORTS,
-            "meridian.v1.ListUsageReportsRequest",
-            meridian_domain::v1::ListUsageReportsRequest {},
+            "meridian.v1.ListInstrumentUsageReportsRequest",
+            meridian_domain::v1::ListInstrumentUsageReportsRequest {},
         )
         .await
         .unwrap()
@@ -4539,8 +4540,8 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
     let configured: PluginConfiguration = ask(
         &h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap();

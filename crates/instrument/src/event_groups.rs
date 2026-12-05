@@ -404,7 +404,7 @@ pub fn report(
         series_id: request.series_id.clone(),
         version,
         valid_from_ns,
-        record_time_ns: now_ns,
+        recorded_at_ns: now_ns,
         provisional: true,
         sequence: 0,
     };

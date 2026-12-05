@@ -14,12 +14,6 @@
       "message": "meridian.v1.AccountFiguresRecordedEvent"
     },
     {
-      "account_field": "unscoped",
-      "arm": null,
-      "caught_up_by": null,
-      "message": "meridian.v1.AccountsRequest"
-    },
-    {
       "account_field": "re_resolution.account_id",
       "arm": 24,
       "caught_up_by": "ListActivities",
@@ -132,6 +126,12 @@
       "arm": null,
       "caught_up_by": null,
       "message": "meridian.v1.ListAccountFiguresRequest"
+    },
+    {
+      "account_field": "unscoped",
+      "arm": null,
+      "caught_up_by": null,
+      "message": "meridian.v1.ListAccountsRequest"
     },
     {
       "account_field": "account_id",
@@ -380,12 +380,6 @@
       "message": "meridian.v1.ObservationsWantedEvent"
     },
     {
-      "account_field": "account_id",
-      "arm": null,
-      "caught_up_by": null,
-      "message": "meridian.v1.OrderHistoryRequest"
-    },
-    {
       "account_field": "order.account_id",
       "arm": 31,
       "caught_up_by": "ListOrders",
@@ -462,6 +456,12 @@
       "arm": null,
       "caught_up_by": null,
       "message": "meridian.v1.ReadLocalRecordOrdersRequest"
+    },
+    {
+      "account_field": "account_id",
+      "arm": null,
+      "caught_up_by": null,
+      "message": "meridian.v1.ReadOrderHistoryRequest"
     },
     {
       "account_field": "unscoped",

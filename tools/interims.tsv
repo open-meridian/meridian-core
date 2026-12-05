@@ -1,5 +1,6 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31a.
 # version	place	reason
+v31b	tools/pins-allowlist.txt	interop reads the SDK's contract-31 branch while contract 31's renamed rpcs are held unmerged; G9 names a release again
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the platform runs read meridian-platform's main, as design's gates read their siblings; pinned to a platform commit with the bundle
@@ -73,12 +74,14 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record holds
+v32	crates/runtime/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	PriceBatchReply.pricing_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance, security gap to v32.3
+v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
 v32	crates/runtime/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
 v32	crates/runtime/tests/it/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/runtime/tests/it/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	deploy/contract/components.json	

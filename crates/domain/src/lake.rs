@@ -994,7 +994,7 @@ pub fn entitled_fields(
     for entitlement in event
         .entitlements
         .iter()
-        .filter(|e| e.instance == instance && e.allowed)
+        .filter(|e| e.instance_id == instance && e.allowed)
     {
         if !event
             .datasets

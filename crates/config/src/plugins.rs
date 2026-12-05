@@ -20,8 +20,8 @@ use std::time::Duration;
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
     AllowArchiveRequest, CreatePluginReply, CreatePluginRequest, LaunchPluginRequest,
-    PluginArchive, PluginCatalogue, PluginCatalogueRequest, PluginLaunch, PluginLaunchState,
-    PluginMetadata, PluginVersion, ReadPluginDocumentationReply, ReadPluginDocumentationRequest,
+    PluginArchive, PluginCatalogue, PluginLaunch, PluginLaunchState, PluginMetadata, PluginVersion,
+    ReadPluginCatalogueRequest, ReadPluginDocumentationReply, ReadPluginDocumentationRequest,
     RecordPluginUploadRequest, RemovePluginReply, RemovePluginRequest, RetirePluginVersionRequest,
     SidecarLimits, StopPluginRequest, WithdrawArchiveRequest,
 };
@@ -1822,10 +1822,10 @@ pub fn serve_plugins_on(
         &plugins,
         PLUGIN_CATALOGUE,
         (
-            "meridian.v1.PluginCatalogueRequest",
+            "meridian.v1.ReadPluginCatalogueRequest",
             "meridian.v1.PluginCatalogue",
         ),
-        |plugins, request: PluginCatalogueRequest, _| -> Result<PluginCatalogue, String> {
+        |plugins, request: ReadPluginCatalogueRequest, _| -> Result<PluginCatalogue, String> {
             // A retired version is no longer listed (W8.15, contract v25);
             // its record is kept.
             let mut catalogue = plugins.snapshot()?.catalogue.clone();

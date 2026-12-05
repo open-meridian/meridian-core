@@ -193,7 +193,7 @@ def run():
          and again.get("ticket_id") == t3, f"step 3, again: {again}")
     must(ticket_row(store(), t3)[10] == "2", "step 3: the repeat did not fold into one row")
     about = stand_in("ada", "write", title="About custody", key="about-1", about="custody")
-    must(about.get("code") == "INVALID_ARGUMENT" and "concerns.instance: custody is another plugin"
+    must(about.get("code") == "INVALID_ARGUMENT" and "concerns.instance_id: custody is another plugin"
          in about.get("detail", ""), f"step 3, about custody: {about}")
     reading = stand_in("ben", "read", title="A reader saw something", key="ben-1")
     must(reading.get("outcome") == "made", f"step 3, Ben at read: {reading}")

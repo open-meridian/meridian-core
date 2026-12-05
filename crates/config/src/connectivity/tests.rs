@@ -9,7 +9,7 @@ use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
     AccountRecord, DefineAccountRequest, DiagnosticBundle, DiagnosticBundleReceipt,
     LinkConnectivityRequest, MapVenueAccountRequest, PluginConfiguration,
-    PluginConfigurationRequest, ReadVenueCatalogueReply, ReadVenueCatalogueRequest,
+    ReadPluginConfigurationRequest, ReadVenueCatalogueReply, ReadVenueCatalogueRequest,
     RedeemClaimCodeReply, SetConnectivityAvailableRequest, VenueCatalogue, VenueCatalogueEvent,
     VenueOrderType,
 };
@@ -188,8 +188,8 @@ async fn configuration(h: &Harness, instance: &str) -> PluginConfiguration {
         .as_instance(instance)
         .call(
             PLUGIN_CONFIGURATION,
-            "meridian.v1.PluginConfigurationRequest",
-            PluginConfigurationRequest {}.encode_to_vec(),
+            "meridian.v1.ReadPluginConfigurationRequest",
+            ReadPluginConfigurationRequest {}.encode_to_vec(),
             None,
             None,
         )
@@ -496,8 +496,8 @@ async fn the_dashboard_reads_each_link_and_each_ems_map_with_the_access_records(
     let records: meridian_domain::v1::AccessRecords = ask(
         h.as_instance("dashboard"),
         crate::service::ACCESS_RECORDS,
-        "meridian.v1.AccessRecordsRequest",
-        meridian_domain::v1::AccessRecordsRequest {},
+        "meridian.v1.ReadAccessRecordsRequest",
+        meridian_domain::v1::ReadAccessRecordsRequest {},
         ADA,
     )
     .await

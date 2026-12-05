@@ -1572,8 +1572,8 @@ async fn a_fill_after_the_cancel_is_a_late_fact_and_an_overfill_does_not_tie_out
     let refused = order_command(
         &w,
         ACKNOWLEDGE_FLAG,
-        "meridian.v1.AcknowledgeFlagRequest",
-        &AcknowledgeFlagRequest {
+        "meridian.v1.AcknowledgeOrderConditionRequest",
+        &AcknowledgeOrderConditionRequest {
             order_id: order.order_id.clone(),
             condition: OrderCondition::DoesNotTieOut as i32,
             ..Default::default()
@@ -1586,8 +1586,8 @@ async fn a_fill_after_the_cancel_is_a_late_fact_and_an_overfill_does_not_tie_out
     let acknowledged = order_command(
         &w,
         ACKNOWLEDGE_FLAG,
-        "meridian.v1.AcknowledgeFlagRequest",
-        &AcknowledgeFlagRequest {
+        "meridian.v1.AcknowledgeOrderConditionRequest",
+        &AcknowledgeOrderConditionRequest {
             order_id: order.order_id.clone(),
             condition: OrderCondition::LateFact as i32,
             reason: "late fill confirmed with the broker".into(),
@@ -1885,7 +1885,7 @@ async fn trading_instructions_are_journalled_in_their_partitions_and_read_with_t
     .unwrap();
     assert_eq!(listed.instructions.len(), 4);
     let control_head = listed
-        .as_of
+        .watermark
         .unwrap()
         .partitions
         .iter()

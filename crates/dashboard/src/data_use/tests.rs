@@ -42,7 +42,7 @@ fn listed(datasets: &[(&str, Option<ProfessionalDefinition>, &str, &[&str])]) ->
             .iter()
             .map(|(dataset, _, _, _)| DatasetRef {
                 dataset: (*dataset).into(),
-                instance: "feed-1".into(),
+                instance_id: "feed-1".into(),
                 vendor: "Feed Co".into(),
                 declaration: Some(DatasetDeclaration {
                     key: "daily".into(),
@@ -61,7 +61,7 @@ fn listed(datasets: &[(&str, Option<ProfessionalDefinition>, &str, &[&str])]) ->
             .flat_map(|(dataset, _, _, instances)| {
                 instances.iter().map(move |instance| DatasetEntitlement {
                     dataset: (*dataset).into(),
-                    instance: (*instance).into(),
+                    instance_id: (*instance).into(),
                     allowed: true,
                     ..Default::default()
                 })

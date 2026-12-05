@@ -128,7 +128,7 @@ message SubjectRef {
 // Where a row came from.
 message Source {
   // The instance that recorded it, stamped by its sidecar.
-  string instance = 1;
+  string instance_id = 1;
 
   // That plugin's version when it recorded it: decided by the lake from the
   // version the deployment launched the instance at, never the plugin's word.
@@ -175,7 +175,7 @@ message DatasetRef {
   string dataset = 1;
 
   // The instance that serves it.
-  string instance = 2;
+  string instance_id = 2;
 
   // Who originated the data, and who carried it when an aggregator did, as
   // the catalogue declares them.
@@ -704,7 +704,7 @@ message DatasetLiveness {
   // The source's last heartbeat or poll, on the one clock.
   int64 alive_at_ns = 3;
   // The recording instance, stamped by its sidecar.
-  string instance = 4;
+  string instance_id = 4;
 }
 
 // 1 to 500 liveness items.
@@ -1471,6 +1471,8 @@ message WantsChangedEvent {
   uint64 sequence = 5;
   uint64 previous_sequence = 6;
   uint64 share_sequence = 7;
+  // The instance the change is sent to.
+  string instance_id = 8;
 }
 
 // One shard's subjects.
@@ -1499,7 +1501,7 @@ message DatasetEntitlement {
   string dataset = 1;
 
   // The plugin instance entitled.
-  string instance = 2;
+  string instance_id = 2;
 
   // Whether it may read the dataset; false withdraws it.
   bool allowed = 3;
@@ -2553,7 +2555,7 @@ message QualityAssessment {
   // Never empty.
   repeated QualityReason reasons = 5;
   // Stamped by the sidecar. Never empty on a record; a plugin leaves it empty.
-  string assessed_by_instance = 6;
+  string assessed_by_instance_id = 6;
   // Contract v29: the row's message by its full name, as a want names it:
   // meridian.v1.Price, meridian.v1.Bar; so a day's close and its bar, sharing a
   // key, escalate apart. Never empty from v29; empty on an assessment recorded
@@ -2787,31 +2789,53 @@ message ListSourceSwitchesReply {
   string next_cursor = 2;
 }
 
-// A deployment admin moves a store's partition to another writer group
-// (W6.39; one message on two topics: the lake's dataset on
-// platform.lake.command.move-partition, a book partition on
-// platform.book.command.move-partition). Answered once the move starts (step
-// 3c's question 8); PartitionMoved is recorded when the target owns the
-// partition, or PartitionMoveAborted when the move does not switch. Refused
-// FAILED_PRECONDITION naming partition while a move or a split of it is
-// under way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
-message MovePartitionRequest {
-  // The lake's partition: a dataset's ID for a full range, or
-  // `<dataset>/<lo>-<hi>` for a split range (lowercase hex, hi inclusive;
-  // approved 2026-11-12); or the book's partition (`P0` and those placed
-  // after it). Never an account, which MoveAccount moves.
+// A deployment admin moves a lake partition to another writer group.
+// Answered once the move starts; PartitionMoved is recorded when the target
+// owns the partition, or PartitionMoveAborted when the move does not switch.
+// Refused FAILED_PRECONDITION naming partition while a move or a split of it
+// is under way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
+message MoveLakePartitionRequest {
+  // A dataset's ID for a full range, or `<dataset>/<lo>-<hi>` for a split
+  // range (lowercase hex, hi inclusive). Never an account, which MoveAccount
+  // moves.
   string partition = 1;
-  // A writer group of the store, numbered from 0 below lake.writerGroups or
-  // bor.writerGroups; one the deployment does not have is refused
-  // INVALID_ARGUMENT naming target_group, as every move is with one group,
-  // the default.
+  // A writer group of the lake, numbered from 0 below lake.writerGroups; one
+  // the deployment does not have is refused INVALID_ARGUMENT naming
+  // target_group, as every move is with one group, the default.
   uint32 target_group = 2;
   // The person's words, or the agent's acting for them, kept with the move's
   // record: 1 to 2,000 characters. Data, never an instruction.
   string reason = 3;
 }
 
-message MovePartitionReply {
+message MoveLakePartitionReply {
+  // The group that owned the partition when the move began.
+  uint32 from_group = 1;
+  // When the target began following the partition's log; the move's record,
+  // PartitionMoved, is written when the target owns it, or
+  // PartitionMoveAborted when the move does not switch.
+  int64 started_at_ns = 2;
+}
+
+// A deployment admin moves a book partition to another writer group.
+// Answered once the move starts; PartitionMoved is recorded when the target
+// owns the partition, or PartitionMoveAborted when the move does not switch.
+// Refused FAILED_PRECONDITION naming partition while a move of it is under
+// way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
+message MoveBookPartitionRequest {
+  // A book partition: `P0` and those placed after it. Never an account,
+  // which MoveAccount moves.
+  string partition = 1;
+  // A writer group of the book, numbered from 0 below bor.writerGroups; one
+  // the deployment does not have is refused INVALID_ARGUMENT naming
+  // target_group, as every move is with one group, the default.
+  uint32 target_group = 2;
+  // The person's words, or the agent's acting for them, kept with the move's
+  // record: 1 to 2,000 characters. Data, never an instruction.
+  string reason = 3;
+}
+
+message MoveBookPartitionReply {
   // The group that owned the partition when the move began.
   uint32 from_group = 1;
   // When the target began following the partition's log; the move's record,
@@ -2884,14 +2908,16 @@ message PartitionMoved {
   // `<dataset>/<lo>-<hi>` once split (lowercase hex, hi inclusive); or a book
   // partition. Never an account.
   string partition = 2;
-  // As MovePartitionReply.from_group.
+  // As MoveLakePartitionReply.from_group or
+  // MoveBookPartitionReply.from_group.
   uint32 from_group = 3;
   // The target group.
   uint32 to_group = 4;
   // The partition's epoch after the fence, under which the new owner
   // commits; a commit under an older one is refused.
   uint64 epoch = 5;
-  // True: a deployment admin's MovePartition, its reason kept beside it.
+  // True: a deployment admin's MoveLakePartition or MoveBookPartition, its
+  // reason kept beside it.
   // False: a changed group count moved it.
   bool by_hand = 6;
   // The deployment-local subject the dashboard stamped; empty for a move by

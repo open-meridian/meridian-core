@@ -303,7 +303,7 @@ impl Launcher {
             let mut entitled: Vec<&str> = event
                 .entitlements
                 .iter()
-                .filter(|e| e.allowed && e.instance == instance)
+                .filter(|e| e.allowed && e.instance_id == instance)
                 .filter(|e| event.datasets.iter().any(|d| d.dataset == e.dataset))
                 .map(|e| e.dataset.as_str())
                 .collect();

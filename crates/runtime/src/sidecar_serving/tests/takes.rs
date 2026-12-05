@@ -137,7 +137,7 @@ async fn deployment() -> Deployment {
     lake.configured(&EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: "feed-1:prices".into(),
-            instance: "feed-1".into(),
+            instance_id: "feed-1".into(),
             vendor: "Vendor".into(),
             declaration: Some(DatasetDeclaration {
                 key: "prices".into(),
@@ -153,7 +153,7 @@ async fn deployment() -> Deployment {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: "feed-1:prices".into(),
-            instance: "reporting-1".into(),
+            instance_id: "reporting-1".into(),
             allowed: true,
             ..Default::default()
         }],

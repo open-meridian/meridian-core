@@ -35,7 +35,7 @@ fn listed(alive_ago_s: Option<i64>) -> ListDatasetsReply {
     ListDatasetsReply {
         datasets: vec![DatasetRef {
             dataset: "alpaca-1:bars".into(),
-            instance: "alpaca-1".into(),
+            instance_id: "alpaca-1".into(),
             // A ceiling long past: no staleness is judged here.
             stale_after_ns: 60 * S,
             liveness: alive_ago_s

@@ -187,7 +187,7 @@ pub(crate) fn stores() -> Stores {
                     position(YES, "100", vec![lot("100", "42.00", "")]),
                 ],
                 next_cursor: String::new(),
-                as_of: Some(Watermark {
+                watermark: Some(Watermark {
                     partitions: vec![PartitionSequence {
                         partition: request.account_id,
                         sequence: 81234,
@@ -1124,7 +1124,7 @@ async fn a_routed_model_is_priced_by_its_plugin_once_per_batch_or_not_evaluated(
                     }
                 })
                 .collect();
-            let reply = PriceBatchReply {
+            let reply = AnswerPriceBatchRequest {
                 batch_id: batch.batch_id.clone(),
                 values,
                 sensitivities: Vec::new(),
@@ -1132,7 +1132,7 @@ async fn a_routed_model_is_priced_by_its_plugin_once_per_batch_or_not_evaluated(
             };
             bus.call(
                 topics::ANSWER_PRICE_BATCH,
-                "meridian.v1.PriceBatchReply",
+                "meridian.v1.AnswerPriceBatchRequest",
                 reply.encode_to_vec(),
                 None,
                 None,
@@ -1390,8 +1390,8 @@ async fn an_execution_cost_job_reads_the_order_path_and_records_its_rows() {
     serve_store(
         &stores,
         topics::ORDER_HISTORY,
-        "meridian.v1.OrderHistoryReply",
-        |_request: OrderHistoryRequest| OrderHistoryReply {
+        "meridian.v1.ReadOrderHistoryReply",
+        |_request: ReadOrderHistoryRequest| ReadOrderHistoryReply {
             entries: vec![
                 EntryMeta {
                     kind: "order-proposed".into(),
@@ -1734,7 +1734,7 @@ fn chain_stores_paying(
             meridian_domain::v1::ListDatasetsReply {
                 datasets: vec![meridian_domain::v1::DatasetRef {
                     dataset: "tradier-1:options".into(),
-                    instance: "tradier-1".into(),
+                    instance_id: "tradier-1".into(),
                     declaration: Some(meridian_pb::v1::DatasetDeclaration {
                         key: "options".into(),
                         day_time_zone: "America/New_York".into(),
@@ -2598,7 +2598,7 @@ fn wide_stores(n: usize, delay: Duration) -> (Stores, Arc<std::sync::atomic::Ato
                 }])
                 .collect(),
             next_cursor: String::new(),
-            as_of: Some(Watermark {
+            watermark: Some(Watermark {
                 partitions: vec![PartitionSequence {
                     partition: request.account_id,
                     sequence: 1,
