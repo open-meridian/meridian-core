@@ -1,0 +1,322 @@
+//! The one derivation of a venue execution ID, for a fill whose venue states
+//! none (contract 31; the book's posting rules, section 9 item 3), and the
+//! fact's key the book's repeat check reads (`fill:` + the ID). A pure
+//! function: contract 31 sends no refusal of it, and the derivation is the
+//! SDK's to make; core's is the second implementation its golden vectors
+//! are checked against.
+//!
+//! `d1:` followed by the lowercase hexadecimal SHA-256 of P, P being seven
+//! fields in order, each its length in bytes (a 4-byte big-endian unsigned
+//! integer) followed by its UTF-8 bytes: the label `meridian/execution-id/1`;
+//! the venue's order ID exactly as stated; `sequence` or `index`; the
+//! sequence as stated, or the fill index counted from 1, in base 10; the
+//! trade time in nanoseconds since the epoch, base 10, `0` where the venue
+//! states none; the fill's price and its own quantity, each a canonical
+//! decimal. Never a cumulative quantity.
+
+/// The label hashed first, naming this derivation's form.
+pub const LABEL: &str = "meridian/execution-id/1";
+
+/// The prefix of a derived ID: `d1` names this derivation.
+pub const PREFIX: &str = "d1:";
+
+/// Where the fill stands among the order's fills, as the venue gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place<'a> {
+    /// The venue's own trade sequence or trade number for the fill, exactly
+    /// as stated.
+    Sequence(&'a str),
+    /// The fill's place among the order's fills in the venue's own order,
+    /// counted from 1.
+    Index(u64),
+}
+
+/// A fill as the venue states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fill<'a> {
+    /// The venue's order ID exactly as stated: never trimmed, case-changed
+    /// or normalised; never empty.
+    pub order_id: &'a str,
+    pub place: Place<'a>,
+    /// The trade time the venue states, in nanoseconds since
+    /// 1970-01-01T00:00:00Z; 0 where it states none, never a local clock's.
+    pub trade_time_ns: u64,
+    /// The fill's price and its own quantity, as the venue's text.
+    pub price: &'a str,
+    pub quantity: &'a str,
+}
+
+/// Why no ID is derived: the field that cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotDerived {
+    /// The venue's order ID is empty.
+    OrderId,
+    /// The price is not a decimal.
+    Price,
+    /// The quantity is not a decimal.
+    Quantity,
+}
+
+/// The venue execution ID derived for `fill`.
+pub fn derived(fill: &Fill<'_>) -> Result<String, NotDerived> {
+    if fill.order_id.is_empty() {
+        return Err(NotDerived::OrderId);
+    }
+    let price = canonical_decimal(fill.price).ok_or(NotDerived::Price)?;
+    let quantity = canonical_decimal(fill.quantity).ok_or(NotDerived::Quantity)?;
+    let (kind, place) = match fill.place {
+        Place::Sequence(sequence) => ("sequence", sequence.to_string()),
+        Place::Index(index) => ("index", index.to_string()),
+    };
+    let time = fill.trade_time_ns.to_string();
+    let mut p = Vec::new();
+    for field in [
+        LABEL,
+        fill.order_id,
+        kind,
+        place.as_str(),
+        time.as_str(),
+        price.as_str(),
+        quantity.as_str(),
+    ] {
+        let length = u32::try_from(field.len()).expect("a field under 2^32 bytes");
+        p.extend_from_slice(&length.to_be_bytes());
+        p.extend_from_slice(field.as_bytes());
+    }
+    let digest = meridian_changes::integrity::digest(&p);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("{PREFIX}{hex}"))
+}
+
+/// The fact's key (M3 row 48): `fill:` followed by the venue execution ID,
+/// stated or derived. A composition, not a second derivation.
+pub fn fact_key(venue_execution_id: &str) -> String {
+    format!("fill:{venue_execution_id}")
+}
+
+/// The most an exponent in a venue's decimal text may move its point: past
+/// it the text is not read, rather than written out at any length.
+const MOST_EXPONENT: i64 = 1_000;
+
+/// A decimal read from the venue's text exactly, never through a binary
+/// float, written canonically: `-` only below zero; the integer digits with
+/// no leading zero (`0` if none); then, only if the fraction is not zero,
+/// `.` and its digits with no trailing zero. No exponent, `+` or separator;
+/// zero is `0`. The text read is an optional sign, digits with at most one
+/// point, and an optional exponent (`e` or `E`, an optional sign, digits).
+/// None where the text is not such a decimal.
+pub fn canonical_decimal(text: &str) -> Option<String> {
+    let (negative, rest) = match text.as_bytes().first()? {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => {
+            let said = &rest[at + 1..];
+            let digits = said.strip_prefix(['+', '-']).unwrap_or(said);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let exponent: i64 = said.parse().ok()?;
+            if exponent.abs() > MOST_EXPONENT {
+                return None;
+            }
+            (&rest[..at], exponent)
+        }
+        None => (rest, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // Every digit, and where the point falls among them once the exponent
+    // has moved it.
+    let digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+    let point = i64::try_from(whole.len()).ok()? + exponent;
+    let digit_at = |i: i64| -> u8 {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| digits.get(i).copied())
+            .unwrap_or(b'0')
+    };
+    let last = i64::try_from(digits.len()).ok()?.max(point);
+    let integer: String = (0..point.max(0))
+        .map(|i| char::from(digit_at(i)))
+        .collect::<String>()
+        .trim_start_matches('0')
+        .to_string();
+    let fraction: String = (point..last)
+        .map(|i| char::from(digit_at(i)))
+        .collect::<String>()
+        .trim_end_matches('0')
+        .to_string();
+    let integer = if integer.is_empty() {
+        "0".to_string()
+    } else {
+        integer
+    };
+    let zero = integer == "0" && fraction.is_empty();
+    let mut written = String::new();
+    if negative && !zero {
+        written.push('-');
+    }
+    written.push_str(&integer);
+    if !fraction.is_empty() {
+        written.push('.');
+        written.push_str(&fraction);
+    }
+    Some(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill<'a>(
+        order_id: &'a str,
+        place: Place<'a>,
+        trade_time_ns: u64,
+        price: &'a str,
+        quantity: &'a str,
+    ) -> Fill<'a> {
+        Fill {
+            order_id,
+            place,
+            trade_time_ns,
+            price,
+            quantity,
+        }
+    }
+
+    /// The spec's check values A and C (the book's posting rules, section 9
+    /// item 3), byte for byte.
+    #[test]
+    fn the_derived_execution_id_equals_the_specs_check_values() {
+        let a = fill(
+            "O-1001",
+            Place::Sequence("7"),
+            1_764_662_400_123_000_000,
+            "101.25",
+            "300",
+        );
+        assert_eq!(
+            derived(&a).unwrap(),
+            "d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"
+        );
+        let c = fill(
+            "注文-Ω-7",
+            Place::Sequence("T42"),
+            1_764_662_400_123_456_789,
+            "-3.5",
+            "1",
+        );
+        assert_eq!(
+            derived(&c).unwrap(),
+            "d1:8195e6958896b9f6b36f01a2330bc4d93602ff9cb776cc8ff181292bc7f26fd4"
+        );
+        assert_eq!(derived(&a).unwrap().len(), 67);
+    }
+
+    /// The CTO's further cases (reports/2026-11-30-cto-p31-plan, "Golden-
+    /// vector inputs"): B, a fill index; D, no time stated; E, A's numbers
+    /// before they are canonical; F, B's place named as a sequence.
+    #[test]
+    fn a_fill_index_no_time_and_unnormalised_numbers_derive_the_ctos_check_values() {
+        let b = fill(
+            "5f2a9c",
+            Place::Index(2),
+            1_764_662_400_000_000_000,
+            "0.00012345",
+            "1500.5",
+        );
+        assert_eq!(
+            derived(&b).unwrap(),
+            "d1:a237c97ccaf462a92c861dd1e3a2b0c128043e0989b191af0b1ddde2a7f6dd55"
+        );
+        let d = fill("O-1001", Place::Index(1), 0, "101.25", "300");
+        assert_eq!(
+            derived(&d).unwrap(),
+            "d1:d90601d2ed5aa59a2a8671494bd12a8fdb73ee012d0a9af1d035f965d8b98bbd"
+        );
+        let e = fill(
+            "O-1001",
+            Place::Sequence("7"),
+            1_764_662_400_123_000_000,
+            "0101.2500",
+            "3.00E+2",
+        );
+        assert_eq!(
+            derived(&e).unwrap(),
+            "d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"
+        );
+        let f = Fill {
+            place: Place::Sequence("2"),
+            ..b
+        };
+        assert_eq!(
+            derived(&f).unwrap(),
+            "d1:f5a385bd697b400eea83d9945d04418198a0516f1510361ac21a51a2c7624b82"
+        );
+    }
+
+    #[test]
+    fn an_empty_order_id_or_a_number_that_is_not_a_decimal_derives_nothing() {
+        let a = fill("O-1001", Place::Sequence("7"), 0, "101.25", "300");
+        assert_eq!(
+            derived(&Fill { order_id: "", ..a }),
+            Err(NotDerived::OrderId)
+        );
+        assert_eq!(
+            derived(&Fill {
+                price: "1,000",
+                ..a
+            }),
+            Err(NotDerived::Price)
+        );
+        assert_eq!(
+            derived(&Fill {
+                quantity: "NaN",
+                ..a
+            }),
+            Err(NotDerived::Quantity)
+        );
+    }
+
+    #[test]
+    fn a_canonical_decimal_has_no_leading_or_trailing_zero_exponent_or_plus() {
+        for (text, written) in [
+            ("0", "0"),
+            ("-0.0", "0"),
+            ("+7", "7"),
+            ("007.50", "7.5"),
+            (".5", "0.5"),
+            ("5.", "5"),
+            ("-3.5", "-3.5"),
+            ("1.5e3", "1500"),
+            ("1500E-3", "1.5"),
+            ("12e-5", "0.00012"),
+            ("0.00012345", "0.00012345"),
+        ] {
+            assert_eq!(canonical_decimal(text).as_deref(), Some(written), "{text}");
+        }
+        for text in [
+            "", "-", ".", "1e", "1e+", "1.2.3", "1 000", "0x10", "1e1001",
+        ] {
+            assert_eq!(canonical_decimal(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_facts_key_is_fill_followed_by_the_execution_id() {
+        assert_eq!(
+            fact_key("d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"),
+            "fill:d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"
+        );
+    }
+}

@@ -215,4 +215,34 @@ mod tests {
         assert_eq!(placed("d", &ranges, 0x0001), "d/0000-7fff");
         assert_eq!(placed("d", &[], 0x0001), "d");
     }
+
+    /// The slot map's golden vectors (contract 31; M5 §13 item 3, the
+    /// identity and routing spec's slot map): the first subject's UTF-8 as
+    /// sent, non-ASCII included, with no normalisation, in a space of 65,536
+    /// slots whose range bounds are inclusive lowercase hex.
+    #[test]
+    fn a_non_ascii_subjects_slot_is_sha256_of_its_utf8_as_sent_never_normalised() {
+        assert_eq!(hash("注文-Ω-7"), 0x993e);
+        assert_eq!(hash("Ünï-1"), 0x2f62);
+        assert_eq!(hash("😀x"), 0x10f5);
+        // U+00E9 and its decomposed form, e and U+0301: two subjects.
+        assert_eq!(hash("INS-\u{e9}"), 0xc5be);
+        assert_eq!(hash("INS-e\u{301}"), 0xe735);
+        assert_eq!(u32::from(TOP) + 1, 65_536);
+        let split = halves(0, TOP).unwrap();
+        let ranges: Vec<Open> = [split.0, split.1]
+            .into_iter()
+            .map(|(lo, hi)| Open {
+                partition: id("d", lo, hi),
+                lo,
+                hi,
+            })
+            .collect();
+        assert_eq!(placed("d", &ranges, hash("注文-Ω-7")), "d/8000-ffff");
+        assert_eq!(placed("d", &ranges, hash("😀x")), "d/0000-7fff");
+        // Each bound is inside its range: 7fff is the first half's, 8000
+        // the second's.
+        assert_eq!(placed("d", &ranges, 0x7fff), "d/0000-7fff");
+        assert_eq!(placed("d", &ranges, 0x8000), "d/8000-ffff");
+    }
 }

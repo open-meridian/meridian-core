@@ -723,6 +723,23 @@ mod tests {
         assert_eq!(weight("INS-00001", 1), 0xfe8f_7d80_a478_e05f);
     }
 
+    /// The wants share rule's golden vectors with non-ASCII subjects
+    /// (contract 31; the P31 plan's section 7): a subject's UTF-8 bytes as
+    /// sent, never normalised, weighed at each shard, and kept by the shard
+    /// it weighs most at.
+    #[test]
+    fn a_non_ascii_subject_weighs_and_is_kept_alike_in_every_release() {
+        assert_eq!(weight("注文-Ω-7", 0), 0x52f4_abec_f1b4_a5f3);
+        assert_eq!(weight("注文-Ω-7", 1), 0x87fb_806b_3674_3601);
+        assert_eq!(weight("注文-Ω-7", 2), 0x57ca_e9b6_d831_00e1);
+        assert_eq!(weight("Ünï-1", 2), 0x9b8b_785e_8d1a_9da6);
+        assert_eq!(weight("😀x", 1), 0xca77_adb8_c1c4_66dd);
+        let live: BTreeSet<u32> = [0, 1, 2].into_iter().collect();
+        assert_eq!(keeper("注文-Ω-7", &live), Some(1));
+        assert_eq!(keeper("Ünï-1", &live), Some(2));
+        assert_eq!(keeper("😀x", &live), Some(1));
+    }
+
     #[test]
     fn two_shards_hand_on_a_want_s_subjects_once_each_between_them() {
         let (a, b) = (Shards::new(0), Shards::new(1));

@@ -63,6 +63,8 @@ use meridian_domain::v1::{
 pub use meridian_pb::v1::AccessLevel;
 use meridian_pb::v1::{PersonAccess, ReadPluginAccessReply, RoleAccess, UserGroupAccess};
 
+pub mod scope_digest;
+
 /// The built-in access group of the dashboard's own capabilities. Reaches no
 /// plugin and no account; cannot be edited, deleted, or left without a
 /// permission.

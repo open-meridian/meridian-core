@@ -9,3 +9,4 @@ description = "Who may reach what: a person's access and a plugin's scope, evalu
 [dependencies]
 meridian-domain.workspace = true
 meridian-pb.workspace = true
+sha2.workspace = true
