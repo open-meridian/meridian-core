@@ -45,9 +45,9 @@ use meridian_domain::v1::{
     ListOutcomesReply, ListOutcomesRequest, ListPricesReply, ListPricesRequest, ListQuotesReply,
     ListQuotesRequest, ListSourcePrioritiesReply, ListSourcePrioritiesRequest, ListTradesReply,
     ListTradesRequest, MissingInstrumentDetectedEvent, MissingVenueDetectedEvent,
-    ObservationsWantedEvent, OutcomesRecordedEvent, PluginCatalogue, PluginCatalogueRequest,
-    PluginLaunchState, PriceBasis, PriceKind, PricesRecordedEvent, QuoteCharacteristic,
-    QuotesRecordedEvent, RatesRecordedEvent, RecordBarsRequest, RecordExecutionCostsRequest,
+    ObservationsWantedEvent, OutcomesRecordedEvent, PluginCatalogue, PluginLaunchState, PriceBasis,
+    PriceKind, PricesRecordedEvent, QuoteCharacteristic, QuotesRecordedEvent, RatesRecordedEvent,
+    ReadPluginCatalogueRequest, RecordBarsRequest, RecordExecutionCostsRequest,
     RecordObservationsReply, RecordOutcomesRequest, RecordPricesRequest, RecordQuotesRequest,
     RecordTradesRequest, ResolveIdentifierReply, ResolveIdentifierRequest, ResolveInstrumentReply,
     ResolveInstrumentRequest, SetSourcePriorityRequest, SourceChoice, SourcePriority,
@@ -306,9 +306,9 @@ pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
 /// `launches_only` (contract v28's amendment, ruling 696), `ask` putting
 /// each request to the conductor.
 pub(crate) fn launches_in_pages(
-    ask: impl Fn(PluginCatalogueRequest) -> Result<PluginCatalogue, String>,
+    ask: impl Fn(ReadPluginCatalogueRequest) -> Result<PluginCatalogue, String>,
 ) -> Result<PluginCatalogue, String> {
-    let mut asked = PluginCatalogueRequest {
+    let mut asked = ReadPluginCatalogueRequest {
         launches_only: true,
         ..Default::default()
     };
@@ -1594,7 +1594,7 @@ impl Lake {
         let read = launches_in_pages(|asked| {
             self.ask(
                 PLUGIN_CATALOGUE,
-                "meridian.v1.PluginCatalogueRequest",
+                "meridian.v1.ReadPluginCatalogueRequest",
                 asked,
             )
         });
@@ -1938,7 +1938,7 @@ impl Lake {
             let data_type = row.data_type();
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
-            if source.instance != instance {
+            if source.instance_id != instance {
                 return Err(format!(
                     "{at}.meta.source.instance is not the instance recording it"
                 ));
@@ -3578,7 +3578,7 @@ impl Lake {
             }
             let source = meta.source.get_or_insert_with(Default::default);
             source.dataset = lake::EXECUTION_COST_DATASET.to_string();
-            source.instance = lake::ANALYTICS_INSTANCE.to_string();
+            source.instance_id = lake::ANALYTICS_INSTANCE.to_string();
             meta.version = 0;
             meta.sequence = 0;
             meta.previous_sequence = 0;
@@ -5834,7 +5834,7 @@ impl Lake {
             .datasets
             .iter()
             .filter(|(dataset, held)| {
-                held.instance == instance && config.serves(dataset, DataType::Trade)
+                held.instance_id == instance && config.serves(dataset, DataType::Trade)
             })
             .map(|(dataset, _)| dataset.clone())
             .collect();
@@ -6441,13 +6441,13 @@ impl Lake {
             // A data plugin learns its own datasets' licences (contract v20,
             // W10.9): the datasets its catalogue declares, beside those it
             // may read.
-            let own = matches!(&reader, Reader::Plugin(instance) if &held.instance == instance);
+            let own = matches!(&reader, Reader::Plugin(instance) if &held.instance_id == instance);
             if config.fields_for(dataset, &reader).is_none() && !own {
                 continue;
             }
             reply.datasets.push(DatasetRef {
                 unconverted_count: unconverted.get(dataset).copied().unwrap_or(0),
-                miss_count: misses.get(&held.instance).copied().unwrap_or(0),
+                miss_count: misses.get(&held.instance_id).copied().unwrap_or(0),
                 // Contract v23 (W10.9): the rows flagged on a closed day, and
                 // those outside the calendar's coverage, counted apart.
                 closed_day_count: flagged.get(dataset).map_or(0, |c| c.0),
@@ -6481,7 +6481,7 @@ impl Lake {
             .values()
             .filter(|e| match &reader {
                 Reader::Core => true,
-                Reader::Plugin(instance) => &e.instance == instance,
+                Reader::Plugin(instance) => &e.instance_id == instance,
             })
             .cloned()
             .collect();
@@ -6532,7 +6532,7 @@ impl Lake {
                 ));
             }
             // Whose it is, the lake's word, never the plugin's.
-            alive.instance = instance.clone();
+            alive.instance_id = instance.clone();
             checked.push(alive);
         }
         let mut kept = 0;
@@ -6718,10 +6718,10 @@ impl Lake {
                     state: assessment.state,
                     reasons: assessment.reasons.clone(),
                     // Stamped by the sidecar; the publisher where it is not.
-                    by_instance: if assessment.assessed_by_instance.is_empty() {
+                    by_instance: if assessment.assessed_by_instance_id.is_empty() {
                         instance.clone()
                     } else {
-                        assessment.assessed_by_instance.clone()
+                        assessment.assessed_by_instance_id.clone()
                     },
                     at_ns: now,
                 });

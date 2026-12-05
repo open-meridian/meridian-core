@@ -603,9 +603,9 @@ fn serve_enrolment_state(bus: &Arc<meridian_bus::Bus>, state: Arc<Mutex<Enrolmen
     use prost::Message;
 
     bus.serve(ENROLMENT_STATE, move |envelope| {
-        if envelope.payload_type != "meridian.v1.EnrolmentStateRequest" {
+        if envelope.payload_type != "meridian.v1.ReadEnrolmentStateRequest" {
             return Err(format!(
-                "{ENROLMENT_STATE} expects meridian.v1.EnrolmentStateRequest, and this is {}",
+                "{ENROLMENT_STATE} expects meridian.v1.ReadEnrolmentStateRequest, and this is {}",
                 envelope.payload_type
             ));
         }

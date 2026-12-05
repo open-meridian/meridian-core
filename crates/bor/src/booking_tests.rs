@@ -1784,7 +1784,12 @@ async fn a_read_of_one_account_is_answered_at_its_own_partitions_head() {
         account_id: account.into(),
         ..Default::default()
     };
-    let read = |bytes: Vec<u8>| ListOrdersReply::decode(&bytes[..]).unwrap().as_of.unwrap();
+    let read = |bytes: Vec<u8>| {
+        ListOrdersReply::decode(&bytes[..])
+            .unwrap()
+            .watermark
+            .unwrap()
+    };
     let mine = read(
         send_from(
             &w.bus,

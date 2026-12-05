@@ -24,7 +24,7 @@
 //! set, by whom and when; clearing one is an act like any other, as the
 //! form's Clear. And no tool changes who holds access: DefineUserGroup,
 //! DefineAccountGroup, DefineAccessGroup, GrantPermission and
-//! WithdrawPermission are no tool's.
+//! RevokePermission are no tool's.
 //!
 //! **One code path, two doors.** The settings tool takes the form's own
 //! field grammar as JSON -- `value.<name>`, `table.<name>[<row>].<column>`,
@@ -44,9 +44,9 @@ use std::time::Duration;
 use meridian_access::{Access, AccessLevel};
 use meridian_domain::setting_table;
 use meridian_domain::v1::{
-    AccessRecords, AllowArchiveRequest, Hold, LaunchPluginRequest, MoveRecord, PluginArchive,
-    PluginCatalogue, PluginCatalogueRequest, PluginLaunch, PluginLaunchState, PluginReport,
-    PluginSettingsRecord, PluginVersion, ReadMovesReply, ReadMovesRequest, SetHoldRequest,
+    AccessRecords, AllowArchiveRequest, Hold, LaunchPluginRequest, ListMovesReply,
+    ListMovesRequest, MoveRecord, PluginArchive, PluginCatalogue, PluginLaunch, PluginLaunchState,
+    PluginReport, PluginSettingsRecord, PluginVersion, ReadPluginCatalogueRequest, SetHoldRequest,
     SettingLastChange, StopPluginRequest, WithdrawArchiveRequest,
 };
 use meridian_pb::v1::{
@@ -733,7 +733,7 @@ fn move_json(record: &MoveRecord) -> Value {
     })
 }
 
-fn moves_json(reply: &ReadMovesReply) -> Value {
+fn moves_json(reply: &ListMovesReply) -> Value {
     json!({
         "moves": reply.moves.iter().map(move_json).collect::<Vec<_>>(),
         "next_cursor": reply.next_cursor,
@@ -1715,13 +1715,13 @@ impl Context<'_> {
     }
 
     /// ReadMoves, for the person through the delegation.
-    async fn moves(&self, instance: &str, cursor: &str) -> Result<ReadMovesReply, Value> {
+    async fn moves(&self, instance: &str, cursor: &str) -> Result<ListMovesReply, Value> {
         ask(
             self.app,
             self.caller,
             crate::archive::READ_MOVES,
-            "meridian.v1.ReadMovesRequest",
-            ReadMovesRequest {
+            "meridian.v1.ListMovesRequest",
+            ListMovesRequest {
                 plugin_instance_id: instance.to_string(),
                 cursor: cursor.to_string(),
             },
@@ -1918,7 +1918,7 @@ impl Context<'_> {
                             .unwrap_or("UNANSWERED_REASON_UNSPECIFIED"),
                     })).collect::<Vec<_>>(),
                     "datasets": reply.datasets.iter().map(|d| json!({
-                        "dataset": d.dataset, "instance": d.instance, "vendor": d.vendor,
+                        "dataset": d.dataset, "instance": d.instance_id, "vendor": d.vendor,
                     })).collect::<Vec<_>>(),
                     "truncated": reply.truncated,
                 }}),
@@ -2428,8 +2428,8 @@ impl Context<'_> {
             self.app,
             self.caller,
             crate::catalogue::PLUGIN_CATALOGUE,
-            "meridian.v1.PluginCatalogueRequest",
-            PluginCatalogueRequest {
+            "meridian.v1.ReadPluginCatalogueRequest",
+            ReadPluginCatalogueRequest {
                 page_size: page_size as i32,
                 cursor,
                 name,

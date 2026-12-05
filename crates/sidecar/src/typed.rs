@@ -98,8 +98,8 @@ const CONFIGURATION: &str = "platform.config.";
 const LINK_EXTERNAL_ACCOUNT: &str = "platform.config.command.link-external-account";
 /// A plugin's ticket, filed with the dashboard (PluginFilesTicket, W4.12).
 pub(crate) const FILE_TICKET: &str = "platform.config.command.file-ticket";
-/// What became of the tickets a plugin filed (ReadFiledTickets, W4.12).
-pub(crate) const FILED_TICKETS: &str = "platform.config.query.filed-tickets";
+/// What became of the tickets a plugin filed (ListFiledTickets, W4.12).
+pub(crate) const FILED_TICKETS: &str = "platform.config.query.list-filed-tickets";
 /// The `config` topics sent for a person at any level -- `read`, `write` or
 /// `admin` -- rather than only for an admin of the plugin: the two named
 /// exceptions of W4.9's notes (contract v13, ruled 2026-10-03). Every other
@@ -137,7 +137,7 @@ pub(crate) const BY_ID_ALONE: [&str; 25] = [
     "meridian.v1.RequestPlacementChangeRequest",
     "meridian.v1.ReportPlacementRequest",
     "meridian.v1.ReportChargeRequest",
-    "meridian.v1.AcknowledgeFlagRequest",
+    "meridian.v1.AcknowledgeOrderConditionRequest",
     "meridian.v1.RecordLocateUseRequest",
     // Contract v23 (W11.23, W11.24): executions named by their IDs alone.
     "meridian.v1.AcceptExecutionRequest",

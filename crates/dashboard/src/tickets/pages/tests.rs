@@ -87,7 +87,7 @@ async fn filed(app: &App, subject: &str, title: &str, seen: &str) -> String {
             kind: TicketKind::Defect as i32,
             concerns: Some(TicketSubject {
                 kind: "plugin".into(),
-                instance: OPS.into(),
+                instance_id: OPS.into(),
                 version: String::new(),
             }),
             ..Default::default()

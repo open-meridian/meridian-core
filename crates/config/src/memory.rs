@@ -344,14 +344,17 @@ impl Store for MemoryStore {
             .iter()
         {
             snapshot.entitlements.retain(|held| {
-                (held.dataset.as_str(), held.instance.as_str())
-                    != (entitlement.dataset.as_str(), entitlement.instance.as_str())
+                (held.dataset.as_str(), held.instance_id.as_str())
+                    != (
+                        entitlement.dataset.as_str(),
+                        entitlement.instance_id.as_str(),
+                    )
             });
             snapshot.entitlements.push(entitlement.clone());
         }
         snapshot.entitlements.sort_by(|a, b| {
-            (a.dataset.as_str(), a.instance.as_str())
-                .cmp(&(b.dataset.as_str(), b.instance.as_str()))
+            (a.dataset.as_str(), a.instance_id.as_str())
+                .cmp(&(b.dataset.as_str(), b.instance_id.as_str()))
         });
         for change in self.changes.lock().expect("store lock poisoned").iter() {
             if matches!(change.kind, ChangeKind::Set | ChangeKind::Cleared) {

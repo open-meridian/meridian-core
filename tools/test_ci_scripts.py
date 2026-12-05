@@ -25,6 +25,11 @@ of `make e2e-harness-check`.
   blocks, after the proof's read; said, and never failing (v31a item 11).
 - tools/ci-sdk.sh: interop reads the SDK release tools/ci-sdk.txt pins, and
   another ref only where a run names it, said as a warning (v31a item 11).
+  The pin is a release wherever the change goes into main; it may name a
+  branch, said as a warning, only where the change goes into another branch
+  (a contract's stage branch), read from PRE_PUSH_BASE here and from the
+  pull request's or the merge group's base in CI, and main where neither
+  says (P31a-4, 2026-12-04).
 - tools/release-candidate.sh tag --proof and read: the proof of a tree goes
   on its candidate as the list's annotations, and none without it; read
   says the list's annotations and its images' version, and fails where
@@ -501,8 +506,49 @@ esac
         self.assertIn("e2e/cluster/node-state.sh\" 200 $bad", watchdog)
 
 
+RELEASE = r"^v[0-9]+\.[0-9]+\.[0-9]+$"
+
+
+def change_target(env):
+    """The branch the change under test goes into: in CI, a pull request's
+    base (GITHUB_BASE_REF) or a merge group's (its event's
+    merge_group.base_ref); here, the pre-push gate's PRE_PUSH_BASE without
+    its remote. Main wherever none of these says: a run by hand, a push, a
+    gate with no base, an event that can't be read."""
+    if env.get("GITHUB_ACTIONS") == "true":
+        event = env.get("GITHUB_EVENT_NAME", "")
+        if event == "pull_request":
+            return env.get("GITHUB_BASE_REF", "").strip() or "main"
+        if event == "merge_group":
+            try:
+                with open(env.get("GITHUB_EVENT_PATH", "")) as f:
+                    base = json.load(f)["merge_group"]["base_ref"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return "main"
+            return re.sub(r"^refs/heads/", "", str(base).strip()) or "main"
+        return "main"
+    base = env.get("PRE_PUSH_BASE", "").strip()
+    return re.sub(r"^(refs/remotes/)?origin/", "", base) or "main"
+
+
 class SdkRef(unittest.TestCase):
     """ci-sdk.sh: which meridian-python ref interop reads."""
+
+    def holds_the_pin(self, done, ref, target):
+        """A release pin is read with no warning, whatever the target; a
+        branch pin only where the change goes into another branch than
+        main, and said there as a warning naming tools/ci-sdk.txt."""
+        self.assertEqual(done.returncode, 0, done.stdout)
+        if re.match(RELEASE, (ref or "").removeprefix("ref=")):
+            self.assertNotIn("::warning", done.stdout)
+            self.assertIn("the release tools/ci-sdk.txt names", done.stdout)
+            return
+        self.assertNotEqual(
+            target, "main",
+            f"tools/ci-sdk.txt pins {ref!r}, no release, on a change going into main",
+        )
+        self.assertIn("::warning", done.stdout)
+        self.assertIn("tools/ci-sdk.txt", done.stdout)
 
     def choose(self, *args, pin=None):
         root = tempfile.mkdtemp(prefix="c4b2-sdk-")
@@ -522,12 +568,51 @@ class SdkRef(unittest.TestCase):
                 ref = f.read().strip()
         return done, ref
 
-    def test_the_pin_is_a_release_and_is_read_by_default(self):
+    def test_the_pin_is_read_by_default_and_a_release_where_the_change_goes_into_main(self):
         done, ref = self.choose()
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertRegex(ref, r"^ref=v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertNotIn("::warning", done.stdout)
-        self.assertIn("the release tools/ci-sdk.txt names", done.stdout)
+        self.holds_the_pin(done, ref, change_target(os.environ))
+
+    def test_a_branch_pinned_on_a_change_into_main_fails(self):
+        for target in ("main", change_target({}), change_target({"PRE_PUSH_BASE": "origin/main"})):
+            done, ref = self.choose(pin="contract-31")
+            with self.assertRaises(AssertionError, msg=target):
+                self.holds_the_pin(done, ref, target)
+
+    def test_a_branch_pinned_on_a_change_into_a_stage_branch_passes_with_a_warning(self):
+        done, ref = self.choose(pin="contract-31")
+        self.holds_the_pin(done, ref, change_target({"PRE_PUSH_BASE": "origin/contract-31"}))
+
+    def test_a_release_pinned_passes_whatever_the_target(self):
+        for target in ("main", "contract-31"):
+            done, ref = self.choose(pin="v1.2.3")
+            self.holds_the_pin(done, ref, target)
+
+    def test_the_target_is_read_from_the_gate_or_ci_and_is_main_where_none_says(self):
+        root = tempfile.mkdtemp(prefix="c4b2-target-")
+        self.addCleanup(shutil.rmtree, root)
+
+        def event(base_ref):
+            path = os.path.join(root, base_ref.replace("/", "-") + ".json")
+            with open(path, "w") as f:
+                json.dump({"merge_group": {"base_ref": base_ref}}, f)
+            return path
+
+        ci = {"GITHUB_ACTIONS": "true", "PRE_PUSH_BASE": "origin/contract-31"}
+        cases = [
+            ({}, "main"),
+            ({"PRE_PUSH_BASE": "origin/main"}, "main"),
+            ({"PRE_PUSH_BASE": "origin/contract-31"}, "contract-31"),
+            ({**ci, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}, "main"),
+            ({**ci, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "contract-31"}, "contract-31"),
+            ({**ci, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": ""}, "main"),
+            ({**ci, "GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": event("refs/heads/main")}, "main"),
+            ({**ci, "GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": event("refs/heads/contract-31")},
+             "contract-31"),
+            ({**ci, "GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": os.path.join(root, "none")}, "main"),
+            ({**ci, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/contract-31"}, "main"),
+        ]
+        for env, target in cases:
+            self.assertEqual(change_target(env), target, env)
 
     def test_an_empty_input_reads_the_pin(self):
         done, ref = self.choose("", pin="v1.2.3")

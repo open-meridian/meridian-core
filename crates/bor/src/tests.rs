@@ -1440,7 +1440,7 @@ async fn a_read_answers_within_the_scope_since_a_watermark_and_by_date() {
     let within = list(ListPositionsRequest::default(), &[ACC]).await.unwrap();
     assert_eq!(within.positions.len(), 2);
     assert_eq!(
-        within.as_of.unwrap().partitions[0],
+        within.watermark.unwrap().partitions[0],
         PartitionSequence {
             partition: "P0".into(),
             sequence: 6,
@@ -2506,7 +2506,7 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
                 .unwrap();
             let reply = ListLifecycleEventsReply::decode(&reply[..]).unwrap();
             reply
-                .as_of
+                .watermark
                 .unwrap()
                 .partitions
                 .iter()

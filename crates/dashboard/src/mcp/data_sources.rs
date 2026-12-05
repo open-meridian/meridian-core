@@ -379,7 +379,7 @@ fn licence_json(licence: &DatasetLicence, set: bool) -> Value {
 fn entitlement_json(e: &DatasetEntitlement) -> Value {
     json!({
         "dataset": e.dataset,
-        "instance": e.instance,
+        "instance": e.instance_id,
         "allowed": e.allowed,
         "fields": e.fields,
         "updated_by": e.updated_by,
@@ -597,7 +597,7 @@ async fn list_datasets(app: &App, caller: &Caller, arguments: &Value) -> Value {
             super::others_json(&mut entry);
             json!({
                 "dataset": row.dataset.dataset,
-                "instance": row.dataset.instance,
+                "instance": row.dataset.instance_id,
                 "vendor": others_words(&row.dataset.vendor),
                 "aggregator": others_words(&row.dataset.aggregator),
                 "catalogue_entry": entry,
@@ -725,7 +725,7 @@ async fn set_entitlement(app: &App, caller: &Caller, arguments: &Value) -> Value
     );
     let request = SetDatasetEntitlementRequest {
         dataset: text(top, "dataset", "", true, &mut problems),
-        instance: text(top, "instance", "", true, &mut problems),
+        instance_id: text(top, "instance", "", true, &mut problems),
         allowed: boolean(top, "allowed", &mut problems),
         fields: strings(top, "fields", MOST_FIELDS, &mut problems),
         note: text(top, "note", "", true, &mut problems),

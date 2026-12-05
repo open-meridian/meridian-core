@@ -154,4 +154,10 @@ pub mod v1 {
     // Named here as before, so every reader of `meridian_domain::v1` keeps
     // its paths.
     pub use meridian_pb::v1::{ChangeCause, JournalRef, PartitionSequence, Watermark};
+
+    // The trading instruction's value, setter level and target moved into
+    // meridian-schema's sidecar.proto at contract 31, so a refusal's facts
+    // can name them: package, names and numbers unchanged, named here as
+    // before.
+    pub use meridian_pb::v1::{SetterLevel, TradingInstructionTarget, TradingInstructionValue};
 }

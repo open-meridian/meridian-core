@@ -34,11 +34,12 @@ use meridian_domain::v1::{
     AccessEntry, AccessGroup, AccessRecords, AccountGroup, ClaimCodePurpose, CloseAccountRequest,
     DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
     DefineUserGroupRequest, GrantPermissionRequest, PluginSettingsRecord, RedeemClaimCodeReply,
-    RedeemClaimCodeRequest, UserGroup, WithdrawPermissionReply, WithdrawPermissionRequest,
+    RedeemClaimCodeRequest, RevokePermissionReply, RevokePermissionRequest, UserGroup,
 };
 use prost::Message;
 
 use crate::html::{escape, page, page_with, Chrome, Viewer};
+use crate::mcp::resilience::MoveRequest;
 use crate::records;
 use crate::session::Session;
 use crate::web::{refused, session_of, App};
@@ -1336,7 +1337,7 @@ pub(crate) struct Manage<'a> {
     pub now: i64,
     /// Its moves and archive as the conductor answers them, for a plugin
     /// keeping raw records (W6.9, contract v16); and the page of moves asked.
-    pub moves: Option<&'a Result<meridian_domain::v1::ReadMovesReply, String>>,
+    pub moves: Option<&'a Result<meridian_domain::v1::ListMovesReply, String>>,
     pub moves_cursor: &'a str,
     /// Its role's first-use steps (contract v20), judged from core's records.
     pub setting_up: Vec<setting_up::Step>,
@@ -1432,7 +1433,7 @@ pub(crate) fn setting_up_steps_from(
                 let mine: Vec<&String> = listed
                     .datasets
                     .iter()
-                    .filter(|d| d.instance == instance)
+                    .filter(|d| d.instance_id == instance)
                     .map(|d| &d.dataset)
                     .collect();
                 let ready = !mine.is_empty()
@@ -1449,7 +1450,7 @@ pub(crate) fn setting_up_steps_from(
                 let entitled = listed
                     .entitlements
                     .iter()
-                    .any(|e| e.instance == instance && e.allowed);
+                    .any(|e| e.instance_id == instance && e.allowed);
                 (Some(ready), Some(entitled))
             }
             None => (None, None),
@@ -2445,16 +2446,16 @@ async fn withdraw(
     Form(fields): Form<Fields>,
 ) -> Response {
     admin_form!(app, headers, fields, session, {
-        let request = WithdrawPermissionRequest {
+        let request = RevokePermissionRequest {
             permission_id: field(&fields, "permission_id").into(),
             // Contract v28 (W6.7): why, on the withdrawal's own record.
             note: field(&fields, "note").trim().into(),
         };
-        let reply: Result<WithdrawPermissionReply, String> = command(
+        let reply: Result<RevokePermissionReply, String> = command(
             &app,
             &session,
             "platform.config.command.withdraw-permission",
-            "meridian.v1.WithdrawPermissionRequest",
+            "meridian.v1.RevokePermissionRequest",
             request,
         )
         .await;
@@ -4093,8 +4094,8 @@ async fn set_reports_usage(
         .bus
         .call_for(
             instruments::SET_REPORTS_USAGE,
-            "meridian.v1.SetReportsUsageRequest",
-            meridian_domain::v1::SetReportsUsageRequest {
+            "meridian.v1.SetReportsInstrumentUsageRequest",
+            meridian_domain::v1::SetReportsInstrumentUsageRequest {
                 reports_usage: on,
                 reason: note.clone(),
             }
@@ -4421,22 +4422,35 @@ async fn move_partition(
     let Ok(target_group) = group.parse::<u32>() else {
         return not_done("the writer group is a number, from 0", PARTITIONS_TAB);
     };
-    let request = meridian_domain::v1::MovePartitionRequest {
-        partition: partition.clone(),
-        target_group,
-        reason: field(&fields, "note").to_string(),
-    };
-    resilience_act::<meridian_domain::v1::MovePartitionReply>(
-        &app,
-        &headers,
-        &fields,
-        "dashboard__move_partition",
-        arguments,
-        crate::mcp::resilience::move_topic(&partition),
-        "meridian.v1.MovePartitionRequest",
-        request,
-    )
-    .await
+    let reason = field(&fields, "note").to_string();
+    match MoveRequest::new(partition, target_group, reason) {
+        MoveRequest::Book(request) => {
+            resilience_act::<meridian_domain::v1::MoveBookPartitionReply>(
+                &app,
+                &headers,
+                &fields,
+                "dashboard__move_partition",
+                arguments,
+                crate::mcp::resilience::MOVE_BOOK_PARTITION,
+                "meridian.v1.MoveBookPartitionRequest",
+                request,
+            )
+            .await
+        }
+        MoveRequest::Lake(request) => {
+            resilience_act::<meridian_domain::v1::MoveLakePartitionReply>(
+                &app,
+                &headers,
+                &fields,
+                "dashboard__move_partition",
+                arguments,
+                crate::mcp::resilience::MOVE_LAKE_PARTITION,
+                "meridian.v1.MoveLakePartitionRequest",
+                request,
+            )
+            .await
+        }
+    }
 }
 
 /// The Split dialog (section 6.1): a lake range halved, the act
@@ -4655,7 +4669,7 @@ async fn set_dataset_entitlement(
         "meridian.v1.SetDatasetEntitlementRequest",
         meridian_domain::v1::SetDatasetEntitlementRequest {
             dataset: field(&fields, "dataset").to_string(),
-            instance: field(&fields, "instance").to_string(),
+            instance_id: field(&fields, "instance").to_string(),
             allowed: !field(&fields, "allowed").is_empty(),
             fields: words(&fields, "fields"),
             note: field(&fields, "note").to_string(),

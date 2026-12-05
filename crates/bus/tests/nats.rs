@@ -1318,7 +1318,7 @@ async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
     );
     // Every sidecar asks it, and the conductor answers it; no other test
     // here serves it.
-    let topic = "platform.config.query.plugin-access";
+    let topic = "platform.config.query.read-plugin-access";
     answering.serve(topic, |_| {
         Ok((
             "meridian.test.Asker".to_string(),
@@ -1787,7 +1787,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     let refused = asking
         .call(
             &topic,
-            "meridian.v1.PluginCatalogueRequest",
+            "meridian.v1.ReadPluginCatalogueRequest",
             vec![],
             None,
             Some(Duration::from_secs(10)),
@@ -1824,7 +1824,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     asking
         .call(
             &small,
-            "meridian.v1.PluginCatalogueRequest",
+            "meridian.v1.ReadPluginCatalogueRequest",
             vec![],
             None,
             None,

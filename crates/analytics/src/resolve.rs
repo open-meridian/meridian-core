@@ -29,9 +29,10 @@ use meridian_domain::v1::{
     ListAccountAttributesRequest, ListEventGroupsReply, ListEventGroupsRequest,
     ListModelRoutingReply, ListModelRoutingRequest, ListOrdersReply, ListOrdersRequest,
     ListOutcomesReply, ListOutcomesRequest, ListPositionsReply, ListPositionsRequest,
-    ListPricesReply, ListPricesRequest, Money, OrderHistoryReply, OrderHistoryRequest,
-    OutcomeStage, PriceKind, ReadFxPivotCurrenciesRequest, ReadTemplateReply, ReadTemplateRequest,
-    ResolveInstrumentReply, ResolveInstrumentRequest, SubjectRef, UnansweredReason,
+    ListPricesReply, ListPricesRequest, Money, OutcomeStage, PriceKind,
+    ReadFxPivotCurrenciesRequest, ReadOrderHistoryReply, ReadOrderHistoryRequest,
+    ReadTemplateReply, ReadTemplateRequest, ResolveInstrumentReply, ResolveInstrumentRequest,
+    SubjectRef, UnansweredReason,
 };
 use prost::Message;
 use serde_json::{json, Value};
@@ -310,7 +311,7 @@ pub fn resolve(
                     read_refused(&format!("account_ids[{i}]"), account, &failed)
                 }
             })?;
-            for partition in reply.as_of.map(|w| w.partitions).unwrap_or_default() {
+            for partition in reply.watermark.map(|w| w.partitions).unwrap_or_default() {
                 watermark.insert(partition.partition, partition.sequence);
             }
             positions.extend(
@@ -1092,11 +1093,11 @@ fn executions(
             let mut released = 0;
             let mut cursor = String::new();
             loop {
-                let reply: OrderHistoryReply = ask(
+                let reply: ReadOrderHistoryReply = ask(
                     asker,
                     topics::ORDER_HISTORY,
-                    "meridian.v1.OrderHistoryRequest",
-                    &OrderHistoryRequest {
+                    "meridian.v1.ReadOrderHistoryRequest",
+                    &ReadOrderHistoryRequest {
                         account_id: account.clone(),
                         order_id: order_id.clone(),
                         page_size: BOOK_PAGE,

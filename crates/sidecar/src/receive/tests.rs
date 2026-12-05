@@ -360,7 +360,7 @@ async fn a_reader_hears_its_entitled_datasets_rows_about_its_subjects_stripped()
             .collect(),
         entitlements: vec![DatasetEntitlement {
             dataset: "coinbase-1:daily".into(),
-            instance: "reporting-1".into(),
+            instance_id: "reporting-1".into(),
             allowed: true,
             fields: vec![
                 "meridian.v1.Price.price".into(),

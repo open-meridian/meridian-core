@@ -106,7 +106,7 @@ fn configuration() -> EntitlementsChangedEvent {
         let (instance, key) = id.split_once(':').unwrap();
         DatasetRef {
             dataset: id.into(),
-            instance: instance.into(),
+            instance_id: instance.into(),
             vendor: "Public".into(),
             declaration: Some(DatasetDeclaration {
                 key: key.into(),
@@ -122,7 +122,7 @@ fn configuration() -> EntitlementsChangedEvent {
     };
     let entitled = |id: &str| DatasetEntitlement {
         dataset: id.into(),
-        instance: "signal-1".into(),
+        instance_id: "signal-1".into(),
         allowed: true,
         ..Default::default()
     };
@@ -207,7 +207,7 @@ fn rate(
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: instance.into(),
+                instance_id: instance.into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),

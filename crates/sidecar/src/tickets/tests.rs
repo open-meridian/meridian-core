@@ -12,7 +12,7 @@ use meridian_domain::v1::{Envelope, PluginConfiguration};
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
     AccessLevel, CallerAssertion, CallerClaims, FileTicketReply, FileTicketRequest, FiledTicket,
-    ReadFiledTicketsReply, ReadFiledTicketsRequest, Refusal, RegisterRequest, TicketKind,
+    ListFiledTicketsReply, ListFiledTicketsRequest, Refusal, RegisterRequest, TicketKind,
     TicketReference, TicketSubject,
 };
 use prost::Message;
@@ -39,7 +39,7 @@ fn contract() -> Contract {
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.config.command.file-ticket\tcommand\tsidecar\tdashboard\n\
-         platform.config.query.filed-tickets\tquery\tsidecar\tdashboard\n",
+         platform.config.query.list-filed-tickets\tquery\tsidecar\tdashboard\n",
         "name\tkind\noperations\trole\nsidecar\tcomponent\nconductor\tcomponent\n\
          dashboard\tcomponent\n",
     )
@@ -88,11 +88,11 @@ async fn registered(roles: &[&str]) -> (Sidecar, Heard) {
     });
     bus.serve(FILED_TICKETS, |envelope| {
         let asked =
-            ReadFiledTicketsRequest::decode(&envelope.payload[..]).map_err(|e| e.to_string())?;
+            ListFiledTicketsRequest::decode(&envelope.payload[..]).map_err(|e| e.to_string())?;
         let meta = envelope.meta.unwrap_or_default();
         Ok((
-            "meridian.v1.ReadFiledTicketsReply".into(),
-            ReadFiledTicketsReply {
+            "meridian.v1.ListFiledTicketsReply".into(),
+            ListFiledTicketsReply {
                 tickets: asked
                     .idempotency_keys
                     .iter()
@@ -238,7 +238,7 @@ async fn a_plugin_holding_no_role_files_for_a_person_viewing_its_page_and_is_sta
     let (filed, envelope) = &heard[0];
     let concerns = filed.concerns.as_ref().unwrap();
     assert_eq!(concerns.kind, "plugin");
-    assert_eq!(concerns.instance, INSTANCE, "set by the sidecar");
+    assert_eq!(concerns.instance_id, INSTANCE, "set by the sidecar");
     assert_eq!(
         concerns.version, "",
         "the deployment's to set, never the plugin's"
@@ -273,7 +273,7 @@ async fn a_plugin_filing_as_itself_is_refused_and_nothing_reaches_the_dashboard(
     assert!(heard.lock().unwrap().is_empty());
 
     let read = sidecar
-        .filed_tickets(Request::new(ReadFiledTicketsRequest::default()))
+        .list_filed_tickets(Request::new(ListFiledTicketsRequest::default()))
         .await
         .unwrap_err();
     assert_eq!(read.code(), Code::PermissionDenied);
@@ -296,7 +296,7 @@ async fn a_ticket_about_another_plugin_is_refused_naming_it() {
     let mut about = filing();
     about.concerns = Some(TicketSubject {
         kind: "plugin".into(),
-        instance: "custody-1".into(),
+        instance_id: "custody-1".into(),
         version: String::new(),
     });
     let refused = file(&sidecar, Some(&ben_viewing()), about)
@@ -305,10 +305,10 @@ async fn a_ticket_about_another_plugin_is_refused_naming_it() {
     assert_eq!(refused.code(), Code::InvalidArgument);
     assert_eq!(
         refused.message(),
-        "concerns.instance: custody-1 is another plugin; a plugin files about itself, a part \
+        "concerns.instance_id: custody-1 is another plugin; a plugin files about itself, a part \
          of core or the platform"
     );
-    assert_eq!(paths(&refused), ["concerns.instance"]);
+    assert_eq!(paths(&refused), ["concerns.instance_id"]);
     assert!(heard.lock().unwrap().is_empty());
 }
 
@@ -326,7 +326,7 @@ async fn a_ticket_about_a_part_of_core_or_the_platform_is_filed_as_it_says() {
     }
     let heard = heard.lock().unwrap();
     assert_eq!(heard[1].0.concerns.as_ref().unwrap().kind, "platform");
-    assert_eq!(heard[1].0.concerns.as_ref().unwrap().instance, "");
+    assert_eq!(heard[1].0.concerns.as_ref().unwrap().instance_id, "");
 }
 
 #[tokio::test]
@@ -450,14 +450,18 @@ async fn the_twenty_first_filing_in_an_hour_is_refused_and_a_repeat_is_not_count
 #[tokio::test]
 async fn a_plugin_reads_back_what_it_filed_for_a_person() {
     let (sidecar, _) = registered(&[]).await;
-    let mut request = Request::new(ReadFiledTicketsRequest {
+    let mut request = Request::new(ListFiledTicketsRequest {
         idempotency_keys: vec!["break-still-open".into()],
         ..Default::default()
     });
     request
         .metadata_mut()
         .insert(HEADER, ben_viewing().parse().unwrap());
-    let reply = sidecar.filed_tickets(request).await.unwrap().into_inner();
+    let reply = sidecar
+        .list_filed_tickets(request)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(reply.tickets.len(), 1);
     assert_eq!(reply.tickets[0].ticket_id, "TKT-for-local|ben", "stamped");
 }
@@ -522,7 +526,7 @@ async fn every_corpus_case_a_plugin_can_file_is_refused_here_or_passed_on_as_it_
                 Some("filer") => header = None,
                 Some("concerns") => {
                     sent.seen = planted.into();
-                    sent.concerns.as_mut().unwrap().instance = "custody-1".into();
+                    sent.concerns.as_mut().unwrap().instance_id = "custody-1".into();
                 }
                 Some("rate") => continue, // the rate's own test, above
                 _ => sent.seen = planted.into(),

@@ -276,14 +276,14 @@ pub fn seen_now(
         let test = test_of(dataset, &row.licence);
         let mut readers: BTreeSet<String> = BTreeSet::new();
         for entitlement in &row.entitled {
-            readers.extend(data_sources::readers_of(records, &entitlement.instance));
+            readers.extend(data_sources::readers_of(records, &entitlement.instance_id));
             seen.push(Seen {
                 dataset: dataset.clone(),
                 kind: Kind::Plugin,
-                who: entitlement.instance.clone(),
+                who: entitlement.instance_id.clone(),
                 classification: category_of(
                     roles
-                        .get(entitlement.instance.as_str())
+                        .get(entitlement.instance_id.as_str())
                         .copied()
                         .unwrap_or_default(),
                 )
@@ -663,7 +663,7 @@ fn note_asked(rows: &[Row]) {
         if let Some(test) = test_of(&row.dataset.dataset, &row.licence) {
             for entitlement in &row.entitled {
                 by_instance
-                    .entry(entitlement.instance.clone())
+                    .entry(entitlement.instance_id.clone())
                     .or_default()
                     .insert(test.clone());
             }

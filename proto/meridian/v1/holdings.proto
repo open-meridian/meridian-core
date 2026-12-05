@@ -717,7 +717,7 @@ message ListCustodialPositionsReply {
   string next_cursor = 3;
 
   // The point in the store's record the page was read at.
-  Watermark as_of = 4;
+  Watermark watermark = 4;
 }
 
 // A holding the deployment received but could not name.
@@ -780,7 +780,7 @@ message ListStatementsReply {
   string next_cursor = 2;
 
   // The point in the store's record the page was read at.
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -969,7 +969,7 @@ message ListActivitiesReply {
   string next_cursor = 2;
 
   // The point in the store's record the page was read at.
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 
   // The first date the source can read the named account's activity from,
   // as its sync status last said (W2.1): an opening balance older than it
@@ -1117,7 +1117,7 @@ message ListSyncStatusesReply {
   string next_cursor = 2;
 
   // The point in the store's record the page was read at.
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

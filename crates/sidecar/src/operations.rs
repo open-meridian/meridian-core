@@ -49,10 +49,10 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
     ) -> Result<Response<plugin::AcknowledgeFlagResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let message: domain::AcknowledgeFlagRequest = self.as_domain(params)?;
+        let message: domain::AcknowledgeOrderConditionRequest = self.as_domain(params)?;
         self.known("condition", message.condition, domain::OrderCondition::try_from(message.condition).is_ok())?;
         let account = None;
-        self.command_typed("platform.book.command.acknowledge-flag", "meridian.v1.AcknowledgeFlagRequest", message, account, acting_for).await
+        self.command_typed("platform.book.command.acknowledge-flag", "meridian.v1.AcknowledgeOrderConditionRequest", message, account, acting_for).await
     }
 
     /// W12.3: `platform.analytics.command.answer-price-batch` (preview).
@@ -62,7 +62,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
     ) -> Result<Response<plugin::AnswerPriceBatchResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let mut message: domain::PriceBatchReply = self.as_domain(params)?;
+        let mut message: domain::AnswerPriceBatchRequest = self.as_domain(params)?;
         for (i0, held0) in message.values.iter().enumerate() {
             if let Some(held1) = held0.scenario_key.as_ref() {
                 self.known(&format!("values[{i0}].scenario_key.kind"), held1.kind, domain::ScenarioKind::try_from(held1.kind).is_ok())?;
@@ -77,7 +77,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         message.pricing_instance_id = self.instance_id().to_string();
         let account = None;
-        self.command_typed("platform.analytics.command.answer-price-batch", "meridian.v1.PriceBatchReply", message, account, acting_for).await
+        self.command_typed("platform.analytics.command.answer-price-batch", "meridian.v1.AnswerPriceBatchRequest", message, account, acting_for).await
     }
 
     /// W11.27: `platform.book.command.book-order` (preview).
@@ -997,9 +997,9 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
     ) -> Result<Response<plugin::ReadAccountsForLinkingResult>, Status> {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
-        let message: domain::AccountsRequest = self.as_domain(params)?;
+        let message: domain::ListAccountsRequest = self.as_domain(params)?;
         let account = None;
-        self.call_typed("platform.config.query.accounts", "meridian.v1.AccountsRequest", message, account, acting_for).await
+        self.call_typed("platform.config.query.accounts", "meridian.v1.ListAccountsRequest", message, account, acting_for).await
     }
 
     /// W11.39: `platform.book.query.read-agent-orders-demo-only` (preview).
@@ -1047,9 +1047,9 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         &self,
         request: Request<plugin::ReadOrderHistoryParams>,
     ) -> Result<Response<plugin::ReadOrderHistoryResult>, Status> {
-        let message: domain::OrderHistoryRequest = self.as_domain(request.into_inner())?;
+        let message: domain::ReadOrderHistoryRequest = self.as_domain(request.into_inner())?;
         let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.order-history", "meridian.v1.OrderHistoryRequest", message, account, None).await
+        self.call_typed("platform.book.query.order-history", "meridian.v1.ReadOrderHistoryRequest", message, account, None).await
     }
 
     /// W6.38: `platform.config.query.read-stale-reference-actions-permitted` (preview).
@@ -1210,7 +1210,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.bars.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1332,7 +1332,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.actions.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1397,7 +1397,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.values.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1476,7 +1476,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.factors.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1534,7 +1534,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.filings.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1646,7 +1646,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.holdings.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1704,7 +1704,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.reports.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -1808,7 +1808,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
             return Err(Status::invalid_argument(refusal));
         }
         for stamped0 in message.liveness.iter_mut() {
-            stamped0.instance = self.instance_id().to_string();
+            stamped0.instance_id = self.instance_id().to_string();
         }
         let account = None;
         self.command_typed("platform.lake.command.record-liveness", "meridian.v1.RecordLivenessRequest", message, account, acting_for).await
@@ -1951,7 +1951,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.outcomes.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2024,7 +2024,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.prices.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2057,7 +2057,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
             }
         }
         for stamped0 in message.assessments.iter_mut() {
-            stamped0.assessed_by_instance = self.instance_id().to_string();
+            stamped0.assessed_by_instance_id = self.instance_id().to_string();
         }
         let account = None;
         self.command_typed("platform.lake.command.record-quality-assessments", "meridian.v1.RecordQualityAssessmentsRequest", message, account, acting_for).await
@@ -2145,7 +2145,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.quotes.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2218,7 +2218,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.rates.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2276,7 +2276,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.actions.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2338,7 +2338,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.facts.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2416,7 +2416,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.scenarios.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2483,7 +2483,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.series.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2561,7 +2561,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.statistics.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;
@@ -2657,7 +2657,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for stamped0 in message.trades.iter_mut() {
             let stamped1 = stamped0.meta.get_or_insert_with(Default::default);
             let stamped2 = stamped1.source.get_or_insert_with(Default::default);
-            stamped2.instance = self.instance_id().to_string();
+            stamped2.instance_id = self.instance_id().to_string();
             stamped2.plugin_version = Default::default();
         }
         let account = None;

@@ -285,7 +285,7 @@ const ACCESS_CHANGES: [&str; 10] = [
     "DefineAccountGroupRequest",
     "DefineAccessGroupRequest",
     "GrantPermissionRequest",
-    "WithdrawPermissionRequest",
+    "RevokePermissionRequest",
 ];
 
 #[test]

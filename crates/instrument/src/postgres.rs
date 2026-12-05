@@ -1623,7 +1623,7 @@ impl Store for PostgresStore {
             return Ok(None);
         };
         let kept = meridian_domain::v1::EventGroup {
-            record_time_ns: now_ns,
+            recorded_at_ns: now_ns,
             sequence,
             ..group.clone()
         };

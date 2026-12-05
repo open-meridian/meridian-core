@@ -1386,7 +1386,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             .map_err(|failed| failed.on_the_bus())?;
         let mut reply = ListBookingsReply {
             bookings: page.records,
-            as_of: Some(crate::store::watermark_for(
+            watermark: Some(crate::store::watermark_for(
                 reading.as_ref(),
                 &request.account_id,
                 &page.as_of,
@@ -1421,7 +1421,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             "meridian.v1.ListAlertsReply".to_string(),
             ListAlertsReply {
                 alerts: page.records,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,

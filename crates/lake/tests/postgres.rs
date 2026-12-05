@@ -54,7 +54,7 @@ fn close(dataset: &str, row_key: &str, subject: &str, date: &str, amount: i64) -
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "coinbase-1".into(),
+                instance_id: "coinbase-1".into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),
@@ -234,7 +234,7 @@ fn trade(dataset: &str, row_key: &str, subject: &str, valid_from_ns: i64) -> Obs
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "coinbase-1".into(),
+                instance_id: "coinbase-1".into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),
@@ -535,7 +535,7 @@ fn outcome(dataset: &str, subject: &str, stage: i32, value: u64) -> Observation 
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "kalshi-1".into(),
+                instance_id: "kalshi-1".into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),
@@ -1264,7 +1264,7 @@ fn rate_row(
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "ny-fed-1".into(),
+                instance_id: "ny-fed-1".into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),
@@ -1839,7 +1839,7 @@ fn listed_series(dataset: &str, subject: &str, key: &str, date: &str, future: bo
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "tradier-1".into(),
+                instance_id: "tradier-1".into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),
@@ -2165,7 +2165,7 @@ mod chain_page {
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "tradier".into(),
+                instance_id: "tradier".into(),
                 dataset: dataset.into(),
                 ..Default::default()
             }),
@@ -2196,7 +2196,7 @@ mod chain_page {
         EntitlementsChangedEvent {
             datasets: vec![DatasetRef {
                 dataset: dataset.into(),
-                instance: instance.into(),
+                instance_id: instance.into(),
                 vendor: "Tradier".into(),
                 declaration: Some(DatasetDeclaration {
                     key: key.into(),
@@ -2215,7 +2215,7 @@ mod chain_page {
             licences: vec![],
             entitlements: vec![DatasetEntitlement {
                 dataset: dataset.into(),
-                instance: READER.into(),
+                instance_id: READER.into(),
                 allowed: true,
                 ..Default::default()
             }],
@@ -2857,7 +2857,7 @@ mod chain_page {
                                     ..Default::default()
                                 }],
                                 source: Some(Source {
-                                    instance: "truefx".into(),
+                                    instance_id: "truefx".into(),
                                     dataset: dataset.into(),
                                     ..Default::default()
                                 }),
@@ -4334,7 +4334,7 @@ mod bounded {
         lake.configured(&EntitlementsChangedEvent {
             datasets: vec![DatasetRef {
                 dataset: dataset.into(),
-                instance: instance.into(),
+                instance_id: instance.into(),
                 vendor: "Bounded".into(),
                 declaration: Some(DatasetDeclaration {
                     key: key.into(),
@@ -4352,7 +4352,7 @@ mod bounded {
             licences: vec![],
             entitlements: vec![DatasetEntitlement {
                 dataset: dataset.into(),
-                instance: READER.into(),
+                instance_id: READER.into(),
                 allowed: true,
                 ..Default::default()
             }],
@@ -4436,7 +4436,7 @@ mod bounded {
                     ..Default::default()
                 }],
                 source: Some(Source {
-                    instance: "bounded".into(),
+                    instance_id: "bounded".into(),
                     dataset: dataset.into(),
                     ..Default::default()
                 }),
@@ -4472,7 +4472,7 @@ mod bounded {
                     ..Default::default()
                 }],
                 source: Some(Source {
-                    instance: "us-treasury".into(),
+                    instance_id: "us-treasury".into(),
                     dataset: dataset.into(),
                     ..Default::default()
                 }),
@@ -4913,7 +4913,7 @@ fn a_dataset_read_as_published_keeps_a_row_a_key_never_every_version() {
                             ..Default::default()
                         }],
                         source: Some(Source {
-                            instance: "sec".into(),
+                            instance_id: "sec".into(),
                             dataset: dataset.clone(),
                             ..Default::default()
                         }),
@@ -5150,7 +5150,7 @@ async fn a_write_refused_and_answered_is_not_recorded_when_the_lakes_place_is_ta
     // The catalogue declares the dataset.
     let declared = |dataset: &str| DatasetRef {
         dataset: dataset.to_string(),
-        instance: "coinbase-1".into(),
+        instance_id: "coinbase-1".into(),
         vendor: "Coinbase".into(),
         declaration: Some(DatasetDeclaration {
             key: dataset.split_once(':').unwrap().1.into(),
@@ -5169,7 +5169,7 @@ async fn a_write_refused_and_answered_is_not_recorded_when_the_lakes_place_is_ta
             licences: vec![],
             entitlements: vec![DatasetEntitlement {
                 dataset: kept.clone(),
-                instance: "reporting-1".into(),
+                instance_id: "reporting-1".into(),
                 allowed: true,
                 ..Default::default()
             }],
@@ -6649,7 +6649,7 @@ fn a_lake_range_moved_under_load_keeps_its_chain_and_its_sibling_writes_on() {
         },
         Arc::new(SystemClock),
     );
-    let request = meridian_domain::v1::MovePartitionRequest {
+    let request = meridian_domain::v1::MoveLakePartitionRequest {
         partition: lower.clone(),
         target_group: 1,
         reason: "spread the dataset's halves over both writer groups".into(),
@@ -6657,7 +6657,7 @@ fn a_lake_range_moved_under_load_keeps_its_chain_and_its_sibling_writes_on() {
     assert_eq!(mover.check(&request).unwrap(), 0);
     // The parent, split, is refused: each half moves on its own.
     let parent = mover
-        .check(&meridian_domain::v1::MovePartitionRequest {
+        .check(&meridian_domain::v1::MoveLakePartitionRequest {
             partition: dataset.clone(),
             ..request.clone()
         })
@@ -8169,7 +8169,7 @@ fn ha_lake_over(
     lake.configured(&EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: dataset.clone(),
-            instance: instance.into(),
+            instance_id: instance.into(),
             vendor: "Coinbase".into(),
             declaration: Some(DatasetDeclaration {
                 key: key.into(),
@@ -8185,7 +8185,7 @@ fn ha_lake_over(
         licences: vec![],
         entitlements: vec![DatasetEntitlement {
             dataset: dataset.clone(),
-            instance: "reporting-1".into(),
+            instance_id: "reporting-1".into(),
             allowed: true,
             ..Default::default()
         }],
@@ -8478,7 +8478,7 @@ async fn a_write_is_a_success_only_when_its_answer_accounts_for_every_row_it_sen
                 let (instance, key) = dataset.split_once(':').unwrap();
                 DatasetRef {
                     dataset: dataset.to_string(),
-                    instance: instance.into(),
+                    instance_id: instance.into(),
                     vendor: "Coinbase".into(),
                     declaration: Some(DatasetDeclaration {
                         key: key.into(),
@@ -8502,7 +8502,7 @@ async fn a_write_is_a_success_only_when_its_answer_accounts_for_every_row_it_sen
             .iter()
             .map(|dataset| DatasetEntitlement {
                 dataset: dataset.to_string(),
-                instance: "reporting-1".into(),
+                instance_id: "reporting-1".into(),
                 allowed: true,
                 ..Default::default()
             })

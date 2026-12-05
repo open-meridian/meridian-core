@@ -466,7 +466,7 @@ fn lake(now: i64) -> ListDatasetsReply {
         let dataset = format!("{}:daily", shaped.instance);
         reply.datasets.push(DatasetRef {
             dataset: dataset.clone(),
-            instance: shaped.instance.into(),
+            instance_id: shaped.instance.into(),
             stale_after_ns: shaped.stale_after_s * SECOND_NS,
             liveness: shaped
                 .alive_ago_s
@@ -474,7 +474,7 @@ fn lake(now: i64) -> ListDatasetsReply {
                     dataset: dataset.clone(),
                     venue_id: String::new(),
                     alive_at_ns: now - ago * SECOND_NS,
-                    instance: shaped.instance.into(),
+                    instance_id: shaped.instance.into(),
                 })
                 .into_iter()
                 .collect(),
@@ -489,7 +489,7 @@ fn lake(now: i64) -> ListDatasetsReply {
             });
             reply.entitlements.push(DatasetEntitlement {
                 dataset: dataset.clone(),
-                instance: "desk-1".into(),
+                instance_id: "desk-1".into(),
                 allowed: true,
                 ..Default::default()
             });

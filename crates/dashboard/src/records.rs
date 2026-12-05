@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meridian_bus::Bus;
-use meridian_domain::v1::{AccessRecords, AccessRecordsRequest};
+use meridian_domain::v1::{AccessRecords, ReadAccessRecordsRequest};
 use prost::Message;
 
 use crate::clock::{Clock, MINUTE_NS, SECOND_NS};
@@ -56,8 +56,8 @@ pub async fn refresh(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Resu
     let (_, bytes) = bus
         .call(
             ACCESS_RECORDS,
-            "meridian.v1.AccessRecordsRequest",
-            AccessRecordsRequest {}.encode_to_vec(),
+            "meridian.v1.ReadAccessRecordsRequest",
+            ReadAccessRecordsRequest {}.encode_to_vec(),
             None,
             Some(Duration::from_secs(5)),
         )

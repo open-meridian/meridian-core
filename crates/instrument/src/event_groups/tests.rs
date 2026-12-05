@@ -115,7 +115,7 @@ fn a_group_of_the_platforms_members_is_asked_and_kept_under_its_evg_id() {
     assert_eq!(group.event_group_id, "EVG-01JEVG00000000000000000001");
     assert!(!group.provisional);
     assert_eq!(group.sequence, 1);
-    assert_eq!(group.record_time_ns, NOW);
+    assert_eq!(group.recorded_at_ns, NOW);
     assert_eq!(done.kept.len(), 1, "announced");
     // What was asked: members by their INS- IDs, sorted; an unstated flag
     // never false (A2); a request key; no deployment and no LCL- ID.

@@ -1,6 +1,6 @@
 //! The two bus rows a plugin's sidecar asks (W4.12): PluginFilesTicket on
-//! `platform.config.command.file-ticket` and ReadFiledTickets on
-//! `platform.config.query.filed-tickets`. The first topics the dashboard
+//! `platform.config.command.file-ticket` and ListFiledTickets on
+//! `platform.config.query.list-filed-tickets`. The first topics the dashboard
 //! answers.
 //!
 //! Answered for the instance the envelope names and no other, and only for
@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use meridian_domain::v1::Envelope;
-use meridian_pb::v1::{FileTicketRequest, ReadFiledTicketsRequest};
+use meridian_pb::v1::{FileTicketRequest, ListFiledTicketsRequest};
 use prost::Message;
 
 use super::{Actor, Author, Provenance, Refused};
@@ -116,13 +116,13 @@ pub fn serve(app: Arc<App>) {
     let reading = Arc::clone(&app);
     app.bus.serve(super::FILED_TICKETS, move |envelope| {
         let (_, instance) = acting(&reading, &envelope)?;
-        let asked = ReadFiledTicketsRequest::decode(&envelope.payload[..])
+        let asked = ListFiledTicketsRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("invalid_argument: the read did not read: {failed}"))?;
         let reply = tokio::runtime::Handle::current()
             .block_on(super::filed(&reading, &instance, &asked))
             .map_err(|refused| refusal(&refused))?;
         Ok((
-            "meridian.v1.ReadFiledTicketsReply".to_string(),
+            "meridian.v1.ListFiledTicketsReply".to_string(),
             reply.encode_to_vec(),
         ))
     });
