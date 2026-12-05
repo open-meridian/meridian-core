@@ -473,7 +473,7 @@ message MarketObjectValue {
 }
 
 // A `pricing` plugin's answer to a batch (W12.3).
-message PriceBatchReply {
+message AnswerPriceBatchRequest {
   string batch_id = 1;
   repeated PricedUnit values = 2;
   // Sensitivities its model declares: empty until v28 (the first

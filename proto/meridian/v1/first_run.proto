@@ -304,7 +304,7 @@ message CheckFirstRunAnswerReply {
 
 // Every answer at once, each already tested. The Job tests them again before
 // writing anything, because a test and an apply are separate moments.
-message FirstRunConfiguration {
+message ApplyFirstRunConfigurationRequest {
   RuntimeDatabaseAnswer runtime_database = 1;
   LoginBackendAnswer login_backend = 2;
   AddressesAnswer addresses = 3;
@@ -321,7 +321,7 @@ message FirstRunConfiguration {
 
 // What the Job did, step by step. Applying the same configuration again
 // completes a partial one.
-message FirstRunApplied {
+message ApplyFirstRunConfigurationReply {
   bool applied = 1;
 
   // Each step taken, in order: "secrets" (the database), "identity" (how

@@ -1545,22 +1545,34 @@ enum OwnerMapEntryState {
 }
 
 // The owner map, read from the conductor by an asker with no login to the
-// control database: the entries changed after a position, or one item's
-// entry looked up alone. An account's entry is only looked up, never listed.
+// control database: the entries changed after a position, one item's entry
+// looked up alone, or the entry of the partition holding an account. An
+// account's entry is only looked up, never listed.
 message ReadOwnerMapRequest {
   // The map position the asker holds; the reply holds each entry changed
   // after it. 0 asks from the first.
-  uint64 after_sequence = 1;
+  uint64 after_map_position = 1;
   // One item looked up alone: its store and item. Empty reads the entries
-  // changed after `after_sequence`.
+  // changed after `after_map_position`.
   string store = 2;
   string item = 3;
+  // One account looked up alone, with `store`: the reply holds the entry of
+  // the partition that holds it.
+  string account_id = 4;
 }
 
 message ReadOwnerMapReply {
   repeated OwnerMapEntry entries = 1;
   // The ownership record's change sequence the reply was read at.
   uint64 map_position = 2;
+  // Each store's shape number the reply was read under.
+  repeated StoreShape shapes = 3;
+}
+
+// A store and the shape number its owner map was read under.
+message StoreShape {
+  string store = 1;
+  uint64 shape_number = 2;
 }
 
 // One entry of the owner map, published after its change commits. A missed
