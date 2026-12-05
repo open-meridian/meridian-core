@@ -72,7 +72,7 @@ v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record 
 v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	PriceBatchReply.pricing_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/tests/it/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]

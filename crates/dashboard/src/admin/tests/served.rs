@@ -2437,7 +2437,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         use meridian_domain::v1::{
             resilience_history_item::Item, AccountMoved, ComponentReport, DatasetGap,
             IntegrityFinding, ListDatasetGapsReply, ListSourceSwitchesReply, MoveAccountReply,
-            MovePartitionReply, NeverBlindLine, PartitionMoved, PartitionOwner, PartitionSplit,
+            MoveBookPartitionReply, MoveLakePartitionReply, NeverBlindLine, PartitionMoved, PartitionOwner, PartitionSplit,
             ReadResilienceProfileReply, ReadResilienceReply, ResilienceChange,
             ResilienceHistoryItem, ResilienceLine, SourceSwitched, SplitPartitionReply,
             WriterTookOver,
@@ -2655,8 +2655,8 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         // them (step 3d, stage M).
         bus.serve(crate::mcp::resilience::MOVE_LAKE_PARTITION, move |_| {
             Ok((
-                "meridian.v1.MovePartitionReply".into(),
-                MovePartitionReply {
+                "meridian.v1.MoveLakePartitionReply".into(),
+                MoveLakePartitionReply {
                     from_group: 0,
                     started_at_ns: now,
                 }
@@ -2665,8 +2665,8 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         });
         bus.serve(crate::mcp::resilience::MOVE_BOOK_PARTITION, move |_| {
             Ok((
-                "meridian.v1.MovePartitionReply".into(),
-                MovePartitionReply {
+                "meridian.v1.MoveBookPartitionReply".into(),
+                MoveBookPartitionReply {
                     from_group: 0,
                     started_at_ns: now,
                 }

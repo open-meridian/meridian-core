@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use meridian_domain::v1::{
     administrator_answer::Named, check_first_run_answer_request::Answer,
     login_backend_answer::Backend, AddressesAnswer, AdministratorAnswer, BroughtDatabase,
-    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunApplied,
-    FirstRunConfiguration, LdapDirectoryAnswer, LoginBackendAnswer, OidcProviderAnswer,
+    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, ApplyFirstRunConfigurationReply,
+    ApplyFirstRunConfigurationRequest, LdapDirectoryAnswer, LoginBackendAnswer, OidcProviderAnswer,
     RuntimeDatabaseAnswer,
 };
 
@@ -382,9 +382,9 @@ impl FirstRun {
     /// Idempotent at every step, so applying the same configuration again
     /// completes a partial one: that is what makes a failed apply something
     /// an administrator can retry rather than a deployment to rebuild.
-    pub async fn apply(&self, configuration: &FirstRunConfiguration) -> FirstRunApplied {
+    pub async fn apply(&self, configuration: &ApplyFirstRunConfigurationRequest) -> ApplyFirstRunConfigurationReply {
         let mut steps: Vec<String> = Vec::new();
-        let mut applied = FirstRunApplied::default();
+        let mut applied = ApplyFirstRunConfigurationReply::default();
 
         // Tested again here, because a test and an apply are separate moments
         // and what was true at the first may not be at the second: a password
@@ -568,7 +568,7 @@ impl FirstRun {
         }
     }
 
-    async fn write_database(&self, configuration: &FirstRunConfiguration) -> Result<(), String> {
+    async fn write_database(&self, configuration: &ApplyFirstRunConfigurationRequest) -> Result<(), String> {
         let Some(database) = &configuration.runtime_database else {
             return Err("no database in this configuration".into());
         };
@@ -654,7 +654,7 @@ impl FirstRun {
             .map_err(|failed| failed.to_string())
     }
 
-    async fn write_identity(&self, configuration: &FirstRunConfiguration) -> Result<(), String> {
+    async fn write_identity(&self, configuration: &ApplyFirstRunConfigurationRequest) -> Result<(), String> {
         let Some(backend) = configuration
             .login_backend
             .as_ref()
@@ -751,7 +751,7 @@ impl FirstRun {
     /// The account this deployment holds, if that is the branch chosen.
     fn local_account<'a>(
         &self,
-        configuration: &'a FirstRunConfiguration,
+        configuration: &'a ApplyFirstRunConfigurationRequest,
     ) -> Option<&'a meridian_domain::v1::LocalAccountAnswer> {
         match configuration.login_backend.as_ref()?.backend.as_ref()? {
             Backend::LocalAccount(account) => Some(account),
@@ -764,7 +764,7 @@ impl FirstRun {
     /// Written rather than rendered, because the wizard is what learns it: a
     /// chart value would be a second place the same fact lives, and the one
     /// nobody edited would win on the next upgrade.
-    async fn write_addresses(&self, configuration: &FirstRunConfiguration) -> Result<(), String> {
+    async fn write_addresses(&self, configuration: &ApplyFirstRunConfigurationRequest) -> Result<(), String> {
         let Some(addresses) = &configuration.addresses else {
             return Ok(());
         };
@@ -894,7 +894,7 @@ impl FirstRun {
             .map_err(|failed| failed.to_string())
     }
 
-    async fn roll(&self, _configuration: &FirstRunConfiguration) -> Result<(), String> {
+    async fn roll(&self, _configuration: &ApplyFirstRunConfigurationRequest) -> Result<(), String> {
         for name in &self.names.restart {
             self.cluster
                 .restart(name)

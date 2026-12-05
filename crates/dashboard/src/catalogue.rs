@@ -1071,23 +1071,36 @@ async fn move_partition(
     if let Err(refusal) = reasoned(&asked.note) {
         return *refusal;
     }
-    let reply: Result<meridian_domain::v1::MovePartitionReply, String> = ask(
-        &app,
-        &admin,
-        crate::mcp::resilience::move_topic(&partition),
-        "meridian.v1.MovePartitionRequest",
-        meridian_domain::v1::MovePartitionRequest {
-            partition: partition.clone(),
-            target_group: asked.target_group,
-            reason: asked.note,
-        },
-        Duration::from_secs(20),
-    )
-    .await;
-    match reply {
-        Ok(reply) => json(
+    use crate::mcp::resilience::{
+        move_began_book, move_began_lake, moving_json, MoveRequest, MOVE_BOOK_PARTITION,
+        MOVE_LAKE_PARTITION,
+    };
+    let began = match MoveRequest::new(partition.clone(), asked.target_group, asked.note) {
+        MoveRequest::Book(request) => ask::<meridian_domain::v1::MoveBookPartitionReply>(
+            &app,
+            &admin,
+            MOVE_BOOK_PARTITION,
+            "meridian.v1.MoveBookPartitionRequest",
+            request,
+            Duration::from_secs(20),
+        )
+        .await
+        .map(move_began_book),
+        MoveRequest::Lake(request) => ask::<meridian_domain::v1::MoveLakePartitionReply>(
+            &app,
+            &admin,
+            MOVE_LAKE_PARTITION,
+            "meridian.v1.MoveLakePartitionRequest",
+            request,
+            Duration::from_secs(20),
+        )
+        .await
+        .map(move_began_lake),
+    };
+    match began {
+        Ok((from_group, started_at_ns)) => json(
             StatusCode::OK,
-            serde_json::json!({ "move": crate::mcp::resilience::moving_json(&partition, &reply) }),
+            serde_json::json!({ "move": moving_json(&partition, from_group, started_at_ns) }),
         ),
         Err(failed) => store_refused(failed),
     }

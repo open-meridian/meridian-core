@@ -99,7 +99,7 @@ const LINK_EXTERNAL_ACCOUNT: &str = "platform.config.command.link-external-accou
 /// A plugin's ticket, filed with the dashboard (PluginFilesTicket, W4.12).
 pub(crate) const FILE_TICKET: &str = "platform.config.command.file-ticket";
 /// What became of the tickets a plugin filed (ListFiledTickets, W4.12).
-pub(crate) const FILED_TICKETS: &str = "platform.config.query.filed-tickets";
+pub(crate) const FILED_TICKETS: &str = "platform.config.query.list-filed-tickets";
 /// The `config` topics sent for a person at any level -- `read`, `write` or
 /// `admin` -- rather than only for an admin of the plugin: the two named
 /// exceptions of W4.9's notes (contract v13, ruled 2026-10-03). Every other

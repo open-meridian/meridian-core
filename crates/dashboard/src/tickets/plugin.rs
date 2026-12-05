@@ -1,6 +1,6 @@
 //! The two bus rows a plugin's sidecar asks (W4.12): PluginFilesTicket on
 //! `platform.config.command.file-ticket` and ListFiledTickets on
-//! `platform.config.query.filed-tickets`. The first topics the dashboard
+//! `platform.config.query.list-filed-tickets`. The first topics the dashboard
 //! answers.
 //!
 //! Answered for the instance the envelope names and no other, and only for

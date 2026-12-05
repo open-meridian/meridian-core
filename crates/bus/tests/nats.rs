@@ -1318,7 +1318,7 @@ async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
     );
     // Every sidecar asks it, and the conductor answers it; no other test
     // here serves it.
-    let topic = "platform.config.query.plugin-access";
+    let topic = "platform.config.query.read-plugin-access";
     answering.serve(topic, |_| {
         Ok((
             "meridian.test.Asker".to_string(),

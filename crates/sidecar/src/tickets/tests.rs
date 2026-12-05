@@ -39,7 +39,7 @@ fn contract() -> Contract {
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.config.command.file-ticket\tcommand\tsidecar\tdashboard\n\
-         platform.config.query.filed-tickets\tquery\tsidecar\tdashboard\n",
+         platform.config.query.list-filed-tickets\tquery\tsidecar\tdashboard\n",
         "name\tkind\noperations\trole\nsidecar\tcomponent\nconductor\tcomponent\n\
          dashboard\tcomponent\n",
     )
@@ -305,10 +305,10 @@ async fn a_ticket_about_another_plugin_is_refused_naming_it() {
     assert_eq!(refused.code(), Code::InvalidArgument);
     assert_eq!(
         refused.message(),
-        "concerns.instance: custody-1 is another plugin; a plugin files about itself, a part \
+        "concerns.instance_id: custody-1 is another plugin; a plugin files about itself, a part \
          of core or the platform"
     );
-    assert_eq!(paths(&refused), ["concerns.instance"]);
+    assert_eq!(paths(&refused), ["concerns.instance_id"]);
     assert!(heard.lock().unwrap().is_empty());
 }
 

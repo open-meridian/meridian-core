@@ -5799,7 +5799,7 @@ async fn a_book_partition_moved_under_load_keeps_its_chain_and_its_read_after() 
         writing(zero.clone(), accounts.clone(), stop.clone()),
     ];
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let request = MovePartitionRequest {
+    let request = MoveBookPartitionRequest {
         partition: "P4".into(),
         target_group: 0,
         reason: "spread the book's partitions over both writer groups".into(),
@@ -5888,7 +5888,7 @@ async fn a_book_partition_moved_under_load_keeps_its_chain_and_its_read_after() 
         assert_eq!(records.len(), 1);
         // Moved back is a move like any other; to its owner, refused.
         let refused = mover
-            .check(&MovePartitionRequest {
+            .check(&MoveBookPartitionRequest {
                 target_group: 0,
                 ..request.clone()
             })

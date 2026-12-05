@@ -22,8 +22,8 @@
 use std::sync::Arc;
 
 use meridian_domain::v1::{
-    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunApplied,
-    FirstRunConfiguration, FirstRunSealingKey, LdapDirectoryAnswer, OidcProviderAnswer,
+    CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, DatabaseLogin, ApplyFirstRunConfigurationReply,
+    ApplyFirstRunConfigurationRequest, FirstRunSealingKey, LdapDirectoryAnswer, OidcProviderAnswer,
 };
 use meridian_first_run::cluster::ApiServer;
 use meridian_first_run::{
@@ -134,7 +134,7 @@ fn run() -> Result<(), String> {
 
             // Applying is the one thing here that changes anything, and the
             // one thing that ends this Job: it replies, then stops serving.
-            let (done, mut finished) = tokio::sync::mpsc::channel::<FirstRunApplied>(1);
+            let (done, mut finished) = tokio::sync::mpsc::channel::<ApplyFirstRunConfigurationReply>(1);
             // Signalled when the answer is on the wire, which is not the same
             // moment as the handler returning: the handler composes the reply
             // and the bus sends it afterwards. Exiting on the first lost the
@@ -145,8 +145,8 @@ fn run() -> Result<(), String> {
             bus.serve_delivered(
                 APPLY,
                 move |envelope| {
-                    expect(&envelope.payload_type, "meridian.v1.FirstRunConfiguration")?;
-                    let configuration = FirstRunConfiguration::decode(&envelope.payload[..])
+                    expect(&envelope.payload_type, "meridian.v1.ApplyFirstRunConfigurationRequest")?;
+                    let configuration = ApplyFirstRunConfigurationRequest::decode(&envelope.payload[..])
                         .map_err(|failed| format!("undecodable configuration: {failed}"))?;
 
                     let applying = Arc::clone(&applying);
@@ -160,7 +160,7 @@ fn run() -> Result<(), String> {
                         let _ = done.try_send(applied.clone());
                     }
                     Ok((
-                        "meridian.v1.FirstRunApplied".to_string(),
+                        "meridian.v1.ApplyFirstRunConfigurationReply".to_string(),
                         applied.encode_to_vec(),
                     ))
                 },

@@ -33,7 +33,7 @@ use meridian_domain::v1::login_backend_answer::Backend;
 use meridian_domain::v1::{
     administrator_answer::Named, AddressesAnswer, AdministratorAnswer, BroughtDatabase,
     CheckFirstRunAnswerReply, CheckFirstRunAnswerRequest, ClaimCodePurpose, DatabaseLogin,
-    EnrolWithCodeRequest, EnrolmentState, FirstRunApplied, FirstRunConfiguration,
+    EnrolWithCodeRequest, EnrolmentState, ApplyFirstRunConfigurationReply, ApplyFirstRunConfigurationRequest,
     FirstRunSealingKey, LdapDirectoryAnswer, LocalAccountAnswer, LoginBackendAnswer,
     OidcProviderAnswer, ReadEnrolmentStateRequest, ReadFirstRunSealingKeyRequest,
     RedeemClaimCodeReply, RedeemClaimCodeRequest, RuntimeDatabaseAnswer, SealedCredential,
@@ -509,7 +509,7 @@ async fn apply(
     let applied = match ask(
         &app,
         APPLY,
-        "meridian.v1.FirstRunConfiguration",
+        "meridian.v1.ApplyFirstRunConfigurationRequest",
         configuration.encode_to_vec(),
         APPLYING,
     )
@@ -524,7 +524,7 @@ async fn apply(
             ))
             .into_response()
         }
-        Ok(payload) => FirstRunApplied::decode(&payload[..]).unwrap_or_default(),
+        Ok(payload) => ApplyFirstRunConfigurationReply::decode(&payload[..]).unwrap_or_default(),
     };
 
     if !applied.applied {
@@ -693,8 +693,8 @@ impl Answers {
         .collect()
     }
 
-    fn to_configuration(&self) -> FirstRunConfiguration {
-        FirstRunConfiguration {
+    fn to_configuration(&self) -> ApplyFirstRunConfigurationRequest {
+        ApplyFirstRunConfigurationRequest {
             runtime_database: Some(self.database.clone()),
             login_backend: Some(self.backend.clone()),
             addresses: Some(self.addresses.clone()),

@@ -6649,7 +6649,7 @@ fn a_lake_range_moved_under_load_keeps_its_chain_and_its_sibling_writes_on() {
         },
         Arc::new(SystemClock),
     );
-    let request = meridian_domain::v1::MovePartitionRequest {
+    let request = meridian_domain::v1::MoveLakePartitionRequest {
         partition: lower.clone(),
         target_group: 1,
         reason: "spread the dataset's halves over both writer groups".into(),
@@ -6657,7 +6657,7 @@ fn a_lake_range_moved_under_load_keeps_its_chain_and_its_sibling_writes_on() {
     assert_eq!(mover.check(&request).unwrap(), 0);
     // The parent, split, is refused: each half moves on its own.
     let parent = mover
-        .check(&meridian_domain::v1::MovePartitionRequest {
+        .check(&meridian_domain::v1::MoveLakePartitionRequest {
             partition: dataset.clone(),
             ..request.clone()
         })

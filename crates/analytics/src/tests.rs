@@ -1124,7 +1124,7 @@ async fn a_routed_model_is_priced_by_its_plugin_once_per_batch_or_not_evaluated(
                     }
                 })
                 .collect();
-            let reply = PriceBatchReply {
+            let reply = AnswerPriceBatchRequest {
                 batch_id: batch.batch_id.clone(),
                 values,
                 sensitivities: Vec::new(),
@@ -1132,7 +1132,7 @@ async fn a_routed_model_is_priced_by_its_plugin_once_per_batch_or_not_evaluated(
             };
             bus.call(
                 topics::ANSWER_PRICE_BATCH,
-                "meridian.v1.PriceBatchReply",
+                "meridian.v1.AnswerPriceBatchRequest",
                 reply.encode_to_vec(),
                 None,
                 None,

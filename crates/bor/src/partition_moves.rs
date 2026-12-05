@@ -1,6 +1,6 @@
 //! A book partition moved to another writer group (step 3d; spec/a-
 //! deployment-scales-out-and-fails-over-by-configuration section 6.8; W6.39;
-//! `MovePartition`, `PartitionMoved`, `PartitionMoveAborted` and
+//! `MoveBookPartition`, `PartitionMoved`, `PartitionMoveAborted` and
 //! `MoveAbortCause` approved by 1057 and 2026-11-12; `writer_group` ruled
 //! 2026-11-14; fixtures/book/move-book-partition.yaml).
 //!
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use meridian_changes::groups::Groups;
 use meridian_domain::v1::{
-    IntegrityFinding, MoveAbortCause, MovePartitionReply, MovePartitionRequest,
+    IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
     PartitionMoveAborted, PartitionMoved,
 };
 use prost::Message;
@@ -272,7 +272,7 @@ impl Mover {
 
     /// The move's request checked (fixtures/book/move-book-partition.yaml):
     /// answers the group that owns the partition now.
-    pub fn check(&self, request: &MovePartitionRequest) -> Result<u32> {
+    pub fn check(&self, request: &MoveBookPartitionRequest) -> Result<u32> {
         let partition = request.partition.as_str();
         let count = self.stores[0].partition_count().max(1);
         if partition == crate::store::CONTROL_PARTITION
@@ -639,8 +639,8 @@ pub fn journal(bus: &meridian_bus::Bus, store: &dyn Store, ended: &Ended) {
 pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<Mover>) {
     let (bus2, store, mover) = (bus.clone(), store.clone(), mover.clone());
     bus.serve(MOVE_PARTITION, move |envelope| {
-        let request: MovePartitionRequest =
-            crate::service::decode(&envelope, "meridian.v1.MovePartitionRequest")?;
+        let request: MoveBookPartitionRequest =
+            crate::service::decode(&envelope, "meridian.v1.MoveBookPartitionRequest")?;
         let meta = envelope.meta.clone().unwrap_or_default();
         if meta.acting_for_subject.is_empty() {
             return Err(meridian_bus::refusal_with_status(
@@ -695,8 +695,8 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
             }
         });
         Ok((
-            "meridian.v1.MovePartitionReply".to_string(),
-            MovePartitionReply {
+            "meridian.v1.MoveBookPartitionReply".to_string(),
+            MoveBookPartitionReply {
                 from_group: from,
                 started_at_ns,
             }

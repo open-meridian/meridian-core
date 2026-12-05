@@ -39,6 +39,7 @@ use meridian_domain::v1::{
 use prost::Message;
 
 use crate::html::{escape, page, page_with, Chrome, Viewer};
+use crate::mcp::resilience::MoveRequest;
 use crate::records;
 use crate::session::Session;
 use crate::web::{refused, session_of, App};
@@ -4421,22 +4422,35 @@ async fn move_partition(
     let Ok(target_group) = group.parse::<u32>() else {
         return not_done("the writer group is a number, from 0", PARTITIONS_TAB);
     };
-    let request = meridian_domain::v1::MovePartitionRequest {
-        partition: partition.clone(),
-        target_group,
-        reason: field(&fields, "note").to_string(),
-    };
-    resilience_act::<meridian_domain::v1::MovePartitionReply>(
-        &app,
-        &headers,
-        &fields,
-        "dashboard__move_partition",
-        arguments,
-        crate::mcp::resilience::move_topic(&partition),
-        "meridian.v1.MovePartitionRequest",
-        request,
-    )
-    .await
+    let reason = field(&fields, "note").to_string();
+    match MoveRequest::new(partition, target_group, reason) {
+        MoveRequest::Book(request) => {
+            resilience_act::<meridian_domain::v1::MoveBookPartitionReply>(
+                &app,
+                &headers,
+                &fields,
+                "dashboard__move_partition",
+                arguments,
+                crate::mcp::resilience::MOVE_BOOK_PARTITION,
+                "meridian.v1.MoveBookPartitionRequest",
+                request,
+            )
+            .await
+        }
+        MoveRequest::Lake(request) => {
+            resilience_act::<meridian_domain::v1::MoveLakePartitionReply>(
+                &app,
+                &headers,
+                &fields,
+                "dashboard__move_partition",
+                arguments,
+                crate::mcp::resilience::MOVE_LAKE_PARTITION,
+                "meridian.v1.MoveLakePartitionRequest",
+                request,
+            )
+            .await
+        }
+    }
 }
 
 /// The Split dialog (section 6.1): a lake range halved, the act

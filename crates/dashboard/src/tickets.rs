@@ -69,7 +69,7 @@ use store::Inserted;
 /// the first topic the dashboard answers.
 pub const FILE_TICKET: &str = "platform.config.command.file-ticket";
 /// What became of a plugin's tickets (ListFiledTickets, W4.12).
-pub const FILED_TICKETS: &str = "platform.config.query.filed-tickets";
+pub const FILED_TICKETS: &str = "platform.config.query.list-filed-tickets";
 
 /// What a ticket may concern, and what a reference may name (the
 /// dictionary's TicketSubject.kind and TicketReference.kind).

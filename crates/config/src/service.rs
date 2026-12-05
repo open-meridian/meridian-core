@@ -79,7 +79,7 @@ use meridian_domain::v1::{
 use meridian_domain::v1::{
     ExternalAccountsEvent, PluginLaunchState, ResolveInstrumentReply, ResolveInstrumentRequest,
 };
-use meridian_pb::v1::{PluginAccessRequest, SettingColumnType, SettingDeclaration};
+use meridian_pb::v1::{ReadPluginAccessRequest, SettingColumnType, SettingDeclaration};
 use prost::Message;
 
 use crate::ids;
@@ -201,7 +201,7 @@ pub const SEND_DIAGNOSTIC_BUNDLE: &str = "platform.config.command.send-diagnosti
 pub const SET_PLUGIN_SETTINGS: &str = "platform.config.command.set-plugin-settings";
 pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
-pub const PLUGIN_ACCESS: &str = "platform.config.query.plugin-access";
+pub const PLUGIN_ACCESS: &str = "platform.config.query.read-plugin-access";
 pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-report";
 /// W2.8: the external accounts each custody connection reaches, which a
 /// table's external account cell is checked against (W6.11).
@@ -3148,10 +3148,10 @@ pub fn serve_with(
         &context,
         PLUGIN_ACCESS,
         (
-            "meridian.v1.PluginAccessRequest",
-            "meridian.v1.PluginAccessReply",
+            "meridian.v1.ReadPluginAccessRequest",
+            "meridian.v1.ReadPluginAccessReply",
         ),
-        |cx, _: PluginAccessRequest, envelope| {
+        |cx, _: ReadPluginAccessRequest, envelope| {
             let plugin = publisher(envelope);
             Ok(meridian_access::plugin_access_table(
                 &cx.snapshot()?.records,

@@ -13,8 +13,8 @@ use meridian_bus::Bus;
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
     AccountScopeDelivery, FileTicketReply, FileTicketRequest, HeartbeatReply, HeartbeatRequest,
-    LeaveReply, LeaveRequest, ListFiledTicketsReply, ListFiledTicketsRequest, PluginAccessReply,
-    PluginAccessRequest, RecordMoveReply, RecordMoveRequest, RegisterReply, RegisterRequest,
+    LeaveReply, LeaveRequest, ListFiledTicketsReply, ListFiledTicketsRequest, ReadPluginAccessReply,
+    ReadPluginAccessRequest, RecordMoveReply, RecordMoveRequest, RegisterReply, RegisterRequest,
     SettingsDelivery, WatchAccountScopeRequest, WatchSettingsRequest,
 };
 use tokio_stream::Stream;
@@ -796,10 +796,10 @@ impl SidecarService for Sidecar {
     }
 
     /// W4.10: who may use this plugin, asked as it.
-    async fn plugin_access(
+    async fn read_plugin_access(
         &self,
-        _request: Request<PluginAccessRequest>,
-    ) -> Result<Response<PluginAccessReply>, Status> {
+        _request: Request<ReadPluginAccessRequest>,
+    ) -> Result<Response<ReadPluginAccessReply>, Status> {
         self.admitted()?;
         self.access_table().await.map(Response::new)
     }

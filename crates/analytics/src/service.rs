@@ -24,7 +24,7 @@ use meridian_domain::exact::Exact;
 use meridian_domain::v1::{
     AnswerPriceBatchReply, Envelope, JobAnswer, JobFinishedEvent, ListFinishedJobsReply,
     ListFinishedJobsRequest, ListMeasureDefinitionsReply, ListMeasureDefinitionsRequest,
-    ListPriceBatchesReply, ListPriceBatchesRequest, MarketObjectValue, Money, PriceBatchReply,
+    ListPriceBatchesReply, ListPriceBatchesRequest, MarketObjectValue, Money, AnswerPriceBatchRequest,
     PriceBatchRequest, PricingUnit, ReadJobAnswerRequest, RunJobReply, RunJobRequest, ScenarioKey,
     ScenarioKind,
 };
@@ -247,7 +247,7 @@ impl Drop for Slot<'_> {
 struct Batches {
     waiting: BTreeMap<String, Vec<PriceBatchRequest>>,
     sequences: BTreeMap<String, i64>,
-    answered: BTreeMap<String, PriceBatchReply>,
+    answered: BTreeMap<String, AnswerPriceBatchRequest>,
 }
 
 pub struct Coordinator {
@@ -1026,7 +1026,7 @@ impl Coordinator {
     /// hash, it is taken once or not at all.
     pub fn answer_price_batch(
         &self,
-        reply: PriceBatchReply,
+        reply: AnswerPriceBatchRequest,
         envelope: &Envelope,
     ) -> Result<AnswerPriceBatchReply, String> {
         let (sender, _) = client_of(envelope);
@@ -1132,10 +1132,10 @@ pub fn serve(bus: &Arc<Bus>, coordinator: &Arc<Coordinator>) {
         coordinator,
         topics::ANSWER_PRICE_BATCH,
         (
-            "meridian.v1.PriceBatchReply",
+            "meridian.v1.AnswerPriceBatchRequest",
             "meridian.v1.AnswerPriceBatchReply",
         ),
-        |c, reply: PriceBatchReply, envelope| c.answer_price_batch(reply, envelope),
+        |c, reply: AnswerPriceBatchRequest, envelope| c.answer_price_batch(reply, envelope),
     );
     // Contract v30 (W12.4): a sidecar's renewal of its standing jobs.
     crate::standing::coordinator::serve_renewals(bus, coordinator);

@@ -140,8 +140,8 @@ fn app_with(
         // restarts before it answers. Here that is a sleep.
         std::thread::sleep(applying);
         Ok((
-            "meridian.v1.FirstRunApplied".to_string(),
-            meridian_domain::v1::FirstRunApplied {
+            "meridian.v1.ApplyFirstRunConfigurationReply".to_string(),
+            meridian_domain::v1::ApplyFirstRunConfigurationReply {
                 applied: true,
                 steps: vec!["secrets".into(), "restart".into()],
                 refusal_reason: String::new(),
