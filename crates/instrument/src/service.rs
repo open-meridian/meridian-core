@@ -57,6 +57,25 @@ fn analytics_instance() -> &'static str {
         .unwrap_or(ANALYTICS)
 }
 
+/// The dashboard's own name on the bus, as the chart's default and the
+/// compose files name it (contract v28's amendment, W3.1, ruling 781): the
+/// one instance whose resolve for a person is the instrument picker's.
+pub const DASHBOARD: &str = "dashboard-1";
+static DASHBOARD_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name the dashboard's instance, as the chart tells the store. Set once,
+/// at start; [`DASHBOARD`] otherwise.
+pub fn picks_for_dashboard(instance: &str) {
+    let _ = DASHBOARD_INSTANCE.set(instance.to_string());
+}
+
+fn dashboard_instance() -> &'static str {
+    DASHBOARD_INSTANCE
+        .get()
+        .map(String::as_str)
+        .unwrap_or(DASHBOARD)
+}
+
 /// W3.1. A connector asking what a set of identifiers meant.
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
 
@@ -227,12 +246,24 @@ pub fn serve_all_within(
             // resolve, the instrument picker bringing a chosen candidate in --
             // a person's act, never a launched plugin's -- its stated values
             // and its record's sources naming the picker and the person.
-            let person = envelope
+            // Only the dashboard's own instance acting for a person is the
+            // picker: a plugin's request stamped with one, whatever the
+            // launch records say or fail to say, and the dashboard's for a
+            // service account, resolve as their instance does.
+            let (person, for_a_person) = envelope
                 .meta
                 .as_ref()
-                .map(|meta| meta.acting_for_subject.clone())
+                .map(|meta| {
+                    (
+                        meta.acting_for_subject.clone(),
+                        meta.acting_for_kind == meridian_pb::v1::SubjectKind::Person as i32,
+                    )
+                })
                 .unwrap_or_default();
-            let picking = !person.is_empty() && asking.launched_roles(&instance, now_ns).is_none();
+            let picking = !person.is_empty()
+                && for_a_person
+                && instance == dashboard_instance()
+                && asking.launched_roles(&instance, now_ns).is_none();
             let instance = if picking {
                 picker_for(&person)
             } else {
@@ -3698,6 +3729,71 @@ mod tests {
         let other =
             crate::resolve::resolve_identifier_read_only(store.as_ref(), &by_figi, NOW).unwrap();
         assert!(!other.reply.found, "{:?}", other.reply);
+    }
+
+    /// Ruling 781's gate (review-bring-in-pull, its first unsure item): the
+    /// picker's path is the dashboard's own instance acting for a person.
+    /// A plugin's request stamped with a person is a plugin's resolve --
+    /// with a catalogue that names no launch, and with none to read at all
+    /// -- and so is the dashboard's for a service account: none pulls by
+    /// the platform's ID, none is written as the picker's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_dashboards_own_instance_for_a_person_takes_the_pickers_path() {
+        let person = Stamp {
+            acting_for_subject: "subject-ada".into(),
+            ..Stamp::default()
+        };
+        let service_account = Stamp {
+            acting_for_subject: "SA-robot".into(),
+            acting_for_kind: meridian_pb::v1::SubjectKind::ServiceAccount as i32,
+            ..Stamp::default()
+        };
+        for (instance, catalogue, stamp) in [
+            ("cust-1", true, &person),
+            ("cust-1", false, &person),
+            ("dashboard-1", true, &service_account),
+        ] {
+            let (store_bus, asker_bus) = two(instance);
+            let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            if catalogue {
+                launched(&store_bus, &[]);
+            }
+            // The master holds it for a pull by ID, and is away for a
+            // matching request.
+            let asked = master(&store_bus, |request| match request.match_or_mint {
+                None => holding(crypto("INS-BTC", BTC)),
+                Some(_) => meridian_domain::v1::AskPlatformForInstrumentReply::default(),
+            });
+            serve_queries(
+                &store_bus,
+                store.clone(),
+                Arc::new(meridian_clock::ManualClock::at(NOW)),
+            );
+            let (_, bytes) = asker_bus
+                .call_stamped(
+                    RESOLVE_IDENTIFIER,
+                    "meridian.v1.ResolveIdentifierRequest",
+                    picked("INS-BTC", &[("caip19", BTC)]).encode_to_vec(),
+                    None,
+                    Some(Duration::from_secs(5)),
+                    stamp,
+                )
+                .await
+                .unwrap();
+            let reply = ResolveIdentifierReply::decode(&bytes[..]).unwrap();
+            let case = format!("{instance}, catalogue {catalogue}: {reply:?}");
+            assert!(
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a.match_or_mint.is_some()),
+                "no pull by ID: {case}"
+            );
+            assert!(store.by_id("INS-BTC").unwrap().is_none(), "{case}");
+            let said = format!("{:?}", store.all().unwrap());
+            assert!(!said.contains(INSTRUMENT_PICKER), "{case}: {said}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

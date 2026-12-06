@@ -59,6 +59,10 @@ spec:
             # (contract v28's fourth amendment, W3.1).
             - name: MERIDIAN_ANALYTICS_INSTANCE_ID
               value: {{ include "meridian-runtime.fullname" . }}-analytics
+            # The dashboard, whose resolve for a person is the instrument
+            # picker's (contract v28's amendment, W3.1; ruling 781).
+            - name: MERIDIAN_DASHBOARD_INSTANCE_ID
+              value: {{ .Values.dashboard.instanceId | quote }}
             - name: MERIDIAN_BROKER_URL
               valueFrom:
                 secretKeyRef:
