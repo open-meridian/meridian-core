@@ -242,10 +242,13 @@ pub fn serve_all_within(
             // own ID, is pulled by it (W3.3) and kept as the master's record
             // is (W3.5) -- never a matching request (W3.4), the ID never an
             // identifier of the record. Held already, it is answered as
-            // held. The master not answering with it, the candidate's other
-            // identifiers resolve as before; with none, not found and
-            // nothing minted: no provisional record stands for an ID only
-            // the platform holds.
+            // held. The master not reached, the pick is refused and nothing
+            // written (W3.3: "or that it could not be reached"). Only where
+            // it was reached and holds no such ID are the candidate's other
+            // identifiers matched (W3.4), within what is left of the bounded
+            // ask; with none, not found. Nothing is minted here either way:
+            // no provisional record stands for an ID only the platform
+            // holds.
             let by_id = picking
                 .then(|| crate::resolve::platform_id(&request))
                 .flatten();
@@ -264,12 +267,16 @@ pub fn serve_all_within(
                         held.reply.encode_to_vec(),
                     ));
                 }
-                pulled_by_id = asking.platform_record(id, started);
-                if pulled_by_id.is_none() && request.identifiers.is_empty() {
-                    return Ok((
-                        "meridian.v1.ResolveIdentifierReply".to_string(),
-                        crate::resolve::not_found().reply.encode_to_vec(),
-                    ));
+                match asking.platform_record(id, started) {
+                    Pull::Found(record) => pulled_by_id = Some(*record),
+                    Pull::NotHeld if request.identifiers.is_empty() => {
+                        return Ok((
+                            "meridian.v1.ResolveIdentifierReply".to_string(),
+                            crate::resolve::not_found().reply.encode_to_vec(),
+                        ));
+                    }
+                    Pull::NotHeld => {}
+                    Pull::NotYet => return Err(not_reached()),
                 }
             }
             // Read-only for an instance none of whose launched roles may mint
@@ -384,6 +391,20 @@ pub fn serve_all_within(
                             asking.match_or_mint(asking_for, late, started)
                         }
                     };
+                    // A candidate named by the platform's ID is kept only as
+                    // the platform's record: where the matching request
+                    // brought none, nothing is minted -- refused where the
+                    // platform was not reached, not found otherwise; a
+                    // record that answers late is kept for the next pick.
+                    if by_id.is_some() && !matches!(said, crate::resolve::PlatformSaid::Record(_)) {
+                        if said == crate::resolve::PlatformSaid::Unreachable {
+                            return Err(not_reached());
+                        }
+                        return Ok((
+                            "meridian.v1.ResolveIdentifierReply".to_string(),
+                            crate::resolve::not_found().reply.encode_to_vec(),
+                        ));
+                    }
                     let _held = writing.lock().map_err(|_| "the write lock is poisoned")?;
                     let now_ns = clock.now_ns();
                     crate::resolve::resolve_unmatched(
@@ -1308,16 +1329,15 @@ impl Asking {
 impl Asking {
     /// W3.33: the master's record for its own ID, by W3.3's pull through
     /// the conductor, waiting no longer than what is left of the bounded ask
-    /// begun at `started`. `None` where it holds none, answered another
-    /// record, or was not reached in time; nothing is kept from a late
-    /// answer -- the person picks again.
-    pub fn platform_record(
-        &self,
-        instrument_id: &str,
-        started: std::time::Instant,
-    ) -> Option<meridian_domain::v1::InstrumentRecord> {
+    /// begun at `started`: its record; not held, where it was reached and
+    /// holds none under that ID or answered another record; not yet, where
+    /// it was not reached in time or there is nowhere to ask from. Nothing
+    /// is kept from a late answer -- the person picks again.
+    pub fn platform_record(&self, instrument_id: &str, started: std::time::Instant) -> Pull {
         let within = self.wait.saturating_sub(started.elapsed());
-        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Pull::NotYet;
+        };
         let request = meridian_domain::v1::AskPlatformForInstrumentRequest {
             identifiers: vec![meridian_domain::v1::Identifier {
                 scheme: meridian_symbology::GLOBAL_ID.into(),
@@ -1326,9 +1346,9 @@ impl Asking {
             }],
             ..Default::default()
         };
-        let (done, heard) =
-            std::sync::mpsc::channel::<Option<meridian_domain::v1::InstrumentRecord>>();
+        let (done, heard) = std::sync::mpsc::channel::<Pull>();
         let bus = Arc::clone(&self.bus);
+        let id = instrument_id.to_string();
         handle.spawn(async move {
             let asked = bus
                 .call(
@@ -1344,28 +1364,45 @@ impl Asking {
                     meridian_domain::v1::AskPlatformForInstrumentReply::decode(&bytes[..])
                         .map_err(|failed| failed.to_string())
                 });
-            let record = match asked {
-                Ok(reply) if reply.found => reply.instrument,
+            let said = match asked {
+                Ok(reply) if reply.reachable => match reply.instrument {
+                    Some(record) if reply.found && record.instrument_id == id => {
+                        Pull::Found(Box::new(record))
+                    }
+                    _ => {
+                        tracing::info!(
+                            detail = reply.detail,
+                            "the master answered no record for its ID; nothing kept"
+                        );
+                        Pull::NotHeld
+                    }
+                },
                 Ok(reply) => {
                     tracing::info!(
                         detail = reply.detail,
-                        "the master answered no record for its ID; nothing kept"
+                        "the master was not reached for a record by its ID; nothing kept"
                     );
-                    None
+                    Pull::NotYet
                 }
                 Err(failed) => {
                     tracing::info!(%failed, "the master could not be asked for a record by its ID; nothing kept");
-                    None
+                    Pull::NotYet
                 }
             };
-            let _ = done.send(record);
+            let _ = done.send(said);
         });
-        heard
-            .recv_timeout(within)
-            .ok()
-            .flatten()
-            .filter(|record| record.instrument_id == instrument_id)
+        heard.recv_timeout(within).unwrap_or(Pull::NotYet)
     }
+}
+
+/// W3.3's third answer, to a person's pick by the platform's ID: a refusal
+/// the picker may send again, nothing written.
+fn not_reached() -> String {
+    meridian_bus::refusal_with_status(
+        meridian_bus::RefusalStatus::Unavailable,
+        &[],
+        "the platform could not be reached; pick it again",
+    )
 }
 
 /// What to do with an answer that came after the resolve stopped waiting.
@@ -3274,6 +3311,221 @@ mod tests {
             .unwrap()
             .iter()
             .all(|a| a.match_or_mint.is_none()));
+    }
+
+    const BTC: &str = "bip122:000000000019d6689c085ae165831e93/slip44:0";
+
+    /// The master's stub for the pull tests: each ask kept, answered by
+    /// `said`.
+    fn master(
+        bus: &Bus,
+        said: impl Fn(
+                &meridian_domain::v1::AskPlatformForInstrumentRequest,
+            ) -> meridian_domain::v1::AskPlatformForInstrumentReply
+            + Send
+            + Sync
+            + 'static,
+    ) -> Arc<Mutex<Vec<meridian_domain::v1::AskPlatformForInstrumentRequest>>> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        bus.serve(ASK_PLATFORM_FOR_INSTRUMENT, move |envelope| {
+            let request =
+                meridian_domain::v1::AskPlatformForInstrumentRequest::decode(&envelope.payload[..])
+                    .unwrap();
+            let reply = said(&request);
+            seen.lock().unwrap().push(request);
+            Ok((
+                "meridian.v1.AskPlatformForInstrumentReply".to_string(),
+                reply.encode_to_vec(),
+            ))
+        });
+        asked
+    }
+
+    /// The master's record of a crypto asset, by its CAIP-19 alone.
+    fn crypto(id: &str, caip19: &str) -> PbInstrument {
+        PbInstrument {
+            instrument_id: id.into(),
+            asset_class: AssetClass::CryptoAsset as i32,
+            description: "Bitcoin".into(),
+            identifiers: vec![PbIdentifier {
+                scheme: "caip19".into(),
+                value: caip19.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The master reached and holding `record`.
+    fn holding(record: PbInstrument) -> meridian_domain::v1::AskPlatformForInstrumentReply {
+        meridian_domain::v1::AskPlatformForInstrumentReply {
+            reachable: true,
+            found: true,
+            instrument: Some(record),
+            ..Default::default()
+        }
+    }
+
+    /// The picker's candidate: its other identifiers (scheme, value), the
+    /// platform's ID last, as the dashboard sends it.
+    fn picked(id: &str, others: &[(&str, &str)]) -> ResolveIdentifierRequest {
+        ResolveIdentifierRequest {
+            identifiers: others
+                .iter()
+                .map(|(scheme, value)| PbIdentifier {
+                    scheme: scheme.to_string(),
+                    value: value.to_string(),
+                    ..Default::default()
+                })
+                .chain([PbIdentifier {
+                    scheme: meridian_symbology::GLOBAL_ID.into(),
+                    value: id.into(),
+                    ..Default::default()
+                }])
+                .collect(),
+            stated_asset_class: AssetClass::CryptoAsset as i32,
+            stated_description: "Bitcoin".into(),
+            stated_currency: "USD".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The store behind the dashboard's bus, the catalogue naming no launch.
+    fn picking_store() -> (Arc<Bus>, Arc<dyn Store>) {
+        let (store_bus, dashboard_bus) = two("dashboard-1");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        launched(&store_bus, &[]);
+        serve_queries(
+            &store_bus,
+            store.clone(),
+            Arc::new(meridian_clock::ManualClock::at(NOW)),
+        );
+        (dashboard_bus, store)
+    }
+
+    /// W3.3 ("or that it could not be reached"; review-bring-in-pull F2 and
+    /// F3): the master not reached, a pull by ID is refused as unavailable
+    /// -- never answered as an ID it does not hold -- and nothing is minted,
+    /// whatever else the candidate carries: no provisional record stands
+    /// for an ID the platform holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_master_not_reached_refuses_the_pull_by_id_and_mints_nothing() {
+        let (dashboard_bus, store) = picking_store();
+        let asked = master(&dashboard_bus, |_| {
+            meridian_domain::v1::AskPlatformForInstrumentReply {
+                reachable: false,
+                detail: "the platform is away".into(),
+                ..Default::default()
+            }
+        });
+        for candidate in [
+            picked("INS-BTC", &[]),
+            picked("INS-QQQ", &[("composite_figi", "BBG000BSWKH7")]),
+        ] {
+            let refused = ask::<ResolveIdentifierReply>(
+                &dashboard_bus,
+                RESOLVE_IDENTIFIER,
+                "meridian.v1.ResolveIdentifierRequest",
+                candidate,
+                "subject-ada",
+            )
+            .await;
+            let said = refused.expect_err("refused, not answered as not found");
+            assert!(said.contains("[refusal-status unavailable"), "{said}");
+            assert!(
+                said.contains("the platform could not be reached; pick it again"),
+                "{said}"
+            );
+            assert_eq!(store.count().unwrap(), 0, "nothing minted");
+        }
+        assert!(asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|a| a.match_or_mint.is_none()));
+    }
+
+    /// Review-bring-in-pull F2: only a master that was reached and holds no
+    /// such ID lets the candidate's other identifiers be matched (W3.4), and
+    /// even then no `LCL-` record is minted for a candidate named by an
+    /// `INS-` ID.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_master_holding_no_such_id_matches_the_candidates_figi_and_never_mints_local() {
+        let (dashboard_bus, store) = picking_store();
+        let matching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = matching.clone();
+        let asked = master(&dashboard_bus, move |request| {
+            match &request.match_or_mint {
+                // The pull by ID: reached, and it holds none.
+                None => meridian_domain::v1::AskPlatformForInstrumentReply {
+                    reachable: true,
+                    found: false,
+                    ..Default::default()
+                },
+                Some(_) if answers.load(std::sync::atomic::Ordering::SeqCst) => {
+                    meridian_domain::v1::AskPlatformForInstrumentReply {
+                        reachable: true,
+                        match_or_mint_answer: Some(meridian_domain::v1::EscalateInstrumentReply {
+                            instrument: Some(PbInstrument {
+                                instrument_id: "INS-QQQ2".into(),
+                                description: "Invesco QQQ".into(),
+                                currency: "USD".into(),
+                                identifiers: vec![PbIdentifier {
+                                    scheme: "composite_figi".into(),
+                                    value: "BBG000BSWKH7".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                }
+                Some(_) => meridian_domain::v1::AskPlatformForInstrumentReply {
+                    reachable: false,
+                    ..Default::default()
+                },
+            }
+        });
+        let candidate = || picked("INS-QQQ", &[("composite_figi", "BBG000BSWKH7")]);
+        // The matching request not reached: refused, nothing minted.
+        let refused = ask::<ResolveIdentifierReply>(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            candidate(),
+            "subject-ada",
+        )
+        .await;
+        let said = refused.expect_err("refused: no provisional record for a pick by ID");
+        assert!(said.contains("[refusal-status unavailable"), "{said}");
+        assert_eq!(store.count().unwrap(), 0, "nothing minted");
+        // Reached: the platform's record for the FIGI is kept.
+        matching.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            candidate(),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id == "INS-QQQ2" && !reply.provisional,
+            "{reply:?}"
+        );
+        assert_eq!(store.count().unwrap(), 1);
+        let sent = asked.lock().unwrap();
+        assert!(sent
+            .iter()
+            .filter_map(|a| a.match_or_mint.as_ref())
+            .all(|sent| sent
+                .identifiers
+                .iter()
+                .all(|i| i.scheme != meridian_symbology::GLOBAL_ID)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
