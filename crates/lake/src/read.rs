@@ -346,6 +346,14 @@ pub struct Against<'a> {
     /// cut-off: only such a default read passes over a stalled or
     /// quarantined source, and says what it served for the lake's switches.
     pub live: bool,
+    /// Whether what the read finds missing is asked of its source (a list
+    /// read's wants, W10.7). Where it is not -- a query (W10.10), which
+    /// asks nothing -- a dataset that could be asked and holds nothing is
+    /// answered SOURCE_SILENT, each such dataset alike, never ASKED_SOURCE:
+    /// the lake never says it asked without the want sent. What it would
+    /// ask is still gathered, by which a reader member hands the read to
+    /// the writer, who alone holds what a source declined.
+    pub asks_source: bool,
 }
 
 /// A default read of the latest now, per subject and kind (the resilience
@@ -1326,7 +1334,13 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
         } else if tenor_silent.contains(&(subject.to_string(), dataset.to_string())) {
             (UnansweredReason::SourceSilent, false)
         } else {
-            why_not(read, against, dataset, subject)
+            let (reason, ask) = why_not(read, against, dataset, subject);
+            if ask && !against.asks_source {
+                // Nothing is asked: never said to be.
+                (UnansweredReason::SourceSilent, true)
+            } else {
+                (reason, ask)
+            }
         }
     };
     if let Some(latest) = latest {
@@ -1546,7 +1560,11 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
                                 asks.entry(dataset.clone())
                                     .or_default()
                                     .insert(subject.clone());
-                                UnansweredReason::AskedSource
+                                if against.asks_source {
+                                    UnansweredReason::AskedSource
+                                } else {
+                                    UnansweredReason::SourceSilent
+                                }
                             } else if reason == UnansweredReason::Quarantined {
                                 reason
                             } else {
@@ -1564,7 +1582,10 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
                                     reason
                                 }
                                 Some(asked) if asked == dataset => reason,
-                                Some(_) => UnansweredReason::NotCovered,
+                                Some(_) if against.asks_source => UnansweredReason::NotCovered,
+                                // Nothing is asked, so none is passed over
+                                // for the one asked first.
+                                Some(_) => reason,
                             }
                         } else {
                             reason
