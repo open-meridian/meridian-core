@@ -62,7 +62,10 @@ pub fn open_statement(
             // Nothing here computes one from the rows: that would be our figure
             // presented as the custodian's.
             figures: figures_from_wire(request)?,
-            currency_assumed: request.currency_assumed,
+            // Removed from the request at contract 31 (C7): a statement
+            // recorded now states none, and its row takes the column's
+            // default.
+            currency_assumed: false,
             security_interest: request.security_interest,
             // The raw record the figures came from, and what the plugin
             // closed, as it sent them (contract v11).
@@ -85,41 +88,13 @@ pub fn open_statement(
     })
 }
 
-/// A statement's figures, one set per segment: from a plugin before v7 the
-/// three it sent flat, read as the set with no segment; from one at v7 its
-/// sets, refused beside the flat three, or naming a segment twice, or with a
-/// collateral balance neither posted nor received or naming both or neither
-/// of an instrument and identifiers (W2.2). The sidecar refused each of
-/// these already from a plugin; this is every other sender.
+/// A statement's figures, one set per segment (W2.2), refused naming a
+/// segment twice, or with a collateral balance neither posted nor received
+/// or naming both or neither of an instrument and identifiers. The sidecar
+/// refused each of these already from a plugin; this is every other sender.
+/// The three a plugin before v7 sent flat are reserved from contract 31
+/// (C7); a statement it stored then is read from its set.
 fn figures_from_wire(request: &RecordHoldingsStatementRequest) -> Result<Vec<Figures>> {
-    let flat = [
-        ("buying_power", &request.buying_power),
-        ("margin_requirement", &request.margin_requirement),
-        ("maintenance_excess", &request.maintenance_excess),
-    ];
-    if request.figures.is_empty() {
-        if flat.iter().all(|(_, figure)| figure.is_none()) {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![Figures {
-            segment: String::new(),
-            buying_power: Money::reported("buying_power", request.buying_power.as_ref())?,
-            margin_requirement: Money::reported(
-                "margin_requirement",
-                request.margin_requirement.as_ref(),
-            )?,
-            maintenance_excess: Money::reported(
-                "maintenance_excess",
-                request.maintenance_excess.as_ref(),
-            )?,
-            ..Default::default()
-        }]);
-    }
-    if let Some((name, _)) = flat.iter().find(|(_, figure)| figure.is_some()) {
-        return Err(StoreError::Figures(format!(
-            "{name} is read from a plugin before v7; send it in figures"
-        )));
-    }
     let mut named = BTreeSet::new();
     request
         .figures
@@ -272,8 +247,10 @@ pub fn record_holding(
             request.settle_date_quantity.as_ref(),
         )?,
         market_value: Money::reported("market_value", request.market_value.as_ref())?,
-        currency_assumed: request.currency_assumed,
-        also_counted_in_cash: request.also_counted_in_cash,
+        // Both removed from the request at contract 31 (C7): a row recorded
+        // now states neither, and takes the columns' defaults.
+        currency_assumed: false,
+        also_counted_in_cash: false,
 
         // As the venue reported them, each absent where it did not, and
         // neither cost computed from the other or from the quantity (Q-A).
@@ -828,7 +805,10 @@ mod tests {
             as_of_date: "2026-09-08".into(),
             read_at_ns: NOW,
             expected_rows: 4,
-            buying_power: usd("25000.00"),
+            figures: vec![StatementFigures {
+                buying_power: usd("25000.00"),
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -1381,9 +1361,9 @@ mod tests {
     }
 
     #[test]
-    fn cash_is_a_holding_with_its_settled_part_and_an_assumed_currency_kept() {
+    fn cash_is_a_holding_with_its_settled_part() {
         // E*TRADE's shape: one cash figure and no currency, so the row names
-        // the USD cash instrument on the connector's stated assumption.
+        // the USD cash instrument.
         let store = MemoryStore::new();
         let statement_id = opened(&store);
 
@@ -1392,7 +1372,6 @@ mod tests {
         cash.quantity = quantity("1520.35");
         cash.settle_date_quantity = quantity("1020.35");
         cash.market_value = None;
-        cash.currency_assumed = true;
         record_holding(&store, &cash, &at(NOW)).unwrap();
 
         let held = store
@@ -1401,46 +1380,6 @@ mod tests {
             .unwrap();
         assert_eq!(held.quantity.to_string(), "1520.35");
         assert_eq!(held.settle_date_quantity.unwrap().to_string(), "1020.35");
-    }
-
-    #[test]
-    fn a_fund_also_counted_in_cash_is_kept_as_reported_and_marked() {
-        // SnapTrade counts a money-market fund in cash and lists it as a
-        // position too. Both rows stand as reported; the position says so.
-        let store = MemoryStore::new();
-        let statement_id = opened(&store);
-
-        let mut cash = holding_request(&statement_id);
-        cash.instrument_id = "INS-01J8XQ4M7K00000000CASHUSD".into();
-        cash.quantity = quantity("1520.35");
-        cash.market_value = None;
-        record_holding(&store, &cash, &at(NOW)).unwrap();
-
-        let mut fund = holding_request(&statement_id);
-        fund.instrument_id = "INS-01J8XQ4M7K0000000000SPAXX".into();
-        fund.quantity = quantity("500");
-        fund.market_value = usd("500.00");
-        fund.also_counted_in_cash = true;
-        let recorded = record_holding(&store, &fund, &at(NOW)).unwrap();
-
-        assert!(
-            recorded
-                .event
-                .unwrap()
-                .position
-                .unwrap()
-                .also_counted_in_cash
-        );
-        let held_cash = store
-            .custodial_position("SNAP-ACC-1", "INS-01J8XQ4M7K00000000CASHUSD", Side::Long)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            held_cash.quantity.to_string(),
-            "1520.35",
-            "cash is not reduced here"
-        );
-        assert!(!held_cash.also_counted_in_cash);
     }
 
     #[test]
@@ -1470,16 +1409,18 @@ mod tests {
     fn a_statements_figures_are_kept_as_the_venue_reported_them() {
         let store = MemoryStore::new();
         let mut etrade = statement_request();
-        etrade.buying_power = usd("41250.00");
-        etrade.margin_requirement = usd("18250.00");
-        etrade.maintenance_excess = None;
-        etrade.currency_assumed = true;
+        etrade.figures = vec![StatementFigures {
+            buying_power: usd("41250.00"),
+            margin_requirement: usd("18250.00"),
+            maintenance_excess: None,
+            ..Default::default()
+        }];
         let statement_id = open_statement(&store, &etrade, &at(NOW))
             .unwrap()
             .reply
             .statement_id;
 
-        // From a plugin before v7, sent flat: read as the set with no segment.
+        // The set with no segment: the account's as a whole.
         let statement = store.statement(&statement_id).unwrap().unwrap();
         let [figures] = statement.figures.as_slice() else {
             panic!("one set, the account's as a whole: {:?}", statement.figures)
@@ -1494,7 +1435,6 @@ mod tests {
             "18250.00 USD"
         );
         assert_eq!(figures.maintenance_excess, None, "not reported, not zero");
-        assert!(statement.currency_assumed);
     }
 
     #[test]
@@ -1940,7 +1880,6 @@ mod tests {
     fn a_statements_figures_are_a_set_per_segment_each_with_its_collateral() {
         let store = MemoryStore::new();
         let mut statement = statement_request();
-        statement.buying_power = None;
         statement.account_id = "ACC-1".into();
         statement.external_account_id = "SNAP-ACC-1".into();
         statement.institution = "Interactive Brokers".into();
@@ -1974,20 +1913,15 @@ mod tests {
     #[test]
     fn a_statements_figures_that_cannot_stand_are_refused() {
         let store = MemoryStore::new();
-        let refused = |figures: Vec<StatementFigures>, flat: bool| {
+        let refused = |figures: Vec<StatementFigures>| {
             let mut statement = statement_request();
-            if !flat {
-                statement.buying_power = None;
-            }
             statement.figures = figures;
             match open_statement(&store, &statement, &at(NOW)) {
                 Err(StoreError::Figures(why)) => why,
                 other => panic!("not refused: {other:?}"),
             }
         };
-        assert!(refused(vec![segment("")], true)
-            .starts_with("buying_power is read from a plugin before v7"));
-        assert!(refused(vec![segment("a"), segment("a")], false)
+        assert!(refused(vec![segment("a"), segment("a")])
             .contains("figures[1].segment \"a\" is named twice"));
         let no_direction = StatementFigures {
             collateral: vec![ReportedCollateral {
@@ -1997,7 +1931,7 @@ mod tests {
             }],
             ..segment("")
         };
-        assert!(refused(vec![no_direction], false)
+        assert!(refused(vec![no_direction])
             .contains("figures[0].collateral[0].direction is unspecified"));
     }
 
@@ -2117,5 +2051,37 @@ mod tests {
         other.encumbrances[0].source_code.clear();
         let refused = record_holding(&store, &other, &at(NOW)).unwrap_err();
         assert!(refused.to_string().contains("source_code"), "{refused}");
+    }
+
+    /// C7 (contract 31): a statement as a plugin before v7 sent it, its
+    /// figures flat (buying_power 6, margin_requirement 7,
+    /// maintenance_excess 8) beside a set, encoded at contract 30. Read with
+    /// 31's descriptors the three are reserved and dropped on decode; the
+    /// set, which is what the street stores, reads the same.
+    #[test]
+    fn a_pre_31_statements_flat_three_are_dropped_on_decode_and_its_set_reads_the_same() {
+        use prost::Message;
+        const USD: [u8; 5] = [0x12, 0x03, b'U', b'S', b'D'];
+        let source = [0x0a, 0x04, b's', b'n', b'a', b'p'];
+        let set = [0x62, 0x07, 0x12, 0x05, 0x12, 0x03, b'U', b'S', b'D'];
+        let mut pre_31 = source.to_vec();
+        for tag in [0x32u8, 0x3a, 0x42] {
+            pre_31.extend([tag, 0x05]);
+            pre_31.extend(USD);
+        }
+        pre_31.extend(set);
+        let read = RecordHoldingsStatementRequest::decode(&pre_31[..]).unwrap();
+        let mut as_31 = source.to_vec();
+        as_31.extend(set);
+        assert_eq!(
+            read.encode_to_vec(),
+            as_31,
+            "the flat three are dropped; the source and the set are not"
+        );
+        let [figures] = read.figures.as_slice() else {
+            panic!("one set: {:?}", read.figures)
+        };
+        assert_eq!(figures.segment, "");
+        assert_eq!(figures.buying_power.as_ref().unwrap().currency_code, "USD");
     }
 }

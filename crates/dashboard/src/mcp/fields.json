@@ -61122,6 +61122,14 @@
         "use": "meridian.v1.RecordHoldingsStatementRequest.figures",
         "why": "a statement carries a set of figures per margin segment"
       },
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a statement's figures are sent only in figures, one set per segment; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "store": "street"
     },
@@ -61140,6 +61148,14 @@
         "use": "meridian.v1.RecordHoldingsStatementRequest.figures",
         "why": "a statement carries a set of figures per margin segment"
       },
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a statement's figures are sent only in figures, one set per segment; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "store": "street"
     },
@@ -61158,6 +61174,14 @@
         "use": "meridian.v1.RecordHoldingsStatementRequest.figures",
         "why": "a statement carries a set of figures per margin segment"
       },
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a statement's figures are sent only in figures, one set per segment; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "store": "street"
     },
@@ -61171,6 +61195,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a currency the source did not state is derived by the plugin's rule, and its provenance says so; its number is reserved. A statement recorded with the flag keeps it, read as StatementRecordedEvent.currency_assumed"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",
@@ -61745,6 +61777,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a currency the source did not state is derived by the plugin's rule, and its provenance says so; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",
@@ -61763,6 +61803,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: each asset is counted once, the cash net of the holding at the edge; its number is reserved. A position recorded with the mark keeps it, read as CustodialPosition.also_counted_in_cash"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",
@@ -64433,6 +64481,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: the account kind says what the account is, and the kind as reported carries the venue's own word when the plugin does not convert it; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",

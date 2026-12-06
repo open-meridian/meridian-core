@@ -5,11 +5,12 @@
 //! nobody has linked it (stamped.tsv); and its figures are a set per margin
 //! segment, each with the collateral held under it.
 //!
-//! Three things about the figures are refused here, naming the field, before
-//! the statement leaves: the flat three beside `figures`; two sets naming one
-//! segment; and a collateral balance neither posted nor received. The SDK
-//! refuses the same before it sends; this is for a plugin that built its
-//! params by hand, and the street store refuses each again.
+//! Two things about the figures are refused here, naming the field, before
+//! the statement leaves: two sets naming one segment; and a collateral
+//! balance neither posted nor received. The SDK refuses the same before it
+//! sends; this is for a plugin that built its params by hand, and the street
+//! store refuses each again. The three a plugin before v7 sent flat are
+//! reserved from contract 31 (C7), so nothing sends them beside `figures`.
 
 use std::collections::BTreeSet;
 
@@ -48,18 +49,6 @@ impl Sidecar {
 
 /// Why a statement's figures cannot stand, or nothing (W2.2).
 pub(crate) fn figures_refused(statement: &RecordHoldingsStatementRequest) -> Option<String> {
-    if !statement.figures.is_empty() {
-        let flat = [
-            ("buying_power", statement.buying_power.is_some()),
-            ("margin_requirement", statement.margin_requirement.is_some()),
-            ("maintenance_excess", statement.maintenance_excess.is_some()),
-        ];
-        if let Some((name, _)) = flat.iter().find(|(_, sent)| *sent) {
-            return Some(format!(
-                "{name} is read from a plugin before v7; send it in figures"
-            ));
-        }
-    }
     let mut named = BTreeSet::new();
     for (i, figures) in statement.figures.iter().enumerate() {
         if !named.insert(figures.segment.as_str()) {
@@ -82,7 +71,7 @@ pub(crate) fn figures_refused(statement: &RecordHoldingsStatementRequest) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use meridian_domain::v1::{Money, ReportedCollateral, StatementFigures};
+    use meridian_domain::v1::{ReportedCollateral, StatementFigures};
 
     use super::*;
 
@@ -100,27 +89,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(figures_refused(&statement), None);
-        assert_eq!(
-            figures_refused(&RecordHoldingsStatementRequest {
-                buying_power: Some(Money::default()),
-                ..Default::default()
-            }),
-            None,
-            "flat alone is a plugin before v7's, read as the set with no segment"
-        );
-    }
-
-    #[test]
-    fn the_flat_figures_beside_sets_are_refused_naming_the_first() {
-        let statement = RecordHoldingsStatementRequest {
-            maintenance_excess: Some(Money::default()),
-            figures: vec![segment("")],
-            ..Default::default()
-        };
-        assert_eq!(
-            figures_refused(&statement).unwrap(),
-            "maintenance_excess is read from a plugin before v7; send it in figures"
-        );
     }
 
     #[test]

@@ -564,7 +564,6 @@ async fn serve_the_home_for_a_browser() {
             accounts: vec![ExternalAccount {
                 external_account_id: "SNAP-1".into(),
                 name: "Individual Brokerage 1234".into(),
-                venue_account_type: "Individual".into(),
                 ..Default::default()
             }],
         },

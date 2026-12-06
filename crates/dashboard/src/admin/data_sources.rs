@@ -495,6 +495,9 @@ fn datasets_tab(rows: &[Row], records: &AccessRecords, token: &str) -> (String, 
                 "checked": {
                     "kept": if licence.kept { vec!["1"] } else { vec![] },
                     "derived_use": if meridian_domain::lake::derived_use_bool(licence) { vec!["1"] } else { vec![] },
+                    // INTERIM(v35): reads `display` until each kept licence has a change stating both fields.
+                    // A licence kept before v27 states only the boolean; the cure appends a licence
+                    // change stating both (ruling 479) and never rewrites kept bytes.
                     "display": if licence.display { vec!["1"] } else { vec![] },
                     "personal_use": if licence.personal_use { vec!["1"] } else { vec![] },
                     // Contract v28 (491, 597): the eligibility in force.

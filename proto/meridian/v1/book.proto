@@ -256,7 +256,9 @@ message BookPosition {
   // Unset only while some of the quantity is in the not-stated bucket a v8
   // opening balance opened: unknown, never zero.
   optional Decimal settled_quantity = 5;
-  // Zero on every position v9 records.
+  // The live reading of the permanent NOT_STATED journal lines a v8 opening
+  // balance opened: zero on every position v9 records, and never backfilled,
+  // since a backfill would invent a fact. Not deprecated.
   Decimal not_stated_quantity = 6;
   repeated PendingSettlement pending = 7;
   // Open lots; their open quantities sum to trade_date_quantity, cash
