@@ -519,7 +519,7 @@ async fn a_block_is_booked_across_two_funds_and_each_member_is_filled_by_its_all
     .unwrap();
     assert_eq!(booking_state(&booking), BookingState::HandedOff);
     let heard =
-        BookingUpdatedEvent::decode(&next(&mut updated).await.envelope.payload[..]).unwrap();
+        BookingChangedEvent::decode(&next(&mut updated).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.booking.unwrap().booking_id, booking.booking_id);
 
     // The allocation account nets to zero, each fund holds its allocation at
@@ -659,7 +659,7 @@ async fn a_bust_holds_a_booking_its_cancel_clears_the_alert_and_it_is_booked_aga
     let alerts = alerts_in(&w, ACC);
     assert_eq!(alerts[0].kind, AlertKind::BookingHeld as i32);
     // Due by 21:00 EDT on its trade date, 2026-10-13: 01:00 UTC the next day.
-    assert_eq!(alerts[0].due_by, 1_791_939_600 * 1_000_000_000);
+    assert_eq!(alerts[0].due_by_ns, 1_791_939_600 * 1_000_000_000);
     crate::deadline::keep(None);
 
     // Its hand-off's check fails: it stays held.

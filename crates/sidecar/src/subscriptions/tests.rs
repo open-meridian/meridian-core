@@ -673,8 +673,8 @@ async fn register_standing(sidecar: &Sidecar) -> String {
 fn publish_figures(bus: &Bus, job: &str, holder: &str, sequence: i64) {
     bus.publish(
         "platform.analytics.event.derived-series-changed",
-        "meridian.v1.DerivedSeriesUpdatedEvent",
-        meridian_domain::v1::DerivedSeriesUpdatedEvent {
+        "meridian.v1.DerivedSeriesChangedEvent",
+        meridian_domain::v1::DerivedSeriesChangedEvent {
             job_id: job.into(),
             client_instance_id: holder.into(),
             sequence,

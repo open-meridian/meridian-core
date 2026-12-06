@@ -1184,7 +1184,7 @@ fn alert_due(
             // A held booking's: when the operations plugin's
             // affirmation_deadline falls on its trade date, in the
             // deployment's time zone (W11.34, contract v26); zero otherwise.
-            due_by,
+            due_by_ns: due_by,
             last_change: None,
         },
     }

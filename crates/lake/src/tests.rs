@@ -512,7 +512,7 @@ async fn a_reader_not_entitled_is_refused_per_dataset_and_a_field_it_may_not_rea
         &[BTC],
         "2026-10-07",
         SourceChoice {
-            named: vec!["coinbase-1:daily".into()],
+            named_datasets: vec!["coinbase-1:daily".into()],
             ..Default::default()
         },
         0,
@@ -693,7 +693,7 @@ async fn a_read_not_answered_is_wanted_once_for_two_readers_answered_and_a_decli
         &[AAPL],
         "2026-10-07",
         SourceChoice {
-            named: vec!["coinbase-1:daily".into()],
+            named_datasets: vec!["coinbase-1:daily".into()],
             ..Default::default()
         },
         0,
@@ -1714,7 +1714,7 @@ async fn a_decline_stands_for_the_date_asked_only_and_a_streamed_latest_is_stand
     })
     .unwrap();
     let named = SourceChoice {
-        named: vec!["coinbase-1:daily".into()],
+        named_datasets: vec!["coinbase-1:daily".into()],
         ..Default::default()
     };
     let declined = read(&h, "reporting-1", &[AAPL], "2026-10-07", named.clone(), 0);

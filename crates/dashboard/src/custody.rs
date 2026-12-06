@@ -35,7 +35,8 @@ pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts-
 pub const SYNC_STATUS: &str = "platform.custody.*.event.sync-status-reported";
 
 /// W4.8: what a sidecar refused because nobody had linked the account.
-pub const UNLINKED_EXTERNAL_ACCOUNTS: &str = "platform.config.event.unlinked-external-accounts-reported";
+pub const UNLINKED_EXTERNAL_ACCOUNTS: &str =
+    "platform.config.event.unlinked-external-accounts-reported";
 
 /// Everything heard, keyed by the plugin instance that said it.
 #[derive(Debug, Clone, Default)]

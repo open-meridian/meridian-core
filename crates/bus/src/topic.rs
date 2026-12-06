@@ -119,7 +119,9 @@ mod tests {
     #[test]
     fn publishable_rejects_patterns_and_malformed_topics() {
         assert!(is_publishable("platform.street.command.record-holding"));
-        assert!(!is_publishable("platform.custody.*.event.sync-status-reported"));
+        assert!(!is_publishable(
+            "platform.custody.*.event.sync-status-reported"
+        ));
         assert!(!is_publishable("platform.street.**"));
         assert!(!is_publishable(""));
         assert!(!is_publishable("platform..kernel"));

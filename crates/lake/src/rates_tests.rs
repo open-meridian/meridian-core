@@ -536,7 +536,7 @@ async fn a_curve_for_a_date_is_its_points_and_a_tenor_not_published_is_source_si
             business_date: "2026-10-07".into(),
             tenors: vec![tenor(20, TenorUnit::Year).unwrap()],
             sources: Some(SourceChoice {
-                named: vec![UST.into()],
+                named_datasets: vec![UST.into()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -902,7 +902,7 @@ async fn a_late_arriving_older_publication_is_kept_and_never_takes_force() {
             business_date: "2026-10-07".into(),
             published_as_of_ns: first_published + 1,
             sources: Some(SourceChoice {
-                named: vec![NYFED.into()],
+                named_datasets: vec![NYFED.into()],
                 include_quarantined: true,
                 ..Default::default()
             }),

@@ -1239,8 +1239,12 @@ mod size_tests {
     fn an_answer_past_the_limit_is_named_by_topic_and_size() {
         let most = 1_048_576;
         assert_eq!(past_the_broker("platform.x.query.y", most, most), None);
-        let said = past_the_broker("platform.config.query.read-plugin-catalogue", 1_050_251, most)
-            .expect("past the limit");
+        let said = past_the_broker(
+            "platform.config.query.read-plugin-catalogue",
+            1_050_251,
+            most,
+        )
+        .expect("past the limit");
         assert!(
             said.contains("`platform.config.query.read-plugin-catalogue`"),
             "{said}"

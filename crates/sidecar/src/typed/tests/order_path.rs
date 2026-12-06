@@ -76,33 +76,37 @@ async fn plugin(instance: &str, roles: &[&str], map: Option<VenueAccountMap>) ->
         });
     }
     let keeping = Arc::clone(&heard);
-    bus.serve("platform.config.query.read-venue-catalogue", move |envelope| {
-        let asked = meridian_domain::v1::ReadVenueCatalogueRequest::decode(&envelope.payload[..])
-            .unwrap_or_default();
-        keeping
-            .lock()
-            .unwrap()
-            .push((envelope.meta.clone().unwrap_or_default(), envelope.payload));
-        // Contract v26: a session reporting a demo environment for the
-        // code DEMO, and none for any other.
-        let environment = if asked.venue_account_code == "DEMO" {
-            "sandbox"
-        } else {
-            ""
-        };
-        Ok((
-            "meridian.v1.ReadVenueCatalogueReply".into(),
-            ReadVenueCatalogueReply {
-                catalogue: Some(VenueCatalogue {
-                    connectivity_instance_id: "fix-1".into(),
-                    venue_account_code: "ACCT-7".into(),
-                    environment: environment.into(),
-                    ..Default::default()
-                }),
-            }
-            .encode_to_vec(),
-        ))
-    });
+    bus.serve(
+        "platform.config.query.read-venue-catalogue",
+        move |envelope| {
+            let asked =
+                meridian_domain::v1::ReadVenueCatalogueRequest::decode(&envelope.payload[..])
+                    .unwrap_or_default();
+            keeping
+                .lock()
+                .unwrap()
+                .push((envelope.meta.clone().unwrap_or_default(), envelope.payload));
+            // Contract v26: a session reporting a demo environment for the
+            // code DEMO, and none for any other.
+            let environment = if asked.venue_account_code == "DEMO" {
+                "sandbox"
+            } else {
+                ""
+            };
+            Ok((
+                "meridian.v1.ReadVenueCatalogueReply".into(),
+                ReadVenueCatalogueReply {
+                    catalogue: Some(VenueCatalogue {
+                        connectivity_instance_id: "fix-1".into(),
+                        venue_account_code: "ACCT-7".into(),
+                        environment: environment.into(),
+                        ..Default::default()
+                    }),
+                }
+                .encode_to_vec(),
+            ))
+        },
+    );
     let instance_id = instance.to_string();
     bus.serve(crate::configuration::PLUGIN_CONFIGURATION, move |_| {
         Ok((

@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
-    AcknowledgeAlertRequest, AlertChangedEvent, AlertReply, BookOrderRequest, BookingReply,
-    BookingUpdatedEvent, CorrectBookingRequest, FactReply, HandOffBookingRequest, ListAlertsReply,
+    AcknowledgeAlertRequest, AlertChangedEvent, AlertReply, BookOrderRequest, BookingChangedEvent,
+    BookingReply, CorrectBookingRequest, FactReply, HandOffBookingRequest, ListAlertsReply,
     ListAlertsRequest, ListBookingsReply, ListBookingsRequest, LocalRecordOrdersSetting,
     RaiseAlertRequest, ReadLocalRecordOrdersRequest, RecordSleeveCrossRequest, ReportGiveUpRequest,
     SetAllocationInstructionRequest, SetLocalRecordOrdersRequest, SleeveCrossReply,
@@ -72,7 +72,7 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     let entry = &decided.entry;
     for booking in &decided.changes.bookings {
-        let mut event = BookingUpdatedEvent {
+        let mut event = BookingChangedEvent {
             booking: Some(booking.clone()),
             entry: Some(entry.meta.clone()),
             journal: booking.last_change.clone(),
@@ -81,7 +81,7 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
         meridian_domain::money::fill_known(&mut event);
         say(
             BOOKING_UPDATED,
-            "meridian.v1.BookingUpdatedEvent",
+            "meridian.v1.BookingChangedEvent",
             event.encode_to_vec(),
         );
     }

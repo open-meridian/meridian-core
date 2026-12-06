@@ -375,10 +375,10 @@ pub fn asked(when: &When) -> String {
 }
 
 fn order_for(read: &Read, against: &Against<'_>, kind: i32, readable: &[String]) -> Vec<String> {
-    if !read.sources.named.is_empty() {
+    if !read.sources.named_datasets.is_empty() {
         return read
             .sources
-            .named
+            .named_datasets
             .iter()
             .filter(|d| readable.contains(d))
             .cloned()
@@ -673,7 +673,7 @@ impl ByPublished {
 /// read that names no dataset -- a default or a side-by-side read -- is
 /// refused naming it.
 pub fn quarantine_refused(sources: &SourceChoice) -> Result<(), String> {
-    if sources.include_quarantined && sources.named.is_empty() {
+    if sources.include_quarantined && sources.named_datasets.is_empty() {
         return Err(refusal_with_status(
             RefusalStatus::InvalidArgument,
             &["sources.include_quarantined".to_string()],
@@ -1100,7 +1100,7 @@ fn held_bytes_of(candidate: &Candidate) -> usize {
 /// section 8).
 fn switching(read: &Read, against: &Against<'_>) -> bool {
     against.live
-        && read.sources.named.is_empty()
+        && read.sources.named_datasets.is_empty()
         && !read.sources.side_by_side
         && matches!(read.when, When::Latest { .. })
 }
@@ -1184,7 +1184,7 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
     let readable = config.readable(&read.reader, read.data_type);
 
     // Named datasets the reader may not read, or that are no dataset.
-    for named in &read.sources.named {
+    for named in &read.sources.named_datasets {
         if readable.contains(named) {
             continue;
         }
@@ -1202,18 +1202,18 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
         });
     }
 
-    let candidates: Vec<String> = if read.sources.named.is_empty() {
+    let candidates: Vec<String> = if read.sources.named_datasets.is_empty() {
         readable.clone()
     } else {
         read.sources
-            .named
+            .named_datasets
             .iter()
             .filter(|d| readable.contains(d))
             .cloned()
             .collect()
     };
     if candidates.is_empty() {
-        if readable.is_empty() && read.sources.named.is_empty() {
+        if readable.is_empty() && read.sources.named_datasets.is_empty() {
             for subject in &read.subjects {
                 out.not_served.push(NotServed {
                     subject: subject.clone(),

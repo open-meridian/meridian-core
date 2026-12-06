@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use meridian_domain::v1::{
-    ChangeCause, CollateralDirection, CustodialPositionUpdatedEvent, HoldingSide,
+    ChangeCause, CollateralDirection, CustodialPositionChangedEvent, HoldingSide,
     Identifier as PbIdentifier, InstrumentReplacedEvent, JournalRef, RecordHoldingReply,
     RecordHoldingRequest, RecordHoldingsStatementReply, RecordHoldingsStatementRequest,
     ReportedCollateral, ReportedEncumbrance, ReportedLot, StatementFigures, StatementRecordedEvent,
@@ -221,7 +221,7 @@ pub struct Recorded {
     /// Present only when a position moved. An unresolved row publishes nothing
     /// here, because it updates no position, and neither does a row that says
     /// exactly what the position already held.
-    pub event: Option<CustodialPositionUpdatedEvent>,
+    pub event: Option<CustodialPositionChangedEvent>,
 
     /// W2.5. Present on the row that completes the statement, and on no other.
     ///
@@ -586,7 +586,7 @@ pub fn move_positions(
     store: &dyn Store,
     event: &InstrumentReplacedEvent,
     cause: &Cause,
-) -> Result<Vec<CustodialPositionUpdatedEvent>> {
+) -> Result<Vec<CustodialPositionChangedEvent>> {
     let replaced_id = event.replaced_instrument_id.as_str();
     let instrument_id = event
         .instrument
@@ -622,8 +622,8 @@ fn position_updated(
     statement_id: String,
     previous_quantity: Quantity,
     cause: &Cause,
-) -> CustodialPositionUpdatedEvent {
-    CustodialPositionUpdatedEvent {
+) -> CustodialPositionChangedEvent {
+    CustodialPositionChangedEvent {
         position: Some(to_wire_position(position)),
         statement_id,
         previous_quantity: previous_quantity.to_wire(),
@@ -1779,7 +1779,7 @@ mod tests {
 
     // ── Every change numbered (W2.4, contract v7) ─────────────────────────
 
-    fn journal(event: &CustodialPositionUpdatedEvent) -> (u64, u64) {
+    fn journal(event: &CustodialPositionChangedEvent) -> (u64, u64) {
         let journal = event.journal.as_ref().expect("numbered");
         assert_eq!(journal.partition, "street");
         (journal.sequence, journal.previous_sequence)

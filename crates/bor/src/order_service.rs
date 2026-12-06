@@ -25,8 +25,8 @@ use meridian_domain::v1::{
     CreatePlacementRequest, DecideApprovalRequest, DontKnowExecutionReply,
     DontKnowExecutionRequest, ExecutionRecordedEvent, FactReply, ListLocatesReply,
     ListLocatesRequest, ListOrdersReply, ListOrdersRequest, ListTradingInstructionsReply,
-    ListTradingInstructionsRequest, LocateReply, LocateUpdatedEvent, OrderReply, OrderUpdatedEvent,
-    PickPlacementQuoteRequest, PlacementReply, PlacementUpdatedEvent, ProposeOrderRequest,
+    ListTradingInstructionsRequest, LocateChangedEvent, LocateReply, OrderChangedEvent, OrderReply,
+    PickPlacementQuoteRequest, PlacementChangedEvent, PlacementReply, ProposeOrderRequest,
     ReadOrderHistoryReply, ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest,
     RecordLocateUseRequest, RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest,
     ReportExecutionRequest, ReportPlacementQuoteRequest, ReportPlacementRequest,
@@ -89,7 +89,7 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     let entry = &decided.entry;
     let changes = &decided.changes;
     for (order, changed) in &changes.orders {
-        let mut event = OrderUpdatedEvent {
+        let mut event = OrderChangedEvent {
             order: Some(order.clone()),
             changed: changed.clone(),
             entry: Some(entry.meta.clone()),
@@ -99,12 +99,12 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
         meridian_domain::money::fill_known(&mut event);
         say(
             ORDER_UPDATED,
-            "meridian.v1.OrderUpdatedEvent",
+            "meridian.v1.OrderChangedEvent",
             event.encode_to_vec(),
         );
     }
     for (placement, changed) in &changes.placements {
-        let mut event = PlacementUpdatedEvent {
+        let mut event = PlacementChangedEvent {
             placement: Some(placement.clone()),
             changed: changed.clone(),
             entry: Some(entry.meta.clone()),
@@ -114,7 +114,7 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
         meridian_domain::money::fill_known(&mut event);
         say(
             PLACEMENT_UPDATED,
-            "meridian.v1.PlacementUpdatedEvent",
+            "meridian.v1.PlacementChangedEvent",
             event.encode_to_vec(),
         );
     }
@@ -148,8 +148,8 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     for locate in &changes.locates {
         say(
             LOCATE_UPDATED,
-            "meridian.v1.LocateUpdatedEvent",
-            LocateUpdatedEvent {
+            "meridian.v1.LocateChangedEvent",
+            LocateChangedEvent {
                 locate: Some(locate.clone()),
                 entry: Some(entry.meta.clone()),
                 journal: locate.last_change.clone(),
@@ -1039,7 +1039,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The pair's records, so a pair that is not two cash
             // instruments is refused (approved 2026-10-13).
-            let found = references(&bus2, &request.pair, ctx.received_at_ns);
+            let found = references(&bus2, &request.pair_instrument_ids, ctx.received_at_ns);
             ctx.reference_versions = found.versions;
             ctx.records = found.records;
             ctx.reference_unavailable = found.unavailable;

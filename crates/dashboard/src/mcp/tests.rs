@@ -3335,7 +3335,7 @@ async fn a_lake_query_is_asked_as_the_instance_named_and_the_dictionary_answers_
         call(
             "dashboard__query_lake",
             json!({"plugin_instance_id": INSTANCE, "kind": "outcomes", "subjects": ["INS-A"],
-                   "sources": {"named": ["kalshi-1:outcomes"], "include_quarantined": true}}),
+                   "sources": {"named_datasets": ["kalshi-1:outcomes"], "include_quarantined": true}}),
         ),
     )
     .await;
@@ -3348,7 +3348,10 @@ async fn a_lake_query_is_asked_as_the_instance_named_and_the_dictionary_answers_
     let sent = asked.lock().unwrap()[1].clone();
     let sources = sent.sources.unwrap();
     assert!(sources.include_quarantined);
-    assert_eq!(sources.named, vec!["kalshi-1:outcomes".to_string()]);
+    assert_eq!(
+        sources.named_datasets,
+        vec!["kalshi-1:outcomes".to_string()]
+    );
     let (_, said, _) = rpc(
         &h.app,
         Some(&reading),

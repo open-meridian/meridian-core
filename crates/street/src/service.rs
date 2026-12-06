@@ -227,7 +227,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             announcing
                 .publish(
                     CUSTODIAL_POSITION_UPDATED,
-                    "meridian.v1.CustodialPositionUpdatedEvent",
+                    "meridian.v1.CustodialPositionChangedEvent",
                     event.encode_to_vec(),
                     correlation,
                     causation,
@@ -645,7 +645,7 @@ async fn move_and_announce(
     for announcement in &announcements {
         bus.publish(
             CUSTODIAL_POSITION_UPDATED,
-            "meridian.v1.CustodialPositionUpdatedEvent",
+            "meridian.v1.CustodialPositionChangedEvent",
             announcement.encode_to_vec(),
             correlation,
             causation,
@@ -674,7 +674,7 @@ mod tests {
 
     use meridian_bus::{MemoryBackend, Subscription};
     use meridian_domain::v1::{
-        ActivityReResolvedEvent, ActivityRecordedEvent, CustodialPositionUpdatedEvent, HoldingSide,
+        ActivityReResolvedEvent, ActivityRecordedEvent, CustodialPositionChangedEvent, HoldingSide,
         Identifier as PbIdentifier, ListActivitiesReply, ListCustodialPositionsReply,
         ListSyncStatusesReply, ReResolveActivityReply, RecordActivityReply, RecordHoldingReply,
         RecordHoldingsStatementReply, StatementRecordedEvent, SyncStatusRecordedEvent,
@@ -799,9 +799,9 @@ mod tests {
         let delivered = next(&mut announced).await;
         assert_eq!(
             delivered.envelope.payload_type,
-            "meridian.v1.CustodialPositionUpdatedEvent"
+            "meridian.v1.CustodialPositionChangedEvent"
         );
-        let event = CustodialPositionUpdatedEvent::decode(&delivered.envelope.payload[..]).unwrap();
+        let event = CustodialPositionChangedEvent::decode(&delivered.envelope.payload[..]).unwrap();
         assert_eq!(event.statement_id, statement_id);
         assert_eq!(read(&event.previous_quantity), "0");
     }
@@ -1084,7 +1084,7 @@ mod tests {
             delivered.envelope.meta.as_ref().unwrap().correlation_id,
             "CORR-REPLACED"
         );
-        let event = CustodialPositionUpdatedEvent::decode(&delivered.envelope.payload[..]).unwrap();
+        let event = CustodialPositionChangedEvent::decode(&delivered.envelope.payload[..]).unwrap();
         let position = event.position.unwrap();
         assert_eq!(position.instrument_id, "INS-01J8XQ4M7K0000000000ZZTP");
         assert_eq!(read(&position.quantity), "12.5");
@@ -1149,7 +1149,7 @@ mod tests {
         );
 
         let event =
-            CustodialPositionUpdatedEvent::decode(&next(&mut announced).await.envelope.payload[..])
+            CustodialPositionChangedEvent::decode(&next(&mut announced).await.envelope.payload[..])
                 .unwrap();
         let position = event.position.unwrap();
         assert_eq!(position.instrument_id, "INS-01J8XQ4M7K0000000000ZZTP");
@@ -1521,7 +1521,7 @@ mod tests {
     /// named by its instrument alone, is kept and read back as that.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_amount_is_answered_naming_its_cash_instrument_and_a_tokens_by_its_own() {
-        use meridian_domain::v1::{CustodialPositionUpdatedEvent, Money};
+        use meridian_domain::v1::{CustodialPositionChangedEvent, Money};
         let (bus, store) = wired();
         bus.serve(crate::cash::RESOLVE_IDENTIFIER, |envelope| {
             let asked =
@@ -1548,7 +1548,7 @@ mod tests {
         });
         record(&bus, fiat).await;
         let event =
-            CustodialPositionUpdatedEvent::decode(&next(&mut announced).await.envelope.payload[..])
+            CustodialPositionChangedEvent::decode(&next(&mut announced).await.envelope.payload[..])
                 .unwrap();
         let value = event.position.unwrap().market_value.unwrap();
         assert_eq!(
@@ -1568,7 +1568,7 @@ mod tests {
         });
         record(&bus, token).await;
         let event =
-            CustodialPositionUpdatedEvent::decode(&next(&mut announced).await.envelope.payload[..])
+            CustodialPositionChangedEvent::decode(&next(&mut announced).await.envelope.payload[..])
                 .unwrap();
         let value = event.position.unwrap().market_value.unwrap();
         assert_eq!(

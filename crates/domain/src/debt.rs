@@ -304,7 +304,7 @@ pub fn bond_from(value: &Value, at: &str) -> Result<Bond, String> {
         puts: read.messages("puts", window_from)?,
         sinking_funds: read.messages("sinking_funds", sinking_fund_from)?,
         municipal: read.message("municipal", municipal_from)?,
-        stripped_from: read.text("stripped_from")?,
+        stripped_from_instrument_id: read.text("stripped_from")?,
     })
 }
 
@@ -500,7 +500,7 @@ pub fn bond_json(bond: &Bond) -> Value {
             "price": decimal_json(fund.price.as_ref()),
         })).collect::<Vec<_>>(),
         "municipal": bond.municipal.as_ref().map(municipal_json),
-        "stripped_from": bond.stripped_from,
+        "stripped_from": bond.stripped_from_instrument_id,
     }));
     Value::Object(out)
 }
@@ -993,7 +993,7 @@ pub fn bond_path_missing(bond: &Bond, path: &str) -> bool {
         }
         "stripped_from" => {
             matches!(security, DebtSecurityType::Tint | DebtSecurityType::Tprn)
-                && bond.stripped_from.is_empty()
+                && bond.stripped_from_instrument_id.is_empty()
         }
         _ => false,
     }

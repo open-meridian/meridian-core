@@ -411,7 +411,8 @@ async fn an_asset_class_the_contract_does_not_define_is_refused_naming_the_field
 #[tokio::test]
 async fn a_sync_status_is_published_as_this_instance_and_its_account() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -433,7 +434,8 @@ async fn an_unlinked_accounts_sync_status_is_published_and_its_holdings_are_stil
     // link, with no account. Nothing is recorded against the account, and a
     // holding from it is refused exactly as before.
     let (sidecar, bus, recorded) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -464,7 +466,8 @@ async fn an_unlinked_accounts_sync_status_is_published_and_its_holdings_are_stil
 #[tokio::test]
 async fn a_sync_status_carries_why_and_how_fresh_as_the_plugin_said() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -488,7 +491,8 @@ async fn the_accounts_a_connection_reaches_are_published_as_this_instance_unlink
     // W2.8: before anything is recorded, so nothing is refused for want of a
     // link. The instance is the topic's, which is the one a link names.
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.external-accounts-reported");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.external-accounts-reported");
     sidecar
         .report_external_accounts(Request::new(ReportExternalAccountsParams {
             accounts: vec![
@@ -1082,9 +1086,9 @@ fn the_sidecars_stamp_names_a_person_as_one_by_itself() {
 #[tokio::test]
 async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_something() {
     let (sidecar, key, _) = for_people().await;
-    sidecar
-        .bus
-        .serve("platform.street.command.record-holdings-statement", |envelope| {
+    sidecar.bus.serve(
+        "platform.street.command.record-holdings-statement",
+        |envelope| {
             let meta = envelope.meta.clone().unwrap_or_default();
             assert_eq!(meta.acting_for_subject, "local|ada");
             // Contract 31, row 74: the person it acts for, stamped as one.
@@ -1100,7 +1104,8 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
                 }
                 .encode_to_vec(),
             ))
-        });
+        },
+    );
     // Since contract 31 every statement names its external account, so a
     // command naming no account is sent by the generic path directly.
     let send = |access| {

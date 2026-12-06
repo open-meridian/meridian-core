@@ -506,7 +506,7 @@ fn rule(value: &Value) -> Result<DateRuleVersion, String> {
         ))
     } else if let Some(spot) = value.get("spot") {
         Some(date_rule_version::Parameters::Spot(SpotDateRule {
-            pair: strings(spot, "pair"),
+            pair_instrument_ids: strings(spot, "pair"),
             lag_days: number(spot, "lag_days")? as i32,
             counting_calendars: strings(spot, "counting_calendars"),
             spot_calendars: strings(spot, "spot_calendars"),

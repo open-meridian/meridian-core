@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
-    ChangeCause, CustodialPosition, CustodialPositionUpdatedEvent, JournalRef, PluginConfiguration,
+    ChangeCause, CustodialPosition, CustodialPositionChangedEvent, JournalRef, PluginConfiguration,
     StatementRecordedEvent,
 };
 use meridian_pb::plugin::v1 as plugin;
@@ -77,7 +77,7 @@ async fn registered(roles: &[&str], scope: &[&str]) -> (Sidecar, Arc<Bus>) {
 }
 
 fn changed(account: &str, sequence: u64, previous: u64, by: &str) -> Vec<u8> {
-    CustodialPositionUpdatedEvent {
+    CustodialPositionChangedEvent {
         position: Some(CustodialPosition {
             account_id: account.into(),
             instrument_id: "INS-1".into(),
@@ -122,7 +122,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     // Outside the scope first: never delivered, and no gap for it either.
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-9", 41, 0, "custody-1"),
         Some("corr-9"),
         None,
@@ -130,7 +130,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     .unwrap();
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-1", 42, 37, "custody-1"),
         Some("corr-1"),
         Some("msg-cmd"),
@@ -166,7 +166,7 @@ async fn its_own_act_is_marked_and_every_row_is_heard_when_none_is_named() {
 
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-1", 1, 0, "operations-1"),
         None,
         None,
@@ -234,7 +234,7 @@ async fn an_empty_scope_hears_nothing_scoped() {
         .into_inner();
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-1", 1, 0, "c"),
         None,
         None,

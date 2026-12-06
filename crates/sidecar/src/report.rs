@@ -31,7 +31,8 @@ use prost::Message;
 use crate::service::Sidecar;
 
 pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-reported";
-pub const UNLINKED_EXTERNAL_ACCOUNTS: &str = "platform.config.event.unlinked-external-accounts-reported";
+pub const UNLINKED_EXTERNAL_ACCOUNTS: &str =
+    "platform.config.event.unlinked-external-accounts-reported";
 const EVERY: Duration = Duration::from_secs(30);
 /// Core's figure on a connectivity plugin's admin view (W11.13).
 pub(crate) const UNPLACED_LABEL: &str = "Unplaced facts";

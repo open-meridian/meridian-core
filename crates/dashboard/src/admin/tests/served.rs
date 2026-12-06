@@ -1668,7 +1668,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
             .map_err(|e| e.to_string())?;
         let dataset = asked
             .sources
-            .and_then(|s| s.named.first().cloned())
+            .and_then(|s| s.named_datasets.first().cloned())
             .unwrap_or_default();
         let price = meridian_domain::v1::Price {
             meta: Some(meridian_domain::v1::ObservationMeta {

@@ -1124,7 +1124,9 @@ fn propose_net(
             format!("a net is of its members' pair, whose base is {instrument_id}"),
         ));
     }
-    if !request.quote_currency_instrument_id.is_empty() && request.quote_currency_instrument_id != quote_currency {
+    if !request.quote_currency_instrument_id.is_empty()
+        && request.quote_currency_instrument_id != quote_currency
+    {
         return Err(malformed(
             &["quote_currency_instrument_id"],
             format!("a net is of its members' pair, quoted in {quote_currency}"),
@@ -2243,7 +2245,7 @@ pub fn create_placement(
             request.time_in_force
         },
         strategy: request.strategy.clone(),
-        destination: request.destination.clone(),
+        destination_venue_id: request.destination_venue_id.clone(),
         route_type: request.route_type,
         handling_instructions: request.handling_instructions.clone(),
         rfq_id: request.rfq_id.clone(),
@@ -2351,9 +2353,9 @@ fn placement_type_holds(order: &OrderHeld, request: &CreatePlacementRequest) -> 
                 "a manual placement names no venue account code".into(),
             );
         }
-        if request.destination.is_empty() {
+        if request.destination_venue_id.is_empty() {
             return named(
-                "destination",
+                "destination_venue_id",
                 "a manual placement names its counterparty as a VEN- destination".into(),
             );
         }
@@ -3639,7 +3641,9 @@ pub(crate) fn rolled_to(book: &Book, at: usize, line: &MovementLine) -> Result<S
             let Act::ValueDateRolled { roll, .. } = act else {
                 continue;
             };
-            if roll.from_value_date != date || !roll.pair.contains(&line.instrument_id) {
+            if roll.from_value_date != date
+                || !roll.pair_instrument_ids.contains(&line.instrument_id)
+            {
                 continue;
             }
             let moved = later.lines.iter().any(|moved| {
@@ -4521,7 +4525,11 @@ pub fn report_value_date_roll(
     request: &ReportValueDateRollRequest,
 ) -> Result<Made> {
     roll_holds(ctx, request)?;
-    let pair: BTreeSet<&str> = request.pair.iter().map(String::as_str).collect();
+    let pair: BTreeSet<&str> = request
+        .pair_instrument_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     // What this instance's fills and rolls on the code left pending on the
     // old date, by position, held to what each position has pending there.
     let mut owed: BTreeMap<Key, Exact> = BTreeMap::new();
@@ -4629,10 +4637,14 @@ pub fn roll_holds(ctx: &Context, request: &ReportValueDateRollRequest) -> Result
             "a roll names the venue account code whose position rolled",
         ));
     }
-    let pair: BTreeSet<&str> = request.pair.iter().map(String::as_str).collect();
-    if request.pair.len() != 2 || pair.len() != 2 || pair.contains("") {
+    let pair: BTreeSet<&str> = request
+        .pair_instrument_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if request.pair_instrument_ids.len() != 2 || pair.len() != 2 || pair.contains("") {
         return Err(malformed(
-            &["pair"],
+            &["pair_instrument_ids"],
             "a roll names its pair's two cash instruments, as the date read's spot inputs do",
         ));
     }
@@ -4681,10 +4693,10 @@ pub fn roll_holds(ctx: &Context, request: &ReportValueDateRollRequest) -> Result
     }
     // Two cash instruments, by their records (approved 2026-10-13).
     ctx.references_answered()?;
-    for instrument in &request.pair {
+    for instrument in &request.pair_instrument_ids {
         if !ctx.records.get(instrument).is_some_and(|says| says.cash) {
             return Err(malformed(
-                &["pair"],
+                &["pair_instrument_ids"],
                 format!(
                     "{instrument} is not a cash instrument by its record: a roll's pair is two \
                      currencies' cash instruments, as the date read's spot inputs name them"
@@ -5488,7 +5500,7 @@ pub fn accept_execution(
         venue_account_code: first.venue_account_code.clone(),
         quantity: numbers::wire(accepted),
         time_in_force,
-        destination: first.execution.venue_id.clone(),
+        destination_venue_id: first.execution.venue_id.clone(),
         venue_order_id: first.execution.venue_order_id.clone(),
         venue_order_ids,
         // routed_at_ns stays 0: the platform never routed it (ruling 12).

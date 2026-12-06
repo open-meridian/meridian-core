@@ -96,7 +96,7 @@ async fn a_placements_type_and_its_fields_agree_or_it_is_refused_naming_the_fiel
         vec!["connectivity_instance_id"]
     );
     let manual_at_a_venue = CreatePlacementRequest {
-        destination: "VEN-01J8XQ4M7K000000000BROKR".into(),
+        destination_venue_id: "VEN-01J8XQ4M7K000000000BROKR".into(),
         ..placement(id, PlacementType::Manual)
     };
     assert_eq!(
@@ -137,7 +137,7 @@ async fn a_manual_placement_names_no_connection_and_keeps_its_trade_details() {
         order_id: order.order_id.clone(),
         quantity: d("10"),
         limit_price: usd("227.50"),
-        destination: "VEN-01J8XQ4M7K000000000BROKR".into(),
+        destination_venue_id: "VEN-01J8XQ4M7K000000000BROKR".into(),
         placement_type: PlacementType::Manual as i32,
         counterparty_contact: "J. Smith, +41 44 000 00 00".into(),
         agreed_at_ns: NOW - 60_000_000_000,
@@ -149,7 +149,7 @@ async fn a_manual_placement_names_no_connection_and_keeps_its_trade_details() {
         ..person(TRADER)
     };
     let missing_counterparty = CreatePlacementRequest {
-        destination: String::new(),
+        destination_venue_id: String::new(),
         ..by_phone.clone()
     };
     assert_eq!(
@@ -158,7 +158,7 @@ async fn a_manual_placement_names_no_connection_and_keeps_its_trade_details() {
                 .await
                 .unwrap_err()
         ),
-        vec!["destination"]
+        vec!["destination_venue_id"]
     );
     let placed = create(&w, &by_phone, &no_route).await.unwrap();
     assert_eq!(placed.placement_type, PlacementType::Manual as i32);
@@ -326,7 +326,7 @@ async fn an_rfq_placements_quotes_are_recorded_and_one_is_picked_at_a_time() {
     let b = both.quotes[1].quote_id.clone();
     assert_eq!(outcome_of(&both, &b), PlacementQuoteOutcome::Open);
     let event =
-        PlacementUpdatedEvent::decode(&next(&mut heard).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut heard).await.envelope.payload[..]).unwrap();
     assert_eq!(event.entry.unwrap().kind, "placement-quote-recorded");
 
     // The venue never reports a pick.

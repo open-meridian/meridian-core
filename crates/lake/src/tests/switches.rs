@@ -280,7 +280,7 @@ async fn a_read_as_of_a_time_or_naming_its_sources_switches_nothing() {
         &[BTC],
         "",
         SourceChoice {
-            named: vec![COINBASE.into()],
+            named_datasets: vec![COINBASE.into()],
             ..Default::default()
         },
         0,
