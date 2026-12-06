@@ -587,7 +587,7 @@ message StatementRecordedEvent {
 }
 
 // A custodial position that changed, and the statement that changed it.
-message CustodialPositionUpdatedEvent {
+message CustodialPositionChangedEvent {
   CustodialPosition position = 1;
 
   // The statement that caused this. Lets a reader explain any position by

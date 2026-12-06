@@ -2063,7 +2063,7 @@ message SettlementDateRule {
 // either order (requirement 6).
 message SpotDateRule {
   // Two `INS-` IDs, each a cash instrument.
-  repeated string pair = 1;
+  repeated string pair_instrument_ids = 1;
   int32 lag_days = 2;
   // The calendars an intermediate day must be good in to count.
   repeated string counting_calendars = 3;
@@ -2244,7 +2244,7 @@ message SettlementDateInputs {
 // W3.20: a pair's spot date, from a trade date or from an execution's moment
 // through the pair's cut.
 message SpotDateInputs {
-  repeated string pair = 1;
+  repeated string pair_instrument_ids = 1;
   string trade_date = 2;
   // In place of trade_date: the moment, its trade date taken through the
   // cut.
@@ -2253,7 +2253,7 @@ message SpotDateInputs {
 
 // W3.20: a tenor date from a trade date.
 message TenorDateInputs {
-  repeated string pair = 1;
+  repeated string pair_instrument_ids = 1;
   Tenor tenor = 2;
   string trade_date = 3;
 }
@@ -3153,7 +3153,7 @@ message Bond {
   MunicipalTerms municipal = 34;
   // The whole bond's INS- record, a term on the record and never inferred.
   // Empty unless the security type is TINT or TPRN.
-  string stripped_from = 35;
+  string stripped_from_instrument_id = 35;
 }
 
 // Contract v29: a floater's terms -- its index, spread, multiplier, cap, floor,
