@@ -525,18 +525,19 @@ def symbol(value):
 
 
 # What the connector's read finds in a linked account, chosen so the harness's
-# street.sql prints every column it has: a FIGI and a symbol with a
-# settle-date quantity and a value; a short whose currency the connector
-# assumed; a money-market fund the venue also counts in cash; and cash.
+# street.sql prints every column a plugin can fill: a FIGI and a symbol with a
+# settle-date quantity and a value; a short; a money-market fund; and cash.
+# (Its `assumed` and `in-cash` marks are a row's from a plugin before v11: the
+# request flags are removed at contract 31.)
 SOURCE = "stand-in"
 STATEMENT_ROWS = [
     {"identifiers": [figi("BBG000HARNES"), symbol("HRN")], "side": "long",
      "quantity": "12.5", "settle": "10", "value": "1250.00",
      "description": "HARNESS HOLDINGS INC"},
     {"identifiers": [symbol("SHRT")], "side": "short", "quantity": "-40",
-     "value": "-800.00", "assumed": True, "description": "SHORTED STAND-IN CORP"},
+     "value": "-800.00", "description": "SHORTED STAND-IN CORP"},
     {"identifiers": [symbol("MMF")], "side": "long", "quantity": "500.00",
-     "value": "500.00", "in_cash": True, "description": "STAND-IN MONEY MARKET (MMF)"},
+     "value": "500.00", "description": "STAND-IN MONEY MARKET (MMF)"},
     {"identifiers": [operations_pb2.Identifier(scheme="iso4217", value="USD")], "side": "long",
      "quantity": "1523.45", "settle": "1020.35", "value": "1523.45"},
 ]
@@ -571,9 +572,7 @@ def record_statement(external_account_id):
         held = operations_pb2.RecordHoldingParams(
             statement_id=opened.statement_id, instrument_id=instrument_id,
             side=SIDES[row["side"]], quantity=decimal(row["quantity"]),
-            market_value=money(row["value"]), external_account_id=external_account_id,
-            currency_assumed=row.get("assumed", False),
-            also_counted_in_cash=row.get("in_cash", False))
+            market_value=money(row["value"]), external_account_id=external_account_id)
         if "settle" in row:
             held.settle_date_quantity.CopyFrom(decimal(row["settle"]))
         ops.RecordHolding(held, timeout=10)

@@ -7211,13 +7211,6 @@ pub struct RecordHoldingsStatementRequest {
     /// knows this without reading anything twice.
     #[prost(int32, tag = "5")]
     pub expected_rows: i32,
-    /// Deprecated from contract v11, for `provenance` (a currency the venue did
-    /// not state is derived by the plugin's rule, and says so): read from a
-    /// plugin before v11 for the notice the stability list gives, then
-    /// reserved. True when the venue stated no currency for the figures and the
-    /// connector's was its own assumption. Of every set in `figures`.
-    #[prost(bool, tag = "9")]
-    pub currency_assumed: bool,
     /// The account as the rail knows it; the sidecar sets account_id from its
     /// link and refuses the statement when there is none (stamped.tsv). A
     /// statement is one account's, and a row naming another is refused.
@@ -7384,20 +7377,6 @@ pub struct RecordHoldingRequest {
     /// settled cash.
     #[prost(message, optional, tag = "12")]
     pub settle_date_quantity: ::core::option::Option<::meridian_pb::v1::Decimal>,
-    /// Deprecated from contract v11, for `provenance`: a currency the venue
-    /// did not state is derived by the plugin's named rule, and says so. Read
-    /// from a plugin before v11 for the notice the stability list gives, then
-    /// reserved. True when the venue stated no currency and the row's was the
-    /// connector's assumption.
-    #[prost(bool, tag = "13")]
-    pub currency_assumed: bool,
-    /// Deprecated from contract v11: each asset is counted once, the cash of a
-    /// currency net of any holding the custodian also counts as cash, netted
-    /// by the plugin at the edge (sdk-contract/the-street-counts-each-asset-once).
-    /// Accepted from a plugin before v11 for the notice the stability list
-    /// gives, then reserved; no reader acts on it.
-    #[prost(bool, tag = "14")]
-    pub also_counted_in_cash: bool,
     /// As the venue reports them, unset or empty where it reports none, never
     /// derived (W2.3; sdk-contract/a-holding-carries-its-cost). The holding's
     /// total cost.

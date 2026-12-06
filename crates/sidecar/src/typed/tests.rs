@@ -187,8 +187,6 @@ fn holding(external: &str) -> RecordHoldingParams {
         external_account_id: external.into(),
         side: HoldingSide::Long as i32,
         settle_date_quantity: None,
-        currency_assumed: false,
-        also_counted_in_cash: false,
         acting_for: None,
         ..Default::default()
     }

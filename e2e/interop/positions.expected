@@ -1,5 +1,4 @@
 amended|Interop|INS-interop-backfill|long|v11|raw_record|positions/interop/backfill
-assumed|Interop|INS-interop-etrade-tsla|short
 closed|Interop|INS-interop-edge-vti|long|settle_date_quantity|derived
 pending|Interop|INS-interop-edge-vti|long|2026-09-29|2.5
 position|Interop|INS-interop-away|long|2|||
@@ -16,12 +15,12 @@ position|Interop|INS-interop-ninth-decimal|long|0.000000001||41230.50 USD|
 position|Interop|INS-interop-read|long|3|||
 position|Interop|INS-interop-schwab-msft|long|200|200|84000.00 USD|
 position|Interop|INS-interop-schwab-msft|short|-50|-50|-21000.00 USD|
-position|Interop|INS-interop-snaptrade-spaxx|long|500||500.00 USD|in-cash
+position|Interop|INS-interop-snaptrade-spaxx|long|500||500.00 USD|
 position|Interop|INS-interop-snaptrade-vti|long|12.5|10||
 position|Interop|INS-interop-unheard|long|1|||
 statement|Interop|interop-backfill|1|complete||||false
 statement|Interop|interop-edge|1|complete||||false
-statement|Interop|interop-etrade|1|complete|41250.00 USD|18250.00 USD|23000.00 USD|true
+statement|Interop|interop-etrade|1|complete|41250.00 USD|18250.00 USD|23000.00 USD|false
 statement|Interop|interop-kalshi|1|complete||||false
 statement|Interop|interop-operations|1|complete||||false
 statement|Interop|interop-schwab|2|complete||||false

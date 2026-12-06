@@ -62,7 +62,10 @@ pub fn open_statement(
             // Nothing here computes one from the rows: that would be our figure
             // presented as the custodian's.
             figures: figures_from_wire(request)?,
-            currency_assumed: request.currency_assumed,
+            // Removed from the request at contract 31 (C7): a statement
+            // recorded now states none, and its row takes the column's
+            // default.
+            currency_assumed: false,
             security_interest: request.security_interest,
             // The raw record the figures came from, and what the plugin
             // closed, as it sent them (contract v11).
@@ -244,8 +247,10 @@ pub fn record_holding(
             request.settle_date_quantity.as_ref(),
         )?,
         market_value: Money::reported("market_value", request.market_value.as_ref())?,
-        currency_assumed: request.currency_assumed,
-        also_counted_in_cash: request.also_counted_in_cash,
+        // Both removed from the request at contract 31 (C7): a row recorded
+        // now states neither, and takes the columns' defaults.
+        currency_assumed: false,
+        also_counted_in_cash: false,
 
         // As the venue reported them, each absent where it did not, and
         // neither cost computed from the other or from the quantity (Q-A).
@@ -1356,9 +1361,9 @@ mod tests {
     }
 
     #[test]
-    fn cash_is_a_holding_with_its_settled_part_and_an_assumed_currency_kept() {
+    fn cash_is_a_holding_with_its_settled_part() {
         // E*TRADE's shape: one cash figure and no currency, so the row names
-        // the USD cash instrument on the connector's stated assumption.
+        // the USD cash instrument.
         let store = MemoryStore::new();
         let statement_id = opened(&store);
 
@@ -1367,7 +1372,6 @@ mod tests {
         cash.quantity = quantity("1520.35");
         cash.settle_date_quantity = quantity("1020.35");
         cash.market_value = None;
-        cash.currency_assumed = true;
         record_holding(&store, &cash, &at(NOW)).unwrap();
 
         let held = store
@@ -1376,46 +1380,6 @@ mod tests {
             .unwrap();
         assert_eq!(held.quantity.to_string(), "1520.35");
         assert_eq!(held.settle_date_quantity.unwrap().to_string(), "1020.35");
-    }
-
-    #[test]
-    fn a_fund_also_counted_in_cash_is_kept_as_reported_and_marked() {
-        // SnapTrade counts a money-market fund in cash and lists it as a
-        // position too. Both rows stand as reported; the position says so.
-        let store = MemoryStore::new();
-        let statement_id = opened(&store);
-
-        let mut cash = holding_request(&statement_id);
-        cash.instrument_id = "INS-01J8XQ4M7K00000000CASHUSD".into();
-        cash.quantity = quantity("1520.35");
-        cash.market_value = None;
-        record_holding(&store, &cash, &at(NOW)).unwrap();
-
-        let mut fund = holding_request(&statement_id);
-        fund.instrument_id = "INS-01J8XQ4M7K0000000000SPAXX".into();
-        fund.quantity = quantity("500");
-        fund.market_value = usd("500.00");
-        fund.also_counted_in_cash = true;
-        let recorded = record_holding(&store, &fund, &at(NOW)).unwrap();
-
-        assert!(
-            recorded
-                .event
-                .unwrap()
-                .position
-                .unwrap()
-                .also_counted_in_cash
-        );
-        let held_cash = store
-            .custodial_position("SNAP-ACC-1", "INS-01J8XQ4M7K00000000CASHUSD", Side::Long)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            held_cash.quantity.to_string(),
-            "1520.35",
-            "cash is not reduced here"
-        );
-        assert!(!held_cash.also_counted_in_cash);
     }
 
     #[test]
@@ -1451,7 +1415,6 @@ mod tests {
             maintenance_excess: None,
             ..Default::default()
         }];
-        etrade.currency_assumed = true;
         let statement_id = open_statement(&store, &etrade, &at(NOW))
             .unwrap()
             .reply
@@ -1472,7 +1435,6 @@ mod tests {
             "18250.00 USD"
         );
         assert_eq!(figures.maintenance_excess, None, "not reported, not zero");
-        assert!(statement.currency_assumed);
     }
 
     #[test]

@@ -308,13 +308,16 @@ impl Store for PostgresStore {
         // Inserted first and conditionally, so the decision is Postgres' under
         // the unique index rather than ours across a read and a write. Two
         // connectors sending the same statement at once cannot both open it.
+        // `currency_assumed` is not written: its request field is removed at
+        // contract 31 (C7), so a new row takes the column's default, and a
+        // row a plugin before v11 left keeps its own.
         let inserted = tx
             .execute(
                 "INSERT INTO statement
                         (statement_id, source, external_statement_id, as_of_date, read_at_ns,
                          expected_rows, account_id, external_account_id, institution,
-                         currency_assumed, security_interest, raw_instance, raw_key)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                         security_interest, raw_instance, raw_key)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                  ON CONFLICT (source, external_statement_id) DO NOTHING",
                 &[
                     &statement.statement_id,
@@ -326,7 +329,6 @@ impl Store for PostgresStore {
                     &statement.account_id,
                     &statement.external_account_id,
                     &statement.institution,
-                    &statement.currency_assumed,
                     &statement.security_interest,
                     &raw_instance(&statement.raw_record),
                     &raw_key(&statement.raw_record),
@@ -458,7 +460,11 @@ impl Store for PostgresStore {
         let not_available = holding.cost.not_available_quantity.map(|q| q.to_string());
         let raw_instance_column = raw_instance(&holding.cost.raw_record);
         let raw_key_column = raw_key(&holding.cost.raw_record);
-        let parameters: [&(dyn ToSql + Sync); 24] = [
+        // `currency_assumed` and `also_counted_in_cash` are not written: their
+        // request fields are removed at contract 31 (C7), so a new row takes
+        // the columns' defaults, and a row a plugin before v11 left keeps its
+        // own.
+        let parameters: [&(dyn ToSql + Sync); 22] = [
             &holding.holding_id,
             &holding.statement_id,
             &holding.account_id,
@@ -468,10 +474,8 @@ impl Store for PostgresStore {
             &settle_date_quantity,
             &market_value,
             &currency,
-            &holding.currency_assumed,
             &holding.escalated,
             &identifiers,
-            &holding.also_counted_in_cash,
             &cost_basis,
             &cost_basis_currency,
             &average_cost,
@@ -487,15 +491,15 @@ impl Store for PostgresStore {
         tx.execute(
             "INSERT INTO holding (holding_id, statement_id, account_id, instrument_id, side,
                                   quantity, settle_date_quantity, market_value, currency,
-                                  currency_assumed, escalated, identifiers, also_counted_in_cash,
+                                  escalated, identifiers,
                                   cost_basis, cost_basis_currency, average_cost,
                                   average_cost_currency, margin_requirement,
                                   margin_requirement_currency, available_quantity,
                                   not_available_quantity, available_basis, raw_instance, raw_key)
              VALUES ($1, $2, $3, $4, $5, $6::text::numeric, $7::text::numeric,
-                     $8::text::numeric, $9, $10, $11, $12::text::jsonb, $13,
-                     $14::text::numeric, $15, $16::text::numeric, $17, $18::text::numeric, $19,
-                     $20::text::numeric, $21::text::numeric, $22, $23, $24)",
+                     $8::text::numeric, $9, $10, $11::text::jsonb,
+                     $12::text::numeric, $13, $14::text::numeric, $15, $16::text::numeric, $17,
+                     $18::text::numeric, $19::text::numeric, $20, $21, $22)",
             &parameters,
         )
         .map_err(unavailable)?;
