@@ -2741,6 +2741,22 @@ pub fn request_placement_change(
             "placement-cancel-reported",
         )
     } else {
+        // A cause is the placement's connectivity plugin's alone, on a
+        // cancel it sent under a stop: from any other sender it is refused,
+        // never ignored, so a change carrying one is always the venue's fact
+        // and needs no person (RequestPlacementChange's `person_required`,
+        // `user|none:cause`).
+        if request
+            .cause
+            .as_ref()
+            .is_some_and(|cause| !cause.entry_id.is_empty())
+        {
+            return Err(malformed(
+                &["cause"],
+                "a cause is named only by the placement's connectivity plugin, reporting a cancel \
+                 it sent under a stop",
+            ));
+        }
         user_required(ctx, "asking for a change to a placement")?;
         if !claim_allows(order, ctx) {
             return Err(claim_refused(order));
