@@ -11,7 +11,8 @@
 //! Capped: at most 500 subjects, `row_limit` 1 to 10,000 (1,000 when 0);
 //! past the limit the reply is cut and `truncated` says so, never paged.
 //! Nothing is asked of a data plugin and nothing is recorded: what a list
-//! read would want is not wanted here.
+//! read would want is not wanted here, and a dataset that could be asked
+//! and holds nothing is answered SOURCE_SILENT, never ASKED_SOURCE.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,10 +43,6 @@ const PAGE: u32 = 500;
 
 fn invalid(field: &str, words: impl std::fmt::Display) -> String {
     refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
-}
-
-fn denied(field: &str, words: impl std::fmt::Display) -> String {
-    refusal_with_status(RefusalStatus::PermissionDenied, &[field.to_string()], words)
 }
 
 /// The kind a request names, as the lake's data type.
@@ -227,8 +224,9 @@ impl Lake {
         let reader = match reader_of(envelope) {
             Reader::Plugin(own) => {
                 if !request.instance_id.is_empty() && request.instance_id != own {
-                    return Err(denied(
-                        "instance_id",
+                    return Err(meridian_bus::refusal_naming(
+                        meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                        &["instance_id".to_string()],
                         "instance_id: a plugin queries as itself",
                     ));
                 }

@@ -234,7 +234,7 @@ fn a_serving_role_that_may_create_tables_is_the_finding() {
         Box::new(Remembering::default()),
         vec!["serving role meridian_app may create tables".into()],
     );
-    let answer = FirstRunCheckRequest {
+    let answer = CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(database(&run))),
     };
 
@@ -248,7 +248,7 @@ fn a_serving_role_that_may_create_tables_is_the_finding() {
 #[test]
 fn a_database_that_passes_says_nothing() {
     let run = first_run(Box::new(Remembering::default()), vec![]);
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(database(&run))),
     });
 
@@ -271,7 +271,7 @@ fn a_credential_sealed_to_another_job_is_a_finding_not_a_crash() {
         .unwrap(),
     );
 
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(database)),
     });
 
@@ -288,7 +288,7 @@ async fn applying_writes_the_named_things_and_then_gives_up_the_rights() {
     let cluster = Box::new(Remembering::default());
     let seen = cluster as Box<dyn Cluster>;
     let run = first_run(seen, vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -337,7 +337,7 @@ async fn applying_writes_the_named_things_and_then_gives_up_the_rights() {
 #[tokio::test]
 async fn a_failed_step_keeps_the_rights_and_says_where_it_stopped() {
     let run = first_run(Box::new(Refusing("restart")), vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -365,7 +365,7 @@ async fn a_failed_step_keeps_the_rights_and_says_where_it_stopped() {
 #[tokio::test]
 async fn the_firms_own_directory_leaves_the_bundle_at_zero() {
     let run = first_run(Box::new(Remembering::default()), vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -433,7 +433,7 @@ fn a_database_to_be_made_is_not_made_by_testing_it() {
         migrating_password: "generated".into(),
         also: Vec::new(),
     });
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(RuntimeDatabaseAnswer {
             brought: Some(BroughtDatabase {
                 serving_role: "meridian_app".into(),
@@ -460,7 +460,7 @@ async fn the_addresses_are_written_as_the_components_read_them() {
         directory_probe: Box::new(Directories::default()),
         provider_probe: Box::new(Providers::default()),
     };
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -509,7 +509,7 @@ async fn the_firms_own_issuer_reaches_the_secret_the_dashboard_reads() {
     // nobody could sign in.
     let (cluster, done) = watched();
     let run = first_run(Box::new(cluster), vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -543,7 +543,7 @@ async fn the_groups_claim_is_written_only_when_the_wizard_was_told_one() {
     for (given, expected) in [("roles", true), ("", false)] {
         let (cluster, done) = watched();
         let run = first_run(Box::new(cluster), vec![]);
-        let configuration = FirstRunConfiguration {
+        let configuration = ApplyFirstRunConfigurationRequest {
             deployment_time_zone: String::new(),
             administrator: Some(administrator("meridian-admins")),
             runtime_database: Some(database(&run)),
@@ -579,7 +579,7 @@ async fn the_first_administrators_account_is_written_where_the_dashboard_will_fi
     // written, rather than a sign-in, which was impossible.
     let (cluster, done) = watched();
     let run = first_run(Box::new(cluster), vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: "Europe/London".into(),
         administrator: Some(AdministratorAnswer {
             named: Some(Named::LocalAccountLogin("ada".into())),
@@ -645,7 +645,7 @@ async fn the_firms_ldap_connection_reaches_the_dashboard_not_only_its_password()
     // knowing a password and no server to send it to.
     let (cluster, done) = watched();
     let run = first_run(Box::new(cluster), vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -716,8 +716,8 @@ fn ldap_answer(run: &FirstRun, filter: &str) -> LoginBackendAnswer {
     }
 }
 
-fn check_backend_with(run: &FirstRun, backend: LoginBackendAnswer) -> FirstRunCheckReply {
-    run.check(&FirstRunCheckRequest {
+fn check_backend_with(run: &FirstRun, backend: LoginBackendAnswer) -> CheckFirstRunAnswerReply {
+    run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::LoginBackend(backend)),
     })
 }
@@ -849,7 +849,7 @@ async fn a_local_account_with_no_password_is_refused_at_test_and_at_apply() {
 
     let (cluster, done) = watched();
     let run = first_run(Box::new(cluster), vec![]);
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(AdministratorAnswer {
             named: Some(Named::LocalAccountLogin("ada".into())),
@@ -935,7 +935,7 @@ async fn trusted_audiences_reach_the_key_the_chart_reads_them_from() {
     if let Some(Backend::Oidc(oidc)) = backend.backend.as_mut() {
         oidc.trusted_audiences = vec!["project-8812".into(), " ".into()];
     }
-    let configuration = FirstRunConfiguration {
+    let configuration = ApplyFirstRunConfigurationRequest {
         deployment_time_zone: String::new(),
         administrator: Some(administrator("meridian-admins")),
         runtime_database: Some(database(&run)),
@@ -966,7 +966,7 @@ async fn start_tls_reaches_the_dashboard_only_when_it_was_asked_for() {
             ldap.servers = vec!["ldap://ldap.firm.example:389".into()];
             ldap.start_tls = asked;
         }
-        let configuration = FirstRunConfiguration {
+        let configuration = ApplyFirstRunConfigurationRequest {
             deployment_time_zone: String::new(),
             administrator: Some(administrator("meridian-admins")),
             runtime_database: Some(database(&run)),
@@ -1029,7 +1029,7 @@ fn a_database_with_no_host_is_said_once_and_dials_nothing() {
     for login in [&mut answer.serving, &mut answer.migrating] {
         login.as_mut().unwrap().host = "  ".into();
     }
-    let reply = run.check(&FirstRunCheckRequest {
+    let reply = run.check(&CheckFirstRunAnswerRequest {
         answer: Some(Answer::RuntimeDatabase(answer)),
     });
     assert_eq!(

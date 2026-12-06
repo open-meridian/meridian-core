@@ -421,6 +421,16 @@ fn grant_what_links_name(tx: &mut Transaction<'_>, at_ns: i64) -> Result<()> {
     Ok(())
 }
 
+/// The three roles renamed at contract v20 (the product owner, 2026-10-10:
+/// plans/an-agents-prepared-change-waits-for-the-person, "Three roles
+/// renamed"), each old code name and the name it became: what the one-time
+/// rename below rewrites.
+const RENAMED_ROLES: [(&str, &str); 3] = [
+    ("ccm", "connectivity"),
+    ("dgm", "data"),
+    ("match", "confirmation"),
+];
+
 /// The one-time rename (contract v20): each launch, version and plugin's
 /// report naming a renamed role, each access group with an entry naming one,
 /// and each standing hold on one, rewritten to the new name, each its own
@@ -428,7 +438,7 @@ fn grant_what_links_name(tx: &mut Transaction<'_>, at_ns: i64) -> Result<()> {
 /// idempotent.
 pub fn rename_roles(tx: &mut Transaction<'_>, at_ns: i64) -> Result<()> {
     let unavailable = |failed: postgres::Error| StoreError::Unavailable(failed.to_string());
-    for (old, new) in meridian_domain::RENAMED_ROLES {
+    for (old, new) in RENAMED_ROLES {
         for (what, table, key) in [
             ("launch", "config_plugin_launch", "launch_id::text"),
             ("version", "config_plugin_version", "name || ' ' || version"),

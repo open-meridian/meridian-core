@@ -1558,12 +1558,17 @@ impl Opening {
             own_settings: Vec::new(),
             second_pair_of_eyes: Vec::new(),
             // A person's, unless the caller says a service account's
-            // (contract v21, W4.15).
-            subject_kind: meridian_pb::v1::SubjectKind::Unspecified as i32,
+            // (contract v21, W4.15); said so (contract 31, row 74).
+            subject_kind: meridian_bus::kind_of(
+                &who.subject,
+                meridian_pb::v1::SubjectKind::Unspecified as i32,
+                "",
+            ),
             owner_subject: String::new(),
             algorithm_id: String::new(),
             connectivity_instance_ids: self.connectivity_instance_ids,
             demo_connectivity_instance_ids: self.demo_connectivity_instance_ids,
+            statement_kind: 0,
         }
     }
 }

@@ -142,7 +142,7 @@ fn a_refusal_is_recorded_against_the_revision_running() {
     let live = Live::new(&dir, clock());
     live.apply(change(&[("a.py", "x")], &[])).unwrap();
     live.refused(
-        "no grant for platform.street.command.record-statement: this plugin holds no role",
+        "no grant for platform.street.command.record-holdings-statement: this plugin holds no role",
     );
     let events = live.events_since(Some(0))["events"]
         .as_array()

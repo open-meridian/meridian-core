@@ -708,6 +708,13 @@ fn one_live_launch_per_instance_and_it_ends_once() {
         .any(|n| n.act == meridian_config::LaunchAct::Stopped
             && n.note == "Retiring this connection."
             && !n.gap));
+    // A handler ends only the launch it began, matched on when it began
+    // (G8 item 41): another's is left live.
+    let at = launch("snaptrade-1").launched_at_ns;
+    let other = store.end_launch_begun_at("snaptrade-1", at + 1, &stop);
+    assert!(other.unwrap().is_none(), "another launch's is not ended");
+    let own = store.end_launch_begun_at("snaptrade-1", at, &stop).unwrap();
+    assert_eq!(own.expect("its own").launched_at_ns, at);
 }
 
 /// Contract v17 (W8.3, W8.4): a launch names the delegation and client it
@@ -2419,7 +2426,7 @@ fn a_catalogue_licences_and_entitlements_are_kept_each_change_its_own_record() {
     store.set_dataset_licence(&licence(60, 4)).unwrap();
     let entitlement = |allowed: bool, at: i64| DatasetEntitlement {
         dataset: "coinbase-1:daily".into(),
-        instance: "reporting-1".into(),
+        instance_id: "reporting-1".into(),
         allowed,
         updated_by: "local|ada".into(),
         updated_at_ns: at,
@@ -2437,6 +2444,72 @@ fn a_catalogue_licences_and_entitlements_are_kept_each_change_its_own_record() {
     assert_eq!(snapshot.entitlements, vec![entitlement(false, 6)]);
     let (licences, entitlements) = store.dataset_changes("coinbase-1:daily").unwrap();
     assert_eq!((licences.len(), entitlements.len()), (2, 2));
+}
+
+#[test]
+fn a_link_change_is_made_of_the_link_standing_where_it_is_written() {
+    // review-f6-writes: the change is applied to the link read under the
+    // write's lock; a refused change writes and records nothing.
+    use meridian_pb::v1::ConnectivityLink;
+    let (_schema, store) = store_at("connectivity_change");
+    let by = |note: &str| meridian_config::Author {
+        by: "local|ada".into(),
+        note: note.into(),
+        ..Default::default()
+    };
+    store
+        .set_connectivity_link(
+            &ConnectivityLink {
+                connectivity_instance_id: "fix-1".into(),
+                available: true,
+                ..Default::default()
+            },
+            &by("made available"),
+            10,
+        )
+        .unwrap();
+    let link_to = |ems: &'static str| {
+        move |standing: ConnectivityLink| {
+            if !standing.available {
+                return Err("not available".to_string());
+            }
+            Ok(ConnectivityLink {
+                ems_instance_id: ems.into(),
+                ..standing
+            })
+        }
+    };
+    let (was, linked) = store
+        .change_connectivity_link("fix-1", &link_to("ems-1"), &by("linked"), 11)
+        .unwrap()
+        .unwrap();
+    assert!(was.available && was.ems_instance_id.is_empty());
+    assert!(linked.available && linked.ems_instance_id == "ems-1");
+    store
+        .change_connectivity_link(
+            "fix-1",
+            &|standing| {
+                Ok(ConnectivityLink {
+                    available: false,
+                    ..standing
+                })
+            },
+            &by("withdrawn"),
+            12,
+        )
+        .unwrap()
+        .unwrap();
+    let refused = store
+        .change_connectivity_link("fix-1", &link_to("ems-2"), &by("relinked"), 13)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused, "not available");
+    let standing = store.snapshot().unwrap().connectivity["fix-1"].clone();
+    assert_eq!(
+        (standing.available, standing.ems_instance_id.as_str()),
+        (false, "ems-1")
+    );
+    assert_eq!(store.connectivity_link_changes("fix-1").unwrap().len(), 3);
 }
 
 #[test]

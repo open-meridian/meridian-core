@@ -163,7 +163,7 @@ fn last_data(known: &Known) -> Option<i64> {
         .listed?
         .datasets
         .iter()
-        .filter(|dataset| dataset.instance == known.instance)
+        .filter(|dataset| dataset.instance_id == known.instance)
         .flat_map(|dataset| dataset.liveness.iter().map(|l| l.alive_at_ns))
         .max()
 }

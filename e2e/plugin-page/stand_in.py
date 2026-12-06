@@ -21,12 +21,12 @@ acting for the person the request came from, whom the sidecar admits only in
 a session opened by Manage, and a new account only for a deployment admin.
 /link with "as_itself" sends it as the plugin, which the sidecar refuses.
 
-It is a plugin built before contract v5: it registers declaring v4 and two
-admin pages in the list v5 retired (`admin_pages`, field 3), written on the
-wire by hand so it does not matter which bindings the SDK's image carries.
-The sidecar reads them as pages at `admin`, in order, which the dashboard's
+It is a plugin built against contract v31: it registers declaring v31 and
+two admin pages, each a page at `admin`, in order, which the dashboard's
 plugin area shows under Manage (W4.8, W6.9); its `/` is its page at `write`
-and `read`, since it declares none. A GET of an admin page is a small page on
+and `read`, since it declares none. Launched holding several roles, each
+page and setting names the roles STAND_IN_ROLES lists (W4.1); holding one or
+none, they name none. A GET of an admin page is a small page on
 the UI kit saying which it is and who asked, and the Accounts page what it
 would offer to link; it is served only in a session at `admin`, as the SDK
 checks a page's levels where it is declared, and refused otherwise.
@@ -95,7 +95,7 @@ delivery stream for the re-resolutions it hears (W2.16), a GET of /heard
 says what arrived, and /activity answers the re-resolutions read beside the
 activities.
 
-With STAND_IN_ARCHIVE set it is a plugin at the edge built at contract v16,
+With STAND_IN_ARCHIVE set it is a plugin at the edge (contract v16),
 keeping two kinds of raw record in its storage and moving them to its
 archive, back for a person and away (`make e2e-archive`): archiving.py beside
 this says how.
@@ -104,9 +104,9 @@ With STAND_IN_AREA set beside it, the same holds custody and operations, a
 secret, a table setting and a setting serving both (`make e2e-plugin-area`,
 contract v17): archiving.py's area_registration says what it declares.
 
-With STAND_IN_TOOLS set it is a plugin built at contract v15 holding custody
-and operations (`make e2e-access-per-role`, steps 5 and 6): it registers
-declaring v15, its pages naming both roles and no setting, and three MCP
+With STAND_IN_TOOLS set it is a plugin holding custody and operations (`make
+e2e-access-per-role`, steps 5 and 6): it registers its pages naming both
+roles and no setting, and three MCP
 tools (W6.20), each naming its role: open_balance, operations' at write,
 the fund's opening balance on an account for the person, its instrument as
 the reinvestment on another account names it; record_statement, custody's
@@ -115,8 +115,8 @@ statement_from_operations, operations' at write, whose route sends that
 custody statement, which the sidecar refuses by role. Each answers typed,
 with an outcome.
 
-With STAND_IN_SERVICE_ACCOUNT set it is an operations plugin built at
-contract v21 whose autonomous work runs as its role's service account (`make
+With STAND_IN_SERVICE_ACCOUNT set it is an operations plugin whose
+autonomous work runs as its role's service account (contract v21; `make
 e2e-service-account`): service_account.py beside this says how.
 
 Runs in the SDK's image, in the sidecar's network namespace, as a plugin runs
@@ -141,6 +141,11 @@ from meridian.plugin.v1 import operations_pb2, operations_pb2_grpc
 from meridian.v1 import sidecar_pb2, sidecar_pb2_grpc
 
 PORT = 8000
+# The contract it is built against, the one core 31 admits.
+CONTRACT = "v31"
+# The roles its pages and settings name: those it is launched with where it
+# holds several (W4.1), none where it holds one or none.
+ROLES = [role for role in os.environ.get("STAND_IN_ROLES", "").split(",") if role]
 SIDECAR = os.environ.get("MERIDIAN_SIDECAR_ADDRESS", "127.0.0.1:9191")
 EXTERNAL_ACCOUNT = "ext-e2e"
 # Reached and never linked, so it stays on the dashboard's list.
@@ -185,16 +190,22 @@ def put(number, value):
     return put_varint(number << 3 | 2) + put_varint(len(value)) + value
 
 
-def older_registration():
-    """What a plugin built on an SDK declaring v4 sends: its admin pages as
-    InterfaceDeclaration field 3, which v5 reserved."""
-    interface = put_varint(1 << 3) + put_varint(PORT) + put(2, b"Plugin page")
-    for path, title in ADMIN_PAGES:
-        interface += put(3, put(1, path.encode()) + put(2, title.encode()))
-    request = put(4, b"v4") + put(5, interface)
-    for setting in DECLARED:
-        request += put(6, setting.SerializeToString())
-    return request
+def registration():
+    """What a plugin built against v31 sends: its two admin pages, each a page
+    at `admin`, and its settings, each naming ROLES."""
+    admin = sidecar_pb2.ACCESS_LEVEL_ADMIN
+    pages = [sidecar_pb2.PageDeclaration(path=path, title=title, levels=[admin], roles=ROLES)
+             for path, title in ADMIN_PAGES]
+    settings = []
+    for declared in DECLARED:
+        setting = sidecar_pb2.SettingDeclaration()
+        setting.CopyFrom(declared)
+        setting.roles[:] = ROLES
+        settings.append(setting)
+    return sidecar_pb2.RegisterRequest(
+        schema_version=CONTRACT,
+        interface=sidecar_pb2.InterfaceDeclaration(loopback_port=PORT, title="Plugin page", pages=pages),
+        settings=settings).SerializeToString()
 
 
 # What SnapTrade reports (the plugin-report fixture's figures): a count with
@@ -242,7 +253,7 @@ def heartbeat(nine=False):
     return {"ok": True}
 
 
-# ── Contract v15: built at v15, its tools by role (STAND_IN_TOOLS) ──
+# ── Contract v15: its tools by role (STAND_IN_TOOLS) ──
 TOOLS = bool(os.environ.get("STAND_IN_TOOLS"))
 # ── Contract v16: at the edge, its raw records archived (STAND_IN_ARCHIVE) ──
 ARCHIVING = bool(os.environ.get("STAND_IN_ARCHIVE"))
@@ -265,8 +276,8 @@ TOOL_ROUTES = {
 }
 
 
-def v15_registration():
-    """What a plugin built at v15 holding two roles sends: every page and
+def tools_registration():
+    """What a plugin holding two roles sends: every page and
     tool naming the roles it serves, and no setting, which on two roles would
     have to name its own."""
     write, read, admin = sidecar_pb2.ACCESS_LEVEL_WRITE, sidecar_pb2.ACCESS_LEVEL_READ, sidecar_pb2.ACCESS_LEVEL_ADMIN
@@ -280,7 +291,7 @@ def v15_registration():
         method="POST", path=path, levels=[write], input_schema=schema, roles=roles)
         for path, (name, title, roles) in TOOL_ROUTES.items()]
     return sidecar_pb2.RegisterRequest(
-        schema_version="v15",
+        schema_version=CONTRACT,
         interface=sidecar_pb2.InterfaceDeclaration(loopback_port=PORT, title="Plugin page", pages=pages),
         tools=tools).SerializeToString()
 
@@ -304,11 +315,18 @@ def register():
     elif ARCHIVING:
         request = archiving.area_registration(PORT) if AREA else archiving.registration(PORT)
     else:
-        request = v15_registration() if TOOLS else older_registration()
+        request = tools_registration() if TOOLS else registration()
     for _ in range(60):
         try:
             reply = register_call(request, timeout=2)
         except grpc.RpcError:
+            time.sleep(1)
+            continue
+        if not reply.admitted and reply.refusal_reason.endswith("register again"):
+            # Its sidecar could not read the declaration its version was
+            # uploaded with -- the conductor is not serving yet -- and says to
+            # register again: so it does, as a plugin its cluster restarts.
+            print(f"refused: {reply.refusal_reason}", flush=True)
             time.sleep(1)
             continue
         if not reply.admitted:
@@ -362,8 +380,8 @@ def write_for(header):
             operations_pb2.RecordHoldingsStatementParams(
                 source="e2e", external_statement_id=str(uuid.uuid4()),
                 as_of_date="2026-09-26", read_at_ns=time.time_ns(), expected_rows=1,
-                # Built at v15, a statement names its external account (v7).
-                external_account_id=EXTERNAL_ACCOUNT if TOOLS else "",
+                # A statement names its external account (v7).
+                external_account_id=EXTERNAL_ACCOUNT,
                 acting_for=person),
             timeout=10)
         held = ops.RecordHolding(
@@ -466,11 +484,9 @@ def report_accounts():
         ops.ReportExternalAccounts(
             operations_pb2.ReportExternalAccountsParams(accounts=[
                 operations_pb2.ExternalAccount(
-                    external_account_id=EXTERNAL_ACCOUNT, name="E2E Brokerage",
-                    venue_account_type="Individual"),
+                    external_account_id=EXTERNAL_ACCOUNT, name="E2E Brokerage"),
                 operations_pb2.ExternalAccount(
-                    external_account_id=OTHER_ACCOUNT, name="E2E Roth",
-                    venue_account_type="Roth IRA"),
+                    external_account_id=OTHER_ACCOUNT, name="E2E Roth"),
             ]),
             timeout=10)
     except grpc.RpcError as refused:
@@ -509,18 +525,19 @@ def symbol(value):
 
 
 # What the connector's read finds in a linked account, chosen so the harness's
-# street.sql prints every column it has: a FIGI and a symbol with a
-# settle-date quantity and a value; a short whose currency the connector
-# assumed; a money-market fund the venue also counts in cash; and cash.
+# street.sql prints every column a plugin can fill: a FIGI and a symbol with a
+# settle-date quantity and a value; a short; a money-market fund; and cash.
+# (Its `assumed` and `in-cash` marks come only from a row recorded before
+# contract 31, which removed the request flags.)
 SOURCE = "stand-in"
 STATEMENT_ROWS = [
     {"identifiers": [figi("BBG000HARNES"), symbol("HRN")], "side": "long",
      "quantity": "12.5", "settle": "10", "value": "1250.00",
      "description": "HARNESS HOLDINGS INC"},
     {"identifiers": [symbol("SHRT")], "side": "short", "quantity": "-40",
-     "value": "-800.00", "assumed": True, "description": "SHORTED STAND-IN CORP"},
+     "value": "-800.00", "description": "SHORTED STAND-IN CORP"},
     {"identifiers": [symbol("MMF")], "side": "long", "quantity": "500.00",
-     "value": "500.00", "in_cash": True, "description": "STAND-IN MONEY MARKET (MMF)"},
+     "value": "500.00", "description": "STAND-IN MONEY MARKET (MMF)"},
     {"identifiers": [operations_pb2.Identifier(scheme="iso4217", value="USD")], "side": "long",
      "quantity": "1523.45", "settle": "1020.35", "value": "1523.45"},
 ]
@@ -548,15 +565,14 @@ def record_statement(external_account_id):
         operations_pb2.RecordHoldingsStatementParams(
             source=SOURCE, external_statement_id=str(uuid.uuid4()), as_of_date="2026-09-26",
             read_at_ns=time.time_ns(), expected_rows=len(STATEMENT_ROWS),
-            buying_power=money("25000.00")),
+            external_account_id=external_account_id,
+            figures=[operations_pb2.StatementFigures(buying_power=money("25000.00"))]),
         timeout=10)
     for row, instrument_id in zip(STATEMENT_ROWS, resolved):
         held = operations_pb2.RecordHoldingParams(
             statement_id=opened.statement_id, instrument_id=instrument_id,
             side=SIDES[row["side"]], quantity=decimal(row["quantity"]),
-            market_value=money(row["value"]), external_account_id=external_account_id,
-            currency_assumed=row.get("assumed", False),
-            also_counted_in_cash=row.get("in_cash", False))
+            market_value=money(row["value"]), external_account_id=external_account_id)
         if "settle" in row:
             held.settle_date_quantity.CopyFrom(decimal(row["settle"]))
         ops.RecordHolding(held, timeout=10)
@@ -853,8 +869,8 @@ def accounts_for(header):
     """The deployment's accounts, read for the person the header names."""
     ops = operations_pb2_grpc.PluginOperationsStub(grpc.insecure_channel(SIDECAR))
     try:
-        read = ops.ReadAccountsForLinking(
-            operations_pb2.ReadAccountsForLinkingParams(acting_for=assertion_of(header)),
+        read = ops.ListAccounts(
+            operations_pb2.ListAccountsParams(acting_for=assertion_of(header)),
             timeout=10)
     except grpc.RpcError as refused:
         return refused_as(refused)

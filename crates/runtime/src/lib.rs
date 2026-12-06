@@ -889,7 +889,7 @@ pub fn platform_from_env(key: DeploymentKey) -> Result<Arc<Platform>, String> {
 }
 
 /// Where a component says what it is running, inside the deployment. W5.20.
-pub const COMPONENT_REPORT_TOPIC: &str = "platform.deployment.event.component-report";
+pub const COMPONENT_REPORT_TOPIC: &str = "platform.deployment.event.component-reported";
 
 /// Say what this component is running, on the bus, for the instrument store to collect.
 ///

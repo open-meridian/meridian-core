@@ -20,8 +20,8 @@ use std::time::Duration;
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
     AllowArchiveRequest, CreatePluginReply, CreatePluginRequest, LaunchPluginRequest,
-    PluginArchive, PluginCatalogue, PluginCatalogueRequest, PluginLaunch, PluginLaunchState,
-    PluginMetadata, PluginVersion, ReadPluginDocumentationReply, ReadPluginDocumentationRequest,
+    PluginArchive, PluginCatalogue, PluginLaunch, PluginLaunchState, PluginMetadata, PluginVersion,
+    ReadPluginCatalogueRequest, ReadPluginDocumentationReply, ReadPluginDocumentationRequest,
     RecordPluginUploadRequest, RemovePluginReply, RemovePluginRequest, RetirePluginVersionRequest,
     SidecarLimits, StopPluginRequest, WithdrawArchiveRequest,
 };
@@ -37,7 +37,7 @@ use crate::service::{answer_on, author, subject, Clock};
 use crate::store::{note_refused, Ending, Snapshot, Store};
 
 pub const RECORD_PLUGIN_UPLOAD: &str = "platform.config.command.record-plugin-upload";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 pub const LAUNCH_PLUGIN: &str = "platform.config.command.launch-plugin";
 pub const STOP_PLUGIN: &str = "platform.config.command.stop-plugin";
 pub const CREATE_PLUGIN: &str = "platform.deployment.command.create-plugin";
@@ -45,7 +45,7 @@ pub const REMOVE_PLUGIN: &str = "platform.deployment.command.remove-plugin";
 /// W8.15 (contract v25): a version retired from the catalogue.
 pub const RETIRE_PLUGIN_VERSION: &str = "platform.config.command.retire-plugin-version";
 /// W8.2 (contract v25): one version's declaration and documentation.
-pub const PLUGIN_DOCUMENTATION: &str = "platform.config.query.plugin-documentation";
+pub const PLUGIN_DOCUMENTATION: &str = "platform.config.query.read-plugin-documentation";
 
 /// What the conductor asks of the deployment's own registry, as it reaches it
 /// inside the cluster (spec/the-local-plugin-registry): from contract v25,
@@ -82,8 +82,12 @@ pub fn repository_of(version: &PluginVersion) -> String {
 }
 
 /// How long the launcher has to make or remove a plugin's workload: it asks
-/// the cluster's API and waits for nothing to start.
+/// the cluster's API and waits for nothing to start. Short in tests, which
+/// lose its answers.
+#[cfg(not(test))]
 const LAUNCHER: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const LAUNCHER: Duration = Duration::from_secs(2);
 
 struct Plugins {
     bus: Arc<Bus>,
@@ -180,18 +184,10 @@ pub fn upload(
     contract: &Contract,
     request: &RecordPluginUploadRequest,
 ) -> Result<PluginMetadata, String> {
-    let mut metadata = request
+    let metadata = request
         .metadata
         .clone()
         .ok_or("an upload carries no metadata")?;
-    // A version built before contract v20 names a renamed role by its old
-    // name; it is kept by the new one (decisions/020).
-    metadata.roles = meridian_domain::roles_now(&metadata.roles);
-    if let Some(declaration) = metadata.declaration.as_mut() {
-        for held in &mut declaration.not_carried {
-            held.role = meridian_domain::role_now(&held.role).to_string();
-        }
-    }
     if !is_name(&metadata.name) {
         return Err(format!(
             "`{}` is not a plugin's name: lowercase letters, digits and single hyphens, \
@@ -732,7 +728,7 @@ fn several_refused(
 /// (decisions/028).
 fn keeps_storage(roles: &[String], declaration: Option<&PluginDeclaration>) -> bool {
     let asks = declaration.is_none_or(|declaration| declaration.storage.is_some());
-    asks && meridian_domain::roles_now(roles)
+    asks && roles
         .iter()
         .any(|role| meridian_domain::EDGE_ROLES.contains(&role.as_str()))
 }
@@ -1063,6 +1059,9 @@ impl Plugins {
                 request.instance_id
             ));
         }
+        // Cleared first, then made: a launcher answer not heard is unknown
+        // (unanswered.rs).
+        self.clear_before_create(&request.instance_id, launched.launched_at_ns)?;
         let create = self.create_request(
             &request.instance_id,
             version,
@@ -1071,11 +1070,7 @@ impl Plugins {
             request.limits,
             (request.shards, request.standby),
         );
-        match self.ask_launcher::<_, CreatePluginReply>(
-            CREATE_PLUGIN,
-            "meridian.v1.CreatePluginRequest",
-            create,
-        ) {
+        match self.create_or_remove(&request.instance_id, launched.launched_at_ns, create) {
             Ok(made) => {
                 // Its own storage being copied into its shared storage
                 // (item 30): recorded once a pod of it is heard registered
@@ -1093,17 +1088,10 @@ impl Plugins {
                 crate::data::publish(&self.bus, self.store.as_ref(), self.clock.now_ns());
                 Ok(launched)
             }
-            Err(failed) => {
-                // Recorded as failed, which frees the instance to try again.
-                let ending = Ending::failed(self.clock.now_ns(), failed.clone());
-                self.store
-                    .end_launch(&request.instance_id, &ending)
-                    .map_err(|f| f.to_string())?;
-                Err(format!(
-                    "the launcher did not create {}: {failed}",
-                    request.instance_id
-                ))
-            }
+            Err(failed) => Err(format!(
+                "the launcher did not create {}: {failed}",
+                request.instance_id
+            )),
         }
     }
 
@@ -1365,11 +1353,7 @@ impl Plugins {
             launch.limits,
             (launch.shards, launch.standby),
         );
-        match self.ask_launcher::<_, CreatePluginReply>(
-            CREATE_PLUGIN,
-            "meridian.v1.CreatePluginRequest",
-            create,
-        ) {
+        match self.create_or_remove(instance, launch.launched_at_ns, create) {
             Ok(made) => {
                 self.pend_copy(instance, &made)?;
                 tracing::info!(
@@ -1379,15 +1363,9 @@ impl Plugins {
                 );
                 Ok(())
             }
-            Err(failed) => {
-                let ending = Ending::failed(self.clock.now_ns(), failed.clone());
-                self.store
-                    .end_launch(instance, &ending)
-                    .map_err(|f| f.to_string())?;
-                Err(format!(
-                    "recorded; the launcher did not create {instance} again: {failed}"
-                ))
-            }
+            Err(failed) => Err(format!(
+                "recorded; the launcher did not create {instance} again: {failed}"
+            )),
         }
     }
 
@@ -1822,10 +1800,10 @@ pub fn serve_plugins_on(
         &plugins,
         PLUGIN_CATALOGUE,
         (
-            "meridian.v1.PluginCatalogueRequest",
+            "meridian.v1.ReadPluginCatalogueRequest",
             "meridian.v1.PluginCatalogue",
         ),
-        |plugins, request: PluginCatalogueRequest, _| -> Result<PluginCatalogue, String> {
+        |plugins, request: ReadPluginCatalogueRequest, _| -> Result<PluginCatalogue, String> {
             // A retired version is no longer listed (W8.15, contract v25);
             // its record is kept.
             let mut catalogue = plugins.snapshot()?.catalogue.clone();
@@ -1877,6 +1855,8 @@ pub fn serve_plugins_on(
         |plugins, request: StopPluginRequest, envelope| plugins.stop(request, envelope),
     );
 }
+
+mod unanswered;
 
 #[cfg(test)]
 mod tests;

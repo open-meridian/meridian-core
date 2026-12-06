@@ -124,6 +124,8 @@ pub fn provenance(json: &Value) -> AnswerProvenance {
                 .map(|p| PartitionSequence {
                     partition: text(&p["partition"]),
                     sequence: integer(&p["sequence"]).max(0) as u64,
+                    epoch: 0,
+                    generation: 0,
                 })
                 .collect(),
         }),
@@ -178,7 +180,7 @@ pub fn provenance(json: &Value) -> AnswerProvenance {
                 dataset: text(&p["dataset"]),
                 row_key: text(&p["row_key"]),
                 version: integer(&p["version"]).max(0) as u64,
-                source_ns: integer(&p["source_ns"]),
+                source_time_ns: integer(&p["source_ns"]),
             })
             .collect(),
         conversion_legs: list(&json["conversion_legs"])

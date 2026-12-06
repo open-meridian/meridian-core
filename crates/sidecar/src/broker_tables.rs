@@ -17,7 +17,7 @@ pub struct Topic {
 }
 
 /// Every row but an internal one, by topic.
-pub static TOPICS: [Topic; 275] = [
+pub static TOPICS: [Topic; 295] = [
     Topic {
         topic: "platform.analytics.command.answer-price-batch",
         kind: "command",
@@ -37,7 +37,7 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.analytics.event.derived-series-updated",
+        topic: "platform.analytics.event.derived-series-changed",
         kind: "event",
         publisher: &["analytics"],
         subscriber: &["compliance", "portfolio", "reporting", "signal"],
@@ -49,7 +49,7 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["compliance", "portfolio", "reporting", "signal"],
     },
     Topic {
-        topic: "platform.analytics.event.price-batch",
+        topic: "platform.analytics.event.price-batch-requested",
         kind: "event",
         publisher: &["analytics"],
         subscriber: &["pricing"],
@@ -163,7 +163,7 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["bor"],
     },
     Topic {
-        topic: "platform.book.command.move-partition",
+        topic: "platform.book.command.move-book-partition",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["bor"],
@@ -244,6 +244,12 @@ pub static TOPICS: [Topic; 275] = [
         topic: "platform.book.command.record-order",
         kind: "command",
         publisher: &["oms"],
+        subscriber: &["bor"],
+    },
+    Topic {
+        topic: "platform.book.command.record-restore-resumed",
+        kind: "command",
+        publisher: &["conductor"],
         subscriber: &["bor"],
     },
     Topic {
@@ -373,7 +379,7 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["compliance", "oms", "operations", "reporting"],
     },
     Topic {
-        topic: "platform.book.event.booking-updated",
+        topic: "platform.book.event.booking-changed",
         kind: "event",
         publisher: &["bor"],
         subscriber: &["compliance", "oms", "operations", "portfolio", "reporting"],
@@ -397,19 +403,19 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["operations", "portfolio", "reporting", "servicing"],
     },
     Topic {
-        topic: "platform.book.event.locate-updated",
+        topic: "platform.book.event.locate-changed",
         kind: "event",
         publisher: &["bor"],
         subscriber: &["compliance", "oms", "portfolio"],
     },
     Topic {
-        topic: "platform.book.event.order-updated",
+        topic: "platform.book.event.order-changed",
         kind: "event",
         publisher: &["bor"],
         subscriber: &["compliance", "ems", "oms", "operations", "portfolio", "reporting"],
     },
     Topic {
-        topic: "platform.book.event.placement-updated",
+        topic: "platform.book.event.placement-changed",
         kind: "event",
         publisher: &["bor"],
         subscriber: &["compliance", "connectivity", "ems", "oms"],
@@ -493,12 +499,6 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["bor"],
     },
     Topic {
-        topic: "platform.book.query.order-history",
-        kind: "query",
-        publisher: &["analytics", "compliance", "oms", "operations", "reporting"],
-        subscriber: &["bor"],
-    },
-    Topic {
         topic: "platform.book.query.read-agent-orders-demo-only",
         kind: "query",
         publisher: &["compliance", "dashboard", "ems", "oms", "portfolio"],
@@ -514,6 +514,12 @@ pub static TOPICS: [Topic; 275] = [
         topic: "platform.book.query.read-local-record-orders",
         kind: "query",
         publisher: &["compliance", "dashboard", "ems", "oms", "portfolio"],
+        subscriber: &["bor"],
+    },
+    Topic {
+        topic: "platform.book.query.read-order-history",
+        kind: "query",
+        publisher: &["analytics", "compliance", "oms", "operations", "reporting"],
         subscriber: &["bor"],
     },
     Topic {
@@ -601,6 +607,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.command.issue-agent-token",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["dashboard"],
+    },
+    Topic {
         topic: "platform.config.command.launch-plugin",
         kind: "command",
         publisher: &["dashboard"],
@@ -649,7 +661,19 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.command.resume-after-restore",
+        kind: "command",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
         topic: "platform.config.command.retire-plugin-version",
+        kind: "command",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.command.revoke-permission",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -680,6 +704,12 @@ pub static TOPICS: [Topic; 275] = [
     },
     Topic {
         topic: "platform.config.command.set-deployment-time-zone",
+        kind: "command",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.command.set-egress-approval",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -721,13 +751,13 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.command.set-reports-plugin-usage",
+        topic: "platform.config.command.set-reports-instrument-usage",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.command.set-reports-usage",
+        topic: "platform.config.command.set-reports-plugin-usage",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -769,16 +799,22 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.command.withdraw-permission",
-        kind: "command",
-        publisher: &["dashboard"],
-        subscriber: &["conductor"],
+        topic: "platform.config.event.egress-approvals-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["launcher"],
     },
     Topic {
         topic: "platform.config.event.entitlements-changed",
         kind: "event",
         publisher: &["conductor"],
         subscriber: &["lake", "launcher", "sidecar"],
+    },
+    Topic {
+        topic: "platform.config.event.owner-map-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["sidecar"],
     },
     Topic {
         topic: "platform.config.event.person-signed-in",
@@ -793,28 +829,16 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["sidecar"],
     },
     Topic {
-        topic: "platform.config.event.unlinked-external-accounts",
+        topic: "platform.config.event.unlinked-external-accounts-reported",
         kind: "event",
         publisher: &["sidecar"],
         subscriber: &["dashboard"],
     },
     Topic {
-        topic: "platform.config.event.venue-catalogue",
+        topic: "platform.config.event.venue-catalogue-reported",
         kind: "event",
         publisher: &["connectivity"],
         subscriber: &["conductor", "ems", "oms"],
-    },
-    Topic {
-        topic: "platform.config.query.access-records",
-        kind: "query",
-        publisher: &["dashboard"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.accounts",
-        kind: "query",
-        publisher: &["bor", "custody"],
-        subscriber: &["conductor"],
     },
     Topic {
         topic: "platform.config.query.check-first-run-answer",
@@ -823,22 +847,40 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["first-run"],
     },
     Topic {
-        topic: "platform.config.query.enrolment",
+        topic: "platform.config.query.list-access-changes",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.filed-tickets",
+        topic: "platform.config.query.list-accounts",
+        kind: "query",
+        publisher: &["bor", "custody"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-egress-approvals",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-filed-tickets",
         kind: "query",
         publisher: &["sidecar"],
         subscriber: &["dashboard"],
     },
     Topic {
-        topic: "platform.config.query.first-run-sealing-key",
+        topic: "platform.config.query.list-instrument-usage-reports",
         kind: "query",
         publisher: &["dashboard"],
-        subscriber: &["first-run"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.list-moves",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
     },
     Topic {
         topic: "platform.config.query.list-plugin-usage-reports",
@@ -847,46 +889,28 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.list-usage-reports",
+        topic: "platform.config.query.list-registry-packs",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.moves",
+        topic: "platform.config.query.list-registry-plugins",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.plugin-access",
-        kind: "query",
-        publisher: &["sidecar"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.plugin-catalogue",
-        kind: "query",
-        publisher: &["dashboard", "instrument", "lake"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.plugin-configuration",
-        kind: "query",
-        publisher: &["sidecar"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.plugin-documentation",
+        topic: "platform.config.query.list-restores",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.prepared-call",
+        topic: "platform.config.query.read-access-records",
         kind: "query",
-        publisher: &["sidecar"],
-        subscriber: &["dashboard"],
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
     },
     Topic {
         topic: "platform.config.query.read-deployment-time-zone",
@@ -895,9 +919,27 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.query.read-enrolment-state",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-first-run-sealing-key",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["first-run"],
+    },
+    Topic {
         topic: "platform.config.query.read-fx-pivot-currencies",
         kind: "query",
         publisher: &["analytics", "dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-owner-map",
+        kind: "query",
+        publisher: &["sidecar"],
         subscriber: &["conductor"],
     },
     Topic {
@@ -907,7 +949,43 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.query.read-plugin-access",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-plugin-catalogue",
+        kind: "query",
+        publisher: &["dashboard", "instrument", "lake"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-plugin-configuration",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-plugin-documentation",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-prepared-call",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["dashboard"],
+    },
+    Topic {
         topic: "platform.config.query.read-resilience",
+        kind: "query",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.query.read-restore",
         kind: "query",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
@@ -925,31 +1003,19 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.config.query.registry-packs",
-        kind: "query",
-        publisher: &["dashboard"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.registry-plugins",
-        kind: "query",
-        publisher: &["dashboard"],
-        subscriber: &["conductor"],
-    },
-    Topic {
-        topic: "platform.config.query.venue-catalogue",
+        topic: "platform.config.query.read-venue-catalogue",
         kind: "query",
         publisher: &["dashboard", "ems", "oms"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.custody.*.event.external-accounts",
+        topic: "platform.custody.*.event.external-accounts-reported",
         kind: "event",
         publisher: &["custody"],
         subscriber: &["conductor", "dashboard"],
     },
     Topic {
-        topic: "platform.custody.*.event.sync-status",
+        topic: "platform.custody.*.event.sync-status-reported",
         kind: "event",
         publisher: &["custody"],
         subscriber: &["dashboard", "street"],
@@ -973,13 +1039,13 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["dashboard"],
     },
     Topic {
-        topic: "platform.deployment.event.component-report",
+        topic: "platform.deployment.event.component-reported",
         kind: "event",
         publisher: &["analytics", "bor", "conductor", "dashboard", "instrument", "lake", "launcher", "street"],
         subscriber: &["conductor"],
     },
     Topic {
-        topic: "platform.deployment.event.plugin-report",
+        topic: "platform.deployment.event.plugin-reported",
         kind: "event",
         publisher: &["sidecar"],
         subscriber: &["conductor", "dashboard"],
@@ -997,13 +1063,31 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.lake.command.answer-want",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.command.cancel-wants",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.command.decline-want",
         kind: "command",
         publisher: &["data"],
         subscriber: &["lake"],
     },
     Topic {
-        topic: "platform.lake.command.move-partition",
+        topic: "platform.lake.command.delete-kept-state",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.command.move-lake-partition",
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["lake"],
@@ -1129,6 +1213,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["lake"],
     },
     Topic {
+        topic: "platform.lake.command.register-wants",
+        kind: "command",
+        publisher: &["analytics", "bor", "dashboard", "instrument", "sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.command.renew-wants",
         kind: "command",
         publisher: &["sidecar"],
@@ -1153,6 +1243,12 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["lake"],
     },
     Topic {
+        topic: "platform.lake.command.write-kept-state",
+        kind: "command",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.event.observations-wanted",
         kind: "event",
         publisher: &["lake"],
@@ -1163,6 +1259,12 @@ pub static TOPICS: [Topic; 275] = [
         kind: "event",
         publisher: &["lake"],
         subscriber: &["data"],
+    },
+    Topic {
+        topic: "platform.lake.event.wants-changed",
+        kind: "event",
+        publisher: &["lake"],
+        subscriber: &["sidecar"],
     },
     Topic {
         topic: "platform.lake.query.list-bars",
@@ -1222,6 +1324,12 @@ pub static TOPICS: [Topic; 275] = [
         topic: "platform.lake.query.list-holdings",
         kind: "query",
         publisher: &["dashboard", "portfolio", "reporting", "signal"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.query.list-kept-state",
+        kind: "query",
+        publisher: &["sidecar"],
         subscriber: &["lake"],
     },
     Topic {
@@ -1297,9 +1405,21 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["lake"],
     },
     Topic {
+        topic: "platform.lake.query.list-wants",
+        kind: "query",
+        publisher: &["sidecar"],
+        subscriber: &["lake"],
+    },
+    Topic {
         topic: "platform.lake.query.query-lake",
         kind: "query",
         publisher: &["compliance", "dashboard", "data", "ems", "operations", "portfolio", "reporting", "signal"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.query.read-kept-state",
+        kind: "query",
+        publisher: &["sidecar"],
         subscriber: &["lake"],
     },
     Topic {
@@ -1417,12 +1537,6 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["dashboard", "lake"],
     },
     Topic {
-        topic: "platform.reference.event.calendar-missing",
-        kind: "event",
-        publisher: &["instrument"],
-        subscriber: &["conductor"],
-    },
-    Topic {
         topic: "platform.reference.event.calendar-pulled",
         kind: "event",
         publisher: &["conductor"],
@@ -1439,12 +1553,6 @@ pub static TOPICS: [Topic; 275] = [
         kind: "event",
         publisher: &["instrument"],
         subscriber: &["dashboard"],
-    },
-    Topic {
-        topic: "platform.reference.event.instrument-missing",
-        kind: "event",
-        publisher: &["connectivity", "custody", "data"],
-        subscriber: &["instrument", "lake"],
     },
     Topic {
         topic: "platform.reference.event.instrument-pulled",
@@ -1465,6 +1573,24 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["instrument"],
     },
     Topic {
+        topic: "platform.reference.event.missing-calendar-detected",
+        kind: "event",
+        publisher: &["instrument"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.reference.event.missing-instrument-detected",
+        kind: "event",
+        publisher: &["connectivity", "custody", "data"],
+        subscriber: &["instrument", "lake"],
+    },
+    Topic {
+        topic: "platform.reference.event.missing-venue-detected",
+        kind: "event",
+        publisher: &["connectivity", "data"],
+        subscriber: &["conductor", "instrument", "lake"],
+    },
+    Topic {
         topic: "platform.reference.event.replacements-pulled",
         kind: "event",
         publisher: &["conductor"],
@@ -1475,12 +1601,6 @@ pub static TOPICS: [Topic; 275] = [
         kind: "event",
         publisher: &["conductor"],
         subscriber: &["instrument"],
-    },
-    Topic {
-        topic: "platform.reference.event.venue-missing",
-        kind: "event",
-        publisher: &["connectivity", "data"],
-        subscriber: &["conductor", "instrument", "lake"],
     },
     Topic {
         topic: "platform.reference.query.ask-platform-for-company",
@@ -1609,7 +1729,7 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["street"],
     },
     Topic {
-        topic: "platform.street.command.record-statement",
+        topic: "platform.street.command.record-holdings-statement",
         kind: "command",
         publisher: &["custody"],
         subscriber: &["street"],
@@ -1627,7 +1747,7 @@ pub static TOPICS: [Topic; 275] = [
         subscriber: &["operations"],
     },
     Topic {
-        topic: "platform.street.event.custodial-position-updated",
+        topic: "platform.street.event.custodial-position-changed",
         kind: "event",
         publisher: &["street"],
         subscriber: &["operations"],

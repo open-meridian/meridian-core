@@ -45,9 +45,9 @@ use meridian_domain::v1::{
     ListOutcomesReply, ListOutcomesRequest, ListPricesReply, ListPricesRequest, ListQuotesReply,
     ListQuotesRequest, ListSourcePrioritiesReply, ListSourcePrioritiesRequest, ListTradesReply,
     ListTradesRequest, MissingInstrumentDetectedEvent, MissingVenueDetectedEvent,
-    ObservationsWantedEvent, OutcomesRecordedEvent, PluginCatalogue, PluginCatalogueRequest,
-    PluginLaunchState, PriceBasis, PriceKind, PricesRecordedEvent, QuoteCharacteristic,
-    QuotesRecordedEvent, RatesRecordedEvent, RecordBarsRequest, RecordExecutionCostsRequest,
+    ObservationsWantedEvent, OutcomesRecordedEvent, PluginCatalogue, PluginLaunchState, PriceBasis,
+    PriceKind, PricesRecordedEvent, QuoteCharacteristic, QuotesRecordedEvent, RatesRecordedEvent,
+    ReadPluginCatalogueRequest, RecordBarsRequest, RecordExecutionCostsRequest,
     RecordObservationsReply, RecordOutcomesRequest, RecordPricesRequest, RecordQuotesRequest,
     RecordTradesRequest, ResolveIdentifierReply, ResolveIdentifierRequest, ResolveInstrumentReply,
     ResolveInstrumentRequest, SetSourcePriorityRequest, SourceChoice, SourcePriority,
@@ -129,10 +129,23 @@ pub const DECLINE_WANT: &str = "platform.lake.command.decline-want";
 /// Contract v28, amended 2026-10-30 (W10.7; rulings 834 and 885): a
 /// sidecar's open subscriptions' wants, renewed once per lease.
 pub const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
+/// Contract 31's lake operations whose build is v32's (F-P6): the wants rows
+/// (v32 item 6) and kept state (item 7), each answered `UNIMPLEMENTED` by a
+/// handler of its own until then.
+pub const NOT_SERVED: [&str; 8] = [
+    "RegisterWants",
+    "CancelWants",
+    "ListWants",
+    "AnswerWant",
+    "ReadKeptState",
+    "WriteKeptState",
+    "DeleteKeptState",
+    "ListKeptState",
+];
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its
 /// dataset's cadence where that is longer.
-pub use meridian_bus::constants::WANT_LEASE_NS;
+pub use meridian_bus::constants::WANT_LEASE_SECONDS;
 pub const SET_SOURCE_PRIORITY: &str = "platform.lake.command.set-source-priority";
 pub const LIST_PRICES: &str = "platform.lake.query.list-prices";
 /// W10.10 (contract v26): one bounded, read-only query over a kind.
@@ -159,9 +172,11 @@ pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
 /// writer's recorded act, or whose answer says what a source declined or a
 /// dataset's liveness, which only the writer's commands set. The answer
 /// never depends on which member takes the read.
+/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const READ_FROM_WRITER: &str = "platform.lake.internal.read-from-writer";
 /// A write handed to the writer group owning its datasets (step 3d; the
 /// resilience spec's section 6.7): the public write, unchanged.
+/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// Whether `topic` is a lake write of datasets' rows, which a member hands
@@ -296,19 +311,19 @@ pub const TAKE_SHARD: &str = "platform.lake.command.take-shard";
 pub const WANT_WITHDRAWN: &str = "platform.lake.event.want-withdrawn";
 pub const ENTITLEMENTS_CHANGED: &str = "platform.config.event.entitlements-changed";
 pub const INSTRUMENT_REPLACED: &str = "platform.reference.event.instrument-replaced";
-pub const INSTRUMENT_MISSING: &str = "platform.reference.event.instrument-missing";
-pub const VENUE_MISSING: &str = "platform.reference.event.venue-missing";
+pub const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
+pub const VENUE_MISSING: &str = "platform.reference.event.missing-venue-detected";
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 
 /// Every launch in the catalogue, read a page at a time with
 /// `launches_only` (contract v28's amendment, ruling 696), `ask` putting
 /// each request to the conductor.
 pub(crate) fn launches_in_pages(
-    ask: impl Fn(PluginCatalogueRequest) -> Result<PluginCatalogue, String>,
+    ask: impl Fn(ReadPluginCatalogueRequest) -> Result<PluginCatalogue, String>,
 ) -> Result<PluginCatalogue, String> {
-    let mut asked = PluginCatalogueRequest {
+    let mut asked = ReadPluginCatalogueRequest {
         launches_only: true,
         ..Default::default()
     };
@@ -407,7 +422,7 @@ const UNSETTLED_FOR_NS: i64 = 15 * 1_000_000_000;
 /// How long a read that asked a source for a dataset served, not kept,
 /// waits for the served answer (W10.7, "the lake answers the waiting
 /// reader"; ruling 734): within every reader's own read timeout.
-pub use meridian_bus::constants::SERVED_WAIT;
+pub use meridian_bus::constants::SERVED_WAIT_SECONDS;
 
 /// How many series' records a ListSeries asks the instrument store at once.
 const SERIES_ASKED_AT_ONCE: usize = 32;
@@ -1015,6 +1030,8 @@ fn watermark(heads: &BTreeMap<String, u64>, datasets: &BTreeSet<String>) -> Wate
         partitions.push(PartitionSequence {
             partition: dataset.clone(),
             sequence: heads.get(dataset).copied().unwrap_or(0),
+            epoch: 0,
+            generation: 0,
         });
         let ranges = heads
             .range::<str, _>((
@@ -1027,6 +1044,8 @@ fn watermark(heads: &BTreeMap<String, u64>, datasets: &BTreeSet<String>) -> Wate
                 partitions.push(PartitionSequence {
                     partition: partition.clone(),
                     sequence: *sequence,
+                    epoch: 0,
+                    generation: 0,
                 });
             }
         }
@@ -1590,7 +1609,7 @@ impl Lake {
         let read = launches_in_pages(|asked| {
             self.ask(
                 PLUGIN_CATALOGUE,
-                "meridian.v1.PluginCatalogueRequest",
+                "meridian.v1.ReadPluginCatalogueRequest",
                 asked,
             )
         });
@@ -1934,9 +1953,11 @@ impl Lake {
             let data_type = row.data_type();
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
-            if source.instance != instance {
-                return Err(format!(
-                    "{at}.meta.source.instance is not the instance recording it"
+            if source.instance_id != instance {
+                return Err(meridian_bus::refusal_naming(
+                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                    &[format!("{at}.meta.source.instance_id")],
+                    format!("{at}.meta.source.instance_id is not the instance recording it"),
                 ));
             }
             if !(1..=128).contains(&meta.row_key.chars().count()) {
@@ -2341,6 +2362,10 @@ impl Lake {
                 datasets = ?said.datasets,
                 "a write is refused: its answer does not account for every row it sent"
             );
+            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+            // With no hand-off (one group, or nothing handed) the short count
+            // is the scale-out spec's 6.7, "an answer accounts for every row",
+            // not row 24's.
             return Err(crate::write_ahead::unaccounted(counted, keys.len() as u32));
         }
         if counted == 0 && !keys.is_empty() {
@@ -2507,6 +2532,7 @@ impl Lake {
             // Past the hold: OVERLOADED with a retry-after, as every
             // write whose rows are not all accounted for (ruled
             // 2026-11-15), so its plugin sends it again.
+            // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
             if taken < handed_rows {
                 return Err(meridian_bus::refusal_retrying(
                     meridian_pb::v1::RefusalReason::Overloaded as i32,
@@ -3080,6 +3106,9 @@ impl Lake {
                         datasets = ?said.datasets,
                         "a write of the stream is refused: its answer does not account for every row it sent"
                     );
+                    // INTERIM(v32): marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
+                    // A short count with no hand-off is the scale-out spec's
+                    // 6.7, "an answer accounts for every row", not row 24's.
                     return Err(crate::write_ahead::unaccounted(counted, write.sent.kept));
                 }
                 for (dataset, rows) in write.unkept {
@@ -3574,7 +3603,7 @@ impl Lake {
             }
             let source = meta.source.get_or_insert_with(Default::default);
             source.dataset = lake::EXECUTION_COST_DATASET.to_string();
-            source.instance = lake::ANALYTICS_INSTANCE.to_string();
+            source.instance_id = lake::ANALYTICS_INSTANCE.to_string();
             meta.version = 0;
             meta.sequence = 0;
             meta.previous_sequence = 0;
@@ -3595,6 +3624,7 @@ impl Lake {
                 &heads,
                 &[lake::EXECUTION_COST_DATASET.to_string()].into(),
             )),
+            already_recorded: false,
         })
     }
 
@@ -4105,7 +4135,7 @@ impl Lake {
     ///
     /// An ask of a dataset served, not kept, answers a [`Waiting`] where the
     /// read may still hear its want served: the want published by this
-    /// read, or by another within [`SERVED_WAIT`] (ruling 734).
+    /// read, or by another within [`SERVED_WAIT_SECONDS`] (ruling 734).
     fn want(&self, asks: Vec<read::Ask>, reader: &Reader) -> Vec<Waiting> {
         // A want is the writer's act, asked and kept by it (decisions/031):
         // a reader answers what the record holds and asks for nothing.
@@ -4151,7 +4181,7 @@ impl Lake {
                         if again {
                             open.published_at_ns = now;
                         }
-                        recent = now - open.published_at_ns < SERVED_WAIT.as_nanos() as i64;
+                        recent = now - open.published_at_ns < SERVED_WAIT_SECONDS.as_nanos() as i64;
                         (id, again)
                     }
                     None => {
@@ -4265,11 +4295,11 @@ impl Lake {
         }
     }
 
-    /// Wait, at most [`SERVED_WAIT`], for what each want of a dataset
+    /// Wait, at most [`SERVED_WAIT_SECONDS`], for what each want of a dataset
     /// served, not kept, is served, by dataset: until every subject asked is
     /// served or declined.
     fn wait_for_served(&self, waitings: Vec<Waiting>) -> BTreeMap<String, Vec<Observation>> {
-        let until = std::time::Instant::now() + SERVED_WAIT;
+        let until = std::time::Instant::now() + SERVED_WAIT_SECONDS;
         let mut served: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
         for mut waiting in waitings {
             while !waiting.subjects.is_empty() {
@@ -4603,19 +4633,19 @@ impl Lake {
         let sources = request.sources.unwrap_or_default();
         let chosen = [
             sources.default,
-            !sources.named.is_empty(),
+            !sources.named_datasets.is_empty(),
             sources.side_by_side,
         ]
         .iter()
         .filter(|c| **c)
         .count();
         if chosen > 1 {
-            return Err("sources: one of default, named or side_by_side".into());
+            return Err("sources: one of default, named_datasets or side_by_side".into());
         }
-        if sources.named.len() > 16 {
+        if sources.named_datasets.len() > 16 {
             return Err(format!(
-                "sources.named names {}; at most 16",
-                sources.named.len()
+                "sources.named_datasets names {}; at most 16",
+                sources.named_datasets.len()
             ));
         }
         // The cut-off, carried by the cursor so every page reads as one.
@@ -4651,7 +4681,9 @@ impl Lake {
                     until_ns
                 };
                 for dataset in config.readable(&reader, request.data_type) {
-                    if !sources.named.is_empty() && !sources.named.contains(&dataset) {
+                    if !sources.named_datasets.is_empty()
+                        && !sources.named_datasets.contains(&dataset)
+                    {
                         continue;
                     }
                     read::within_a_day(&dataset, config.declaration(&dataset), from_ns, until_ns)?;
@@ -4725,6 +4757,7 @@ impl Lake {
             now_ns: self.clock.now_ns(),
             liveness: alive.as_ref(),
             live: request.as_of_ns == 0 && request.cursor.is_empty(),
+            asks_source: wants,
         };
         // A later page read from the answer its first page made, where it is
         // held, by its rows' places; otherwise the whole read is answered
@@ -4873,6 +4906,7 @@ impl Lake {
                     dataset: n.dataset,
                     field: n.field,
                     reason: n.reason as i32,
+                    askable: false,
                 })
                 .collect(),
             datasets: datasets
@@ -5318,6 +5352,7 @@ impl Lake {
                     dataset: String::new(),
                     field: String::new(),
                     reason: reason as i32,
+                    askable: false,
                 }],
                 datasets: Vec::new(),
                 watermark: Some(watermark(&heads, &BTreeSet::new())),
@@ -5827,7 +5862,7 @@ impl Lake {
             .datasets
             .iter()
             .filter(|(dataset, held)| {
-                held.instance == instance && config.serves(dataset, DataType::Trade)
+                held.instance_id == instance && config.serves(dataset, DataType::Trade)
             })
             .map(|(dataset, _)| dataset.clone())
             .collect();
@@ -6009,6 +6044,8 @@ impl Lake {
                 now_ns: self.clock.now_ns(),
                 liveness: None,
                 live: false,
+                // A source is never asked for an outcome.
+                asks_source: false,
             },
         )?;
         let heads = self.store.heads().map_err(|failed| failed.to_string())?;
@@ -6080,16 +6117,18 @@ impl Lake {
         // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
         // when v32 binds the sender at the broker by the request's subject.
         if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
-            return Err(refusal_with_status(
-                RefusalStatus::PermissionDenied,
-                &["instance".to_string()],
-                "instance: a take sent by another instance's credential is refused; a sidecar \
-                 takes its own instance's shards alone",
+            // The envelope's sender (M5 3.4 step 2), named as config's
+            // same check names it; the request's `instance` is the next.
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+                &["publisher_instance_id".to_string()],
+                "publisher_instance_id: a take sent by another instance's credential is refused; \
+                 a sidecar takes its own instance's shards alone",
             ));
         }
         if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
-            return Err(refusal_with_status(
-                RefusalStatus::PermissionDenied,
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
                 &["instance".to_string()],
                 "instance: a sidecar takes its own instance's shards alone",
             ));
@@ -6434,13 +6473,13 @@ impl Lake {
             // A data plugin learns its own datasets' licences (contract v20,
             // W10.9): the datasets its catalogue declares, beside those it
             // may read.
-            let own = matches!(&reader, Reader::Plugin(instance) if &held.instance == instance);
+            let own = matches!(&reader, Reader::Plugin(instance) if &held.instance_id == instance);
             if config.fields_for(dataset, &reader).is_none() && !own {
                 continue;
             }
             reply.datasets.push(DatasetRef {
                 unconverted_count: unconverted.get(dataset).copied().unwrap_or(0),
-                miss_count: misses.get(&held.instance).copied().unwrap_or(0),
+                miss_count: misses.get(&held.instance_id).copied().unwrap_or(0),
                 // Contract v23 (W10.9): the rows flagged on a closed day, and
                 // those outside the calendar's coverage, counted apart.
                 closed_day_count: flagged.get(dataset).map_or(0, |c| c.0),
@@ -6474,7 +6513,7 @@ impl Lake {
             .values()
             .filter(|e| match &reader {
                 Reader::Core => true,
-                Reader::Plugin(instance) => &e.instance == instance,
+                Reader::Plugin(instance) => &e.instance_id == instance,
             })
             .cloned()
             .collect();
@@ -6525,7 +6564,7 @@ impl Lake {
                 ));
             }
             // Whose it is, the lake's word, never the plugin's.
-            alive.instance = instance.clone();
+            alive.instance_id = instance.clone();
             checked.push(alive);
         }
         let mut kept = 0;
@@ -6559,7 +6598,11 @@ impl Lake {
                 tracing::warn!(topic, %failed, "a dataset's liveness was kept and not published");
             }
         }
-        Ok(meridian_domain::v1::RecordLivenessReply { kept })
+        Ok(meridian_domain::v1::RecordLivenessReply {
+            kept,
+            already_recorded: false,
+            watermark: None,
+        })
     }
 
     /// W10.12, contract v28 (rulings 423 and 619): a `signal` plugin's
@@ -6707,10 +6750,10 @@ impl Lake {
                     state: assessment.state,
                     reasons: assessment.reasons.clone(),
                     // Stamped by the sidecar; the publisher where it is not.
-                    by_instance: if assessment.assessed_by_instance.is_empty() {
+                    by_instance: if assessment.assessed_by_instance_id.is_empty() {
                         instance.clone()
                     } else {
-                        assessment.assessed_by_instance.clone()
+                        assessment.assessed_by_instance_id.clone()
                     },
                     at_ns: now,
                 });
@@ -6722,6 +6765,8 @@ impl Lake {
         self.publish_control();
         Ok(RecordQualityAssessmentsReply {
             recorded: request.assessments.len() as u32,
+            already_recorded: false,
+            watermark: None,
         })
     }
 
@@ -6862,6 +6907,7 @@ impl Lake {
             now_ns: self.clock.now_ns(),
             liveness: None,
             live: false,
+            asks_source: true,
         };
         let mut asks = Vec::new();
         for (i, want) in request.wants.iter().enumerate() {
@@ -6947,7 +6993,10 @@ impl Lake {
                 }
             }
         }
-        Ok(RenewWantsReply {})
+        Ok(RenewWantsReply {
+            results: Vec::new(),
+            watermark: None,
+        })
     }
 
     /// How many declines it holds (stage M).
@@ -7117,7 +7166,8 @@ fn targeted(
 /// two minutes, as before.
 fn lapses_after(open: &OpenWant) -> i64 {
     if open.renewed_at_ns != 0 && open.renewed_at_ns == open.asked_at_ns {
-        open.cadence_ns.max(2 * WANT_LEASE_NS)
+        open.cadence_ns
+            .max(2 * WANT_LEASE_SECONDS.as_nanos() as i64)
     } else {
         open.cadence_ns.max(ASK_AGAIN_NS) * 2
     }
@@ -8805,6 +8855,9 @@ pub fn serve_grouped(
         ),
         |lake, request: RenewWantsRequest, envelope| lake.renew_wants(request, envelope),
     );
+    for operation in NOT_SERVED {
+        bus.serve_not_yet(operation);
+    }
 
     // A reader member's reads that depend on this writer's acts or memory,
     // handed on (contract v30, stage B). A reader serves reads alone, so it

@@ -315,8 +315,8 @@ pub fn pair_followed(
     use compute_date_request::Inputs;
     let mut request = request.clone();
     let pair = match request.inputs.as_mut() {
-        Some(Inputs::Spot(asked)) => &mut asked.pair,
-        Some(Inputs::Tenor(asked)) => &mut asked.pair,
+        Some(Inputs::Spot(asked)) => &mut asked.pair_instrument_ids,
+        Some(Inputs::Tenor(asked)) => &mut asked.pair_instrument_ids,
         _ => return request,
     };
     for member in pair.iter_mut() {
@@ -462,7 +462,7 @@ fn trade_date_at(held: &Held, rule: &SpotDateRule, at_ns: i64) -> Result<Date, S
             format!(
                 "spot.at_ns: the spot-date rule for {} names no cut, so no moment is read as \
                  a trade date; give spot.trade_date",
-                rule.pair.join("/")
+                rule.pair_instrument_ids.join("/")
             )
         })?;
     let (hours, minutes) = cut
@@ -565,7 +565,7 @@ fn each_currency(
         return Ok(None);
     }
     let mut later: Option<Date> = None;
-    for currency in &rule.pair {
+    for currency in &rule.pair_instrument_ids {
         if !counting
             .calendars
             .iter()
@@ -712,7 +712,7 @@ pub fn compute(
             Ok(settle(held, rule, parameters, trade, now_ns))
         }
         Some(Inputs::Spot(asked)) => {
-            pair_field("spot.pair", &asked.pair)?;
+            pair_field("spot.pair_instrument_ids", &asked.pair_instrument_ids)?;
             let given = (!asked.trade_date.is_empty())
                 .then(|| date_field("spot.trade_date", &asked.trade_date))
                 .transpose()?;
@@ -724,12 +724,12 @@ pub fn compute(
                 );
             }
             let subject = CalendarSubject {
-                pair: asked.pair.clone(),
+                pair: asked.pair_instrument_ids.clone(),
                 ..Default::default()
             };
             let pair = |rule: &DateRuleVersion| {
                 matches!(&rule.parameters,
-                    Some(date_rule_version::Parameters::Spot(held)) if same_pair(&held.pair, &asked.pair))
+                    Some(date_rule_version::Parameters::Spot(held)) if same_pair(&held.pair_instrument_ids, &asked.pair_instrument_ids))
             };
             // With a moment, the rule in force on the moment's UTC date reads
             // its cut; the trade date through the cut then chooses again.
@@ -767,7 +767,7 @@ pub fn compute(
             })
         }
         Some(Inputs::Tenor(asked)) => {
-            pair_field("tenor.pair", &asked.pair)?;
+            pair_field("tenor.pair_instrument_ids", &asked.pair_instrument_ids)?;
             let trade = date_field("tenor.trade_date", &asked.trade_date)?;
             let tenor = asked.tenor.as_ref().ok_or("tenor.tenor: names the tenor")?;
             let unit = TenorUnit::try_from(tenor.unit)
@@ -786,12 +786,12 @@ pub fn compute(
                 ));
             }
             let subject = CalendarSubject {
-                pair: asked.pair.clone(),
+                pair: asked.pair_instrument_ids.clone(),
                 ..Default::default()
             };
             let pair = |rule: &DateRuleVersion| {
                 matches!(&rule.parameters,
-                    Some(date_rule_version::Parameters::Spot(held)) if same_pair(&held.pair, &asked.pair))
+                    Some(date_rule_version::Parameters::Spot(held)) if same_pair(&held.pair_instrument_ids, &asked.pair_instrument_ids))
             };
             let Some(rule) = held.rule(DateRuleKind::Spot, Some(trade), pair) else {
                 return Ok(rule_not_held(subject, DateRuleKind::Spot, now_ns));
@@ -1146,7 +1146,7 @@ pub fn held_subjects(
             ),
             Some(date_rule_version::Parameters::Spot(held)) => (
                 CalendarSubject {
-                    pair: held.pair.clone(),
+                    pair: held.pair_instrument_ids.clone(),
                     ..Default::default()
                 },
                 DateRuleKind::Spot,

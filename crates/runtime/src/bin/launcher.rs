@@ -20,12 +20,13 @@ use meridian_domain::v1::{
 };
 use meridian_first_run::cluster::ApiServer;
 use meridian_runtime::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_runtime::launcher::turns::{create_in_turn, remove_in_turn, Removed};
 use meridian_runtime::launcher::{
     archive_account, checked, identity_of, left_of, make_shards_account, manifest,
-    one_pod_as_shard, remove_shards_account_once_ended, runs_shared, several, shards_account_of,
-    shards_objects, shards_template, shared_kept, stop_launched, storage_and_copy, template_for,
-    with_archive, with_limits, with_shards, Kind, Objects, Removal, Shapes, StorageShapes,
-    Workloads, CREATE_PLUGIN, REMOVE_PLUGIN,
+    one_pod_as_shard, remove_shards_account_once_ended, runs_shared, several, shards_objects,
+    shards_template, shared_kept, storage_and_copy, template_for, with_archive, with_limits,
+    with_shards, Kind, Objects, Removal, Shapes, StorageShapes, Workloads, CREATE_PLUGIN,
+    REMOVE_PLUGIN,
 };
 use meridian_runtime::{bus_from_env, required, shutdown, var, Ready};
 use prost::Message;
@@ -105,6 +106,14 @@ impl Workloads for Kube<'_> {
     }
 }
 
+/// A create, made ready for its Deployment in its turn.
+struct Prepared {
+    request: CreatePluginRequest,
+    made: serde_json::Value,
+    storage_copied_from: Option<String>,
+    ran_shared: bool,
+}
+
 struct Launcher {
     api: ApiServer,
     /// The chart's shapes: the plugin's, the live one on a development
@@ -113,8 +122,10 @@ struct Launcher {
     development: bool,
     registry: String,
     /// Held by a launch while it makes an instance's account and its
-    /// Deployment, and by a stopped instance's account's removal while it
-    /// looks and removes: a launch between never loses what it made.
+    /// Deployment, by a remove while it looks and removes, and by a stopped
+    /// instance's account's removal while it looks and removes: a launch
+    /// between never loses what it made, and a remove asked after a create
+    /// sees what it made (`turns`).
     launching: tokio::sync::Mutex<()>,
 }
 
@@ -136,8 +147,21 @@ impl Launcher {
 
     fn create(&self, request: CreatePluginRequest) -> Result<CreatePluginReply, String> {
         checked(&request, &self.registry)?;
-        // On a handler's blocking thread, as every ask of the cluster here.
-        let _launching = self.launching.blocking_lock();
+        let instance = request.instance_id.clone();
+        // In its turn: its Deployment last, and only while its caller still
+        // waits, else the remove the conductor asks once its wait has passed
+        // could find nothing, and this land after it (`turns`).
+        create_in_turn(
+            &self.launching,
+            &instance,
+            || self.prepare(request),
+            |prepared| self.make(prepared),
+        )
+    }
+
+    /// All a create makes before its Deployment, and the Deployment's
+    /// manifest.
+    fn prepare(&self, request: CreatePluginRequest) -> Result<Prepared, String> {
         // Any workload for the instance, the chart's own included: two would
         // share a name, a hostname and a credential.
         if let Some(there) = self.existing(&request.instance_id, "")?.first() {
@@ -220,6 +244,22 @@ impl Launcher {
                 "its own storage copied into its shared storage's shard-0/ before its pods start"
             );
         }
+        Ok(Prepared {
+            request,
+            made,
+            storage_copied_from,
+            ran_shared,
+        })
+    }
+
+    /// A create's Deployment, made.
+    fn make(&self, prepared: Prepared) -> Result<CreatePluginReply, String> {
+        let Prepared {
+            request,
+            made,
+            storage_copied_from,
+            ran_shared,
+        } = prepared;
         let workload = tokio::runtime::Handle::current()
             .block_on(self.api.create_deployment(&made))
             .map_err(|failed| failed.0)?;
@@ -303,7 +343,7 @@ impl Launcher {
             let mut entitled: Vec<&str> = event
                 .entitlements
                 .iter()
-                .filter(|e| e.allowed && e.instance == instance)
+                .filter(|e| e.allowed && e.instance_id == instance)
                 .filter(|e| event.datasets.iter().any(|d| d.dataset == e.dataset))
                 .map(|e| e.dataset.as_str())
                 .collect();
@@ -331,16 +371,16 @@ impl Launcher {
 
     fn remove(self: &Arc<Self>, request: RemovePluginRequest) -> Result<RemovePluginReply, String> {
         let handle = tokio::runtime::Handle::current();
-        // An instance of several pods has its own account (item 31).
-        let account = match shards_account_of(self.shapes.shards.as_deref(), &request.instance_id) {
-            Some(account) => handle
-                .block_on(Kube(&self.api).get(Kind::ServiceAccount, &account))?
-                .map(|_| account),
-            None => None,
-        };
-        // Gone at once, so a launch straight after -- a restart with an
-        // archive, a move to another version -- finds none (review c5b2 H1).
-        let gone = handle.block_on(stop_launched(&Kube(&self.api), &request.instance_id))?;
+        // In its turn: an instance of several pods has its own account
+        // (item 31), and its Deployments are gone at once, so a launch
+        // straight after -- a restart with an archive, a move to another
+        // version -- finds none (review c5b2 H1).
+        let Removed { account, gone } = handle.block_on(remove_in_turn(
+            &Kube(&self.api),
+            &self.launching,
+            self.shapes.shards.as_deref(),
+            &request.instance_id,
+        ))?;
         for workload in &gone {
             tracing::info!(instance = request.instance_id, workload, "a plugin removed");
         }

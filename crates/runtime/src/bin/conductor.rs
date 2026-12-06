@@ -49,7 +49,7 @@ fn main() {
 
 /// W7.2, the wizard's first question. In the config domain, which is where
 /// everything the dashboard asks the conductor lives.
-const ENROLMENT_STATE: &str = "platform.config.query.enrolment";
+const ENROLMENT_STATE: &str = "platform.config.query.read-enrolment-state";
 const ENROL_WITH_CODE: &str = "platform.config.command.enrol-with-code";
 
 /// Where the chart mounts the settings key's Secret.
@@ -237,7 +237,7 @@ fn run() -> Result<(), String> {
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "conductor-1".into());
     // The book beside it, whose read of the accounts as itself is answered
-    // in full, to place a new account (ReadAccountsForPlacement, step 3d).
+    // in full, to place a new account (ListAccounts, step 3d).
     if let Some(book) = meridian_config::service::book_beside(&instance_id) {
         meridian_config::service::reads_for_book(&book);
     }
@@ -603,9 +603,9 @@ fn serve_enrolment_state(bus: &Arc<meridian_bus::Bus>, state: Arc<Mutex<Enrolmen
     use prost::Message;
 
     bus.serve(ENROLMENT_STATE, move |envelope| {
-        if envelope.payload_type != "meridian.v1.EnrolmentStateRequest" {
+        if envelope.payload_type != "meridian.v1.ReadEnrolmentStateRequest" {
             return Err(format!(
-                "{ENROLMENT_STATE} expects meridian.v1.EnrolmentStateRequest, and this is {}",
+                "{ENROLMENT_STATE} expects meridian.v1.ReadEnrolmentStateRequest, and this is {}",
                 envelope.payload_type
             ));
         }

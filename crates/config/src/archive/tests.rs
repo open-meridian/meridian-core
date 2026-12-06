@@ -3,7 +3,7 @@
 //! read-moves.yaml, set-plugin-settings.yaml's v16 cases).
 
 use meridian_domain::v1::{
-    PluginArchive, PluginSettingValue, ReadMovesRequest, SetHoldRequest, SetPluginSettingsRequest,
+    ListMovesRequest, PluginArchive, PluginSettingValue, SetHoldRequest, SetPluginSettingsRequest,
 };
 use meridian_pb::v1::{
     MoveOutcome, RawRecordKind, RecordMoveRequest, RefusalReason, SettingDeclaration, SettingType,
@@ -328,7 +328,7 @@ fn a_move_is_recorded_once_and_the_archive_holds_its_unit() {
     let page = read_moves(
         &store,
         &snapshot,
-        &ReadMovesRequest {
+        &ListMovesRequest {
             plugin_instance_id: INSTANCE.into(),
             cursor: String::new(),
         },
@@ -475,7 +475,7 @@ fn the_moves_page_newest_first() {
         read_moves(
             &store,
             &snapshot,
-            &ReadMovesRequest {
+            &ListMovesRequest {
                 plugin_instance_id: INSTANCE.into(),
                 cursor: cursor.into(),
             },
@@ -499,7 +499,7 @@ fn the_moves_page_newest_first() {
     assert!(read_moves(
         &store,
         &snapshot,
-        &ReadMovesRequest {
+        &ListMovesRequest {
             plugin_instance_id: INSTANCE.into(),
             cursor: "nonsense".into(),
         },

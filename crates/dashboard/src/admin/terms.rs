@@ -376,7 +376,7 @@ fn bond_lines(bond: &meridian_domain::v1::Bond, names: &BTreeMap<String, String>
         },
         Line {
             label: "Stripped from",
-            value: record_link(&bond.stripped_from),
+            value: record_link(&bond.stripped_from_instrument_id),
         },
     ];
     if let Some(muni) = &bond.municipal {

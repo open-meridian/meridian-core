@@ -142,6 +142,18 @@ fn served_past_the_first(topic: &str) -> bool {
         || meridian_changes::shard_fence::is_raise_topic(topic)
 }
 
+/// The requests the bus's tables route by an owner that no store's closure
+/// decides yet: listed, not derived, until the store gives the closure.
+// INTERIM(v32): the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
+const KEPT_STATE_NO_CLOSURE: [&str; 4] = [
+    "DeleteKeptState",
+    "ListKeptState",
+    "ReadKeptState",
+    "WriteKeptState",
+];
+// INTERIM(v32): RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
+const CONTROL_NO_CLOSURE: [&str; 1] = ["RecordRestoreResumed"];
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
 /// decides its owner by -- the book's `account_of_write`, read before its
@@ -237,7 +249,8 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
                 "one-item:account_id" => command && account.as_deref() == Some("ACC-1"),
                 "account:~control" => {
                     let moves = topic == meridian_bor::partition_moves::MOVE_PARTITION;
-                    command && moves && account.is_none()
+                    let listed = CONTROL_NO_CLOSURE.contains(&request.name);
+                    command && (moves || listed) && account.is_none()
                 }
                 "none" => account.is_none(),
                 _ => false,
@@ -264,6 +277,10 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
                 // the closure, and served by group 0 alone.
                 "partition:control" => !write && !past_the_first,
                 "none" => !write && past_the_first,
+                // No lake closure owns by the sender instance: listed.
+                "one-item:sender-instance" => {
+                    KEPT_STATE_NO_CLOSURE.contains(&request.name) && !write && !past_the_first
+                }
                 _ => false,
             }
         } else {
@@ -274,6 +291,8 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         // member serving its reads for a routed read, any member otherwise.
         let form = match (key, topic.contains(".query.")) {
             ("none", _) => "any",
+            // Kept state is answered by its owner group's writer, its reads too.
+            ("one-item:sender-instance", _) => "g<n>",
             (_, true) => "r<n>",
             (_, false) => "g<n>",
         };
@@ -289,7 +308,7 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         Vec::new(),
         "routing keys the stores' closures do not give"
     );
-    assert_eq!(routed, 62, "the requests routed by their owner");
+    assert_eq!(routed, 72, "the requests routed by their owner");
 
     // Pass 1's lines (G8): the table routes these by their rows, and the
     // lake's closure does not.
@@ -363,11 +382,11 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
     ),
     (
         "meridian.v1.DatasetLiveness",
-        "instance",
+        "instance_id",
         Held::SenderTaken,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "// Whose it is, the lake's word, never the plugin's. alive.instance = instance.clone();",
+        "// Whose it is, the lake's word, never the plugin's. alive.instance_id = instance.clone();",
     ),
     (
         "meridian.v1.LatencySnapshot",
@@ -413,7 +432,7 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
          self.miss(&event.publisher_instance_id, now);",
     ),
     (
-        "meridian.v1.PriceBatchReply",
+        "meridian.v1.AnswerPriceBatchRequest",
         "pricing_instance_id",
         Held::Unchecked,
         ANALYTICS,
@@ -423,12 +442,12 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
     ),
     (
         "meridian.v1.QualityAssessment",
-        "assessed_by_instance",
+        "assessed_by_instance_id",
         Held::Unchecked,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "by_instance: if assessment.assessed_by_instance.is_empty() { instance.clone() } else { \
-         assessment.assessed_by_instance.clone() },",
+        "by_instance: if assessment.assessed_by_instance_id.is_empty() { instance.clone() } else { \
+         assessment.assessed_by_instance_id.clone() },",
     ),
     (
         "meridian.v1.QueryLakeRequest",
@@ -448,11 +467,11 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
     ),
     (
         "meridian.v1.Source",
-        "instance",
+        "instance_id",
         Held::Compared,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "if source.instance != instance {",
+        "if source.instance_id != instance {",
     ),
     (
         "meridian.v1.VenueCatalogueEvent",
@@ -496,7 +515,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
     // its sender. The store takes the sender itself for these, never reading
     // the field:
     let sender_taken = [
-        ("meridian.v1.DatasetLiveness", "instance"),
+        ("meridian.v1.DatasetLiveness", "instance_id"),
         ("meridian.v1.LatencySnapshot", "instance_id"),
         ("meridian.v1.MapVenueAccountRequest", "ems_instance_id"),
         ("meridian.v1.VenueCatalogueEvent", "publisher_instance_id"),
@@ -506,8 +525,8 @@ fn each_stamped_instance_field_is_held_by_its_store() {
     // INTERIM(v32): CreatePlacementRequest.ems_instance_id, security gap to v32.3
     // INTERIM(v32): MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
     // INTERIM(v32): MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-    // INTERIM(v32): PriceBatchReply.pricing_instance_id, security gap to v32.3
-    // INTERIM(v32): QualityAssessment.assessed_by_instance, security gap to v32.3
+    // INTERIM(v32): AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
+    // INTERIM(v32): QualityAssessment.assessed_by_instance_id, security gap to v32.3
     // INTERIM(v32): ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
     let unchecked = [
         ("meridian.v1.CreatePlacementRequest", "ems_instance_id"),
@@ -519,8 +538,8 @@ fn each_stamped_instance_field_is_held_by_its_store() {
             "meridian.v1.MissingVenueDetectedEvent",
             "publisher_instance_id",
         ),
-        ("meridian.v1.PriceBatchReply", "pricing_instance_id"),
-        ("meridian.v1.QualityAssessment", "assessed_by_instance"),
+        ("meridian.v1.AnswerPriceBatchRequest", "pricing_instance_id"),
+        ("meridian.v1.QualityAssessment", "assessed_by_instance_id"),
         (
             "meridian.v1.ReportEventGroupRequest",
             "publisher_instance_id",
@@ -557,7 +576,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
                 "plugin_instance_id"
             ),
             ("meridian.v1.QueryLakeRequest", "instance_id"),
-            ("meridian.v1.Source", "instance"),
+            ("meridian.v1.Source", "instance_id"),
         ],
         "the stores' compares of a stamped field"
     );
@@ -570,5 +589,20 @@ fn each_stamped_instance_field_is_held_by_its_store() {
             .iter()
             .any(|row| row.message == "meridian.v1.TakeShardRequest"),
         "a take of a shard is the sidecar's own request"
+    );
+}
+
+/// The dashboard binary serves the stubs of contract 31's operations whose
+/// build is v32's (F-P6). The dashboard's own test calls
+/// `not_served::serve` itself, so this holds the binary to the call, as
+/// the tests above hold the book's and the lake's to their closures: a
+/// line of code, not a comment.
+#[test]
+fn the_dashboard_binary_serves_its_operations_not_served_yet() {
+    let dashboard = include_str!("bin/dashboard.rs");
+    let call = squeezed("meridian_dashboard::not_served::serve(&app.bus);");
+    assert!(
+        dashboard.lines().any(|line| squeezed(line) == call),
+        "the dashboard binary serves meridian_dashboard::not_served's stubs"
     );
 }

@@ -89,7 +89,7 @@ fn split_listing() -> ListDatasetsReply {
     ListDatasetsReply {
         datasets: vec![DatasetRef {
             dataset: "feed-1:daily".into(),
-            instance: "feed-1".into(),
+            instance_id: "feed-1".into(),
             vendor: "Feed Co".into(),
             ..Default::default()
         }],
@@ -105,7 +105,7 @@ fn split_listing() -> ListDatasetsReply {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: "feed-1:daily".into(),
-            instance: crate::tickets::tests::OPS.into(),
+            instance_id: crate::tickets::tests::OPS.into(),
             allowed: true,
             ..Default::default()
         }],

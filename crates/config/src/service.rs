@@ -67,18 +67,19 @@ use std::sync::{Arc, Mutex};
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::setting_table;
 use meridian_domain::v1::{
-    AccessRecordsRequest, AccountRecord, AccountState, Accounts, AccountsRequest, ClaimCodePurpose,
-    CloseAccountRequest, DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
+    AccountRecord, AccountState, Accounts, ClaimCodePurpose, CloseAccountRequest,
+    DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
     DefineUserGroupRequest, DiagnosticBundle, DiagnosticBundleReceipt, ExternalAccountLink,
-    GrantPermissionRequest, LinkExternalAccountRequest, Permission, PluginConfiguration,
-    PluginConfigurationChangedEvent, PluginConfigurationRequest, PluginReport, PluginSettingValue,
-    PluginSettingsRecord, RedeemClaimCodeReply, RedeemClaimCodeRequest, SetPluginSettingsRequest,
-    SignInRecord, UserGroup, WithdrawPermissionReply, WithdrawPermissionRequest,
+    GrantPermissionRequest, LinkExternalAccountRequest, ListAccountsRequest, Permission,
+    PluginConfiguration, PluginConfigurationChangedEvent, PluginReport, PluginSettingValue,
+    PluginSettingsRecord, ReadAccessRecordsRequest, ReadPluginConfigurationRequest,
+    RedeemClaimCodeReply, RedeemClaimCodeRequest, RevokePermissionReply, RevokePermissionRequest,
+    SetPluginSettingsRequest, SignInRecord, UserGroup,
 };
 use meridian_domain::v1::{
     ExternalAccountsEvent, PluginLaunchState, ResolveInstrumentReply, ResolveInstrumentRequest,
 };
-use meridian_pb::v1::{PluginAccessRequest, SettingColumnType, SettingDeclaration};
+use meridian_pb::v1::{ReadPluginAccessRequest, SettingColumnType, SettingDeclaration};
 use prost::Message;
 
 use crate::ids;
@@ -91,17 +92,30 @@ use crate::store::{
 use crate::DEPLOYMENT_ADMIN;
 
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
-pub const ACCESS_RECORDS: &str = "platform.config.query.access-records";
+pub const ACCESS_RECORDS: &str = "platform.config.query.read-access-records";
 pub const REDEEM_CLAIM_CODE: &str = "platform.config.command.redeem-claim-code";
 pub const DEFINE_ACCOUNT: &str = "platform.config.command.define-account";
 pub const CLOSE_ACCOUNT: &str = "platform.config.command.close-account";
 /// W3.28 (contract v24): the usage statistics' setting, and the reports sent.
-pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-usage";
+pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-instrument-usage";
 /// W6.35 (contract v26): the deployment's time zone, set and read.
 pub const SET_DEPLOYMENT_TIME_ZONE: &str = "platform.config.command.set-deployment-time-zone";
 pub const READ_DEPLOYMENT_TIME_ZONE: &str = "platform.config.query.read-deployment-time-zone";
 // Contract v27 (W6.36; ruling 483): the deployment's FX pivot currencies.
 pub const SET_FX_PIVOT_CURRENCIES: &str = "platform.config.command.set-fx-pivot-currencies";
+/// Contract 31's configuration operations whose build is v32's (F-P6): the
+/// owner map's read, the restore operations, the egress approvals and the
+/// access changes' list, each answered `UNIMPLEMENTED` by a handler of its
+/// own until then.
+pub const NOT_SERVED: [&str; 7] = [
+    "ReadOwnerMap",
+    "ListRestores",
+    "ReadRestore",
+    "ResumeAfterRestore",
+    "SetEgressApproval",
+    "ListEgressApprovals",
+    "ListAccessChanges",
+];
 pub const READ_FX_PIVOT_CURRENCIES: &str = "platform.config.query.read-fx-pivot-currencies";
 /// Contract v28 (W6.37; rulings 561 and 589): the series request rule.
 pub const SET_SERIES_REQUEST_RULE: &str = "platform.config.command.set-series-request-rule";
@@ -187,24 +201,24 @@ pub fn licensed_schemes_held(
     }
     Ok(held)
 }
-pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-usage-reports";
+pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-instrument-usage-reports";
 pub const LINK_EXTERNAL_ACCOUNT: &str = "platform.config.command.link-external-account";
-pub const ACCOUNTS: &str = "platform.config.query.accounts";
+pub const ACCOUNTS: &str = "platform.config.query.list-accounts";
 pub const SET_LINKABLE_ACCOUNTS: &str = "platform.config.command.set-linkable-accounts";
 pub const DEFINE_USER_GROUP: &str = "platform.config.command.define-user-group";
 pub const DEFINE_ACCOUNT_GROUP: &str = "platform.config.command.define-account-group";
 pub const DEFINE_ACCESS_GROUP: &str = "platform.config.command.define-access-group";
 pub const GRANT_PERMISSION: &str = "platform.config.command.grant-permission";
-pub const WITHDRAW_PERMISSION: &str = "platform.config.command.withdraw-permission";
+pub const WITHDRAW_PERMISSION: &str = "platform.config.command.revoke-permission";
 pub const SEND_DIAGNOSTIC_BUNDLE: &str = "platform.config.command.send-diagnostic-bundle";
 pub const SET_PLUGIN_SETTINGS: &str = "platform.config.command.set-plugin-settings";
-pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.plugin-configuration";
+pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.read-plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
-pub const PLUGIN_ACCESS: &str = "platform.config.query.plugin-access";
-pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-report";
+pub const PLUGIN_ACCESS: &str = "platform.config.query.read-plugin-access";
+pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-reported";
 /// W2.8: the external accounts each custody connection reaches, which a
 /// table's external account cell is checked against (W6.11).
-pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts";
+pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts-reported";
 /// W3.6: a record by its ID, which a table's instrument cell is checked
 /// against (W6.11).
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
@@ -415,6 +429,7 @@ fn told(snapshot: &Snapshot, plugin_instance_id: &str) -> PluginConfiguration {
             .launches
             .iter()
             .any(|launch| launch.instance_id == plugin_instance_id),
+        scope_statement: Vec::new(),
     }
 }
 
@@ -1096,8 +1111,16 @@ impl Context {
     /// Announce each plugin whose configuration a change moved. Carries no
     /// setting, so every sidecar may hear it.
     fn announce(&self, before: &Snapshot) -> Result<(), String> {
+        self.announce_also(before, BTreeSet::new())
+    }
+
+    /// As [`Context::announce`], telling `also` too: the plugins the store
+    /// says its write moved, whatever the two snapshots show.
+    fn announce_also(&self, before: &Snapshot, also: BTreeSet<String>) -> Result<(), String> {
         let after = self.snapshot()?;
-        for plugin in changed_plugins(before, &after) {
+        let mut plugins: BTreeSet<String> = changed_plugins(before, &after).into_iter().collect();
+        plugins.extend(also);
+        for plugin in plugins {
             let event = PluginConfigurationChangedEvent {
                 plugin_instance_id: plugin,
                 changed_at_ns: self.clock.now_ns(),
@@ -1257,7 +1280,7 @@ pub const BOOK: &str = "bor-1";
 static BOOK_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Name the book's instance, every member of it: the one publisher whose
-/// unscoped read of the accounts is answered in full (ReadAccountsForPlacement).
+/// unscoped read of the accounts is answered in full (ListAccounts).
 /// Set once, by the conductor's process at start; [`BOOK`] otherwise.
 pub fn reads_for_book(instance: &str) {
     let _ = BOOK_INSTANCE.set(instance.to_string());
@@ -1296,8 +1319,8 @@ fn book_reading(envelope: &Envelope) -> bool {
 pub(crate) fn asking_plugin(envelope: &Envelope) -> Result<String, String> {
     let plugin = publisher(envelope);
     if !meridian_bus::inbox::asked_as(&plugin) {
-        return Err(meridian_bus::refusal_with_status(
-            meridian_bus::RefusalStatus::PermissionDenied,
+        return Err(meridian_bus::refusal_naming(
+            meridian_pb::v1::RefusalReason::SenderMismatch as i32,
             &["publisher_instance_id".to_string()],
             "publisher_instance_id: a sidecar asks for its own plugin's configuration alone, \
              with its own credential",
@@ -1502,14 +1525,18 @@ pub fn serve_with(
         }
     });
 
+    for operation in NOT_SERVED {
+        bus.serve_not_yet(operation);
+    }
+
     answer(
         &context,
         ACCESS_RECORDS,
         (
-            "meridian.v1.AccessRecordsRequest",
+            "meridian.v1.ReadAccessRecordsRequest",
             "meridian.v1.AccessRecords",
         ),
-        |cx, _: AccessRecordsRequest, _| {
+        |cx, _: ReadAccessRecordsRequest, _| {
             let snapshot = cx.snapshot()?;
             Ok(access_records_from(&snapshot, cx.clock.now_ns()))
         },
@@ -1616,8 +1643,8 @@ pub fn serve_with(
     answer(
         &context,
         crate::archive::READ_MOVES,
-        ("meridian.v1.ReadMovesRequest", "meridian.v1.ReadMovesReply"),
-        |cx, request: meridian_domain::v1::ReadMovesRequest, _| {
+        ("meridian.v1.ListMovesRequest", "meridian.v1.ListMovesReply"),
+        |cx, request: meridian_domain::v1::ListMovesRequest, _| {
             crate::archive::read_moves(cx.store.as_ref(), &*cx.snapshot()?, &request)
         },
     );
@@ -1936,10 +1963,10 @@ pub fn serve_with(
         &context,
         SET_REPORTS_USAGE,
         (
-            "meridian.v1.SetReportsUsageRequest",
+            "meridian.v1.SetReportsInstrumentUsageRequest",
             "meridian.v1.ReportsUsageSetting",
         ),
-        |cx, request: meridian_domain::v1::SetReportsUsageRequest, envelope| {
+        |cx, request: meridian_domain::v1::SetReportsInstrumentUsageRequest, envelope| {
             let by = subject(envelope);
             if by.is_empty() {
                 return Err(
@@ -2520,11 +2547,11 @@ pub fn serve_with(
         &context,
         LIST_USAGE_REPORTS,
         (
-            "meridian.v1.ListUsageReportsRequest",
-            "meridian.v1.ListUsageReportsReply",
+            "meridian.v1.ListInstrumentUsageReportsRequest",
+            "meridian.v1.ListInstrumentUsageReportsReply",
         ),
-        |cx, _request: meridian_domain::v1::ListUsageReportsRequest, _| {
-            Ok(meridian_domain::v1::ListUsageReportsReply {
+        |cx, _request: meridian_domain::v1::ListInstrumentUsageReportsRequest, _| {
+            Ok(meridian_domain::v1::ListInstrumentUsageReportsReply {
                 reports: cx.store.usage_reports(52).map_err(|f| f.to_string())?,
                 // The setting in force, so the page says whether the report
                 // is on (W3.28, contract v24), and the schemes declared
@@ -2553,8 +2580,8 @@ pub fn serve_with(
                 )
             })?;
             if publisher(envelope) != request.plugin_instance_id {
-                return Err(meridian_bus::refusal_with_status(
-                    meridian_bus::RefusalStatus::PermissionDenied,
+                return Err(meridian_bus::refusal_naming(
+                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
                     &["plugin_instance_id".to_string()],
                     format!(
                         "a plugin links only its own external accounts, and this names {}",
@@ -2650,10 +2677,10 @@ pub fn serve_with(
     answer(
         &context,
         ACCOUNTS,
-        ("meridian.v1.AccountsRequest", "meridian.v1.Accounts"),
-        |cx, _: AccountsRequest, envelope| {
+        ("meridian.v1.ListAccountsRequest", "meridian.v1.Accounts"),
+        |cx, _: ListAccountsRequest, envelope| {
             // The book reading as itself, to place a new account by its
-            // owner label (step 3d; matrix row ReadAccountsForPlacement,
+            // owner label (step 3d; matrix row ListAccounts,
             // W6.39, ruled 2026-11-13): every account's record, as held. Told
             // by the bus identity it arrived on -- the publisher the bus
             // stamps, which a plugin never sets, its sidecar stamping its own
@@ -2855,10 +2882,10 @@ pub fn serve_with(
         &context,
         WITHDRAW_PERMISSION,
         (
-            "meridian.v1.WithdrawPermissionRequest",
-            "meridian.v1.WithdrawPermissionReply",
+            "meridian.v1.RevokePermissionRequest",
+            "meridian.v1.RevokePermissionReply",
         ),
-        |cx, request: WithdrawPermissionRequest, envelope| {
+        |cx, request: RevokePermissionRequest, envelope| {
             // Contract v28 (W6.7, ruling 549): why, required, on the
             // withdrawal's own record (decisions/031).
             let note = request.note.trim();
@@ -2896,16 +2923,16 @@ pub fn serve_with(
                         "permission withdrawn"
                     );
                     cx.announce(&before)?;
-                    WithdrawPermissionReply {
+                    RevokePermissionReply {
                         withdrawn: true,
                         refusal_reason: String::new(),
                     }
                 }
-                Withdrawal::Unknown => WithdrawPermissionReply {
+                Withdrawal::Unknown => RevokePermissionReply {
                     withdrawn: false,
                     refusal_reason: format!("there is no permission {}", request.permission_id),
                 },
-                Withdrawal::LastAdmin => WithdrawPermissionReply {
+                Withdrawal::LastAdmin => RevokePermissionReply {
                     withdrawn: false,
                     refusal_reason: "the last permission to deployment admin".into(),
                 },
@@ -3012,10 +3039,10 @@ pub fn serve_with(
         &context,
         PLUGIN_CONFIGURATION,
         (
-            "meridian.v1.PluginConfigurationRequest",
+            "meridian.v1.ReadPluginConfigurationRequest",
             "meridian.v1.PluginConfiguration",
         ),
-        |cx, _: PluginConfigurationRequest, envelope| {
+        |cx, _: ReadPluginConfigurationRequest, envelope| {
             let plugin = asking_plugin(envelope)?;
             Ok(configuration(&*cx.snapshot()?, &plugin, &cx.key))
         },
@@ -3039,18 +3066,26 @@ pub fn serve_with(
                 note: request.note.clone(),
                 ..author(envelope)
             };
-            let link = crate::connectivity::availability(&before, &request, &author)?;
-            let link = cx
+            // Made of the link as the store holds it where it writes it, so a
+            // change made meanwhile is never written over (review-f6-writes).
+            let (was, link) = cx
                 .store
-                .set_connectivity_link(&link, &author, cx.clock.now_ns())
-                .map_err(|f| f.to_string())?;
+                .change_connectivity_link(
+                    request.connectivity_instance_id.trim(),
+                    &|standing| {
+                        crate::connectivity::availability(&before, standing, &request, &author)
+                    },
+                    &author,
+                    cx.clock.now_ns(),
+                )
+                .map_err(|f| f.to_string())??;
             tracing::info!(
                 connectivity = link.connectivity_instance_id,
                 available = link.available,
                 by = author.by,
                 "connectivity availability set"
             );
-            cx.announce(&before)?;
+            cx.announce_also(&before, crate::connectivity::moved_by(&was, &link))?;
             Ok(link)
         },
     );
@@ -3068,11 +3103,15 @@ pub fn serve_with(
                 note: request.note.clone(),
                 ..author(envelope)
             };
-            let link = crate::connectivity::linked(&before, &request, &author)?;
-            let link = cx
+            let (was, link) = cx
                 .store
-                .set_connectivity_link(&link, &author, cx.clock.now_ns())
-                .map_err(|f| f.to_string())?;
+                .change_connectivity_link(
+                    request.connectivity_instance_id.trim(),
+                    &|standing| crate::connectivity::linked(&before, standing, &request, &author),
+                    &author,
+                    cx.clock.now_ns(),
+                )
+                .map_err(|f| f.to_string())??;
             tracing::info!(
                 connectivity = link.connectivity_instance_id,
                 ems = link.ems_instance_id,
@@ -3080,7 +3119,7 @@ pub fn serve_with(
                 by = author.by,
                 "connectivity link set"
             );
-            cx.announce(&before)?;
+            cx.announce_also(&before, crate::connectivity::moved_by(&was, &link))?;
             Ok(link)
         },
     );
@@ -3146,10 +3185,10 @@ pub fn serve_with(
         &context,
         PLUGIN_ACCESS,
         (
-            "meridian.v1.PluginAccessRequest",
-            "meridian.v1.PluginAccessReply",
+            "meridian.v1.ReadPluginAccessRequest",
+            "meridian.v1.ReadPluginAccessReply",
         ),
-        |cx, _: PluginAccessRequest, envelope| {
+        |cx, _: ReadPluginAccessRequest, envelope| {
             let plugin = publisher(envelope);
             Ok(meridian_access::plugin_access_table(
                 &cx.snapshot()?.records,

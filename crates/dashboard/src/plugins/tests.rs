@@ -152,6 +152,13 @@ async fn harness_full(
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    // The conductor's answer to a plugin's configuration.
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
+        Ok((
+            "meridian.v1.PluginConfiguration".into(),
+            prost::Message::encode_to_vec(&meridian_domain::v1::PluginConfiguration::default()),
+        ))
+    });
     let contract = Contract::parse("topic\tkind\tpublisher\tsubscriber\n", "name\tkind\n").unwrap();
     let sidecar = Arc::new(Sidecar::under(
         &contract,
@@ -161,7 +168,7 @@ async fn harness_full(
     ));
     let reply = sidecar
         .register(tonic::Request::new(RegisterRequest {
-            schema_version: "v5".into(),
+            schema_version: "v31".into(),
             interface: Some(InterfaceDeclaration {
                 loopback_port: plugin_port.into(),
                 title: "Holdings".into(),
@@ -2647,6 +2654,41 @@ fn the_assertion_names_the_delegation_a_person_came_through() {
     let browser = opening().claims(&who(None), INSTANCE, 1);
     assert_eq!(browser.delegation_id, "");
     assert_eq!(browser.client_name, "");
+    // Contract 31, row 74: a person's claims say so, through a client or not.
+    for claims in [&through, &browser] {
+        assert_eq!(
+            claims.subject_kind,
+            meridian_pb::v1::SubjectKind::Person as i32
+        );
+    }
+}
+
+/// Contract 31, row 74 (review-p31b-2 F6): the claims name a person as one
+/// by the subject alone; a service account's `SA-` subject, before any
+/// caller says its kind (W4.15), is named a service account's, never a
+/// person's.
+#[test]
+fn the_claims_for_a_service_accounts_subject_are_never_a_persons() {
+    let opening = Opening {
+        connectivity_instance_ids: Default::default(),
+        demo_connectivity_instance_ids: Default::default(),
+        access: meridian_access::Levels::default(),
+        roles: vec![],
+        deployment_admin: false,
+        level: AccessLevel::Write,
+    };
+    let who = Who {
+        subject: "SA-7".into(),
+        display_name: "Nightly rebalance".into(),
+        directory_groups: Vec::new(),
+        covers: None,
+        delegation: None,
+    };
+    let claims = opening.claims(&who, INSTANCE, 1);
+    assert_eq!(
+        claims.subject_kind,
+        meridian_pb::v1::SubjectKind::ServiceAccount as i32
+    );
 }
 
 /// W6.9 (contract v15): the claims carry the person's level on each role
@@ -2999,7 +3041,7 @@ fn serving_registries(h: &Harness) -> Asked {
         listing: "open-meridian/snaptrade".into(),
         version: v.into(),
         registry: "community".into(),
-        schema_version: "v25".into(),
+        schema_version: "v31".into(),
         metadata: Some(meridian_domain::v1::PluginMetadata {
             name: "snaptrade".into(),
             version: v.into(),
@@ -3209,7 +3251,7 @@ async fn a_deployment_admin_browses_installs_and_keeps_from_the_plugins_page() {
         sheet.body
     );
     assert!(
-        sheet.body.contains("v25 · served here")
+        sheet.body.contains("v31 · served here")
             && sheet.body.contains("<dt>Usage report</dt><dd>on")
     );
     let token = form_token(&sheet.body);

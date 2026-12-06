@@ -280,12 +280,12 @@ const ACCESS_CHANGES: [&str; 10] = [
     "define-account-group",
     "define-access-group",
     "grant-permission",
-    "withdraw-permission",
+    "revoke-permission",
     "DefineUserGroupRequest",
     "DefineAccountGroupRequest",
     "DefineAccessGroupRequest",
     "GrantPermissionRequest",
-    "WithdrawPermissionRequest",
+    "RevokePermissionRequest",
 ];
 
 #[test]

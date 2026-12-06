@@ -472,7 +472,7 @@ pub fn chain(
                 break;
             }
             let named = Some(v1::SourceChoice {
-                named: vec![dataset],
+                named_datasets: vec![dataset],
                 include_quarantined: true,
                 ..Default::default()
             });
@@ -1259,7 +1259,7 @@ mod tests {
                     ListDatasetsReply {
                         datasets: vec![DatasetRef {
                             dataset: DATASET.into(),
-                            instance: "tradier-1".into(),
+                            instance_id: "tradier-1".into(),
                             declaration: Some(declared.clone()),
                             ..Default::default()
                         }],

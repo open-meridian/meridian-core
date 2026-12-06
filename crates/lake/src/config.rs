@@ -44,7 +44,7 @@ impl DataConfig {
             entitlements: event
                 .entitlements
                 .iter()
-                .map(|e| ((e.dataset.clone(), e.instance.clone()), e.clone()))
+                .map(|e| ((e.dataset.clone(), e.instance_id.clone()), e.clone()))
                 .collect(),
             changed_at_ns: event.changed_at_ns,
         }
@@ -114,7 +114,7 @@ impl DataConfig {
         self.entitlements
             .values()
             .filter(|e| e.dataset == dataset && e.allowed)
-            .map(|e| e.instance.clone())
+            .map(|e| e.instance_id.clone())
             .collect()
     }
 
@@ -122,7 +122,7 @@ impl DataConfig {
     pub fn declared_by(&self, dataset: &str, instance: &str) -> bool {
         self.datasets
             .get(dataset)
-            .is_some_and(|d| d.instance == instance)
+            .is_some_and(|d| d.instance_id == instance)
             && lake::instance_of(dataset) == Some(instance)
     }
 }
@@ -135,7 +135,7 @@ mod tests {
         DataConfig::from_event(&EntitlementsChangedEvent {
             datasets: vec![DatasetRef {
                 dataset: "coinbase-1:daily".into(),
-                instance: "coinbase-1".into(),
+                instance_id: "coinbase-1".into(),
                 vendor: "Coinbase".into(),
                 declaration: Some(DatasetDeclaration {
                     key: "daily".into(),
@@ -155,14 +155,14 @@ mod tests {
             entitlements: vec![
                 DatasetEntitlement {
                     dataset: "coinbase-1:daily".into(),
-                    instance: "reporting-1".into(),
+                    instance_id: "reporting-1".into(),
                     allowed: true,
                     fields: vec!["meridian.v1.Bar.close".into()],
                     ..Default::default()
                 },
                 DatasetEntitlement {
                     dataset: "coinbase-1:daily".into(),
-                    instance: "reporting-2".into(),
+                    instance_id: "reporting-2".into(),
                     allowed: false,
                     ..Default::default()
                 },

@@ -61,7 +61,9 @@ use meridian_domain::v1::{
     AccessRecords, AccountRecord, AccountState, ExternalAccountLink, Permission, UserGroup,
 };
 pub use meridian_pb::v1::AccessLevel;
-use meridian_pb::v1::{PersonAccess, PluginAccessReply, RoleAccess, UserGroupAccess};
+use meridian_pb::v1::{PersonAccess, ReadPluginAccessReply, RoleAccess, UserGroupAccess};
+
+pub mod scope_digest;
 
 /// The built-in access group of the dashboard's own capabilities. Reaches no
 /// plugin and no account; cannot be edited, deleted, or left without a
@@ -702,7 +704,10 @@ pub fn plugin_scope(
 /// one entry per role of this plugin it holds a data level on, its accounts
 /// as positions in its read accounts; none for `admin`, which the table does
 /// not list, and none on a plugin holding no role.
-pub fn plugin_access_table(records: &AccessRecords, plugin_instance_id: &str) -> PluginAccessReply {
+pub fn plugin_access_table(
+    records: &AccessRecords,
+    plugin_instance_id: &str,
+) -> ReadPluginAccessReply {
     let user_groups = records
         .user_groups
         .iter()
@@ -747,7 +752,7 @@ pub fn plugin_access_table(records: &AccessRecords, plugin_instance_id: &str) ->
         })
         .collect();
 
-    PluginAccessReply {
+    ReadPluginAccessReply {
         user_groups,
         people,
     }

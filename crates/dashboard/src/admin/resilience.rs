@@ -175,7 +175,8 @@ pub fn takeover_word(reason: i32) -> &'static str {
         TakeoverReason::DatabaseTimeline => "the database's timeline moved",
         // A plugin shard's take (step 3d, checkpoint 5, item 32).
         TakeoverReason::Released => "its lease was free",
-        TakeoverReason::Unspecified => "not said",
+        // Not written yet.
+        TakeoverReason::Restore | TakeoverReason::Unspecified => "not said",
     }
 }
 
@@ -196,7 +197,13 @@ pub fn check_word(check: i32) -> &'static str {
         IntegrityCheck::RowDigest => "a row's digest",
         IntegrityCheck::JournalChain => "the journal's chain",
         IntegrityCheck::MemberDigest => "two members' digests",
-        IntegrityCheck::Unspecified => "not said",
+        // Not run yet.
+        IntegrityCheck::RowDigestPresent
+        | IntegrityCheck::KeySender
+        | IntegrityCheck::Conservation
+        | IntegrityCheck::StopPoint
+        | IntegrityCheck::Sequence
+        | IntegrityCheck::Unspecified => "not said",
     }
 }
 
@@ -351,7 +358,8 @@ pub fn history_words(item: &ResilienceHistoryItem) -> (i64, &'static str, String
                 }
             ),
         ),
-        None => (0, "not said", String::new()),
+        // No restore item is written yet.
+        Some(Item::Restore(_)) | None => (0, "not said", String::new()),
     }
 }
 

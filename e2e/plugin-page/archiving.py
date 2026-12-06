@@ -1,5 +1,5 @@
-"""The stand-in as a plugin at the edge keeping raw records, built at
-contract v16 (STAND_IN_ARCHIVE; `make e2e-archive`;
+"""The stand-in as a plugin at the edge keeping raw records (contract v16;
+STAND_IN_ARCHIVE; `make e2e-archive`;
 plans/an-edge-plugins-older-records-move-to-the-archive).
 
 What an SDK's helper does, done by hand so core's run proves the
@@ -64,7 +64,7 @@ SETTINGS = {}
 
 
 def registration(port):
-    """What a plugin built at v16 holding custody sends: a page at every
+    """What a plugin at the edge holding custody sends: a page at every
     level, the window settings the SDK declares for each kind, and its
     storage with its kinds."""
     write, read, admin = (sidecar_pb2.ACCESS_LEVEL_WRITE, sidecar_pb2.ACCESS_LEVEL_READ,
@@ -82,7 +82,7 @@ def registration(port):
                      for v in ("archived", "kept", "deleted")],
             description=f"What is done with {label.lower()} past its window."))
     return sidecar_pb2.RegisterRequest(
-        schema_version="v16",
+        schema_version="v31",
         interface=sidecar_pb2.InterfaceDeclaration(
             loopback_port=port, title="Raw records",
             pages=[sidecar_pb2.PageDeclaration(path="/", title="Raw records",

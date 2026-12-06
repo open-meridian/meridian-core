@@ -124,7 +124,7 @@ message EntryMeta {
   Actor actor = 3;
   // The time on the message that caused it, and when the book received it;
   // when it committed is the cause's committed_at_ns.
-  int64 event_time_ns = 4;
+  int64 published_at_ns = 4;
   int64 received_at_ns = 5;
   // ISO 8601: the business date it stands for.
   string effective_date = 6;
@@ -141,6 +141,8 @@ message EntryMeta {
   // The key the plugin sent the command with, where it sent one (Q12 of the
   // sample operations plugin, ruled 2026-10-01).
   string idempotency_key = 11;
+  // Who prepared the act, where another prepared it; unset otherwise.
+  Actor preparer = 12;
 }
 
 message ReferenceVersion {
@@ -254,7 +256,9 @@ message BookPosition {
   // Unset only while some of the quantity is in the not-stated bucket a v8
   // opening balance opened: unknown, never zero.
   optional Decimal settled_quantity = 5;
-  // Zero on every position v9 records.
+  // The live reading of the permanent NOT_STATED journal lines a v8 opening
+  // balance opened: zero on every position v9 records, and never backfilled,
+  // since a backfill would invent a fact. Not deprecated.
   Decimal not_stated_quantity = 6;
   repeated PendingSettlement pending = 7;
   // Open lots; their open quantities sum to trade_date_quantity, cash
@@ -882,7 +886,7 @@ message ListPositionsRequest {
 message ListPositionsReply {
   repeated BookPosition positions = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 message ListBreaksRequest {
@@ -897,7 +901,7 @@ message ListBreaksRequest {
 message ListBreaksReply {
   repeated Break breaks = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 message ListAccountFiguresRequest {
@@ -916,7 +920,7 @@ message ListAccountFiguresRequest {
 message ListAccountFiguresReply {
   repeated AccountFigures figures = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 // ── W9.13, W9.14: the account's attributes (Q21; step 5's names) ──
@@ -979,6 +983,8 @@ message SetAccountAttributeRequest {
     bool allocation_account = 7;
   }
   string reason = 4;
+  // The key for this command.
+  string idempotency_key = 8;
 }
 
 message AccountAttributeReply {
@@ -1004,7 +1010,7 @@ message ListAccountAttributesRequest {
 message ListAccountAttributesReply {
   repeated AccountAttributes attributes = 1;
   string next_cursor = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
 }
 
 // ── W11: the order lifecycle, slice A (contract v22) ──
@@ -1332,6 +1338,15 @@ enum ExecutionSource {
   EXECUTION_SOURCE_DROP_COPY = 2;
 }
 
+// Where a fill's venue_execution_id came from. Fixed for a placement.
+enum ExecutionIdSource {
+  EXECUTION_ID_SOURCE_UNSPECIFIED = 0;
+  // The venue stated it.
+  EXECUTION_ID_SOURCE_VENUE = 1;
+  // Derived from the fill, where the venue states none.
+  EXECUTION_ID_SOURCE_DERIVED = 2;
+}
+
 // Where an execution stands between the venue and the `ems` (W11.11, W11.23,
 // W11.24; decisions/035 as amended at contract v23): derived from the
 // journal as an order's status is, never stored; its transitions are the
@@ -1461,6 +1476,9 @@ enum PlacementEvent {
   PLACEMENT_EVENT_OUTCOME_UNKNOWN = 11;
   // An unknown outcome resolved by asking the venue, never by resending.
   PLACEMENT_EVENT_OUTCOME_RESOLVED = 12;
+  // The intent to send a new order or a replace to the venue, recorded
+  // before it is sent. Never sent for a cancel.
+  PLACEMENT_EVENT_SEND_INTENDED = 13;
 }
 
 // Why a placement was rejected (step 6, "Refusals and rejections"). A
@@ -1587,26 +1605,9 @@ enum ChangeRequestOutcome {
 }
 
 // ── The trading instructions (W11.15; step 5's Q31, Q32) ──
-
-// Conventions each plugin honours; the book refuses and cancels nothing for
-// any (Q1, Q18). The most restrictive in force governs.
-enum TradingInstructionValue {
-  TRADING_INSTRUCTION_VALUE_UNSPECIFIED = 0;
-  TRADING_INSTRUCTION_VALUE_ACTIVE = 1;
-  // No new orders.
-  TRADING_INSTRUCTION_VALUE_PAUSE = 2;
-  // No new orders, and working orders cancelled; a connectivity plugin
-  // cancels at its venue at once (W11.9).
-  TRADING_INSTRUCTION_VALUE_STOP = 3;
-}
-
-// The level an instruction was set at, from the claims; an entry is lifted
-// only at the level that set it.
-enum SetterLevel {
-  SETTER_LEVEL_UNSPECIFIED = 0;
-  SETTER_LEVEL_DEPLOYMENT_ADMIN = 1;
-  SETTER_LEVEL_PLUGIN_ADMIN = 2;
-}
+//
+// TradingInstructionValue, SetterLevel and TradingInstructionTarget are
+// meridian-schema's (sidecar.proto), in this package.
 
 // ── Locates (W11.18, W11.19; requirement 50a) ──
 
@@ -1653,11 +1654,11 @@ message Order {
   Money stop_price = 40;
 
   // On a pair: the dealt currency, by its cash instrument's ID.
-  string dealt_currency = 11;
+  string dealt_currency_instrument_id = 11;
   // Contract v23 (W11.1): on an FX order, the pair's quote currency by its
   // cash instrument's ID, so with the order's instrument, the base
   // currency's, it names the pair; a limit or stop is in it.
-  string quote_currency = 44;
+  string quote_currency_instrument_id = 44;
 
   // A slot of optional legs (FX swaps, spreads; step 5's Q26).
   repeated Leg legs = 12;
@@ -2012,7 +2013,7 @@ message Placement {
   // The reporting fields (requirement 56): the destination, a `VEN-` ID,
   // and route type by the `ems`; the routing time as the connectivity
   // plugin sent it, on its acknowledgement.
-  string destination = 11;
+  string destination_venue_id = 11;
   RouteType route_type = 12;
   int64 routed_at_ns = 13;
   TimePrecision routed_precision = 14;
@@ -2287,6 +2288,10 @@ message Execution {
   // provisional until then, when the book revises them (a factor revision,
   // LIFECYCLE_EVENT_KIND_FACTOR_REVISION). Empty where final.
   string factor_month_awaited = 65;
+  // Where venue_execution_id came from.
+  ExecutionIdSource execution_id_source = 66;
+  // On a leg's fill: the package fill's venue_execution_id. Empty otherwise.
+  string package_venue_execution_id = 67;
 }
 
 // An execution's finality: a level, and when it reached it.
@@ -2375,21 +2380,6 @@ message TradingInstruction {
   JournalRef last_change = 7;
 }
 
-// What an instruction names: a deployment admin's an account, All accounts,
-// a plugin, a person, a service account or a user group; a plugin admin's
-// their plugin, or a person, service account or account within it, naming
-// the plugin beside it.
-message TradingInstructionTarget {
-  bool all_accounts = 1;
-  string account_id = 2;
-  // A plugin, by its instance.
-  string instance_id = 3;
-  // A person, by the deployment-local subject.
-  string subject = 4;
-  string service_account_id = 5;
-  string user_group_id = 6;
-}
-
 // A locate the fund requested of its prime, the prime's answer on it
 // (W11.18; requirement 50a). Each change its own entry; the street never
 // holds one.
@@ -2445,7 +2435,7 @@ message ProposeOrderRequest {
   optional Money cash_quantity = 7;
   OrderType order_type = 8;
   optional Money limit_price = 9;
-  string dealt_currency = 10;
+  string dealt_currency_instrument_id = 10;
   repeated Leg legs = 11;
   AllocationInstruction allocation_instruction = 12;
   TimeInForce time_in_force = 13;
@@ -2475,9 +2465,9 @@ message ProposeOrderRequest {
   repeated ExecutionInstruction execution_instructions = 34;
   // Contract v23 (W11.1): an FX order's quote currency, by its cash
   // instrument's ID. One naming the order's own instrument is refused
-  // INVALID_ARGUMENT naming `quote_currency`; a limit or stop priced in
+  // INVALID_ARGUMENT naming `quote_currency_instrument_id`; a limit or stop priced in
   // another currency INVALID_ARGUMENT naming `limit_price` or `stop_price`.
-  string quote_currency = 35;
+  string quote_currency_instrument_id = 35;
   // Contract v24 (W11.1; the order-path plan's v24 item 6): the `oms`'s
   // block order, in the allocation account, naming its members, each a
   // released order of one instrument and side in no other live block
@@ -2601,7 +2591,7 @@ message CreatePlacementRequest {
   optional Money limit_price = 5;
   TimeInForce time_in_force = 6;
   StrategyInstruction strategy = 7;
-  string destination = 8;
+  string destination_venue_id = 8;
   RouteType route_type = 9;
   repeated string handling_instructions = 10;
   // Offered empty: slice C's sell side and axes are not v27's.
@@ -2682,6 +2672,12 @@ message ReportPlacementRequest {
   optional Decimal quantity = 11;
   optional Money limit_price = 12;
   RawRecordRef raw_record = 13;
+  // On a send intent for a replace: the change request it sends.
+  string change_request_id = 14;
+  // On a send intent: the client order ID the venue will see (FIX 11).
+  string venue_client_order_id = 15;
+  // The key for this command.
+  string idempotency_key = 16;
 }
 
 // W11.11. A fact by a connectivity plugin; or, for a person, a manual or
@@ -2816,6 +2812,10 @@ message ReportExecutionRequest {
   // Contract v29: a futures leg in the series, a series not priced at the
   // market, or hedged. Unspecified: none.
   TreasuryTradeModifier treasury_trade_modifier = 57;
+  // Where venue_execution_id came from.
+  ExecutionIdSource execution_id_source = 58;
+  // On a leg's fill: the package fill's venue_execution_id. Empty otherwise.
+  string package_venue_execution_id = 59;
 }
 
 // W11.12.
@@ -2829,7 +2829,7 @@ message ReportChargeRequest {
 }
 
 // W11.14. Late fact only; does not tie out is never acknowledged.
-message AcknowledgeFlagRequest {
+message AcknowledgeOrderConditionRequest {
   string order_id = 1;
   OrderCondition condition = 2;
   string reason = 3;
@@ -2847,6 +2847,8 @@ message SetTradingInstructionRequest {
   // the book records the instruction at the right level and lifts an entry
   // only at the level that set it (W11.15; approved 2026-10-12).
   SetterLevel setter_level = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // W11.18. By the fund's connectivity plugin; the answer later on the same
@@ -2886,6 +2888,8 @@ message AcceptExecutionRequest {
   }
   // Kept on the accept's entry.
   string note = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // What the accept adds to the order the fills make (W11.23): the rest is
@@ -2902,6 +2906,8 @@ message DontKnowExecutionRequest {
   repeated string execution_ids = 1;
   DkReason reason = 2;
   string text = 3;
+  // The key for this command.
+  string idempotency_key = 4;
 }
 
 // W11.25 (contract v23). By a connectivity plugin whose venue rolls a spot
@@ -2914,7 +2920,7 @@ message ReportValueDateRollRequest {
   string account_id = 1;
   string venue_account_code = 2;
   // The pair's two cash instruments, as the date read's spot inputs name it.
-  repeated string pair = 3;
+  repeated string pair_instrument_ids = 3;
   // ISO 8601: the value date left, and the date read's answer moved to,
   // with its basis.
   string from_value_date = 4;
@@ -2983,7 +2989,7 @@ message LocateReply {
 
 // ── W11.13, W11.16, W11.18: deliveries, records whole ──
 
-message OrderUpdatedEvent {
+message OrderChangedEvent {
   Order order = 1;
   // What changed, by field.
   repeated string changed = 2;
@@ -2994,7 +3000,7 @@ message OrderUpdatedEvent {
 
 // To the `ems`, `oms` and `compliance` within scope, and to the
 // connectivity plugin it names, alone of its role (matrix/directed.tsv).
-message PlacementUpdatedEvent {
+message PlacementChangedEvent {
   Placement placement = 1;
   repeated string changed = 2;
   EntryMeta entry = 3;
@@ -3024,7 +3030,7 @@ message TradingInstructionChangedEvent {
   ChangeCause cause = 3;
 }
 
-message LocateUpdatedEvent {
+message LocateChangedEvent {
   Locate locate = 1;
   EntryMeta entry = 2;
   JournalRef journal = 3;
@@ -3055,7 +3061,7 @@ message ListOrdersRequest {
 // (ExecutionRecorded), an unplaced fact's (UnplacedFactRecorded).
 message ListOrdersReply {
   repeated Order orders = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
   repeated Placement placements = 4;
   repeated Execution executions = 5;
@@ -3065,14 +3071,14 @@ message ListOrdersReply {
 }
 
 // One order's journal from its first entry; the history never changes.
-message OrderHistoryRequest {
+message ReadOrderHistoryRequest {
   string account_id = 1;
   string order_id = 2;
   int32 page_size = 3;
   string cursor = 4;
 }
 
-message OrderHistoryReply {
+message ReadOrderHistoryReply {
   // Each with its actor, its times, and the prepared change it was made
   // from where one was.
   repeated EntryMeta entries = 1;
@@ -3092,10 +3098,29 @@ message ListTradingInstructionsReply {
   repeated TradingInstruction instructions = 1;
   // The control partition's sequence they were read at. Kept (the product
   // owner, 2026-10-12) with an invariant: it equals the control partition's
-  // head in the reply's `as_of`, so a reader may take either.
+  // head in the reply's `watermark`, so a reader may take either.
   uint64 control_sequence = 2;
-  Watermark as_of = 3;
+  Watermark watermark = 3;
   string next_cursor = 4;
+  // Set while a restore pauses trading in every account; absent when none
+  // does. Not an instruction.
+  RestorePause restore_pause = 5;
+}
+
+// A restore's pause: covered acts in every account are refused until the
+// deployment is resumed.
+message RestorePause {
+  string restore_id = 1;
+  // The entry that marked it; absent until the mark is recorded.
+  JournalRef marked_by = 2;
+}
+
+// The conductor records, in the control partition, that a restore was
+// resumed, which lifts its pause. A repeat is already recorded.
+message RecordRestoreResumedRequest {
+  string restore_id = 1;
+  // The key for this command: the restore_id.
+  string idempotency_key = 2;
 }
 
 message ListLocatesRequest {
@@ -3108,7 +3133,7 @@ message ListLocatesRequest {
 
 message ListLocatesReply {
   repeated Locate locates = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
 }
 
@@ -3357,7 +3382,7 @@ message Alert {
   // A held booking's: the moment the `operations` plugin's
   // affirmation_deadline falls on the trade date, in the deployment's time
   // zone; zero otherwise.
-  int64 due_by = 7;
+  int64 due_by_ns = 7;
   // Its latest entry, which a catch-up reads it by (W4.3).
   JournalRef last_change = 8;
 }
@@ -3380,6 +3405,8 @@ message SetAllocationInstructionRequest {
   // account's amount falls below what its live bookings allocate.
   AllocationInstruction allocation_instruction = 2;
   string reason = 3;
+  // The key for this command.
+  string idempotency_key = 4;
 }
 
 // W11.27: book an explicit list of executions on one order.
@@ -3390,6 +3417,8 @@ message BookOrderRequest {
   // Handed off in the same act where the check passes, and booked where it
   // does not, as FIX's Ready-To-Book (AllocType, 626) in one step.
   bool hand_off = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // W11.28: hand a booked or held booking off to `operations`, or close a
@@ -3399,6 +3428,8 @@ message HandOffBookingRequest {
   // The client's allocations close, any error-account allocation on it
   // handed off to the firm's operations in the same act.
   bool close = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.29: cancel a booking before its hand-off, or replace its allocations
@@ -3414,6 +3445,8 @@ message CorrectBookingRequest {
   string effective_date = 4;
   // As FIX's AllocCancReplaceReason (796) records why.
   string reason = 5;
+  // The key for this command.
+  string idempotency_key = 6;
 }
 
 // W11.32: a prime's answer to a give-up, from `connectivity` or
@@ -3427,11 +3460,15 @@ message ReportGiveUpRequest {
   string prime_reference = 4;
   string reason = 5;
   RawRecordRef raw_record = 6;
+  // The key for this command.
+  string idempotency_key = 7;
 }
 
 // W11.33: a cross between two sleeves of one account, the `oms`'s.
 message RecordSleeveCrossRequest {
   SleeveCross sleeve_cross = 1;
+  // The key for this command.
+  string idempotency_key = 2;
 }
 
 // W11.34: `compliance`'s own alert.
@@ -3440,12 +3477,16 @@ message RaiseAlertRequest {
   AlertKind kind = 2;
   string reason = 3;
   AlertSubject subject = 4;
+  // The key for this command.
+  string idempotency_key = 5;
 }
 
 // W11.34: an alert acknowledged, for a person, with a reason.
 message AcknowledgeAlertRequest {
   string alert_id = 1;
   string reason = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.36: the deployment admin's setting for orders on local records, kept
@@ -3454,6 +3495,8 @@ message SetLocalRecordOrdersRequest {
   // Shown "Allow orders on local records"; true by default.
   bool allows_local_record_orders = 1;
   string reason = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.37: the setting read.
@@ -3475,6 +3518,8 @@ message SetAgentOrdersDemoOnlyRequest {
   // default.
   bool agent_orders_demo_only = 1;
   string reason = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // W11.39: the guard read.
@@ -3530,7 +3575,7 @@ message AlertReply {
 
 // W11.30: to `operations`, `oms`, `compliance`, `portfolio` and `reporting`
 // within scope, by the account the booking is in.
-message BookingUpdatedEvent {
+message BookingChangedEvent {
   // Its whole new state, safe to apply twice.
   Booking booking = 1;
   EntryMeta entry = 2;
@@ -3560,7 +3605,7 @@ message ListBookingsRequest {
 
 message ListBookingsReply {
   repeated Booking bookings = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
 }
 
@@ -3581,7 +3626,7 @@ message ListAlertsRequest {
 
 message ListAlertsReply {
   repeated Alert alerts = 1;
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   string next_cursor = 3;
 }
 
@@ -3708,6 +3753,8 @@ message RecordLifecycleEventReply {
 message ProposeLifecycleEventsRequest {
   // Each in its account, recorded as proposed. Never empty.
   repeated LifecycleEvent events = 1;
+  // The key for this command.
+  string idempotency_key = 2;
 }
 
 // Contract v28 (W9.17): ProposeLifecycleEvents's answer.
@@ -3724,6 +3771,8 @@ message ReleaseLifecycleEventRequest {
   // Kept on the release's entry (decisions/031). Never empty: refused
   // REFUSAL_REASON_REASON_REQUIRED.
   string note = 2;
+  // The key for this command.
+  string idempotency_key = 3;
 }
 
 // Contract v28 (W9.18): ReleaseLifecycleEvent's answer.
@@ -3774,7 +3823,7 @@ message ListLifecycleEventsReply {
   // Each with its state, in the account's sequence. None in the window.
   repeated LifecycleEvent events = 1;
   // The head of each partition the read saw, at one snapshot. Never empty.
-  Watermark as_of = 2;
+  Watermark watermark = 2;
   // Opaque. Empty when nothing follows.
   string next_cursor = 3;
 }
@@ -3970,6 +4019,8 @@ message MoveAccountRequest {
   // The person's words, or the agent's acting for them, kept with the move's
   // record: 1 to 2,000 characters. Data, never an instruction.
   string reason = 3;
+  // The key for this command.
+  string idempotency_key = 4;
 }
 
 message MoveAccountReply {

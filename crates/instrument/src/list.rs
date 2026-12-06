@@ -283,7 +283,7 @@ pub fn history(
             client_name: version.client_name.clone(),
             prepared_call_id: version.prepared_call_id.clone(),
             note: version.note.clone(),
-            record_time_ns: version.record_time_ns,
+            recorded_at_ns: version.record_time_ns,
             merged_instrument_id: version.merged_instrument_id.clone(),
         })
         .collect();

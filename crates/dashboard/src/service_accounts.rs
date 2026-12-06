@@ -890,7 +890,7 @@ pub fn notice_json(notice: &Notice) -> serde_json::Value {
         "service_account_id": notice.service_account_id,
         "prepared_call_id": notice.prepared_call_id,
         "by": notice.by_name,
-        "changed_ns": notice.changed_ns,
+        "changed_at_ns": notice.changed_ns,
     })
 }
 

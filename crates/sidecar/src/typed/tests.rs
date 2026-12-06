@@ -16,7 +16,7 @@ use meridian_domain::v1::{
 use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 use meridian_pb::plugin::v1::{
     AssetClass, Decimal, ExternalAccount, HoldingSide, Identifier, LinkExternalAccountParams,
-    Money, ReadAccountsForLinkingParams, RecordHoldingParams, RecordHoldingsStatementParams,
+    ListAccountsParams, Money, RecordHoldingParams, RecordHoldingsStatementParams,
     ReportExternalAccountsParams, ReportMissingInstrumentParams, ReportSyncStatusParams,
 };
 use meridian_pb::v1::sidecar_service_server::SidecarService;
@@ -32,19 +32,19 @@ use crate::grants::Contract;
 use crate::service::{Identity, Sidecar};
 
 const RECORD_HOLDING: &str = "platform.street.command.record-holding";
-const INSTRUMENT_MISSING: &str = "platform.reference.event.instrument-missing";
+const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
 
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.street.command.record-holding\tcommand\tcustody\tstreet\n\
-         platform.reference.event.instrument-missing\tevent\tcustody\tinstrument\n\
-         platform.custody.*.event.sync-status\tevent\tcustody\tdashboard\n\
-         platform.custody.*.event.external-accounts\tevent\tcustody\tdashboard\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
-         platform.street.command.record-statement\tcommand\tcustody\tstreet\n\
+         platform.reference.event.missing-instrument-detected\tevent\tcustody\tinstrument\n\
+         platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard\n\
+         platform.custody.*.event.external-accounts-reported\tevent\tcustody\tdashboard\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.street.command.record-holdings-statement\tcommand\tcustody\tstreet\n\
          platform.config.command.link-external-account\tcommand\tcustody\tconductor\n\
-         platform.config.query.accounts\tquery\tcustody\tconductor\n\
+         platform.config.query.list-accounts\tquery\tcustody\tconductor\n\
          platform.reference.query.resolve-identifier\tquery\tcustody\tinstrument\n\
          platform.street.query.list-custodial-positions\tquery\toperations\tstreet\n\
          platform.street.query.list-statements\tquery\toperations\tstreet\n\
@@ -66,7 +66,7 @@ async fn registered_with(
     roles: &[&str],
     verifier: Option<Arc<Verifier>>,
 ) -> (Sidecar, Arc<Bus>, Arc<Mutex<Vec<RecordHoldingRequest>>>) {
-    registered_at(roles, verifier, "v2").await
+    registered_at(roles, verifier, "v31").await
 }
 
 /// As `registered_with`, by a plugin built against `version`.
@@ -187,8 +187,6 @@ fn holding(external: &str) -> RecordHoldingParams {
         external_account_id: external.into(),
         side: HoldingSide::Long as i32,
         settle_date_quantity: None,
-        currency_assumed: false,
-        also_counted_in_cash: false,
         acting_for: None,
         ..Default::default()
     }
@@ -411,7 +409,8 @@ async fn an_asset_class_the_contract_does_not_define_is_refused_naming_the_field
 #[tokio::test]
 async fn a_sync_status_is_published_as_this_instance_and_its_account() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -433,7 +432,8 @@ async fn an_unlinked_accounts_sync_status_is_published_and_its_holdings_are_stil
     // link, with no account. Nothing is recorded against the account, and a
     // holding from it is refused exactly as before.
     let (sidecar, bus, recorded) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -464,7 +464,8 @@ async fn an_unlinked_accounts_sync_status_is_published_and_its_holdings_are_stil
 #[tokio::test]
 async fn a_sync_status_carries_why_and_how_fresh_as_the_plugin_said() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -488,20 +489,19 @@ async fn the_accounts_a_connection_reaches_are_published_as_this_instance_unlink
     // W2.8: before anything is recorded, so nothing is refused for want of a
     // link. The instance is the topic's, which is the one a link names.
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.external-accounts");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.external-accounts-reported");
     sidecar
         .report_external_accounts(Request::new(ReportExternalAccountsParams {
             accounts: vec![
                 ExternalAccount {
                     external_account_id: "ext-1".into(),
                     name: "Individual Brokerage 1234".into(),
-                    venue_account_type: "Individual".into(),
                     ..Default::default()
                 },
                 ExternalAccount {
                     external_account_id: "ext-nobody-linked".into(),
                     name: "Roth IRA 5678".into(),
-                    venue_account_type: "Roth IRA".into(),
                     ..Default::default()
                 },
             ],
@@ -517,7 +517,7 @@ async fn the_accounts_a_connection_reaches_are_published_as_this_instance_unlink
         .map(|account| account.external_account_id.as_str())
         .collect();
     assert_eq!(reported, ["ext-1", "ext-nobody-linked"]);
-    assert_eq!(event.accounts[1].venue_account_type, "Roth IRA");
+    assert_eq!(event.accounts[1].name, "Roth IRA 5678");
     assert!(
         sidecar.unlinked_now().is_none(),
         "reporting an account is not bringing data for it"
@@ -594,6 +594,7 @@ async fn nothing_is_served_before_registration() {
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    crate::configuration::answer_unlaunched(&bus);
     let sidecar = Sidecar::under(
         &contract(),
         bus,
@@ -701,6 +702,24 @@ async fn a_linked_account_nobody_may_write_through_the_plugin_is_refused() {
 #[tokio::test]
 async fn the_configuration_is_read_again_after_30_seconds_and_trusted_for_10_minutes() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
+    // Registering read it by the wall clock; forgotten, so it is read at T0.
+    let mut changes = sidecar.configuration.changes();
+    bus.publish(
+        crate::configuration::PLUGIN_CONFIGURATION_CHANGED,
+        "meridian.v1.PluginConfigurationChangedEvent",
+        PluginConfigurationChangedEvent {
+            plugin_instance_id: "snaptrade-1".into(),
+            changed_at_ns: 1,
+        }
+        .encode_to_vec(),
+        None,
+        None,
+    )
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), changes.changed())
+        .await
+        .expect("the change heard")
+        .unwrap();
     const T0: i64 = 1_790_000_000_000_000_000;
     const SECOND: i64 = 1_000_000_000;
     let scope = |c: meridian_domain::v1::PluginConfiguration| c.write_account_ids;
@@ -999,6 +1018,8 @@ async fn an_assertion_the_dashboard_did_not_sign_vouches_for_nobody() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
+    // Contract 31 (P31b-0, item 4): REFUSAL_REASON_ASSERTION_REFUSED.
+    assert_eq!(reason(&refused), Some(RefusalReason::AssertionRefused));
 
     // Nor does a sidecar given no keys vouch for anybody.
     let (keyless, _, _) = registered(&["custody"]).await;
@@ -1029,14 +1050,48 @@ async fn the_assertion_the_page_was_opened_with_vouches_for_its_commands_too() {
     assert_eq!(subjects.lock().unwrap().len(), 2);
 }
 
+/// Contract 31, row 74 (review-p31b-2 F6): the sidecar's own stamp names a
+/// person as one, before the bus fills an unset kind; a service account's
+/// claims stay a service account's, and the plugin as itself names nobody.
+#[test]
+fn the_sidecars_stamp_names_a_person_as_one_by_itself() {
+    let person = CallerClaims {
+        subject: "local|ada".into(),
+        ..CallerClaims::default()
+    };
+    assert_eq!(
+        crate::typed::stamp_of(&person, false).acting_for_kind,
+        meridian_pb::v1::SubjectKind::Person as i32
+    );
+    let service_account = CallerClaims {
+        subject: "SA-7".into(),
+        subject_kind: meridian_pb::v1::SubjectKind::ServiceAccount as i32,
+        owner_subject: "local|ada".into(),
+        ..CallerClaims::default()
+    };
+    assert_eq!(
+        crate::typed::stamp_of(&service_account, false).acting_for_kind,
+        meridian_pb::v1::SubjectKind::ServiceAccount as i32
+    );
+    assert_eq!(
+        crate::typed::stamp_of(&CallerClaims::default(), false).acting_for_kind,
+        meridian_pb::v1::SubjectKind::Unspecified as i32
+    );
+}
+
 #[tokio::test]
 async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_something() {
     let (sidecar, key, _) = for_people().await;
-    sidecar
-        .bus
-        .serve("platform.street.command.record-statement", |envelope| {
+    sidecar.bus.serve(
+        "platform.street.command.record-holdings-statement",
+        |envelope| {
             let meta = envelope.meta.clone().unwrap_or_default();
             assert_eq!(meta.acting_for_subject, "local|ada");
+            // Contract 31, row 74: the person it acts for, stamped as one.
+            assert_eq!(
+                meta.acting_for_kind,
+                meridian_pb::v1::SubjectKind::Person as i32
+            );
             Ok((
                 "meridian.v1.RecordHoldingsStatementReply".into(),
                 meridian_domain::v1::RecordHoldingsStatementReply {
@@ -1045,32 +1100,36 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
                 }
                 .encode_to_vec(),
             ))
-        });
-    let statement = |access| RecordHoldingsStatementParams {
-        source: "snaptrade".into(),
-        expected_rows: 1,
-        acting_for: Some(assertion(&key, access)),
-        ..Default::default()
+        },
+    );
+    // Since contract 31 every statement names its external account, so a
+    // command naming no account is sent by the generic path directly.
+    let send = |access| {
+        sidecar.command_typed::<_, meridian_domain::v1::RecordHoldingsStatementReply>(
+            "platform.street.command.record-holdings-statement",
+            "meridian.v1.RecordHoldingsStatementRequest",
+            meridian_domain::v1::RecordHoldingsStatementRequest {
+                source: "snaptrade".into(),
+                expected_rows: 1,
+                ..Default::default()
+            },
+            None,
+            Some(assertion(&key, access)),
+        )
     };
-    let refused = sidecar
-        .record_holdings_statement(Request::new(statement(reading(&["ACC-1"]))))
-        .await
-        .unwrap_err();
+    let refused = send(reading(&["ACC-1"])).await.unwrap_err();
     assert!(
         refused.message().contains("may write nothing"),
         "{}",
         refused.message()
     );
-    sidecar
-        .record_holdings_statement(Request::new(statement(writing(&["ACC-1"]))))
-        .await
-        .expect("admitted");
+    send(writing(&["ACC-1"])).await.expect("admitted");
 }
 
 // ── The deployment's configuration, for a deployment admin (W6.4) ───────────
 
 const LINK: &str = "platform.config.command.link-external-account";
-const ACCOUNTS: &str = "platform.config.query.accounts";
+const ACCOUNTS: &str = "platform.config.query.list-accounts";
 
 /// What the conductor heard: each link, and whom it was for.
 type Heard = Arc<Mutex<Vec<(LinkExternalAccountRequest, String)>>>;
@@ -1270,6 +1329,7 @@ async fn a_link_is_refused_without_a_deployment_admins_assertion() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
+    assert_eq!(reason(&refused), Some(RefusalReason::AssertionRefused));
     assert!(
         heard.lock().unwrap().is_empty(),
         "nothing reaches the conductor"
@@ -1332,7 +1392,7 @@ async fn a_link_is_refused_for_an_external_account_this_plugin_did_not_report() 
 async fn the_deployments_accounts_are_read_only_for_a_deployment_admin() {
     let (sidecar, key, _, readers) = linking(&[]).await;
     let read = sidecar
-        .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+        .list_accounts(Request::new(ListAccountsParams {
             acting_for: Some(signed(&key, Held::default(), true)),
         }))
         .await
@@ -1358,9 +1418,7 @@ async fn the_deployments_accounts_are_read_only_for_a_deployment_admin() {
     );
     for by in [None, Some(signed(&key, reading(&["ACC-1"]), false))] {
         let refused = sidecar
-            .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
-                acting_for: by,
-            }))
+            .list_accounts(Request::new(ListAccountsParams { acting_for: by }))
             .await
             .unwrap_err();
         assert_eq!(refused.code(), Code::PermissionDenied);
@@ -1381,6 +1439,7 @@ async fn the_report_carries_the_interface_the_plugin_declared() {
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    crate::configuration::answer_unlaunched(&bus);
     let sidecar = Sidecar::under(
         &contract(),
         bus,
@@ -1411,7 +1470,7 @@ async fn the_report_carries_the_interface_the_plugin_declared() {
     };
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v2".into(),
+            schema_version: "v31".into(),
             interface: Some(declared.clone()),
             ..Default::default()
         }))
@@ -1462,7 +1521,7 @@ async fn a_plugin_admin_links_to_an_existing_account_and_never_names_a_new_one()
     );
     assert_eq!(heard.lock().unwrap().len(), 1, "the refusal reached nobody");
     sidecar
-        .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+        .list_accounts(Request::new(ListAccountsParams {
             acting_for: manage(),
         }))
         .await
@@ -1505,6 +1564,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
+    crate::configuration::answer_unlaunched(&bus);
     let sidecar = Sidecar::under(
         &contract(),
         bus,
@@ -1514,7 +1574,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
     for levels in [vec![], vec![AccessLevel::Unspecified as i32], vec![9]] {
         let reply = sidecar
             .register(Request::new(RegisterRequest {
-                schema_version: "v5".into(),
+                schema_version: "v31".into(),
                 interface: Some(InterfaceDeclaration {
                     loopback_port: 8000,
                     title: "SnapTrade".into(),
@@ -1541,7 +1601,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
 
 // ── Contract v7: a statement's account and figures, reads within a scope ────
 
-const RECORD_STATEMENT: &str = "platform.street.command.record-statement";
+const RECORD_STATEMENT: &str = "platform.street.command.record-holdings-statement";
 
 /// A street store that keeps each statement it is asked to open.
 fn opening(bus: &Bus) -> Arc<Mutex<Vec<meridian_domain::v1::RecordHoldingsStatementRequest>>> {
@@ -1584,8 +1644,8 @@ fn statement(external: &str) -> RecordHoldingsStatementParams {
 }
 
 #[tokio::test]
-async fn a_statement_from_a_v7_plugin_is_recorded_against_its_external_accounts_link() {
-    let (sidecar, bus, _) = registered_at(&["custody"], None, "v7").await;
+async fn a_statement_is_recorded_against_its_external_accounts_link() {
+    let (sidecar, bus, _) = registered_at(&["custody"], None, "v31").await;
     let opened = opening(&bus);
     sidecar
         .record_holdings_statement(Request::new(statement("ext-1")))
@@ -1616,49 +1676,9 @@ async fn a_statement_from_a_v7_plugin_is_recorded_against_its_external_accounts_
 }
 
 #[tokio::test]
-async fn a_statement_from_a_plugin_before_v7_is_admitted_with_no_account() {
-    let (sidecar, bus, _) = registered_at(&["custody"], None, "v6").await;
-    let opened = opening(&bus);
-    sidecar
-        .record_holdings_statement(Request::new(RecordHoldingsStatementParams {
-            source: "snaptrade".into(),
-            expected_rows: 1,
-            buying_power: Some(Money {
-                amount: Some(wire("25000.00")),
-                currency_code: "USD".into(),
-                instrument_id: String::new(),
-            }),
-            ..Default::default()
-        }))
-        .await
-        .expect("admitted, as before v7");
-    assert_eq!(
-        opened.lock().unwrap()[0].account_id,
-        "",
-        "its rows will give it one"
-    );
-}
-
-#[tokio::test]
 async fn a_statements_figures_that_cannot_stand_are_refused_naming_the_field() {
-    let (sidecar, bus, _) = registered_at(&["custody"], None, "v7").await;
+    let (sidecar, bus, _) = registered_at(&["custody"], None, "v31").await;
     let opened = opening(&bus);
-    let mut both = statement("ext-1");
-    both.buying_power = Some(Money {
-        amount: Some(wire("1")),
-        currency_code: "USD".into(),
-        instrument_id: String::new(),
-    });
-    let refused = sidecar
-        .record_holdings_statement(Request::new(both))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), Code::InvalidArgument);
-    assert_eq!(
-        refused.message(),
-        "buying_power is read from a plugin before v7; send it in figures"
-    );
-
     let mut far = statement("ext-1");
     far.figures[0].collateral = vec![meridian_pb::plugin::v1::ReportedCollateral {
         direction: meridian_pb::plugin::v1::CollateralDirection::Posted as i32,
@@ -1797,7 +1817,7 @@ async fn before_the_book_holds_the_account() -> Sidecar {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -1833,7 +1853,7 @@ async fn before_the_book_holds_the_account() -> Sidecar {
     );
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -1870,7 +1890,7 @@ async fn an_incomplete_command_reaches_the_plugin_with_each_missing_field() {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -1910,7 +1930,7 @@ async fn an_incomplete_command_reaches_the_plugin_with_each_missing_field() {
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -1945,7 +1965,7 @@ async fn a_command_the_book_could_not_check_is_unavailable_to_try_again() {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -1981,7 +2001,7 @@ async fn a_command_the_book_could_not_check_is_unavailable_to_try_again() {
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -2104,7 +2124,7 @@ fn role(
 
 #[tokio::test]
 async fn a_command_is_admitted_by_write_on_the_role_whose_grants_hold_it() {
-    let (sidecar, key, recorded, _) = holding_roles(&["custody", "operations"], "v15").await;
+    let (sidecar, key, recorded, _) = holding_roles(&["custody", "operations"], "v31").await;
     // Write on operations, read on custody: the holding is custody's.
     let operations_writer = by_role(
         &key,
@@ -2188,7 +2208,7 @@ async fn a_command_is_admitted_by_write_on_the_role_whose_grants_hold_it() {
 #[tokio::test]
 async fn claims_with_no_per_role_entry_are_today_s_on_one_role_and_refused_on_two() {
     // A dashboard older than the sidecar signs no roles.
-    let (one, key, recorded, _) = holding_roles(&["custody"], "v14").await;
+    let (one, key, recorded, _) = holding_roles(&["custody"], "v31").await;
     one.record_holding(Request::new(for_person(
         "ext-1",
         assertion(&key, writing(&["ACC-1"])),
@@ -2197,7 +2217,7 @@ async fn claims_with_no_per_role_entry_are_today_s_on_one_role_and_refused_on_tw
     .expect("one role: the claims' sets are that role's");
     assert_eq!(recorded.lock().unwrap().len(), 1);
 
-    let (two, key, recorded, _) = holding_roles(&["custody", "operations"], "v14").await;
+    let (two, key, recorded, _) = holding_roles(&["custody", "operations"], "v31").await;
     let refused = two
         .record_holding(Request::new(for_person(
             "ext-1",
@@ -2216,7 +2236,7 @@ async fn claims_with_no_per_role_entry_are_today_s_on_one_role_and_refused_on_tw
 
 #[tokio::test]
 async fn the_link_is_admitted_by_admin_on_the_role_holding_it_and_refused_naming_it() {
-    let (sidecar, key, _, heard) = holding_roles(&["custody", "operations"], "v15").await;
+    let (sidecar, key, _, heard) = holding_roles(&["custody", "operations"], "v31").await;
     let operations_admin = by_role(
         &key,
         AccessLevel::Admin,
@@ -2260,7 +2280,7 @@ async fn the_link_is_admitted_by_admin_on_the_role_holding_it_and_refused_naming
 }
 
 #[tokio::test]
-async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_before() {
+async fn a_role_less_page_on_two_roles_or_one_naming_a_stranger_is_refused() {
     let page = |roles: Vec<String>| InterfaceDeclaration {
         loopback_port: 8000,
         title: "Ops".into(),
@@ -2271,33 +2291,32 @@ async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_
             roles,
         }],
     };
-    let sidecar = |version: &str| {
-        let _ = version;
+    let sidecar = || {
+        let bus = Arc::new(Bus::single(
+            "ops-1",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        crate::configuration::answer_unlaunched(&bus);
         Sidecar::under(
             &contract(),
-            Arc::new(Bus::single(
-                "ops-1",
-                Arc::new(MemoryBackend::new()),
-                Arc::new(meridian_clock::SystemClock),
-            )),
+            bus,
             "DEP-test",
             Identity::new("ops-1", vec!["custody".into(), "operations".into()]),
         )
     };
     async fn register(
         sc: &Sidecar,
-        version: &str,
         interface: InterfaceDeclaration,
     ) -> Result<tonic::Response<meridian_pb::v1::RegisterReply>, tonic::Status> {
         sc.register(Request::new(RegisterRequest {
-            schema_version: version.into(),
+            schema_version: "v31".into(),
             interface: Some(interface),
             ..Default::default()
         }))
         .await
     }
-    let at_v15 = sidecar("v15");
-    let reply = register(&at_v15, "v15", page(vec![]))
+    let reply = register(&sidecar(), page(vec![]))
         .await
         .unwrap()
         .into_inner();
@@ -2308,8 +2327,7 @@ async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_
         "{}",
         reply.refusal_reason
     );
-    let stranger = sidecar("v15");
-    let reply = register(&stranger, "v15", page(vec!["oms".into()]))
+    let reply = register(&sidecar(), page(vec!["oms".into()]))
         .await
         .unwrap()
         .into_inner();
@@ -2319,26 +2337,13 @@ async fn a_role_less_page_on_two_roles_is_refused_from_v15_and_serves_both_from_
         "{}",
         reply.refusal_reason
     );
-
-    let at_v14 = sidecar("v14");
-    let reply = register(&at_v14, "v14", page(vec![]))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(reply.admitted, "{}", reply.refusal_reason);
-    assert_eq!(
-        at_v14.registration().unwrap().interface.unwrap().pages[0].roles,
-        ["custody", "operations"],
-        "built before v15, it serves every role"
-    );
 }
 
-/// Contract v18 (decisions/023 as amended): a plugin built at v18 names a
-/// Money's asset -- a fiat currency by its code, or its cash instrument -- and
-/// a token's code in currency_code, or neither, is refused naming the field;
-/// one built before keeps the code it always sent.
+/// Contract v18 (decisions/023 as amended): a plugin names a Money's asset
+/// -- a fiat currency by its code, or its cash instrument -- and a token's
+/// code in currency_code, or neither, is refused naming the field.
 #[tokio::test]
-async fn a_v18_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
+async fn a_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
     use meridian_pb::plugin::v1::Money;
     let money = |code: &str, instrument: &str| {
         Some(Money {
@@ -2347,7 +2352,7 @@ async fn a_v18_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
             instrument_id: instrument.into(),
         })
     };
-    let (sidecar, _, recorded) = registered_at(&["custody"], None, "v18").await;
+    let (sidecar, _, recorded) = registered_at(&["custody"], None, "v31").await;
     for (said, field) in [
         (money("USDC", ""), "currency_code"),
         (money("", ""), "names no asset"),
@@ -2370,15 +2375,6 @@ async fn a_v18_plugins_money_names_its_asset_and_a_tokens_code_is_refused() {
         .await
         .unwrap();
     assert_eq!(recorded.lock().unwrap().len(), 1);
-
-    let (older, _, _) = registered_at(&["custody"], None, "v16").await;
-    older
-        .record_holding(Request::new(RecordHoldingParams {
-            market_value: money("BTC", ""),
-            ..holding("ext-1")
-        }))
-        .await
-        .unwrap();
 }
 
 // ── Contract v18: a data plugin reads an instrument's record (W3.6) ─────────────────
@@ -2453,7 +2449,7 @@ async fn a_data_plugin_resolves_an_instrument_and_a_role_without_the_row_is_stil
         );
         let reply = sidecar
             .register(Request::new(RegisterRequest {
-                schema_version: "v2".into(),
+                schema_version: "v31".into(),
                 ..Default::default()
             }))
             .await
@@ -2604,7 +2600,7 @@ async fn a_service_account_administers_nothing_whatever_it_holds() {
             refused.message()
         );
         let refused = sidecar
-            .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+            .list_accounts(Request::new(ListAccountsParams {
                 acting_for: Some(service_account(&key, Held::default(), level)),
             }))
             .await
@@ -2737,7 +2733,7 @@ async fn a_component_refusing_for_load_is_resource_exhausted_with_its_retry_afte
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -2773,7 +2769,7 @@ async fn a_component_refusing_for_load_is_resource_exhausted_with_its_retry_afte
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -2809,7 +2805,7 @@ async fn a_write_past_the_plugin_s_share_is_held_and_one_past_its_deadline_is_re
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.lake.command.record-prices\tcommand\tdata\tlake\n\
          platform.lake.command.decline-want\tcommand\tdata\tlake\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\ndata\trole\nlake\tcomponent\nsidecar\tcomponent\nconductor\tcomponent\n",
     )
     .unwrap();
@@ -2850,7 +2846,7 @@ async fn a_write_past_the_plugin_s_share_is_held_and_one_past_its_deadline_is_re
     .with_write_share(Arc::clone(&share));
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v10".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -3009,6 +3005,89 @@ fn every_refusal_reason_answers_the_status_the_contracts_table_gives_it() {
     assert!(reasons > 30, "the enum read: {reasons}");
     assert_eq!(answered(meridian_bus::refusal(0, "refused")), Code::Aborted);
     assert_eq!(answered("refused, with no code".to_string()), Code::Aborted);
+}
+
+/// "Not known" is the one reason that is not a refusal (the contract's
+/// refusals table, [`crate::refusals::is_refusal`]); a component answering
+/// it reaches the plugin as the table gives it, UNKNOWN with its reason
+/// beside it, for the SDK to raise as not known.
+#[test]
+fn not_known_alone_is_no_refusal_and_reaches_the_plugin_as_unknown_with_its_reason() {
+    let none_refusals: Vec<RefusalReason> = (0..=i32::from(u8::MAX))
+        .filter_map(|number| RefusalReason::try_from(number).ok())
+        .filter(|reason| !crate::refusals::is_refusal(*reason))
+        .collect();
+    assert_eq!(none_refusals, vec![RefusalReason::OutcomeNotKnown]);
+    let words = "the commit's outcome is not known";
+    let status = super::refused(meridian_bus::BusError::HandlerFailed {
+        topic: "platform.book.command.record-entry".into(),
+        detail: meridian_bus::refusal(RefusalReason::OutcomeNotKnown as i32, words),
+    });
+    assert_eq!(status.code(), Code::Unknown);
+    assert_eq!(status.message(), words);
+    assert_eq!(reason(&status), Some(RefusalReason::OutcomeNotKnown));
+}
+
+/// A component's refusal reaches the plugin with the retry-after the
+/// contract's refusals table fixes for its reason
+/// ([`crate::refusals::retry_after_seconds`]), beside the status the table
+/// gives it; never a figure the component's refusal carried. A reason the
+/// table fixes none for carries none, and one whose every refusal carries
+/// its own is held in the load test above.
+#[test]
+fn every_refusal_reason_with_a_fixed_retry_after_carries_the_tables_figure() {
+    let carried = |detail: String| {
+        let status = super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: "platform.street.command.record-holding".into(),
+            detail,
+        });
+        let bytes = status
+            .metadata()
+            .get_bin(crate::REFUSAL_METADATA)
+            .expect("a refusal")
+            .to_bytes()
+            .expect("base64 on the wire");
+        let refusal = Refusal::decode(bytes.as_ref()).expect("a Refusal");
+        (status.code(), refusal.retry_after_seconds)
+    };
+    let mut fixed = 0;
+    for number in 1..=i32::from(u8::MAX) {
+        let Ok(refusal) = RefusalReason::try_from(number) else {
+            continue;
+        };
+        if crate::refusals::retry_after_per_refusal(refusal)
+            || refusal == RefusalReason::ShardFenced
+        {
+            continue;
+        }
+        let name = refusal.as_str_name();
+        let status = crate::refusals::status_of(refusal).expect("a reason has a status");
+        match crate::refusals::retry_after_seconds(refusal) {
+            Some(seconds) => {
+                fixed += 1;
+                assert_eq!(
+                    carried(meridian_bus::refusal(number, "refused")),
+                    (status, seconds),
+                    "{name}"
+                );
+                assert_eq!(
+                    carried(meridian_bus::refusal_retrying(
+                        number,
+                        seconds + 7,
+                        "refused"
+                    )),
+                    (status, seconds),
+                    "{name}: the table's figure, not the component's"
+                );
+            }
+            None => assert_eq!(
+                carried(meridian_bus::refusal(number, "refused")),
+                (status, 0),
+                "{name}"
+            ),
+        }
+    }
+    assert!(fixed > 0, "the table fixes a retry-after for some reason");
 }
 
 /// The two reasons whose status the contract's refusals table changed from

@@ -917,8 +917,10 @@ pub(super) async fn launch(
             limits,
             shards,
             standby: !field(&fields, "standby").is_empty(),
+            approved_egress_hosts: Vec::new(),
         },
-        std::time::Duration::from_secs(40),
+        // Past the conductor's three asks of the launcher.
+        std::time::Duration::from_secs(70),
     )
     .await;
     match launched {
@@ -1279,7 +1281,7 @@ mod tests {
             source_registry: "community".into(),
             ..Default::default()
         };
-        assert!(runs_here(&installed, &[version("v25")]).is_ok());
+        assert!(runs_here(&installed, &[version("v31")]).is_ok());
         let why = runs_here(&installed, &[version("v99")]).unwrap_err();
         assert!(
             why.starts_with("needs contract v99; this deployment runs v"),

@@ -9,7 +9,7 @@ use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
     AccountRecord, DefineAccountRequest, DiagnosticBundle, DiagnosticBundleReceipt,
     LinkConnectivityRequest, MapVenueAccountRequest, PluginConfiguration,
-    PluginConfigurationRequest, ReadVenueCatalogueReply, ReadVenueCatalogueRequest,
+    ReadPluginConfigurationRequest, ReadVenueCatalogueReply, ReadVenueCatalogueRequest,
     RedeemClaimCodeReply, SetConnectivityAvailableRequest, VenueCatalogue, VenueCatalogueEvent,
     VenueOrderType,
 };
@@ -188,8 +188,8 @@ async fn configuration(h: &Harness, instance: &str) -> PluginConfiguration {
         .as_instance(instance)
         .call(
             PLUGIN_CONFIGURATION,
-            "meridian.v1.PluginConfigurationRequest",
-            PluginConfigurationRequest {}.encode_to_vec(),
+            "meridian.v1.ReadPluginConfigurationRequest",
+            ReadPluginConfigurationRequest {}.encode_to_vec(),
             None,
             None,
         )
@@ -294,6 +294,98 @@ async fn a_deployment_admin_makes_it_available_and_an_ems_admin_links_it_to_one_
     // Setting what stands records nothing.
     link(&h, "fix-1", "ems-2", vec![]).await.unwrap();
     assert_eq!(h.store.connectivity_link_changes("fix-1").unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_link_made_as_another_conductor_withdraws_it_never_writes_its_availability_back() {
+    // review-f6-writes: two conductors over one database, each sharing its
+    // snapshot until its own next change (crate::shared). A link made from
+    // the one's snapshot after the other withdrew the plugin must not write
+    // `available` back: the link is read where it is written.
+    let backend = Arc::new(MemoryBackend::new());
+    let store = Arc::new(MemoryStore::new());
+    for (instance, role) in [("fix-1", "connectivity"), ("ems-1", "ems")] {
+        store
+            .record_plugin(&KnownPlugin {
+                plugin_instance_id: instance.into(),
+                roles: vec![role.into()],
+                last_reported_at_ns: 0,
+            })
+            .unwrap();
+    }
+    let conductor = |instance: &'static str| {
+        let bus = Arc::new(Bus::single(
+            instance,
+            backend.clone(),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let shared = Arc::new(crate::shared::Shared::new(store.clone() as Arc<dyn Store>));
+        serve(
+            Arc::clone(&bus),
+            shared.clone() as Arc<dyn Store>,
+            Arc::new(FixedClock),
+            Arc::new(NoPlatform),
+            Arc::new(SettingsKey::holding(&[7u8; 32])),
+        );
+        (bus, shared)
+    };
+    let ((one, one_shares), (two, _)) = (conductor("dashboard"), conductor("dashboard-2"));
+    let available = |bus: Arc<Bus>, available: bool| async move {
+        ask::<_, ConnectivityLink>(
+            &bus,
+            SET_CONNECTIVITY_AVAILABLE,
+            "meridian.v1.SetConnectivityAvailableRequest",
+            SetConnectivityAvailableRequest {
+                connectivity_instance_id: "fix-1".into(),
+                available,
+                note: String::new(),
+            },
+            ADA,
+        )
+        .await
+    };
+    let shared_available = || one_shares.snapshot_shared().unwrap().connectivity["fix-1"].available;
+
+    available(two.clone(), true).await.unwrap();
+    // The first conductor changes something of its own, and so reads the
+    // plugin available, and keeps what it read.
+    one_shares
+        .put_account(&AccountRecord {
+            account_id: "ACC-1".into(),
+            name: "Desk one".into(),
+            state: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(shared_available());
+    // The second withdraws it: the first's snapshot still says available.
+    available(two.clone(), false).await.unwrap();
+    assert!(
+        shared_available(),
+        "the first conductor's snapshot is shared"
+    );
+
+    let said = ask::<_, ConnectivityLink>(
+        &one,
+        LINK_CONNECTIVITY,
+        "meridian.v1.LinkConnectivityRequest",
+        LinkConnectivityRequest {
+            connectivity_instance_id: "fix-1".into(),
+            ems_instance_id: "ems-1".into(),
+            users: vec![],
+            note: String::new(),
+        },
+        ADA,
+    )
+    .await;
+    let standing = store.snapshot().unwrap().connectivity["fix-1"].clone();
+    assert_eq!(
+        (standing.available, standing.ems_instance_id.as_str()),
+        (false, ""),
+        "the withdrawal stands, and an unavailable plugin is linked to no ems ({said:?})"
+    );
+    let refused = said.unwrap_err();
+    assert!(refused.contains("is not available"), "{refused}");
 }
 
 #[tokio::test]
@@ -496,8 +588,8 @@ async fn the_dashboard_reads_each_link_and_each_ems_map_with_the_access_records(
     let records: meridian_domain::v1::AccessRecords = ask(
         h.as_instance("dashboard"),
         crate::service::ACCESS_RECORDS,
-        "meridian.v1.AccessRecordsRequest",
-        meridian_domain::v1::AccessRecordsRequest {},
+        "meridian.v1.ReadAccessRecordsRequest",
+        meridian_domain::v1::ReadAccessRecordsRequest {},
         ADA,
     )
     .await
@@ -509,5 +601,113 @@ async fn the_dashboard_reads_each_link_and_each_ems_map_with_the_access_records(
     assert_eq!(
         records.venue_account_maps[0].mappings[0].account_id,
         growth.account_id
+    );
+}
+
+#[tokio::test]
+async fn a_link_made_over_another_conductors_unlink_tells_the_plugins_it_changes() {
+    // W11.21 (contract v22): each plugin whose configuration a change moves
+    // is told. Conductor one holds a snapshot with fix-1 linked to ems-1;
+    // conductor two unlinks it; one links it again (review-p31b-5b F1). The
+    // stored link changed ("" -> ems-1) though one's snapshot shows none, so
+    // fix-1 and ems-1 are told all the same.
+    let backend = Arc::new(MemoryBackend::new());
+    let store = Arc::new(MemoryStore::new());
+    for (instance, role) in [("fix-1", "connectivity"), ("ems-1", "ems")] {
+        store
+            .record_plugin(&KnownPlugin {
+                plugin_instance_id: instance.into(),
+                roles: vec![role.into()],
+                last_reported_at_ns: 0,
+            })
+            .unwrap();
+    }
+    let conductor = |instance: &'static str| {
+        let bus = Arc::new(Bus::single(
+            instance,
+            backend.clone(),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let shared = Arc::new(crate::shared::Shared::new(store.clone() as Arc<dyn Store>));
+        serve(
+            Arc::clone(&bus),
+            shared.clone() as Arc<dyn Store>,
+            Arc::new(FixedClock),
+            Arc::new(NoPlatform),
+            Arc::new(SettingsKey::holding(&[7u8; 32])),
+        );
+        (bus, shared)
+    };
+    let ((one, one_shares), (two, _)) = (conductor("dashboard"), conductor("dashboard-2"));
+    let link = |bus: Arc<Bus>, ems: &'static str| async move {
+        ask::<_, ConnectivityLink>(
+            &bus,
+            LINK_CONNECTIVITY,
+            "meridian.v1.LinkConnectivityRequest",
+            LinkConnectivityRequest {
+                connectivity_instance_id: "fix-1".into(),
+                ems_instance_id: ems.into(),
+                users: vec![],
+                note: String::new(),
+            },
+            ADA,
+        )
+        .await
+    };
+    ask::<_, ConnectivityLink>(
+        &two,
+        SET_CONNECTIVITY_AVAILABLE,
+        "meridian.v1.SetConnectivityAvailableRequest",
+        SetConnectivityAvailableRequest {
+            connectivity_instance_id: "fix-1".into(),
+            available: true,
+            note: String::new(),
+        },
+        ADA,
+    )
+    .await
+    .unwrap();
+    link(two.clone(), "ems-1").await.unwrap();
+    // One reads the plugin linked, and keeps what it read.
+    one_shares
+        .put_account(&AccountRecord {
+            account_id: "ACC-1".into(),
+            name: "Desk one".into(),
+            state: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        one_shares.snapshot_shared().unwrap().connectivity["fix-1"].ems_instance_id,
+        "ems-1"
+    );
+    // Two unlinks it.
+    link(two.clone(), "").await.unwrap();
+    assert_eq!(
+        store.snapshot().unwrap().connectivity["fix-1"].ems_instance_id,
+        ""
+    );
+    let mut announced = one.subscribe_every(crate::service::PLUGIN_CONFIGURATION_CHANGED);
+    // One links it again: the stored link changes "" -> ems-1.
+    let relinked = link(one.clone(), "ems-1").await.unwrap();
+    assert_eq!(relinked.ems_instance_id, "ems-1");
+    assert_eq!(
+        store.connectivity_link_changes("fix-1").unwrap().len(),
+        4,
+        "available, linked, unlinked, linked again: each recorded"
+    );
+    let mut told = std::collections::BTreeSet::new();
+    while let Ok(Some(delivery)) =
+        tokio::time::timeout(Duration::from_millis(500), announced.recv()).await
+    {
+        let event = meridian_domain::v1::PluginConfigurationChangedEvent::decode(
+            &delivery.envelope.payload[..],
+        )
+        .unwrap();
+        told.insert(event.plugin_instance_id);
+    }
+    assert!(
+        told.contains("fix-1") && told.contains("ems-1"),
+        "the stored link changed, so the connectivity plugin and its ems are told: told {told:?}"
     );
 }

@@ -3,9 +3,8 @@ role, end to end on the plugin harness (contract v15; plans/access-is-granted-
 per-role, "What the tests prove", the e2e; decisions/033).
 
 Core's stand-in launched twice holding `custody` and `operations` (the
-plan's Q5): `both`, registering as a plugin built before v15, so its
-role-less pages serve both (step 3); and `tools`, registering as one built at
-v15, its pages naming both roles and three MCP tools each naming its own
+plan's Q5): `both`, its pages and settings naming both roles (step 3); and
+`tools`, its pages naming both roles and three MCP tools each naming its own
 (steps 5 and 6). Four people beside the harness's admin, who holds All
 plugins (admin): Ada (write on operations, read on custody), Ben (write on
 custody, read on operations), Cat (admin on custody alone) and Dan (admin on
@@ -21,9 +20,9 @@ person does, or an agent's client through the deployment's MCP surface:
    Dan is refused the link naming custody; each is refused setting a value
    that serves both roles; the harness's admin, All plugins (admin), does
    both.
-3. Registration. Built before v15, the two-role plugin registers, and its
-   pages serve both roles: Cat, administering custody alone, opens its
-   Account links page under Manage.
+3. Registration. The two-role plugin registers, its pages naming both
+   roles: Cat, administering custody alone, opens its Account links page
+   under Manage.
 7. The sidecar logs each act sent for a person with the roles it was
    admitted under (read before step 4 launches `both` again).
 4. A role added at launch. `both` launched again holding a third role, oms:
@@ -46,8 +45,8 @@ person does, or an agent's client through the deployment's MCP surface:
    tool's path as on a page's.
 
 The single-role plugins' runs -- harness-check, e2e-activity, e2e-tickets,
-e2e-plugin-page, e2e-dashboard-accounts -- pass unmodified on v15 beside
-this (step 7 of the plan).
+e2e-plugin-page, e2e-dashboard-accounts -- pass beside this (step 7 of the
+plan).
 
 Run from the repository's root by the Makefile, which builds the images and
 copies the harness out first; standard library only.
@@ -205,7 +204,7 @@ def run():
              f"{(done.stdout + done.stderr)[-400:]}")
     runner("settings", "poll_minutes=20")
 
-    # 3. Built before v15, its role-less pages serve both roles.
+    # 3. Its pages, naming both roles, serve both.
     page = runner("page", "--level", "admin", "/admin/accounts", person="cat")
     must(page.startswith("200"), f"step 3, Cat opens Account links under Manage: {page[:200]}")
 
@@ -213,7 +212,7 @@ def run():
     # before step 4 launches `both`'s sidecar again.
     logs = re.sub(r"\x1b\[[0-9;]*m", "", compose("logs", "--no-color", check=False).stdout)
     acts = [line for line in logs.splitlines() if "sent for a person" in line]
-    for topic, role in [("record-opening-balance", "operations"), ("record-statement", "custody"),
+    for topic, role in [("record-opening-balance", "operations"), ("record-holdings-statement", "custody"),
                         ("link-external-account", "custody")]:
         must(any(topic in line and f'roles="{role}"' in line for line in acts),
              f"step 7: no {topic} sent for a person was logged with the role {role}")
@@ -239,7 +238,7 @@ def run():
         roles = claims(person=person, level=level)["roles"]
         must(roles == held, f"step 4, {person}'s session carries nothing on oms: {roles}")
 
-    # 5 and 6 on `tools`, built at v15: its external account linked to an
+    # 5 and 6 on `tools`: its external account linked to an
     # account of its own, the same grants, a row each.
     runner("ready", "--instance", "tools")
     second = runner("account", "Tools Brokerage", "--instance", "tools").strip()
@@ -337,7 +336,7 @@ def run():
 
     took = int(time.time() - started)
     print(f"e2e-access-per-role OK in {took}s: on the plugin harness, a plugin holding custody and "
-          "operations, built before v15, registers with its pages serving both; a person writing "
+          "operations registers with its pages naming both; a person writing "
           "operations and reading custody records an opening balance and is refused a holdings "
           "statement by the sidecar, naming custody and her read on it, and one writing custody "
           "the reverse, naming operations; nothing is sent under View; an admin of custody alone "

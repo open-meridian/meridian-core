@@ -413,7 +413,8 @@
     "meridian.v1.AsReported": "shared",
     "meridian.v1.RawRecordRef": "shared",
     "meridian.v1.Provenance": "shared",
-    "meridian.v1.Backfill": "shared"
+    "meridian.v1.Backfill": "shared",
+    "meridian.v1.TradingInstructionTarget": "bor"
   },
   "identifiers": {
     "instrument": "meridian.v1.InstrumentRecord",
@@ -423,8 +424,8 @@
   "operations": {
     "AcceptExecution": "meridian.v1.AcceptExecutionRequest",
     "AcknowledgeAlert": "meridian.v1.AcknowledgeAlertRequest",
-    "AcknowledgeFlag": "meridian.v1.AcknowledgeFlagRequest",
-    "AnswerPriceBatch": "meridian.v1.PriceBatchReply",
+    "AcknowledgeFlag": "meridian.v1.AcknowledgeOrderConditionRequest",
+    "AnswerPriceBatch": "meridian.v1.AnswerPriceBatchRequest",
     "BookOrder": "meridian.v1.BookOrderRequest",
     "CloseBreaksAsCleared": "meridian.v1.CloseBreaksAsClearedRequest",
     "ComputeDate": "meridian.v1.ComputeDateRequest",
@@ -438,6 +439,7 @@
     "LinkExternalAccount": "meridian.v1.LinkExternalAccountRequest",
     "ListAccountAttributes": "meridian.v1.ListAccountAttributesRequest",
     "ListAccountFigures": "meridian.v1.ListAccountFiguresRequest",
+    "ListAccounts": "meridian.v1.ListAccountsRequest",
     "ListActivities": "meridian.v1.ListActivitiesRequest",
     "ListAlerts": "meridian.v1.ListAlertsRequest",
     "ListBars": "meridian.v1.ListBarsRequest",
@@ -484,12 +486,11 @@
     "QueryLake": "meridian.v1.QueryLakeRequest",
     "RaiseAlert": "meridian.v1.RaiseAlertRequest",
     "ReResolveActivity": "meridian.v1.ReResolveActivityRequest",
-    "ReadAccountsForLinking": "meridian.v1.AccountsRequest",
     "ReadAgentOrdersDemoOnly": "meridian.v1.ReadAgentOrdersDemoOnlyRequest",
     "ReadCalendar": "meridian.v1.ReadCalendarRequest",
     "ReadJobAnswer": "meridian.v1.ReadJobAnswerRequest",
     "ReadLocalRecordOrders": "meridian.v1.ReadLocalRecordOrdersRequest",
-    "ReadOrderHistory": "meridian.v1.OrderHistoryRequest",
+    "ReadOrderHistory": "meridian.v1.ReadOrderHistoryRequest",
     "ReadStaleReferenceActionsPermitted": "meridian.v1.ReadStaleReferenceActionsPermittedRequest",
     "ReadTemplate": "meridian.v1.ReadTemplateRequest",
     "ReadVenueCatalogue": "meridian.v1.ReadVenueCatalogueRequest",
@@ -552,17 +553,23 @@
     "SetAllocationInstruction": "meridian.v1.SetAllocationInstructionRequest",
     "SetWorkingCondition": "meridian.v1.SetWorkingConditionRequest",
     "SidecarCallAsServiceAccount": "meridian.v1.CallAsServiceAccountRequest",
+    "SidecarDeleteKeptState": "meridian.v1.DeleteKeptStateRequest",
     "SidecarFileTicket": "meridian.v1.FileTicketRequest",
     "SidecarHeartbeat": "meridian.v1.HeartbeatRequest",
+    "SidecarIssueAgentToken": "meridian.v1.IssueAgentTokenRequest",
     "SidecarLeave": "meridian.v1.LeaveRequest",
-    "SidecarPluginAccess": "meridian.v1.PluginAccessRequest",
-    "SidecarReadFiledTickets": "meridian.v1.ReadFiledTicketsRequest",
+    "SidecarListFiledTickets": "meridian.v1.ListFiledTicketsRequest",
+    "SidecarListKeptState": "meridian.v1.ListKeptStateRequest",
+    "SidecarNow": "meridian.v1.NowRequest",
+    "SidecarReadKeptState": "meridian.v1.ReadKeptStateRequest",
+    "SidecarReadPluginAccess": "meridian.v1.ReadPluginAccessRequest",
     "SidecarReadPreparedCall": "meridian.v1.ReadPreparedCallRequest",
     "SidecarRecordMove": "meridian.v1.RecordMoveRequest",
     "SidecarRegister": "meridian.v1.RegisterRequest",
     "SidecarSetOwnSettings": "meridian.v1.SetOwnSettingsRequest",
     "SidecarWatchAccountScope": "meridian.v1.WatchAccountScopeRequest",
-    "SidecarWatchSettings": "meridian.v1.WatchSettingsRequest"
+    "SidecarWatchSettings": "meridian.v1.WatchSettingsRequest",
+    "SidecarWriteKeptState": "meridian.v1.WriteKeptStateRequest"
   },
   "entries": [
     {
@@ -644,7 +651,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.Job.reporting_currency",
+      "name": "meridian.v1.Job.reporting_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty answers each account in its base currency",
       "intent": "names the currency a job's figures are converted to (W12.1; approved 2026-10-19)",
@@ -967,7 +974,7 @@
       "type": "repeated message DerivedSeries",
       "empty": "none for a one-off job, and for a standing job none of whose figures is keyed by subject and series",
       "intent": "carries a standing job's figures keyed by subject and series, as its events carry them (W12.4; contract v30, approved 2026-11-09)",
-      "meaning": "each a DerivedSeries as DerivedSeriesUpdatedEvent.values carries it -- its rule the definition and version, its inputs the datasets and the as-of each was read at -- set only for a standing job, so a catch-up after a gap or a loss marker returns what the events carry; read in ReadJobAnswer's pages, the figures first, then these, then what was not evaluated",
+      "meaning": "each a DerivedSeries as DerivedSeriesChangedEvent.values carries it -- its rule the definition and version, its inputs the datasets and the as-of each was read at -- set only for a standing job, so a catch-up after a gap or a loss marker returns what the events carry; read in ReadJobAnswer's pages, the figures first, then these, then what was not evaluated",
       "not_meaning": "a recorded row: published, never recorded; or a one-off job's figures, which figures carries",
       "filled": "decided",
       "filled_by": "analytics",
@@ -1707,7 +1714,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.InputPrice.source_ns",
+      "name": "meridian.v1.InputPrice.source_time_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
@@ -2315,7 +2322,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.batch_id",
+      "name": "meridian.v1.AnswerPriceBatchRequest.batch_id",
       "type": "identifier message",
       "empty": "never empty",
       "intent": "names the batch answered",
@@ -2328,7 +2335,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.values",
+      "name": "meridian.v1.AnswerPriceBatchRequest.values",
       "type": "repeated message PricedUnit",
       "empty": "never empty",
       "intent": "carries a value per unit for each instrument and scenario",
@@ -2341,7 +2348,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.sensitivities",
+      "name": "meridian.v1.AnswerPriceBatchRequest.sensitivities",
       "type": "repeated message Sensitivity",
       "empty": "empty in v26",
       "intent": "carries the sensitivities a model declares (the first release, §3 rule 4)",
@@ -2354,7 +2361,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.PriceBatchReply.pricing_instance_id",
+      "name": "meridian.v1.AnswerPriceBatchRequest.pricing_instance_id",
       "type": "identifier instance",
       "empty": "never empty: the sidecar stamps it",
       "intent": "names the answering instance",
@@ -3359,7 +3366,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.job_id",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.job_id",
       "type": "identifier message",
       "empty": "never empty",
       "intent": "names the standing job a figure is of (W12.4; approved by 1057)",
@@ -3372,7 +3379,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.client_instance_id",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.client_instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the instance holding the job that alone hears this event (W12.4; approved 2026-11-09, step 3c's question 2)",
@@ -3385,7 +3392,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.values",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.values",
       "type": "repeated message DerivedSeries",
       "bounds": {
         "count": [
@@ -3404,7 +3411,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.figures",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.figures",
       "type": "repeated message Figure",
       "bounds": {
         "count": [
@@ -3423,7 +3430,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.not_evaluated",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.not_evaluated",
       "type": "repeated message NotEvaluated",
       "bounds": {
         "count": [
@@ -3442,7 +3449,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.sequence",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.sequence",
       "type": "integer",
       "unit": "events in the job's sequence",
       "empty": "never zero",
@@ -3657,7 +3664,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.EntryMeta.event_time_ns",
+      "name": "meridian.v1.EntryMeta.published_at_ns",
       "type": "moment",
       "empty": "0 for the book's own act",
       "intent": "records when the message that caused the entry was sent",
@@ -3753,7 +3760,7 @@
       "type": "text",
       "empty": "empty where none was sent",
       "intent": "records the key the command came with",
-      "meaning": "the plugin's key, as sent",
+      "meaning": "the plugin's key, as sent; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the message identifier",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -4826,7 +4833,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -5579,7 +5586,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -6740,7 +6747,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -6831,7 +6838,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -6935,7 +6942,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -7000,7 +7007,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -7307,7 +7314,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account",
+      "meaning": "the plugin's own key for the command, derived from its source -- the statement and its row -- as FIX's ClOrdID; per account; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "operations",
@@ -7774,7 +7781,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListPositionsReply.as_of",
+      "name": "meridian.v1.ListPositionsReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -7904,7 +7911,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListBreaksReply.as_of",
+      "name": "meridian.v1.ListBreaksReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -8055,7 +8062,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListAccountFiguresReply.as_of",
+      "name": "meridian.v1.ListAccountFiguresReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -8414,7 +8421,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListAccountAttributesReply.as_of",
+      "name": "meridian.v1.ListAccountAttributesReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -8885,7 +8892,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Order.dealt_currency",
+      "name": "meridian.v1.Order.dealt_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the instrument is a pair",
       "intent": "says which currency of a pair the quantity is in",
@@ -8898,7 +8905,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Order.quote_currency",
+      "name": "meridian.v1.Order.quote_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the order is in a currency's cash instrument traded against another currency",
       "intent": "names an FX order's other currency, so a market order names its pair (W11.1)",
@@ -11286,7 +11293,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Placement.destination",
+      "name": "meridian.v1.Placement.destination_venue_id",
       "type": "identifier venue",
       "empty": "empty where the broker chooses",
       "intent": "names the placement's destination (requirement 56)",
@@ -12299,7 +12306,7 @@
       "type": "text",
       "empty": "never empty",
       "intent": "carries the venue's execution ID",
-      "meaning": "the venue's, or one the plugin derived deterministically (requirement 33); an external reference, deduplicating a repeated fact",
+      "meaning": "the venue's, or one the plugin derived deterministically (requirement 33); an external reference, deduplicating a repeated fact; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the book's execution ID",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -14002,7 +14009,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ProposeOrderRequest.dealt_currency",
+      "name": "meridian.v1.ProposeOrderRequest.dealt_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless a pair",
       "intent": "says the dealt currency of a pair",
@@ -14015,7 +14022,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ProposeOrderRequest.quote_currency",
+      "name": "meridian.v1.ProposeOrderRequest.quote_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the order is in a currency's cash instrument traded against another currency",
       "intent": "names the pair's quote currency on an FX order (W11.1)",
@@ -14398,7 +14405,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "portfolio",
@@ -14735,7 +14742,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -14787,7 +14794,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "oms",
@@ -14901,7 +14908,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "compliance",
@@ -14975,7 +14982,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "compliance",
@@ -15001,7 +15008,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "oms",
@@ -15108,7 +15115,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "ems",
@@ -15337,7 +15344,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.CreatePlacementRequest.destination",
+      "name": "meridian.v1.CreatePlacementRequest.destination_venue_id",
       "type": "identifier venue",
       "empty": "empty where the broker chooses",
       "intent": "names the destination",
@@ -15447,7 +15454,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "ems",
@@ -15785,7 +15792,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -15849,7 +15856,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "ems",
@@ -15914,7 +15921,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "ems",
@@ -15990,6 +15997,11 @@
         {
           "value": "PLACEMENT_EVENT_OUTCOME_RESOLVED",
           "meaning": "an unknown outcome resolved by asking the venue, never by resending"
+        },
+        {
+          "value": "PLACEMENT_EVENT_SEND_INTENDED",
+          "meaning": "the intent to send a new order or a replace to the venue, recorded before it is sent; never for a cancel",
+          "since": "v31"
         }
       ],
       "empty": "never unspecified",
@@ -16314,7 +16326,7 @@
       "type": "text",
       "empty": "never empty on a venue's fact",
       "intent": "carries the venue's execution ID",
-      "meaning": "the venue's, or derived deterministically (requirement 33); a fact repeated with it is applied once",
+      "meaning": "the venue's, or derived deterministically (requirement 33); a fact repeated with it is applied once; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the book's ID",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -16670,7 +16682,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -16936,7 +16948,7 @@
       "type": "text",
       "empty": "empty is none: the fact is applied once by its message identifier alone",
       "intent": "lets the report be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the report; a second with the same key and the same content is answered as the first was, no second charge recorded; one with other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the report; a second with the same key and the same content is answered as the first was, no second charge recorded; one with other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier; or the venue's charge or fill ID, from which the plugin may derive it",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -16977,7 +16989,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ReportValueDateRollRequest.pair",
+      "name": "meridian.v1.ReportValueDateRollRequest.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -17115,7 +17127,7 @@
       "type": "text",
       "empty": "empty is none: the fact is applied once by its message identifier alone",
       "intent": "lets the report be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the report; a second with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the report; a second with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -17372,7 +17384,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.order_id",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.order_id",
       "type": "text",
       "empty": "never empty",
       "intent": "names the order the command is on",
@@ -17385,7 +17397,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.condition",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.condition",
       "type": "enum OrderCondition",
       "allowed": [
         {
@@ -17440,7 +17452,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.reason",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.reason",
       "type": "text",
       "empty": "empty where none is given",
       "intent": "says why",
@@ -17453,11 +17465,11 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.AcknowledgeFlagRequest.idempotency_key",
+      "name": "meridian.v1.AcknowledgeOrderConditionRequest.idempotency_key",
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "oms",
@@ -17732,7 +17744,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -17771,7 +17783,7 @@
       "type": "text",
       "empty": "empty is none: the command is applied once by its message identifier alone",
       "intent": "lets a command be retried after a lost reply and applied once",
-      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the plugin's own key for the command, as FIX's ClOrdID; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the envelope's message identifier, which the sidecar mints per message; nothing the book reads for meaning",
       "filled": "as-reported",
       "filled_by": "compliance",
@@ -18014,7 +18026,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.order",
+      "name": "meridian.v1.OrderChangedEvent.order",
       "type": "message Order",
       "empty": "never unset",
       "intent": "delivers the order as it now stands",
@@ -18027,7 +18039,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.changed",
+      "name": "meridian.v1.OrderChangedEvent.changed",
       "type": "repeated text",
       "empty": "empty on the record's first delivery",
       "intent": "says what changed on the order",
@@ -18040,7 +18052,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.entry",
+      "name": "meridian.v1.OrderChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the change",
@@ -18053,7 +18065,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.journal",
+      "name": "meridian.v1.OrderChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -18066,7 +18078,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.cause",
+      "name": "meridian.v1.OrderChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -18079,7 +18091,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.placement",
+      "name": "meridian.v1.PlacementChangedEvent.placement",
       "type": "message Placement",
       "empty": "never unset",
       "intent": "delivers the placement as it now stands",
@@ -18092,7 +18104,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.changed",
+      "name": "meridian.v1.PlacementChangedEvent.changed",
       "type": "repeated text",
       "empty": "empty on the record's first delivery",
       "intent": "says what changed on the placement",
@@ -18105,7 +18117,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.entry",
+      "name": "meridian.v1.PlacementChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the change",
@@ -18118,7 +18130,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.journal",
+      "name": "meridian.v1.PlacementChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -18131,7 +18143,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.cause",
+      "name": "meridian.v1.PlacementChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -18287,7 +18299,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.locate",
+      "name": "meridian.v1.LocateChangedEvent.locate",
       "type": "message Locate",
       "empty": "never unset",
       "intent": "delivers the locate as it now stands",
@@ -18300,7 +18312,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.entry",
+      "name": "meridian.v1.LocateChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the change",
@@ -18313,7 +18325,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.journal",
+      "name": "meridian.v1.LocateChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -18326,7 +18338,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.cause",
+      "name": "meridian.v1.LocateChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -18443,7 +18455,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListOrdersReply.as_of",
+      "name": "meridian.v1.ListOrdersReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered",
@@ -18472,8 +18484,8 @@
       "name": "meridian.v1.ListOrdersReply.placements",
       "type": "repeated message Placement",
       "empty": "empty where none is in scope, or none changed above `since`",
-      "intent": "answers the placements, each as PlacementUpdated carries it",
-      "meaning": "each whole; with `since`, those whose last change is above it, which a catch-up of PlacementUpdated reads; a connectivity plugin's, those naming its instance",
+      "intent": "answers the placements, each as PlacementChanged carries it",
+      "meaning": "each whole; with `since`, those whose last change is above it, which a catch-up of PlacementChanged reads; a connectivity plugin's, those naming its instance",
       "not_meaning": "placements outside the reader's scope",
       "filled": "decided",
       "filled_by": "bor",
@@ -18508,7 +18520,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.account_id",
+      "name": "meridian.v1.ReadOrderHistoryRequest.account_id",
       "type": "identifier account",
       "empty": "never empty",
       "intent": "names the order's account",
@@ -18521,7 +18533,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.order_id",
+      "name": "meridian.v1.ReadOrderHistoryRequest.order_id",
       "type": "text",
       "empty": "never empty",
       "intent": "names the order whose history is read",
@@ -18534,7 +18546,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.page_size",
+      "name": "meridian.v1.ReadOrderHistoryRequest.page_size",
       "type": "integer",
       "bounds": {
         "range": {
@@ -18555,7 +18567,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryRequest.cursor",
+      "name": "meridian.v1.ReadOrderHistoryRequest.cursor",
       "type": "text",
       "empty": "empty is the first page",
       "intent": "continues a read where its last page ended",
@@ -18568,7 +18580,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryReply.entries",
+      "name": "meridian.v1.ReadOrderHistoryReply.entries",
       "type": "repeated message EntryMeta",
       "empty": "never empty for an order the book holds",
       "intent": "answers the order's journal from its first entry",
@@ -18581,7 +18593,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderHistoryReply.next_cursor",
+      "name": "meridian.v1.ReadOrderHistoryReply.next_cursor",
       "type": "text",
       "empty": "empty when nothing follows",
       "intent": "says where the next page starts",
@@ -18659,7 +18671,7 @@
       "unit": "numbers in the control partition",
       "empty": "never 0 once an instruction was set",
       "intent": "says where in the control partition they were read",
-      "meaning": "the control partition's sequence; it always equals the control partition's head in the reply's as_of",
+      "meaning": "the control partition's sequence; it always equals the control partition's head in the reply's watermark",
       "not_meaning": "a time",
       "filled": "decided",
       "filled_by": "bor",
@@ -18668,7 +18680,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListTradingInstructionsReply.as_of",
+      "name": "meridian.v1.ListTradingInstructionsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered",
@@ -18767,7 +18779,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListLocatesReply.as_of",
+      "name": "meridian.v1.ListLocatesReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered",
@@ -19852,7 +19864,7 @@
       "empty": "never unset",
       "intent": "answers the cross as recorded",
       "meaning": "with its minted identifier",
-      "not_meaning": "the orders it filled, which OrderUpdated carries",
+      "not_meaning": "the orders it filled, which OrderChanged carries",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v24",
@@ -19918,12 +19930,12 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.booking",
+      "name": "meridian.v1.BookingChangedEvent.booking",
       "type": "message Booking",
       "empty": "never unset",
       "intent": "delivers the booking whole (W11.30)",
       "meaning": "its whole new state, safe to apply twice",
-      "not_meaning": "the order, which OrderUpdated delivers",
+      "not_meaning": "the order, which OrderChanged delivers",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v24",
@@ -20101,7 +20113,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Alert.due_by",
+      "name": "meridian.v1.Alert.due_by_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "zero unless the alert is a held booking's; zero too, from v26, where no operations instance is launched or none declares a deadline, and on every held booking raised before v26",
@@ -20438,7 +20450,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.entry",
+      "name": "meridian.v1.BookingChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the act",
@@ -20451,7 +20463,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.journal",
+      "name": "meridian.v1.BookingChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -20464,7 +20476,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.cause",
+      "name": "meridian.v1.BookingChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -20633,7 +20645,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListBookingsReply.as_of",
+      "name": "meridian.v1.ListBookingsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered (approved 2026-10-14)",
@@ -20693,7 +20705,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListAlertsReply.as_of",
+      "name": "meridian.v1.ListAlertsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says where the read was answered (approved 2026-10-14)",
@@ -20888,12 +20900,12 @@
     {
       "name": "meridian.v1.Execution.package_execution_id",
       "type": "text",
-      "empty": "empty except on a leg's fill",
-      "intent": "links a leg's fill to its package's (FIX SecondaryExecID, 527)",
-      "meaning": "on a leg reported, the package fill's venue_execution_id as reported; on a leg recorded, the package's execution_id",
-      "not_meaning": "a correction's supersedes",
-      "filled": "as-reported",
-      "filled_by": "connectivity",
+      "empty": "empty except on a leg's execution whose package execution the book held when the leg was recorded",
+      "intent": "links a leg's execution to its package's, by the book's own identifier",
+      "meaning": "on a leg's execution: the execution_id of the package's execution first recorded under the leg's sender and package_venue_execution_id, looked up in the leg's own account when the leg is recorded; empty where the book held no such execution then, and never filled in later: package_venue_execution_id always names the package's fill; recorded before contract 31: the package fill's venue execution ID as reported",
+      "not_meaning": "the venue's identifier for the package fill, which is package_venue_execution_id; or a correction's supersedes",
+      "filled": "decided",
+      "filled_by": "bor",
       "since": "v28",
       "stability": "preview",
       "store": "bor"
@@ -20932,9 +20944,9 @@
     {
       "name": "meridian.v1.ReportExecutionRequest.package_execution_id",
       "type": "text",
-      "empty": "empty except on a leg's fill",
-      "intent": "links a leg's fill to its package's (FIX SecondaryExecID, 527)",
-      "meaning": "on a leg reported, the package fill's venue_execution_id as reported; on a leg recorded, the package's execution_id",
+      "empty": "empty: not accepted from a plugin from contract 31",
+      "intent": "linked a leg's fill to its package's before contract 31 (FIX SecondaryExecID, 527)",
+      "meaning": "before contract 31, the package fill's venue_execution_id as reported; from contract 31 a plugin's value is not accepted: the venue's identifier goes in package_venue_execution_id, and the book sets Execution.package_execution_id",
       "not_meaning": "a correction's supersedes",
       "filled": "as-reported",
       "filled_by": "connectivity",
@@ -21438,7 +21450,7 @@
       },
       "empty": "empty: the envelope's message identifier stands for it",
       "intent": "makes a resend of one report apply once",
-      "meaning": "the plugin's key for the report",
+      "meaning": "the plugin's key for the report; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "the broker's event ID",
       "filled": "as-reported",
       "filled_by": "custody",
@@ -21816,7 +21828,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ListLifecycleEventsReply.as_of",
+      "name": "meridian.v1.ListLifecycleEventsReply.watermark",
       "type": "message Watermark",
       "empty": "never empty",
       "intent": "says where a read was answered",
@@ -23427,6 +23439,333 @@
       "store": "bor"
     },
     {
+      "name": "meridian.v1.AcceptExecutionRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "ems",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.AcknowledgeAlertRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "compliance",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.BookOrderRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "oms",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.CorrectBookingRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "oms",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.DontKnowExecutionRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "ems",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.HandOffBookingRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "oms",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ProposeLifecycleEventsRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "servicing",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.RaiseAlertRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "compliance",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.RecordSleeveCrossRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "oms",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReleaseLifecycleEventRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "operations",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReportGiveUpRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.SetAllocationInstructionRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "portfolio",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReportPlacementRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the key for this command, per account: the same command sent again with the same key is answered with the first's reply and applies nothing; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which the sidecar mints per message; a key across accounts",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReportPlacementRequest.change_request_id",
+      "type": "text",
+      "empty": "empty on a new order's send intent and on every other event",
+      "intent": "names the change request a replace's send intent sends",
+      "meaning": "on a send intent for a replace: the change request it sends; a replace takes its own send intent, one per change request",
+      "not_meaning": "the venue's identifier for the replace, or the client order ID the venue sees",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReportPlacementRequest.venue_client_order_id",
+      "type": "text",
+      "empty": "empty on every event but a send intent",
+      "intent": "names the client order ID the venue will see for the send",
+      "meaning": "on a send intent: the client order ID the venue will see, FIX's ClOrdID (11); fixed per placement, so a send repeated after a lost reply carries the same one and the venue refuses the duplicate, and a replace carries its own; after a takeover the venue is asked about the order by it",
+      "not_meaning": "the venue's own order identifier, which venue_order_id carries",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReportExecutionRequest.execution_id_source",
+      "type": "enum ExecutionIdSource",
+      "allowed": [
+        {
+          "value": "EXECUTION_ID_SOURCE_UNSPECIFIED",
+          "meaning": "no source stated"
+        },
+        {
+          "value": "EXECUTION_ID_SOURCE_VENUE",
+          "meaning": "the venue stated venue_execution_id"
+        },
+        {
+          "value": "EXECUTION_ID_SOURCE_DERIVED",
+          "meaning": "venue_execution_id was derived from the fill, by the contract's one derivation, where the venue states none"
+        }
+      ],
+      "empty": "unspecified where no source is stated",
+      "intent": "says where venue_execution_id came from",
+      "meaning": "whether the venue stated the fill's ID or it was derived",
+      "not_meaning": "who executed the fill, or which plugin reported it",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.Execution.execution_id_source",
+      "type": "enum ExecutionIdSource",
+      "allowed": [
+        {
+          "value": "EXECUTION_ID_SOURCE_UNSPECIFIED",
+          "meaning": "no source stated"
+        },
+        {
+          "value": "EXECUTION_ID_SOURCE_VENUE",
+          "meaning": "the venue stated venue_execution_id"
+        },
+        {
+          "value": "EXECUTION_ID_SOURCE_DERIVED",
+          "meaning": "venue_execution_id was derived from the fill, by the contract's one derivation, where the venue states none"
+        }
+      ],
+      "empty": "unspecified where no source was stated",
+      "intent": "says where venue_execution_id came from",
+      "meaning": "as the fact that recorded the execution stated it",
+      "not_meaning": "who executed the fill, or which plugin reported it",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ReportExecutionRequest.package_venue_execution_id",
+      "type": "text",
+      "empty": "empty on every fill but a leg's",
+      "intent": "ties a leg's fill to the package fill it is part of",
+      "meaning": "on a leg's fill: the venue_execution_id of the package fill",
+      "not_meaning": "package_execution_id, the book's own identifier for the package fill",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.Execution.package_venue_execution_id",
+      "type": "text",
+      "empty": "empty on every execution but a leg's",
+      "intent": "ties a leg's execution to the package fill it is part of",
+      "meaning": "on a leg's execution: the venue_execution_id of the package fill, as reported",
+      "not_meaning": "package_execution_id, the book's own identifier for the package fill",
+      "filled": "as-reported",
+      "filled_by": "connectivity",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.EntryMeta.preparer",
+      "type": "message Actor",
+      "empty": "unset where nobody else prepared the act",
+      "intent": "names who prepared an act that another user made",
+      "meaning": "the user who prepared the act, where another user made it",
+      "not_meaning": "the user who made the act, which actor names; an approver",
+      "filled": "derived",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.ListTradingInstructionsReply.restore_pause",
+      "type": "message RestorePause",
+      "empty": "unset when no restore pauses trading",
+      "intent": "says that a restore pauses trading in every account",
+      "meaning": "set while a restore pauses trading in every account, until the restore is resumed: the restore, and the entry that marked the pause",
+      "not_meaning": "a trading instruction: it is not one of instructions, and no person set it",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.RestorePause.restore_id",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the restore that pauses trading",
+      "meaning": "the restore's ID: RST- and a ULID",
+      "not_meaning": "a backup's name, or an entry's ID",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.RestorePause.marked_by",
+      "type": "message JournalRef",
+      "empty": "unset until the mark that begins the pause is recorded",
+      "intent": "says where the book recorded the pause",
+      "meaning": "the entry that marked the pause",
+      "not_meaning": "the entry that lifts it",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
       "name": "meridian.v1.AccountRecord.account_id",
       "type": "identifier account",
       "empty": "never empty",
@@ -24387,7 +24726,7 @@
       "store": "conductor"
     },
     {
-      "name": "meridian.v1.SetDatasetEntitlementRequest.instance",
+      "name": "meridian.v1.SetDatasetEntitlementRequest.instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the plugin instance entitled",
@@ -26131,6 +26470,11 @@
         {
           "value": "TAKEOVER_REASON_RELEASED",
           "meaning": "the lease was free: released by its holder's planned stop, or never held (approved 2026-11-16); a plugin shard's take (ShardTookOver)"
+        },
+        {
+          "value": "TAKEOVER_REASON_RESTORE",
+          "meaning": "taken again after a restore",
+          "since": "v31"
         }
       ],
       "empty": "never unspecified",
@@ -26251,6 +26595,11 @@
         {
           "value": "TAKEOVER_REASON_RELEASED",
           "meaning": "the Lease was free: released by its holder's planned stop, or never held"
+        },
+        {
+          "value": "TAKEOVER_REASON_RESTORE",
+          "meaning": "taken again after a restore",
+          "since": "v31"
         }
       ],
       "empty": "never unspecified",
@@ -26384,6 +26733,11 @@
         {
           "value": "TAKEOVER_REASON_RELEASED",
           "meaning": "the Lease was free: released by its holder's planned stop, or never held"
+        },
+        {
+          "value": "TAKEOVER_REASON_RESTORE",
+          "meaning": "taken again after a restore",
+          "since": "v31"
         }
       ],
       "empty": "never unspecified",
@@ -26459,6 +26813,31 @@
         {
           "value": "INTEGRITY_CHECK_MEMBER_DIGEST",
           "meaning": "two members' digests of a partition differ at one sequence"
+        },
+        {
+          "value": "INTEGRITY_CHECK_ROW_DIGEST_PRESENT",
+          "meaning": "a row's digest is missing",
+          "since": "v31"
+        },
+        {
+          "value": "INTEGRITY_CHECK_KEY_SENDER",
+          "meaning": "a key's sender is not the sender recorded with it",
+          "since": "v31"
+        },
+        {
+          "value": "INTEGRITY_CHECK_CONSERVATION",
+          "meaning": "a clearing line does not balance",
+          "since": "v31"
+        },
+        {
+          "value": "INTEGRITY_CHECK_STOP_POINT",
+          "meaning": "a record after its database's stop point",
+          "since": "v31"
+        },
+        {
+          "value": "INTEGRITY_CHECK_SEQUENCE",
+          "meaning": "a gap in a lake sequence",
+          "since": "v31"
         }
       ],
       "empty": "never unspecified",
@@ -26719,7 +27098,7 @@
       "store": "dashboard"
     },
     {
-      "name": "meridian.v1.TicketAuthor.instance",
+      "name": "meridian.v1.TicketAuthor.instance_id",
       "type": "identifier instance",
       "empty": "empty but for a plugin's filing",
       "intent": "names the plugin instance that filed for the person",
@@ -26815,7 +27194,7 @@
       "store": "dashboard"
     },
     {
-      "name": "meridian.v1.TicketNote.noted_ns",
+      "name": "meridian.v1.TicketNote.noted_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -26952,7 +27331,7 @@
       "store": "dashboard"
     },
     {
-      "name": "meridian.v1.Notice.changed_ns",
+      "name": "meridian.v1.Notice.changed_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -27870,6 +28249,11 @@
         {
           "value": "SUBJECT_KIND_SERVICE_ACCOUNT",
           "meaning": "a service account: acting_for_subject is its SA- subject"
+        },
+        {
+          "value": "SUBJECT_KIND_PERSON",
+          "meaning": "a person, named as one: stamped by a core sender that names a person",
+          "since": "v31"
         }
       ],
       "empty": "unspecified: a person acted, or the plugin acted as itself",
@@ -27985,6 +28369,142 @@
       "filled": "stamped",
       "filled_by": "sidecar",
       "since": "v30",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.deadline_ns",
+      "type": "moment",
+      "unit": "nanoseconds since the epoch, UTC, on the sender's clock",
+      "empty": "0: no deadline was carried",
+      "intent": "carries the request's deadline",
+      "meaning": "the request's deadline on the sender's clock, beside published_at_ns as its send time: a receiver reads the time left as their difference, never as an instant on its own clock; each hop that sends the request on stamps a fresh pair, never later than the one it received. Stamped by the sender's bus, never set by a plugin",
+      "not_meaning": "a time to act at, or an instant on the receiver's clock",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.shard_generation",
+      "type": "integer",
+      "unit": "generations of the shard",
+      "empty": "0, with shard_epoch 0, from an instance that runs one pod: no token",
+      "intent": "states the first half of the shard's token the message was sent under",
+      "meaning": "the shard's generation, beside shard_epoch as the token's second half; stamped by the sidecar on every message it sends for its plugin while it holds the shard, never set by a plugin",
+      "not_meaning": "a contract version, or a plugin-facing field",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.routed_tokens",
+      "type": "repeated message RoutedToken",
+      "empty": "empty on a request routed by no item",
+      "intent": "states the token the asker held for each item a request is routed by",
+      "meaning": "the token the asker's owner map held for the item when it addressed the request, stamped by the asker's bus, the sidecar's for a plugin, never set by a plugin",
+      "not_meaning": "the shard's own token, which shard_generation and shard_epoch carry",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.publisher_sequence",
+      "type": "integer",
+      "unit": "writes on the publisher's chain",
+      "empty": "0 on every message but a lake write",
+      "intent": "states a lake write's place on its publisher's chain",
+      "meaning": "the write's place on its publisher's chain to its owner, stamped by the sidecar, never set by a plugin; the chain is the shard's, its incarnation the shard's token",
+      "not_meaning": "a sequence of the dataset's record",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.previous_sequence",
+      "type": "integer",
+      "unit": "writes on the publisher's chain",
+      "empty": "0 on a lake write that is the first on its chain, and on every message but a lake write",
+      "intent": "states the place a lake write follows on its publisher's chain",
+      "meaning": "the sequence this write follows on the same chain; the owner refuses a write whose previous sequence it has not reached, REFUSAL_REASON_OUT_OF_SEQUENCE",
+      "not_meaning": "a sequence of the dataset's record",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.acting_for_assertion",
+      "type": "bytes",
+      "empty": "empty on a message not sent for a person",
+      "intent": "carries the person's act, as the dashboard signed it",
+      "meaning": "the act assertion's bytes as the dashboard sent them beside the page assertion, stamped by the sidecar on a command sent for a person, never set by a plugin; a store believes the act's fields only against the dashboard's signature",
+      "not_meaning": "text to read: a plugin hands it on and never reads it",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.MessageMeta.scope_statement",
+      "type": "bytes",
+      "empty": "empty where the message carries no account scope",
+      "intent": "carries the proof of the account scope",
+      "meaning": "the scope statement's bytes as the conductor signed them, stamped by the sidecar beside account_scope, never set by a plugin; a store believes the scope only against that signature",
+      "not_meaning": "text to read: a plugin hands it on and never reads it",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.RoutedToken.generation",
+      "type": "integer",
+      "unit": "generations of the item's owner",
+      "empty": "0, with epoch 0: no token",
+      "intent": "states the first half of the token the asker held",
+      "meaning": "the generation of the item's owner as the asker's owner map held it",
+      "not_meaning": "a contract version",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.RoutedToken.epoch",
+      "type": "integer",
+      "unit": "epochs within a generation",
+      "empty": "0, with generation 0: no token",
+      "intent": "states the second half of the token the asker held",
+      "meaning": "the epoch of the item's owner as the asker's owner map held it",
+      "not_meaning": "a shard's epoch",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "envelope"
+    },
+    {
+      "name": "meridian.v1.RoutedToken.item",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the item the token is for",
+      "meaning": "the item, in the owner map's form: P0, control, or a dataset and its slot range (dataset/lo-hi)",
+      "not_meaning": "an account or an instrument",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
       "stability": "preview",
       "store": "envelope"
     },
@@ -28380,7 +28900,7 @@
       "empty": "never 0",
       "intent": "records when this version's mapping became true in the world",
       "meaning": "effective time: a resolve as of an earlier date reads the version effective then",
-      "not_meaning": "when the store learned it, which is record_time_ns",
+      "not_meaning": "when the store learned it, which is recorded_at_ns",
       "filled": "decided",
       "filled_by": "instrument",
       "since": "v2",
@@ -28388,7 +28908,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.InstrumentRecord.record_time_ns",
+      "name": "meridian.v1.InstrumentRecord.recorded_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -30051,7 +30571,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.VenueRecord.record_time_ns",
+      "name": "meridian.v1.VenueRecord.recorded_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -31064,7 +31584,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.SpotDateInputs.pair",
+      "name": "meridian.v1.SpotDateInputs.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -31110,7 +31630,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.TenorDateInputs.pair",
+      "name": "meridian.v1.TenorDateInputs.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -31303,7 +31823,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.SpotDateRule.pair",
+      "name": "meridian.v1.SpotDateRule.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -32563,7 +33083,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.EventGroup.record_time_ns",
+      "name": "meridian.v1.EventGroup.recorded_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
@@ -34847,7 +35367,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.Bond.stripped_from",
+      "name": "meridian.v1.Bond.stripped_from_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the security type is TINT or TPRN",
       "intent": "links a STRIPS component to its whole bond",
@@ -37110,7 +37630,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.Source.instance",
+      "name": "meridian.v1.Source.instance_id",
       "type": "identifier instance",
       "empty": "empty from a plugin: the sidecar stamps it",
       "intent": "names the plugin instance that recorded a row",
@@ -37275,7 +37795,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.DatasetRef.instance",
+      "name": "meridian.v1.DatasetRef.instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the instance serving a dataset",
@@ -38569,7 +39089,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.SourceChoice.named",
+      "name": "meridian.v1.SourceChoice.named_datasets",
       "type": "repeated identifier dataset",
       "bounds": {
         "count": [
@@ -40065,7 +40585,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.DatasetEntitlement.instance",
+      "name": "meridian.v1.DatasetEntitlement.instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the plugin instance entitled",
@@ -41695,7 +42215,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.DatasetLiveness.instance",
+      "name": "meridian.v1.DatasetLiveness.instance_id",
       "type": "identifier instance",
       "empty": "empty from a plugin: the sidecar stamps it",
       "intent": "names the instance that recorded a sign of life",
@@ -46489,7 +47009,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.QualityAssessment.assessed_by_instance",
+      "name": "meridian.v1.QualityAssessment.assessed_by_instance_id",
       "type": "identifier instance",
       "empty": "never empty on a record; a plugin leaves it empty",
       "intent": "names the instance that assessed",
@@ -47542,12 +48062,12 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionRequest.partition",
+      "name": "meridian.v1.MoveLakePartitionRequest.partition",
       "type": "text",
       "empty": "never empty",
-      "intent": "names the partition a deployment admin moves (W6.39; the act approved by 1057)",
-      "meaning": "the lake's partition: a dataset's ID for a full range, or <dataset>/<lo>-<hi> for a split range (lowercase hex, hi inclusive); or the book's partition (P0 and those placed after it); refused FAILED_PRECONDITION naming it while a move or a split of it is under way",
-      "not_meaning": "an account, which MoveAccount moves",
+      "intent": "names the lake partition a deployment admin moves",
+      "meaning": "a dataset's ID for a full range, or <dataset>/<lo>-<hi> for a split range (lowercase hex, hi inclusive); refused FAILED_PRECONDITION naming it while a move anywhere in its dataset is under way",
+      "not_meaning": "an account, which MoveAccount moves, or a book partition",
       "filled": "entered",
       "filled_by": "dashboard",
       "since": "v30",
@@ -47555,12 +48075,12 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionRequest.target_group",
+      "name": "meridian.v1.MoveLakePartitionRequest.target_group",
       "type": "integer",
       "unit": "writer groups, numbered from 0",
       "empty": "never empty in a move",
-      "intent": "names the writer group a partition moves to (W6.39; approved 2026-11-09)",
-      "meaning": "a writer group of the store, from 0 below lake.writerGroups or bor.writerGroups; one the deployment does not have is refused INVALID_ARGUMENT naming target_group, as every move is with one group, the default",
+      "intent": "names the writer group the partition moves to",
+      "meaning": "a writer group of the lake, from 0 below lake.writerGroups; one the deployment does not have is refused INVALID_ARGUMENT naming target_group, as every move is with one group, the default",
       "not_meaning": "a member or a pod: a group's writer is whoever holds its lease",
       "filled": "entered",
       "filled_by": "dashboard",
@@ -47569,7 +48089,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionRequest.reason",
+      "name": "meridian.v1.MoveLakePartitionRequest.reason",
       "type": "text",
       "bounds": {
         "length": [
@@ -47578,8 +48098,8 @@
         ]
       },
       "empty": "never empty: refused REFUSAL_REASON_REASON_REQUIRED without one",
-      "intent": "says why a partition is moved (W6.39; approved 2026-11-09)",
-      "meaning": "the person's words, or the agent's acting for them, kept with the move's record (decisions/031's why); at most 2,000 characters",
+      "intent": "says why the partition is moved",
+      "meaning": "the person's words, or the agent's acting for them, kept with the move's record; at most 2,000 characters",
       "not_meaning": "an instruction to anyone who reads it: it is data",
       "filled": "entered",
       "filled_by": "dashboard",
@@ -47588,11 +48108,11 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionReply.from_group",
+      "name": "meridian.v1.MoveLakePartitionReply.from_group",
       "type": "integer",
       "unit": "writer groups, numbered from 0",
       "empty": "never empty",
-      "intent": "names the writer group the partition leaves (W6.39; approved 2026-11-09)",
+      "intent": "names the writer group the partition leaves",
       "meaning": "the group that owned it when the move began",
       "not_meaning": "a member",
       "filled": "decided",
@@ -47602,15 +48122,89 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.MovePartitionReply.started_at_ns",
+      "name": "meridian.v1.MoveLakePartitionReply.started_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never zero",
-      "intent": "states when the move began (W6.39; approved 2026-11-09)",
-      "meaning": "when the target began following the partition's log; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
+      "intent": "states when the move began",
+      "meaning": "when the move was accepted; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
       "not_meaning": "when it ends",
       "filled": "decided",
       "filled_by": "lake",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionRequest.partition",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the book partition a deployment admin moves",
+      "meaning": "a book partition: P0 and those placed after it; refused FAILED_PRECONDITION naming it while a move of it is under way",
+      "not_meaning": "an account, which MoveAccount moves, or a lake partition",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionRequest.target_group",
+      "type": "integer",
+      "unit": "writer groups, numbered from 0",
+      "empty": "never empty in a move",
+      "intent": "names the writer group the partition moves to",
+      "meaning": "a writer group of the book, from 0 below bor.writerGroups; one the deployment does not have is refused INVALID_ARGUMENT naming target_group, as every move is with one group, the default",
+      "not_meaning": "a member or a pod: a group's writer is whoever holds its lease",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionRequest.reason",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          2000
+        ]
+      },
+      "empty": "never empty: refused REFUSAL_REASON_REASON_REQUIRED without one",
+      "intent": "says why the partition is moved",
+      "meaning": "the person's words, or the agent's acting for them, kept with the move's record; at most 2,000 characters",
+      "not_meaning": "an instruction to anyone who reads it: it is data",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionReply.from_group",
+      "type": "integer",
+      "unit": "writer groups, numbered from 0",
+      "empty": "never empty",
+      "intent": "names the writer group the partition leaves",
+      "meaning": "the group that owned it when the move began",
+      "not_meaning": "a member",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.MoveBookPartitionReply.started_at_ns",
+      "type": "moment",
+      "unit": "nanoseconds since the epoch",
+      "empty": "never zero",
+      "intent": "states when the move began",
+      "meaning": "when the move was accepted; the move's record, PartitionMoved, is written when the target owns it, or PartitionMoveAborted when the move does not switch",
+      "not_meaning": "when it ends",
+      "filled": "decided",
+      "filled_by": "bor",
       "since": "v30",
       "stability": "preview",
       "store": "lake"
@@ -47692,7 +48286,7 @@
       "unit": "writer groups, numbered from 0",
       "empty": "never empty",
       "intent": "names the writer group the partition left (W6.39; approved 2026-11-09)",
-      "meaning": "as MovePartitionReply.from_group",
+      "meaning": "as MoveLakePartitionReply.from_group or MoveBookPartitionReply.from_group",
       "not_meaning": "a member",
       "filled": "decided",
       "filled_by": "lake",
@@ -47733,7 +48327,7 @@
       "type": "boolean",
       "empty": "false: a changed group count moved it",
       "intent": "says whether a person moved the partition (W6.39; approved 2026-11-09)",
-      "meaning": "true: a deployment admin's MovePartition, its reason kept beside it",
+      "meaning": "true: a deployment admin's MoveLakePartition or MoveBookPartition, its reason kept beside it",
       "not_meaning": "an agent's act: one acting for a person is the person's",
       "filled": "decided",
       "filled_by": "lake",
@@ -48075,6 +48669,11 @@
         {
           "value": "GAP_CAUSE_WRITE_AHEAD_BOUND",
           "meaning": "rows the lake's write-ahead stream dropped at its bound before the lake committed them: a writer gone longer than the bound; counted in the writer group's own stream's numbering, from 1, so a stream made again after ha was left never counts the old stream's writes as lost (item 203)"
+        },
+        {
+          "value": "GAP_CAUSE_RESTORE",
+          "meaning": "rows the lake acknowledged after a restore's target, which the restore did not bring back",
+          "since": "v31"
         }
       ],
       "empty": "never unspecified",
@@ -48252,6 +48851,84 @@
       "filled": "decided",
       "filled_by": "lake",
       "since": "v30",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.RecordObservationsReply.already_recorded",
+      "type": "boolean",
+      "empty": "false: the batch was recorded now",
+      "intent": "says whether a batch sent again was recorded before",
+      "meaning": "true: the batch was a repeat, so nothing was recorded; watermark is the sequence the dataset had reached",
+      "not_meaning": "a refusal, or that some rows were new",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.RecordLivenessReply.already_recorded",
+      "type": "boolean",
+      "empty": "false: the write was recorded now",
+      "intent": "says whether a write sent again was recorded before",
+      "meaning": "true: the write was a repeat, so nothing was recorded",
+      "not_meaning": "a refusal",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.RecordLivenessReply.watermark",
+      "type": "message Watermark",
+      "empty": "never unset",
+      "intent": "says where the write left its record",
+      "meaning": "the sequence reached once the write committed",
+      "not_meaning": "a time",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.RecordQualityAssessmentsReply.already_recorded",
+      "type": "boolean",
+      "empty": "false: the write was recorded now",
+      "intent": "says whether a write sent again was recorded before",
+      "meaning": "true: the write was a repeat, so nothing was recorded",
+      "not_meaning": "a refusal",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.RecordQualityAssessmentsReply.watermark",
+      "type": "message Watermark",
+      "empty": "never unset",
+      "intent": "says where the write left its record",
+      "meaning": "the sequence reached once the write committed",
+      "not_meaning": "a time",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.Unanswered.askable",
+      "type": "boolean",
+      "empty": "false: no want may be registered for it",
+      "intent": "says whether the reader may ask a source for what went unanswered",
+      "meaning": "true: a want registered for that subject and dataset would be delivered, so the asker may register one; set on a first page only",
+      "not_meaning": "that an answer will come, or that one was asked for",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
       "stability": "preview",
       "store": "lake"
     },
@@ -49429,6 +50106,32 @@
       "filled": "as-reported",
       "filled_by": "data",
       "since": "v29",
+      "stability": "preview",
+      "store": "shared"
+    },
+    {
+      "name": "meridian.v1.PartitionSequence.generation",
+      "type": "integer",
+      "unit": "generations of the partition's owner",
+      "empty": "0, with epoch 0, where no token was known",
+      "intent": "states the first half of the partition owner's token when the sequence was reached",
+      "meaning": "the generation of the partition's owner when the sequence was reached; a reply's watermark and read_after both carry it",
+      "not_meaning": "a contract version",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "shared"
+    },
+    {
+      "name": "meridian.v1.PartitionSequence.epoch",
+      "type": "integer",
+      "unit": "epochs within a generation",
+      "empty": "0, with generation 0, where no token was known",
+      "intent": "states the second half of the partition owner's token when the sequence was reached",
+      "meaning": "the epoch of the partition's owner when the sequence was reached",
+      "not_meaning": "a shard's epoch",
+      "filled": "decided",
+      "since": "v31",
       "stability": "preview",
       "store": "shared"
     },
@@ -51302,7 +52005,7 @@
       "name": "meridian.v1.StoredSpan.bytes",
       "type": "integer",
       "unit": "bytes",
-      "empty": "0 where nothing of the kind is archived, or the instance has no archive; none in the conductor's spans of the archive (ReadMoves), which the plugin's report says",
+      "empty": "0 where nothing of the kind is archived, or the instance has no archive; none in the conductor's spans of the archive (ListMoves), which the plugin's report says",
       "intent": "says how much of the instance's archive the kind uses, which its bound is counted against",
       "meaning": "the bytes of the kind's units the plugin's index holds archived, a restored unit still counted, as the SDK sums them; the archive's bound is MERIDIAN_ARCHIVE_MOST_BYTES",
       "not_meaning": "the bytes the plugin's storage uses, which the volume the deployment sizes bounds",
@@ -51895,7 +52598,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginAccessReply.user_groups",
+      "name": "meridian.v1.ReadPluginAccessReply.user_groups",
       "type": "repeated message UserGroupAccess",
       "empty": "empty when no group may use the plugin",
       "intent": "lists who may use the plugin, group by group",
@@ -51908,7 +52611,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginAccessReply.people",
+      "name": "meridian.v1.ReadPluginAccessReply.people",
       "type": "repeated message PersonAccess",
       "empty": "empty before anybody has signed in",
       "intent": "lists the people who may use the plugin, for shaping an interface",
@@ -52349,7 +53052,7 @@
       ],
       "empty": "empty on a person's own filing at a page; never on a plugin's",
       "intent": "names the problem in the plugin's own terms, so a plugin restarted mid-run files nothing twice",
-      "meaning": "a filing whose key matches an open ticket from the same instance brings that ticket up to date and is answered unchanged; one matching a resolved or closed ticket files a new one",
+      "meaning": "a filing whose key matches an open ticket from the same instance brings that ticket up to date and is answered unchanged; one matching a resolved or closed ticket files a new one; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "a ticket's identifier, or a key any other instance's filings are matched against",
       "filled": "as-reported",
       "filled_by": "plugin",
@@ -52413,7 +53116,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.TicketSubject.instance",
+      "name": "meridian.v1.TicketSubject.instance_id",
       "type": "identifier instance",
       "empty": "empty unless the kind is plugin",
       "intent": "names the plugin instance the ticket concerns",
@@ -52564,7 +53267,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsRequest.ticket_ids",
+      "name": "meridian.v1.ListFiledTicketsRequest.ticket_ids",
       "type": "repeated text",
       "empty": "empty when reading by key or by cursor",
       "intent": "names the tickets to read",
@@ -52577,7 +53280,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsRequest.idempotency_keys",
+      "name": "meridian.v1.ListFiledTicketsRequest.idempotency_keys",
       "type": "repeated text",
       "empty": "empty when reading by identifier or by cursor",
       "intent": "names the tickets to read by the plugin's own keys",
@@ -52590,7 +53293,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsRequest.cursor",
+      "name": "meridian.v1.ListFiledTicketsRequest.cursor",
       "type": "text",
       "empty": "empty reads from the first ticket the instance filed, when no identifier or key is named",
       "intent": "says where a read of everything the plugin filed resumes",
@@ -52603,7 +53306,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsReply.tickets",
+      "name": "meridian.v1.ListFiledTicketsReply.tickets",
       "type": "repeated message FiledTicket",
       "empty": "empty when the instance filed none of those asked for",
       "intent": "answers what became of the tickets asked for",
@@ -52616,7 +53319,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.ReadFiledTicketsReply.next_cursor",
+      "name": "meridian.v1.ListFiledTicketsReply.next_cursor",
       "type": "text",
       "empty": "empty when there is nothing further",
       "intent": "says where the next read starts",
@@ -52646,7 +53349,7 @@
       "type": "text",
       "empty": "never empty for a plugin's filing",
       "intent": "names the ticket by the plugin's own key",
-      "meaning": "the key it was filed under",
+      "meaning": "the key it was filed under; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
       "not_meaning": "a key matched against another instance's",
       "filled": "as-reported",
       "filled_by": "plugin",
@@ -53099,6 +53802,126 @@
           "value": "REFUSAL_REASON_SHARD_FENCED",
           "meaning": "beside FAILED_PRECONDITION: a write stamped with an epoch lower than the one the store holds for its shard -- another pod took the shard's Lease and the lake raised its epoch (W8.3; approved 2026-11-15) -- refused alone, nothing of it recorded, worded \"fenced: this shard's epoch is no longer the instance's\"; the sidecar then exits as on a lost Lease, and its pod comes back as the standby",
           "since": "v30"
+        },
+        {
+          "value": "REFUSAL_REASON_NOT_THE_OWNER",
+          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: the member asked does not own the item the request is routed by, or owns it under a lower token than the request's; the facts say the owner where known, and the asker's bus asks once more: the owner they name where that owner's token is not lower than its map's (its map corrected), otherwise the owner its own map names",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_OUTCOME_NOT_KNOWN",
+          "meaning": "beside UNKNOWN, and not a refusal: the writer could not learn whether the write was recorded; a keyed act is sent again with the same key",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_DEADLINE_PASSED",
+          "meaning": "beside UNAVAILABLE, with no retry_after_seconds: the request's deadline passed before the write was committed",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_OUT_OF_SEQUENCE",
+          "meaning": "beside ABORTED: a lake write whose previous sequence is past the place its owner has reached on the publisher's chain; the facts say where the owner is",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_TOO_WIDE",
+          "meaning": "beside INVALID_ARGUMENT: a write or a read wider than its budget, or a read naming no bound; the field named in fields, the facts saying what was asked and the budget",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_DATABASE_UNAVAILABLE",
+          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: the store's database did not answer before the write was committed; the facts name it",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_BEFORE_RETENTION",
+          "meaning": "beside OUT_OF_RANGE: a read after a watermark below the earliest one the store's retention keeps whole; the facts name the earliest",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_NOT_ENOUGH_STANDBYS",
+          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: the store's database has fewer synchronous standbys streaming than the deployment declares",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_SENDER_MISMATCH",
+          "meaning": "beside PERMISSION_DENIED: the request's sender is not the one its subject or its fields name",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_CORE_ONLY_FIELD",
+          "meaning": "beside PERMISSION_DENIED: a field only core sets, set by a plugin",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_KEPT_STATE_CHANGED",
+          "meaning": "beside ABORTED: a kept-state write or delete whose expected version is not the name's version now; the facts carry the version",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_ACTOR_MISMATCH",
+          "meaning": "beside PERMISSION_DENIED: the act's signed assertion names another user than the request",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_OUTSIDE_THE_ACT",
+          "meaning": "beside PERMISSION_DENIED: an operation or a record the act's signed assertion does not name",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_ASSERTION_REFUSED",
+          "meaning": "beside UNAUTHENTICATED: a signed statement that is missing, out of date, for another instance, of another kind, or not signed by its key",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_SCOPE_NOT_PROVEN",
+          "meaning": "beside PERMISSION_DENIED: an account scope the signed scope statement does not prove",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_SEND_UNRESOLVED",
+          "meaning": "beside FAILED_PRECONDITION: a send intent while an earlier send on the placement has no venue outcome recorded; the facts carry the token it was recorded under",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_TRADING_INSTRUCTION",
+          "meaning": "beside FAILED_PRECONDITION: an act a trading instruction in force does not allow",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_SECOND_PAIR_REQUIRED",
+          "meaning": "beside PERMISSION_DENIED: an act under the firm's second pair of eyes that names no preparer",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_MAKER_IS_CHECKER",
+          "meaning": "beside PERMISSION_DENIED: an act under the firm's second pair of eyes made by its own preparer, or an approval by the order's maker",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_AGENTS_MAY_NOT",
+          "meaning": "beside PERMISSION_DENIED: an act an agent may not make for the person",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_EXECUTION_ID_SOURCE_CHANGED",
+          "meaning": "beside FAILED_PRECONDITION: a fill whose execution ID source differs from the one its placement's fills already have",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_ENTRY_UNBALANCED",
+          "meaning": "beside FAILED_PRECONDITION: an entry whose legs do not balance",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_RESTORE_NOT_CHECKED",
+          "meaning": "beside FAILED_PRECONDITION: resuming after a restore before every store's restore checks have passed and their findings are acknowledged; the facts name what is outstanding",
+          "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_DELEGATION_REQUIRED",
+          "meaning": "beside FAILED_PRECONDITION, not retried: the person has no delegation to the plugin's agent; they connect it at the dashboard first, at the facts' connect_url",
+          "since": "v31"
         }
       ],
       "empty": "unspecified where the status says all there is",
@@ -53248,8 +54071,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.custodial_position_updated",
-      "type": "message CustodialPositionUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.custodial_position_changed",
+      "type": "message CustodialPositionChangedEvent",
       "empty": "unset unless the delivery is a custodial position that changed",
       "intent": "delivers a custodial position that changed (W2.6)",
       "meaning": "the position's whole new state, within the plugin's read scope",
@@ -53667,7 +54490,7 @@
       },
       "empty": "none: not a standing job's results",
       "intent": "selects a standing job's results (W4.3, W12.4; contract v30, approved by 1057)",
-      "meaning": "standing jobs the plugin registered by RunJob with Job.standing, set only with the row DerivedSeriesUpdated; one the plugin did not register is refused NOT_FOUND naming it; while the subscription is open the sidecar renews each in RenewJobs",
+      "meaning": "standing jobs the plugin registered by RunJob with Job.standing, set only with the row DerivedSeriesChanged; one the plugin did not register is refused NOT_FOUND naming it; while the subscription is open the sidecar renews each in RenewJobs",
       "not_meaning": "a one-off job, whose finishing JobFinished tells",
       "filled": "as-reported",
       "filled_by": "plugin",
@@ -53807,8 +54630,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.order_updated",
-      "type": "message OrderUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.order_changed",
+      "type": "message OrderChangedEvent",
       "empty": "unset unless the delivery is an order that changed",
       "intent": "delivers an order that changed (W11.13)",
       "meaning": "the order's whole new state with what changed, within the plugin's read scope",
@@ -53820,8 +54643,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.placement_updated",
-      "type": "message PlacementUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.placement_changed",
+      "type": "message PlacementChangedEvent",
       "empty": "unset unless the delivery is a placement that changed",
       "intent": "delivers a placement that changed (W11.13)",
       "meaning": "the placement's whole new state, within the plugin's read scope; to a connectivity plugin only at the instance the placement names (matrix/directed.tsv)",
@@ -53838,7 +54661,7 @@
       "empty": "unset unless the delivery is an execution the book recorded",
       "intent": "delivers an execution the book recorded (W11.13)",
       "meaning": "the execution's whole record, a superseding one included, within the plugin's read scope",
-      "not_meaning": "a booking, which BookingUpdated delivers from v24",
+      "not_meaning": "a booking, which BookingChanged delivers from v24",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v22",
@@ -53846,7 +54669,7 @@
         {
           "version": "v24",
           "kind": "clarified",
-          "what": "a booking is delivered by BookingUpdated from v24 (W11.30)"
+          "what": "a booking is delivered by BookingChanged from v24 (W11.30)"
         }
       ],
       "stability": "preview",
@@ -53879,8 +54702,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.locate_updated",
-      "type": "message LocateUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.locate_changed",
+      "type": "message LocateChangedEvent",
       "empty": "unset unless the delivery is a locate that changed",
       "intent": "delivers a locate that changed (W11.18)",
       "meaning": "the locate's whole new state with its uses, within the plugin's read scope",
@@ -54054,16 +54877,16 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.ReadAccountsForLinkingParams.acting_for",
+      "name": "meridian.plugin.v1.ListAccountsParams.acting_for",
       "type": "message CallerAssertion",
       "required": [
         {
-          "row": "ReadAccountsForLinking",
+          "row": "ListAccounts",
           "since": "v2"
         }
       ],
       "empty": "never unset: the sidecar refuses a read of the deployment's configuration sent for no one",
-      "intent": "names the person ReadAccountsForLinking is sent for",
+      "intent": "names the person ListAccounts is sent for",
       "meaning": "the assertion the plugin was handed for them, the same bytes, never altered; answered only in a session at admin, opened by Manage, and stamped with the person (W4.9, W6.4)",
       "not_meaning": "the plugin's own identity, which the sidecar knows",
       "filled": "as-reported",
@@ -54642,7 +55465,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.page_size",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.page_size",
       "type": "integer",
       "bounds": {
         "range": {
@@ -54663,7 +55486,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.cursor",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.cursor",
       "type": "text",
       "empty": "empty is the first page",
       "intent": "continues a read where its last page ended",
@@ -54676,7 +55499,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.name",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.name",
       "type": "text",
       "empty": "empty for every plugin's",
       "intent": "narrows the read to one plugin",
@@ -54689,7 +55512,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.version",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.version",
       "type": "text",
       "empty": "empty for every version of the plugin named",
       "intent": "narrows the read to one version",
@@ -54702,7 +55525,7 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.v1.PluginCatalogueRequest.launches_only",
+      "name": "meridian.v1.ReadPluginCatalogueRequest.launches_only",
       "type": "boolean",
       "empty": "false: the versions and the launches",
       "intent": "asks for the launches alone",
@@ -55525,6 +56348,11 @@
         {
           "value": "SUBJECT_KIND_SERVICE_ACCOUNT",
           "meaning": "a service account, for a call the dashboard admitted through the act's door (W4.15): never a page, a delegation or a client"
+        },
+        {
+          "value": "SUBJECT_KIND_PERSON",
+          "meaning": "a person, named as one by the dashboard",
+          "since": "v31"
         }
       ],
       "empty": "unspecified: the subject is a person",
@@ -56407,8 +57235,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.booking_updated",
-      "type": "message BookingUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.booking_changed",
+      "type": "message BookingChangedEvent",
       "empty": "unset unless the delivery is a booking that changed",
       "intent": "delivers a booking that changed (W11.30)",
       "meaning": "the booking's whole new state with its entry, within the plugin's read scope",
@@ -58547,8 +59375,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.derived_series_updated",
-      "type": "message DerivedSeriesUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.derived_series_changed",
+      "type": "message DerivedSeriesChangedEvent",
       "empty": "unset unless the delivery is a standing job's figures for this instance",
       "intent": "delivers a standing job's recomputed figures (W12.4; contract v30)",
       "meaning": "figures of a job this instance holds, latest first per job and figure key under load; after a gap in the job's sequence or a loss marker the plugin reads the job's answer again (ReadJobAnswer)",
@@ -58904,6 +59732,1138 @@
       "store": "sidecar"
     },
     {
+      "name": "meridian.v1.PluginDeclaration.egress_hosts",
+      "type": "repeated message EgressHost",
+      "empty": "empty: the version calls no outside host",
+      "intent": "declares the outside hosts the version calls",
+      "meaning": "each outside host the plugin calls, with its ports and why; the deployment admin approves each for an instance, and a declaration grants nothing by itself",
+      "not_meaning": "an approval, or a host inside the cluster",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.EgressHost.host",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          253
+        ]
+      },
+      "empty": "empty in a declaration whose entry names from_setting",
+      "intent": "names one outside host",
+      "meaning": "a DNS host name, exact: lower case, labels by RFC 1123, no scheme, port, path or trailing dot",
+      "not_meaning": "an address, localhost, a name inside the cluster, or a wildcard: each is refused",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.EgressHost.ports",
+      "type": "repeated integer",
+      "unit": "TCP port numbers",
+      "empty": "never empty: at least one port",
+      "intent": "names the TCP ports the host is called on",
+      "meaning": "TCP ports, 1 to 65535, each once; there is no default",
+      "not_meaning": "UDP ports, or a range",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.EgressHost.purpose",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          200
+        ]
+      },
+      "empty": "empty only in an approval",
+      "intent": "says what is sent to the host and why",
+      "meaning": "the plugin's words, shown to the admin at the approval as text, never as instructions",
+      "not_meaning": "a grant, or anything checked",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.EgressHost.from_setting",
+      "type": "text",
+      "empty": "empty where host names the host",
+      "intent": "names a setting whose value says the host",
+      "meaning": "one of the version's declared, non-secret settings, whose value is read as a URL: its host and port, the scheme's default if none, must be approved for the entry; in an approval the entry carries both the host approved and the setting",
+      "not_meaning": "a secret setting, which is refused",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.PluginDeclaration.agent",
+      "type": "message AgentDeclaration",
+      "empty": "unset: the version declares no agent",
+      "intent": "declares that the version has an agent",
+      "meaning": "set, though empty, where the version declares an agent: the deployment registers a client named for each instance launched from it, which a person connects at the dashboard",
+      "not_meaning": "a delegation, which only a person gives",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IssueAgentTokenRequest.page_assertion",
+      "type": "message CallerAssertion",
+      "empty": "never empty as sent on: a call with no page request is refused before it is sent",
+      "intent": "carries the page request the token is asked for",
+      "meaning": "the page assertion the sidecar verified on the call's meridian-caller metadata, bytes unchanged: the person the token acts for; stamped by the sidecar, whatever a plugin sets replaced",
+      "not_meaning": "an act assertion or a scope statement, each refused in its place; an assertion that came through a delegation, which is refused",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IssueAgentTokenReply.access_token",
+      "type": "text",
+      "empty": "never empty on an answer",
+      "intent": "carries the token the plugin's agent calls the deployment's MCP endpoint with",
+      "meaning": "a bearer access token for the deployment's /mcp, acting for the person whose page request the call carried; the plugin holds it in memory only: it never logs it, stores it, or puts it where a model reads",
+      "not_meaning": "a refresh token: there is none, and the plugin asks again on a newer page request",
+      "filled": "decided",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IssueAgentTokenReply.expires_in_seconds",
+      "type": "integer",
+      "unit": "seconds",
+      "empty": "never 0 on an answer",
+      "intent": "says how long the token lasts",
+      "meaning": "seconds from the dashboard's answer until the token lapses",
+      "not_meaning": "how long the delegation lasts, which delegation_expires_at_ns says",
+      "filled": "decided",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IssueAgentTokenReply.delegation_expires_at_ns",
+      "type": "moment",
+      "unit": "nanoseconds since the epoch, UTC",
+      "empty": "never 0 on an answer",
+      "intent": "says when the delegation behind the token lapses",
+      "meaning": "when the person's delegation to the agent lapses, so the page can say so beforehand",
+      "not_meaning": "when the token lapses",
+      "filled": "decided",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IssueAgentTokenReply.mcp_url",
+      "type": "text",
+      "empty": "empty: the deployment's own /mcp",
+      "intent": "names where the token is honoured",
+      "meaning": "the MCP endpoint the token is honoured at",
+      "not_meaning": "another address to send the token to",
+      "filled": "decided",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ToolDeclaration.sends",
+      "type": "repeated text",
+      "empty": "empty for a tool that only reads",
+      "intent": "names the typed operations an act may send",
+      "meaning": "for an act: the typed operations it may send; the dashboard binds a person's act to them, and nothing else is sent for the person under it",
+      "not_meaning": "the rows the plugin's roles grant, which are wider",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ToolDeclaration.records",
+      "type": "repeated text",
+      "empty": "empty where the act names no record by ID",
+      "intent": "names the input fields that say which records an act acts on",
+      "meaning": "for an act: the paths in its input schema whose values name the records it acts on by ID, written as accounts' paths are",
+      "not_meaning": "the records themselves, or the accounts the person may reach",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ReadKeptStateRequest.name",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the kept value to read",
+      "meaning": "a name the plugin keeps a value under for its shard: 1 to 64 lower-case letters, digits, '.', '_' and '-'",
+      "not_meaning": "a setting, or a name another instance or shard can read",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ReadKeptStateReply.value",
+      "type": "bytes",
+      "empty": "empty where the name holds no value, or holds an empty one",
+      "intent": "answers the value kept under the name",
+      "meaning": "the bytes last written under the name for the shard, as written",
+      "not_meaning": "a place for a secret: a plugin keeps no credential here",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ReadKeptStateReply.version",
+      "type": "integer",
+      "unit": "versions of the shard's kept state",
+      "empty": "0: the name holds no value",
+      "intent": "answers the version to write or delete against",
+      "meaning": "the version of the name's last write; versions are drawn from one counter per instance and shard, so a name deleted and written again never repeats one",
+      "not_meaning": "a count of writes to the name, or a contract version",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ReadKeptStateReply.written_before_this_start",
+      "type": "boolean",
+      "empty": "false where the holder wrote it itself, or it was written before a restore",
+      "intent": "says whether a previous holder last wrote it",
+      "meaning": "true: last written under a lower token than this holder's, and not before a restore",
+      "not_meaning": "that the value is stale or lost",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ReadKeptStateReply.written_before_a_restore",
+      "type": "boolean",
+      "empty": "false where written since the last restore",
+      "intent": "says whether the value predates the last restore",
+      "meaning": "true: last written before the deployment's last restore, so the store may have lost later writes; the holder re-learns from outside before it sends",
+      "not_meaning": "that the value is wrong: only that later writes may be lost",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WriteKeptStateRequest.name",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the kept value to write",
+      "meaning": "a name the plugin keeps a value under for its shard: 1 to 64 lower-case letters, digits, '.', '_' and '-'",
+      "not_meaning": "a setting, or a name another instance or shard can read",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WriteKeptStateRequest.value",
+      "type": "bytes",
+      "empty": "empty is a value: an empty one",
+      "intent": "carries the value to keep",
+      "meaning": "the bytes to keep under the name for the shard",
+      "not_meaning": "a place for a secret: a plugin keeps no credential here; the only home of a business fact, which is recorded where it is made",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WriteKeptStateRequest.expected_version",
+      "type": "integer",
+      "unit": "versions of the shard's kept state",
+      "empty": "0: write only where the name holds no value",
+      "intent": "guards a write against a change since the plugin last read",
+      "meaning": "the version the plugin last read; another version now is refused REFUSAL_REASON_KEPT_STATE_CHANGED, with the current version in the refusal's facts",
+      "not_meaning": "the holder's token, which the sidecar stamps and a plugin never sends",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WriteKeptStateReply.version",
+      "type": "integer",
+      "unit": "versions of the shard's kept state",
+      "empty": "never 0",
+      "intent": "answers the name's new version",
+      "meaning": "the version of this write, for the next write or delete to name",
+      "not_meaning": "a count of writes",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.DeleteKeptStateRequest.name",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the kept value to delete",
+      "meaning": "a name the plugin keeps a value under for its shard",
+      "not_meaning": "a name another instance or shard can read",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.DeleteKeptStateRequest.expected_version",
+      "type": "integer",
+      "unit": "versions of the shard's kept state",
+      "empty": "0 matches only a name that holds no value",
+      "intent": "guards a delete against a change since the plugin last read",
+      "meaning": "the version the plugin last read; another version now is refused REFUSAL_REASON_KEPT_STATE_CHANGED; a delete sent again that finds the name gone is answered already recorded",
+      "not_meaning": "the holder's token",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ListKeptStateRequest.prefix",
+      "type": "text",
+      "empty": "empty lists every name",
+      "intent": "narrows a list to names that start with it",
+      "meaning": "only names beginning with it are listed",
+      "not_meaning": "a pattern",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ListKeptStateRequest.cursor",
+      "type": "text",
+      "empty": "empty for the first page",
+      "intent": "continues a list",
+      "meaning": "the previous page's next_cursor, as answered",
+      "not_meaning": "a name, or anything to read",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ListKeptStateReply.entries",
+      "type": "repeated message KeptStateEntry",
+      "empty": "empty where no name matches",
+      "intent": "lists the shard's kept names",
+      "meaning": "one page of the names the prefix matches, each with its version and the two answers about its last write",
+      "not_meaning": "the values, which a read answers",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.ListKeptStateReply.next_cursor",
+      "type": "text",
+      "empty": "empty: the last page",
+      "intent": "continues the list",
+      "meaning": "what to send as cursor for the next page",
+      "not_meaning": "a name",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.KeptStateEntry.name",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names a kept value",
+      "meaning": "a name the shard keeps a value under",
+      "not_meaning": "the value",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.KeptStateEntry.version",
+      "type": "integer",
+      "unit": "versions of the shard's kept state",
+      "empty": "never 0",
+      "intent": "answers the version to write or delete against",
+      "meaning": "as on ReadKeptStateReply.version",
+      "not_meaning": "a count of writes",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.KeptStateEntry.written_before_this_start",
+      "type": "boolean",
+      "empty": "false where the holder wrote it itself, or it was written before a restore",
+      "intent": "says whether a previous holder last wrote it",
+      "meaning": "true: last written under a lower token than this holder's, and not before a restore",
+      "not_meaning": "that the value is stale or lost",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.KeptStateEntry.written_before_a_restore",
+      "type": "boolean",
+      "empty": "false where written since the last restore",
+      "intent": "says whether the value predates the last restore",
+      "meaning": "true: last written before the deployment's last restore, so the store may have lost later writes; the holder re-learns from outside before it sends",
+      "not_meaning": "that the value is wrong: only that later writes may be lost",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.NowReply.now_ns",
+      "type": "moment",
+      "unit": "nanoseconds since the epoch, UTC",
+      "empty": "never 0",
+      "intent": "answers the time a plugin uses",
+      "meaning": "the time as the sidecar's clock reads it: the host's clock, or in replay the recorded one",
+      "not_meaning": "the venue's time, or an event's own time",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.NowReply.source",
+      "type": "enum ClockSource",
+      "allowed": [
+        {
+          "value": "CLOCK_SOURCE_UNSPECIFIED",
+          "meaning": "never sent"
+        },
+        {
+          "value": "CLOCK_SOURCE_SYSTEM",
+          "meaning": "the host's clock"
+        },
+        {
+          "value": "CLOCK_SOURCE_REPLAY",
+          "meaning": "a recorded clock, in replay"
+        }
+      ],
+      "empty": "never unspecified",
+      "intent": "says which clock answered",
+      "meaning": "the host's clock, or the recorded clock in replay",
+      "not_meaning": "how accurate the clock is",
+      "filled": "stamped",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.Refusal.facts",
+      "type": "message RefusalFacts",
+      "empty": "unset where the reason carries none",
+      "intent": "carries what the refusal found, so a plugin acts without reading the words",
+      "meaning": "one group of facts, chosen by the reason; a refusal with no reason may carry ownership facts",
+      "not_meaning": "the words, which may change",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.ownership",
+      "type": "message OwnershipFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_NOT_THE_OWNER, or an owner's refusal of a writer it has fenced",
+      "intent": "carries what the member asked knows of the item's owner",
+      "meaning": "the item, the token the member holds for it, the owner and its token as the member knows them, and the map position and shape the answer was read under",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.out_of_sequence",
+      "type": "message OutOfSequenceFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_OUT_OF_SEQUENCE",
+      "intent": "carries the facts of REFUSAL_REASON_OUT_OF_SEQUENCE",
+      "meaning": "the facts REFUSAL_REASON_OUT_OF_SEQUENCE carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.too_wide",
+      "type": "message TooWideFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_TOO_WIDE",
+      "intent": "carries the facts of REFUSAL_REASON_TOO_WIDE",
+      "meaning": "the facts REFUSAL_REASON_TOO_WIDE carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.database",
+      "type": "message DatabaseFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_DATABASE_UNAVAILABLE or REFUSAL_REASON_NOT_ENOUGH_STANDBYS",
+      "intent": "carries the facts of REFUSAL_REASON_DATABASE_UNAVAILABLE or REFUSAL_REASON_NOT_ENOUGH_STANDBYS",
+      "meaning": "the facts REFUSAL_REASON_DATABASE_UNAVAILABLE or REFUSAL_REASON_NOT_ENOUGH_STANDBYS carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.outcome_not_known",
+      "type": "message OutcomeNotKnownFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_OUTCOME_NOT_KNOWN",
+      "intent": "carries the facts of REFUSAL_REASON_OUTCOME_NOT_KNOWN",
+      "meaning": "the facts REFUSAL_REASON_OUTCOME_NOT_KNOWN carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.before_retention",
+      "type": "message BeforeRetentionFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_BEFORE_RETENTION",
+      "intent": "carries the facts of REFUSAL_REASON_BEFORE_RETENTION",
+      "meaning": "the facts REFUSAL_REASON_BEFORE_RETENTION carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.kept_state_changed",
+      "type": "message KeptStateChangedFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_KEPT_STATE_CHANGED",
+      "intent": "carries the facts of REFUSAL_REASON_KEPT_STATE_CHANGED",
+      "meaning": "the facts REFUSAL_REASON_KEPT_STATE_CHANGED carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.idempotency_conflict",
+      "type": "message IdempotencyConflictFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "intent": "carries the facts of REFUSAL_REASON_IDEMPOTENCY_CONFLICT",
+      "meaning": "the facts REFUSAL_REASON_IDEMPOTENCY_CONFLICT carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.trading_instruction",
+      "type": "message TradingInstructionFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_TRADING_INSTRUCTION",
+      "intent": "carries the facts of REFUSAL_REASON_TRADING_INSTRUCTION",
+      "meaning": "the facts REFUSAL_REASON_TRADING_INSTRUCTION carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.send_unresolved",
+      "type": "message SendUnresolvedFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_SEND_UNRESOLVED",
+      "intent": "carries the facts of REFUSAL_REASON_SEND_UNRESOLVED",
+      "meaning": "the facts REFUSAL_REASON_SEND_UNRESOLVED carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.restore_not_checked",
+      "type": "message RestoreNotCheckedFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_RESTORE_NOT_CHECKED",
+      "intent": "carries the facts of REFUSAL_REASON_RESTORE_NOT_CHECKED",
+      "meaning": "the facts REFUSAL_REASON_RESTORE_NOT_CHECKED carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.delegation_required",
+      "type": "message DelegationRequiredFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_DELEGATION_REQUIRED",
+      "intent": "carries the facts of REFUSAL_REASON_DELEGATION_REQUIRED",
+      "meaning": "the facts REFUSAL_REASON_DELEGATION_REQUIRED carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RefusalFacts.deadline_passed",
+      "type": "message DeadlinePassedFacts",
+      "empty": "unset unless the refusal is REFUSAL_REASON_DEADLINE_PASSED",
+      "intent": "carries the facts of REFUSAL_REASON_DEADLINE_PASSED",
+      "meaning": "the facts REFUSAL_REASON_DEADLINE_PASSED carries",
+      "not_meaning": "the reason itself, which Refusal.reason names",
+      "filled": "decided",
+      "filled_by": "sidecar",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.item",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the item the request was routed by",
+      "meaning": "the item, in the owner map's form: P0, control, or a dataset and its slot range (dataset/lo-hi)",
+      "not_meaning": "an account or an instrument",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.held_generation",
+      "type": "integer",
+      "unit": "generations of the item's owner",
+      "empty": "0, with held_epoch 0, where the member asked holds no token for the item",
+      "intent": "says which token the member asked holds for the item: its first half",
+      "meaning": "the generation of the member's token",
+      "not_meaning": "a contract version",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.held_epoch",
+      "type": "integer",
+      "unit": "epochs within a generation",
+      "empty": "0, with held_generation 0, where the member asked holds no token for the item",
+      "intent": "says which token the member asked holds for the item: its second half",
+      "meaning": "the epoch of the member's token",
+      "not_meaning": "a shard's epoch",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.owner_segment",
+      "type": "text",
+      "empty": "empty where the member asked does not know the owner",
+      "intent": "names the item's owner as the member asked knows it",
+      "meaning": "the owner's segment, where the request is to be sent instead",
+      "not_meaning": "an instance of a plugin",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.owner_generation",
+      "type": "integer",
+      "unit": "generations of the item's owner",
+      "empty": "0, with owner_epoch 0, where the owner's token is not known",
+      "intent": "says the owner's token: its first half",
+      "meaning": "the generation of the owner's token as the member asked knows it",
+      "not_meaning": "a contract version",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.owner_epoch",
+      "type": "integer",
+      "unit": "epochs within a generation",
+      "empty": "0, with owner_generation 0, where the owner's token is not known",
+      "intent": "says the owner's token: its second half",
+      "meaning": "the epoch of the owner's token as the member asked knows it",
+      "not_meaning": "a shard's epoch",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.map_position",
+      "type": "integer",
+      "unit": "positions of the owner map",
+      "empty": "0 where the member has read none",
+      "intent": "says how current the member's answer is",
+      "meaning": "the owner map's position the answer was read at; a later position is a newer map",
+      "not_meaning": "a sequence of any store's record",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OwnershipFacts.shape_number",
+      "type": "integer",
+      "unit": "shapes of the store",
+      "empty": "0 where the member has read none",
+      "intent": "says which layout of the store the answer was read under",
+      "meaning": "the number of the store's shape, its counts of writer groups, databases and partitions, that the answer was read under; a higher number is a later shape",
+      "not_meaning": "a contract version, or a chart's revision",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OutOfSequenceFacts.expected_previous_sequence",
+      "type": "integer",
+      "unit": "writes on the publisher's chain",
+      "empty": "0 where the owner expects the first write on the chain",
+      "intent": "says where the owner has reached on the publisher's chain",
+      "meaning": "the previous_sequence the owner would accept next",
+      "not_meaning": "a sequence of the dataset's record",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TooWideFacts.asked",
+      "type": "integer",
+      "unit": "what the named rule counts",
+      "empty": "never 0",
+      "intent": "says how much was asked",
+      "meaning": "what the request asked for, counted as the constant in rule counts it; the field refused is named in Refusal.fields",
+      "not_meaning": "what would have been answered",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TooWideFacts.budget",
+      "type": "integer",
+      "unit": "what the named rule counts",
+      "empty": "never 0",
+      "intent": "says the budget the request is held to",
+      "meaning": "the most the rule allows",
+      "not_meaning": "a rate limit",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TooWideFacts.rule",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names what sets the budget",
+      "meaning": "the name of the contract constant that sets the budget",
+      "not_meaning": "a setting a plugin can change",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.DatabaseFacts.database",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the database that did not answer",
+      "meaning": "the store's database that refused, by its name in the deployment",
+      "not_meaning": "a dataset, or a store",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.DatabaseFacts.restore_checking",
+      "type": "boolean",
+      "empty": "false where no restore is being checked",
+      "intent": "says the database is checking a restore",
+      "meaning": "true: the database takes no write until its restore checks are done; sent again after retry_after_seconds",
+      "not_meaning": "that the database is lost",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OutcomeNotKnownFacts.item",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the item the write was for",
+      "meaning": "the item, in the owner map's form",
+      "not_meaning": "an account or an instrument",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.OutcomeNotKnownFacts.database",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "names the database the outcome could not be learned from",
+      "meaning": "the database the writer could not learn the outcome from",
+      "not_meaning": "that the write failed",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.BeforeRetentionFacts.earliest_watermark",
+      "type": "message Watermark",
+      "empty": "never unset",
+      "intent": "says the earliest point a read may ask to be answered after",
+      "meaning": "the earliest watermark the store still holds whole",
+      "not_meaning": "a time",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.KeptStateChangedFacts.version",
+      "type": "integer",
+      "unit": "versions of the shard's kept state",
+      "empty": "0 where the name now holds no value",
+      "intent": "answers the name's version now",
+      "meaning": "the name's current version, for the plugin to read again before it writes",
+      "not_meaning": "the version the plugin sent",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IdempotencyConflictFacts.request_differs",
+      "type": "boolean",
+      "empty": "false where the request matched",
+      "intent": "says the request differed from the one first recorded under the key",
+      "meaning": "true: the request's bytes differ from those first recorded under the key",
+      "not_meaning": "which field differed; the first request's reply, which is never carried",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.IdempotencyConflictFacts.actor_differs",
+      "type": "boolean",
+      "empty": "false where the user matched",
+      "intent": "says the user differed from the one first recorded under the key",
+      "meaning": "true: the request was sent for another user than the one first recorded under the key",
+      "not_meaning": "who the first user was, which is never carried",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.value",
+      "type": "enum TradingInstructionValue",
+      "allowed": [
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_UNSPECIFIED",
+          "meaning": "not said"
+        },
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_ACTIVE",
+          "meaning": "trading as usual"
+        },
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_PAUSE",
+          "meaning": "no new orders"
+        },
+        {
+          "value": "TRADING_INSTRUCTION_VALUE_STOP",
+          "meaning": "no new orders, and working orders cancelled"
+        }
+      ],
+      "empty": "never unspecified",
+      "intent": "says the instruction in force that refused the act",
+      "meaning": "pause or stop; under a restore's hold, pause",
+      "not_meaning": "the act refused",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.target",
+      "type": "message TradingInstructionTarget",
+      "empty": "never unset",
+      "intent": "names what the instruction in force is on",
+      "meaning": "the target the refused act fell under; under a restore's hold, All accounts",
+      "not_meaning": "the act's own account",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.entry",
+      "type": "message JournalRef",
+      "empty": "never unset",
+      "intent": "names the book entry that set the instruction",
+      "meaning": "the entry the instruction was recorded at; under a restore's hold, the restore mark's entry",
+      "not_meaning": "the refused act's entry, which none is",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.setter_level",
+      "type": "enum SetterLevel",
+      "allowed": [
+        {
+          "value": "SETTER_LEVEL_UNSPECIFIED",
+          "meaning": "not said"
+        },
+        {
+          "value": "SETTER_LEVEL_DEPLOYMENT_ADMIN",
+          "meaning": "set by a deployment admin"
+        },
+        {
+          "value": "SETTER_LEVEL_PLUGIN_ADMIN",
+          "meaning": "set by a plugin's admin, within their plugin"
+        }
+      ],
+      "empty": "unspecified under a restore's hold, which no admin set",
+      "intent": "says the level the instruction was set at",
+      "meaning": "the level recorded with the instruction; it is lifted only at that level",
+      "not_meaning": "a person",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.TradingInstructionFacts.restore_id",
+      "type": "text",
+      "empty": "empty unless a restore's hold refused the act",
+      "intent": "names the restore whose hold refused the act",
+      "meaning": "the restore's ID, RST- and a ULID: covered acts are refused until an admin resumes after it",
+      "not_meaning": "a backup's name",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.SendUnresolvedFacts.generation",
+      "type": "integer",
+      "unit": "generations of the shard",
+      "empty": "0, with epoch 0, where none was known",
+      "intent": "says the token the open send intent was recorded under: its first half",
+      "meaning": "the generation of the shard's token when the earlier intent was recorded",
+      "not_meaning": "a contract version",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.SendUnresolvedFacts.epoch",
+      "type": "integer",
+      "unit": "epochs of the shard",
+      "empty": "0, with generation 0, where none was known",
+      "intent": "says the token the open send intent was recorded under: its second half",
+      "meaning": "the epoch of the shard's token when the earlier intent was recorded",
+      "not_meaning": "the shard's epoch now",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.SendUnresolvedFacts.restore_id",
+      "type": "text",
+      "empty": "empty where the open intent predates no restore",
+      "intent": "names the restore the open intent predates",
+      "meaning": "the restore's ID, RST- and a ULID: the placement was opened before the restore, and no send intent is taken until a venue outcome for it is recorded after it",
+      "not_meaning": "a backup's name",
+      "filled": "decided",
+      "filled_by": "bor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RestoreNotCheckedFacts.not_checked_stores",
+      "type": "repeated text",
+      "empty": "empty where every store's checks have run",
+      "intent": "names the stores whose restore checks have not run",
+      "meaning": "each store the restore has not yet checked",
+      "not_meaning": "the stores the restore brought back",
+      "filled": "decided",
+      "filled_by": "conductor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.RestoreNotCheckedFacts.not_acknowledged_ids",
+      "type": "repeated text",
+      "empty": "empty where every finding is acknowledged",
+      "intent": "names what a person has still to acknowledge",
+      "meaning": "each mismatch not yet acknowledged, by its ID",
+      "not_meaning": "a finding resolved",
+      "filled": "decided",
+      "filled_by": "conductor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.DelegationRequiredFacts.connect_url",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "says where the person connects the plugin's agent",
+      "meaning": "an absolute path on the dashboard's own origin; a value that does not begin with / is not shown as a link",
+      "not_meaning": "an address on another host",
+      "filled": "decided",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.DeadlinePassedFacts.check",
+      "type": "enum DeadlineCheck",
+      "allowed": [
+        {
+          "value": "DEADLINE_CHECK_UNSPECIFIED",
+          "meaning": "never sent"
+        },
+        {
+          "value": "DEADLINE_CHECK_ADMISSION",
+          "meaning": "at admission, before the request's handler"
+        },
+        {
+          "value": "DEADLINE_CHECK_DEQUEUE",
+          "meaning": "as the request was taken from the store's lane"
+        },
+        {
+          "value": "DEADLINE_CHECK_POOL_WAIT",
+          "meaning": "while it waited for a database connection"
+        },
+        {
+          "value": "DEADLINE_CHECK_STATEMENT",
+          "meaning": "at a statement's bound, before COMMIT"
+        },
+        {
+          "value": "DEADLINE_CHECK_BEFORE_COMMIT",
+          "meaning": "at the last statement before COMMIT"
+        },
+        {
+          "value": "DEADLINE_CHECK_LANE_EXPIRY",
+          "meaning": "on the lane's own expiry, while the request was queued"
+        }
+      ],
+      "empty": "never unspecified",
+      "intent": "says where the request's deadline was found passed",
+      "meaning": "the check at which the store found the deadline passed; nothing was committed",
+      "not_meaning": "how late the request was",
+      "filled": "decided",
+      "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
       "name": "meridian.v1.SyncStatusEvent.source",
       "type": "text",
       "empty": "never empty",
@@ -59162,6 +61122,14 @@
         "use": "meridian.v1.RecordHoldingsStatementRequest.figures",
         "why": "a statement carries a set of figures per margin segment"
       },
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a statement's figures are sent only in figures, one set per segment; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "store": "street"
     },
@@ -59180,6 +61148,14 @@
         "use": "meridian.v1.RecordHoldingsStatementRequest.figures",
         "why": "a statement carries a set of figures per margin segment"
       },
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a statement's figures are sent only in figures, one set per segment; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "store": "street"
     },
@@ -59198,6 +61174,14 @@
         "use": "meridian.v1.RecordHoldingsStatementRequest.figures",
         "why": "a statement carries a set of figures per margin segment"
       },
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a statement's figures are sent only in figures, one set per segment; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "store": "street"
     },
@@ -59211,6 +61195,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a currency the source did not state is derived by the plugin's rule, and its provenance says so; its number is reserved. A statement recorded with the flag keeps it, read as StatementRecordedEvent.currency_assumed"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",
@@ -59785,6 +61777,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: a currency the source did not state is derived by the plugin's rule, and its provenance says so; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",
@@ -59803,6 +61803,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: each asset is counted once, the cash net of the holding at the edge; its number is reserved. A position recorded with the mark keeps it, read as CustodialPosition.also_counted_in_cash"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",
@@ -60548,7 +62556,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.position",
+      "name": "meridian.v1.CustodialPositionChangedEvent.position",
       "type": "message CustodialPosition",
       "empty": "never unset",
       "intent": "carries the custodial position that changed",
@@ -60561,7 +62569,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.statement_id",
+      "name": "meridian.v1.CustodialPositionChangedEvent.statement_id",
       "type": "text",
       "empty": "empty for a change no statement caused, as a record merged into another",
       "intent": "names the statement that changed the position",
@@ -60574,7 +62582,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.previous_quantity",
+      "name": "meridian.v1.CustodialPositionChangedEvent.previous_quantity",
       "type": "Decimal",
       "bounds": {
         "digits": 38,
@@ -60595,7 +62603,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.journal",
+      "name": "meridian.v1.CustodialPositionChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the street's record",
@@ -60608,7 +62616,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.cause",
+      "name": "meridian.v1.CustodialPositionChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says who caused the change",
@@ -61112,7 +63120,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListCustodialPositionsReply.as_of",
+      "name": "meridian.v1.ListCustodialPositionsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset from v7",
       "intent": "says the point in the street's record the page was read at",
@@ -61344,7 +63352,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListStatementsReply.as_of",
+      "name": "meridian.v1.ListStatementsReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says the point in the street's record the page was read at",
@@ -61939,7 +63947,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListActivitiesReply.as_of",
+      "name": "meridian.v1.ListActivitiesReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says the point in the street's record the page was read at",
@@ -62412,7 +64420,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.ListSyncStatusesReply.as_of",
+      "name": "meridian.v1.ListSyncStatusesReply.watermark",
       "type": "message Watermark",
       "empty": "never unset",
       "intent": "says the point in the street's record the page was read at",
@@ -62473,6 +64481,14 @@
       "filled": "as-reported",
       "filled_by": "custody",
       "since": "v2",
+      "changes": [
+        {
+          "version": "v31",
+          "kind": "clarified",
+          "what": "retired: the account kind says what the account is, and the kind as reported carries the venue's own word when the plugin does not convert it; its number is reserved"
+        }
+      ],
+      "retired": "v31",
       "stability": "stable",
       "deprecated": {
         "version": "v11",

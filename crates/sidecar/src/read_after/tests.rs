@@ -55,6 +55,8 @@ fn mark(partition: &str, sequence: u64) -> Watermark {
         partitions: vec![PartitionSequence {
             partition: partition.into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     }
 }
@@ -183,7 +185,7 @@ async fn a_reads_own_answer_is_counted_and_each_store_is_its_own() {
         assert!(envelope.meta.unwrap().read_after.is_none());
         counting.fetch_add(1, Ordering::Relaxed);
         let reply = domain::ListPositionsReply {
-            as_of: Some(mark("P0", 9)),
+            watermark: Some(mark("P0", 9)),
             ..Default::default()
         };
         Ok((
@@ -236,20 +238,20 @@ fn each_read_replys_watermark_is_read_from_its_own_field() {
         ListStatisticsReply.watermark,
         ListTradesReply.watermark,
         QueryLakeReply.watermark,
-        ListAccountAttributesReply.as_of,
-        ListAccountFiguresReply.as_of,
-        ListActivitiesReply.as_of,
-        ListAlertsReply.as_of,
-        ListBookingsReply.as_of,
-        ListBreaksReply.as_of,
-        ListCustodialPositionsReply.as_of,
-        ListLifecycleEventsReply.as_of,
-        ListLocatesReply.as_of,
-        ListOrdersReply.as_of,
-        ListPositionsReply.as_of,
-        ListStatementsReply.as_of,
-        ListSyncStatusesReply.as_of,
-        ListTradingInstructionsReply.as_of,
+        ListAccountAttributesReply.watermark,
+        ListAccountFiguresReply.watermark,
+        ListActivitiesReply.watermark,
+        ListAlertsReply.watermark,
+        ListBookingsReply.watermark,
+        ListBreaksReply.watermark,
+        ListCustodialPositionsReply.watermark,
+        ListLifecycleEventsReply.watermark,
+        ListLocatesReply.watermark,
+        ListOrdersReply.watermark,
+        ListPositionsReply.watermark,
+        ListStatementsReply.watermark,
+        ListSyncStatusesReply.watermark,
+        ListTradingInstructionsReply.watermark,
     );
     assert_eq!(replies.len(), ANSWERED_AT.len());
     for (name, bytes) in replies {

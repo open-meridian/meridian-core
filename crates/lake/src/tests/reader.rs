@@ -59,6 +59,8 @@ fn mark(sequence: u64) -> Watermark {
         partitions: vec![PartitionSequence {
             partition: LIVE.into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     }
 }
@@ -234,6 +236,8 @@ fn daily_at(sequence: u64) -> Watermark {
         partitions: vec![PartitionSequence {
             partition: DAILY.into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     }
 }

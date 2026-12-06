@@ -884,7 +884,7 @@ async fn deliver(
         subscription_ids = match &read.item {
             // Contract v30 (W12.4): a standing job's figures, to the
             // subscriptions naming that job.
-            plugin::delivery::Item::DerivedSeriesUpdated(event) => {
+            plugin::delivery::Item::DerivedSeriesChanged(event) => {
                 lake.subscriptions
                     .matching_job(lake.generation, row.name, &event.job_id)
             }

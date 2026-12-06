@@ -244,9 +244,6 @@ impl Contract {
     /// nothing, which would admit it quietly with no bus and nobody the wiser.
     /// No roles at all is a plugin admitted with no topics.
     pub fn grants_for(&self, roles: &[String]) -> Result<Grants, String> {
-        // A role renamed at contract v20 is read by its new name for one
-        // revision: a launch or a version recorded before the rename.
-        let roles = &meridian_domain::roles_now(roles);
         if let Some(stranger) = roles.iter().find(|role| !self.is_role(role)) {
             return Err(if self.is_component(stranger) {
                 format!("`{stranger}` is one of the deployment's own components, not a role a plugin may hold")
@@ -310,10 +307,10 @@ mod tests {
 # a header comment
 topic\tkind\tpublisher\tsubscriber
 platform.street.command.record-holding\tcommand\tcustody\tstreet
-platform.custody.*.event.sync-status\tevent\tcustody\tdashboard
+platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard
 platform.street.query.list-positions\tquery\treporting,dashboard\tstreet
 platform.street.event.position-updated\tevent\tstreet\treporting
-platform.config.query.plugin-configuration\tquery\tsidecar\tconductor
+platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor
 ";
     const ROLES: &str = "name\tkind\ncustody\trole\noms\trole\nreporting\trole\nstreet\tcomponent\nsidecar\tcomponent\n";
 
@@ -329,7 +326,7 @@ platform.config.query.plugin-configuration\tquery\tsidecar\tconductor
     fn a_role_holds_exactly_the_rows_naming_it() {
         let g = contract().grants_for(&roles(&["custody"])).unwrap();
         assert!(g.may_publish("platform.street.command.record-holding"));
-        assert!(g.may_publish("platform.custody.snaptrade-1.event.sync-status"));
+        assert!(g.may_publish("platform.custody.snaptrade-1.event.sync-status-reported"));
         assert!(!g.may_publish("platform.street.query.list-positions"));
         assert!(!g.may_subscribe("platform.street.event.position-updated"));
     }
@@ -370,7 +367,7 @@ platform.config.query.plugin-configuration\tquery\tsidecar\tconductor
         let sidecar = contract().component("sidecar");
         assert_eq!(
             sidecar.publish,
-            vec!["platform.config.query.plugin-configuration"]
+            vec!["platform.config.query.read-plugin-configuration"]
         );
     }
 
@@ -382,7 +379,7 @@ platform.config.query.plugin-configuration\tquery\tsidecar\tconductor
             .grants_for(&roles(&["custody"]))
             .unwrap();
         assert!(custody.may_publish("platform.street.command.record-holding"));
-        assert!(custody.may_publish("platform.street.command.record-statement"));
+        assert!(custody.may_publish("platform.street.command.record-holdings-statement"));
         assert!(Contract::embedded().is_component("dashboard"));
         assert!(
             !Contract::embedded().is_role("admin"),
@@ -477,10 +474,10 @@ platform.config.command.file-ticket\tcommand\tcustody,operations\tdashboard
         // must be refused, or the grant means nothing.
         let g = Grants {
             publish: vec![],
-            subscribe: vec!["platform.custody.snaptrade-1.event.sync-status".into()],
+            subscribe: vec!["platform.custody.snaptrade-1.event.sync-status-reported".into()],
         };
-        assert!(g.may_subscribe("platform.custody.snaptrade-1.event.sync-status"));
-        assert!(!g.may_subscribe("platform.custody.*.event.sync-status"));
+        assert!(g.may_subscribe("platform.custody.snaptrade-1.event.sync-status-reported"));
+        assert!(!g.may_subscribe("platform.custody.*.event.sync-status-reported"));
         assert!(!g.may_subscribe("platform.custody.**"));
     }
 

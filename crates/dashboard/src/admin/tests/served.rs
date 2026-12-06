@@ -17,7 +17,7 @@
 //! And, from contract v16, the instance's raw records on its Summary --
 //! two kinds, what storage and the archive hold of each, sixty moves paged
 //! -- with Allow archive and Withdraw, and the holds on the deployment's
-//! Settings, behind a stand-in conductor answering ReadMoves, AllowArchive,
+//! Settings, behind a stand-in conductor answering ListMoves, AllowArchive,
 //! WithdrawArchive and SetHold as the real one records them.
 //!
 //! And, from contract v18, the Data sources page: twenty-four datasets of
@@ -36,10 +36,10 @@ use std::sync::{Arc, Mutex};
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::setting_table;
 use meridian_domain::v1::{
-    AccessRecords, AccessRecordsRequest, ExternalAccountLink, Identifier, InstrumentRecord,
-    InstrumentToComplete, ListInstrumentsToCompleteReply, ListInstrumentsToCompleteRequest,
-    Permission, PluginSettingValue, PluginSettingsRecord, SetPluginSettingsRequest, SignInRecord,
-    UserGroup,
+    AccessRecords, ExternalAccountLink, Identifier, InstrumentRecord, InstrumentToComplete,
+    ListInstrumentsToCompleteReply, ListInstrumentsToCompleteRequest, Permission,
+    PluginSettingValue, PluginSettingsRecord, ReadAccessRecordsRequest, SetPluginSettingsRequest,
+    SignInRecord, UserGroup,
 };
 use meridian_pb::v1::{
     AccessLevel, SettingChoice, SettingColumn, SettingColumnType, SettingCondition,
@@ -960,7 +960,7 @@ fn lake_listing() -> meridian_domain::v1::ListDatasetsReply {
             let dataset = format!("{instance}:{key}");
             reply.datasets.push(DatasetRef {
                 dataset: dataset.clone(),
-                instance: instance.to_string(),
+                instance_id: instance.to_string(),
                 vendor: vendor.to_string(),
                 aggregator: aggregator.to_string(),
                 declaration: Some(DatasetDeclaration {
@@ -1022,7 +1022,7 @@ fn lake_listing() -> meridian_domain::v1::ListDatasetsReply {
                 for reader in ["sample-reporting-1", "board-1", "compliance-1"] {
                     reply.entitlements.push(DatasetEntitlement {
                         dataset: dataset.clone(),
-                        instance: reader.into(),
+                        instance_id: reader.into(),
                         allowed: true,
                         fields: if reader == "board-1" {
                             vec!["meridian.v1.Price.price".into()]
@@ -1064,7 +1064,7 @@ fn lake_listing() -> meridian_domain::v1::ListDatasetsReply {
     });
     reply.entitlements.push(DatasetEntitlement {
         dataset: "kraken-1:daily".into(),
-        instance: "plugin-03".into(),
+        instance_id: "plugin-03".into(),
         allowed: true,
         updated_by: ADMIN.into(),
         updated_at_ns: 1_791_417_600_000_000_000,
@@ -1354,7 +1354,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
     {
         let held = Arc::clone(&held);
         bus.serve(ACCESS_RECORDS, move |envelope| {
-            AccessRecordsRequest::decode(&envelope.payload[..]).map_err(|e| e.to_string())?;
+            ReadAccessRecordsRequest::decode(&envelope.payload[..]).map_err(|e| e.to_string())?;
             Ok(("".into(), held.lock().unwrap().encode_to_vec()))
         });
     }
@@ -1482,7 +1482,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
     bus.serve(crate::admin::instruments::LIST_USAGE_REPORTS, |_| {
         Ok((
             "".into(),
-            meridian_domain::v1::ListUsageReportsReply {
+            meridian_domain::v1::ListInstrumentUsageReportsReply {
                 reports_usage: true,
                 licensed_schemes: vec!["cusip".into()],
                 reports: vec![meridian_domain::v1::SentUsageReport {
@@ -1505,8 +1505,9 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         ))
     });
     bus.serve(crate::admin::instruments::SET_REPORTS_USAGE, |envelope| {
-        let asked = meridian_domain::v1::SetReportsUsageRequest::decode(&envelope.payload[..])
-            .map_err(|e| e.to_string())?;
+        let asked =
+            meridian_domain::v1::SetReportsInstrumentUsageRequest::decode(&envelope.payload[..])
+                .map_err(|e| e.to_string())?;
         Ok((
             "".into(),
             meridian_domain::v1::ReportsUsageSetting {
@@ -1667,7 +1668,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
             .map_err(|e| e.to_string())?;
         let dataset = asked
             .sources
-            .and_then(|s| s.named.first().cloned())
+            .and_then(|s| s.named_datasets.first().cloned())
             .unwrap_or_default();
         let price = meridian_domain::v1::Price {
             meta: Some(meridian_domain::v1::ObservationMeta {
@@ -1903,14 +1904,14 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         ))
     });
 
-    // The stand-in conductor's archive and moves (contract v16): ReadMoves
+    // The stand-in conductor's archive and moves (contract v16): ListMoves
     // answered from the moves above, an archive allowed or withdrawn as
     // asked, each hold kept as set.
     let archive: Arc<Mutex<Option<meridian_domain::v1::PluginArchive>>> = Arc::default();
     {
         let archive = Arc::clone(&archive);
         bus.serve(crate::archive::READ_MOVES, move |envelope| {
-            let asked = meridian_domain::v1::ReadMovesRequest::decode(&envelope.payload[..])
+            let asked = meridian_domain::v1::ListMovesRequest::decode(&envelope.payload[..])
                 .map_err(|e| e.to_string())?;
             let all = moves();
             let from = asked
@@ -1924,7 +1925,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
             } else {
                 String::new()
             };
-            let reply = meridian_domain::v1::ReadMovesReply {
+            let reply = meridian_domain::v1::ListMovesReply {
                 moves: page,
                 next_cursor: next,
                 archived: vec![meridian_pb::v1::StoredSpan {
@@ -2071,7 +2072,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
                 .map_err(|e| e.to_string())?;
                 let entitlement = meridian_domain::v1::DatasetEntitlement {
                     dataset: asked.dataset,
-                    instance: asked.instance,
+                    instance_id: asked.instance_id,
                     allowed: asked.allowed,
                     fields: asked.fields,
                     updated_by: envelope.meta.clone().unwrap_or_default().acting_for_subject,
@@ -2081,7 +2082,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
                 };
                 let mut held = lake.lock().unwrap();
                 held.0.entitlements.retain(|e| {
-                    !(e.dataset == entitlement.dataset && e.instance == entitlement.instance)
+                    !(e.dataset == entitlement.dataset && e.instance_id == entitlement.instance_id)
                 });
                 held.0.entitlements.push(entitlement.clone());
                 Ok(("".into(), entitlement.encode_to_vec()))
@@ -2436,10 +2437,10 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         use meridian_domain::v1::{
             resilience_history_item::Item, AccountMoved, ComponentReport, DatasetGap,
             IntegrityFinding, ListDatasetGapsReply, ListSourceSwitchesReply, MoveAccountReply,
-            MovePartitionReply, NeverBlindLine, PartitionMoved, PartitionOwner, PartitionSplit,
-            ReadResilienceProfileReply, ReadResilienceReply, ResilienceChange,
-            ResilienceHistoryItem, ResilienceLine, SourceSwitched, SplitPartitionReply,
-            WriterTookOver,
+            MoveBookPartitionReply, MoveLakePartitionReply, NeverBlindLine, PartitionMoved,
+            PartitionOwner, PartitionSplit, ReadResilienceProfileReply, ReadResilienceReply,
+            ResilienceChange, ResilienceHistoryItem, ResilienceLine, SourceSwitched,
+            SplitPartitionReply, WriterTookOver,
         };
         let now = meridian_clock::SystemClock.now_ns();
         let line =
@@ -2654,8 +2655,8 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         // them (step 3d, stage M).
         bus.serve(crate::mcp::resilience::MOVE_LAKE_PARTITION, move |_| {
             Ok((
-                "meridian.v1.MovePartitionReply".into(),
-                MovePartitionReply {
+                "meridian.v1.MoveLakePartitionReply".into(),
+                MoveLakePartitionReply {
                     from_group: 0,
                     started_at_ns: now,
                 }
@@ -2664,8 +2665,8 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         });
         bus.serve(crate::mcp::resilience::MOVE_BOOK_PARTITION, move |_| {
             Ok((
-                "meridian.v1.MovePartitionReply".into(),
-                MovePartitionReply {
+                "meridian.v1.MoveBookPartitionReply".into(),
+                MoveBookPartitionReply {
                     from_group: 0,
                     started_at_ns: now,
                 }
@@ -3385,7 +3386,7 @@ fn pack_listings() -> Vec<meridian_domain::v1::PluginListing> {
                     declaration: Some(declaration),
                     ..Default::default()
                 }),
-                schema_version: "v27".into(),
+                schema_version: "v31".into(),
                 ..Default::default()
             }],
             publisher: "Open Meridian".into(),
@@ -3713,7 +3714,7 @@ fn registry_listings() -> Vec<meridian_domain::v1::PluginListing> {
             } else {
                 Vec::new()
             },
-            schema_version: "v25".into(),
+            schema_version: "v31".into(),
             build: Some(meridian_domain::v1::PluginBuild {
                 repository: format!("https://github.com/{listing}"),
                 commit: "c".repeat(40),

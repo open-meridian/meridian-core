@@ -259,7 +259,8 @@ pub fn gap_state_word(state: i32) -> &'static str {
 pub fn gap_cause_word(cause: i32) -> &'static str {
     match GapCause::try_from(cause).unwrap_or(GapCause::Unspecified) {
         GapCause::WriteAheadBound => "write-ahead bound",
-        GapCause::Unspecified => "not said",
+        // Not written yet.
+        GapCause::Restore | GapCause::Unspecified => "not said",
     }
 }
 
@@ -395,7 +396,7 @@ pub fn rows(reply: &ListDatasetsReply, records: &AccessRecords) -> Vec<Row> {
             let one_person_readers = if licence.personal_use {
                 let readers: BTreeSet<String> = entitled
                     .iter()
-                    .flat_map(|e| readers_of(records, &e.instance))
+                    .flat_map(|e| readers_of(records, &e.instance_id))
                     .collect();
                 if readers.len() > 1 {
                     readers.into_iter().collect()
@@ -494,6 +495,9 @@ fn datasets_tab(rows: &[Row], records: &AccessRecords, token: &str) -> (String, 
                 "checked": {
                     "kept": if licence.kept { vec!["1"] } else { vec![] },
                     "derived_use": if meridian_domain::lake::derived_use_bool(licence) { vec!["1"] } else { vec![] },
+                    // INTERIM(v35): reads `display` until each kept licence has a change stating both fields.
+                    // A licence kept before v27 states only the boolean; the cure appends a licence
+                    // change stating both (ruling 479) and never rewrites kept bytes.
                     "display": if licence.display { vec!["1"] } else { vec![] },
                     "personal_use": if licence.personal_use { vec!["1"] } else { vec![] },
                     // Contract v28 (491, 597): the eligibility in force.
@@ -545,7 +549,7 @@ fn datasets_tab(rows: &[Row], records: &AccessRecords, token: &str) -> (String, 
                 .iter()
                 .map(|m| crate::declaration::mode_word(*m))
                 .collect();
-            let entitled: Vec<&str> = row.entitled.iter().map(|e| e.instance.as_str()).collect();
+            let entitled: Vec<&str> = row.entitled.iter().map(|e| e.instance_id.as_str()).collect();
             let warning = row.warning(records);
             let badge = match &warning {
                 Some(said) => format!(
@@ -709,7 +713,7 @@ fn entitlements_tab(rows: &[Row], records: &AccessRecords, token: &str) -> Strin
             };
             let by = crate::tickets::display_name(records, &e.updated_by);
             let fill = serde_json::json!({
-                "fields": {"dataset": e.dataset, "instance": e.instance, "fields": e.fields.join(", "), "note": ""},
+                "fields": {"dataset": e.dataset, "instance": e.instance_id, "fields": e.fields.join(", "), "note": ""},
                 "checked": {"allowed": ["1"]},
             });
             format!(
@@ -725,7 +729,7 @@ fn entitlements_tab(rows: &[Row], records: &AccessRecords, token: &str) -> Strin
                  <input type=\"hidden\" name=\"instance\" value=\"{instance}\">\
                  <button type=\"submit\">Withdraw</button></form></td></tr>",
                 dataset = escape(&e.dataset),
-                instance = escape(&e.instance),
+                instance = escape(&e.instance_id),
                 fields = escape(&fields),
                 note = escape(&crate::mcp::others_words(&e.note)),
                 by = escape(&by),
@@ -1032,7 +1036,7 @@ mod tests {
         ListDatasetsReply {
             datasets: vec![DatasetRef {
                 dataset: "coinbase-1:daily".into(),
-                instance: "coinbase-1".into(),
+                instance_id: "coinbase-1".into(),
                 vendor: "Coinbase".into(),
                 declaration: Some(DatasetDeclaration {
                     key: "daily".into(),
@@ -1057,7 +1061,7 @@ mod tests {
             }],
             entitlements: vec![DatasetEntitlement {
                 dataset: "coinbase-1:daily".into(),
-                instance: crate::tickets::tests::OPS.into(),
+                instance_id: crate::tickets::tests::OPS.into(),
                 allowed: true,
                 updated_by: "ada@example.com".into(),
                 updated_at_ns: 1_791_417_600_000_000_000,

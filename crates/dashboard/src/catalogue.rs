@@ -23,8 +23,8 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use meridian_bus::BusError;
 use meridian_domain::v1::{
-    LaunchPluginRequest, PluginCatalogue, PluginCatalogueRequest, PluginLaunch, PluginLaunchState,
-    PluginMetadata, PluginVersion, RecordPluginUploadRequest, StopPluginRequest,
+    LaunchPluginRequest, PluginCatalogue, PluginLaunch, PluginLaunchState, PluginMetadata,
+    PluginVersion, ReadPluginCatalogueRequest, RecordPluginUploadRequest, StopPluginRequest,
 };
 use prost::Message;
 
@@ -32,7 +32,7 @@ use crate::terminal::{rfc3339, Person};
 use crate::web::{caller_of, App};
 
 pub const RECORD_PLUGIN_UPLOAD: &str = "platform.config.command.record-plugin-upload";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 pub const LAUNCH_PLUGIN: &str = "platform.config.command.launch-plugin";
 pub const STOP_PLUGIN: &str = "platform.config.command.stop-plugin";
 /// W8.15 (contract v25): a version retired from the catalogue.
@@ -490,7 +490,7 @@ pub(crate) async fn launches(app: &App) -> Vec<PluginLaunch> {
 pub(crate) async fn every_launch(app: &App) -> Vec<PluginLaunch> {
     // The launches alone (contract v28's amendment, ruling 696): no page
     // here needs a version's declaration.
-    let asked = PluginCatalogueRequest {
+    let asked = ReadPluginCatalogueRequest {
         launches_only: true,
         ..Default::default()
     };
@@ -504,7 +504,7 @@ pub(crate) async fn every_launch(app: &App) -> Vec<PluginLaunch> {
 }
 
 async fn catalogue_within(app: &App, within: Duration) -> Result<PluginCatalogue, String> {
-    let mut held = pages_within(app, PluginCatalogueRequest::default(), within).await?;
+    let mut held = pages_within(app, ReadPluginCatalogueRequest::default(), within).await?;
     sort_versions(&mut held);
     Ok(held)
 }
@@ -515,7 +515,7 @@ async fn catalogue_within(app: &App, within: Duration) -> Result<PluginCatalogue
 /// page waits `within`.
 pub(crate) async fn pages_within(
     app: &App,
-    mut asked: PluginCatalogueRequest,
+    mut asked: ReadPluginCatalogueRequest,
     within: Duration,
 ) -> Result<PluginCatalogue, String> {
     let mut held = PluginCatalogue::default();
@@ -524,7 +524,7 @@ pub(crate) async fn pages_within(
             .bus
             .call(
                 PLUGIN_CATALOGUE,
-                "meridian.v1.PluginCatalogueRequest",
+                "meridian.v1.ReadPluginCatalogueRequest",
                 asked.encode_to_vec(),
                 None,
                 Some(within),
@@ -854,6 +854,8 @@ fn status_refused(detail: &str) -> Option<Response> {
         RefusalStatus::NotFound => StatusCode::NOT_FOUND,
         RefusalStatus::FailedPrecondition => StatusCode::CONFLICT,
         RefusalStatus::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        // Contract 31 (F-P6): an operation whose build is v32's.
+        RefusalStatus::Unimplemented => StatusCode::NOT_IMPLEMENTED,
     };
     // The fields the store named, as a tool's refusal carries them in its
     // details (`fields: [{path}]`, accepted 2026-11-15; review finding 12):
@@ -1071,23 +1073,36 @@ async fn move_partition(
     if let Err(refusal) = reasoned(&asked.note) {
         return *refusal;
     }
-    let reply: Result<meridian_domain::v1::MovePartitionReply, String> = ask(
-        &app,
-        &admin,
-        crate::mcp::resilience::move_topic(&partition),
-        "meridian.v1.MovePartitionRequest",
-        meridian_domain::v1::MovePartitionRequest {
-            partition: partition.clone(),
-            target_group: asked.target_group,
-            reason: asked.note,
-        },
-        Duration::from_secs(20),
-    )
-    .await;
-    match reply {
-        Ok(reply) => json(
+    use crate::mcp::resilience::{
+        move_began_book, move_began_lake, moving_json, MoveRequest, MOVE_BOOK_PARTITION,
+        MOVE_LAKE_PARTITION,
+    };
+    let began = match MoveRequest::new(partition.clone(), asked.target_group, asked.note) {
+        MoveRequest::Book(request) => ask::<meridian_domain::v1::MoveBookPartitionReply>(
+            &app,
+            &admin,
+            MOVE_BOOK_PARTITION,
+            "meridian.v1.MoveBookPartitionRequest",
+            request,
+            Duration::from_secs(20),
+        )
+        .await
+        .map(move_began_book),
+        MoveRequest::Lake(request) => ask::<meridian_domain::v1::MoveLakePartitionReply>(
+            &app,
+            &admin,
+            MOVE_LAKE_PARTITION,
+            "meridian.v1.MoveLakePartitionRequest",
+            request,
+            Duration::from_secs(20),
+        )
+        .await
+        .map(move_began_lake),
+    };
+    match began {
+        Ok((from_group, started_at_ns)) => json(
             StatusCode::OK,
-            serde_json::json!({ "move": crate::mcp::resilience::moving_json(&partition, &reply) }),
+            serde_json::json!({ "move": moving_json(&partition, from_group, started_at_ns) }),
         ),
         Err(failed) => store_refused(failed),
     }
@@ -1132,6 +1147,7 @@ async fn move_account(
             account_id,
             target_partition,
             reason: asked.note,
+            idempotency_key: String::new(),
         },
         Duration::from_secs(20),
     )
@@ -1350,15 +1366,16 @@ async fn launch(
         // the pods are 3d's.
         shards: asked.shards,
         standby: asked.standby,
+        approved_egress_hosts: Vec::new(),
     };
-    // Longer than the conductor gives the launcher, so its answer arrives.
+    // Past the conductor's three asks of the launcher, so its answer arrives.
     let launched: Result<PluginLaunch, String> = ask(
         &app,
         &person,
         LAUNCH_PLUGIN,
         "meridian.v1.LaunchPluginRequest",
         request,
-        Duration::from_secs(40),
+        Duration::from_secs(70),
     )
     .await;
     // A refusal framed with a status (a storage refusal, shards past
@@ -1438,6 +1455,8 @@ fn registry_refused(reason: &str) -> Response {
                 // Contract v29 (616): as the deployment stands, nothing moved.
                 meridian_bus::RefusalStatus::FailedPrecondition => StatusCode::CONFLICT,
                 meridian_bus::RefusalStatus::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                // Contract 31 (F-P6): an operation whose build is v32's.
+                meridian_bus::RefusalStatus::Unimplemented => StatusCode::NOT_IMPLEMENTED,
             },
             serde_json::json!({"error": words, "fields": fields}),
         ),
@@ -1845,8 +1864,9 @@ async fn update(
             version,
             approved_roles: asked.approved_roles,
             note,
+            approved_egress_hosts: Vec::new(),
         },
-        Duration::from_secs(120),
+        Duration::from_secs(140),
     )
     .await;
     match moved {

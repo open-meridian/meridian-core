@@ -1,11 +1,11 @@
 """The stand-in as an operations plugin whose autonomous work runs as its
-role's service account, built at contract v21 (STAND_IN_SERVICE_ACCOUNT;
+role's service account (contract v21; STAND_IN_SERVICE_ACCOUNT;
 `make e2e-service-account`; plans/a-service-account-runs-a-plugins-
 autonomous-work, "What the tests prove").
 
 What an SDK's `meridian.runs_as(role)` does, done by hand on the wire so
 core's run proves the deployment's half and not an SDK's: it registers at
-v21 holding `operations`, its page and these acts (the plugin's own names,
+v31 holding `operations`, its page and these acts (the plugin's own names,
 as sample operations' are in the fixtures):
 
 - `close_cleared_breaks` (POST /tool/close-cleared), checked by
@@ -58,7 +58,7 @@ ACTS = {
 
 
 def registration(port):
-    """What a plugin built at v21 holding operations sends: its page, and
+    """What a plugin holding operations sends: its page, and
     its acts, each naming its role, the checked ones their check tool and
     the account their input names."""
     write, read = sidecar_pb2.ACCESS_LEVEL_WRITE, sidecar_pb2.ACCESS_LEVEL_READ
@@ -78,7 +78,7 @@ def registration(port):
             accounts=["account_id"] if name in ("close_cleared_breaks", "check_close_cleared_breaks")
             else []))
     return sidecar_pb2.RegisterRequest(
-        schema_version="v21",
+        schema_version="v31",
         interface=sidecar_pb2.InterfaceDeclaration(
             loopback_port=port, title="Reconciliation",
             pages=[sidecar_pb2.PageDeclaration(path="/", title="Reconciliation",

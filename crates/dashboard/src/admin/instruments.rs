@@ -37,10 +37,10 @@ pub const LIST_INSTRUMENTS_TO_COMPLETE: &str =
     "platform.reference.query.list-instruments-to-complete";
 pub const READ_INSTRUMENT_HISTORY: &str = "platform.reference.query.read-instrument-history";
 /// W3.28 (contract v24): the usage report's setting, and the reports sent.
-pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-usage";
+pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-instrument-usage";
 /// W3.28 (contract v25): the identifier schemes declared as licensed.
 pub const SET_LICENSED_SCHEMES: &str = "platform.config.command.set-licensed-schemes";
-pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-usage-reports";
+pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-instrument-usage-reports";
 /// W3.26 (contract v24): the deployment admin making the migration's lines.
 pub const APPLY_INSTRUMENT_MIGRATION: &str =
     "platform.reference.command.apply-instrument-migration";
@@ -288,8 +288,10 @@ pub fn one_list(
 
 /// A candidate as the kit's picker lists one (meridian-ui 0.14.0): marked,
 /// its ID empty, its fields a record's, and the identifiers a bring-in
-/// sends -- the platform's, or for a record the platform holds, its FIGIs
-/// and its ticker on its MIC.
+/// sends -- the platform's, or for a record the platform holds, its FIGIs,
+/// its ticker on its MIC and, last, the platform's own ID for it, which
+/// picking it is pulled by (W3.33, W3.3): a record with no FIGI and no
+/// ticker -- a crypto asset, an event contract -- has nothing else.
 pub fn candidate_json(candidate: &meridian_domain::v1::InstrumentCandidate) -> serde_json::Value {
     let class = AssetClass::try_from(candidate.asset_class)
         .ok()
@@ -330,6 +332,9 @@ pub fn candidate_json(candidate: &meridian_domain::v1::InstrumentCandidate) -> s
         &candidate.composite_figi,
         &candidate.country,
     );
+    if candidate.instrument_id.starts_with("INS-") {
+        push(PLATFORM_ID, &candidate.instrument_id, "");
+    }
     serde_json::json!({
         "instrument_id": "",
         "candidate": true,
@@ -345,7 +350,9 @@ pub fn candidate_json(candidate: &meridian_domain::v1::InstrumentCandidate) -> s
 /// (W3.25), a ticker only with its venue: its MIC, or the `VEN-` ID of a
 /// venue with none, as the platform's "US composite" venue (ruling 779).
 /// A licensed scheme is never
-/// among them, whatever the browser sent (ruling 761).
+/// among them, whatever the browser sent (ruling 761). The platform's own
+/// ID for a record it holds ([`PLATFORM_ID`]) travels beside them, only as
+/// an `INS-` value with no source.
 const BRINGS_IN: [&str; 5] = [
     "figi",
     "composite_figi",
@@ -354,8 +361,14 @@ const BRINGS_IN: [&str; 5] = [
     "sec_class",
 ];
 
+/// The scheme the platform's own ID for a record travels under: what a
+/// candidate the master holds is pulled by (W3.33, W3.3). Never written to
+/// a record as an identifier.
+const PLATFORM_ID: &str = "open_meridian";
+
 /// The resolve a chosen candidate is brought in by (W3.1, the store's own
-/// escalation W3.4 where it holds none of it): its open identifiers, and
+/// escalation W3.4 where it holds none of it; its pull by the platform's ID
+/// where the master holds it, W3.33): its open identifiers, and
 /// what the search stated of it as offers, never in force by themselves.
 /// None where it carries nothing to look for.
 pub fn bring_in_request(
@@ -385,7 +398,11 @@ pub fn bring_in_request(
             let (scheme, value, source) = (field("scheme"), field("value"), field("source"));
             let mic = source.len() == 4 && source.bytes().all(|b| b.is_ascii_alphanumeric());
             let venue = source.starts_with("VEN-") && source.len() <= 40;
-            let sendable = BRINGS_IN.contains(&scheme) || (scheme == "ticker" && (mic || venue));
+            let platform_id =
+                scheme == PLATFORM_ID && source.is_empty() && value.starts_with("INS-");
+            let sendable = BRINGS_IN.contains(&scheme)
+                || (scheme == "ticker" && (mic || venue))
+                || platform_id;
             (sendable && !value.is_empty() && value.len() <= 64 && source.len() <= 40).then(|| {
                 Identifier {
                     scheme: scheme.to_string(),
@@ -595,12 +612,12 @@ pub async fn provisional(
 /// The usage reports the conductor sent (W3.28), newest first.
 pub async fn usage_reports(
     bus: &meridian_bus::Bus,
-) -> Result<meridian_domain::v1::ListUsageReportsReply, String> {
+) -> Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String> {
     ask(
         bus,
         LIST_USAGE_REPORTS,
-        "meridian.v1.ListUsageReportsRequest",
-        meridian_domain::v1::ListUsageReportsRequest {},
+        "meridian.v1.ListInstrumentUsageReportsRequest",
+        meridian_domain::v1::ListInstrumentUsageReportsRequest {},
         None,
         WAIT,
     )
@@ -649,7 +666,7 @@ pub fn first_recorded_ns(record: &InstrumentRecord) -> i64 {
         .map(|source| source.recorded_at_ns)
         .filter(|at| *at > 0)
         .min()
-        .unwrap_or(record.record_time_ns)
+        .unwrap_or(record.recorded_at_ns)
 }
 
 /// An age in a person's words: "3 days", "5 hours", "under an hour".
@@ -1795,7 +1812,7 @@ fn lines_controls(listed: &ListInstrumentsToCompleteReply, token: &str) -> (Stri
 
 /// The usage report's setting and the reports sent (contract v24, W3.28).
 fn usage_section(
-    reports: &Result<meridian_domain::v1::ListUsageReportsReply, String>,
+    reports: &Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String>,
     token: &str,
 ) -> String {
     let sent = match reports {
@@ -1835,7 +1852,7 @@ fn usage_section(
         ),
     };
     // The setting in force, as the reports read answers it (contract v24,
-    // ListUsageReportsReply.reports_usage); on where it was not read, the
+    // ListInstrumentUsageReportsReply.reports_usage); on where it was not read, the
     // default.
     let on = reports
         .as_ref()
@@ -1867,7 +1884,7 @@ fn usage_section(
 /// under licence, and any declared beside them; the conductor holds the
 /// choice to the platform's licence list. One line, a note and Set.
 fn licensed_form(
-    reports: &Result<meridian_domain::v1::ListUsageReportsReply, String>,
+    reports: &Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String>,
     token: &str,
 ) -> String {
     let declared: Vec<String> = reports
@@ -1922,7 +1939,7 @@ pub const USAGE_PATH: &str = "/admin/instruments/usage";
 pub fn list_page_full(
     listed: &Result<ListInstrumentsToCompleteReply, String>,
     provisional: Option<&Result<ListInstrumentsToCompleteReply, String>>,
-    usage: Option<&Result<meridian_domain::v1::ListUsageReportsReply, String>>,
+    usage: Option<&Result<meridian_domain::v1::ListInstrumentUsageReportsReply, String>>,
     token: &str,
     notice: &str,
     calendars: &str,
@@ -3531,7 +3548,7 @@ mod provisional_tests {
     /// is preparable and at may not for agents by default.
     #[test]
     fn the_licensed_schemes_form_ticks_those_declared() {
-        let reports = Ok(meridian_domain::v1::ListUsageReportsReply {
+        let reports = Ok(meridian_domain::v1::ListInstrumentUsageReportsReply {
             reports_usage: true,
             licensed_schemes: vec!["cusip".into(), "wkn".into()],
             ..Default::default()
@@ -3611,7 +3628,7 @@ mod one_search_tests {
             assert_eq!(fresh["candidate"], true);
             assert_eq!(
                 fresh["instrument_id"], "",
-                "no platform ID is shown or submitted"
+                "a candidate's own ID stays empty"
             );
         }
         assert_eq!(list[1]["exchange_mic"], "XNAS");
@@ -3778,5 +3795,55 @@ mod one_search_tests {
         assert!(bring_in_request(&serde_json::json!({"identifiers": [
             {"scheme": "isin", "value": "US78462F1030", "source": ""}]}))
         .is_none());
+    }
+
+    /// W3.33: a record the master holds is answered by its `INS-` ID with no
+    /// identifiers, and picking it pulls it (W3.3) -- a crypto asset or an
+    /// event contract has no FIGI and no ticker to be brought in by.
+    #[test]
+    fn a_candidate_the_master_holds_is_brought_in_by_its_id() {
+        let held = InstrumentCandidate {
+            instrument_id: "INS-BTC".into(),
+            name: "Bitcoin".into(),
+            asset_class: AssetClass::CryptoAsset as i32,
+            ..Default::default()
+        };
+        let shown = candidate_json(&held);
+        assert_eq!(
+            shown["instrument_id"], "",
+            "a candidate's own ID stays empty"
+        );
+        assert_eq!(
+            shown["identifiers"],
+            serde_json::json!([{"scheme": "open_meridian", "value": "INS-BTC", "source": ""}])
+        );
+        let request = bring_in_request(&shown).expect("its ID to pull it by");
+        assert_eq!(request.identifiers.len(), 1);
+        assert_eq!(request.identifiers[0].scheme, "open_meridian");
+        assert_eq!(request.identifiers[0].value, "INS-BTC");
+        // With FIGIs, they travel too, the ID last.
+        let fund = candidate_json(&candidate("INS-QQQ", "QQQ", "XNAS", "BBG000BSWKH7"));
+        let last = fund["identifiers"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last["scheme"], "open_meridian");
+        assert_eq!(bring_in_request(&fund).unwrap().identifiers.len(), 4);
+        // One the master does not hold carries none.
+        let fresh = candidate_json(&candidate("", "SPY", "", "BBG000BDTBL9"));
+        assert!(!fresh["identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["scheme"] == "open_meridian"));
+        // Only the platform's own ID, unscoped, is one: never a local ID,
+        // a source-scoped value or anything else under the scheme.
+        for (value, source) in [("LCL-1", ""), ("INS-BTC", "kraken"), ("BTC", "")] {
+            assert!(bring_in_request(&serde_json::json!({"identifiers": [
+                {"scheme": "open_meridian", "value": value, "source": source}]}))
+            .is_none());
+        }
     }
 }

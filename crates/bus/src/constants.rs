@@ -5,23 +5,53 @@
 
 use std::time::Duration;
 
+/// `ACT_DEADLINE_MOST_SECONDS`, in seconds.
+pub const ACT_DEADLINE_MOST_SECONDS: Duration = Duration::from_secs(300);
+
+/// `ANSWER_BACK`, in nanoseconds.
+pub const ANSWER_BACK: i64 = 250_000_000;
+
+/// `CHECKOUT_WAIT_MOST_SECONDS`, in seconds.
+pub const CHECKOUT_WAIT_MOST_SECONDS: Duration = Duration::from_secs(30);
+
 /// `CONTRACT_CURRENT`, a contract number.
-pub const CONTRACT_CURRENT: u32 = 30;
+pub const CONTRACT_CURRENT: u32 = 31;
 
 /// `CONTRACT_FLOOR`, a contract number.
-pub const CONTRACT_FLOOR: u32 = 2;
+pub const CONTRACT_FLOOR: u32 = 31;
+
+/// `EGRESS_HOSTS_MOST`, a count.
+pub const EGRESS_HOSTS_MOST: u32 = 32;
+
+/// `EGRESS_PORTS_MOST`, a count.
+pub const EGRESS_PORTS_MOST: u32 = 8;
 
 /// `MARGIN`, in seconds.
 pub const MARGIN: Duration = Duration::from_secs(1);
 
-/// `SERVED_WAIT`, in seconds.
-pub const SERVED_WAIT: Duration = Duration::from_secs(3);
+/// `REQUEST_DEADLINE_DEFAULT_SECONDS`, in seconds.
+pub const REQUEST_DEADLINE_DEFAULT_SECONDS: Duration = Duration::from_secs(5);
+
+/// `SERVED_WAIT_SECONDS`, in seconds.
+pub const SERVED_WAIT_SECONDS: Duration = Duration::from_secs(3);
 
 /// `SERVICE_ACCOUNT_ANSWERED_WITHIN`, in seconds.
 pub const SERVICE_ACCOUNT_ANSWERED_WITHIN: Duration = Duration::from_secs(45);
 
+/// `SHARE_LAPSE_SECONDS`, in seconds.
+pub const SHARE_LAPSE_SECONDS: Duration = Duration::from_secs(15);
+
 /// `TOP`, a slot.
 pub const TOP: u16 = 65_535;
 
-/// `WANT_LEASE_NS`, in nanoseconds.
-pub const WANT_LEASE_NS: i64 = 30_000_000_000;
+/// `WANTS_AN_ASKER_MOST`, a count.
+pub const WANTS_AN_ASKER_MOST: u32 = 5000;
+
+/// `WANTS_OPEN_MOST`, a count.
+pub const WANTS_OPEN_MOST: u32 = 100_000;
+
+/// `WANT_LEASE_SECONDS`, in seconds.
+pub const WANT_LEASE_SECONDS: Duration = Duration::from_secs(30);
+
+/// `WATCH_RENEW_SECONDS`, in seconds.
+pub const WATCH_RENEW_SECONDS: Duration = Duration::from_secs(5);

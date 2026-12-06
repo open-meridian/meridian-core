@@ -525,7 +525,7 @@ fn unreachable(detail: String) -> AskPlatformForInstrumentReply {
 
 /// W3.15, heard (contract v18): a venue a plugin's source named that the
 /// deployment does not hold.
-pub const VENUE_MISSING: &str = "platform.reference.event.venue-missing";
+pub const VENUE_MISSING: &str = "platform.reference.event.missing-venue-detected";
 
 /// How long one venue's codes are not asked about again: a plugin reports a
 /// miss each time it meets the venue, and the platform needs asking once

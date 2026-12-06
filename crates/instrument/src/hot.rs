@@ -280,6 +280,12 @@ impl Store for HotStore {
         done
     }
 
+    fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
+        let written = self.inner.write_merge(merge);
+        self.clear();
+        written
+    }
+
     fn replacement_record(&self, replaced_id: &str) -> Result<Option<ReplacementKept>> {
         self.inner.replacement_record(replaced_id)
     }
@@ -519,6 +525,8 @@ mod tests {
             partitions: vec![PartitionSequence {
                 partition: "instruments".into(),
                 sequence,
+                epoch: 0,
+                generation: 0,
             }],
         };
         let version = |asked: u64| {

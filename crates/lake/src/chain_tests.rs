@@ -113,7 +113,7 @@ fn configuration() -> EntitlementsChangedEvent {
     let (instance, key) = CHAIN.split_once(':').unwrap();
     let derived = DatasetRef {
         dataset: DERIVED.into(),
-        instance: "signal-1".into(),
+        instance_id: "signal-1".into(),
         vendor: "Derived".into(),
         declaration: Some(DatasetDeclaration {
             key: "derived".into(),
@@ -132,7 +132,7 @@ fn configuration() -> EntitlementsChangedEvent {
             derived,
             DatasetRef {
                 dataset: CHAIN.into(),
-                instance: instance.into(),
+                instance_id: instance.into(),
                 vendor: "Tradier".into(),
                 declaration: Some(DatasetDeclaration {
                     key: key.into(),
@@ -153,13 +153,13 @@ fn configuration() -> EntitlementsChangedEvent {
         entitlements: vec![
             DatasetEntitlement {
                 dataset: CHAIN.into(),
-                instance: "signal-1".into(),
+                instance_id: "signal-1".into(),
                 allowed: true,
                 ..Default::default()
             },
             DatasetEntitlement {
                 dataset: DERIVED.into(),
-                instance: "signal-1".into(),
+                instance_id: "signal-1".into(),
                 allowed: true,
                 ..Default::default()
             },
@@ -213,7 +213,7 @@ fn meta(row_key: &str, subject: &str, key: Vec<Identifier>, date: &str) -> Optio
             ..Default::default()
         }],
         source: Some(Source {
-            instance: "tradier-1".into(),
+            instance_id: "tradier-1".into(),
             dataset: CHAIN.into(),
             ..Default::default()
         }),
@@ -480,7 +480,7 @@ async fn a_default_read_of_a_chain_chooses_its_source_per_series() {
     c.datasets.push(live);
     c.entitlements.push(DatasetEntitlement {
         dataset: LIVE.into(),
-        instance: "signal-1".into(),
+        instance_id: "signal-1".into(),
         allowed: true,
         ..Default::default()
     });
@@ -711,7 +711,7 @@ async fn a_signal_plugins_derived_series_and_saved_scenarios_are_kept_and_read()
                 })
                 .collect(),
             source: Some(Source {
-                instance: "signal-1".into(),
+                instance_id: "signal-1".into(),
                 dataset: DERIVED.into(),
                 ..Default::default()
             }),

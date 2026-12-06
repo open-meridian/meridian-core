@@ -35,7 +35,7 @@
 //! one at once for a selector newly opened (W10.7; ruling 885).
 //!
 //! **A standing job's figures** (contract v30, W4.3, W12.4): a subscription
-//! to `DerivedSeriesUpdated` names the standing jobs it hears by
+//! to `DerivedSeriesChanged` names the standing jobs it hears by
 //! `job_ids`, each one this plugin registered by `RunJob` or the analytics
 //! component holds for it, else refused NOT_FOUND naming it. It hears only
 //! those jobs' events. The jobs every open subscription names are renewed
@@ -66,8 +66,7 @@ pub(crate) const MOST_OPEN: usize =
 
 /// A sidecar's lease on the wants it renews (ruling 885): the contract's,
 /// the lake's own.
-pub(crate) const LEASE: Duration =
-    Duration::from_nanos(meridian_bus::constants::WANT_LEASE_NS as u64);
+pub(crate) const LEASE: Duration = meridian_bus::constants::WANT_LEASE_SECONDS;
 
 /// The most wants one renewal names (RenewWantsRequest.wants).
 const WANTS_AT_ONCE: usize = 500;
@@ -75,7 +74,7 @@ const WANTS_AT_ONCE: usize = 500;
 pub(crate) const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
 
 /// Contract v30 (W12.4): a standing job's figures, the row that names jobs.
-pub(crate) const DERIVED_SERIES_UPDATED: &str = "DerivedSeriesUpdated";
+pub(crate) const DERIVED_SERIES_CHANGED: &str = "DerivedSeriesChanged";
 
 /// How often a stream's standing jobs are renewed: inside the analytics
 /// component's lease (analytics.standing.leaseSeconds, 30 at the least),
@@ -683,7 +682,7 @@ impl Sidecar {
                 .get(&id)
                 .map(|open| open.generation);
             if let Some(generation) = generation {
-                self.subscriptions.lost(generation, DERIVED_SERIES_UPDATED);
+                self.subscriptions.lost(generation, DERIVED_SERIES_CHANGED);
             }
         }
         tracing::info!(
@@ -811,9 +810,9 @@ impl Sidecar {
             }
         }
         // Contract v30 (W4.3, W12.4): standing jobs, named only with their row.
-        if !request.job_ids.is_empty() && row.name != DERIVED_SERIES_UPDATED {
+        if !request.job_ids.is_empty() && row.name != DERIVED_SERIES_CHANGED {
             return bad(Status::invalid_argument(format!(
-                "job_ids: set only with the row {DERIVED_SERIES_UPDATED}, not {}",
+                "job_ids: set only with the row {DERIVED_SERIES_CHANGED}, not {}",
                 row.name
             )));
         }
@@ -1015,7 +1014,7 @@ pub(crate) fn renew_jobs_every_lease(
                         unknown = unknown.len(),
                         "standing jobs the analytics component no longer holds; read again"
                     );
-                    registry.lost(generation, DERIVED_SERIES_UPDATED);
+                    registry.lost(generation, DERIVED_SERIES_CHANGED);
                 }
                 Ok(_) => {}
                 Err(failed) => {

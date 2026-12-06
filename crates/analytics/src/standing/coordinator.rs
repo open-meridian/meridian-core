@@ -431,8 +431,8 @@ impl Coordinator {
         };
         for event in events {
             if let Err(failed) = self.bus.publish(
-                topics::DERIVED_SERIES_UPDATED,
-                "meridian.v1.DerivedSeriesUpdatedEvent",
+                topics::DERIVED_SERIES_CHANGED,
+                "meridian.v1.DerivedSeriesChangedEvent",
                 event.encode_to_vec(),
                 None,
                 None,

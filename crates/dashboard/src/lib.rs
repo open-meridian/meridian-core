@@ -42,6 +42,7 @@ pub mod kit;
 pub mod latency;
 pub mod markdown;
 pub mod mcp;
+pub mod not_served;
 pub mod notice;
 pub mod oidc;
 pub mod plugin_status;

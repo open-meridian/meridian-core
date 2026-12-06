@@ -986,7 +986,7 @@ class Reader(reporting.Role):
         subjects = [meridian.SubjectRef(entity_id=s) for s in query.get("subject", [])]
         named = query.get("dataset", [])
         quarantined = one("quarantined") == "1"
-        sources = (ops.SourceChoice(named=named, include_quarantined=quarantined)
+        sources = (ops.SourceChoice(named_datasets=named, include_quarantined=quarantined)
                    if named or quarantined else None)
         asked = {"subjects": subjects, "sources": sources}
         if one("kind"):
@@ -1195,13 +1195,13 @@ class Desk(ems.Role):
     def subjects(self):
         return tuple(self.following or ())
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
     async def on_execution_recorded(self, heard):
         pass
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         pass
 
     async def on_trades_recorded(self, heard):
@@ -1243,8 +1243,8 @@ class Desk(ems.Role):
             quarantined = query.get("quarantined", [""])[0] == "1"
             params = ops.ListQuotesParams(subjects=refs)
             if named or quarantined:
-                params.sources.CopyFrom(ops.SourceChoice(named=named,
-                                                         include_quarantined=quarantined))
+                params.sources.CopyFrom(ops.SourceChoice(named_datasets=named,
+                                                                  include_quarantined=quarantined))
             try:
                 answer = await self._operations().ListQuotes(params)
             except Exception as failed:  # the lake's refusal, said back
@@ -1281,7 +1281,7 @@ class Lens(signal.Role):
         read = await self.list_prices(
             subjects=[meridian.SubjectRef(entity_id=one("subject"))], kinds=["close"],
             business_date=one("date"),
-            sources=ops.SourceChoice(named=["coin:daily"], include_quarantined=True))
+            sources=ops.SourceChoice(named_datasets=["coin:daily"], include_quarantined=True))
         if not read.prices:
             return {"refused": f"no close read: {read.unanswered}"}
         found = assessment(read.prices[0], one("state"), ("price_outlier",))

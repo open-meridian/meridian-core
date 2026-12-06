@@ -59,7 +59,7 @@ fn runtime() -> (Arc<Bus>, Sidecar) {
     );
     // The conductor's part, stood in for: this plugin's external account
     // `ext-1` is linked to ACC-1, which somebody may write through it.
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration {
@@ -93,7 +93,7 @@ fn runtime() -> (Arc<Bus>, Sidecar) {
 async fn admitted(sidecar: &Sidecar, expected_role: &str) {
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v2".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -131,6 +131,7 @@ async fn a_connector_records_a_statement_and_a_dashboard_reads_the_position() {
     let opened = sidecar
         .record_holdings_statement(Request::new(RecordHoldingsStatementParams {
             source: "snaptrade".into(),
+            external_account_id: "ext-1".into(),
             external_statement_id: "st-1".into(),
             as_of_date: "2026-09-08".into(),
             read_at_ns: NOW,
@@ -254,6 +255,7 @@ async fn a_connector_resolving_a_set_nothing_matches_is_answered_a_minted_record
     let opened = sidecar
         .record_holdings_statement(Request::new(RecordHoldingsStatementParams {
             source: "snaptrade".into(),
+            external_account_id: "ext-1".into(),
             external_statement_id: "st-placeholder".into(),
             as_of_date: "2026-09-08".into(),
             read_at_ns: NOW,
@@ -499,7 +501,6 @@ async fn a_link_made_through_the_operation_reaches_the_plugins_scope_stream() {
             accounts: vec![ExternalAccount {
                 external_account_id: "ext-7".into(),
                 name: "Individual Brokerage 1234".into(),
-                venue_account_type: "Individual".into(),
                 ..Default::default()
             }],
         }))
@@ -579,7 +580,7 @@ fn the_contract_admits_each_role_to_exactly_its_own_work() {
     let custody = contract.grants_for(&roles(&["custody"])).unwrap();
     assert!(custody.may_publish(meridian_street::service::RECORD_STATEMENT));
     assert!(custody.may_publish(meridian_street::service::RECORD_HOLDING));
-    assert!(custody.may_publish("platform.custody.custody-snaptrade-1.event.sync-status"));
+    assert!(custody.may_publish("platform.custody.custody-snaptrade-1.event.sync-status-reported"));
     // A connector states what it holds; it does not announce that a position
     // moved. That is the street store's to say.
     assert!(!custody.may_publish(meridian_street::service::CUSTODIAL_POSITION_UPDATED));
@@ -977,7 +978,7 @@ async fn a_plugin_asks_for_a_date_and_is_answered_from_the_calendars_pulled() {
         Arc::new(meridian_clock::SystemClock),
     ));
     let mut applied = bus.subscribe_every("platform.reference.event.calendar-applied");
-    let mut missing = bus.subscribe_every("platform.reference.event.calendar-missing");
+    let mut missing = bus.subscribe_every("platform.reference.event.missing-calendar-detected");
     tokio::spawn(
         meridian_instrument::InstrumentService::new(
             Arc::clone(&bus),
@@ -986,7 +987,7 @@ async fn a_plugin_asks_for_a_date_and_is_answered_from_the_calendars_pulled() {
         )
         .start(),
     );
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration::default().encode_to_vec(),
@@ -1152,7 +1153,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
             .encode_to_vec(),
         ))
     });
-    core.serve("platform.config.query.plugin-configuration", |_| {
+    core.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration {
@@ -1170,7 +1171,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
     let configuration = EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: DATASET.into(),
-            instance: "coinbase-1".into(),
+            instance_id: "coinbase-1".into(),
             vendor: "Coinbase".into(),
             declaration: Some(DatasetDeclaration {
                 key: "live".into(),
@@ -1184,7 +1185,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: DATASET.into(),
-            instance: "signal-1".into(),
+            instance_id: "signal-1".into(),
             allowed: true,
             ..Default::default()
         }],
@@ -1192,8 +1193,20 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
     };
     lake.configured(&configuration);
 
+    let reader_bus = Arc::new(Bus::single("signal-1", backend.clone(), clock.clone()));
+    // The conductor's answer, heard on the plugin's own bus at registering.
+    reader_bus.serve("platform.config.query.read-plugin-configuration", |_| {
+        Ok((
+            "meridian.v1.PluginConfiguration".into(),
+            PluginConfiguration {
+                plugin_instance_id: "signal-1".into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ))
+    });
     let reader = Sidecar::new(
-        Arc::new(Bus::single("signal-1", backend.clone(), clock.clone())),
+        reader_bus,
         "DEP-test",
         Identity::new("signal-1", vec!["signal".to_string()]),
     );
@@ -1254,7 +1267,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
                         ..Default::default()
                     }],
                     source: Some(Source {
-                        instance: "coinbase-1".into(),
+                        instance_id: "coinbase-1".into(),
                         dataset: DATASET.into(),
                         ..Default::default()
                     }),

@@ -33,7 +33,8 @@ use crate::record::{
 use crate::replace::current;
 use crate::resolve::{identifier_change, keep_offers, window_for};
 use crate::store::{
-    Asked, Change, Conflict, Field, Instrument, Offer, Result, Source, Store, Version, Written,
+    Asked, Change, Conflict, Field, Instrument, MergeWrite, Offer, Result, Source, Store, Version,
+    Written,
 };
 
 /// The most records one completion names (the spec's requirement 5).
@@ -147,6 +148,7 @@ fn complete_one(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds: 0,
+                facts: None,
             }),
             detail,
         };
@@ -720,8 +722,8 @@ pub struct Merged {
     pub merged: Instrument,
 }
 
-/// W3.13. Merge one record into another a person says is the same security.
-/// The caller records the replacement and announces it (W3.8).
+/// W3.13. Merge one record into another a person says is the same security,
+/// the replacement recorded with it (W3.8); the caller announces it.
 pub fn merge(
     store: &dyn Store,
     request: &MergeInstrumentsRequest,
@@ -879,16 +881,6 @@ pub fn merge_as(
         merged_instrument_id: merged_id.clone(),
         record_time_ns: now_ns,
     };
-    match store.write(stays.clone(), kept.version, stays_entry)? {
-        Written::Stored => {}
-        Written::Stale { .. } | Written::Missing => {
-            return Ok(Err(Refused::new(
-                RefusalReason::RecordChanged,
-                format!("{kept_id} changed while it was being merged"),
-            )))
-        }
-    }
-
     let mut gone = merged.clone();
     let mut left = Vec::new();
     for identifier in merged.held_now() {
@@ -919,13 +911,23 @@ pub fn merge_as(
         merged_instrument_id: kept_id.clone(),
         record_time_ns: now_ns,
     };
-    // The record that stays is written: the merge has happened whatever this
-    // says, and the replacement recorded next is what every reader follows.
-    if store.write(gone.clone(), merged.version, gone_entry)? != Written::Stored {
-        tracing::warn!(
-            merged = merged_id,
-            "a merged record changed as it was merged; its history lacks the merge"
-        );
+    // Both records and the replacement every reader follows, in one write
+    // (review-f6-writes 4): a merge is whole or not made, so a re-send meets
+    // either a merge done or both records as they were.
+    let written = store.write_merge(MergeWrite {
+        stays: stays.clone(),
+        stays_expected: kept.version,
+        stays_entry,
+        merged: gone.clone(),
+        merged_expected: merged.version,
+        merged_entry: gone_entry,
+        replaced_at_ns: now_ns,
+    })?;
+    if !written {
+        return Ok(Err(Refused::new(
+            RefusalReason::RecordChanged,
+            format!("{kept_id} or {merged_id} changed as they were merged: nothing was written"),
+        )));
     }
     Ok(Ok(Merged {
         stays,
@@ -1694,7 +1696,10 @@ mod tests {
         )
         .unwrap()
         .unwrap_err();
-        assert_eq!(refused.reason, RefusalReason::RecordChanged);
+        // The replacement is recorded with the merge (review-f6-writes 4),
+        // so a repeat meets a record replaced already.
+        assert_eq!(refused.reason, RefusalReason::Unspecified);
+        assert_eq!(store.replacement_of(&l2).unwrap(), Some(l1.clone()));
         assert!(merge(
             &store,
             &MergeInstrumentsRequest {
@@ -1866,6 +1871,280 @@ mod tests {
         assert_eq!(resolve_ticker(&store, NOW + 5, NOW + 21), first);
         assert_eq!(resolve_ticker(&store, NOW + 30, NOW + 22), second);
         assert!(store.conflicts().unwrap().is_empty(), "no date answers two");
+    }
+
+    /// A store whose record merged is changed by another writer once, just
+    /// as the merge writes it (review-f6-writes 4): its second write meets a
+    /// record moved on, where the merge took three writes.
+    struct Racing {
+        inner: MemoryStore,
+        merged_id: String,
+        writes: std::sync::atomic::AtomicUsize,
+        raced: std::sync::atomic::AtomicBool,
+    }
+
+    impl Racing {
+        fn race(&self) {
+            if self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let mut moved = self.inner.by_id(&self.merged_id).unwrap().unwrap();
+            let before = moved.version;
+            moved.version += 1;
+            moved.description = "changed by another writer".into();
+            let entry = Version {
+                prepared_call_id: String::new(),
+                acting_through_delegation: String::new(),
+                client_name: String::new(),
+                instrument_id: self.merged_id.clone(),
+                version: moved.version,
+                operation: "complete".into(),
+                changes: Vec::new(),
+                person: "local|bea".into(),
+                instance_id: String::new(),
+                note: String::new(),
+                merged_instrument_id: String::new(),
+                record_time_ns: NOW,
+            };
+            assert_eq!(
+                self.inner.write(moved, before, entry).unwrap(),
+                Written::Stored
+            );
+        }
+    }
+
+    impl Store for Racing {
+        fn by_id(&self, instrument_id: &str) -> Result<Option<Instrument>> {
+            self.inner.by_id(instrument_id)
+        }
+        fn windows(
+            &self,
+            scheme: &str,
+            value: &str,
+            source: &str,
+        ) -> Result<Vec<(String, crate::store::Identifier)>> {
+            self.inner.windows(scheme, value, source)
+        }
+        fn matching(
+            &self,
+            scheme: &str,
+            value: &str,
+            source: &str,
+            as_of_ns: i64,
+        ) -> Result<Vec<Instrument>> {
+            self.inner.matching(scheme, value, source, as_of_ns)
+        }
+        fn all(&self) -> Result<Vec<Instrument>> {
+            self.inner.all()
+        }
+        fn count(&self) -> Result<usize> {
+            self.inner.count()
+        }
+        fn mint(
+            &self,
+            candidate: Instrument,
+            set_key: &str,
+            first: Version,
+        ) -> Result<(Instrument, crate::store::Stood)> {
+            self.inner.mint(candidate, set_key, first)
+        }
+        fn write(&self, record: Instrument, expected: i64, entry: Version) -> Result<Written> {
+            if self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                self.race();
+            }
+            self.inner.write(record, expected, entry)
+        }
+        fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
+            self.race();
+            self.inner.write_merge(merge)
+        }
+        fn history(&self, instrument_id: &str) -> Result<Vec<Version>> {
+            self.inner.history(instrument_id)
+        }
+        fn note_conflict(&self, conflict: Conflict) -> Result<()> {
+            self.inner.note_conflict(conflict)
+        }
+        fn conflicts(&self) -> Result<Vec<Conflict>> {
+            self.inner.conflicts()
+        }
+        fn replace_because(
+            &self,
+            replaced_id: &str,
+            replaced_by: &str,
+            cause: i32,
+            now_ns: i64,
+        ) -> Result<crate::store::Replaced> {
+            self.inner
+                .replace_because(replaced_id, replaced_by, cause, now_ns)
+        }
+        fn replacement_record(
+            &self,
+            replaced_id: &str,
+        ) -> Result<Option<crate::store::ReplacementKept>> {
+            self.inner.replacement_record(replaced_id)
+        }
+        fn replacements_after(
+            &self,
+            sequence: i64,
+            limit: usize,
+        ) -> Result<Vec<crate::store::ReplacementKept>> {
+            self.inner.replacements_after(sequence, limit)
+        }
+        fn keep_template(
+            &self,
+            template: &meridian_domain::v1::SecurityTemplate,
+            now_ns: i64,
+        ) -> Result<bool> {
+            self.inner.keep_template(template, now_ns)
+        }
+        fn templates(&self) -> Result<Vec<meridian_domain::v1::SecurityTemplate>> {
+            self.inner.templates()
+        }
+        fn keep_licence_list(
+            &self,
+            list: &meridian_domain::v1::LicenceList,
+            now_ns: i64,
+        ) -> Result<bool> {
+            self.inner.keep_licence_list(list, now_ns)
+        }
+        fn licence_list(&self) -> Result<Option<meridian_domain::v1::LicenceList>> {
+            self.inner.licence_list()
+        }
+        fn state(&self, key: &str) -> Result<Option<String>> {
+            self.inner.state(key)
+        }
+        fn set_state(&self, key: &str, value: &str) -> Result<()> {
+            self.inner.set_state(key, value)
+        }
+        fn replacement_of(&self, instrument_id: &str) -> Result<Option<String>> {
+            self.inner.replacement_of(instrument_id)
+        }
+        fn keep_venue(
+            &self,
+            venue: &meridian_domain::v1::VenueRecord,
+            now_ns: i64,
+        ) -> Result<bool> {
+            self.inner.keep_venue(venue, now_ns)
+        }
+        fn venues(&self) -> Result<Vec<meridian_domain::v1::VenueRecord>> {
+            self.inner.venues()
+        }
+        fn keep_calendar(
+            &self,
+            record: &meridian_domain::v1::CalendarRecord,
+            now_ns: i64,
+        ) -> Result<bool> {
+            self.inner.keep_calendar(record, now_ns)
+        }
+        fn keep_date_rule(
+            &self,
+            rule: &meridian_domain::v1::DateRuleVersion,
+            now_ns: i64,
+        ) -> Result<bool> {
+            self.inner.keep_date_rule(rule, now_ns)
+        }
+        fn calendar_versions(&self) -> Result<Vec<crate::store::KeptCalendar>> {
+            self.inner.calendar_versions()
+        }
+        fn date_rule_versions(&self) -> Result<Vec<crate::store::KeptDateRule>> {
+            self.inner.date_rule_versions()
+        }
+        fn keep_event_group(
+            &self,
+            group: &meridian_domain::v1::EventGroup,
+            now_ns: i64,
+        ) -> Result<Option<meridian_domain::v1::EventGroup>> {
+            self.inner.keep_event_group(group, now_ns)
+        }
+        fn event_groups(&self) -> Result<Vec<meridian_domain::v1::EventGroup>> {
+            self.inner.event_groups()
+        }
+        fn keep_company(
+            &self,
+            company: &meridian_domain::v1::CompanyRecord,
+            now_ns: i64,
+        ) -> Result<bool> {
+            self.inner.keep_company(company, now_ns)
+        }
+        fn company(&self, company_id: &str) -> Result<Option<meridian_domain::v1::CompanyRecord>> {
+            self.inner.company(company_id)
+        }
+        fn companies_with(
+            &self,
+            scheme: &str,
+            value: &str,
+        ) -> Result<Vec<meridian_domain::v1::CompanyRecord>> {
+            self.inner.companies_with(scheme, value)
+        }
+    }
+
+    #[test]
+    fn a_merge_whose_merged_record_moves_as_it_is_written_writes_nothing() {
+        // review-f6-writes 4: the merge's writes are one, so another writer's
+        // change to either record leaves no half merge -- the record that
+        // stays holding the merged one's identifiers, the merged one never
+        // replaced -- and a re-send against the records as they are merges.
+        let inner = MemoryStore::new();
+        let a = minted(&inner, "symbol", "RACE", "snaptrade");
+        let b = minted(&inner, "figi", "BBG000RACE01", "");
+        let store = Racing {
+            inner,
+            merged_id: b.clone(),
+            writes: Default::default(),
+            raced: Default::default(),
+        };
+        let request = MergeInstrumentsRequest {
+            kept_instrument_id: a.clone(),
+            kept_version: 1,
+            merged_instrument_id: b.clone(),
+            merged_version: 1,
+            note: "one security".into(),
+            ..Default::default()
+        };
+        let figi = Asked {
+            scheme: "figi".into(),
+            value: "BBG000RACE01".into(),
+            source: String::new(),
+        };
+        let refused = merge(&store, &request, ADA, NOW + 1)
+            .unwrap()
+            .expect_err("a merge that met a record moved on is refused");
+        assert_eq!(
+            refused.reason,
+            RefusalReason::RecordChanged,
+            "{}",
+            refused.words
+        );
+        let kept = store.by_id(&a).unwrap().unwrap();
+        assert_eq!(
+            (
+                kept.version,
+                kept.holds(&figi),
+                store.history(&a).unwrap().len()
+            ),
+            (1, false, 1),
+            "the record that stays is as it was"
+        );
+        assert_eq!(store.replacement_of(&b).unwrap(), None);
+
+        let merged = merge(
+            &store,
+            &MergeInstrumentsRequest {
+                merged_version: 2,
+                ..request
+            },
+            ADA,
+            NOW + 2,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(merged.stays.holds(&figi) && merged.stays.version == 2);
+        assert_eq!(store.by_id(&b).unwrap().unwrap().version, 3);
+        assert_eq!(store.replacement_of(&b).unwrap(), Some(a.clone()));
     }
 
     #[test]

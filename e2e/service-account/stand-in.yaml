@@ -3,7 +3,7 @@
 # e2e-service-account` (contract v21; plans/a-service-account-runs-a-
 # plugins-autonomous-work, "What the tests prove"): the custody side reports
 # the statement and the reinvestment the break is about, as for `make
-# e2e-activity`; the operations side registers at v21 with its acts
+# e2e-activity`; the operations side registers with its acts
 # (e2e/plugin-page/service_account.py).
 x-stand-in: &stand-in
   entrypoint: ["python", "-u", "/stand-in/stand_in.py"]

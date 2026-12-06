@@ -77,6 +77,8 @@ const ACCOUNT_FIRST: &[&str] = &[
     "platform.book.command.record-locate",
     "platform.book.command.handle-break",
     "platform.book.command.close-breaks-as-cleared",
+    // Contract 31's re-cut (DL 2026-12-06, P31b-5b's stopped items, A).
+    RESOLVE_BREAK,
     // Its close is the account's partition's writer's (step 3d).
     crate::moves::MOVE_ACCOUNT,
 ];
@@ -385,7 +387,7 @@ fn debt_says(record: &meridian_domain::v1::InstrumentRecord) -> Option<crate::de
         return Some(crate::decide::DebtSays {
             minimum_denomination: exact(bond.minimum_denomination.as_ref()),
             denomination_increment: exact(bond.denomination_increment.as_ref()),
-            stripped_from: bond.stripped_from.clone(),
+            stripped_from: bond.stripped_from_instrument_id.clone(),
             ..Default::default()
         });
     }
@@ -991,7 +993,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             }
             let mut reply = ListLifecycleEventsReply {
                 events: page,
-                as_of: Some(crate::store::watermark_of(&as_of)),
+                watermark: Some(crate::store::watermark_of(&as_of)),
                 next_cursor: if next < counted {
                     next.to_string()
                 } else {
@@ -1026,8 +1028,16 @@ pub fn serve_shard_raises(bus: &Bus, store: Arc<dyn Store>, group: u32) {
     });
 }
 
+/// Contract 31's book operations whose build is v32's (F-P6): the restore's
+/// resumption, recorded by the conductor (v32 item 11), answered
+/// `UNIMPLEMENTED` by a handler of its own until then.
+pub const NOT_SERVED: [&str; 1] = ["RecordRestoreResumed"];
+
 /// Register every handler the book serves.
 pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
+    for operation in NOT_SERVED {
+        bus.serve_not_yet(operation);
+    }
     // The change log served a page at a time to the book's own members and
     // the analytics component (step 3a; topics.md, "Component topics"); the
     // process wraps its store in a [`crate::writer::Writer`] so every commit
@@ -1317,7 +1327,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut reply = ListPositionsReply {
                 positions: page.records,
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1356,7 +1366,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut reply = ListBreaksReply {
                 breaks: page.records,
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1394,7 +1404,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut reply = ListAccountFiguresReply {
                 figures: page.records,
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1445,7 +1455,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                     })
                     .collect(),
                 next_cursor: page.next_cursor,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,
@@ -1689,6 +1699,28 @@ mod pre_check {
         );
         assert_eq!(
             account_of_write(crate::order_service::PROPOSE_ORDER, &[]),
+            None
+        );
+    }
+
+    /// Contract 31's re-cut (DL 2026-12-06, P31b-5b's stopped items, A):
+    /// ResolveBreak is routed by its account, its first field, to that
+    /// account's writer group; one naming no account is left to its
+    /// handler, which refuses it.
+    #[test]
+    fn a_resolution_is_read_for_its_account_and_one_naming_none_is_left_to_its_handler() {
+        let resolution = |account: &str| ResolveBreakRequest {
+            account_id: account.into(),
+            break_ids: vec!["BRK-1".into()],
+            reason: "why".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            account_of_write(RESOLVE_BREAK, &resolution("ACC-1").encode_to_vec()),
+            Some("ACC-1".into())
+        );
+        assert_eq!(
+            account_of_write(RESOLVE_BREAK, &resolution("").encode_to_vec()),
             None
         );
     }

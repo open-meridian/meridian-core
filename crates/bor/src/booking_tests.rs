@@ -41,6 +41,7 @@ async fn attribute(w: &Wired, account: &str, attribute: set_account_attribute_re
             account_id: account.into(),
             attribute: Some(attribute),
             reason: "set by the deployment admin".into(),
+            idempotency_key: String::new(),
         },
         &admin(),
     )
@@ -91,6 +92,7 @@ async fn book(
             execution_ids: execution_ids.to_vec(),
             allocations,
             hand_off,
+            idempotency_key: String::new(),
         },
         &anywhere(TRADER),
     )
@@ -106,6 +108,7 @@ async fn hand_off(w: &Wired, booking_id: &str, close: bool) -> Result<Booking, S
         &HandOffBookingRequest {
             booking_id: booking_id.into(),
             close,
+            idempotency_key: String::new(),
         },
         &anywhere(TRADER),
     )
@@ -419,6 +422,7 @@ async fn an_overfill_is_booked_to_the_error_account_with_its_cause_and_an_alert(
         &AcknowledgeAlertRequest {
             alert_id: alerts[0].alert_id.clone(),
             reason: "reviewed: the venue's error".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -515,7 +519,7 @@ async fn a_block_is_booked_across_two_funds_and_each_member_is_filled_by_its_all
     .unwrap();
     assert_eq!(booking_state(&booking), BookingState::HandedOff);
     let heard =
-        BookingUpdatedEvent::decode(&next(&mut updated).await.envelope.payload[..]).unwrap();
+        BookingChangedEvent::decode(&next(&mut updated).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.booking.unwrap().booking_id, booking.booking_id);
 
     // The allocation account nets to zero, each fund holds its allocation at
@@ -655,7 +659,7 @@ async fn a_bust_holds_a_booking_its_cancel_clears_the_alert_and_it_is_booked_aga
     let alerts = alerts_in(&w, ACC);
     assert_eq!(alerts[0].kind, AlertKind::BookingHeld as i32);
     // Due by 21:00 EDT on its trade date, 2026-10-13: 01:00 UTC the next day.
-    assert_eq!(alerts[0].due_by, 1_791_939_600 * 1_000_000_000);
+    assert_eq!(alerts[0].due_by_ns, 1_791_939_600 * 1_000_000_000);
     crate::deadline::keep(None);
 
     // Its hand-off's check fails: it stays held.
@@ -747,6 +751,7 @@ async fn operations_replaces_a_handed_off_booking_and_a_cancel_after_it_is_refus
             order_id: order.order_id.clone(),
             allocation_instruction: Some(instruction),
             reason: "the client's instruction arrived".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -802,6 +807,7 @@ async fn a_give_up_answer_is_recorded_on_the_execution_and_its_allocation() {
             prime_reference: "PB-7731".into(),
             reason: "not alleged to us".into(),
             raw_record: None,
+            idempotency_key: String::new(),
         },
         &As::default(),
     )
@@ -840,6 +846,7 @@ async fn a_give_up_naming_nothing_held_is_kept_unplaced_whole() {
         prime_reference: "PB-1".into(),
         reason: "accepted".into(),
         raw_record: None,
+        idempotency_key: String::new(),
     };
     let reply = send_from(
         &w.bus,
@@ -923,6 +930,7 @@ async fn a_sleeve_cross_fills_its_two_orders_moving_lots_between_sleeves() {
                 reason: "the PMs' opposite orders crossed".into(),
                 ..Default::default()
             }),
+            idempotency_key: String::new(),
         },
         &person(TRADER),
     )
@@ -983,6 +991,7 @@ async fn with_the_escape_hatch_off_an_order_on_a_local_record_is_refused_and_a_r
         &SetLocalRecordOrdersRequest {
             allows_local_record_orders: false,
             reason: "orders only on the platform's records".into(),
+            idempotency_key: String::new(),
         },
         &admin(),
     )
@@ -1171,8 +1180,8 @@ async fn fx_released(
         side: side as i32,
         quantity: d(quantity),
         order_type: OrderType::Market as i32,
-        dealt_currency: EUR.into(),
-        quote_currency: CHF.into(),
+        dealt_currency_instrument_id: EUR.into(),
+        quote_currency_instrument_id: CHF.into(),
         time_in_force: TimeInForce::Day as i32,
         value_date: value_date.into(),
         ..Default::default()
@@ -1297,7 +1306,7 @@ async fn opposite_fx_orders_net_to_one_order_and_the_offset_is_crossed_internall
     assert_eq!(read(&net.quantity), "4000");
     assert_eq!(net.side, Side::Buy as i32);
     assert_eq!(net.instrument_id, EUR);
-    assert_eq!(net.quote_currency, CHF);
+    assert_eq!(net.quote_currency_instrument_id, CHF);
     assert_eq!(net.value_date, "2026-10-15");
     // Each member linked to it, by a child entry in its own account.
     for member in [&buyer, &seller] {
@@ -1557,6 +1566,7 @@ async fn bookings_across_partitions_balance_at_every_sequence_and_clearing_nets_
                 order_id: order.order_id.clone(),
                 allocation_instruction: Some(instruction),
                 reason: "the client's split".into(),
+                idempotency_key: String::new(),
             },
             &anywhere(PM),
         )
@@ -1720,6 +1730,7 @@ async fn with_one_partition_a_booking_is_unchanged() {
             order_id: order.order_id.clone(),
             allocation_instruction: Some(instruction),
             reason: "the client's split".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -1773,7 +1784,12 @@ async fn a_read_of_one_account_is_answered_at_its_own_partitions_head() {
         account_id: account.into(),
         ..Default::default()
     };
-    let read = |bytes: Vec<u8>| ListOrdersReply::decode(&bytes[..]).unwrap().as_of.unwrap();
+    let read = |bytes: Vec<u8>| {
+        ListOrdersReply::decode(&bytes[..])
+            .unwrap()
+            .watermark
+            .unwrap()
+    };
     let mine = read(
         send_from(
             &w.bus,
@@ -1863,6 +1879,7 @@ async fn a_restore_across_databases_completes_what_survives_and_reverses_what_lo
             ],
         }),
         reason: "the client's split".into(),
+        idempotency_key: String::new(),
     };
     let allocations = || {
         vec![
@@ -1975,6 +1992,7 @@ async fn an_account_moves_by_continuation_and_replays_the_same() {
         account_id: ACC.into(),
         target_partition: to.clone(),
         reason: "the busiest accounts apart".into(),
+        idempotency_key: String::new(),
     };
     let ask = |request: MoveAccountRequest| {
         let bus = w.bus.clone();
@@ -2067,6 +2085,7 @@ async fn a_service_account_known_by_its_id_or_owner_is_no_person_whatever_its_ki
             kind: AlertKind::Compliance as i32,
             reason: "a name on the restricted list".into(),
             subject: None,
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -2125,6 +2144,7 @@ async fn a_service_account_known_by_its_id_or_owner_is_no_person_whatever_its_ki
             &AcknowledgeAlertRequest {
                 alert_id: alert.clone(),
                 reason: "reviewed".into(),
+                idempotency_key: String::new(),
             },
             &As {
                 scope: None,
@@ -2167,6 +2187,7 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
             kind: AlertKind::Compliance as i32,
             reason: "a name on the restricted list".into(),
             subject: None,
+            idempotency_key: String::new(),
         },
         &anywhere(PM),
     )
@@ -2202,6 +2223,7 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
         &AcknowledgeAlertRequest {
             alert_id: alert,
             reason: "reviewed".into(),
+            idempotency_key: String::new(),
         },
         &anywhere(SA),
     )
@@ -2224,6 +2246,7 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
         &SetAgentOrdersDemoOnlyRequest {
             agent_orders_demo_only: true,
             reason: "an agent's".into(),
+            idempotency_key: String::new(),
         },
         &As {
             person: Some(SA),

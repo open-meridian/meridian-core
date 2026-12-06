@@ -8,7 +8,7 @@
 //! version's default -- and whether the hold over the instance overrides it,
 //! how many records its storage holds and from when to when, as the plugin's
 //! heartbeat last said (W4.5), and how many the archive holds and from when
-//! to when, summed by the conductor from the moves (ReadMoves), and the
+//! to when, summed by the conductor from the moves (ListMoves), and the
 //! bytes it uses of the archive, as the plugin's heartbeat said
 //! (`StoredSpan.bytes`, named 2026-10-07), with the bytes of every kind
 //! together in the table's foot. Then its moves, newest first, one line
@@ -34,8 +34,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use meridian_bus::BusError;
 use meridian_domain::v1::{
-    AccessRecords, AllowArchiveRequest, PluginArchive, PluginReport, ReadMovesReply,
-    ReadMovesRequest, WithdrawArchiveRequest,
+    AccessRecords, AllowArchiveRequest, ListMovesReply, ListMovesRequest, PluginArchive,
+    PluginReport, WithdrawArchiveRequest,
 };
 use meridian_domain::{thousands, EDGE_ROLES};
 use meridian_pb::v1::{MoveOutcome, RawRecordKind, StoredSpan};
@@ -46,7 +46,7 @@ use crate::custody::utc;
 use crate::html::escape;
 use crate::web::App;
 
-pub const READ_MOVES: &str = "platform.config.query.moves";
+pub const READ_MOVES: &str = "platform.config.query.list-moves";
 pub const ALLOW_ARCHIVE: &str = "platform.config.command.allow-archive";
 pub const WITHDRAW_ARCHIVE: &str = "platform.config.command.withdraw-archive";
 
@@ -79,13 +79,13 @@ pub fn keeps_records(report: Option<&PluginReport>) -> bool {
 
 /// The instance's moves and archive, as the conductor answers them, from
 /// `cursor` (empty for the newest); or why they could not be read.
-pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ReadMovesReply, String> {
+pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ListMovesReply, String> {
     let (_, bytes) = app
         .bus
         .call(
             READ_MOVES,
-            "meridian.v1.ReadMovesRequest",
-            ReadMovesRequest {
+            "meridian.v1.ListMovesRequest",
+            ListMovesRequest {
                 plugin_instance_id: instance.to_string(),
                 cursor: cursor.to_string(),
             }
@@ -95,7 +95,7 @@ pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ReadMovesRe
         )
         .await
         .map_err(|failed| failed.to_string())?;
-    ReadMovesReply::decode(&bytes[..]).map_err(|failed| failed.to_string())
+    ListMovesReply::decode(&bytes[..]).map_err(|failed| failed.to_string())
 }
 
 /// The day a time falls on.
@@ -245,7 +245,7 @@ pub struct Panel<'a> {
     pub instance: &'a str,
     pub report: Option<&'a PluginReport>,
     pub records: &'a AccessRecords,
-    pub moves: &'a Result<ReadMovesReply, String>,
+    pub moves: &'a Result<ListMovesReply, String>,
     /// A deployment admin, who alone allows or withdraws its archive.
     pub deployment_admin: bool,
     pub token: &'a str,
@@ -574,8 +574,9 @@ async fn command(
             request_type,
             request.encode_to_vec(),
             None,
-            // A restart waits on the launcher's two asks.
-            Some(Duration::from_secs(50)),
+            // A restart waits on the launcher's asks: its remove, its create
+            // and the remove after a create not answered.
+            Some(Duration::from_secs(70)),
             subject,
         )
         .await;

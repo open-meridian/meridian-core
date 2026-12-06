@@ -13,7 +13,7 @@ fn listed(version: &str, registry: &str, roles: &[&str]) -> ListedVersion {
         listing: "acme/fx".into(),
         version: version.into(),
         registry: registry.into(),
-        schema_version: "v25".into(),
+        schema_version: "v31".into(),
         metadata: Some(PluginMetadata {
             roles: roles.iter().map(|r| r.to_string()).collect(),
             ..Default::default()

@@ -123,7 +123,7 @@ pub fn steps(facts: &Facts) -> Vec<Step> {
     let instance = facts.instance;
     let view_href = |tab: &str| super::view::tab_href(instance, tab);
     let mut steps = Vec::new();
-    let roles: Vec<String> = meridian_domain::roles_now(&facts.roles);
+    let roles = &facts.roles;
     let has = |role: &str| roles.iter().any(|held| held == role);
     if has("data") {
         let (words, done) = keys_set(facts);
@@ -324,7 +324,7 @@ mod tests {
         };
         let facts = Facts {
             instance: "coin-1",
-            roles: vec!["dgm".into()],
+            roles: vec!["data".into()],
             record: Some(&record),
             healthy: false,
             datasets_ready: Some(false),

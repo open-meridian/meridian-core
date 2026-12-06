@@ -51,7 +51,10 @@ pub struct Stamp {
 
     /// The kind of user `acting_for_subject` names (W4.9, contract v21): the
     /// claims' `subject_kind`, `SUBJECT_KIND_SERVICE_ACCOUNT` for a service
-    /// account, unspecified (0) for a person and for nobody.
+    /// account, `SUBJECT_KIND_PERSON` for a person, unspecified (0) for
+    /// nobody. Left unspecified beside a subject, the bus stamps the kind the
+    /// subject reads as on the message's meta (`kind_of`, contract 31,
+    /// row 74).
     pub acting_for_kind: i32,
 
     /// The person answerable for the service account a command was sent
@@ -103,6 +106,21 @@ pub struct Stamp {
     /// [`crate::read_after`]), never by a plugin. `None` reads from the
     /// nearest member, eventually consistent.
     pub read_after: Option<meridian_pb::v1::Watermark>,
+
+    /// Contract v31's further fields of the envelope, carried as given onto
+    /// the message's meta and never dropped: the caller's deadline, the
+    /// shard generation and routed tokens, the publisher's sequence pair,
+    /// and the act and scope statements' bytes. A stamp that sets one sends
+    /// it. Of these core stamps only the deadline itself: a request's
+    /// `deadline_ns`, beside its sending, where its stamp gives none
+    /// (contract 31, row 1; `Bus::asked`).
+    pub deadline_ns: i64,
+    pub shard_generation: u32,
+    pub routed_tokens: Vec<meridian_pb::v1::RoutedToken>,
+    pub publisher_sequence: u64,
+    pub previous_sequence: u64,
+    pub acting_for_assertion: Vec<u8>,
+    pub scope_statement: Vec<u8>,
 }
 
 /// Who a request is asked by, for its component's fair shares (the
@@ -229,6 +247,27 @@ const OUT_OF_LOCKS: &str = "[sqlstate 53200]";
 
 /// How long a request whose query was cancelled is told to wait.
 const CANCELLED_RETRY_AFTER_SECONDS: u32 = 5;
+
+/// The kind a request names its subject as (contract 31, row 74): the kind
+/// its stamp gives, or, where it gives none, SUBJECT_KIND_SERVICE_ACCOUNT
+/// for a subject the rule reads as a service account's (its `SA-` subject,
+/// or an owner beside it) and SUBJECT_KIND_PERSON for any other subject.
+/// Unspecified means nobody: a request naming no subject is left so.
+pub fn kind_of(subject: &str, kind: i32, owner_subject: &str) -> i32 {
+    if kind != meridian_pb::v1::SubjectKind::Unspecified as i32 || subject.is_empty() {
+        kind
+    } else if meridian_domain::is_service_account(subject, kind, owner_subject) {
+        meridian_pb::v1::SubjectKind::ServiceAccount as i32
+    } else {
+        meridian_pb::v1::SubjectKind::Person as i32
+    }
+}
+
+/// When a request sent at `published_at_ns` stops being waited for: its
+/// sending and its caller's wait (contract 31, row 1).
+pub(crate) fn deadline_after(published_at_ns: i64, wait: Duration) -> i64 {
+    published_at_ns.saturating_add(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX))
+}
 
 /// An answer whose query the database cancelled at its statement_timeout:
 /// this component's own refusal for load, with a retry-after (the
@@ -1122,13 +1161,20 @@ impl Bus {
             .cloned();
 
         let message_id = uuid::Uuid::new_v4().to_string();
+        let timeout = timeout.unwrap_or(self.default_timeout);
+        let mut meta = self.meta(&message_id, topic, correlation_id, None, stamp);
+        // Contract 31, row 1: a request core sends carries when its caller
+        // stops waiting, beside its sending, unless its stamp carries one
+        // already. Nothing is refused on it in 31 (P31b-0, item 2).
+        if meta.deadline_ns == 0 {
+            meta.deadline_ns = deadline_after(meta.published_at_ns, timeout);
+        }
         let envelope = Envelope {
-            meta: Some(self.meta(&message_id, topic, correlation_id, None, stamp)),
+            meta: Some(meta),
             payload_type: payload_type.to_string(),
             payload,
         };
 
-        let timeout = timeout.unwrap_or(self.default_timeout);
         let topic_owned = topic.to_string();
 
         let Some(handler) = handler else {
@@ -1183,6 +1229,13 @@ impl Bus {
         }
     }
 
+    /// When a request this bus sends at `published_at_ns` with its default
+    /// wait stops being waited for (contract 31, row 1): for a request a
+    /// component builds itself and hands on, as the book's sweep does.
+    pub fn deadline_from(&self, published_at_ns: i64) -> i64 {
+        deadline_after(published_at_ns, self.default_timeout)
+    }
+
     pub fn instance_id(&self) -> &str {
         &self.instance_id
     }
@@ -1216,7 +1269,11 @@ impl Bus {
             acting_through_delegation: stamp.acting_through_delegation.clone(),
             acting_through_client: stamp.acting_through_client.clone(),
             prepared_call_id: stamp.prepared_call_id.clone(),
-            acting_for_kind: stamp.acting_for_kind,
+            acting_for_kind: kind_of(
+                &stamp.acting_for_subject,
+                stamp.acting_for_kind,
+                &stamp.owner_subject,
+            ),
             owner_subject: stamp.owner_subject.clone(),
             algorithm_id: stamp.algorithm_id.clone(),
             connectivity_allowed: stamp.connectivity_allowed,
@@ -1234,9 +1291,23 @@ impl Bus {
             // shard and epoch on every message, which the stores' fences check.
             shard: self.shard.get().map_or(0, |(shard, _)| *shard),
             shard_epoch: self.shard.get().map_or(0, |(_, epoch)| *epoch),
+            // Contract v31's further fields, carried as the stamp gives them.
+            deadline_ns: stamp.deadline_ns,
+            shard_generation: stamp.shard_generation,
+            routed_tokens: stamp.routed_tokens.clone(),
+            publisher_sequence: stamp.publisher_sequence,
+            previous_sequence: stamp.previous_sequence,
+            acting_for_assertion: stamp.acting_for_assertion.clone(),
+            scope_statement: stamp.scope_statement.clone(),
         }
     }
 }
+
+#[cfg(test)]
+mod meta_carried;
+
+#[cfg(test)]
+mod token_vectors;
 
 #[cfg(test)]
 mod expired_tests {
@@ -1912,7 +1983,7 @@ mod tests {
         let bus = bus();
         let err = bus
             .publish(
-                "platform.custody.*.event.sync-status",
+                "platform.custody.*.event.sync-status-reported",
                 "t",
                 vec![],
                 None,

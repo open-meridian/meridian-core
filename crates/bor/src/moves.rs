@@ -643,6 +643,7 @@ pub fn finish_opens(
                 account_id: moved.account_id.clone(),
                 target_partition: moved.to_partition.clone(),
                 reason: moved.reason.clone(),
+                idempotency_key: String::new(),
             };
             let asked = match move_account_with(bus, store, &ctx, &request, settings) {
                 // Its new partition another group's: asked of that group's
@@ -656,9 +657,18 @@ pub fn finish_opens(
                         meta: Some(meridian_bus::MessageMeta {
                             topic: MOVE_ACCOUNT.into(),
                             acting_for_subject: moved.moved_by.clone(),
+                            // Contract 31, row 74: a person, said so.
+                            acting_for_kind: meridian_bus::kind_of(
+                                &moved.moved_by,
+                                meridian_pb::v1::SubjectKind::Unspecified as i32,
+                                "",
+                            ),
                             publisher_instance_id: bus.instance_id().to_string(),
                             message_id: format!("{key}:sweep:{}", ctx.received_at_ns),
                             published_at_ns: ctx.received_at_ns,
+                            // Contract 31, row 1: when it stops being
+                            // waited for, beside its sending.
+                            deadline_ns: bus.deadline_from(ctx.received_at_ns),
                             ..Default::default()
                         }),
                         payload_type: "meridian.v1.MoveAccountRequest".into(),

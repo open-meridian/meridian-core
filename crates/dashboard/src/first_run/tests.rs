@@ -111,11 +111,12 @@ fn app_with(
     let job = Arc::clone(&checking);
     bus.serve(CHECK_ANSWER, move |envelope| {
         let request =
-            meridian_domain::v1::FirstRunCheckRequest::decode(&envelope.payload[..]).unwrap();
+            meridian_domain::v1::CheckFirstRunAnswerRequest::decode(&envelope.payload[..]).unwrap();
         // What the Job can read is what the wizard sealed, and nothing else
         // on the bus can.
-        if let Some(meridian_domain::v1::first_run_check_request::Answer::RuntimeDatabase(db)) =
-            &request.answer
+        if let Some(meridian_domain::v1::check_first_run_answer_request::Answer::RuntimeDatabase(
+            db,
+        )) = &request.answer
         {
             let sealed = db.serving.as_ref().unwrap().password.as_ref().unwrap();
             // The payload itself never carries the password in clear.
@@ -126,8 +127,8 @@ fn app_with(
             *seen.lock().unwrap() = plain;
         }
         Ok((
-            "meridian.v1.FirstRunCheckReply".to_string(),
-            meridian_domain::v1::FirstRunCheckReply {
+            "meridian.v1.CheckFirstRunAnswerReply".to_string(),
+            meridian_domain::v1::CheckFirstRunAnswerReply {
                 passed: true,
                 findings: vec![],
             }
@@ -139,8 +140,8 @@ fn app_with(
         // restarts before it answers. Here that is a sleep.
         std::thread::sleep(applying);
         Ok((
-            "meridian.v1.FirstRunApplied".to_string(),
-            meridian_domain::v1::FirstRunApplied {
+            "meridian.v1.ApplyFirstRunConfigurationReply".to_string(),
+            meridian_domain::v1::ApplyFirstRunConfigurationReply {
                 applied: true,
                 steps: vec!["secrets".into(), "restart".into()],
                 refusal_reason: String::new(),

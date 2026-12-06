@@ -15,8 +15,8 @@
 //!   sends the same act.
 //! - `move_partition` over MovePartition (step 3d, stage M; section 6.8,
 //!   `dashboard__move_partition` approved with the act): a lake range, to
-//!   the lake on `platform.lake.command.move-partition`, or a book partition,
-//!   to the book on `platform.book.command.move-partition`, moved to another
+//!   the lake on `platform.lake.command.move-lake-partition`, or a book partition,
+//!   to the book on `platform.book.command.move-book-partition`, moved to another
 //!   writer group; answered when the target begins to follow it.
 //! - `move_account` over MoveAccount (section 6.8; W9.8): an account
 //!   continued in another book partition, answered with its `AccountMoved`.
@@ -33,10 +33,11 @@ use super::{Caller, Spec};
 use crate::admin::resilience as page;
 use crate::web::App;
 use meridian_domain::v1::{
-    AccountMoved, ComponentReport, MoveAccountReply, MoveAccountRequest, MovePartitionReply,
-    MovePartitionRequest, PartitionOwner, PartitionSplit, ReadResilienceProfileReply,
-    ReadResilienceProfileRequest, ReadResilienceReply, ReadResilienceRequest, ResilienceChange,
-    ResilienceLine, SplitPartitionReply, SplitPartitionRequest,
+    AccountMoved, ComponentReport, MoveAccountReply, MoveAccountRequest, MoveBookPartitionReply,
+    MoveBookPartitionRequest, MoveLakePartitionReply, MoveLakePartitionRequest, PartitionOwner,
+    PartitionSplit, ReadResilienceProfileReply, ReadResilienceProfileRequest, ReadResilienceReply,
+    ReadResilienceRequest, ResilienceChange, ResilienceLine, SplitPartitionReply,
+    SplitPartitionRequest,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -49,8 +50,8 @@ pub const SPLIT_PARTITION: &str = "platform.lake.command.split-partition";
 
 /// The acts a move sends (step 3d, stage M; section 6.8): a lake range's to
 /// the lake, a book partition's to the book.
-pub const MOVE_LAKE_PARTITION: &str = "platform.lake.command.move-partition";
-pub const MOVE_BOOK_PARTITION: &str = "platform.book.command.move-partition";
+pub const MOVE_LAKE_PARTITION: &str = "platform.lake.command.move-lake-partition";
+pub const MOVE_BOOK_PARTITION: &str = "platform.book.command.move-book-partition";
 
 /// An account's move, to the book (section 6.8; W9.8).
 pub const MOVE_ACCOUNT: &str = "platform.book.command.move-account";
@@ -193,13 +194,50 @@ fn move_account_schema() -> Value {
     })
 }
 
-/// A partition's move as the tool answers it: begun.
-pub fn moving_json(partition: &str, reply: &MovePartitionReply) -> Value {
+/// A partition's move as the tool answers it: begun, from `from_group` at
+/// `started_at_ns`.
+pub fn moving_json(partition: &str, from_group: u32, started_at_ns: i64) -> Value {
     json!({
         "partition": partition,
-        "from_group": reply.from_group,
-        "started_at_ns": stamp_said(reply.started_at_ns),
+        "from_group": from_group,
+        "started_at_ns": stamp_said(started_at_ns),
     })
+}
+
+/// A book partition's move request, or a lake partition's, for the store
+/// that holds `partition`, with its topic and message name.
+pub enum MoveRequest {
+    Book(MoveBookPartitionRequest),
+    Lake(MoveLakePartitionRequest),
+}
+
+impl MoveRequest {
+    pub fn new(partition: String, target_group: u32, reason: String) -> Self {
+        if is_book_partition(&partition) {
+            MoveRequest::Book(MoveBookPartitionRequest {
+                partition,
+                target_group,
+                reason,
+            })
+        } else {
+            MoveRequest::Lake(MoveLakePartitionRequest {
+                partition,
+                target_group,
+                reason,
+            })
+        }
+    }
+}
+
+/// The group a partition's move began from, and when: the book's reply or
+/// the lake's, which carry the same.
+pub fn move_began_book(reply: MoveBookPartitionReply) -> (u32, i64) {
+    (reply.from_group, reply.started_at_ns)
+}
+
+/// As [`move_began_book`], for the lake's reply.
+pub fn move_began_lake(reply: MoveLakePartitionReply) -> (u32, i64) {
+    (reply.from_group, reply.started_at_ns)
 }
 
 /// An account's move as the tool answers it: done.
@@ -460,28 +498,36 @@ pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> 
                 problems.add("target_group", "a writer group, numbered from 0");
                 0
             });
-            let request = MovePartitionRequest {
-                partition,
-                target_group,
-                reason: text(top, "note", "", true, &mut problems),
-            };
-            check_note(&request.reason, &mut problems);
+            let reason = text(top, "note", "", true, &mut problems);
+            check_note(&reason, &mut problems);
             if !problems.is_empty() {
                 return problems.refusal();
             }
-            let partition = request.partition.clone();
-            let reply: Result<MovePartitionReply, _> = ask(
-                app,
-                caller,
-                move_topic(&partition),
-                "meridian.v1.MovePartitionRequest",
-                request,
-                CHANGING,
-            )
-            .await;
-            match reply {
-                Ok(reply) => {
-                    json!({"outcome": "made", "data": {"move": moving_json(&partition, &reply)}})
+            let began = match MoveRequest::new(partition.clone(), target_group, reason) {
+                MoveRequest::Book(request) => ask::<MoveBookPartitionReply>(
+                    app,
+                    caller,
+                    MOVE_BOOK_PARTITION,
+                    "meridian.v1.MoveBookPartitionRequest",
+                    request,
+                    CHANGING,
+                )
+                .await
+                .map(move_began_book),
+                MoveRequest::Lake(request) => ask::<MoveLakePartitionReply>(
+                    app,
+                    caller,
+                    MOVE_LAKE_PARTITION,
+                    "meridian.v1.MoveLakePartitionRequest",
+                    request,
+                    CHANGING,
+                )
+                .await
+                .map(move_began_lake),
+            };
+            match began {
+                Ok((from_group, started_at_ns)) => {
+                    json!({"outcome": "made", "data": {"move": moving_json(&partition, from_group, started_at_ns)}})
                 }
                 Err(failed) => bus_refused(failed, ""),
             }
@@ -497,6 +543,7 @@ pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> 
                 account_id: text(top, "account_id", "", true, &mut problems),
                 target_partition: text(top, "target_partition", "", true, &mut problems),
                 reason: text(top, "note", "", true, &mut problems),
+                idempotency_key: String::new(),
             };
             check_note(&request.reason, &mut problems);
             if !problems.is_empty() {

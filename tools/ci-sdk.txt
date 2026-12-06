@@ -4,10 +4,10 @@
 # failover-repeat.
 #
 # To test against the SDK's main or a branch, on purpose and in view:
-#   - a pull request sets the line below to `main` or the branch's name, in
-#     its own diff (a contract change whose SDK side is held unmerged), and
-#     every run of it then says so in a warning, as main's would until the
-#     line names a release again;
+#   - a pull request into a branch other than main sets the line below to
+#     `main`, a branch's name or a commit, in its own diff (a contract change
+#     whose SDK side is held unmerged), and every run of it then says so in a
+#     warning; a change going into main names a release, or CI fails;
 #   - a run by hand (workflow_dispatch) gives the `sdk_ref` input, for that
 #     run alone.
-v0.37.1
+v0.38.0

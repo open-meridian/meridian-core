@@ -40,7 +40,7 @@ fn key() -> SigningKey {
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.config.command.record-move\tcommand\tsidecar\tconductor\n",
         "name\tkind\ncustody\trole\noperations\trole\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
@@ -129,7 +129,7 @@ async fn registered(roles: &[&str]) -> (Sidecar, Heard) {
     )));
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v16".into(),
+            schema_version: "v31".into(),
             // Storage is an edge plugin's alone (decisions/028).
             declaration: roles
                 .iter()
@@ -147,6 +147,11 @@ async fn registered(roles: &[&str]) -> (Sidecar, Heard) {
 /// The header a page at `level` hands the plugin for Ben, holding `level`
 /// on custody.
 fn header_for(level: AccessLevel) -> String {
+    header_signed_by(level, &key())
+}
+
+/// The same, signed by `signer`.
+fn header_signed_by(level: AccessLevel, signer: &SigningKey) -> String {
     let issued = now();
     let claims = CallerClaims {
         subject: "local|ben".into(),
@@ -166,7 +171,7 @@ fn header_for(level: AccessLevel) -> String {
     .encode_to_vec();
     URL_SAFE_NO_PAD.encode(
         CallerAssertion {
-            signature: key().sign(&claims).to_bytes().to_vec(),
+            signature: signer.sign(&claims).to_bytes().to_vec(),
             claims,
             key_id: KEY_ID.into(),
         }
@@ -248,6 +253,61 @@ async fn a_restore_for_a_person_with_write_names_them_and_no_rule() {
         .unwrap_err();
     assert_eq!(both.code(), Code::InvalidArgument);
     assert_eq!(refusal_of(&both).fields, ["rule"]);
+}
+
+/// Contract 31 (P31b-0, item 4; review-p31b-2 F6): an assertion the
+/// dashboard's key did not sign vouches for nobody: UNAUTHENTICATED, with
+/// REFUSAL_REASON_ASSERTION_REFUSED, and nothing is moved.
+#[tokio::test]
+async fn a_move_for_a_person_whose_assertion_the_dashboard_did_not_sign_is_refused_as_the_assertions(
+) {
+    let (sidecar, heard) = registered(&["custody"]).await;
+    let stranger = SigningKey::from_bytes(&[9u8; 32]);
+    let refused = sidecar
+        .record_move(carrying(
+            Some(&header_signed_by(AccessLevel::Write, &stranger)),
+            RecordMoveRequest {
+                outcome: MoveOutcome::Restored as i32,
+                rule: String::new(),
+                ..archived()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated);
+    assert_eq!(
+        refusal_of(&refused).reason,
+        RefusalReason::AssertionRefused as i32,
+        "{}",
+        refused.message()
+    );
+    assert!(heard.lock().unwrap().is_empty());
+}
+
+/// The same for `SidecarService.ReadPreparedCall`: a prepared change is read
+/// only for the person an assertion the dashboard signed vouches for.
+#[tokio::test]
+async fn a_prepared_change_read_for_a_person_whose_assertion_the_dashboard_did_not_sign_is_refused_as_the_assertions(
+) {
+    let (sidecar, _heard) = registered(&["custody"]).await;
+    let stranger = SigningKey::from_bytes(&[9u8; 32]);
+    let mut request = Request::new(meridian_pb::v1::ReadPreparedCallRequest {
+        prepared_call_id: "PC-01JAC2Q4M7K00000000000001".into(),
+    });
+    request.metadata_mut().insert(
+        HEADER,
+        header_signed_by(AccessLevel::Write, &stranger)
+            .parse()
+            .unwrap(),
+    );
+    let refused = sidecar.read_prepared_call(request).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated);
+    assert_eq!(
+        refusal_of(&refused).reason,
+        RefusalReason::AssertionRefused as i32,
+        "{}",
+        refused.message()
+    );
 }
 
 #[tokio::test]

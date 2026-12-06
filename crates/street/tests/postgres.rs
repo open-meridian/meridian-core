@@ -508,7 +508,7 @@ fn long_and_short_of_one_instrument_are_two_positions_keyed_by_side() {
 #[test]
 fn what_the_venue_did_not_report_is_kept_absent_and_what_it_did_exactly() {
     // A settle-date quantity where reported and NULL where not; a market
-    // value NULL where not reported, never zero; the assumed currency marked.
+    // value NULL where not reported, never zero.
     let store = store();
     let statement = opened(&store);
     let account = unique("ACC");
@@ -518,7 +518,6 @@ fn what_the_venue_did_not_report_is_kept_absent_and_what_it_did_exactly() {
     cash.quantity = units("1520.35");
     cash.settle_date_quantity = Some(units("1020.35"));
     cash.market_value = None;
-    cash.currency_assumed = true;
     let cash_instrument = cash.instrument_id.clone().unwrap();
     let holding_id = cash.holding_id.clone();
     store.record(cash, &at(NOW)).unwrap();
@@ -533,8 +532,7 @@ fn what_the_venue_did_not_report_is_kept_absent_and_what_it_did_exactly() {
     let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
     let row = client
         .query_one(
-            "SELECT side, settle_date_quantity::text, market_value::text, currency,
-                    currency_assumed
+            "SELECT side, settle_date_quantity::text, market_value::text, currency
                FROM holding WHERE holding_id = $1",
             &[&holding_id],
         )
@@ -547,37 +545,6 @@ fn what_the_venue_did_not_report_is_kept_absent_and_what_it_did_exactly() {
         "not reported is NULL"
     );
     assert_eq!(row.get::<_, Option<String>>(3), None);
-    assert!(row.get::<_, bool>(4));
-}
-
-#[test]
-fn a_fund_also_counted_in_cash_is_marked_on_its_row_and_its_position() {
-    let store = store();
-    let statement = opened(&store);
-    let mut fund = resolved(&statement, &unique("INS-SPAXX"));
-    fund.quantity = units("500");
-    fund.market_value = Some(usd("500.00"));
-    fund.also_counted_in_cash = true;
-    let (account, instrument) = (fund.account_id.clone(), fund.instrument_id.clone().unwrap());
-    let holding_id = fund.holding_id.clone();
-    store.record(fund, &at(NOW)).unwrap();
-
-    let held = store
-        .custodial_position(&account, &instrument, Side::Long)
-        .unwrap()
-        .unwrap();
-    assert!(held.also_counted_in_cash);
-    assert_eq!(held.quantity.to_string(), "500", "kept as reported");
-
-    let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
-    let marked: bool = client
-        .query_one(
-            "SELECT also_counted_in_cash FROM holding WHERE holding_id = $1",
-            &[&holding_id],
-        )
-        .unwrap()
-        .get(0);
-    assert!(marked);
 }
 
 #[test]
@@ -613,7 +580,6 @@ fn a_statements_figures_are_kept_as_reported_and_read_back() {
                 ..Default::default()
             },
         ],
-        currency_assumed: true,
         security_interest: Some(true),
         raw_record: None,
         provenance: Vec::new(),
@@ -625,7 +591,6 @@ fn a_statements_figures_are_kept_as_reported_and_read_back() {
         read.figures, statement.figures,
         "in the order given, collateral too, reusable as reported"
     );
-    assert!(read.currency_assumed);
     assert_eq!(read.security_interest, Some(true), "as reported (v8)");
     assert_eq!(
         read.figures[0].buying_power.as_ref().unwrap().to_string(),
@@ -1884,6 +1849,8 @@ fn activity_is_read_by_trade_date_paged_and_since_in_the_order_recorded() {
         partitions: vec![meridian_domain::v1::PartitionSequence {
             partition: "street".into(),
             sequence: sequences[0],
+            epoch: 0,
+            generation: 0,
         }],
     });
     let read = meridian_street::list_activities(&store, &since, &Scope::Everything).unwrap();
@@ -1963,6 +1930,8 @@ fn every_sync_status_is_kept_and_the_latest_answers_history_from() {
                 partitions: vec![meridian_domain::v1::PartitionSequence {
                     partition: "street".into(),
                     sequence: first.journal.as_ref().unwrap().sequence - 1,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
             ..Default::default()
@@ -2239,6 +2208,8 @@ fn a_re_resolution_is_kept_beside_the_activity_chained_apart_and_read_with_it() 
         partitions: vec![meridian_domain::v1::PartitionSequence {
             partition: "street".into(),
             sequence: activity.journal.as_ref().unwrap().sequence,
+            epoch: 0,
+            generation: 0,
         }],
     });
     since.page_size = 1;
@@ -2498,4 +2469,341 @@ fn a_captured_table_gone_since_the_reload_is_found() {
     CHANGES
         .check_follows(&mut client, &reloaded)
         .expect("missing at both: passed over");
+}
+
+#[test]
+fn a_pre_31_statements_flat_figures_read_back_from_its_stored_set() {
+    // C7 (contract 31): RecordHoldingsStatementRequest's flat three
+    // (buying_power 6, margin_requirement 7, maintenance_excess 8) are
+    // reserved. A statement a plugin before v7 sent flat was stored as the
+    // set with no segment, in statement_figures' own columns, which stay.
+    // Its row is written here as that writer left it, and read back.
+    let store = store();
+    let open = store.open(statement("ACC-C7"), &at(NOW)).unwrap().0;
+    let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    client
+        .execute(
+            "INSERT INTO statement_figures
+                    (statement_id, segment, ordinal, buying_power, buying_power_currency,
+                     margin_requirement, margin_requirement_currency)
+             VALUES ($1, '', 0, 25000.00, 'USD', 1000.50, 'USD')",
+            &[&open.statement_id],
+        )
+        .unwrap();
+    let read = store.statement(&open.statement_id).unwrap().unwrap();
+    let [figures] = read.figures.as_slice() else {
+        panic!("one set: {:?}", read.figures)
+    };
+    assert_eq!(figures.segment, "", "the set with no segment");
+    assert_eq!(figures.buying_power, Some(usd("25000.00")));
+    assert_eq!(figures.margin_requirement, Some(usd("1000.50")));
+    assert_eq!(figures.maintenance_excess, None, "not reported, not zero");
+}
+
+#[test]
+fn a_pre_31_rows_flags_read_back_through_the_fields_that_stay() {
+    // C7 (contract 31): the request flags RecordHoldingsStatementRequest's
+    // currency_assumed (9) and RecordHoldingRequest's currency_assumed (13)
+    // and also_counted_in_cash (14) are reserved, and the store stops writing
+    // their columns, which stay. A statement and rows recorded before contract
+    // 31 with each flag true are made here as that writer left them: recorded,
+    // then their columns set as its insert set them. Each reads back true
+    // through the fields that stay: StatementRecordedEvent.currency_assumed,
+    // CustodialPosition.also_counted_in_cash, and an unresolved row's own
+    // columns, which no reply carries.
+    let store = store();
+    let account = unique("ACC-C7F");
+    let instrument = unique("INS-C7F");
+    let open = Statement {
+        expected_rows: 2,
+        ..statement(&account)
+    };
+    let open = store.open(open, &at(NOW)).unwrap().0;
+    let mut fund = resolved(&open, &instrument);
+    fund.quantity = units("500");
+    fund.market_value = Some(usd("500.00"));
+    let mut unresolved = resolved(&open, "unused");
+    unresolved.instrument_id = None;
+    unresolved.unresolved_identifiers = vec![Identifier {
+        scheme: "symbol".into(),
+        value: unique("ZZ"),
+        source: "snaptrade".into(),
+    }];
+    let rows = vec![fund.holding_id.clone(), unresolved.holding_id.clone()];
+    store.record(fund, &at(NOW)).unwrap();
+    store.record(unresolved, &at(NOW)).unwrap();
+
+    let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    client
+        .execute(
+            "UPDATE statement SET currency_assumed = true WHERE statement_id = $1",
+            &[&open.statement_id],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE holding SET currency_assumed = true, also_counted_in_cash = true
+              WHERE holding_id = ANY($1)",
+            &[&rows],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE custodial_position SET also_counted_in_cash = true
+              WHERE account_id = $1 AND instrument_id = $2",
+            &[&account, &instrument],
+        )
+        .unwrap();
+
+    let statements = meridian_street::list_statements(
+        &store,
+        &meridian_domain::v1::ListStatementsRequest {
+            account_id: account.clone(),
+            ..Default::default()
+        },
+        &Scope::Everything,
+    )
+    .unwrap();
+    let [recorded] = statements.statements.as_slice() else {
+        panic!("one completed statement: {:?}", statements.statements)
+    };
+    assert!(
+        recorded.currency_assumed,
+        "StatementRecordedEvent.currency_assumed reads the stored true"
+    );
+
+    let positions = meridian_street::list_positions(
+        &store,
+        &meridian_domain::v1::ListCustodialPositionsRequest {
+            account_id: account.clone(),
+            ..Default::default()
+        },
+        &Scope::Everything,
+    )
+    .unwrap();
+    let [position] = positions.positions.as_slice() else {
+        panic!("one position: {:?}", positions.positions)
+    };
+    assert!(
+        position.also_counted_in_cash,
+        "CustodialPosition.also_counted_in_cash reads the stored true"
+    );
+
+    let page = page(&store, &account, true, 10, "");
+    let [held] = page.unresolved.as_slice() else {
+        panic!("one unresolved row: {:?}", page.unresolved)
+    };
+    assert!(held.currency_assumed, "the row's own currency_assumed");
+    assert!(
+        held.also_counted_in_cash,
+        "the row's own also_counted_in_cash"
+    );
+}
+
+#[test]
+fn a_pre_31_positions_flag_reads_false_once_a_31_statement_restates_it() {
+    // C7 (contract 31), as ruled (decisions log 2026-12-06, review-c7 item 1):
+    // a position stored with also_counted_in_cash true keeps it only until a
+    // later statement restates the position. A 31 row cannot carry the flag,
+    // so the restated position takes false, and that is a change: one
+    // numbered change event, carrying false, though the quantity is the same.
+    // What the earlier statement said stays as it was recorded: its holding
+    // row keeps true, and its StatementRecordedEvent.currency_assumed reads
+    // the stored true.
+    let store = store();
+    let account = unique("ACC-C7R");
+    let instrument = unique("INS-C7R");
+    let first = Statement {
+        expected_rows: 1,
+        ..statement(&account)
+    };
+    let first = store.open(first, &at(NOW)).unwrap().0;
+    let mut fund = resolved(&first, &instrument);
+    fund.quantity = units("500");
+    fund.market_value = Some(usd("500.00"));
+    let fund_row = fund.holding_id.clone();
+    store.record(fund.clone(), &at(NOW)).unwrap();
+
+    let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    client
+        .execute(
+            "UPDATE statement SET currency_assumed = true WHERE statement_id = $1",
+            &[&first.statement_id],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE holding SET currency_assumed = true, also_counted_in_cash = true
+              WHERE holding_id = $1",
+            &[&fund_row],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE custodial_position SET also_counted_in_cash = true
+              WHERE account_id = $1 AND instrument_id = $2",
+            &[&account, &instrument],
+        )
+        .unwrap();
+    let before = store
+        .custodial_position(&account, &instrument, Side::Long)
+        .unwrap()
+        .unwrap();
+    assert!(
+        before.also_counted_in_cash,
+        "stored true before the restatement"
+    );
+
+    // A 31 statement restates the position with the same quantity and value.
+    let second = Statement {
+        expected_rows: 1,
+        as_of_date: "2026-09-09".into(),
+        ..statement(&account)
+    };
+    let second = store.open(second, &at(NOW + 1)).unwrap().0;
+    let restated = Holding {
+        holding_id: unique("HLD"),
+        statement_id: second.statement_id.clone(),
+        ..fund
+    };
+    let (settled, _) = store.record(restated, &at(NOW + 1)).unwrap();
+    let Settled::Changed {
+        position,
+        previous_quantity,
+    } = settled
+    else {
+        panic!("the restatement is a change: {settled:?}")
+    };
+    assert_eq!(previous_quantity, position.quantity, "the same quantity");
+    assert!(
+        !position.also_counted_in_cash,
+        "the change event carries false"
+    );
+    assert!(
+        position.last_change.sequence > before.last_change.sequence,
+        "numbered in the journal"
+    );
+
+    // Exactly one change since the stored row: the restatement's.
+    let changed = store
+        .page(&Read {
+            scope: Scope::Everything,
+            account_id: account.clone(),
+            include_unresolved: false,
+            limit: 10,
+            cursor: String::new(),
+            since: Some(before.last_change.sequence),
+        })
+        .unwrap();
+    let [only] = changed.positions.as_slice() else {
+        panic!("one change since the stored row: {:?}", changed.positions)
+    };
+    assert_eq!(only.last_change, position.last_change);
+    assert!(!only.also_counted_in_cash, "read false once restated");
+
+    let old_row: bool = client
+        .query_one(
+            "SELECT also_counted_in_cash FROM holding WHERE holding_id = $1",
+            &[&fund_row],
+        )
+        .unwrap()
+        .get(0);
+    assert!(old_row, "the earlier statement's holding row keeps true");
+
+    let statements = meridian_street::list_statements(
+        &store,
+        &meridian_domain::v1::ListStatementsRequest {
+            account_id: account.clone(),
+            ..Default::default()
+        },
+        &Scope::Everything,
+    )
+    .unwrap();
+    let recorded = statements
+        .statements
+        .iter()
+        .find(|recorded| recorded.statement_id == first.statement_id)
+        .unwrap_or_else(|| panic!("the earlier statement: {:?}", statements.statements));
+    assert!(
+        recorded.currency_assumed,
+        "the earlier StatementRecordedEvent.currency_assumed reads the stored true"
+    );
+}
+
+#[test]
+fn both_stores_record_a_new_rows_flags_as_false() {
+    // C7 (contract 31), as ruled (decisions log 2026-12-06, review-c7 item 3):
+    // no request can carry currency_assumed or also_counted_in_cash, so a
+    // statement or row recorded now is false in both stores, whatever the
+    // struct a caller builds says. Only a row recorded before contract 31
+    // reads true. A caller passing true gets the same answer from the memory
+    // store and from Postgres: the statement, the unresolved row and the
+    // position all false. Every reading is collected, so a failure names
+    // each store's.
+    let memory = meridian_street::MemoryStore::new();
+    let postgres = store();
+    let mut true_readings = Vec::new();
+    for (name, store) in [
+        ("memory", &memory as &dyn Store),
+        ("postgres", &postgres as &dyn Store),
+    ] {
+        let mut read = |what: &str, value: bool| {
+            if value {
+                true_readings.push(format!("{name}: {what} reads true"));
+            }
+        };
+        let account = unique("ACC-C7S");
+        let instrument = unique("INS-C7S");
+        let open = Statement {
+            expected_rows: 2,
+            currency_assumed: true,
+            ..statement(&account)
+        };
+        let (opened, _, _) = store.open(open, &at(NOW)).unwrap();
+        read("the statement opened", opened.currency_assumed);
+
+        let mut row = resolved(&opened, &instrument);
+        row.currency_assumed = true;
+        row.also_counted_in_cash = true;
+        let mut unresolved = row.clone();
+        unresolved.holding_id = unique("HLD");
+        unresolved.instrument_id = None;
+        unresolved.unresolved_identifiers = vec![Identifier {
+            scheme: "symbol".into(),
+            value: unique("ZZ"),
+            source: "snaptrade".into(),
+        }];
+        let (settled, _) = store.record(row, &at(NOW)).unwrap();
+        let Settled::Changed { position, .. } = settled else {
+            panic!("{name}: a new position: {settled:?}")
+        };
+        read("the position's change", position.also_counted_in_cash);
+        store.record(unresolved, &at(NOW)).unwrap();
+
+        let held = store.statement(&opened.statement_id).unwrap().unwrap();
+        read("the statement as held", held.currency_assumed);
+        let page = store
+            .page(&Read {
+                scope: Scope::Everything,
+                account_id: account.clone(),
+                include_unresolved: true,
+                limit: 10,
+                cursor: String::new(),
+                since: None,
+            })
+            .unwrap();
+        let [position] = page.positions.as_slice() else {
+            panic!("{name}: one position: {:?}", page.positions)
+        };
+        read("the position", position.also_counted_in_cash);
+        let [row] = page.unresolved.as_slice() else {
+            panic!("{name}: one unresolved row: {:?}", page.unresolved)
+        };
+        read("the row's currency_assumed", row.currency_assumed);
+        read("the row's also_counted_in_cash", row.also_counted_in_cash);
+    }
+    assert!(
+        true_readings.is_empty(),
+        "a new row's flags read true: {true_readings:#?}"
+    );
 }

@@ -11,7 +11,12 @@
 //!   (`DEBT_SECURITY_TYPE_CORP`; empty for none), a `Decimal` as text, so
 //!   nothing passes through a float, a repeated group as an array. A name
 //!   the schema does not define, or text that is no decimal, is refused
-//!   naming its path.
+//!   naming its path. One exception: `Bond.stripped_from_instrument_id`
+//!   (contract 31's name) is read and written under the key `stripped_from`,
+//!   and its template path is `stripped_from`, because the platform's
+//!   `TPL-bond` v1 and the terms it stores carry that key. It moves to the
+//!   field's name only with the platform (a known gap, decisions log
+//!   2026-12-05).
 //! - **What a record lacks** against its template (574): a `mint` or
 //!   `complete` path the terms leave unfilled, read with the conditions the
 //!   dictionary states -- a first coupon date only where the coupon is not
@@ -304,7 +309,7 @@ pub fn bond_from(value: &Value, at: &str) -> Result<Bond, String> {
         puts: read.messages("puts", window_from)?,
         sinking_funds: read.messages("sinking_funds", sinking_fund_from)?,
         municipal: read.message("municipal", municipal_from)?,
-        stripped_from: read.text("stripped_from")?,
+        stripped_from_instrument_id: read.text("stripped_from")?,
     })
 }
 
@@ -500,7 +505,7 @@ pub fn bond_json(bond: &Bond) -> Value {
             "price": decimal_json(fund.price.as_ref()),
         })).collect::<Vec<_>>(),
         "municipal": bond.municipal.as_ref().map(municipal_json),
-        "stripped_from": bond.stripped_from,
+        "stripped_from": bond.stripped_from_instrument_id,
     }));
     Value::Object(out)
 }
@@ -993,7 +998,7 @@ pub fn bond_path_missing(bond: &Bond, path: &str) -> bool {
         }
         "stripped_from" => {
             matches!(security, DebtSecurityType::Tint | DebtSecurityType::Tprn)
-                && bond.stripped_from.is_empty()
+                && bond.stripped_from_instrument_id.is_empty()
         }
         _ => false,
     }

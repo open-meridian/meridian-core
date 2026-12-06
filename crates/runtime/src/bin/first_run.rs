@@ -22,8 +22,9 @@
 use std::sync::Arc;
 
 use meridian_domain::v1::{
-    DatabaseLogin, FirstRunApplied, FirstRunCheckReply, FirstRunCheckRequest,
-    FirstRunConfiguration, FirstRunSealingKey, LdapDirectoryAnswer, OidcProviderAnswer,
+    ApplyFirstRunConfigurationReply, ApplyFirstRunConfigurationRequest, CheckFirstRunAnswerReply,
+    CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunSealingKey, LdapDirectoryAnswer,
+    OidcProviderAnswer,
 };
 use meridian_first_run::cluster::ApiServer;
 use meridian_first_run::{
@@ -33,7 +34,7 @@ use meridian_first_run::{
 use meridian_runtime::{bus_from_env, required, shutdown, var};
 use prost::Message;
 
-const SEALING_KEY: &str = "platform.config.query.first-run-sealing-key";
+const SEALING_KEY: &str = "platform.config.query.read-first-run-sealing-key";
 const CHECK: &str = "platform.config.query.check-first-run-answer";
 const APPLY: &str = "platform.config.command.apply-first-run-configuration";
 
@@ -105,7 +106,7 @@ fn run() -> Result<(), String> {
             bus.serve(SEALING_KEY, move |envelope| {
                 expect(
                     &envelope.payload_type,
-                    "meridian.v1.FirstRunSealingKeyRequest",
+                    "meridian.v1.ReadFirstRunSealingKeyRequest",
                 )?;
                 let key = FirstRunSealingKey {
                     public_key: answering.key.public_key(),
@@ -119,19 +120,23 @@ fn run() -> Result<(), String> {
 
             let checking = Arc::clone(&first_run);
             bus.serve(CHECK, move |envelope| {
-                expect(&envelope.payload_type, "meridian.v1.FirstRunCheckRequest")?;
-                let request = FirstRunCheckRequest::decode(&envelope.payload[..])
+                expect(
+                    &envelope.payload_type,
+                    "meridian.v1.CheckFirstRunAnswerRequest",
+                )?;
+                let request = CheckFirstRunAnswerRequest::decode(&envelope.payload[..])
                     .map_err(|failed| format!("undecodable check: {failed}"))?;
-                let reply: FirstRunCheckReply = checking.check(&request);
+                let reply: CheckFirstRunAnswerReply = checking.check(&request);
                 Ok((
-                    "meridian.v1.FirstRunCheckReply".to_string(),
+                    "meridian.v1.CheckFirstRunAnswerReply".to_string(),
                     reply.encode_to_vec(),
                 ))
             });
 
             // Applying is the one thing here that changes anything, and the
             // one thing that ends this Job: it replies, then stops serving.
-            let (done, mut finished) = tokio::sync::mpsc::channel::<FirstRunApplied>(1);
+            let (done, mut finished) =
+                tokio::sync::mpsc::channel::<ApplyFirstRunConfigurationReply>(1);
             // Signalled when the answer is on the wire, which is not the same
             // moment as the handler returning: the handler composes the reply
             // and the bus sends it afterwards. Exiting on the first lost the
@@ -142,9 +147,13 @@ fn run() -> Result<(), String> {
             bus.serve_delivered(
                 APPLY,
                 move |envelope| {
-                    expect(&envelope.payload_type, "meridian.v1.FirstRunConfiguration")?;
-                    let configuration = FirstRunConfiguration::decode(&envelope.payload[..])
-                        .map_err(|failed| format!("undecodable configuration: {failed}"))?;
+                    expect(
+                        &envelope.payload_type,
+                        "meridian.v1.ApplyFirstRunConfigurationRequest",
+                    )?;
+                    let configuration =
+                        ApplyFirstRunConfigurationRequest::decode(&envelope.payload[..])
+                            .map_err(|failed| format!("undecodable configuration: {failed}"))?;
 
                     let applying = Arc::clone(&applying);
                     let done = done.clone();
@@ -157,7 +166,7 @@ fn run() -> Result<(), String> {
                         let _ = done.try_send(applied.clone());
                     }
                     Ok((
-                        "meridian.v1.FirstRunApplied".to_string(),
+                        "meridian.v1.ApplyFirstRunConfigurationReply".to_string(),
                         applied.encode_to_vec(),
                     ))
                 },

@@ -116,7 +116,7 @@ async fn deployment() -> Deployment {
         },
     );
     // The conductor's answer to a plugin's configuration.
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             meridian_domain::v1::PluginConfiguration::default().encode_to_vec(),
@@ -137,7 +137,7 @@ async fn deployment() -> Deployment {
     lake.configured(&EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: "feed-1:prices".into(),
-            instance: "feed-1".into(),
+            instance_id: "feed-1".into(),
             vendor: "Vendor".into(),
             declaration: Some(DatasetDeclaration {
                 key: "prices".into(),
@@ -153,7 +153,7 @@ async fn deployment() -> Deployment {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: "feed-1:prices".into(),
-            instance: "reporting-1".into(),
+            instance_id: "reporting-1".into(),
             allowed: true,
             ..Default::default()
         }],
@@ -323,7 +323,7 @@ async fn plugin_stream(at: SocketAddr) -> tonic::Streaming<meridian_pb::plugin::
         .expect("the plugin reached its sidecar");
     let reply = SidecarServiceClient::new(channel.clone())
         .register(meridian_pb::v1::RegisterRequest {
-            schema_version: "v7".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         })
         .await

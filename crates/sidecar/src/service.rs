@@ -13,9 +13,10 @@ use meridian_bus::Bus;
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
     AccountScopeDelivery, FileTicketReply, FileTicketRequest, HeartbeatReply, HeartbeatRequest,
-    LeaveReply, LeaveRequest, PluginAccessReply, PluginAccessRequest, ReadFiledTicketsReply,
-    ReadFiledTicketsRequest, RecordMoveReply, RecordMoveRequest, RegisterReply, RegisterRequest,
-    SettingsDelivery, WatchAccountScopeRequest, WatchSettingsRequest,
+    LeaveReply, LeaveRequest, ListFiledTicketsReply, ListFiledTicketsRequest,
+    ReadPluginAccessReply, ReadPluginAccessRequest, RecordMoveReply, RecordMoveRequest,
+    RegisterReply, RegisterRequest, SettingsDelivery, WatchAccountScopeRequest,
+    WatchSettingsRequest,
 };
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
@@ -43,15 +44,14 @@ pub struct Registration {
     pub settings: Vec<meridian_pb::v1::SettingDeclaration>,
     /// The interface it declared, if it serves one: its report carries it, so
     /// the dashboard learns the plugin's pages and the levels each serves
-    /// (W4.8, W6.9); an older plugin's admin pages among them at `admin`
-    /// ([`crate::legacy`]).
+    /// (W4.8, W6.9).
     pub interface: Option<meridian_pb::v1::InterfaceDeclaration>,
     /// The figures of its last accepted heartbeat, in its order (W4.5): what
     /// its report carries for the dashboard to draw (W4.8). None after a
     /// heartbeat that was refused.
     pub figures: Vec<meridian_pb::v1::PluginFigure>,
     /// The version's declaration it registered with (W4.1, contract v11),
-    /// which its report carries (W4.8); none from a plugin before v11.
+    /// which its report carries (W4.8); none where it declared none.
     pub declaration: Option<meridian_pb::v1::PluginDeclaration>,
     /// How often it saw each name it does not carry, as its last accepted
     /// heartbeat gave them (W4.5).
@@ -98,12 +98,10 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// A role renamed at contract v20 is read by its new name, so a launch
-    /// recorded before the rename still holds its grants (decisions/020).
     pub fn new(instance_id: impl Into<String>, roles: Vec<String>) -> Self {
         Self {
             instance_id: instance_id.into(),
-            roles: meridian_domain::roles_now(&roles),
+            roles,
         }
     }
 }
@@ -384,64 +382,62 @@ impl SidecarService for Sidecar {
             }));
         }
 
-        // Held to the version (W4.1, contract v25): a plugin declaring v25 or
-        // later registers what the version it was launched from was uploaded
-        // with, or is refused naming the first difference, as a version out
-        // of range is; a version uploaded with no declaration cannot be held
-        // to it, and is refused naming that. A live instance on a development
-        // deployment differs by design: the difference is a warning on its
-        // Summary. A sidecar no launch made -- a test harness's -- holds
-        // nothing to compare.
+        // Held to the version (W4.1, contract v25): a plugin registers what
+        // the version it was launched from was uploaded with, or is refused
+        // naming the first difference, as a version out of range is; a
+        // version uploaded with no declaration cannot be held to it, and is
+        // refused naming that. A live instance on a development deployment
+        // differs by design: the difference is a warning on its Summary. A
+        // sidecar no launch made -- a test harness's -- holds nothing to
+        // compare.
         let mut held_warning = None;
-        if crate::contract::declared(&req.schema_version) >= 25 {
-            let configuration = match self.configuration.current(self.clock.now_ns()).await {
-                Ok(configuration) => configuration,
-                Err(failed) => {
-                    return Ok(Response::new(RegisterReply {
-                        admitted: false,
-                        refusal_reason: format!(
-                            "the declaration its version was uploaded with could not be read \
-                             ({}); register again",
-                            failed.message()
-                        ),
-                        ..Default::default()
-                    }));
-                }
-            };
-            let difference = match (&configuration.declaration, configuration.launched) {
-                // A harness's sidecar, given the declaration an upload carries.
-                (_, false) => self.harnessed.as_ref().and_then(|uploaded| {
-                    crate::held::difference(&req, uploaded).map(|first| {
-                        format!("{first}, unlike the declaration its version was uploaded with")
-                    })
-                }),
-                (None, true) => Some(
-                    "its version was uploaded with no declaration, so a plugin declaring v25 \
-                     cannot be held to it; upload the version again with a CLI that sends \
-                     the declaration"
-                        .to_string(),
-                ),
-                (Some(uploaded), true) => crate::held::difference(&req, uploaded).map(|first| {
+        let configuration = match self.configuration.current(self.clock.now_ns()).await {
+            Ok(configuration) => configuration,
+            Err(failed) => {
+                return Ok(Response::new(RegisterReply {
+                    admitted: false,
+                    refusal_reason: format!(
+                        "the declaration its version was uploaded with could not be read \
+                         ({}); register again",
+                        failed.message()
+                    ),
+                    ..Default::default()
+                }));
+            }
+        };
+        let difference = match (&configuration.declaration, configuration.launched) {
+            // A harness's sidecar, given the declaration an upload carries.
+            (_, false) => self.harnessed.as_ref().and_then(|uploaded| {
+                crate::held::difference(&req, uploaded).map(|first| {
                     format!("{first}, unlike the declaration its version was uploaded with")
-                }),
-            };
-            if let Some(difference) = difference {
-                if self.live.get().is_some() {
-                    tracing::warn!(instance = self.identity.instance_id, "{difference}");
-                    held_warning = Some(format!(
-                        "a live instance differing from its version: {difference}"
-                    ));
-                } else {
-                    tracing::warn!(
-                        instance = self.identity.instance_id,
-                        "registration refused: {difference}"
-                    );
-                    return Ok(Response::new(RegisterReply {
-                        admitted: false,
-                        refusal_reason: difference,
-                        ..Default::default()
-                    }));
-                }
+                })
+            }),
+            (None, true) => Some(
+                "its version was uploaded with no declaration, so a plugin declaring v25 \
+                 cannot be held to it; upload the version again with a CLI that sends \
+                 the declaration"
+                    .to_string(),
+            ),
+            (Some(uploaded), true) => crate::held::difference(&req, uploaded).map(|first| {
+                format!("{first}, unlike the declaration its version was uploaded with")
+            }),
+        };
+        if let Some(difference) = difference {
+            if self.live.get().is_some() {
+                tracing::warn!(instance = self.identity.instance_id, "{difference}");
+                held_warning = Some(format!(
+                    "a live instance differing from its version: {difference}"
+                ));
+            } else {
+                tracing::warn!(
+                    instance = self.identity.instance_id,
+                    "registration refused: {difference}"
+                );
+                return Ok(Response::new(RegisterReply {
+                    admitted: false,
+                    refusal_reason: difference,
+                    ..Default::default()
+                }));
             }
         }
 
@@ -480,12 +476,11 @@ impl SidecarService for Sidecar {
         // [`crate::roles`]): one the plugin was not launched with refuses the
         // registration naming it, as a page naming no level does; filled
         // where it names none and may, so the report carries them.
-        let built_at = crate::contract::declared(&req.schema_version);
         let launched = &self.identity.roles;
         let mut interface = req.interface.clone();
         if let Some(declared) = interface.as_mut() {
             for page in &mut declared.pages {
-                match crate::roles::served(&page.roles, launched, built_at) {
+                match crate::roles::served(&page.roles, launched) {
                     Ok(roles) => page.roles = roles,
                     Err(why) => {
                         return Ok(Response::new(RegisterReply {
@@ -519,7 +514,7 @@ impl SidecarService for Sidecar {
         }
         let mut settings = req.settings.clone();
         for setting in &mut settings {
-            match crate::roles::served(&setting.roles, launched, built_at) {
+            match crate::roles::served(&setting.roles, launched) {
                 Ok(roles) => setting.roles = roles,
                 Err(why) => {
                     return Ok(Response::new(RegisterReply {
@@ -587,12 +582,8 @@ impl SidecarService for Sidecar {
                     .collect()
             })
             .unwrap_or_default();
-        let (tools, tool_refusals) = crate::tools::checked(
-            &req.tools,
-            &self.identity.instance_id,
-            &self.identity.roles,
-            built_at,
-        );
+        let (tools, tool_refusals) =
+            crate::tools::checked(&req.tools, &self.identity.instance_id, &self.identity.roles);
         // And what makes an act preparable (contract v20): its check tool,
         // the accounts it touches and the page it is made on, each refused
         // by name with the plugin admitted.
@@ -796,10 +787,10 @@ impl SidecarService for Sidecar {
     }
 
     /// W4.10: who may use this plugin, asked as it.
-    async fn plugin_access(
+    async fn read_plugin_access(
         &self,
-        _request: Request<PluginAccessRequest>,
-    ) -> Result<Response<PluginAccessReply>, Status> {
+        _request: Request<ReadPluginAccessRequest>,
+    ) -> Result<Response<ReadPluginAccessReply>, Status> {
         self.admitted()?;
         self.access_table().await.map(Response::new)
     }
@@ -829,10 +820,10 @@ impl SidecarService for Sidecar {
     }
 
     /// W4.12: what became of the tickets this plugin filed.
-    async fn filed_tickets(
+    async fn list_filed_tickets(
         &self,
-        request: Request<ReadFiledTicketsRequest>,
-    ) -> Result<Response<ReadFiledTicketsReply>, Status> {
+        request: Request<ListFiledTicketsRequest>,
+    ) -> Result<Response<ListFiledTicketsReply>, Status> {
         self.filed_tickets_for_person(request).await
     }
 
@@ -873,12 +864,67 @@ impl SidecarService for Sidecar {
     ) -> Result<Response<meridian_pb::v1::CallAsServiceAccountReply>, Status> {
         self.call_act_as_service_account(request).await
     }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn read_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::ReadKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::ReadKeptStateReply>, Status> {
+        Err(not_served("ReadKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn write_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::WriteKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::WriteKeptStateReply>, Status> {
+        Err(not_served("WriteKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn delete_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::DeleteKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::DeleteKeptStateReply>, Status> {
+        Err(not_served("DeleteKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn list_kept_state(
+        &self,
+        _request: Request<meridian_pb::v1::ListKeptStateRequest>,
+    ) -> Result<Response<meridian_pb::v1::ListKeptStateReply>, Status> {
+        Err(not_served("ListKeptState"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn now(
+        &self,
+        _request: Request<meridian_pb::v1::NowRequest>,
+    ) -> Result<Response<meridian_pb::v1::NowReply>, Status> {
+        Err(not_served("Now"))
+    }
+
+    /// Not served yet: answered `UNIMPLEMENTED`.
+    async fn issue_agent_token(
+        &self,
+        _request: Request<meridian_pb::v1::IssueAgentTokenRequest>,
+    ) -> Result<Response<meridian_pb::v1::IssueAgentTokenReply>, Status> {
+        Err(not_served("IssueAgentToken"))
+    }
+}
+
+/// An operation of the contract this sidecar does not serve yet.
+fn not_served(operation: &str) -> Status {
+    Status::unimplemented(format!("{operation} is not served by this sidecar yet"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use meridian_bus::MemoryBackend;
+
+    mod not_served;
     use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 
     /// A contract of the shape the real one has, with a read-only role the
@@ -887,9 +933,9 @@ mod tests {
         Contract::parse(
             "topic\tkind\tpublisher\tsubscriber\n\
              platform.street.command.record-holding\tcommand\tcustody\tstreet\n\
-             platform.reference.event.instrument-missing\tevent\tcustody\tinstrument\n\
+             platform.reference.event.missing-instrument-detected\tevent\tcustody\tinstrument\n\
              platform.reference.query.resolve-identifier\tquery\tcustody\tinstrument\n\
-             platform.custody.*.event.sync-status\tevent\tcustody\tdashboard\n\
+             platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard\n\
              platform.reference.event.instrument-applied\tevent\tinstrument\tcustody\n\
              platform.street.event.*\tevent\tstreet\treporting\n",
             "name\tkind\ncustody\trole\nreporting\trole\noms\trole\nstreet\tcomponent\n",
@@ -905,13 +951,15 @@ mod tests {
         launched_as(Identity::new("custody-snaptrade-1", roles(&["custody"])))
     }
 
-    /// A sidecar deployed to serve one particular plugin.
+    /// A sidecar deployed to serve one particular plugin, its conductor
+    /// answering the configuration of a sidecar no launch made.
     fn launched_as(identity: Identity) -> Sidecar {
         let bus = Arc::new(Bus::single(
             "sidecar-custody-1",
             Arc::new(MemoryBackend::new()),
             Arc::new(meridian_clock::SystemClock),
         ));
+        crate::configuration::answer_unlaunched(&bus);
         Sidecar::under(&contract(), bus, "dep-local-1", identity)
     }
 
@@ -925,7 +973,7 @@ mod tests {
 
     fn register_req() -> RegisterRequest {
         RegisterRequest {
-            schema_version: "v4".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }
     }
@@ -933,15 +981,23 @@ mod tests {
     /// W4.1 (contract v25): a sidecar whose conductor answers the launch's
     /// configuration as given.
     fn configured(configuration: meridian_domain::v1::PluginConfiguration) -> Sidecar {
-        let sc = sidecar();
-        sc.bus
-            .serve(crate::configuration::PLUGIN_CONFIGURATION, move |_| {
-                Ok((
-                    "meridian.v1.PluginConfiguration".into(),
-                    prost::Message::encode_to_vec(&configuration),
-                ))
-            });
-        sc
+        let bus = Arc::new(Bus::single(
+            "sidecar-custody-1",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        bus.serve(crate::configuration::PLUGIN_CONFIGURATION, move |_| {
+            Ok((
+                "meridian.v1.PluginConfiguration".into(),
+                prost::Message::encode_to_vec(&configuration),
+            ))
+        });
+        Sidecar::under(
+            &contract(),
+            bus,
+            "dep-local-1",
+            Identity::new("custody-snaptrade-1", roles(&["custody"])),
+        )
     }
 
     fn uploaded() -> meridian_pb::v1::PluginDeclaration {
@@ -957,7 +1013,7 @@ mod tests {
 
     fn v25(declaration: meridian_pb::v1::PluginDeclaration) -> RegisterRequest {
         RegisterRequest {
-            schema_version: "v25".into(),
+            schema_version: "v31".into(),
             settings: declaration.settings.clone(),
             declaration: Some(declaration),
             ..Default::default()
@@ -1004,7 +1060,7 @@ mod tests {
         );
         // The same difference on a live instance: admitted, a warning on its
         // Summary.
-        let live = configured(launch.clone());
+        let live = configured(launch);
         live.go_live(Arc::new(crate::live::Live::new(
             std::env::temp_dir(),
             live.clock.clone(),
@@ -1017,11 +1073,6 @@ mod tests {
             ),
             "{warned:?}"
         );
-        // A plugin declaring v24 is admitted unchecked against what it never declared.
-        let mut older = v25(uploaded());
-        older.schema_version = "v24".into();
-        older.settings.clear();
-        assert!(reply(&configured(launch), older).await.admitted);
     }
 
     #[tokio::test]
@@ -1183,6 +1234,7 @@ mod tests {
             Arc::new(MemoryBackend::new()),
             clock.clone(),
         ));
+        crate::configuration::answer_unlaunched(&bus);
         let sc = Sidecar::under(
             &contract(),
             bus,
@@ -1224,7 +1276,32 @@ mod tests {
     async fn a_plugin_holding_no_role_is_admitted_with_no_topics() {
         // The reference plugin: registered, and refused everything it asks.
         for held in [roles(&[]), roles(&["oms"])] {
-            let sc = launched_as(Identity::new("reference-1", held.clone()));
+            let bus = Arc::new(Bus::single(
+                "sidecar-custody-1",
+                Arc::new(MemoryBackend::new()),
+                Arc::new(meridian_clock::SystemClock),
+            ));
+            // Its statement's external account linked, so what refuses it is
+            // the grant it does not hold.
+            bus.serve(crate::configuration::PLUGIN_CONFIGURATION, |_| {
+                Ok((
+                    "meridian.v1.PluginConfiguration".into(),
+                    prost::Message::encode_to_vec(&meridian_domain::v1::PluginConfiguration {
+                        links: vec![meridian_domain::v1::ExternalAccountLink {
+                            plugin_instance_id: "reference-1".into(),
+                            external_account_id: "ext-1".into(),
+                            account_id: "ACC-1".into(),
+                        }],
+                        ..Default::default()
+                    }),
+                ))
+            });
+            let sc = Sidecar::under(
+                &contract(),
+                bus,
+                "dep-local-1",
+                Identity::new("reference-1", held.clone()),
+            );
             let reply = sc
                 .register(Request::new(register_req()))
                 .await
@@ -1233,7 +1310,12 @@ mod tests {
             assert!(reply.admitted, "{held:?}: {}", reply.refusal_reason);
             assert!(reply.publish_grants.is_empty() && reply.subscribe_grants.is_empty());
             let refused = sc
-                .record_holdings_statement(Request::new(statement()))
+                .record_holdings_statement(Request::new(
+                    meridian_pb::plugin::v1::RecordHoldingsStatementParams {
+                        external_account_id: "ext-1".into(),
+                        ..statement()
+                    },
+                ))
                 .await
                 .unwrap_err();
             assert_eq!(refused.code(), tonic::Code::PermissionDenied);
@@ -1260,19 +1342,21 @@ mod tests {
             ..Default::default()
         };
         let register = |roles: &[&str], declaration: PluginDeclaration| {
+            let bus = Arc::new(Bus::single(
+                "sidecar-1",
+                Arc::new(MemoryBackend::new()),
+                Arc::new(meridian_clock::SystemClock),
+            ));
+            crate::configuration::answer_unlaunched(&bus);
             let sidecar = Sidecar::new(
-                Arc::new(Bus::single(
-                    "sidecar-1",
-                    Arc::new(MemoryBackend::new()),
-                    Arc::new(meridian_clock::SystemClock),
-                )),
+                bus,
                 "dep-local-1",
                 Identity::new("plugin-1", roles.iter().map(|r| r.to_string()).collect()),
             );
             async move {
                 sidecar
                     .register(Request::new(RegisterRequest {
-                        schema_version: "v18".into(),
+                        schema_version: "v31".into(),
                         declaration: Some(declaration),
                         ..Default::default()
                     }))
@@ -1340,6 +1424,7 @@ mod tests {
                 ))
             },
         );
+        crate::configuration::answer_unlaunched(&bus);
         let sc = Sidecar::under(
             &contract(),
             Arc::clone(&bus),
@@ -1348,7 +1433,7 @@ mod tests {
         );
         let reply = sc
             .register(Request::new(RegisterRequest {
-                schema_version: "v21".into(),
+                schema_version: "v31".into(),
                 ..Default::default()
             }))
             .await
@@ -1440,7 +1525,7 @@ mod tests {
 
     #[tokio::test]
     async fn admission_is_refused_for_a_contract_outside_the_range() {
-        for declared in ["v1", "v31"] {
+        for declared in ["v1", "v30", "v32"] {
             let sc = sidecar();
             let mut req = register_req();
             req.schema_version = declared.into();
@@ -1449,23 +1534,22 @@ mod tests {
             assert!(!reply.admitted, "{declared} was admitted");
             // Both halves: what was declared, and what would be accepted.
             assert!(reply.refusal_reason.contains(declared));
-            assert!(reply.refusal_reason.contains("v2 through v30"));
+            assert!(reply.refusal_reason.contains("v31 through v31"));
             assert!(sc.registration().is_none());
         }
     }
 
     #[tokio::test]
-    async fn a_plugin_built_on_the_last_contract_still_registers() {
-        // The current version rose and the floor stayed: a plugin built on an
-        // SDK declaring v2 is admitted, and reported with the version it gave.
+    async fn a_plugin_built_on_the_current_contract_registers_with_the_version_it_gave() {
         let sc = sidecar();
-        let mut req = register_req();
-        req.schema_version = "v2".into();
-
-        let reply = sc.register(Request::new(req)).await.unwrap().into_inner();
+        let reply = sc
+            .register(Request::new(register_req()))
+            .await
+            .unwrap()
+            .into_inner();
         assert!(reply.admitted, "{}", reply.refusal_reason);
         let registered = sc.registration().expect("registered");
-        assert_eq!(registered.contract_version, "v2");
+        assert_eq!(registered.contract_version, "v31");
     }
 
     #[tokio::test]

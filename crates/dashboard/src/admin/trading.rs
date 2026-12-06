@@ -429,6 +429,7 @@ pub fn request(
         value: value as i32,
         reason: reason.to_string(),
         setter_level: level as i32,
+        idempotency_key: String::new(),
     })
 }
 

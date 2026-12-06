@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(owner("_INBOX.Zx81kq"), None);
         assert_eq!(owner("_INBOX.>"), None);
         assert_eq!(owner("_INBOX.*.x"), None);
-        assert_eq!(owner("platform.config.query.enrolment"), None);
+        assert_eq!(owner("platform.config.query.read-enrolment-state"), None);
         assert_eq!(owner("_INBOX..x"), None);
         assert_eq!(owner("_INBOX.a."), None);
     }

@@ -29,9 +29,10 @@ use meridian_domain::v1::{
     ListAccountAttributesRequest, ListEventGroupsReply, ListEventGroupsRequest,
     ListModelRoutingReply, ListModelRoutingRequest, ListOrdersReply, ListOrdersRequest,
     ListOutcomesReply, ListOutcomesRequest, ListPositionsReply, ListPositionsRequest,
-    ListPricesReply, ListPricesRequest, Money, OrderHistoryReply, OrderHistoryRequest,
-    OutcomeStage, PriceKind, ReadFxPivotCurrenciesRequest, ReadTemplateReply, ReadTemplateRequest,
-    ResolveInstrumentReply, ResolveInstrumentRequest, SubjectRef, UnansweredReason,
+    ListPricesReply, ListPricesRequest, Money, OutcomeStage, PriceKind,
+    ReadFxPivotCurrenciesRequest, ReadOrderHistoryReply, ReadOrderHistoryRequest,
+    ReadTemplateReply, ReadTemplateRequest, ResolveInstrumentReply, ResolveInstrumentRequest,
+    SubjectRef, UnansweredReason,
 };
 use prost::Message;
 use serde_json::{json, Value};
@@ -310,7 +311,7 @@ pub fn resolve(
                     read_refused(&format!("account_ids[{i}]"), account, &failed)
                 }
             })?;
-            for partition in reply.as_of.map(|w| w.partitions).unwrap_or_default() {
+            for partition in reply.watermark.map(|w| w.partitions).unwrap_or_default() {
                 watermark.insert(partition.partition, partition.sequence);
             }
             positions.extend(
@@ -350,7 +351,7 @@ pub fn resolve(
         // Contract v27: the pivots' and the reporting currency's records,
         // which say whether each is fiat (ruling 462).
         .chain(pivots.fx_pivot_currencies.iter().cloned())
-        .chain(Some(job.reporting_currency.clone()).filter(|r| !r.is_empty()))
+        .chain(Some(job.reporting_currency_instrument_id.clone()).filter(|r| !r.is_empty()))
         .collect();
     let mut groups: BTreeMap<String, v1::EventGroup> = BTreeMap::new();
     let named_groups: Vec<String> = compiled.reads.event_groups.iter().cloned().collect();
@@ -441,8 +442,8 @@ pub fn resolve(
     // currency's own prices too, so a fiat leg with no rate in the lake's
     // direction is inverted or crossed from the rate the other way.
     let mut fiat_ends: BTreeSet<String> = pivots.fx_pivot_currencies.iter().cloned().collect();
-    if !job.reporting_currency.is_empty() {
-        fiat_ends.insert(job.reporting_currency.clone());
+    if !job.reporting_currency_instrument_id.is_empty() {
+        fiat_ends.insert(job.reporting_currency_instrument_id.clone());
     }
     for (_, code) in &base_codes {
         if let Some(id) = codes.get(code) {
@@ -1092,11 +1093,11 @@ fn executions(
             let mut released = 0;
             let mut cursor = String::new();
             loop {
-                let reply: OrderHistoryReply = ask(
+                let reply: ReadOrderHistoryReply = ask(
                     asker,
                     topics::ORDER_HISTORY,
-                    "meridian.v1.OrderHistoryRequest",
-                    &OrderHistoryRequest {
+                    "meridian.v1.ReadOrderHistoryRequest",
+                    &ReadOrderHistoryRequest {
                         account_id: account.clone(),
                         order_id: order_id.clone(),
                         page_size: BOOK_PAGE,
@@ -1105,8 +1106,8 @@ fn executions(
                 )
                 .map_err(|failed| read_refused(&format!("account_ids[{i}]"), account, &failed))?;
                 for entry in reply.entries {
-                    let at = if entry.event_time_ns > 0 {
-                        entry.event_time_ns
+                    let at = if entry.published_at_ns > 0 {
+                        entry.published_at_ns
                     } else {
                         entry.received_at_ns
                     };
@@ -1513,7 +1514,7 @@ fn prices(
             continue;
         }
         let named = Some(v1::SourceChoice {
-            named: vec![dataset.clone()],
+            named_datasets: vec![dataset.clone()],
             include_quarantined: true,
             ..Default::default()
         });
@@ -1860,8 +1861,8 @@ fn job_json(job: &Job, compiled: &Compiled) -> Value {
     if !job.business_date.is_empty() {
         out["business_date"] = json!(job.business_date);
     }
-    if !job.reporting_currency.is_empty() {
-        out["reporting_currency"] = json!(job.reporting_currency);
+    if !job.reporting_currency_instrument_id.is_empty() {
+        out["reporting_currency"] = json!(job.reporting_currency_instrument_id);
     }
     out
 }

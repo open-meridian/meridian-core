@@ -4,6 +4,7 @@ v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e im
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the platform runs read meridian-platform's main, as design's gates read their siblings; pinned to a platform commit with the bundle
 v31b	tools/pins-allowlist.txt	the shared suggestion-licence action is read at core's main in every public repository's copy (licence.yaml, the same everywhere); pinned to a core SHA in all of them in one sweep
+v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until
 v32	crates/bor/src/postgres.rs	asked before every read naming an account only because
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
@@ -13,6 +14,7 @@ v32	crates/bus/src/inbox.rs	the credential that asked the request this thread an
 v32	crates/bus/src/inbox.rs	the credential whose inbox the request being answered
 v32	crates/bus/src/inbox.rs	whether the request this thread answers was asked by
 v32	crates/bus/src/nats.rs	who asked, by the inbox its answer goes
+v32	crates/bus/src/owners.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/bus/src/router.rs	[`crate::inbox::asked_by`]).
 v32	crates/bus/src/write_ahead.rs	
 v32	crates/bus/src/write_ahead.rs	
@@ -36,10 +38,17 @@ v32	crates/dashboard/src/component_health.rs
 v32	crates/dashboard/src/component_health.rs	
 v32	crates/dashboard/src/component_health.rs	
 v32	crates/dashboard/src/component_health.rs	both notices go when v32 takes the stream off the lake's write path.
+v32	crates/domain/src/declaration.rs	an upload's agent is not read, so its version is kept
+v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/lake/src/postgres/moves.rs	read before every read of a dataset over several
+v32	crates/lake/src/service.rs	marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	sent by the instance's own credential -- the owner
 v32	crates/lake/src/service.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/spread.rs	a stop-gap for a view of the owners read on a timer;
@@ -53,6 +62,9 @@ v32	crates/lake/src/write_ahead.rs
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	the ha write rate is bounded by maxBytes / maxAge, 447 KB/s at the defaults, until v32.2 takes the stream off the lake's write path.
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path, and the lake no
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path.
@@ -66,12 +78,14 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record holds
+v32	crates/runtime/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	PriceBatchReply.pricing_instance_id, security gap to v32.3
-v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance, security gap to v32.3
+v32	crates/runtime/src/parity.rs	QualityAssessment.assessed_by_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
 v32	crates/runtime/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
+v32	crates/runtime/src/parity.rs	the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
 v32	crates/runtime/tests/it/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/runtime/tests/it/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	deploy/contract/components.json	
@@ -84,3 +98,60 @@ v33	crates/runtime/src/preflight.rs
 v33	crates/runtime/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v35	crates/dashboard/src/admin/data_sources.rs	reads `display` until each kept licence has a change stating both fields.
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard/src/mcp/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/domain/src/lake.rs	reads `derived_use` until each kept licence has a change stating both fields.
+v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
+v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
+v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	crates/domain/src/v1.rs	until every kept template version reads a specified requirement.
+v35	crates/domain/src/v1.rs	until the platform's records carry listing_venue_id, stored MICs
+v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
+v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
+v35	proto/meridian/v1/reference.proto	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	proto/meridian/v1/reference.proto	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	proto/meridian/v1/reference.proto	until every kept template version reads a specified requirement.
+v35	proto/meridian/v1/reference.proto	until the platform's records carry listing_venue_id, stored MICs

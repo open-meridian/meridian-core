@@ -1227,34 +1227,65 @@ async fn the_moves_the_split_and_the_resilience_read_are_a_deployment_admins_fro
                 .encode_to_vec(),
             ))
         });
-    for (topic, store) in [
-        ("platform.lake.command.move-partition", "lake move"),
-        ("platform.book.command.move-partition", "book move"),
+    for (topic, store, book) in [
+        (
+            "platform.lake.command.move-lake-partition",
+            "lake move",
+            false,
+        ),
+        (
+            "platform.book.command.move-book-partition",
+            "book move",
+            true,
+        ),
     ] {
         let moving = Arc::clone(&asked);
         h.app.bus.serve(topic, move |envelope| {
             stamped(&envelope)?;
-            let request = domain::MovePartitionRequest::decode(&envelope.payload[..]).unwrap();
-            note(
-                &moving,
-                store,
-                format!("{} to {}", request.partition, request.target_group),
-            );
-            if request.target_group == 9 {
+            let (partition, target_group) = if book {
+                assert_eq!(
+                    envelope.payload_type,
+                    "meridian.v1.MoveBookPartitionRequest"
+                );
+                let request =
+                    domain::MoveBookPartitionRequest::decode(&envelope.payload[..]).unwrap();
+                (request.partition, request.target_group)
+            } else {
+                assert_eq!(
+                    envelope.payload_type,
+                    "meridian.v1.MoveLakePartitionRequest"
+                );
+                let request =
+                    domain::MoveLakePartitionRequest::decode(&envelope.payload[..]).unwrap();
+                (request.partition, request.target_group)
+            };
+            note(&moving, store, format!("{partition} to {target_group}"));
+            if target_group == 9 {
                 return Err(meridian_bus::refusal_with_status(
                     meridian_bus::RefusalStatus::InvalidArgument,
                     &["target_group".to_string()],
                     "target_group: the deployment has no writer group 9",
                 ));
             }
-            Ok((
-                "meridian.v1.MovePartitionReply".into(),
-                domain::MovePartitionReply {
-                    from_group: 0,
-                    started_at_ns: T0,
-                }
-                .encode_to_vec(),
-            ))
+            Ok(if book {
+                (
+                    "meridian.v1.MoveBookPartitionReply".into(),
+                    domain::MoveBookPartitionReply {
+                        from_group: 0,
+                        started_at_ns: T0,
+                    }
+                    .encode_to_vec(),
+                )
+            } else {
+                (
+                    "meridian.v1.MoveLakePartitionReply".into(),
+                    domain::MoveLakePartitionReply {
+                        from_group: 0,
+                        started_at_ns: T0,
+                    }
+                    .encode_to_vec(),
+                )
+            })
         });
     }
     let accounting = Arc::clone(&asked);

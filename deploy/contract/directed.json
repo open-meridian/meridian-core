@@ -3,22 +3,22 @@
   "rows": [
     {
       "instance_field": "client_instance_id",
-      "message": "meridian.v1.DerivedSeriesUpdatedEvent",
+      "message": "meridian.v1.DerivedSeriesChangedEvent",
       "role": "compliance"
     },
     {
       "instance_field": "client_instance_id",
-      "message": "meridian.v1.DerivedSeriesUpdatedEvent",
+      "message": "meridian.v1.DerivedSeriesChangedEvent",
       "role": "portfolio"
     },
     {
       "instance_field": "client_instance_id",
-      "message": "meridian.v1.DerivedSeriesUpdatedEvent",
+      "message": "meridian.v1.DerivedSeriesChangedEvent",
       "role": "reporting"
     },
     {
       "instance_field": "client_instance_id",
-      "message": "meridian.v1.DerivedSeriesUpdatedEvent",
+      "message": "meridian.v1.DerivedSeriesChangedEvent",
       "role": "signal"
     },
     {
@@ -48,13 +48,18 @@
     },
     {
       "instance_field": "placement.connectivity_instance_id",
-      "message": "meridian.v1.PlacementUpdatedEvent",
+      "message": "meridian.v1.PlacementChangedEvent",
       "role": "connectivity"
     },
     {
       "instance_field": "pricing_instance_id",
       "message": "meridian.v1.PriceBatchRequest",
       "role": "pricing"
+    },
+    {
+      "instance_field": "instance_id",
+      "message": "meridian.v1.WantsChangedEvent",
+      "role": "data"
     }
   ]
 }

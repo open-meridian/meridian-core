@@ -1174,7 +1174,7 @@ fn version_json(version: &InstrumentVersion) -> Value {
         "client_name": version.client_name,
         "instance_id": version.instance_id,
         "note": version.note,
-        "record_time_ns": version.record_time_ns,
+        "record_time_ns": version.recorded_at_ns,
         "merged_instrument_id": version.merged_instrument_id,
     })
 }
@@ -1235,6 +1235,8 @@ pub(super) async fn ask<R: Message + Default>(
                     meridian_bus::RefusalStatus::NotFound => "not_found",
                     meridian_bus::RefusalStatus::FailedPrecondition => "failed_precondition",
                     meridian_bus::RefusalStatus::Unavailable => "unavailable",
+                    // Contract 31 (F-P6): an operation whose build is v32's.
+                    meridian_bus::RefusalStatus::Unimplemented => "unimplemented",
                 }
                 .into(),
                 words.to_string(),
@@ -1726,8 +1728,8 @@ async fn set_reports_usage(app: &App, caller: &Caller, arguments: &Value) -> Val
         app,
         caller,
         page::SET_REPORTS_USAGE,
-        "meridian.v1.SetReportsUsageRequest",
-        meridian_domain::v1::SetReportsUsageRequest {
+        "meridian.v1.SetReportsInstrumentUsageRequest",
+        meridian_domain::v1::SetReportsInstrumentUsageRequest {
             reports_usage: on,
             reason,
         },
@@ -2354,6 +2356,7 @@ mod tests {
                         reason: RefusalReason::RecordChanged as i32,
                         fields: vec!["against_version".into()],
                         retry_after_seconds: 0,
+                        facts: None,
                     }),
                     detail: "changed".into(),
                     ..Default::default()

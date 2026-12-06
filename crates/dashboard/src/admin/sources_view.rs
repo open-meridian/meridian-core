@@ -127,7 +127,7 @@ fn reader_for<'a>(
         .entitlements
         .iter()
         .filter(|e| e.dataset == dataset && e.allowed)
-        .map(|e| e.instance.as_str())
+        .map(|e| e.instance_id.as_str())
         .find(|instance| {
             access
                 .plugin(instance)
@@ -304,7 +304,7 @@ pub async fn lines(
     let mut venues = BTreeMap::new();
     let mut out = Vec::new();
     for (dataset, kind) in sources(&listed) {
-        let (ticker, name) = reported(record, &dataset.instance);
+        let (ticker, name) = reported(record, &dataset.instance_id);
         let mut line = Line {
             dataset: dataset.dataset.clone(),
             vendor: dataset.vendor.clone(),
@@ -326,7 +326,7 @@ pub async fn lines(
                         ..Default::default()
                     }],
                     sources: Some(SourceChoice {
-                        named: vec![dataset.dataset.clone()],
+                        named_datasets: vec![dataset.dataset.clone()],
                         ..Default::default()
                     }),
                     row_limit: 1,
@@ -495,7 +495,7 @@ mod tests {
     fn dataset(id: &str, types: &[&str]) -> DatasetRef {
         DatasetRef {
             dataset: id.into(),
-            instance: id.split(':').next().unwrap().into(),
+            instance_id: id.split(':').next().unwrap().into(),
             vendor: "Vendor".into(),
             declaration: Some(DatasetDeclaration {
                 data_types: types.iter().map(|t| t.to_string()).collect(),
@@ -529,7 +529,7 @@ mod tests {
             datasets: vec![dataset("a-1:quotes", &[QUOTE])],
             entitlements: vec![DatasetEntitlement {
                 dataset: "a-1:quotes".into(),
-                instance: "signal-1".into(),
+                instance_id: "signal-1".into(),
                 allowed: true,
                 ..Default::default()
             }],

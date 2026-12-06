@@ -551,6 +551,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
             account_id: account.clone(),
             attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
             reason: "no compliance plugin in this test".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
         None,
@@ -836,6 +837,7 @@ async fn a_charge_reported_again_under_its_key_is_recorded_once_in_postgres() {
             account_id: account.clone(),
             attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
             reason: "no compliance plugin in this test".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
         None,
@@ -956,6 +958,7 @@ async fn instructions_stand_in_their_partitions_and_a_day_order_comes_due() {
         value: TradingInstructionValue::Pause as i32,
         reason: "pause the plugin".into(),
         setter_level: SetterLevel::PluginAdmin as i32,
+        idempotency_key: String::new(),
     };
     let reply = TradingInstructionReply::decode(
         &send_order(&bus, SET_TRADING_INSTRUCTION, &set, Some(PERSON), None)
@@ -997,6 +1000,7 @@ async fn instructions_stand_in_their_partitions_and_a_day_order_comes_due() {
             account_id: account.clone(),
             attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
             reason: "no compliance plugin".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
         None,
@@ -1120,6 +1124,7 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
                     NewOrderFromExecutions::default(),
                 )),
                 note: String::new(),
+                idempotency_key: String::new(),
             },
             Some(PERSON),
             scope.clone(),
@@ -1139,6 +1144,7 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
             execution_ids: vec![kept[3].clone()],
             reason: DkReason::NoMatchingOrder as i32,
             text: String::new(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
         scope.clone(),
@@ -1918,6 +1924,7 @@ async fn a_keyed_page_reads_its_own_rows_never_every_row() {
             value: TradingInstructionValue::Pause as i32,
             reason: reason.clone(),
             setter_level: SetterLevel::PluginAdmin as i32,
+            idempotency_key: String::new(),
         };
         send_order(&bus, SET_TRADING_INSTRUCTION, &set, Some(PERSON), None)
             .await
@@ -2249,6 +2256,8 @@ async fn a_record_read_naming_its_watermark_is_never_answered_from_a_replica_beh
         partitions: vec![PartitionSequence {
             partition: last.partition.clone(),
             sequence: last.last_sequence,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let reader = meridian_bor::reader::ReaderStore::new(
@@ -2357,6 +2366,7 @@ async fn group_commit_refuses_each_command_alone_and_a_broken_batch_is_tried_alo
                     set_account_attribute_request::Attribute::WaitsForCompliance(false),
                 ),
                 reason: "group commit's test".into(),
+                idempotency_key: String::new(),
             };
             let ctx = Context {
                 acting_for: PERSON.into(),
@@ -2481,6 +2491,7 @@ async fn an_act_reads_its_partition_under_the_lock_and_follows_the_account_moved
         account_id: account.clone(),
         attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
         reason: reason.into(),
+        idempotency_key: String::new(),
     };
     send(&bus, SET_ACCOUNT_ATTRIBUTE, &set("first"), Some(PERSON))
         .await
@@ -2638,6 +2649,7 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
         account_id: account.clone(),
         attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
         reason: reason.into(),
+        idempotency_key: String::new(),
     };
     // Sent to group 0's member: the account starts in P0, group 1's.
     send(&zero, SET_ACCOUNT_ATTRIBUTE, &set("first"), Some(PERSON))
@@ -2716,9 +2728,13 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
 /// refused "handed to this writer group, which does not own its
 /// partition". The account stayed closed and never opened, every order on
 /// it refused "found in another partition 4 times", and the sweep, which
-/// answers no request, had nothing to hand its open on).
+/// answers no request, had nothing to hand its open on). The open the sweep
+/// hands on names the person who moved the account as a person, with its
+/// deadline beside its sending (contract 31, rows 74 and 1; review-p31b-2
+/// F6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_asked() {
+async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_sweeps_open_names_a_person_and_a_deadline(
+) {
     use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
     use meridian_changes::groups::{owner, Groups};
     use meridian_domain::v1::{MoveAccountReply, MoveAccountRequest};
@@ -2767,6 +2783,7 @@ async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_aske
         account_id: account.clone(),
         attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
         reason: reason.into(),
+        idempotency_key: String::new(),
     };
     // The account begins in P0, group 1's.
     send(&one, SET_ACCOUNT_ATTRIBUTE, &set("first"), Some(PERSON))
@@ -2781,6 +2798,7 @@ async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_aske
             account_id: account.clone(),
             target_partition: "P3".into(),
             reason: "group 1 is busy".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
     )
@@ -2809,12 +2827,28 @@ async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_aske
             account_id: account.clone(),
             target_partition: "P0".into(),
             reason: "home again".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
     )
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
+    // What reaches group 1's writer from here on, as it reaches it.
+    let reached: Arc<std::sync::Mutex<Vec<meridian_bus::MessageMeta>>> = Arc::default();
+    {
+        let mut groups = broker.groups.lock().unwrap();
+        let key = (INTERNAL_COMMAND.to_string(), 1);
+        let served = groups.get(&key).cloned().expect("group 1's writer serves");
+        let seen = Arc::clone(&reached);
+        let keeping: meridian_bus::Handler = Arc::new(move |envelope: Envelope| {
+            if let Some(meta) = &envelope.meta {
+                seen.lock().unwrap().push(meta.clone());
+            }
+            served(envelope)
+        });
+        groups.insert(key, keeping);
+    }
     // The control group's sweep: the open is group 1's, and asked of it.
     let opened = blocking(|| {
         meridian_bor::moves::finish_opens(
@@ -2826,6 +2860,26 @@ async fn m11_an_accounts_move_between_groups_is_opened_whichever_member_was_aske
         )
     });
     assert_eq!(opened, 1, "the sweep had its open made by group 1's writer");
+    // Contract 31, rows 74 and 1 (review-p31b-2 F6): the open the sweep
+    // hands on names the person who moved the account as a person, and
+    // says when it stops being waited for beside its sending, at the bus's
+    // default wait.
+    let open = reached
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|meta| {
+            meta.topic == meridian_bor::moves::MOVE_ACCOUNT && meta.message_id.contains(":sweep:")
+        })
+        .cloned()
+        .expect("the sweep's open reached group 1's writer");
+    assert_eq!(open.acting_for_subject, PERSON);
+    assert_eq!(
+        open.acting_for_kind,
+        meridian_pb::v1::SubjectKind::Person as i32
+    );
+    assert!(open.deadline_ns > open.published_at_ns, "{open:?}");
+    assert_eq!(open.deadline_ns, zero.deadline_from(open.published_at_ns));
     send(&zero, SET_ACCOUNT_ATTRIBUTE, &set("third"), Some(PERSON))
         .await
         .expect("written once the sweep opened it");
@@ -2866,6 +2920,7 @@ async fn m11_an_accounts_orders_chain_in_order_across_its_move() {
             account_id: account.clone(),
             attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
             reason: "no compliance plugin in this test".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
         None,
@@ -2910,6 +2965,7 @@ async fn m11_an_accounts_orders_chain_in_order_across_its_move() {
             account_id: account.clone(),
             target_partition: to.clone(),
             reason: "its partition is busy".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
     )
@@ -3070,6 +3126,7 @@ async fn m11_a_named_read_follows_its_account_to_the_database_it_moved_to_meanwh
                         account_id: account.clone(),
                         target_partition: to.clone(),
                         reason: "moved while it was read".into(),
+                        idempotency_key: String::new(),
                     };
                     // Closed by group 1 in database 1; opened by group 0 in
                     // database 0, which then lets database 1 go of it.
@@ -3336,6 +3393,7 @@ async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
     };
     let refused = send(
         &bus_one,
@@ -3436,6 +3494,7 @@ async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
         account_id: account.clone(),
         target_partition: back.clone(),
         reason: "the rollout is done".into(),
+        idempotency_key: String::new(),
     };
     // Closed by the group that writes it now, opened by the other.
     let mut moved = None;
@@ -3500,6 +3559,7 @@ async fn m11_a_write_held_by_a_switch_is_answered_before_its_callers_deadline() 
                 account_id: account.clone(),
                 attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
                 reason: "held by a switch".into(),
+                idempotency_key: String::new(),
             }
             .encode_to_vec(),
             None,
@@ -3572,6 +3632,7 @@ async fn capacity_book_proposals_at_wealth_scale() {
                     set_account_attribute_request::Attribute::WaitsForCompliance(false),
                 ),
                 reason: "the bench proposes without a compliance plugin".into(),
+                idempotency_key: String::new(),
             },
             Some(PERSON),
             None,
@@ -3766,6 +3827,7 @@ async fn capacity_book_hand_off() {
                         set_account_attribute_request::Attribute::WaitsForCompliance(false),
                     ),
                     reason: "the bench proposes without a compliance plugin".into(),
+                    idempotency_key: String::new(),
                 },
                 Some(PERSON),
                 None,
@@ -3983,7 +4045,7 @@ async fn capacity_book_partitions() {
         Arc::new(meridian_clock::SystemClock),
     ));
     let listing = Arc::clone(&known);
-    conductor.serve("platform.config.query.accounts", move |_| {
+    conductor.serve("platform.config.query.list-accounts", move |_| {
         let accounts = listing
             .lock()
             .unwrap()
@@ -4056,6 +4118,7 @@ async fn capacity_book_partitions() {
                         set_account_attribute_request::Attribute::WaitsForCompliance(false),
                     ),
                     reason: "the bench proposes without a compliance plugin".into(),
+                    idempotency_key: String::new(),
                 },
                 Some(PERSON),
                 None,
@@ -4423,7 +4486,7 @@ async fn a_new_account_is_placed_by_its_owner_label_and_kept_there() {
         ]));
     let asked = Arc::new(AtomicU64::new(0));
     let (holding, counting) = (owners.clone(), asked.clone());
-    bus.serve("platform.config.query.accounts", move |envelope| {
+    bus.serve("platform.config.query.list-accounts", move |envelope| {
         counting.fetch_add(1, Ordering::SeqCst);
         let meta = envelope.meta.clone().unwrap_or_default();
         assert_eq!(
@@ -4792,6 +4855,7 @@ async fn an_account_moved_between_databases_is_copied_and_replays_the_same() {
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
     };
     // The close, by group 1 in its database; its open is group 0's.
     let handed = send(
@@ -4999,6 +5063,7 @@ async fn an_account_whose_copy_differs_from_its_source_is_not_moved_and_its_find
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 0 is busy".into(),
+        idempotency_key: String::new(),
     };
     let refused = send(
         &bus,
@@ -5710,6 +5775,7 @@ fn writing(
                     ),
                 ),
                 reason: format!("write {n}"),
+                idempotency_key: String::new(),
             };
             match send(&bus, SET_ACCOUNT_ATTRIBUTE, &request, Some(PERSON)).await {
                 Ok(_) => written += 1,
@@ -5772,7 +5838,7 @@ async fn a_book_partition_moved_under_load_keeps_its_chain_and_its_read_after() 
         writing(zero.clone(), accounts.clone(), stop.clone()),
     ];
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let request = MovePartitionRequest {
+    let request = MoveBookPartitionRequest {
         partition: "P4".into(),
         target_group: 0,
         reason: "spread the book's partitions over both writer groups".into(),
@@ -5833,6 +5899,8 @@ async fn a_book_partition_moved_under_load_keeps_its_chain_and_its_read_after() 
             partitions: vec![PartitionSequence {
                 partition: "P4".into(),
                 sequence: before,
+                epoch: 0,
+                generation: 0,
             }],
         };
         meridian_bus::read_after::begin_read();
@@ -5859,7 +5927,7 @@ async fn a_book_partition_moved_under_load_keeps_its_chain_and_its_read_after() 
         assert_eq!(records.len(), 1);
         // Moved back is a move like any other; to its owner, refused.
         let refused = mover
-            .check(&MovePartitionRequest {
+            .check(&MoveBookPartitionRequest {
                 target_group: 0,
                 ..request.clone()
             })
@@ -6170,6 +6238,8 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
             partitions: vec![PartitionSequence {
                 partition: partition.clone(),
                 sequence: before,
+                epoch: 0,
+                generation: 0,
             }],
         };
         meridian_bus::read_after::begin_read();
@@ -6395,6 +6465,7 @@ async fn an_account_move_aborts_for_lag_timeout_and_digest_and_stays() {
         account_id: account.clone(),
         target_partition: target.clone(),
         reason: "an abort per cause".into(),
+        idempotency_key: String::new(),
     };
     let before = blocking(|| Store::journal(one_store.as_ref(), &account)).unwrap();
     let attempt = |n: i64, settings: Settings| {
@@ -6523,6 +6594,7 @@ async fn an_account_move_aborted_in_group_one_is_journalled_on_control_once() {
         account_id: account.clone(),
         target_partition: target.clone(),
         reason: "an abort in group 1".into(),
+        idempotency_key: String::new(),
     };
     let attempt = |n: i64, lag_file, digest_file| {
         let ctx = Context {
@@ -6657,6 +6729,7 @@ async fn a_partition_moved_away_and_back_is_written_by_the_same_member_unfenced(
             set_account_attribute_request::Attribute::WaitsForCompliance(n.is_multiple_of(2)),
         ),
         reason: format!("write {n}"),
+        idempotency_key: String::new(),
     };
     let asked = Asked {
         by_hand: true,
@@ -7409,6 +7482,7 @@ async fn an_account_moved_within_one_database_by_a_request_with_its_message_id_o
         account_id: account.clone(),
         target_partition: target.clone(),
         reason: "moved with its message id".into(),
+        idempotency_key: String::new(),
     };
     let ctx = Context {
         acting_for: PERSON.into(),
@@ -7707,6 +7781,8 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
             .map(|p| PartitionSequence {
                 partition: p.clone(),
                 sequence: fresh(0).tip(p).unwrap().unwrap().head,
+                epoch: 0,
+                generation: 0,
             })
             .collect(),
     });
@@ -7915,6 +7991,7 @@ async fn write_once(bus: &Bus, account: &str, n: u64) -> Result<(), String> {
             set_account_attribute_request::Attribute::WaitsForCompliance(n.is_multiple_of(2)),
         ),
         reason: format!("write {n}"),
+        idempotency_key: String::new(),
     };
     send(bus, SET_ACCOUNT_ATTRIBUTE, &request, Some(PERSON))
         .await
@@ -9354,6 +9431,7 @@ async fn review_c7_an_account_moved_back_to_a_partition_it_left_moves() {
             account_id: account.clone(),
             target_partition: target.clone(),
             reason: format!("move {n}"),
+            idempotency_key: String::new(),
         };
         let ctx = Context {
             acting_for: PERSON.into(),
@@ -9446,6 +9524,7 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
     };
     // Closed by group 1; its open, group 0's, never asked.
     let handed = send(
@@ -9822,6 +9901,7 @@ async fn m9_an_account_between_its_close_and_its_open_is_in_a_read_of_every_acco
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
     };
     // Closed by group 1; its open, group 0's, never asked.
     let handed = send(
@@ -10929,6 +11009,7 @@ async fn a_read_follows_the_partition_its_account_went_to_past_a_stale_view_of_i
                 account_id: account.clone(),
                 target_partition: second.clone(),
                 reason: "to its second partition".into(),
+                idempotency_key: String::new(),
             },
             &Settings::default(),
         )
@@ -11021,6 +11102,7 @@ async fn m12_a_write_held_between_two_databases_is_answered_before_its_callers_d
                 account_id: accounts[0].clone(),
                 attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
                 reason: "held between two databases".into(),
+                idempotency_key: String::new(),
             }
             .encode_to_vec(),
             None,
@@ -11316,6 +11398,7 @@ async fn t_a_writer_told_to_stop_commits_nothing_beside_its_replacement() {
                     ),
                 ),
                 reason: format!("write {n}"),
+                idempotency_key: String::new(),
             };
             send(&bus, SET_ACCOUNT_ATTRIBUTE, &request, Some(PERSON)).await
         }
@@ -11468,6 +11551,7 @@ async fn write_within(
         account_id: account.to_string(),
         attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
         reason: reason.into(),
+        idempotency_key: String::new(),
     };
     let stamp = Stamp {
         acting_for_subject: PERSON.to_string(),
@@ -11552,6 +11636,7 @@ async fn held_between_two_databases(tag: &str, looked: bool) {
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
     };
     // Closed by group 1; its open, group 0's, not asked yet.
     let closed = send(
@@ -11658,6 +11743,7 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
     };
     // Closed by group 1, and stopped before its open is handed to group 0.
     meridian_changes::moves::points::arm(
@@ -11752,6 +11838,7 @@ async fn a_write_toward_the_first_partition_is_never_decided_before_its_open_whi
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "review first partition".into(),
+        idempotency_key: String::new(),
     };
     meridian_changes::moves::points::arm(
         "book.account.closed",
@@ -11844,6 +11931,7 @@ async fn a_write_after_a_move_back_over_a_row_not_let_go_is_held_and_never_hande
         account_id: account.clone(),
         target_partition: away.clone(),
         reason: "review there".into(),
+        idempotency_key: String::new(),
     };
     send(
         &zero_bus,
@@ -11873,6 +11961,7 @@ async fn a_write_after_a_move_back_over_a_row_not_let_go_is_held_and_never_hande
         account_id: account.clone(),
         target_partition: home.clone(),
         reason: "review back".into(),
+        idempotency_key: String::new(),
     };
     meridian_changes::moves::points::arm(
         "book.account.closed",
@@ -11932,6 +12021,7 @@ async fn a_database_that_does_not_answer_holds_no_other_accounts_write_of_the_pa
         account_id: account.clone(),
         target_partition: to.clone(),
         reason: "review hung".into(),
+        idempotency_key: String::new(),
     };
     meridian_changes::moves::points::arm(
         "book.account.closed",
@@ -12053,6 +12143,7 @@ async fn r149b_a_callers_key_shaped_as_a_close_does_not_steer_a_held_write() {
         account_id: account.clone(),
         target_partition: away.clone(),
         reason: "r149b there".into(),
+        idempotency_key: String::new(),
     };
     send(
         &zero_bus,
@@ -12080,6 +12171,7 @@ async fn r149b_a_callers_key_shaped_as_a_close_does_not_steer_a_held_write() {
         account_id: account.clone(),
         target_partition: home.clone(),
         reason: "r149b back".into(),
+        idempotency_key: String::new(),
     };
     meridian_changes::moves::points::arm(
         "book.account.closed",

@@ -219,6 +219,8 @@ async fn a_reader_applies_each_change_in_order_from_the_heads_it_started_at() {
                 partitions: vec![meridian_pb::v1::PartitionSequence {
                     partition: "P0".into(),
                     sequence: 6,
+                    epoch: 0,
+                    generation: 0,
                 }],
             },
         ),
@@ -316,6 +318,8 @@ async fn an_instrument_reader_started_before_its_writer_served_catches_up() {
                 partitions: vec![meridian_pb::v1::PartitionSequence {
                     partition: "P0".into(),
                     sequence: 3,
+                    epoch: 0,
+                    generation: 0,
                 }],
             },
         ),
@@ -1826,6 +1830,8 @@ async fn a_reader_a_read_proved_behind_its_primary_reads_what_it_lacks() {
         partitions: vec![meridian_pb::v1::PartitionSequence {
             partition: "P0".into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let reads = bus.clone();
@@ -1921,6 +1927,8 @@ async fn a_reader_proved_behind_whose_catch_up_fails_is_unready_until_it_reads_w
         partitions: vec![meridian_pb::v1::PartitionSequence {
             partition: "P0".into(),
             sequence: 6,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let reads = bus.clone();
@@ -2020,6 +2028,8 @@ async fn a_reader_left_behind_is_behind_from_when_the_read_came() {
         partitions: vec![meridian_pb::v1::PartitionSequence {
             partition: "P0".into(),
             sequence: 6,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let reads = bus.clone();
@@ -2116,6 +2126,8 @@ async fn a_reconcile_that_cannot_read_the_primarys_heads_keeps_the_reader_behind
         partitions: vec![meridian_pb::v1::PartitionSequence {
             partition: "P0".into(),
             sequence: 6,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let reads = bus.clone();
@@ -2183,6 +2195,8 @@ async fn a_gap_a_reconcile_records_is_never_backdated_to_another_partitions() {
         partitions: vec![meridian_pb::v1::PartitionSequence {
             partition: "P0".into(),
             sequence: 6,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let reads = bus.clone();

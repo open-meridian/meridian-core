@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use meridian_domain::exact::Exact;
 use meridian_domain::v1::{
     accept_execution_request, actor, change_request, unplaced_fact, AcceptExecutionRequest,
-    AcknowledgeFlagRequest, Actor, ApprovalDecision, ChangeRequest, ChangeRequestOutcome, Charge,
-    Check, CheckVerdict, Claimant, CreatePlacementRequest, DecideApprovalRequest, DkReason,
+    AcknowledgeOrderConditionRequest, Actor, ApprovalDecision, ChangeRequest, ChangeRequestOutcome,
+    Charge, Check, CheckVerdict, Claimant, CreatePlacementRequest, DecideApprovalRequest, DkReason,
     DontKnowExecutionRequest, Execution, ExecutionKind, ExecutionState, HoldingSide, LocateUseKind,
     LotReliefMethod, LotSource, LotTerms, Money, MovementLine, Order, OrderChange, OrderChangeKind,
     OrderCondition, OrderLinkKind, OrderOrigin, OrderState, OrderType, PersonRoles,
@@ -883,8 +883,8 @@ pub fn propose_order(
         order_type: request.order_type,
         limit_price: request.limit_price.clone(),
         stop_price: request.stop_price.clone(),
-        dealt_currency: request.dealt_currency.clone(),
-        quote_currency: request.quote_currency.clone(),
+        dealt_currency_instrument_id: request.dealt_currency_instrument_id.clone(),
+        quote_currency_instrument_id: request.quote_currency_instrument_id.clone(),
         legs: request.legs.clone(),
         allocation_instruction: request.allocation_instruction.clone(),
         time_in_force: request.time_in_force,
@@ -1060,7 +1060,7 @@ fn propose_block(
         order_type: request.order_type,
         limit_price: request.limit_price.clone(),
         stop_price: request.stop_price.clone(),
-        quote_currency: request.quote_currency.clone(),
+        quote_currency_instrument_id: request.quote_currency_instrument_id.clone(),
         time_in_force: request.time_in_force,
         expire_date: request.expire_date.clone(),
         expire_time_ns: request.expire_time_ns,
@@ -1124,9 +1124,11 @@ fn propose_net(
             format!("a net is of its members' pair, whose base is {instrument_id}"),
         ));
     }
-    if !request.quote_currency.is_empty() && request.quote_currency != quote_currency {
+    if !request.quote_currency_instrument_id.is_empty()
+        && request.quote_currency_instrument_id != quote_currency
+    {
         return Err(malformed(
-            &["quote_currency"],
+            &["quote_currency_instrument_id"],
             format!("a net is of its members' pair, quoted in {quote_currency}"),
         ));
     }
@@ -1177,7 +1179,7 @@ fn propose_net(
         order_type: request.order_type,
         limit_price: request.limit_price.clone(),
         stop_price: request.stop_price.clone(),
-        quote_currency,
+        quote_currency_instrument_id: quote_currency,
         time_in_force: request.time_in_force,
         expire_date: request.expire_date.clone(),
         expire_time_ns: request.expire_time_ns,
@@ -1243,20 +1245,20 @@ pub fn link_net_member(
 /// An FX order's quote currency (W11.1, contract v23; approved 2026-10-13):
 /// with the order's instrument, the base currency's cash instrument, it names
 /// the pair, and a limit or stop is priced in it. One naming the order's own
-/// instrument is refused INVALID_ARGUMENT naming `quote_currency`; a limit or
+/// instrument is refused INVALID_ARGUMENT naming `quote_currency_instrument_id`; a limit or
 /// stop in another currency INVALID_ARGUMENT naming `limit_price` or
 /// `stop_price`. No new refusal code.
 fn quote_currency_holds(request: &ProposeOrderRequest) -> Result<()> {
-    let quote = request.quote_currency.as_str();
+    let quote = request.quote_currency_instrument_id.as_str();
     if quote.is_empty() {
         return Ok(());
     }
     if quote == request.instrument_id {
         return Err(malformed(
-            &["quote_currency"],
+            &["quote_currency_instrument_id"],
             format!(
-                "quote_currency names {quote}, the order's own instrument: a pair is two \
-                 currencies, the order's instrument the base and quote_currency the other"
+                "quote_currency_instrument_id names {quote}, the order's own instrument: a pair is two \
+                 currencies, the order's instrument the base and quote_currency_instrument_id the other"
             ),
         ));
     }
@@ -1287,7 +1289,7 @@ fn quote_currency_holds(request: &ProposeOrderRequest) -> Result<()> {
 /// An OrderChange carries no stop price, so nothing names
 /// `change.stop_price`.
 fn change_quote_currency_holds(order: &Order, change: &OrderChange) -> Result<()> {
-    let quote = order.quote_currency.as_str();
+    let quote = order.quote_currency_instrument_id.as_str();
     if quote.is_empty() {
         return Ok(());
     }
@@ -2243,7 +2245,7 @@ pub fn create_placement(
             request.time_in_force
         },
         strategy: request.strategy.clone(),
-        destination: request.destination.clone(),
+        destination_venue_id: request.destination_venue_id.clone(),
         route_type: request.route_type,
         handling_instructions: request.handling_instructions.clone(),
         rfq_id: request.rfq_id.clone(),
@@ -2351,9 +2353,9 @@ fn placement_type_holds(order: &OrderHeld, request: &CreatePlacementRequest) -> 
                 "a manual placement names no venue account code".into(),
             );
         }
-        if request.destination.is_empty() {
+        if request.destination_venue_id.is_empty() {
             return named(
-                "destination",
+                "destination_venue_id",
                 "a manual placement names its counterparty as a VEN- destination".into(),
             );
         }
@@ -2739,6 +2741,22 @@ pub fn request_placement_change(
             "placement-cancel-reported",
         )
     } else {
+        // A cause is the placement's connectivity plugin's alone, on a
+        // cancel it sent under a stop: from any other sender it is refused,
+        // never ignored, so a change carrying one is always the venue's fact
+        // and needs no person (RequestPlacementChange's `person_required`,
+        // `user|none:cause`).
+        if request
+            .cause
+            .as_ref()
+            .is_some_and(|cause| !cause.entry_id.is_empty())
+        {
+            return Err(malformed(
+                &["cause"],
+                "a cause is named only by the placement's connectivity plugin, reporting a cancel \
+                 it sent under a stop",
+            ));
+        }
         user_required(ctx, "asking for a change to a placement")?;
         if !claim_allows(order, ctx) {
             return Err(claim_refused(order));
@@ -2814,7 +2832,12 @@ pub fn report_placement(
     request: &ReportPlacementRequest,
 ) -> Result<Made> {
     let event = PlacementEvent::try_from(request.event).unwrap_or(PlacementEvent::Unspecified);
-    if event == PlacementEvent::Unspecified {
+    // INTERIM(v32): a send intent is refused, as before it was named, until
+    // v32 item 10 records send intents and their refusals.
+    if matches!(
+        event,
+        PlacementEvent::Unspecified | PlacementEvent::SendIntended
+    ) {
         return Err(malformed(
             &["event"],
             "a placement's report says what the venue did",
@@ -3634,7 +3657,9 @@ pub(crate) fn rolled_to(book: &Book, at: usize, line: &MovementLine) -> Result<S
             let Act::ValueDateRolled { roll, .. } = act else {
                 continue;
             };
-            if roll.from_value_date != date || !roll.pair.contains(&line.instrument_id) {
+            if roll.from_value_date != date
+                || !roll.pair_instrument_ids.contains(&line.instrument_id)
+            {
                 continue;
             }
             let moved = later.lines.iter().any(|moved| {
@@ -3724,22 +3749,7 @@ pub fn report_execution(
     if !bust && request.price.is_none() {
         return Err(malformed(&["price"], "a fill states its price"));
     }
-    // Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
-    // package fill it is part of, so the two are linked; nothing else does.
-    let leg =
-        request.multi_leg_reporting_type == meridian_domain::v1::MultiLegReportingType::Leg as i32;
-    if leg && request.package_execution_id.trim().is_empty() {
-        return Err(malformed(
-            &["package_execution_id"],
-            "a leg's fill names its package execution",
-        ));
-    }
-    if !leg && !request.package_execution_id.is_empty() {
-        return Err(malformed(
-            &["package_execution_id"],
-            "only a leg's fill names a package execution",
-        ));
-    }
+    package_fields_hold(request)?;
 
     // Placed on its placement or, done away, its order, in this account.
     let (order_id, placement_id) = if !request.placement_id.is_empty() {
@@ -3818,7 +3828,7 @@ pub fn report_execution(
             order.order.side
         },
         cross_rate_source: request.cross_rate_source,
-        ..execution_of(book, ctx, request, entered)
+        ..execution_of(book, ctx, request, entered)?
     };
     // A repeat of a fact already applied, by the venue's identifiers, is
     // recognised and answered as it stands (requirement 14).
@@ -4072,8 +4082,8 @@ fn execution_of(
     ctx: &Context,
     request: &ReportExecutionRequest,
     entered: bool,
-) -> Execution {
-    Execution {
+) -> Result<Execution> {
+    Ok(Execution {
         execution_id: ctx.mint(ids::EXECUTION),
         account_id: book.account_id.clone(),
         instrument_id: request.instrument_id.clone(),
@@ -4113,7 +4123,17 @@ fn execution_of(
         // the leg naming its package's -- kept, so a package's own fill
         // books nothing (a v28 omission, found at v29's stage B).
         multi_leg_reporting_type: request.multi_leg_reporting_type,
-        package_execution_id: request.package_execution_id.clone(),
+        package_execution_id: package_execution_held(
+            book,
+            &ctx.instance_id,
+            &request.package_venue_execution_id,
+        )?,
+        // Contract 31 (rows 42 and 43; M8 §9 items 4 and 8): whether the
+        // venue stated the execution ID or the sender derived it, recorded as
+        // reported (an unknown source too: G7d(2) part A item 12), and the
+        // venue's own ID for the package's fill, as reported.
+        execution_id_source: request.execution_id_source,
+        package_venue_execution_id: request.package_venue_execution_id.clone(),
         // Contract v29 (W11.11; rulings 689, 698, 709 to 723): what a TRACE
         // or an RTRS report needs, as the session or the oms states it.
         price_basis: request.price_basis,
@@ -4136,7 +4156,101 @@ fn execution_of(
         special_price_reason: request.special_price_reason.clone(),
         treasury_trade_modifier: request.treasury_trade_modifier,
         ..Default::default()
+    })
+}
+
+/// Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
+/// package fill it is part of, so the two are linked; nothing else does.
+/// Contract 31 (row 43; M8 §9 item 8; DL 2026-12-05, G7d(2) part A items
+/// 8 and 12) moves the rule to the venue's ID for the package's fill,
+/// package_venue_execution_id. The book's own ID for the package's
+/// execution is the book's to set (package_execution_held), and a
+/// plugin's is not accepted. Held of every fill, a fill naming no account
+/// before it is kept too (review-p31b-5a's finding 3; DL 2026-12-06).
+pub(crate) fn package_fields_hold(request: &ReportExecutionRequest) -> Result<()> {
+    let leg =
+        request.multi_leg_reporting_type == meridian_domain::v1::MultiLegReportingType::Leg as i32;
+    if !request.package_execution_id.is_empty() {
+        return Err(malformed(
+            &["package_execution_id"],
+            "the book sets a leg's package execution; a leg names its package's fill by \
+             package_venue_execution_id",
+        ));
     }
+    if leg && request.package_venue_execution_id.trim().is_empty() {
+        return Err(malformed(
+            &["package_venue_execution_id"],
+            "a leg's fill names its package's fill",
+        ));
+    }
+    if !leg && !request.package_venue_execution_id.is_empty() {
+        return Err(malformed(
+            &["package_venue_execution_id"],
+            "only a leg's fill names a package's fill",
+        ));
+    }
+    Ok(())
+}
+
+/// Contract 31 (row 43; M8 §9 item 8, option (a); DL 2026-12-05, G7d(2)
+/// part A item 8): a leg's `package_execution_id`, the book's to set. The
+/// `execution_id` of the package's execution first recorded in this
+/// account under (the leg's sender, `package_venue_execution_id`), where
+/// the book holds one as the leg is recorded, so a later finality move of
+/// the package's fill does not move it. Empty where it holds none, the
+/// stated limit: no other account is read, and nothing is filled in when
+/// the package's execution arrives later. A held execution whose entry the
+/// account's journal does not hold is a book that is not what it wrote: a
+/// fault, never a guess (review-p31b-5a's finding 6; DL 2026-12-06).
+fn package_execution_held(
+    book: &Book,
+    sender: &str,
+    package_venue_execution_id: &str,
+) -> Result<String> {
+    if package_venue_execution_id.is_empty() {
+        return Ok(String::new());
+    }
+    // venue_key's first two parts: the fact under every finality and every
+    // `supersedes` it was recorded with.
+    let prefix = key_of(&[sender, package_venue_execution_id, ""]);
+    let held: Vec<&orders::ExecutionHeld> = book
+        .ledger
+        .venue_facts
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(_, id)| book.ledger.executions.get(id))
+        .filter(|held| {
+            held.sender == sender && held.execution.venue_execution_id == package_venue_execution_id
+        })
+        .collect();
+    let first = match held.as_slice() {
+        [] => return Ok(String::new()),
+        [one] => *one,
+        // A finality move or a correction recorded under the same ID: the
+        // one whose entry the account's journal recorded first.
+        several => {
+            let mut first: Option<(usize, &orders::ExecutionHeld)> = None;
+            for each in several.iter().copied() {
+                let at = book
+                    .entries
+                    .iter()
+                    .position(|entry| entry.entry_id == each.entry_id)
+                    .ok_or_else(|| {
+                        let (id, entry) = (&each.execution.execution_id, &each.entry_id);
+                        StoreError::Unavailable(format!(
+                            "execution {id} was recorded by entry {entry}, which account {}'s \
+                             journal does not hold; the journal is not what the book wrote",
+                            book.account_id
+                        ))
+                    })?;
+                if first.is_none_or(|(earliest, _)| at < earliest) {
+                    first = Some((at, each));
+                }
+            }
+            first.expect("several held").1
+        }
+    };
+    Ok(first.execution.execution_id.clone())
 }
 
 /// A later record claiming an unplaced fact of the same venue execution.
@@ -4256,7 +4370,7 @@ fn report_unmatched(
         ));
     }
     let sender = ctx.instance_id.clone();
-    let mut execution = execution_of(book, ctx, request, false);
+    let mut execution = execution_of(book, ctx, request, false)?;
     // The venue's client order ID (FIX 11), which FIX requires back on BN and
     // Q (approved 2026-10-13).
     execution.venue_client_order_id = request.venue_client_order_id.clone();
@@ -4511,7 +4625,11 @@ pub fn report_value_date_roll(
     request: &ReportValueDateRollRequest,
 ) -> Result<Made> {
     roll_holds(ctx, request)?;
-    let pair: BTreeSet<&str> = request.pair.iter().map(String::as_str).collect();
+    let pair: BTreeSet<&str> = request
+        .pair_instrument_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     // What this instance's fills and rolls on the code left pending on the
     // old date, by position, held to what each position has pending there.
     let mut owed: BTreeMap<Key, Exact> = BTreeMap::new();
@@ -4619,10 +4737,14 @@ pub fn roll_holds(ctx: &Context, request: &ReportValueDateRollRequest) -> Result
             "a roll names the venue account code whose position rolled",
         ));
     }
-    let pair: BTreeSet<&str> = request.pair.iter().map(String::as_str).collect();
-    if request.pair.len() != 2 || pair.len() != 2 || pair.contains("") {
+    let pair: BTreeSet<&str> = request
+        .pair_instrument_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if request.pair_instrument_ids.len() != 2 || pair.len() != 2 || pair.contains("") {
         return Err(malformed(
-            &["pair"],
+            &["pair_instrument_ids"],
             "a roll names its pair's two cash instruments, as the date read's spot inputs do",
         ));
     }
@@ -4671,10 +4793,10 @@ pub fn roll_holds(ctx: &Context, request: &ReportValueDateRollRequest) -> Result
     }
     // Two cash instruments, by their records (approved 2026-10-13).
     ctx.references_answered()?;
-    for instrument in &request.pair {
+    for instrument in &request.pair_instrument_ids {
         if !ctx.records.get(instrument).is_some_and(|says| says.cash) {
             return Err(malformed(
-                &["pair"],
+                &["pair_instrument_ids"],
                 format!(
                     "{instrument} is not a cash instrument by its record: a roll's pair is two \
                      currencies' cash instruments, as the date read's spot inputs name them"
@@ -4834,7 +4956,7 @@ pub fn acknowledge_flag(
     book: &Book,
     head: u64,
     ctx: &Context,
-    request: &AcknowledgeFlagRequest,
+    request: &AcknowledgeOrderConditionRequest,
 ) -> Result<Made> {
     let order = held(book, &request.order_id)?;
     in_scope(ctx, &order.order.account_id)?;
@@ -5478,7 +5600,7 @@ pub fn accept_execution(
         venue_account_code: first.venue_account_code.clone(),
         quantity: numbers::wire(accepted),
         time_in_force,
-        destination: first.execution.venue_id.clone(),
+        destination_venue_id: first.execution.venue_id.clone(),
         venue_order_id: first.execution.venue_order_id.clone(),
         venue_order_ids,
         // routed_at_ns stays 0: the platform never routed it (ruling 12).

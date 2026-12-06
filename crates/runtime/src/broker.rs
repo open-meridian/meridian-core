@@ -13,7 +13,7 @@
 //!
 //! One credential per plugin instance, never per role. Two plugins sharing a
 //! role would otherwise publish as each other: the contract writes
-//! `platform.custody.*.event.sync-status`, and that `*` is the instance
+//! `platform.custody.*.event.sync-status-reported`, and that `*` is the instance
 //! segment, so a role-wide credential carries the right to speak as every
 //! instance of it.
 
@@ -96,7 +96,7 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
             }
             match instances.iter().find(|instance| instance.id() == user)? {
                 Instance::Plugin { roles, .. } => {
-                    let mut names = meridian_domain::roles_now(roles);
+                    let mut names = roles.clone();
                     names.push("sidecar".to_string());
                     Some((Answering::Plugin, names))
                 }
@@ -304,7 +304,7 @@ fn subject(pattern: &str) -> String {
 ///
 /// Two conditions, the second learned by getting it wrong: the domain must be
 /// one of the instance's own roles. A dashboard subscribes to
-/// `platform.custody.*.event.sync-status` to hear every connector, and
+/// `platform.custody.*.event.sync-status-reported` to hear every connector, and
 /// rewriting that to its own identifier leaves it subscribed to a topic nobody
 /// publishes. You may speak only as yourself; you may listen to everyone your
 /// grants allow.
