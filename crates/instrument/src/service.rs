@@ -340,11 +340,35 @@ pub fn serve_all_within(
             };
             let matched = {
                 let _held = writing.lock().map_err(|_| "the write lock is poisoned")?;
-                match pulled.as_ref().or(pulled_by_id.as_ref()) {
-                    // The master's record -- a currency's, or a picker's
-                    // candidate's -- kept under its own ID (W3.1, W3.5; from
-                    // v24 the `INS-` record is the deployment's).
-                    Some(master) => crate::resolve::Matched::Answered(Box::new(
+                match (pulled_by_id.as_ref(), pulled.as_ref()) {
+                    // The picker's candidate, the master's record kept under
+                    // its own ID (W3.33, W3.5); a provisional record it
+                    // resolved is announced as replaced, heard by every
+                    // role (W3.8), with that record's new version.
+                    (Some(master), _) => {
+                        let (resolution, applied) = crate::resolve::resolve_pulled_by_id(
+                            store.as_ref(),
+                            &request,
+                            &instance,
+                            now_ns,
+                            master,
+                        )
+                        .map_err(|failed| failed.to_string())?;
+                        for applied in applied {
+                            publish_applied(
+                                &announcing,
+                                &crate::one_id::Applied {
+                                    replaced: applied.replaced,
+                                    changed: applied.changed.into_iter().skip(1).collect(),
+                                },
+                                now_ns,
+                            );
+                        }
+                        crate::resolve::Matched::Answered(Box::new(resolution))
+                    }
+                    // The master's currency, kept under its own ID (W3.1,
+                    // W3.5; from v24 the `INS-` record is the deployment's).
+                    (None, Some(master)) => crate::resolve::Matched::Answered(Box::new(
                         crate::resolve::resolve_pulled(
                             store.as_ref(),
                             &request,
@@ -354,7 +378,7 @@ pub fn serve_all_within(
                         )
                         .map_err(|failed| failed.to_string())?,
                     )),
-                    None => {
+                    (None, None) => {
                         crate::resolve::resolve_matched(store.as_ref(), &request, &instance, now_ns)
                             .map_err(|failed| failed.to_string())?
                     }
@@ -3260,6 +3284,9 @@ mod tests {
             reply.found && reply.instrument_id == "INS-BTC" && !reply.provisional,
             "{reply:?}"
         );
+        // The master's record, found and never minted here, as a currency
+        // pulled is (W3.7; review-bring-in-pull F4).
+        assert!(!reply.minted, "{reply:?}");
         let record = store.by_id("INS-BTC").unwrap().unwrap();
         assert_eq!(record.asset_class, "ASSET_CLASS_CRYPTO_ASSET");
         assert_eq!(record.description, "Bitcoin");
@@ -3526,6 +3553,151 @@ mod tests {
                 .identifiers
                 .iter()
                 .all(|i| i.scheme != meridian_symbology::GLOBAL_ID)));
+    }
+
+    /// Review-bring-in-pull F1 ("one identifier in common is one security";
+    /// W3.8): a pull by ID whose master record carries an identifier a
+    /// provisional record of the deployment's holds resolves that record to
+    /// the master's, as the platform's answer for it does -- never a second
+    /// record beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_by_id_resolves_the_local_record_holding_the_masters_identifier() {
+        let (dashboard_bus, store) = picking_store();
+        // A crypto plugin's resolve, nothing on it sendable: a local record.
+        let by_caip19 = ResolveIdentifierRequest {
+            identifiers: vec![PbIdentifier {
+                scheme: "caip19".into(),
+                value: BTC.into(),
+                ..Default::default()
+            }],
+            stated_asset_class: AssetClass::CryptoAsset as i32,
+            stated_description: "Bitcoin".into(),
+            ..Default::default()
+        };
+        let local = crate::resolve::resolve_identifier(store.as_ref(), &by_caip19, "crypto-1", NOW)
+            .unwrap()
+            .reply
+            .instrument_id;
+        assert!(local.starts_with("LCL-"), "{local}");
+        master(&dashboard_bus, |_| holding(crypto("INS-BTC", BTC)));
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[]),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id == "INS-BTC" && !reply.provisional && !reply.minted,
+            "{reply:?}"
+        );
+        let found =
+            crate::resolve::resolve_identifier_read_only(store.as_ref(), &by_caip19, NOW).unwrap();
+        assert!(
+            found.reply.found && found.reply.instrument_id == "INS-BTC",
+            "found, not ambiguous: {:?}",
+            found.reply
+        );
+        let mut holders: Vec<String> = store
+            .matching("caip19", BTC, "", NOW)
+            .unwrap()
+            .iter()
+            .map(|record| crate::replace::current(store.as_ref(), &record.instrument_id).unwrap())
+            .collect();
+        holders.sort();
+        holders.dedup();
+        assert_eq!(holders, vec!["INS-BTC".to_string()], "one record holds it");
+        assert_eq!(
+            crate::replace::current(store.as_ref(), &local).unwrap(),
+            "INS-BTC",
+            "the local record is replaced by the master's (W3.8)"
+        );
+        assert!(store.conflicts().unwrap().is_empty());
+    }
+
+    /// Review-bring-in-pull F1: where the master's identifier is on another
+    /// current record, the conflict is listed for a person and nothing is
+    /// kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_by_id_meeting_another_current_record_lists_the_conflict_and_keeps_nothing() {
+        let (dashboard_bus, store) = picking_store();
+        crate::one_id::keep_platform_record(
+            store.as_ref(),
+            &[],
+            &crypto("INS-OTHER", BTC),
+            None,
+            Vec::new(),
+            NOW,
+        )
+        .unwrap();
+        master(&dashboard_bus, |_| holding(crypto("INS-BTC", BTC)));
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[]),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !reply.found
+                && reply.miss_reason == meridian_domain::v1::MissReason::Ambiguous as i32
+                && !reply.minted,
+            "{reply:?}"
+        );
+        assert!(store.by_id("INS-BTC").unwrap().is_none(), "nothing kept");
+        assert_eq!(store.count().unwrap(), 1);
+        let conflicts = store.conflicts().unwrap();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(
+            conflicts[0].instrument_ids,
+            vec!["INS-BTC".to_string(), "INS-OTHER".to_string()]
+        );
+    }
+
+    /// Review-bring-in-pull F5: a record pulled by its ID carries the
+    /// identifiers the master's record does; one the candidate states and
+    /// the master's record does not carry is neither joined nor recorded as
+    /// the platform's words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_by_id_joins_only_the_identifiers_the_masters_record_carries() {
+        let (dashboard_bus, store) = picking_store();
+        master(&dashboard_bus, |_| holding(crypto("INS-A", BTC)));
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-A", &[("figi", "BBG00B0000B0"), ("caip19", BTC)]),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(reply.found && reply.instrument_id == "INS-A", "{reply:?}");
+        let record = store.by_id("INS-A").unwrap().unwrap();
+        let schemes: Vec<&str> = record
+            .identifiers
+            .iter()
+            .map(|i| i.scheme.as_str())
+            .collect();
+        assert_eq!(schemes, vec!["caip19"], "{record:?}");
+        assert!(
+            !format!("{record:?}").contains("BBG00B0000B0"),
+            "{record:?}"
+        );
+        let by_figi = ResolveIdentifierRequest {
+            identifiers: vec![PbIdentifier {
+                scheme: "figi".into(),
+                value: "BBG00B0000B0".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let other =
+            crate::resolve::resolve_identifier_read_only(store.as_ref(), &by_figi, NOW).unwrap();
+        assert!(!other.reply.found, "{:?}", other.reply);
     }
 
     #[tokio::test(flavor = "multi_thread")]

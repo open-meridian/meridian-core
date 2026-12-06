@@ -157,11 +157,9 @@ pub fn not_found() -> Resolution {
 }
 
 /// A resolve whose record the platform's master answered before anything
-/// was matched or minted -- a currency by its code (W3.1, contract v20), a
-/// picker's candidate by the platform's ID (W3.33): a record the store
-/// matches by the set stands; otherwise the master's record is kept under
-/// its own ID (W3.5), the set joined to it. A set naming nothing matches
-/// nothing.
+/// was matched or minted -- a currency by its code (W3.1, contract v20): a
+/// record the store matches by the set stands; otherwise the master's
+/// record is kept under its own ID (W3.5), the set joined to it.
 pub fn resolve_pulled(
     store: &dyn Store,
     request: &ResolveIdentifierRequest,
@@ -169,16 +167,7 @@ pub fn resolve_pulled(
     now_ns: i64,
     master: &meridian_domain::v1::InstrumentRecord,
 ) -> Result<Resolution> {
-    let named = request
-        .identifiers
-        .iter()
-        .any(|identifier| !identifier.scheme.is_empty() && !identifier.value.is_empty());
-    let matched = if named {
-        resolve_matched(store, request, instance_id, now_ns)?
-    } else {
-        Matched::Unmatched(Vec::new())
-    };
-    match matched {
+    match resolve_matched(store, request, instance_id, now_ns)? {
         Matched::Answered(answered) => Ok(*answered),
         Matched::Unmatched(asked) => resolve_unmatched(
             store,
@@ -189,6 +178,95 @@ pub fn resolve_pulled(
             PlatformSaid::Record(Box::new(master.clone())),
         ),
     }
+}
+
+/// A picker's candidate the master answered by the platform's ID (W3.33,
+/// W3.3), kept: its record under its own ID (W3.5), carrying the
+/// identifiers the master's record carries and no other -- what the
+/// candidate states beside them is not the platform's word, and is neither
+/// matched nor joined. One identifier in common is one security: a
+/// provisional record of the deployment's holding one of them is resolved
+/// to the master's record first, as the platform's answer for it is (W3.8);
+/// where another current record holds one, the conflict is listed for a
+/// person and nothing is kept. Found, never minted here, as a currency
+/// pulled is (W3.7). Beside the answer, what each resolution did, for the
+/// caller to announce.
+pub fn resolve_pulled_by_id(
+    store: &dyn Store,
+    request: &ResolveIdentifierRequest,
+    instance_id: &str,
+    now_ns: i64,
+    master: &meridian_domain::v1::InstrumentRecord,
+) -> Result<(Resolution, Vec<crate::one_id::Applied>)> {
+    let mut met: Vec<String> = Vec::new();
+    let mut meeting: Vec<Asked> = Vec::new();
+    for identifier in crate::one_id::master_identifiers(master) {
+        // On a record now, as a join's check of other holders reads it.
+        for record in store.matching(
+            &identifier.scheme,
+            &identifier.value,
+            &identifier.source,
+            i64::MAX / 2,
+        )? {
+            let became = current(store, &record.instrument_id)?;
+            if became == master.instrument_id {
+                continue;
+            }
+            if !met.contains(&became) {
+                met.push(became);
+            }
+            if !meeting.contains(&identifier) {
+                meeting.push(identifier.clone());
+            }
+        }
+    }
+    let mut resolves = true;
+    for instrument_id in &met {
+        // A provisional record awaiting its migration line waits for the
+        // deployment admin, as it does on the platform's answer for it.
+        resolves &= store.by_id(instrument_id)?.is_some_and(|record| {
+            record.local.provisional && !crate::reask::awaits_its_line(&record)
+        });
+    }
+    if !resolves {
+        let mut records = met;
+        records.push(master.instrument_id.clone());
+        note(
+            store,
+            meeting,
+            records,
+            instance_id,
+            now_ns,
+            MissReason::Ambiguous,
+        )?;
+        return Ok((unchanged(missed(MissReason::Ambiguous)), Vec::new()));
+    }
+    let said = PlatformSaid::Record(Box::new(master.clone()));
+    let mut applied = Vec::new();
+    for instrument_id in &met {
+        applied.push(crate::one_id::apply_answer(
+            store,
+            instrument_id,
+            &said,
+            now_ns,
+        )?);
+    }
+    let template = stated_template(store, request);
+    let (record, _) = crate::one_id::keep_platform_record(
+        store,
+        &[],
+        master,
+        template.as_ref().map(|(template, _)| template),
+        stated(request, instance_id, now_ns),
+        now_ns,
+    )?;
+    Ok((
+        Resolution {
+            reply: answered(&record, false),
+            changed: Some(record),
+        },
+        applied,
+    ))
 }
 
 /// What the platform said of a set nothing matched (contract v24, W3.4).
