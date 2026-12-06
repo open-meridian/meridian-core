@@ -3796,6 +3796,66 @@ mod tests {
         }
     }
 
+    /// The spec's requirement 2 (review-bring-in-pull, its last unsure
+    /// item): a plugin's resolve carrying the platform's own ID never has
+    /// it written as an identifier -- not on the local record minted for
+    /// the rest of the set, and with nothing else to name the record by,
+    /// nothing is minted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_resolve_never_writes_the_platforms_id_as_an_identifier() {
+        let (store_bus, plugin_bus) = two("cust-1");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        launched(&store_bus, &[("cust-1", &["custody"])]);
+        serve_queries(
+            &store_bus,
+            store.clone(),
+            Arc::new(meridian_clock::ManualClock::at(NOW)),
+        );
+        let alone: ResolveIdentifierReply = ask(
+            &plugin_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[]),
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(!alone.found && !alone.minted, "{alone:?}");
+        assert_eq!(store.count().unwrap(), 0, "nothing minted for the ID alone");
+        let reply: ResolveIdentifierReply = ask(
+            &plugin_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[("caip19", BTC)]),
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id.starts_with("LCL-"),
+            "{reply:?}"
+        );
+        let record = store.by_id(&reply.instrument_id).unwrap().unwrap();
+        assert!(record.identifiers.iter().any(|i| i.scheme == "caip19"));
+        assert!(
+            !format!("{record:?}").contains("INS-BTC"),
+            "the platform's ID is no identifier of it: {record:?}"
+        );
+        // Joined to a record matched, the same.
+        let again: ResolveIdentifierReply = ask(
+            &plugin_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-ETH", &[("caip19", BTC)]),
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.instrument_id, reply.instrument_id, "{again:?}");
+        let record = store.by_id(&reply.instrument_id).unwrap().unwrap();
+        assert!(!format!("{record:?}").contains("INS-ETH"), "{record:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_currency_not_held_is_pulled_from_the_master_never_minted_while_it_holds_it() {
         let (store_bus, plugin_bus) = two("cust-1");

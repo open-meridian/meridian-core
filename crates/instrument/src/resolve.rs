@@ -393,6 +393,15 @@ fn resolve(
             MissReason::NotFound,
         )))));
     }
+    // The platform's own ID is matched where a record carries it, and never
+    // written as an identifier of one (the spec's requirement 2): not
+    // joined to the record matched, not on a record minted for the rest of
+    // the set; a set of nothing else mints nothing.
+    let writable: Vec<Asked> = asked
+        .iter()
+        .filter(|each| each.scheme != meridian_symbology::GLOBAL_ID)
+        .cloned()
+        .collect();
 
     let mut tiers: Vec<usize> = asked.iter().map(rank_of).collect();
     tiers.sort_unstable();
@@ -435,7 +444,7 @@ fn resolve(
             1 => joined(
                 store,
                 request,
-                &asked,
+                &writable,
                 candidates.remove(0),
                 meeting,
                 instance_id,
@@ -457,7 +466,12 @@ fn resolve(
         };
         return Ok(Matched::Answered(Box::new(answered)));
     }
-    Ok(Matched::Unmatched(asked))
+    if writable.is_empty() {
+        return Ok(Matched::Answered(Box::new(unchanged(missed(
+            MissReason::NotFound,
+        )))));
+    }
+    Ok(Matched::Unmatched(writable))
 }
 
 /// An identifier joining a record (contract v19, W3.5): its window opens
