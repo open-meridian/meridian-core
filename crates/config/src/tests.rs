@@ -326,6 +326,45 @@ async fn a_link_names_only_an_account_granted_its_instance_and_the_accounts_read
     assert!(missing.contains("grant_account_ids[0]"), "{missing}");
 }
 
+#[tokio::test]
+async fn an_account_granted_and_withdrawn_in_one_change_is_refused_and_records_nothing() {
+    // review-f6-writes 6: the store inserted it, deleted it and recorded
+    // the change, and every repeat recorded it again.
+    let h = harness("oms-1");
+    reported(&h, true, declared(), 1).await;
+    let account = account(&h, "Both ways").await;
+    let before = h.store.linkable_accounts_changes("oms-1").unwrap().len();
+    for _ in 0..2 {
+        let refused = ask::<_, meridian_domain::v1::LinkableAccounts>(
+            &h,
+            SET_LINKABLE_ACCOUNTS,
+            "meridian.v1.SetLinkableAccountsRequest",
+            meridian_domain::v1::SetLinkableAccountsRequest {
+                plugin_instance_id: "oms-1".into(),
+                grant_account_ids: vec![account.account_id.clone()],
+                withdraw_account_ids: vec![account.account_id.clone()],
+                note: "both ways".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        let at = refused.find("[refusal-status").expect("a refusal's status");
+        assert_eq!(
+            meridian_bus::read_refusal_status(&refused[at..]).map(|(s, f, _)| (s, f)),
+            Some((
+                meridian_bus::RefusalStatus::InvalidArgument,
+                vec!["withdraw_account_ids[0]".to_string()]
+            )),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        h.store.linkable_accounts_changes("oms-1").unwrap().len(),
+        before,
+        "no change recorded"
+    );
+}
+
 async fn user_group(h: &Harness) -> UserGroup {
     ask(
         h,
