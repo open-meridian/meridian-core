@@ -1072,6 +1072,10 @@ pub fn restrictive_use_rights(licence: &mut DatasetLicence) {
 /// A licence's derived-data answer as read (contract v27, ruling 479): its
 /// `derived_use_terms`, or where that is unspecified the deprecated boolean,
 /// false as internal_only and true as not_restricted (ruling 180).
+///
+/// INTERIM(v35): reads `derived_use` until each kept licence has a change stating both fields.
+/// A licence kept before v27 states only the boolean; the cure appends a
+/// licence change stating both (ruling 479) and never rewrites kept bytes.
 #[allow(deprecated)]
 pub fn derived_use_terms(licence: &DatasetLicence) -> DerivedUse {
     match DerivedUse::try_from(licence.derived_use_terms) {

@@ -557,6 +557,9 @@ message StatementRecordedEvent {
   // The statement's figures as recorded, one set per segment (W2.2).
   repeated StatementFigures figures = 9;
   // Deprecated from contract v11, as on the statement: for `provenance`.
+  // INTERIM(v35): read until a street provenance backfill states each stored true.
+  // A statement a plugin before v11 sent with the flag keeps it here; the
+  // backfill amends it, marked backfilled, and never overwrites the row.
   bool currency_assumed = 10;
 
   // The completion's number in the street's partition, chained per account
@@ -641,6 +644,8 @@ message CustodialPosition {
 
   // Deprecated from contract v11, as on RecordHoldingRequest: the street
   // counts each asset once. Set only from a plugin before v11.
+  // INTERIM(v35): read until a street provenance backfill states each stored true.
+  // The backfill amends the row, marked backfilled, and never overwrites it.
   bool also_counted_in_cash = 13;
 
   // As the custodian reported them on the row that last stated this, unset

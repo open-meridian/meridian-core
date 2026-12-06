@@ -99,3 +99,16 @@ v33	crates/runtime/src/preflight.rs
 v33	crates/runtime/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v35	crates/domain/src/lake.rs	reads `derived_use` until each kept licence has a change stating both fields.
+v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
+v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
+v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	crates/domain/src/v1.rs	until every kept template version reads a specified requirement.
+v35	crates/domain/src/v1.rs	until the platform's records carry listing_venue_id, stored MICs
+v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
+v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
+v35	proto/meridian/v1/reference.proto	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	proto/meridian/v1/reference.proto	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
+v35	proto/meridian/v1/reference.proto	until every kept template version reads a specified requirement.
+v35	proto/meridian/v1/reference.proto	until the platform's records carry listing_venue_id, stored MICs

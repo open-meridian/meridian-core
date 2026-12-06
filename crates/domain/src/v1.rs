@@ -538,6 +538,8 @@ pub struct InstrumentRecord {
     /// Deprecated from contract v18 for `listing_venue_id`, the venue master's
     /// ID, of which the MIC is one identifier; read until the platform's and
     /// the deployments' records carry venue IDs.
+    /// INTERIM(v35): until the platform's records carry listing_venue_id, stored MICs
+    /// are backfilled to venue IDs as changes, and the readers move.
     #[prost(string, tag = "5")]
     pub exchange_mic: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
@@ -940,6 +942,7 @@ pub struct DefineInstrumentRequest {
     #[prost(string, tag = "3")]
     pub currency: ::prost::alloc::string::String,
     /// Deprecated from contract v18 for `listing_venue_id`.
+    /// INTERIM(v35): removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
     #[prost(string, tag = "4")]
     pub exchange_mic: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
@@ -986,6 +989,7 @@ pub struct AmendInstrumentRequest {
     #[prost(string, tag = "4")]
     pub currency: ::prost::alloc::string::String,
     /// Deprecated from contract v18 for `listing_venue_id`.
+    /// INTERIM(v35): removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
     #[prost(string, tag = "5")]
     pub exchange_mic: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
@@ -2927,6 +2931,9 @@ pub struct TemplateField {
     #[prost(string, tag = "2")]
     pub r#type: ::prost::alloc::string::String,
     /// A record without it is incomplete, its missing fields listed (W3.7).
+    /// Superseded by `requirement` from contract v28; read for a version
+    /// published before it.
+    /// INTERIM(v35): until every kept template version reads a specified requirement.
     #[prost(bool, tag = "3")]
     pub required: bool,
     /// Contract v28: mint, complete or optional, the intent's three levels.
@@ -7527,6 +7534,9 @@ pub struct StatementRecordedEvent {
     #[prost(message, repeated, tag = "9")]
     pub figures: ::prost::alloc::vec::Vec<StatementFigures>,
     /// Deprecated from contract v11, as on the statement: for `provenance`.
+    /// INTERIM(v35): read until a street provenance backfill states each stored true.
+    /// A statement a plugin before v11 sent with the flag keeps it here; the
+    /// backfill amends it, marked backfilled, and never overwrites the row.
     #[prost(bool, tag = "10")]
     pub currency_assumed: bool,
     /// The completion's number in the street's partition, chained per account
@@ -7615,6 +7625,8 @@ pub struct CustodialPosition {
     pub settle_date_quantity: ::core::option::Option<::meridian_pb::v1::Decimal>,
     /// Deprecated from contract v11, as on RecordHoldingRequest: the street
     /// counts each asset once. Set only from a plugin before v11.
+    /// INTERIM(v35): read until a street provenance backfill states each stored true.
+    /// The backfill amends the row, marked backfilled, and never overwrites it.
     #[prost(bool, tag = "13")]
     pub also_counted_in_cash: bool,
     /// As the custodian reported them on the row that last stated this, unset

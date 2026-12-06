@@ -325,6 +325,8 @@ message InstrumentRecord {
   // Deprecated from contract v18 for `listing_venue_id`, the venue master's
   // ID, of which the MIC is one identifier; read until the platform's and
   // the deployments' records carry venue IDs.
+  // INTERIM(v35): until the platform's records carry listing_venue_id, stored MICs
+  // are backfilled to venue IDs as changes, and the readers move.
   string exchange_mic = 5;
 
   string description = 6;
@@ -722,6 +724,7 @@ message DefineInstrumentRequest {
   AssetClass asset_class = 9;
   string currency = 3;
   // Deprecated from contract v18 for `listing_venue_id`.
+  // INTERIM(v35): removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
   string exchange_mic = 4;
   string description = 5;
 
@@ -765,6 +768,7 @@ message AmendInstrumentRequest {
   AssetClass asset_class = 10;
   string currency = 4;
   // Deprecated from contract v18 for `listing_venue_id`.
+  // INTERIM(v35): removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
   string exchange_mic = 5;
   string description = 6;
   int64 valid_from_ns = 7;
@@ -2491,6 +2495,9 @@ message TemplateField {
   // One of the contract's types, as a dictionary entry's type is written.
   string type = 2;
   // A record without it is incomplete, its missing fields listed (W3.7).
+  // Superseded by `requirement` from contract v28; read for a version
+  // published before it.
+  // INTERIM(v35): until every kept template version reads a specified requirement.
   bool required = 3;
   // Contract v28: mint, complete or optional, the intent's three levels.
   // Unspecified on a version published before v28.
