@@ -116,6 +116,81 @@ pub fn currency_code(request: &ResolveIdentifierRequest) -> Option<String> {
         .map(|identifier| identifier.value.trim().to_uppercase())
 }
 
+/// The platform's own ID a resolve names a record the master holds by:
+/// the instrument picker's candidate, pulled by it (W3.33, W3.3). Only an
+/// `INS-` value with no source is one.
+pub fn platform_id(request: &ResolveIdentifierRequest) -> Option<String> {
+    request
+        .identifiers
+        .iter()
+        .find(|identifier| {
+            identifier.scheme == meridian_symbology::GLOBAL_ID
+                && identifier.source.is_empty()
+                && identifier.value.trim().starts_with("INS-")
+        })
+        .map(|identifier| identifier.value.trim().to_string())
+}
+
+/// The resolve without the platform's own ID: what is matched, joined and
+/// sent on. The ID names the record to pull and is never an identifier of
+/// it (the spec's requirement 2).
+pub fn without_platform_id(request: &ResolveIdentifierRequest) -> ResolveIdentifierRequest {
+    let mut request = request.clone();
+    request
+        .identifiers
+        .retain(|identifier| identifier.scheme != meridian_symbology::GLOBAL_ID);
+    request
+}
+
+/// The record the deployment holds under an ID, as it is now, answered as
+/// held with nothing written; `None` where it holds none.
+pub fn held_under(store: &dyn Store, instrument_id: &str) -> Result<Option<Resolution>> {
+    let became = current(store, instrument_id)?;
+    Ok(store
+        .by_id(&became)?
+        .map(|record| unchanged(answered(&record, false))))
+}
+
+/// A resolve answered not found, nothing written.
+pub fn not_found() -> Resolution {
+    unchanged(missed(MissReason::NotFound))
+}
+
+/// A resolve whose record the platform's master answered before anything
+/// was matched or minted -- a currency by its code (W3.1, contract v20), a
+/// picker's candidate by the platform's ID (W3.33): a record the store
+/// matches by the set stands; otherwise the master's record is kept under
+/// its own ID (W3.5), the set joined to it. A set naming nothing matches
+/// nothing.
+pub fn resolve_pulled(
+    store: &dyn Store,
+    request: &ResolveIdentifierRequest,
+    instance_id: &str,
+    now_ns: i64,
+    master: &meridian_domain::v1::InstrumentRecord,
+) -> Result<Resolution> {
+    let named = request
+        .identifiers
+        .iter()
+        .any(|identifier| !identifier.scheme.is_empty() && !identifier.value.is_empty());
+    let matched = if named {
+        resolve_matched(store, request, instance_id, now_ns)?
+    } else {
+        Matched::Unmatched(Vec::new())
+    };
+    match matched {
+        Matched::Answered(answered) => Ok(*answered),
+        Matched::Unmatched(asked) => resolve_unmatched(
+            store,
+            request,
+            asked,
+            instance_id,
+            now_ns,
+            PlatformSaid::Record(Box::new(master.clone())),
+        ),
+    }
+}
+
 /// What the platform said of a set nothing matched (contract v24, W3.4).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlatformSaid {
