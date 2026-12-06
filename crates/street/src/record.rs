@@ -2118,4 +2118,36 @@ mod tests {
         let refused = record_holding(&store, &other, &at(NOW)).unwrap_err();
         assert!(refused.to_string().contains("source_code"), "{refused}");
     }
+
+    /// C7 (contract 31): a statement as a plugin before v7 sent it, its
+    /// figures flat (buying_power 6, margin_requirement 7,
+    /// maintenance_excess 8) beside a set, encoded at contract 30. Read with
+    /// 31's descriptors the three are reserved and dropped on decode; the
+    /// set, which is what the street stores, reads the same.
+    #[test]
+    fn a_pre_31_statements_flat_three_are_dropped_on_decode_and_its_set_reads_the_same() {
+        use prost::Message;
+        const USD: [u8; 5] = [0x12, 0x03, b'U', b'S', b'D'];
+        let source = [0x0a, 0x04, b's', b'n', b'a', b'p'];
+        let set = [0x62, 0x07, 0x12, 0x05, 0x12, 0x03, b'U', b'S', b'D'];
+        let mut pre_31 = source.to_vec();
+        for tag in [0x32u8, 0x3a, 0x42] {
+            pre_31.extend([tag, 0x05]);
+            pre_31.extend(USD);
+        }
+        pre_31.extend(set);
+        let read = RecordHoldingsStatementRequest::decode(&pre_31[..]).unwrap();
+        let mut as_31 = source.to_vec();
+        as_31.extend(set);
+        assert_eq!(
+            read.encode_to_vec(),
+            as_31,
+            "the flat three are dropped; the source and the set are not"
+        );
+        let [figures] = read.figures.as_slice() else {
+            panic!("one set: {:?}", read.figures)
+        };
+        assert_eq!(figures.segment, "");
+        assert_eq!(figures.buying_power.as_ref().unwrap().currency_code, "USD");
+    }
 }

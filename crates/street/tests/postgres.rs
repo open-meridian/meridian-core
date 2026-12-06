@@ -2505,3 +2505,32 @@ fn a_captured_table_gone_since_the_reload_is_found() {
         .check_follows(&mut client, &reloaded)
         .expect("missing at both: passed over");
 }
+
+#[test]
+fn a_pre_31_statements_flat_figures_read_back_from_its_stored_set() {
+    // C7 (contract 31): RecordHoldingsStatementRequest's flat three
+    // (buying_power 6, margin_requirement 7, maintenance_excess 8) are
+    // reserved. A statement a plugin before v7 sent flat was stored as the
+    // set with no segment, in statement_figures' own columns, which stay.
+    // Its row is written here as that writer left it, and read back.
+    let store = store();
+    let open = store.open(statement("ACC-C7"), &at(NOW)).unwrap().0;
+    let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    client
+        .execute(
+            "INSERT INTO statement_figures
+                    (statement_id, segment, ordinal, buying_power, buying_power_currency,
+                     margin_requirement, margin_requirement_currency)
+             VALUES ($1, '', 0, 25000.00, 'USD', 1000.50, 'USD')",
+            &[&open.statement_id],
+        )
+        .unwrap();
+    let read = store.statement(&open.statement_id).unwrap().unwrap();
+    let [figures] = read.figures.as_slice() else {
+        panic!("one set: {:?}", read.figures)
+    };
+    assert_eq!(figures.segment, "", "the set with no segment");
+    assert_eq!(figures.buying_power, Some(usd("25000.00")));
+    assert_eq!(figures.margin_requirement, Some(usd("1000.50")));
+    assert_eq!(figures.maintenance_excess, None, "not reported, not zero");
+}

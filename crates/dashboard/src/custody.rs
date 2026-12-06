@@ -381,6 +381,37 @@ mod tests {
         assert_eq!(kind_words(&held), "not known (Individual)");
     }
 
+    /// C7 (contract 31): an account report as a plugin before v11 sent it,
+    /// its venue's own type in venue_account_type (3) and no kind, encoded
+    /// at contract 30. Nothing stores the report: the page reads the latest
+    /// one heard. Read with 31's descriptors the type is reserved and
+    /// dropped, so the page shows no kind for it.
+    #[test]
+    fn a_pre_31_accounts_venue_type_is_dropped_on_decode_and_not_shown() {
+        use meridian_domain::v1::ExternalAccountsEvent;
+        use prost::Message;
+        let mut account = vec![0x0a, 0x06];
+        account.extend(b"SNAP-1");
+        account.extend([0x1a, 0x0a]);
+        account.extend(b"Individual");
+        let mut pre_31 = vec![0x0a, account.len() as u8];
+        pre_31.extend(&account);
+        let event = ExternalAccountsEvent::decode(&pre_31[..]).unwrap();
+        let [held] = event.accounts.as_slice() else {
+            panic!("one account: {:?}", event.accounts)
+        };
+        assert_eq!(held.external_account_id, "SNAP-1");
+        assert_eq!(
+            held.encode_to_vec(),
+            [&[0x0a, 0x06][..], b"SNAP-1"].concat()
+        );
+        assert_eq!(
+            kind_words(held),
+            "",
+            "no kind, and the venue's type is not read"
+        );
+    }
+
     fn link(instance: &str, external: &str, account: &str) -> ExternalAccountLink {
         ExternalAccountLink {
             plugin_instance_id: instance.into(),
