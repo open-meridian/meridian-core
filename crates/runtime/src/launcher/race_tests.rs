@@ -171,11 +171,11 @@ fn a_remove_whose_caller_has_stopped_waiting_removes_nothing() {
     let api = Namespace::default();
     api.make().unwrap();
     let launching = tokio::sync::Mutex::new(());
-    let refused = within_deadline(passed(), || {
+    let Err(refused) = within_deadline(passed(), || {
         runtime.block_on(remove_in_turn(&api, &launching, None, INSTANCE))
-    })
-    .err()
-    .expect("its caller has stopped waiting");
+    }) else {
+        panic!("its caller has stopped waiting, and it removed");
+    };
     assert!(refused.contains("stopped waiting"), "{refused}");
     assert_eq!(api.deployments.lock().unwrap().len(), 1);
 

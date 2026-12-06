@@ -333,7 +333,6 @@ async fn a_restart_whose_answer_is_lost_after_its_workload_is_made_is_launched_a
             instance_id: INSTANCE.into(),
             most_bytes: 53_687_091_200,
             note: "keep its raw records".into(),
-            ..Default::default()
         },
     )
     .await
