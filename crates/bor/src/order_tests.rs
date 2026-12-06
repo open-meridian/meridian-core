@@ -3055,8 +3055,8 @@ fn fx_market(quote: &str) -> ProposeOrderRequest {
         side: Side::Buy as i32,
         quantity: d("10000"),
         order_type: OrderType::Market as i32,
-        dealt_currency: EUR.into(),
-        quote_currency: quote.into(),
+        dealt_currency_instrument_id: EUR.into(),
+        quote_currency_instrument_id: quote.into(),
         time_in_force: TimeInForce::Day as i32,
         ..Default::default()
     }
@@ -3067,7 +3067,7 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
     let w = wired();
     // A market order names its pair through its instrument and the field.
     let order = propose(&w, &fx_market(CHF)).await.unwrap();
-    assert_eq!(order.quote_currency, CHF);
+    assert_eq!(order.quote_currency_instrument_id, CHF);
     assert_eq!(order.instrument_id, EUR);
     // Its own instrument as the quote currency: a pair is two currencies.
     let refused = propose(&w, &fx_market(EUR)).await.unwrap_err();
@@ -3075,7 +3075,7 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
         status_of(&refused),
         Some((
             meridian_bus::RefusalStatus::InvalidArgument,
-            vec!["quote_currency".to_string()]
+            vec!["quote_currency_instrument_id".to_string()]
         ))
     );
     // A limit, or a stop, priced in another currency.
@@ -3101,9 +3101,9 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
     let mut by_code = fx_market(CHF);
     by_code.order_type = OrderType::Limit as i32;
     by_code.limit_price = usd("0.93");
-    assert_eq!(propose(&w, &by_code).await.unwrap().quote_currency, CHF);
+    assert_eq!(propose(&w, &by_code).await.unwrap().quote_currency_instrument_id, CHF);
     limit.limit_price = priced_in(other);
-    assert_eq!(propose(&w, &limit).await.unwrap().quote_currency, other);
+    assert_eq!(propose(&w, &limit).await.unwrap().quote_currency_instrument_id, other);
     // No quote currency: checked as before.
     assert!(propose(&w, &buy("10")).await.is_ok());
 }

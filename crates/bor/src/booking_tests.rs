@@ -1180,8 +1180,8 @@ async fn fx_released(
         side: side as i32,
         quantity: d(quantity),
         order_type: OrderType::Market as i32,
-        dealt_currency: EUR.into(),
-        quote_currency: CHF.into(),
+        dealt_currency_instrument_id: EUR.into(),
+        quote_currency_instrument_id: CHF.into(),
         time_in_force: TimeInForce::Day as i32,
         value_date: value_date.into(),
         ..Default::default()
@@ -1306,7 +1306,7 @@ async fn opposite_fx_orders_net_to_one_order_and_the_offset_is_crossed_internall
     assert_eq!(read(&net.quantity), "4000");
     assert_eq!(net.side, Side::Buy as i32);
     assert_eq!(net.instrument_id, EUR);
-    assert_eq!(net.quote_currency, CHF);
+    assert_eq!(net.quote_currency_instrument_id, CHF);
     assert_eq!(net.value_date, "2026-10-15");
     // Each member linked to it, by a child entry in its own account.
     for member in [&buyer, &seller] {

@@ -236,7 +236,7 @@ pub fn member_views(store: &dyn Store, members: &[String]) -> BTreeMap<String, M
                 idle,
                 instructed,
                 in_block,
-                quote_currency: held.order.quote_currency.clone(),
+                quote_currency: held.order.quote_currency_instrument_id.clone(),
                 value_key,
             },
         );

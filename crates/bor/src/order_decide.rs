@@ -883,8 +883,8 @@ pub fn propose_order(
         order_type: request.order_type,
         limit_price: request.limit_price.clone(),
         stop_price: request.stop_price.clone(),
-        dealt_currency: request.dealt_currency.clone(),
-        quote_currency: request.quote_currency.clone(),
+        dealt_currency_instrument_id: request.dealt_currency_instrument_id.clone(),
+        quote_currency_instrument_id: request.quote_currency_instrument_id.clone(),
         legs: request.legs.clone(),
         allocation_instruction: request.allocation_instruction.clone(),
         time_in_force: request.time_in_force,
@@ -1060,7 +1060,7 @@ fn propose_block(
         order_type: request.order_type,
         limit_price: request.limit_price.clone(),
         stop_price: request.stop_price.clone(),
-        quote_currency: request.quote_currency.clone(),
+        quote_currency_instrument_id: request.quote_currency_instrument_id.clone(),
         time_in_force: request.time_in_force,
         expire_date: request.expire_date.clone(),
         expire_time_ns: request.expire_time_ns,
@@ -1124,9 +1124,9 @@ fn propose_net(
             format!("a net is of its members' pair, whose base is {instrument_id}"),
         ));
     }
-    if !request.quote_currency.is_empty() && request.quote_currency != quote_currency {
+    if !request.quote_currency_instrument_id.is_empty() && request.quote_currency_instrument_id != quote_currency {
         return Err(malformed(
-            &["quote_currency"],
+            &["quote_currency_instrument_id"],
             format!("a net is of its members' pair, quoted in {quote_currency}"),
         ));
     }
@@ -1177,7 +1177,7 @@ fn propose_net(
         order_type: request.order_type,
         limit_price: request.limit_price.clone(),
         stop_price: request.stop_price.clone(),
-        quote_currency,
+        quote_currency_instrument_id: quote_currency,
         time_in_force: request.time_in_force,
         expire_date: request.expire_date.clone(),
         expire_time_ns: request.expire_time_ns,
@@ -1243,20 +1243,20 @@ pub fn link_net_member(
 /// An FX order's quote currency (W11.1, contract v23; approved 2026-10-13):
 /// with the order's instrument, the base currency's cash instrument, it names
 /// the pair, and a limit or stop is priced in it. One naming the order's own
-/// instrument is refused INVALID_ARGUMENT naming `quote_currency`; a limit or
+/// instrument is refused INVALID_ARGUMENT naming `quote_currency_instrument_id`; a limit or
 /// stop in another currency INVALID_ARGUMENT naming `limit_price` or
 /// `stop_price`. No new refusal code.
 fn quote_currency_holds(request: &ProposeOrderRequest) -> Result<()> {
-    let quote = request.quote_currency.as_str();
+    let quote = request.quote_currency_instrument_id.as_str();
     if quote.is_empty() {
         return Ok(());
     }
     if quote == request.instrument_id {
         return Err(malformed(
-            &["quote_currency"],
+            &["quote_currency_instrument_id"],
             format!(
-                "quote_currency names {quote}, the order's own instrument: a pair is two \
-                 currencies, the order's instrument the base and quote_currency the other"
+                "quote_currency_instrument_id names {quote}, the order's own instrument: a pair is two \
+                 currencies, the order's instrument the base and quote_currency_instrument_id the other"
             ),
         ));
     }
@@ -1287,7 +1287,7 @@ fn quote_currency_holds(request: &ProposeOrderRequest) -> Result<()> {
 /// An OrderChange carries no stop price, so nothing names
 /// `change.stop_price`.
 fn change_quote_currency_holds(order: &Order, change: &OrderChange) -> Result<()> {
-    let quote = order.quote_currency.as_str();
+    let quote = order.quote_currency_instrument_id.as_str();
     if quote.is_empty() {
         return Ok(());
     }

@@ -2287,7 +2287,7 @@ pub fn order_changed(before: Option<&Order>, after: &Order) -> Vec<String> {
         order_type,
         limit_price,
         stop_price,
-        dealt_currency,
+        dealt_currency_instrument_id: dealt_currency,
         legs,
         allocation_instruction,
         time_in_force,
