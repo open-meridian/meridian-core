@@ -593,13 +593,13 @@ fn moved_position(c: &Arc<Coordinator>, account: &str) {
     );
 }
 
-/// Every `DerivedSeriesUpdated` published, from now.
+/// Every `DerivedSeriesChanged` published, from now.
 struct Published(Arc<Mutex<Vec<DerivedSeriesChangedEvent>>>);
 
 impl Published {
     fn hear(bus: &Arc<Bus>) -> Published {
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let mut subscription = bus.subscribe_every(topics::DERIVED_SERIES_UPDATED);
+        let mut subscription = bus.subscribe_every(topics::DERIVED_SERIES_CHANGED);
         let keeping = Arc::clone(&heard);
         tokio::spawn(async move {
             while let Some(delivery) = subscription.recv().await {

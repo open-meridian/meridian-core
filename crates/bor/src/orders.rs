@@ -2262,7 +2262,7 @@ fn change_words(request: &ChangeRequest) -> String {
 }
 
 /// Each top-level field of an order that differs between `before` and
-/// `after`, by its name in the data dictionary: what OrderUpdated says
+/// `after`, by its name in the data dictionary: what OrderChanged says
 /// changed.
 pub fn order_changed(before: Option<&Order>, after: &Order) -> Vec<String> {
     let empty = Order::default();
@@ -2324,7 +2324,7 @@ pub fn order_changed(before: Option<&Order>, after: &Order) -> Vec<String> {
     changed
 }
 
-/// The same, for a placement (PlacementUpdated's `changed`).
+/// The same, for a placement (PlacementChanged's `changed`).
 pub fn placement_changed(before: Option<&Placement>, after: &Placement) -> Vec<String> {
     let empty = Placement::default();
     let before = before.unwrap_or(&empty);

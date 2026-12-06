@@ -11,7 +11,12 @@
 //!   (`DEBT_SECURITY_TYPE_CORP`; empty for none), a `Decimal` as text, so
 //!   nothing passes through a float, a repeated group as an array. A name
 //!   the schema does not define, or text that is no decimal, is refused
-//!   naming its path.
+//!   naming its path. One exception: `Bond.stripped_from_instrument_id`
+//!   (contract 31's name) is read and written under the key `stripped_from`,
+//!   and its template path is `stripped_from`, because the platform's
+//!   `TPL-bond` v1 and the terms it stores carry that key. It moves to the
+//!   field's name only with the platform (a known gap, decisions log
+//!   2026-12-05).
 //! - **What a record lacks** against its template (574): a `mint` or
 //!   `complete` path the terms leave unfilled, read with the conditions the
 //!   dictionary states -- a first coupon date only where the coupon is not

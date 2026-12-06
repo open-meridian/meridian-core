@@ -41,7 +41,7 @@ pub mod topics {
     /// Contract v30 (W12.4): a sidecar's renewal of its plugin's standing
     /// jobs, and a standing job's recomputed figures.
     pub const RENEW_JOBS: &str = "platform.analytics.command.renew-jobs";
-    pub const DERIVED_SERIES_UPDATED: &str = "platform.analytics.event.derived-series-changed";
+    pub const DERIVED_SERIES_CHANGED: &str = "platform.analytics.event.derived-series-changed";
 
     pub const LIST_POSITIONS: &str = "platform.book.query.list-positions";
     pub const LIST_ACCOUNT_ATTRIBUTES: &str = "platform.book.query.list-account-attributes";

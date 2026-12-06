@@ -802,7 +802,7 @@ class Venue(Plugin):
             # the deployment's (approved 2026-10-13).
             pair = split(one(query, "pair"))
             answered = await self.call("ComputeDate", ops.ComputeDateParams(
-                spot=ops.SpotDateInputs(pair=pair, trade_date=one(query, "trade"))))
+                spot=ops.SpotDateInputs(pair_instrument_ids=pair, trade_date=one(query, "trade"))))
             rule = answered.basis.rule
             return {"date": answered.date, "outcome": ops.DateOutcome.Name(answered.outcome),
                     "rule": f"{rule.subject} v{rule.version}" if rule.subject else ""}
@@ -1052,10 +1052,10 @@ class Holding(portfolio.Role):
 class Managing(oms.Role):
     seed = False
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
-    async def on_booking_updated(self, heard):
+    async def on_booking_changed(self, heard):
         pass
 
     async def on_alert_changed(self, heard):
@@ -1070,13 +1070,13 @@ class Executing(ems.Role):
     def __init__(self, desk):
         self.desk = desk
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
     async def on_execution_recorded(self, heard):
         pass
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         pass
 
     async def on_trading_instruction_changed(self, heard):
@@ -1086,10 +1086,10 @@ class Executing(ems.Role):
 class Checking(compliance.Role):
     seed = False
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         pass
 
     async def on_execution_recorded(self, heard):
@@ -1108,7 +1108,7 @@ class Connecting(connectivity.Role):
     def __init__(self, venue):
         self.venue = venue
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         await self.venue.on_placement(heard)
 
     async def on_trading_instruction_changed(self, heard):

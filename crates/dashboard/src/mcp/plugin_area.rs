@@ -341,7 +341,7 @@ fn query_lake_schema() -> Value {
                 "type": "object",
                 "properties": {
                     "default": {"type": "boolean"},
-                    "named_datasets": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                    "named_datasets": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "the datasets to answer from, each by its name, instance:key (kalshi-1:outcomes); up to 16"},
                     "side_by_side": {"type": "boolean"},
                     // Contract v28 (W10.6; rulings 421 and 619): invalid
                     // rows too, on a query naming its datasets.

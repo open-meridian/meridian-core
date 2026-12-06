@@ -392,7 +392,7 @@ async fn the_same_id_again_is_the_first_and_another_selector_under_it_is_refused
         (
             "a row its roles do not hear",
             plugin::SubscribeRequest {
-                row: "CustodialPositionUpdated".into(),
+                row: "CustodialPositionChanged".into(),
                 ..chain("view-2")
             },
             Code::PermissionDenied,
@@ -645,7 +645,7 @@ fn analytics(bus: &Bus) -> Analytics {
 fn figures_of(id: &str, jobs: &[&str]) -> plugin::SubscribeRequest {
     plugin::SubscribeRequest {
         subscription_id: id.into(),
-        row: super::DERIVED_SERIES_UPDATED.into(),
+        row: super::DERIVED_SERIES_CHANGED.into(),
         job_ids: jobs.iter().map(|j| j.to_string()).collect(),
         ..Default::default()
     }
@@ -713,7 +713,7 @@ async fn a_standing_jobs_figures_reach_the_subscription_naming_it_and_it_is_rene
         delivery.meta.as_ref().unwrap().subscription_ids,
         vec!["surface"]
     );
-    let Some(plugin::delivery::Item::DerivedSeriesUpdated(heard)) = delivery.item else {
+    let Some(plugin::delivery::Item::DerivedSeriesChanged(heard)) = delivery.item else {
         panic!("{delivery:?}");
     };
     assert_eq!((heard.job_id.as_str(), heard.sequence), ("JOB-1", 7));
@@ -776,7 +776,7 @@ async fn a_job_the_component_no_longer_holds_is_told_as_a_loss_of_its_row() {
     let Some(plugin::delivery::Item::Lost(lost)) = delivery.item else {
         panic!("{delivery:?}");
     };
-    assert_eq!(lost.rows, vec![super::DERIVED_SERIES_UPDATED.to_string()]);
+    assert_eq!(lost.rows, vec![super::DERIVED_SERIES_CHANGED.to_string()]);
     // As each renewal of the lease would say it.
     assert_eq!(
         super::renew_jobs(&w.bus, vec![job.clone()]).await.unwrap(),

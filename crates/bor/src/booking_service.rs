@@ -2,7 +2,7 @@
 //! W11.37, contract v24).
 //!
 //! Nine commands and facts in, three reads, two events out beside W11's
-//! OrderUpdated and W9's PositionChanged; and two acts of the book's own: the
+//! OrderChanged and W9's PositionChanged; and two acts of the book's own: the
 //! child entries a booking owes the other accounts it allocates to, made
 //! after the booking commits and swept for on start and every quarter hour,
 //! each idempotent by its key (decisions/024: no act writes two partitions);

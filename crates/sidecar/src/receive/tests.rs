@@ -112,7 +112,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     let (sidecar, bus) = registered(&["operations"], &["ACC-1"]).await;
     let mut stream = sidecar
         .receive(Request::new(plugin::ReceiveRequest {
-            rows: vec!["CustodialPositionUpdated".into()],
+            rows: vec!["CustodialPositionChanged".into()],
             subjects: Vec::new(),
         }))
         .await
@@ -139,7 +139,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
 
     let delivery = next(&mut stream).await;
     let meta = delivery.meta.unwrap();
-    assert_eq!(meta.row, "CustodialPositionUpdated");
+    assert_eq!(meta.row, "CustodialPositionChanged");
     assert_eq!(meta.correlation_id, "corr-1");
     assert_eq!(meta.causation_id, "msg-cmd");
     assert!(!meta.message_id.is_empty() && meta.published_at_ns > 0);
@@ -148,7 +148,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     assert_eq!(meta.cause.unwrap().instance_id, "custody-1");
     assert!(!meta.own);
     match delivery.item {
-        Some(plugin::delivery::Item::CustodialPositionUpdated(event)) => {
+        Some(plugin::delivery::Item::CustodialPositionChanged(event)) => {
             assert_eq!(event.position.unwrap().account_id, "ACC-1")
         }
         other => panic!("not the position: {other:?}"),
@@ -269,7 +269,7 @@ fn lost(item: Option<plugin::Delivery>) -> plugin::Lost {
 fn a_full_queue_drops_and_says_so_in_order_where_it_dropped() {
     let waiting = Waiting::default();
     for n in 0..(QUEUE as u64 + 3) {
-        waiting.push(delivery(n), "CustodialPositionUpdated");
+        waiting.push(delivery(n), "CustodialPositionChanged");
     }
     for n in 0..QUEUE as u64 {
         assert_eq!(
@@ -280,11 +280,11 @@ fn a_full_queue_drops_and_says_so_in_order_where_it_dropped() {
     // At the end of the stream: told at once, with no later delivery.
     let said = lost(waiting.pop());
     assert_eq!(said.dropped, 3);
-    assert_eq!(said.rows, ["CustodialPositionUpdated"]);
+    assert_eq!(said.rows, ["CustodialPositionChanged"]);
     assert!(waiting.pop().is_none(), "said once");
 
     // With room again, the next is queued after what was lost before it.
-    waiting.push(delivery(9), "CustodialPositionUpdated");
+    waiting.push(delivery(9), "CustodialPositionChanged");
     assert_eq!(waiting.pop().unwrap().meta.unwrap().message_id, "msg-9");
 }
 
