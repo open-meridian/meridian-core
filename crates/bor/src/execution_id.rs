@@ -312,6 +312,83 @@ mod tests {
         }
     }
 
+    /// A family of the bundle's golden vectors, as core vendors them
+    /// (deploy/contract/vectors/, the schema pin's): its cases.
+    fn vendored(json: &str) -> Vec<serde_json::Value> {
+        let family: serde_json::Value = serde_json::from_str(json).unwrap();
+        family["cases"].as_array().unwrap().clone()
+    }
+
+    /// Every case of the bundle's `execution-id` vectors (M3 §12.2 row 42;
+    /// M8 §9 item 3), under its input keys; `expected: null` derives
+    /// nothing. A sequence the venue states as a number with no text form
+    /// is written in base 10, as the case says.
+    #[test]
+    fn every_vendored_execution_id_vector_derives_as_the_bundle_says() {
+        let mut wrong = Vec::new();
+        let cases = vendored(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/execution-id.json"
+        )));
+        for case in &cases {
+            let input = &case["input"];
+            let text = |key: &str| input[key].as_str().unwrap().to_string();
+            let sequence = match &input["sequence"] {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            };
+            let place = match (&sequence, input["index"].as_u64()) {
+                (Some(sequence), None) => Place::Sequence(sequence),
+                (None, Some(index)) => Place::Index(index),
+                _ => panic!("{}: a sequence or an index", case["name"]),
+            };
+            let (order_id, price, quantity) =
+                (text("venue_order_id"), text("price"), text("quantity"));
+            let fill = Fill {
+                order_id: &order_id,
+                place,
+                trade_time_ns: text("trade_time_ns").parse().unwrap(),
+                price: &price,
+                quantity: &quantity,
+            };
+            let got = derived(&fill).ok();
+            let expected = case["expected"].as_str().map(str::to_string);
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected:?}, derived {got:?}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 33, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Every case of the bundle's `fill-key` vectors (M8 §9 items 3 and 6).
+    #[test]
+    fn every_vendored_fill_key_vector_is_the_key_the_bundle_says() {
+        let mut wrong = Vec::new();
+        let cases = vendored(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/fill-key.json"
+        )));
+        for case in &cases {
+            let input = &case["input"];
+            let id = input["venue_execution_id"].as_str().unwrap();
+            let got = fact_key(id);
+            let expected = case["expected"].as_str().unwrap();
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected:?}, keyed {got:?}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 6, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn the_facts_key_is_fill_followed_by_the_execution_id() {
         assert_eq!(
