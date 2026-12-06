@@ -364,6 +364,17 @@
         "venue_order_id": "O-1001"
       },
       "name": "an empty sequence derives nothing"
+    },
+    {
+      "expected": null,
+      "input": {
+        "price": "101.25",
+        "quantity": "٣٠٠",
+        "sequence": "7",
+        "trade_time_ns": "1764662400123000000",
+        "venue_order_id": "O-1001"
+      },
+      "name": "a quantity in non-ASCII digits derives nothing: ٣٠٠ is not 300"
     }
   ]
 }

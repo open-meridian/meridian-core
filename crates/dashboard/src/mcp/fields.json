@@ -20902,7 +20902,7 @@
       "type": "text",
       "empty": "empty except on a leg's execution whose package execution the book held when the leg was recorded",
       "intent": "links a leg's execution to its package's, by the book's own identifier",
-      "meaning": "on a leg's execution: the execution_id of the package's execution first recorded under the leg's sender and package_venue_execution_id, looked up in the leg's own account when the leg is recorded; empty where the book held no such execution then, and never filled in later: package_venue_execution_id always names the package's fill",
+      "meaning": "on a leg's execution: the execution_id of the package's execution first recorded under the leg's sender and package_venue_execution_id, looked up in the leg's own account when the leg is recorded; empty where the book held no such execution then, and never filled in later: package_venue_execution_id always names the package's fill; recorded before contract 31: the package fill's venue execution ID as reported",
       "not_meaning": "the venue's identifier for the package fill, which is package_venue_execution_id; or a correction's supersedes",
       "filled": "decided",
       "filled_by": "bor",

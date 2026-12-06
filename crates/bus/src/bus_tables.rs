@@ -1606,8 +1606,8 @@ pub static REQUESTS: [Request; 236] = [
         name: "ResolveBreak",
         topic: "platform.book.command.resolve-break",
         queue_group: Some("bor"),
-        routing_key: "none",
-        owner_form: "any",
+        routing_key: "one-item:account_id",
+        owner_form: "g<n>",
         sender: &["instance"],
     },
     Request {

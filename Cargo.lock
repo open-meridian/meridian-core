@@ -2037,7 +2037,7 @@ dependencies = [
 [[package]]
 name = "meridian-pb"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=26ea989923857ec9dc520ca00c3ffda47aa1d2a6#26ea989923857ec9dc520ca00c3ffda47aa1d2a6"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=a1cc5b27fb4a94d62ad91f714dfbc537eb65791d#a1cc5b27fb4a94d62ad91f714dfbc537eb65791d"
 dependencies = [
  "prost",
  "tonic",
