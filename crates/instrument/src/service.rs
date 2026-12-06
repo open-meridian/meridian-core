@@ -57,6 +57,25 @@ fn analytics_instance() -> &'static str {
         .unwrap_or(ANALYTICS)
 }
 
+/// The dashboard's own name on the bus, as the chart's default and the
+/// compose files name it (contract v28's amendment, W3.1, ruling 781): the
+/// one instance whose resolve for a person is the instrument picker's.
+pub const DASHBOARD: &str = "dashboard-1";
+static DASHBOARD_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name the dashboard's instance, as the chart tells the store. Set once,
+/// at start; [`DASHBOARD`] otherwise.
+pub fn picks_for_dashboard(instance: &str) {
+    let _ = DASHBOARD_INSTANCE.set(instance.to_string());
+}
+
+fn dashboard_instance() -> &'static str {
+    DASHBOARD_INSTANCE
+        .get()
+        .map(String::as_str)
+        .unwrap_or(DASHBOARD)
+}
+
 /// W3.1. A connector asking what a set of identifiers meant.
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
 
@@ -227,17 +246,70 @@ pub fn serve_all_within(
             // resolve, the instrument picker bringing a chosen candidate in --
             // a person's act, never a launched plugin's -- its stated values
             // and its record's sources naming the picker and the person.
-            let person = envelope
+            // Only the dashboard's own instance acting for a person is the
+            // picker: a plugin's request stamped with one, whatever the
+            // launch records say or fail to say, and the dashboard's for a
+            // service account, resolve as their instance does.
+            let (person, for_a_person) = envelope
                 .meta
                 .as_ref()
-                .map(|meta| meta.acting_for_subject.clone())
+                .map(|meta| {
+                    (
+                        meta.acting_for_subject.clone(),
+                        meta.acting_for_kind == meridian_pb::v1::SubjectKind::Person as i32,
+                    )
+                })
                 .unwrap_or_default();
-            let instance =
-                if !person.is_empty() && asking.launched_roles(&instance, now_ns).is_none() {
-                    picker_for(&person)
-                } else {
-                    instance
-                };
+            let picking = !person.is_empty()
+                && for_a_person
+                && instance == dashboard_instance()
+                && asking.launched_roles(&instance, now_ns).is_none();
+            let instance = if picking {
+                picker_for(&person)
+            } else {
+                instance
+            };
+            // W3.33: a candidate the master holds, named by the platform's
+            // own ID, is pulled by it (W3.3) and kept as the master's record
+            // is (W3.5) -- never a matching request (W3.4), the ID never an
+            // identifier of the record. Held already, it is answered as
+            // held. The master not reached, the pick is refused and nothing
+            // written (W3.3: "or that it could not be reached"). Only where
+            // it was reached and holds no such ID are the candidate's other
+            // identifiers matched (W3.4), within what is left of the bounded
+            // ask; with none, not found. Nothing is minted here either way:
+            // no provisional record stands for an ID only the platform
+            // holds.
+            let by_id = picking
+                .then(|| crate::resolve::platform_id(&request))
+                .flatten();
+            let request = if by_id.is_some() {
+                crate::resolve::without_platform_id(&request)
+            } else {
+                request
+            };
+            let mut pulled_by_id = None;
+            if let Some(id) = &by_id {
+                if let Some(held) = crate::resolve::held_under(store.as_ref(), id)
+                    .map_err(|failed| failed.to_string())?
+                {
+                    return Ok((
+                        "meridian.v1.ResolveIdentifierReply".to_string(),
+                        held.reply.encode_to_vec(),
+                    ));
+                }
+                match asking.platform_record(id, started) {
+                    Pull::Found(record) => pulled_by_id = Some(*record),
+                    Pull::NotHeld if request.identifiers.is_empty() => {
+                        return Ok((
+                            "meridian.v1.ResolveIdentifierReply".to_string(),
+                            crate::resolve::not_found().reply.encode_to_vec(),
+                        ));
+                    }
+                    Pull::NotHeld => {}
+                    Pull::NotYet => return Err(not_reached()),
+                }
+            }
             // Read-only for an instance none of whose launched roles may mint
             // (contract v20, W3.1): `reporting`, by the launch records, never
             // by anything the plugin sends.
@@ -251,7 +323,9 @@ pub fn serve_all_within(
             // read-only, a job being a read that changes no record.
             if asking.reads_only(&instance, now_ns)
                 || instance == analytics_instance()
-                || (series_key_only(&request) && asking.launched_roles(&instance, now_ns).is_none())
+                || (pulled_by_id.is_none()
+                    && series_key_only(&request)
+                    && asking.launched_roles(&instance, now_ns).is_none())
             {
                 let resolution =
                     crate::resolve::resolve_identifier_read_only(store.as_ref(), &request, now_ns)
@@ -297,32 +371,45 @@ pub fn serve_all_within(
             };
             let matched = {
                 let _held = writing.lock().map_err(|_| "the write lock is poisoned")?;
-                match pulled.as_ref() {
-                    // The master's currency, kept under its own ID (W3.1,
-                    // W3.5; from v24 the `INS-` record is the deployment's).
-                    Some(master) => crate::resolve::Matched::Answered(Box::new(
-                        crate::resolve::resolve_matched(
+                match (pulled_by_id.as_ref(), pulled.as_ref()) {
+                    // The picker's candidate, the master's record kept under
+                    // its own ID (W3.33, W3.5); a provisional record it
+                    // resolved is announced as replaced, heard by every
+                    // role (W3.8), with that record's new version.
+                    (Some(master), _) => {
+                        let (resolution, applied) = crate::resolve::resolve_pulled_by_id(
                             store.as_ref(),
                             &request,
                             &instance,
                             now_ns,
+                            master,
                         )
-                        .and_then(|matched| match matched {
-                            crate::resolve::Matched::Unmatched(asked) => {
-                                crate::resolve::resolve_unmatched(
-                                    store.as_ref(),
-                                    &request,
-                                    asked,
-                                    &instance,
-                                    now_ns,
-                                    crate::resolve::PlatformSaid::Record(Box::new(master.clone())),
-                                )
-                            }
-                            crate::resolve::Matched::Answered(answered) => Ok(*answered),
-                        })
+                        .map_err(|failed| failed.to_string())?;
+                        for applied in applied {
+                            publish_applied(
+                                &announcing,
+                                &crate::one_id::Applied {
+                                    replaced: applied.replaced,
+                                    changed: applied.changed.into_iter().skip(1).collect(),
+                                },
+                                now_ns,
+                            );
+                        }
+                        crate::resolve::Matched::Answered(Box::new(resolution))
+                    }
+                    // The master's currency, kept under its own ID (W3.1,
+                    // W3.5; from v24 the `INS-` record is the deployment's).
+                    (None, Some(master)) => crate::resolve::Matched::Answered(Box::new(
+                        crate::resolve::resolve_pulled(
+                            store.as_ref(),
+                            &request,
+                            &instance,
+                            now_ns,
+                            master,
+                        )
                         .map_err(|failed| failed.to_string())?,
                     )),
-                    None => {
+                    (None, None) => {
                         crate::resolve::resolve_matched(store.as_ref(), &request, &instance, now_ns)
                             .map_err(|failed| failed.to_string())?
                     }
@@ -359,6 +446,20 @@ pub fn serve_all_within(
                             asking.match_or_mint(asking_for, late, started)
                         }
                     };
+                    // A candidate named by the platform's ID is kept only as
+                    // the platform's record: where the matching request
+                    // brought none, nothing is minted -- refused where the
+                    // platform was not reached, not found otherwise; a
+                    // record that answers late is kept for the next pick.
+                    if by_id.is_some() && !matches!(said, crate::resolve::PlatformSaid::Record(_)) {
+                        if said == crate::resolve::PlatformSaid::Unreachable {
+                            return Err(not_reached());
+                        }
+                        return Ok((
+                            "meridian.v1.ResolveIdentifierReply".to_string(),
+                            crate::resolve::not_found().reply.encode_to_vec(),
+                        ));
+                    }
                     let _held = writing.lock().map_err(|_| "the write lock is poisoned")?;
                     let now_ns = clock.now_ns();
                     crate::resolve::resolve_unmatched(
@@ -1278,6 +1379,85 @@ impl Asking {
             Ok(None) | Err(_) => Pull::NotYet,
         }
     }
+}
+
+impl Asking {
+    /// W3.33: the master's record for its own ID, by W3.3's pull through
+    /// the conductor, waiting no longer than what is left of the bounded ask
+    /// begun at `started`: its record; not held, where it was reached and
+    /// holds none under that ID or answered another record; not yet, where
+    /// it was not reached in time or there is nowhere to ask from. Nothing
+    /// is kept from a late answer -- the person picks again.
+    pub fn platform_record(&self, instrument_id: &str, started: std::time::Instant) -> Pull {
+        let within = self.wait.saturating_sub(started.elapsed());
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Pull::NotYet;
+        };
+        let request = meridian_domain::v1::AskPlatformForInstrumentRequest {
+            identifiers: vec![meridian_domain::v1::Identifier {
+                scheme: meridian_symbology::GLOBAL_ID.into(),
+                value: instrument_id.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (done, heard) = std::sync::mpsc::channel::<Pull>();
+        let bus = Arc::clone(&self.bus);
+        let id = instrument_id.to_string();
+        handle.spawn(async move {
+            let asked = bus
+                .call(
+                    ASK_PLATFORM_FOR_INSTRUMENT,
+                    "meridian.v1.AskPlatformForInstrumentRequest",
+                    request.encode_to_vec(),
+                    None,
+                    Some(CURRENCY_PULL_WITHIN),
+                )
+                .await
+                .map_err(|failed| failed.to_string())
+                .and_then(|(_, bytes)| {
+                    meridian_domain::v1::AskPlatformForInstrumentReply::decode(&bytes[..])
+                        .map_err(|failed| failed.to_string())
+                });
+            let said = match asked {
+                Ok(reply) if reply.reachable => match reply.instrument {
+                    Some(record) if reply.found && record.instrument_id == id => {
+                        Pull::Found(Box::new(record))
+                    }
+                    _ => {
+                        tracing::info!(
+                            detail = reply.detail,
+                            "the master answered no record for its ID; nothing kept"
+                        );
+                        Pull::NotHeld
+                    }
+                },
+                Ok(reply) => {
+                    tracing::info!(
+                        detail = reply.detail,
+                        "the master was not reached for a record by its ID; nothing kept"
+                    );
+                    Pull::NotYet
+                }
+                Err(failed) => {
+                    tracing::info!(%failed, "the master could not be asked for a record by its ID; nothing kept");
+                    Pull::NotYet
+                }
+            };
+            let _ = done.send(said);
+        });
+        heard.recv_timeout(within).unwrap_or(Pull::NotYet)
+    }
+}
+
+/// W3.3's third answer, to a person's pick by the platform's ID: a refusal
+/// the picker may send again, nothing written.
+fn not_reached() -> String {
+    meridian_bus::refusal_with_status(
+        meridian_bus::RefusalStatus::Unavailable,
+        &[],
+        "the platform could not be reached; pick it again",
+    )
 }
 
 /// What to do with an answer that came after the resolve stopped waiting.
@@ -3064,6 +3244,616 @@ mod tests {
             "the picker and the person named: {said}"
         );
         assert!(!said.contains("dashboard-1"), "{said}");
+    }
+
+    /// W3.33 (ruling 757): the picker's candidate the master holds, pulled
+    /// by its `INS-` ID (W3.3) and kept as the deployment's record -- never
+    /// a matching request, never a provisional record, and the platform's
+    /// ID never written as an identifier (requirement 2).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_candidate_the_master_holds_is_pulled_by_its_id_and_kept() {
+        let (store_bus, dashboard_bus) = two("dashboard-1");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        launched(&store_bus, &[]);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        store_bus.serve(ASK_PLATFORM_FOR_INSTRUMENT, move |envelope| {
+            let request =
+                meridian_domain::v1::AskPlatformForInstrumentRequest::decode(&envelope.payload[..])
+                    .unwrap();
+            seen.lock().unwrap().push(request.clone());
+            let found = request.match_or_mint.is_none()
+                && request.identifiers.len() == 1
+                && request.identifiers[0].scheme == meridian_symbology::GLOBAL_ID
+                && request.identifiers[0].value == "INS-BTC";
+            Ok((
+                "meridian.v1.AskPlatformForInstrumentReply".to_string(),
+                meridian_domain::v1::AskPlatformForInstrumentReply {
+                    reachable: true,
+                    found,
+                    instrument: found.then(|| PbInstrument {
+                        instrument_id: "INS-BTC".into(),
+                        asset_class: AssetClass::CryptoAsset as i32,
+                        description: "Bitcoin".into(),
+                        identifiers: vec![PbIdentifier {
+                            scheme: "caip19".into(),
+                            value: "bip122:000000000019d6689c085ae165831e93/slip44:0".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+        });
+        serve_queries(
+            &store_bus,
+            store.clone(),
+            Arc::new(meridian_clock::ManualClock::at(NOW)),
+        );
+        let by_id = |id: &str| ResolveIdentifierRequest {
+            identifiers: vec![PbIdentifier {
+                scheme: meridian_symbology::GLOBAL_ID.into(),
+                value: id.into(),
+                ..Default::default()
+            }],
+            stated_asset_class: AssetClass::CryptoAsset as i32,
+            stated_description: "Bitcoin".into(),
+            ..Default::default()
+        };
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            by_id("INS-BTC"),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id == "INS-BTC" && !reply.provisional,
+            "{reply:?}"
+        );
+        // The master's record, found and never minted here, as a currency
+        // pulled is (W3.7; review-bring-in-pull F4).
+        assert!(!reply.minted, "{reply:?}");
+        let record = store.by_id("INS-BTC").unwrap().unwrap();
+        assert_eq!(record.asset_class, "ASSET_CLASS_CRYPTO_ASSET");
+        assert_eq!(record.description, "Bitcoin");
+        assert!(record.identifiers.iter().any(|i| i.scheme == "caip19"));
+        assert!(
+            !record
+                .identifiers
+                .iter()
+                .any(|i| i.scheme == meridian_symbology::GLOBAL_ID),
+            "open_meridian is not written (requirement 2): {record:?}"
+        );
+        {
+            let sent = asked.lock().unwrap();
+            assert_eq!(sent.len(), 1, "pulled once: {sent:?}");
+            assert!(sent[0].match_or_mint.is_none(), "a pull, never a match");
+            assert!(sent[0].instrument_id.is_empty());
+        }
+        // Held now: answered from the store, the platform not asked again.
+        let again: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            by_id("INS-BTC"),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(again.found && again.instrument_id == "INS-BTC" && !again.minted);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.by_id("INS-BTC").unwrap().unwrap().version,
+            record.version
+        );
+        // One the master does not answer: not found, and nothing minted --
+        // no provisional record for an ID only the platform can hold.
+        let gone: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            by_id("INS-GONE"),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(!gone.found && gone.instrument_id.is_empty(), "{gone:?}");
+        assert!(store.by_id("INS-GONE").unwrap().is_none());
+        assert!(asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|a| a.match_or_mint.is_none()));
+    }
+
+    const BTC: &str = "bip122:000000000019d6689c085ae165831e93/slip44:0";
+
+    /// The master's stub for the pull tests: each ask kept, answered by
+    /// `said`.
+    fn master(
+        bus: &Bus,
+        said: impl Fn(
+                &meridian_domain::v1::AskPlatformForInstrumentRequest,
+            ) -> meridian_domain::v1::AskPlatformForInstrumentReply
+            + Send
+            + Sync
+            + 'static,
+    ) -> Arc<Mutex<Vec<meridian_domain::v1::AskPlatformForInstrumentRequest>>> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        bus.serve(ASK_PLATFORM_FOR_INSTRUMENT, move |envelope| {
+            let request =
+                meridian_domain::v1::AskPlatformForInstrumentRequest::decode(&envelope.payload[..])
+                    .unwrap();
+            let reply = said(&request);
+            seen.lock().unwrap().push(request);
+            Ok((
+                "meridian.v1.AskPlatformForInstrumentReply".to_string(),
+                reply.encode_to_vec(),
+            ))
+        });
+        asked
+    }
+
+    /// The master's record of a crypto asset, by its CAIP-19 alone.
+    fn crypto(id: &str, caip19: &str) -> PbInstrument {
+        PbInstrument {
+            instrument_id: id.into(),
+            asset_class: AssetClass::CryptoAsset as i32,
+            description: "Bitcoin".into(),
+            identifiers: vec![PbIdentifier {
+                scheme: "caip19".into(),
+                value: caip19.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The master reached and holding `record`.
+    fn holding(record: PbInstrument) -> meridian_domain::v1::AskPlatformForInstrumentReply {
+        meridian_domain::v1::AskPlatformForInstrumentReply {
+            reachable: true,
+            found: true,
+            instrument: Some(record),
+            ..Default::default()
+        }
+    }
+
+    /// The picker's candidate: its other identifiers (scheme, value), the
+    /// platform's ID last, as the dashboard sends it.
+    fn picked(id: &str, others: &[(&str, &str)]) -> ResolveIdentifierRequest {
+        ResolveIdentifierRequest {
+            identifiers: others
+                .iter()
+                .map(|(scheme, value)| PbIdentifier {
+                    scheme: scheme.to_string(),
+                    value: value.to_string(),
+                    ..Default::default()
+                })
+                .chain([PbIdentifier {
+                    scheme: meridian_symbology::GLOBAL_ID.into(),
+                    value: id.into(),
+                    ..Default::default()
+                }])
+                .collect(),
+            stated_asset_class: AssetClass::CryptoAsset as i32,
+            stated_description: "Bitcoin".into(),
+            stated_currency: "USD".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The store behind the dashboard's bus, the catalogue naming no launch.
+    fn picking_store() -> (Arc<Bus>, Arc<dyn Store>) {
+        let (store_bus, dashboard_bus) = two("dashboard-1");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        launched(&store_bus, &[]);
+        serve_queries(
+            &store_bus,
+            store.clone(),
+            Arc::new(meridian_clock::ManualClock::at(NOW)),
+        );
+        (dashboard_bus, store)
+    }
+
+    /// W3.3 ("or that it could not be reached"; review-bring-in-pull F2 and
+    /// F3): the master not reached, a pull by ID is refused as unavailable
+    /// -- never answered as an ID it does not hold -- and nothing is minted,
+    /// whatever else the candidate carries: no provisional record stands
+    /// for an ID the platform holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_master_not_reached_refuses_the_pull_by_id_and_mints_nothing() {
+        let (dashboard_bus, store) = picking_store();
+        let asked = master(&dashboard_bus, |_| {
+            meridian_domain::v1::AskPlatformForInstrumentReply {
+                reachable: false,
+                detail: "the platform is away".into(),
+                ..Default::default()
+            }
+        });
+        for candidate in [
+            picked("INS-BTC", &[]),
+            picked("INS-QQQ", &[("composite_figi", "BBG000BSWKH7")]),
+        ] {
+            let refused = ask::<ResolveIdentifierReply>(
+                &dashboard_bus,
+                RESOLVE_IDENTIFIER,
+                "meridian.v1.ResolveIdentifierRequest",
+                candidate,
+                "subject-ada",
+            )
+            .await;
+            let said = refused.expect_err("refused, not answered as not found");
+            assert!(said.contains("[refusal-status unavailable"), "{said}");
+            assert!(
+                said.contains("the platform could not be reached; pick it again"),
+                "{said}"
+            );
+            assert_eq!(store.count().unwrap(), 0, "nothing minted");
+        }
+        assert!(asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|a| a.match_or_mint.is_none()));
+    }
+
+    /// Review-bring-in-pull F2: only a master that was reached and holds no
+    /// such ID lets the candidate's other identifiers be matched (W3.4), and
+    /// even then no `LCL-` record is minted for a candidate named by an
+    /// `INS-` ID.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_master_holding_no_such_id_matches_the_candidates_figi_and_never_mints_local() {
+        let (dashboard_bus, store) = picking_store();
+        let matching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = matching.clone();
+        let asked = master(&dashboard_bus, move |request| {
+            match &request.match_or_mint {
+                // The pull by ID: reached, and it holds none.
+                None => meridian_domain::v1::AskPlatformForInstrumentReply {
+                    reachable: true,
+                    found: false,
+                    ..Default::default()
+                },
+                Some(_) if answers.load(std::sync::atomic::Ordering::SeqCst) => {
+                    meridian_domain::v1::AskPlatformForInstrumentReply {
+                        reachable: true,
+                        match_or_mint_answer: Some(meridian_domain::v1::EscalateInstrumentReply {
+                            instrument: Some(PbInstrument {
+                                instrument_id: "INS-QQQ2".into(),
+                                description: "Invesco QQQ".into(),
+                                currency: "USD".into(),
+                                identifiers: vec![PbIdentifier {
+                                    scheme: "composite_figi".into(),
+                                    value: "BBG000BSWKH7".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                }
+                Some(_) => meridian_domain::v1::AskPlatformForInstrumentReply {
+                    reachable: false,
+                    ..Default::default()
+                },
+            }
+        });
+        let candidate = || picked("INS-QQQ", &[("composite_figi", "BBG000BSWKH7")]);
+        // The matching request not reached: refused, nothing minted.
+        let refused = ask::<ResolveIdentifierReply>(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            candidate(),
+            "subject-ada",
+        )
+        .await;
+        let said = refused.expect_err("refused: no provisional record for a pick by ID");
+        assert!(said.contains("[refusal-status unavailable"), "{said}");
+        assert_eq!(store.count().unwrap(), 0, "nothing minted");
+        // Reached: the platform's record for the FIGI is kept.
+        matching.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            candidate(),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id == "INS-QQQ2" && !reply.provisional,
+            "{reply:?}"
+        );
+        assert_eq!(store.count().unwrap(), 1);
+        let sent = asked.lock().unwrap();
+        assert!(sent
+            .iter()
+            .filter_map(|a| a.match_or_mint.as_ref())
+            .all(|sent| sent
+                .identifiers
+                .iter()
+                .all(|i| i.scheme != meridian_symbology::GLOBAL_ID)));
+    }
+
+    /// Review-bring-in-pull F1 ("one identifier in common is one security";
+    /// W3.8): a pull by ID whose master record carries an identifier a
+    /// provisional record of the deployment's holds resolves that record to
+    /// the master's, as the platform's answer for it does -- never a second
+    /// record beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_by_id_resolves_the_local_record_holding_the_masters_identifier() {
+        let (dashboard_bus, store) = picking_store();
+        // A crypto plugin's resolve, nothing on it sendable: a local record.
+        let by_caip19 = ResolveIdentifierRequest {
+            identifiers: vec![PbIdentifier {
+                scheme: "caip19".into(),
+                value: BTC.into(),
+                ..Default::default()
+            }],
+            stated_asset_class: AssetClass::CryptoAsset as i32,
+            stated_description: "Bitcoin".into(),
+            ..Default::default()
+        };
+        let local = crate::resolve::resolve_identifier(store.as_ref(), &by_caip19, "crypto-1", NOW)
+            .unwrap()
+            .reply
+            .instrument_id;
+        assert!(local.starts_with("LCL-"), "{local}");
+        master(&dashboard_bus, |_| holding(crypto("INS-BTC", BTC)));
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[]),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id == "INS-BTC" && !reply.provisional && !reply.minted,
+            "{reply:?}"
+        );
+        let found =
+            crate::resolve::resolve_identifier_read_only(store.as_ref(), &by_caip19, NOW).unwrap();
+        assert!(
+            found.reply.found && found.reply.instrument_id == "INS-BTC",
+            "found, not ambiguous: {:?}",
+            found.reply
+        );
+        let mut holders: Vec<String> = store
+            .matching("caip19", BTC, "", NOW)
+            .unwrap()
+            .iter()
+            .map(|record| crate::replace::current(store.as_ref(), &record.instrument_id).unwrap())
+            .collect();
+        holders.sort();
+        holders.dedup();
+        assert_eq!(holders, vec!["INS-BTC".to_string()], "one record holds it");
+        assert_eq!(
+            crate::replace::current(store.as_ref(), &local).unwrap(),
+            "INS-BTC",
+            "the local record is replaced by the master's (W3.8)"
+        );
+        assert!(store.conflicts().unwrap().is_empty());
+    }
+
+    /// Review-bring-in-pull F1: where the master's identifier is on another
+    /// current record, the conflict is listed for a person and nothing is
+    /// kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_by_id_meeting_another_current_record_lists_the_conflict_and_keeps_nothing() {
+        let (dashboard_bus, store) = picking_store();
+        crate::one_id::keep_platform_record(
+            store.as_ref(),
+            &[],
+            &crypto("INS-OTHER", BTC),
+            None,
+            Vec::new(),
+            NOW,
+        )
+        .unwrap();
+        master(&dashboard_bus, |_| holding(crypto("INS-BTC", BTC)));
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[]),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !reply.found
+                && reply.miss_reason == meridian_domain::v1::MissReason::Ambiguous as i32
+                && !reply.minted,
+            "{reply:?}"
+        );
+        assert!(store.by_id("INS-BTC").unwrap().is_none(), "nothing kept");
+        assert_eq!(store.count().unwrap(), 1);
+        let conflicts = store.conflicts().unwrap();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(
+            conflicts[0].instrument_ids,
+            vec!["INS-BTC".to_string(), "INS-OTHER".to_string()]
+        );
+    }
+
+    /// Review-bring-in-pull F5: a record pulled by its ID carries the
+    /// identifiers the master's record does; one the candidate states and
+    /// the master's record does not carry is neither joined nor recorded as
+    /// the platform's words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_by_id_joins_only_the_identifiers_the_masters_record_carries() {
+        let (dashboard_bus, store) = picking_store();
+        master(&dashboard_bus, |_| holding(crypto("INS-A", BTC)));
+        let reply: ResolveIdentifierReply = ask(
+            &dashboard_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-A", &[("figi", "BBG00B0000B0"), ("caip19", BTC)]),
+            "subject-ada",
+        )
+        .await
+        .unwrap();
+        assert!(reply.found && reply.instrument_id == "INS-A", "{reply:?}");
+        let record = store.by_id("INS-A").unwrap().unwrap();
+        let schemes: Vec<&str> = record
+            .identifiers
+            .iter()
+            .map(|i| i.scheme.as_str())
+            .collect();
+        assert_eq!(schemes, vec!["caip19"], "{record:?}");
+        assert!(
+            !format!("{record:?}").contains("BBG00B0000B0"),
+            "{record:?}"
+        );
+        let by_figi = ResolveIdentifierRequest {
+            identifiers: vec![PbIdentifier {
+                scheme: "figi".into(),
+                value: "BBG00B0000B0".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let other =
+            crate::resolve::resolve_identifier_read_only(store.as_ref(), &by_figi, NOW).unwrap();
+        assert!(!other.reply.found, "{:?}", other.reply);
+    }
+
+    /// Ruling 781's gate (review-bring-in-pull, its first unsure item): the
+    /// picker's path is the dashboard's own instance acting for a person.
+    /// A plugin's request stamped with a person is a plugin's resolve --
+    /// with a catalogue that names no launch, and with none to read at all
+    /// -- and so is the dashboard's for a service account: none pulls by
+    /// the platform's ID, none is written as the picker's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_dashboards_own_instance_for_a_person_takes_the_pickers_path() {
+        let person = Stamp {
+            acting_for_subject: "subject-ada".into(),
+            ..Stamp::default()
+        };
+        let service_account = Stamp {
+            acting_for_subject: "SA-robot".into(),
+            acting_for_kind: meridian_pb::v1::SubjectKind::ServiceAccount as i32,
+            ..Stamp::default()
+        };
+        for (instance, catalogue, stamp) in [
+            ("cust-1", true, &person),
+            ("cust-1", false, &person),
+            ("dashboard-1", true, &service_account),
+        ] {
+            let (store_bus, asker_bus) = two(instance);
+            let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            if catalogue {
+                launched(&store_bus, &[]);
+            }
+            // The master holds it for a pull by ID, and is away for a
+            // matching request.
+            let asked = master(&store_bus, |request| match request.match_or_mint {
+                None => holding(crypto("INS-BTC", BTC)),
+                Some(_) => meridian_domain::v1::AskPlatformForInstrumentReply::default(),
+            });
+            serve_queries(
+                &store_bus,
+                store.clone(),
+                Arc::new(meridian_clock::ManualClock::at(NOW)),
+            );
+            let (_, bytes) = asker_bus
+                .call_stamped(
+                    RESOLVE_IDENTIFIER,
+                    "meridian.v1.ResolveIdentifierRequest",
+                    picked("INS-BTC", &[("caip19", BTC)]).encode_to_vec(),
+                    None,
+                    Some(Duration::from_secs(5)),
+                    stamp,
+                )
+                .await
+                .unwrap();
+            let reply = ResolveIdentifierReply::decode(&bytes[..]).unwrap();
+            let case = format!("{instance}, catalogue {catalogue}: {reply:?}");
+            assert!(
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a.match_or_mint.is_some()),
+                "no pull by ID: {case}"
+            );
+            assert!(store.by_id("INS-BTC").unwrap().is_none(), "{case}");
+            let said = format!("{:?}", store.all().unwrap());
+            assert!(!said.contains(INSTRUMENT_PICKER), "{case}: {said}");
+        }
+    }
+
+    /// The spec's requirement 2 (review-bring-in-pull, its last unsure
+    /// item): a plugin's resolve carrying the platform's own ID never has
+    /// it written as an identifier -- not on the local record minted for
+    /// the rest of the set, and with nothing else to name the record by,
+    /// nothing is minted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_resolve_never_writes_the_platforms_id_as_an_identifier() {
+        let (store_bus, plugin_bus) = two("cust-1");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        launched(&store_bus, &[("cust-1", &["custody"])]);
+        serve_queries(
+            &store_bus,
+            store.clone(),
+            Arc::new(meridian_clock::ManualClock::at(NOW)),
+        );
+        let alone: ResolveIdentifierReply = ask(
+            &plugin_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[]),
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(!alone.found && !alone.minted, "{alone:?}");
+        assert_eq!(store.count().unwrap(), 0, "nothing minted for the ID alone");
+        let reply: ResolveIdentifierReply = ask(
+            &plugin_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-BTC", &[("caip19", BTC)]),
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.found && reply.instrument_id.starts_with("LCL-"),
+            "{reply:?}"
+        );
+        let record = store.by_id(&reply.instrument_id).unwrap().unwrap();
+        assert!(record.identifiers.iter().any(|i| i.scheme == "caip19"));
+        assert!(
+            !format!("{record:?}").contains("INS-BTC"),
+            "the platform's ID is no identifier of it: {record:?}"
+        );
+        // Joined to a record matched, the same.
+        let again: ResolveIdentifierReply = ask(
+            &plugin_bus,
+            RESOLVE_IDENTIFIER,
+            "meridian.v1.ResolveIdentifierRequest",
+            picked("INS-ETH", &[("caip19", BTC)]),
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.instrument_id, reply.instrument_id, "{again:?}");
+        let record = store.by_id(&reply.instrument_id).unwrap().unwrap();
+        assert!(!format!("{record:?}").contains("INS-ETH"), "{record:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

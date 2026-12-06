@@ -288,8 +288,10 @@ pub fn one_list(
 
 /// A candidate as the kit's picker lists one (meridian-ui 0.14.0): marked,
 /// its ID empty, its fields a record's, and the identifiers a bring-in
-/// sends -- the platform's, or for a record the platform holds, its FIGIs
-/// and its ticker on its MIC.
+/// sends -- the platform's, or for a record the platform holds, its FIGIs,
+/// its ticker on its MIC and, last, the platform's own ID for it, which
+/// picking it is pulled by (W3.33, W3.3): a record with no FIGI and no
+/// ticker -- a crypto asset, an event contract -- has nothing else.
 pub fn candidate_json(candidate: &meridian_domain::v1::InstrumentCandidate) -> serde_json::Value {
     let class = AssetClass::try_from(candidate.asset_class)
         .ok()
@@ -330,6 +332,9 @@ pub fn candidate_json(candidate: &meridian_domain::v1::InstrumentCandidate) -> s
         &candidate.composite_figi,
         &candidate.country,
     );
+    if candidate.instrument_id.starts_with("INS-") {
+        push(PLATFORM_ID, &candidate.instrument_id, "");
+    }
     serde_json::json!({
         "instrument_id": "",
         "candidate": true,
@@ -345,7 +350,9 @@ pub fn candidate_json(candidate: &meridian_domain::v1::InstrumentCandidate) -> s
 /// (W3.25), a ticker only with its venue: its MIC, or the `VEN-` ID of a
 /// venue with none, as the platform's "US composite" venue (ruling 779).
 /// A licensed scheme is never
-/// among them, whatever the browser sent (ruling 761).
+/// among them, whatever the browser sent (ruling 761). The platform's own
+/// ID for a record it holds ([`PLATFORM_ID`]) travels beside them, only as
+/// an `INS-` value with no source.
 const BRINGS_IN: [&str; 5] = [
     "figi",
     "composite_figi",
@@ -354,8 +361,14 @@ const BRINGS_IN: [&str; 5] = [
     "sec_class",
 ];
 
+/// The scheme the platform's own ID for a record travels under: what a
+/// candidate the master holds is pulled by (W3.33, W3.3). Never written to
+/// a record as an identifier.
+const PLATFORM_ID: &str = "open_meridian";
+
 /// The resolve a chosen candidate is brought in by (W3.1, the store's own
-/// escalation W3.4 where it holds none of it): its open identifiers, and
+/// escalation W3.4 where it holds none of it; its pull by the platform's ID
+/// where the master holds it, W3.33): its open identifiers, and
 /// what the search stated of it as offers, never in force by themselves.
 /// None where it carries nothing to look for.
 pub fn bring_in_request(
@@ -385,7 +398,11 @@ pub fn bring_in_request(
             let (scheme, value, source) = (field("scheme"), field("value"), field("source"));
             let mic = source.len() == 4 && source.bytes().all(|b| b.is_ascii_alphanumeric());
             let venue = source.starts_with("VEN-") && source.len() <= 40;
-            let sendable = BRINGS_IN.contains(&scheme) || (scheme == "ticker" && (mic || venue));
+            let platform_id =
+                scheme == PLATFORM_ID && source.is_empty() && value.starts_with("INS-");
+            let sendable = BRINGS_IN.contains(&scheme)
+                || (scheme == "ticker" && (mic || venue))
+                || platform_id;
             (sendable && !value.is_empty() && value.len() <= 64 && source.len() <= 40).then(|| {
                 Identifier {
                     scheme: scheme.to_string(),
@@ -3611,7 +3628,7 @@ mod one_search_tests {
             assert_eq!(fresh["candidate"], true);
             assert_eq!(
                 fresh["instrument_id"], "",
-                "no platform ID is shown or submitted"
+                "a candidate's own ID stays empty"
             );
         }
         assert_eq!(list[1]["exchange_mic"], "XNAS");
@@ -3778,5 +3795,55 @@ mod one_search_tests {
         assert!(bring_in_request(&serde_json::json!({"identifiers": [
             {"scheme": "isin", "value": "US78462F1030", "source": ""}]}))
         .is_none());
+    }
+
+    /// W3.33: a record the master holds is answered by its `INS-` ID with no
+    /// identifiers, and picking it pulls it (W3.3) -- a crypto asset or an
+    /// event contract has no FIGI and no ticker to be brought in by.
+    #[test]
+    fn a_candidate_the_master_holds_is_brought_in_by_its_id() {
+        let held = InstrumentCandidate {
+            instrument_id: "INS-BTC".into(),
+            name: "Bitcoin".into(),
+            asset_class: AssetClass::CryptoAsset as i32,
+            ..Default::default()
+        };
+        let shown = candidate_json(&held);
+        assert_eq!(
+            shown["instrument_id"], "",
+            "a candidate's own ID stays empty"
+        );
+        assert_eq!(
+            shown["identifiers"],
+            serde_json::json!([{"scheme": "open_meridian", "value": "INS-BTC", "source": ""}])
+        );
+        let request = bring_in_request(&shown).expect("its ID to pull it by");
+        assert_eq!(request.identifiers.len(), 1);
+        assert_eq!(request.identifiers[0].scheme, "open_meridian");
+        assert_eq!(request.identifiers[0].value, "INS-BTC");
+        // With FIGIs, they travel too, the ID last.
+        let fund = candidate_json(&candidate("INS-QQQ", "QQQ", "XNAS", "BBG000BSWKH7"));
+        let last = fund["identifiers"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last["scheme"], "open_meridian");
+        assert_eq!(bring_in_request(&fund).unwrap().identifiers.len(), 4);
+        // One the master does not hold carries none.
+        let fresh = candidate_json(&candidate("", "SPY", "", "BBG000BDTBL9"));
+        assert!(!fresh["identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["scheme"] == "open_meridian"));
+        // Only the platform's own ID, unscoped, is one: never a local ID,
+        // a source-scoped value or anything else under the scheme.
+        for (value, source) in [("LCL-1", ""), ("INS-BTC", "kraken"), ("BTC", "")] {
+            assert!(bring_in_request(&serde_json::json!({"identifiers": [
+                {"scheme": "open_meridian", "value": value, "source": source}]}))
+            .is_none());
+        }
     }
 }

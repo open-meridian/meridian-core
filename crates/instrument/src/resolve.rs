@@ -116,6 +116,159 @@ pub fn currency_code(request: &ResolveIdentifierRequest) -> Option<String> {
         .map(|identifier| identifier.value.trim().to_uppercase())
 }
 
+/// The platform's own ID a resolve names a record the master holds by:
+/// the instrument picker's candidate, pulled by it (W3.33, W3.3). Only an
+/// `INS-` value with no source is one.
+pub fn platform_id(request: &ResolveIdentifierRequest) -> Option<String> {
+    request
+        .identifiers
+        .iter()
+        .find(|identifier| {
+            identifier.scheme == meridian_symbology::GLOBAL_ID
+                && identifier.source.is_empty()
+                && identifier.value.trim().starts_with("INS-")
+        })
+        .map(|identifier| identifier.value.trim().to_string())
+}
+
+/// The resolve without the platform's own ID: what is matched, joined and
+/// sent on. The ID names the record to pull and is never an identifier of
+/// it (the spec's requirement 2).
+pub fn without_platform_id(request: &ResolveIdentifierRequest) -> ResolveIdentifierRequest {
+    let mut request = request.clone();
+    request
+        .identifiers
+        .retain(|identifier| identifier.scheme != meridian_symbology::GLOBAL_ID);
+    request
+}
+
+/// The record the deployment holds under an ID, as it is now, answered as
+/// held with nothing written; `None` where it holds none.
+pub fn held_under(store: &dyn Store, instrument_id: &str) -> Result<Option<Resolution>> {
+    let became = current(store, instrument_id)?;
+    Ok(store
+        .by_id(&became)?
+        .map(|record| unchanged(answered(&record, false))))
+}
+
+/// A resolve answered not found, nothing written.
+pub fn not_found() -> Resolution {
+    unchanged(missed(MissReason::NotFound))
+}
+
+/// A resolve whose record the platform's master answered before anything
+/// was matched or minted -- a currency by its code (W3.1, contract v20): a
+/// record the store matches by the set stands; otherwise the master's
+/// record is kept under its own ID (W3.5), the set joined to it.
+pub fn resolve_pulled(
+    store: &dyn Store,
+    request: &ResolveIdentifierRequest,
+    instance_id: &str,
+    now_ns: i64,
+    master: &meridian_domain::v1::InstrumentRecord,
+) -> Result<Resolution> {
+    match resolve_matched(store, request, instance_id, now_ns)? {
+        Matched::Answered(answered) => Ok(*answered),
+        Matched::Unmatched(asked) => resolve_unmatched(
+            store,
+            request,
+            asked,
+            instance_id,
+            now_ns,
+            PlatformSaid::Record(Box::new(master.clone())),
+        ),
+    }
+}
+
+/// A picker's candidate the master answered by the platform's ID (W3.33,
+/// W3.3), kept: its record under its own ID (W3.5), carrying the
+/// identifiers the master's record carries and no other -- what the
+/// candidate states beside them is not the platform's word, and is neither
+/// matched nor joined. One identifier in common is one security: a
+/// provisional record of the deployment's holding one of them is resolved
+/// to the master's record first, as the platform's answer for it is (W3.8);
+/// where another current record holds one, the conflict is listed for a
+/// person and nothing is kept. Found, never minted here, as a currency
+/// pulled is (W3.7). Beside the answer, what each resolution did, for the
+/// caller to announce.
+pub fn resolve_pulled_by_id(
+    store: &dyn Store,
+    request: &ResolveIdentifierRequest,
+    instance_id: &str,
+    now_ns: i64,
+    master: &meridian_domain::v1::InstrumentRecord,
+) -> Result<(Resolution, Vec<crate::one_id::Applied>)> {
+    let mut met: Vec<String> = Vec::new();
+    let mut meeting: Vec<Asked> = Vec::new();
+    for identifier in crate::one_id::master_identifiers(master) {
+        // On a record now, as a join's check of other holders reads it.
+        for record in store.matching(
+            &identifier.scheme,
+            &identifier.value,
+            &identifier.source,
+            i64::MAX / 2,
+        )? {
+            let became = current(store, &record.instrument_id)?;
+            if became == master.instrument_id {
+                continue;
+            }
+            if !met.contains(&became) {
+                met.push(became);
+            }
+            if !meeting.contains(&identifier) {
+                meeting.push(identifier.clone());
+            }
+        }
+    }
+    let mut resolves = true;
+    for instrument_id in &met {
+        // A provisional record awaiting its migration line waits for the
+        // deployment admin, as it does on the platform's answer for it.
+        resolves &= store.by_id(instrument_id)?.is_some_and(|record| {
+            record.local.provisional && !crate::reask::awaits_its_line(&record)
+        });
+    }
+    if !resolves {
+        let mut records = met;
+        records.push(master.instrument_id.clone());
+        note(
+            store,
+            meeting,
+            records,
+            instance_id,
+            now_ns,
+            MissReason::Ambiguous,
+        )?;
+        return Ok((unchanged(missed(MissReason::Ambiguous)), Vec::new()));
+    }
+    let said = PlatformSaid::Record(Box::new(master.clone()));
+    let mut applied = Vec::new();
+    for instrument_id in &met {
+        applied.push(crate::one_id::apply_answer(
+            store,
+            instrument_id,
+            &said,
+            now_ns,
+        )?);
+    }
+    let template = stated_template(store, request);
+    let (record, _) = crate::one_id::keep_platform_record(
+        store,
+        &[],
+        master,
+        template.as_ref().map(|(template, _)| template),
+        stated(request, instance_id, now_ns),
+        now_ns,
+    )?;
+    Ok((
+        Resolution {
+            reply: answered(&record, false),
+            changed: Some(record),
+        },
+        applied,
+    ))
+}
+
 /// What the platform said of a set nothing matched (contract v24, W3.4).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlatformSaid {
@@ -240,6 +393,15 @@ fn resolve(
             MissReason::NotFound,
         )))));
     }
+    // The platform's own ID is matched where a record carries it, and never
+    // written as an identifier of one (the spec's requirement 2): not
+    // joined to the record matched, not on a record minted for the rest of
+    // the set; a set of nothing else mints nothing.
+    let writable: Vec<Asked> = asked
+        .iter()
+        .filter(|each| each.scheme != meridian_symbology::GLOBAL_ID)
+        .cloned()
+        .collect();
 
     let mut tiers: Vec<usize> = asked.iter().map(rank_of).collect();
     tiers.sort_unstable();
@@ -282,7 +444,7 @@ fn resolve(
             1 => joined(
                 store,
                 request,
-                &asked,
+                &writable,
                 candidates.remove(0),
                 meeting,
                 instance_id,
@@ -304,7 +466,12 @@ fn resolve(
         };
         return Ok(Matched::Answered(Box::new(answered)));
     }
-    Ok(Matched::Unmatched(asked))
+    if writable.is_empty() {
+        return Ok(Matched::Answered(Box::new(unchanged(missed(
+            MissReason::NotFound,
+        )))));
+    }
+    Ok(Matched::Unmatched(writable))
 }
 
 /// An identifier joining a record (contract v19, W3.5): its window opens
