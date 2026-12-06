@@ -4110,6 +4110,54 @@ async fn a_fill_naming_no_account_is_held_to_the_package_checks_before_it_is_kep
     assert!(kept.unplaced.is_empty(), "{:?}", kept.unplaced);
 }
 
+/// review-p31b-5a-2's finding 1: a leg an earlier core recorded while it
+/// carried `package_execution_id`, sent again under the same idempotency
+/// key, is the same command again and answered with the first's reply,
+/// not refused for the field: the package checks run on a fill naming its
+/// account after the dedup, and before it only where no account is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leg_recorded_before_contract_31_sent_again_is_answered_with_its_first_reply() {
+    use crate::store::Acted;
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut leg = one_call(&placement, "LEG-V-7", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-7".into();
+    leg.package_execution_id = "X".into();
+    leg.idempotency_key = "K-LEG-V-7".into();
+    // The earlier core, which recorded the leg as sent: a decision of its
+    // own, kept under the key with the request's bytes and its reply.
+    let ctx = crate::decide::Context {
+        instance_id: ME.into(),
+        received_at_ns: NOW,
+        ..Default::default()
+    };
+    let mut recorded = leg.clone();
+    recorded.package_execution_id.clear();
+    let mut first = Vec::new();
+    let acted = w
+        .store
+        .act_stamped(
+            ACC,
+            "MSG-EARLIER-CORE",
+            &leg.idempotency_key,
+            &leg.encode_to_vec(),
+            None,
+            &mut |book, head| {
+                let made = crate::order_decide::report_execution(book, head, &ctx, &recorded)?;
+                let reply = FactReply {
+                    execution: made.changes.executions.first().cloned(),
+                    ..Default::default()
+                };
+                first = reply.encode_to_vec();
+                Ok(crate::service::decided(made, first.clone()))
+            },
+        )
+        .unwrap();
+    assert!(matches!(acted, Acted::Committed(_)));
+    let again = execute(&w, &leg).await;
+    assert_eq!(again, Ok(FactReply::decode(&first[..]).unwrap()));
+}
+
 /// review-p31b-5a's finding 6 (DL 2026-12-06): where several of the
 /// package fill's executions are held, the first recorded is the one whose
 /// entry the account's journal holds first. One whose entry it does not
