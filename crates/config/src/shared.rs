@@ -437,13 +437,16 @@ impl Store for Shared {
         self.inner.linkable_accounts_changes(plugin_instance_id)
     }
 
-    fn set_connectivity_link(
+    fn change_connectivity_link(
         &self,
-        link: &ConnectivityLink,
+        instance_id: &str,
+        change: &dyn Fn(ConnectivityLink) -> std::result::Result<ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<ConnectivityLink> {
-        let said = self.inner.set_connectivity_link(link, author, at_ns);
+    ) -> Result<std::result::Result<ConnectivityLink, String>> {
+        let said = self
+            .inner
+            .change_connectivity_link(instance_id, change, author, at_ns);
         self.changed();
         said
     }

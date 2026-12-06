@@ -1090,7 +1090,28 @@ pub trait Store: Send + Sync {
         link: &ConnectivityLink,
         author: &Author,
         at_ns: i64,
-    ) -> Result<ConnectivityLink>;
+    ) -> Result<ConnectivityLink> {
+        let to = link.clone();
+        self.change_connectivity_link(
+            &link.connectivity_instance_id,
+            &|_| Ok(to.clone()),
+            author,
+            at_ns,
+        )?
+        .map_err(StoreError::Unavailable)
+    }
+
+    /// As [`Store::set_connectivity_link`], the link `change` makes of the
+    /// one standing, read in the same step as the write, so a change made
+    /// meanwhile is never written over (review-f6-writes): `change`'s
+    /// refusal is answered, and nothing is written or recorded.
+    fn change_connectivity_link(
+        &self,
+        instance_id: &str,
+        change: &dyn Fn(ConnectivityLink) -> std::result::Result<ConnectivityLink, String>,
+        author: &Author,
+        at_ns: i64,
+    ) -> Result<std::result::Result<ConnectivityLink, String>>;
 
     /// Every change of one connectivity plugin's link, the upgrade's
     /// included, in the order recorded.

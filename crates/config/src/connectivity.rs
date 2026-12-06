@@ -203,11 +203,14 @@ fn person(author: &Author, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// W11.21, a deployment admin's: the link the change makes, or the refusal.
-/// The dashboard admits the person; here, the instance is one holding
-/// `connectivity` the deployment knows, and the note within its bound.
+/// W11.21, a deployment admin's: the link the change makes of `standing`,
+/// the link as the store holds it where it writes it (review-f6-writes), or
+/// the refusal. The dashboard admits the person; here, the instance is one
+/// holding `connectivity` the deployment knows, and the note within its
+/// bound.
 pub fn availability(
     snapshot: &Snapshot,
+    standing: ConnectivityLink,
     request: &SetConnectivityAvailableRequest,
     author: &Author,
 ) -> Result<ConnectivityLink, String> {
@@ -226,18 +229,20 @@ pub fn availability(
         &request.note,
         SET_CONNECTIVITY_AVAILABLE_REQUEST_NOTE_LENGTH.most,
     )?;
-    let mut link = link_of(snapshot, instance);
+    let mut link = standing;
     link.available = request.available;
     Ok(link)
 }
 
-/// W11.21, the `ems` plugin's admin's: the link the change makes, or the
-/// refusal -- an instance not available, one linked to another `ems`
+/// W11.21, the `ems` plugin's admin's: the link the change makes of
+/// `standing`, as [`availability`] does, or the refusal -- an instance not
+/// available, one linked to another `ems`
 /// (REFUSAL_REASON_CONNECTIVITY_LINKED), an `ems` that is none, a user
 /// naming nobody. An empty `ems_instance_id` unlinks it from the `ems` it
 /// is linked to, and its users go with the link.
 pub fn linked(
     snapshot: &Snapshot,
+    standing: ConnectivityLink,
     request: &LinkConnectivityRequest,
     author: &Author,
 ) -> Result<ConnectivityLink, String> {
@@ -253,7 +258,7 @@ pub fn linked(
         ));
     }
     note_within(&request.note, LINK_CONNECTIVITY_REQUEST_NOTE_LENGTH.most)?;
-    let mut link = link_of(snapshot, instance);
+    let mut link = standing;
     let ems = request.ems_instance_id.trim();
     if ems.is_empty() {
         link.ems_instance_id.clear();

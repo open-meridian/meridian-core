@@ -3058,11 +3058,19 @@ pub fn serve_with(
                 note: request.note.clone(),
                 ..author(envelope)
             };
-            let link = crate::connectivity::availability(&before, &request, &author)?;
+            // Made of the link as the store holds it where it writes it, so a
+            // change made meanwhile is never written over (review-f6-writes).
             let link = cx
                 .store
-                .set_connectivity_link(&link, &author, cx.clock.now_ns())
-                .map_err(|f| f.to_string())?;
+                .change_connectivity_link(
+                    request.connectivity_instance_id.trim(),
+                    &|standing| {
+                        crate::connectivity::availability(&before, standing, &request, &author)
+                    },
+                    &author,
+                    cx.clock.now_ns(),
+                )
+                .map_err(|f| f.to_string())??;
             tracing::info!(
                 connectivity = link.connectivity_instance_id,
                 available = link.available,
@@ -3087,11 +3095,15 @@ pub fn serve_with(
                 note: request.note.clone(),
                 ..author(envelope)
             };
-            let link = crate::connectivity::linked(&before, &request, &author)?;
             let link = cx
                 .store
-                .set_connectivity_link(&link, &author, cx.clock.now_ns())
-                .map_err(|f| f.to_string())?;
+                .change_connectivity_link(
+                    request.connectivity_instance_id.trim(),
+                    &|standing| crate::connectivity::linked(&before, standing, &request, &author),
+                    &author,
+                    cx.clock.now_ns(),
+                )
+                .map_err(|f| f.to_string())??;
             tracing::info!(
                 connectivity = link.connectivity_instance_id,
                 ems = link.ems_instance_id,
