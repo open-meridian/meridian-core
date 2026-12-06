@@ -20,12 +20,13 @@ use meridian_domain::v1::{
 };
 use meridian_first_run::cluster::ApiServer;
 use meridian_runtime::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_runtime::launcher::turns::{make_if_waited_for, remove_in_turn, Removed};
 use meridian_runtime::launcher::{
     archive_account, checked, identity_of, left_of, make_shards_account, manifest,
-    one_pod_as_shard, remove_shards_account_once_ended, runs_shared, several, shards_account_of,
-    shards_objects, shards_template, shared_kept, stop_launched, storage_and_copy, template_for,
-    with_archive, with_limits, with_shards, Kind, Objects, Removal, Shapes, StorageShapes,
-    Workloads, CREATE_PLUGIN, REMOVE_PLUGIN,
+    one_pod_as_shard, remove_shards_account_once_ended, runs_shared, several, shards_objects,
+    shards_template, shared_kept, storage_and_copy, template_for, with_archive, with_limits,
+    with_shards, Kind, Objects, Removal, Shapes, StorageShapes, Workloads, CREATE_PLUGIN,
+    REMOVE_PLUGIN,
 };
 use meridian_runtime::{bus_from_env, required, shutdown, var, Ready};
 use prost::Message;
@@ -113,8 +114,10 @@ struct Launcher {
     development: bool,
     registry: String,
     /// Held by a launch while it makes an instance's account and its
-    /// Deployment, and by a stopped instance's account's removal while it
-    /// looks and removes: a launch between never loses what it made.
+    /// Deployment, by a remove while it looks and removes, and by a stopped
+    /// instance's account's removal while it looks and removes: a launch
+    /// between never loses what it made, and a remove asked after a create
+    /// sees what it made (`turns`).
     launching: tokio::sync::Mutex<()>,
 }
 
@@ -220,9 +223,14 @@ impl Launcher {
                 "its own storage copied into its shared storage's shard-0/ before its pods start"
             );
         }
-        let workload = tokio::runtime::Handle::current()
-            .block_on(self.api.create_deployment(&made))
-            .map_err(|failed| failed.0)?;
+        // Last, and only while its caller still waits: else the remove the
+        // conductor asks once its wait has passed could find nothing, and
+        // this land after it (`turns`).
+        let workload = make_if_waited_for(&request.instance_id, || {
+            tokio::runtime::Handle::current()
+                .block_on(self.api.create_deployment(&made))
+                .map_err(|failed| failed.0)
+        })?;
         tracing::info!(
             instance = request.instance_id,
             workload,
@@ -331,16 +339,16 @@ impl Launcher {
 
     fn remove(self: &Arc<Self>, request: RemovePluginRequest) -> Result<RemovePluginReply, String> {
         let handle = tokio::runtime::Handle::current();
-        // An instance of several pods has its own account (item 31).
-        let account = match shards_account_of(self.shapes.shards.as_deref(), &request.instance_id) {
-            Some(account) => handle
-                .block_on(Kube(&self.api).get(Kind::ServiceAccount, &account))?
-                .map(|_| account),
-            None => None,
-        };
-        // Gone at once, so a launch straight after -- a restart with an
-        // archive, a move to another version -- finds none (review c5b2 H1).
-        let gone = handle.block_on(stop_launched(&Kube(&self.api), &request.instance_id))?;
+        // In its turn: an instance of several pods has its own account
+        // (item 31), and its Deployments are gone at once, so a launch
+        // straight after -- a restart with an archive, a move to another
+        // version -- finds none (review c5b2 H1).
+        let Removed { account, gone } = handle.block_on(remove_in_turn(
+            &Kube(&self.api),
+            &self.launching,
+            self.shapes.shards.as_deref(),
+            &request.instance_id,
+        ))?;
         for workload in &gone {
             tracing::info!(instance = request.instance_id, workload, "a plugin removed");
         }

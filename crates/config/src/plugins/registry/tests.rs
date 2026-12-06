@@ -17,7 +17,7 @@ use prost::Message;
 use serde_json::json;
 
 use super::*;
-use crate::plugins::{LAUNCH_PLUGIN, PLUGIN_CATALOGUE, RECORD_PLUGIN_UPLOAD};
+use crate::plugins::{CREATE_PLUGIN, LAUNCH_PLUGIN, PLUGIN_CATALOGUE, RECORD_PLUGIN_UPLOAD};
 use crate::registries::tests::{digest, metadata, Platform, FINGERPRINT, LISTING};
 use crate::registries::verify::{LISTING_PREDICATE, METADATA_PREDICATE, PROVENANCE_PREDICATE};
 use crate::registries::{Hold, Registries};

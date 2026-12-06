@@ -8,14 +8,14 @@ use std::collections::BTreeSet;
 
 use meridian_bus::Envelope;
 use meridian_domain::v1::{
-    AcknowledgePullRequest, CreatePluginReply, InstallPluginRequest, ListPluginUsageReportsReply,
+    AcknowledgePullRequest, InstallPluginRequest, ListPluginUsageReportsReply,
     ListPluginUsageReportsRequest, ListRegistryPluginsReply, ListRegistryPluginsRequest,
     PluginLaunch, PluginLaunchState, PluginVersion, PullAcknowledgement, RecordPluginUploadRequest,
     RemovePluginReply, RemovePluginRequest, ReportsPluginUsageSetting,
     SetReportsPluginUsageRequest, UpdatePluginRequest,
 };
 
-use super::{archive_allowed, documented, Plugins, CREATE_PLUGIN, REMOVE_PLUGIN};
+use super::{archive_allowed, documented, Plugins, REMOVE_PLUGIN};
 use crate::registries::{is_prerelease, offered, semver_cmp, Bundle, Hold};
 use crate::service::{author, subject};
 use crate::store::{note_refused, Author, Ending};
@@ -451,11 +451,8 @@ impl Plugins {
             running.limits,
             (running.shards, running.standby),
         );
-        match self.ask_launcher::<_, CreatePluginReply>(
-            CREATE_PLUGIN,
-            "meridian.v1.CreatePluginRequest",
-            create,
-        ) {
+        // A create not answered as made is unknown (unanswered.rs).
+        match self.create_or_remove(&request.instance_id, create) {
             Ok(made) => {
                 self.pend_copy(&request.instance_id, &made)?;
                 tracing::info!(
@@ -469,16 +466,10 @@ impl Plugins {
                 crate::data::publish(&self.bus, self.store.as_ref(), self.clock.now_ns());
                 Ok(moved)
             }
-            Err(failed) => {
-                let ending = Ending::failed(self.clock.now_ns(), failed.clone());
-                self.store
-                    .end_launch(&request.instance_id, &ending)
-                    .map_err(|f| f.to_string())?;
-                Err(format!(
-                    "the launcher did not create {} on {} {}: {failed}",
-                    request.instance_id, request.listing, request.version
-                ))
-            }
+            Err(failed) => Err(format!(
+                "the launcher did not create {} on {} {}: {failed}",
+                request.instance_id, request.listing, request.version
+            )),
         }
     }
 

@@ -367,7 +367,7 @@ async fn an_instance_runs_once_and_is_free_again_when_stopped() {
     .unwrap();
     assert_eq!(stopped.state, PluginLaunchState::Stopped as i32);
     assert_eq!(stopped.stopped_by, ADA);
-    assert_eq!(*launcher.removed.lock().unwrap(), vec!["snaptrade-1"]);
+    assert_eq!(launcher.removed.lock().unwrap()[2..], ["snaptrade-1"]);
     let again: Result<PluginLaunch, _> = ask(
         &bus,
         STOP_PLUGIN,
@@ -489,7 +489,7 @@ async fn allowing_an_archive_restarts_the_instance_carrying_it() {
     .unwrap();
     assert!(allowed.allowed);
     assert_eq!(allowed.updated_by, ADA);
-    assert_eq!(*launcher.removed.lock().unwrap(), ["snaptrade-1"]);
+    assert_eq!(*launcher.removed.lock().unwrap(), ["snaptrade-1"; 2]);
     let made = launcher.created.lock().unwrap()[1].clone();
     assert_eq!(made.archive, Some(allowed.clone()));
     assert_eq!(made.instance_id, "snaptrade-1");

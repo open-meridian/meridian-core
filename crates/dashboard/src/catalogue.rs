@@ -1368,14 +1368,14 @@ async fn launch(
         standby: asked.standby,
         approved_egress_hosts: Vec::new(),
     };
-    // Longer than the conductor gives the launcher, so its answer arrives.
+    // Past the conductor's three asks of the launcher, so its answer arrives.
     let launched: Result<PluginLaunch, String> = ask(
         &app,
         &person,
         LAUNCH_PLUGIN,
         "meridian.v1.LaunchPluginRequest",
         request,
-        Duration::from_secs(40),
+        Duration::from_secs(70),
     )
     .await;
     // A refusal framed with a status (a storage refusal, shards past
@@ -1866,7 +1866,7 @@ async fn update(
             note,
             approved_egress_hosts: Vec::new(),
         },
-        Duration::from_secs(120),
+        Duration::from_secs(140),
     )
     .await;
     match moved {

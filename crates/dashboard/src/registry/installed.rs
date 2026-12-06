@@ -919,7 +919,8 @@ pub(super) async fn launch(
             standby: !field(&fields, "standby").is_empty(),
             approved_egress_hosts: Vec::new(),
         },
-        std::time::Duration::from_secs(40),
+        // Past the conductor's three asks of the launcher.
+        std::time::Duration::from_secs(70),
     )
     .await;
     match launched {

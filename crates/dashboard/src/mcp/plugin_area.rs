@@ -1158,8 +1158,9 @@ fn said_list(items: &[String]) -> String {
 
 const WAIT: Duration = Duration::from_secs(5);
 const CHANGING: Duration = Duration::from_secs(20);
-/// A launch, a stop or an archive's change waits on the launcher's asks.
-const RESTARTING: Duration = Duration::from_secs(50);
+/// A launch, a stop or an archive's change waits on the launcher's asks: up
+/// to three, a remove, a create and the remove after a create not answered.
+const RESTARTING: Duration = Duration::from_secs(70);
 
 /// The tool, called: its arguments read, its gate checked on the instance,
 /// the row sent, the answer typed; and the gate it was admitted under, which

@@ -397,13 +397,18 @@ async fn a_workload_the_chart_runs_is_never_removed_by_a_launch() {
     assert!(live(&bus).await.is_empty());
 }
 
-/// The late-create race (the brief's question): the launcher looks, finds
-/// no workload, and makes it only after the conductor has stopped waiting
-/// and asked its remove -- which finds nothing to remove. Red at 624e32cd,
-/// and not closed by the ruled fix: see the launcher's own test,
-/// `race_tests`. Ignored until a proposal decides it.
+/// The late-create race: the launcher looks, finds no workload, and makes
+/// it only after the conductor has stopped waiting and asked its remove --
+/// which finds nothing to remove. Closed at the launcher, which this
+/// stand-in does not model: its remove waits for a create holding its lock,
+/// and a create makes nothing once its caller has gone (the launcher's
+/// `race_tests`). What is left is the residue of the v32 condition (i)
+/// (decisions-log 2026-12-06, "The late-create race: CONSENSUS as amended"),
+/// covered by (ii) and (iii): a create that reached the launcher late, its
+/// deadline counted from its receipt; an ask that failed early with no
+/// answer; and a launcher lease that moved while a create ran.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the late-create race: a proposal decides it (brief build-lost-launch-fix)"]
+#[ignore = "the residue of v32 condition (i): left to v32's detection, (ii) and (iii)"]
 async fn a_create_made_late_lands_after_the_remove_that_follows_its_lost_answer() {
     let (bus, cluster) = harness(ArchiveGrant::default());
     upload(&bus).await;
