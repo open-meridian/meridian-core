@@ -64,7 +64,8 @@ narrowed as the plan's tests ask, through `/mcp` alone:
    attaches them on ghcr.io (v26's core). The harness's instance was not launched from the
    catalogue, so a custody admin's documentation read by instance says so.
 8. A launch of 1.4.0, verified again from the deployment's own registry,
-   reaches the launcher the harness does not have; with its provenance
+   reaches the launcher the harness does not have, at the clear a launch
+   asks before it makes anything; with its provenance
    taken out of that registry (registry/tamper.py) the next is refused by
    the verification at launch, naming the provenance.
 8b. A starter pack (W8.18, W8.19; v28): Browse's "Starter packs" view
@@ -527,7 +528,11 @@ def run():
     reached = call(*as_admin, "dashboard__launch_plugin",
                    {"name": STAND_IN, "version": "1.4.0", "instance_id": "stand-in-1",
                     "approved_roles": ["custody"], "note": "The listed stand-in."}, "refused")
-    must("the launcher did not create" in reached.get("detail", "")
+    # The launcher is asked to clear the instance before it is asked to
+    # make it, so the clear is where a launch first reaches it; not
+    # answered, nothing is made (crates/config/src/plugins/unanswered.rs).
+    must("the launcher did not clear stand-in-1 before making it" in reached.get("detail", "")
+         and "remove-plugin" in reached.get("detail", "")
          and "verification" not in reached.get("detail", ""),
          f"step 8, verified again, the launch reaches the launcher, which the harness lacks: {reached}")
     tampered = compose("--profile", "runner", "run", "--rm", "-T", "registry-tamper").stdout
