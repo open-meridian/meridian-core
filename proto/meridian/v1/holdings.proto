@@ -174,12 +174,11 @@ message RecordHoldingsStatementRequest {
   // knows this without reading anything twice.
   int32 expected_rows = 5;
 
-  // Superseded from contract v7 by `figures` (W2.2): read from a plugin
-  // before v7 as the set with no segment, refused from one at v7 sent
-  // beside `figures`. Kept, never reused.
-  optional Money buying_power = 6;
-  optional Money margin_requirement = 7;
-  optional Money maintenance_excess = 8;
+  // The figures sent flat before contract v7, superseded by `figures`
+  // (W2.2) and removed at contract 31 (C7): a statement's figures are its
+  // sets alone.
+  reserved 6, 7, 8;
+  reserved "buying_power", "margin_requirement", "maintenance_excess";
 
   // Deprecated from contract v11, for `provenance` (a currency the venue did
   // not state is derived by the plugin's rule, and says so): read from a
@@ -1148,12 +1147,10 @@ message ExternalAccount {
   // The custodian's own name for it, as a person there would recognise it.
   string name = 2;
 
-  // Deprecated from contract v11, for `account_kind` (Q13, reversed on the
-  // revision, 2026-10-01): the venue's own word, verbatim and for display
-  // only. A plugin built for v11 leaves it empty; the sidecar accepts it
-  // from an earlier one for the notice the stability list gives, and the
-  // dashboard shows it only where no kind is sent; then it is reserved.
-  string venue_account_type = 3;
+  // The venue's own word for the account, replaced at contract v11 by
+  // `account_kind` and removed at contract 31 (C7).
+  reserved 3;
+  reserved "venue_account_type";
 
   // The account's kind, converted by the plugin from the venue's own type
   // (contract v11). For display and for grouping accounts across plugins;

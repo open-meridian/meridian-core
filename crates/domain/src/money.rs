@@ -267,7 +267,7 @@ monies! {
     StatementRecordedEvent { figures }
     ListStatementsReply { statements }
     RecordHoldingRequest { market_value, cost_basis, lots, margin_requirement, average_cost }
-    RecordHoldingsStatementRequest { buying_power, margin_requirement, maintenance_excess, figures }
+    RecordHoldingsStatementRequest { figures }
     RecordActivityRequest { activity }
     // The order path (W11, contract v22).
     ReceiptQuote { bid, ask }

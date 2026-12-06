@@ -85,41 +85,13 @@ pub fn open_statement(
     })
 }
 
-/// A statement's figures, one set per segment: from a plugin before v7 the
-/// three it sent flat, read as the set with no segment; from one at v7 its
-/// sets, refused beside the flat three, or naming a segment twice, or with a
-/// collateral balance neither posted nor received or naming both or neither
-/// of an instrument and identifiers (W2.2). The sidecar refused each of
-/// these already from a plugin; this is every other sender.
+/// A statement's figures, one set per segment (W2.2), refused naming a
+/// segment twice, or with a collateral balance neither posted nor received
+/// or naming both or neither of an instrument and identifiers. The sidecar
+/// refused each of these already from a plugin; this is every other sender.
+/// The three a plugin before v7 sent flat are reserved from contract 31
+/// (C7); a statement it stored then is read from its set.
 fn figures_from_wire(request: &RecordHoldingsStatementRequest) -> Result<Vec<Figures>> {
-    let flat = [
-        ("buying_power", &request.buying_power),
-        ("margin_requirement", &request.margin_requirement),
-        ("maintenance_excess", &request.maintenance_excess),
-    ];
-    if request.figures.is_empty() {
-        if flat.iter().all(|(_, figure)| figure.is_none()) {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![Figures {
-            segment: String::new(),
-            buying_power: Money::reported("buying_power", request.buying_power.as_ref())?,
-            margin_requirement: Money::reported(
-                "margin_requirement",
-                request.margin_requirement.as_ref(),
-            )?,
-            maintenance_excess: Money::reported(
-                "maintenance_excess",
-                request.maintenance_excess.as_ref(),
-            )?,
-            ..Default::default()
-        }]);
-    }
-    if let Some((name, _)) = flat.iter().find(|(_, figure)| figure.is_some()) {
-        return Err(StoreError::Figures(format!(
-            "{name} is read from a plugin before v7; send it in figures"
-        )));
-    }
     let mut named = BTreeSet::new();
     request
         .figures
@@ -828,7 +800,10 @@ mod tests {
             as_of_date: "2026-09-08".into(),
             read_at_ns: NOW,
             expected_rows: 4,
-            buying_power: usd("25000.00"),
+            figures: vec![StatementFigures {
+                buying_power: usd("25000.00"),
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -1470,16 +1445,19 @@ mod tests {
     fn a_statements_figures_are_kept_as_the_venue_reported_them() {
         let store = MemoryStore::new();
         let mut etrade = statement_request();
-        etrade.buying_power = usd("41250.00");
-        etrade.margin_requirement = usd("18250.00");
-        etrade.maintenance_excess = None;
+        etrade.figures = vec![StatementFigures {
+            buying_power: usd("41250.00"),
+            margin_requirement: usd("18250.00"),
+            maintenance_excess: None,
+            ..Default::default()
+        }];
         etrade.currency_assumed = true;
         let statement_id = open_statement(&store, &etrade, &at(NOW))
             .unwrap()
             .reply
             .statement_id;
 
-        // From a plugin before v7, sent flat: read as the set with no segment.
+        // The set with no segment: the account's as a whole.
         let statement = store.statement(&statement_id).unwrap().unwrap();
         let [figures] = statement.figures.as_slice() else {
             panic!("one set, the account's as a whole: {:?}", statement.figures)
@@ -1940,7 +1918,6 @@ mod tests {
     fn a_statements_figures_are_a_set_per_segment_each_with_its_collateral() {
         let store = MemoryStore::new();
         let mut statement = statement_request();
-        statement.buying_power = None;
         statement.account_id = "ACC-1".into();
         statement.external_account_id = "SNAP-ACC-1".into();
         statement.institution = "Interactive Brokers".into();
@@ -1974,20 +1951,15 @@ mod tests {
     #[test]
     fn a_statements_figures_that_cannot_stand_are_refused() {
         let store = MemoryStore::new();
-        let refused = |figures: Vec<StatementFigures>, flat: bool| {
+        let refused = |figures: Vec<StatementFigures>| {
             let mut statement = statement_request();
-            if !flat {
-                statement.buying_power = None;
-            }
             statement.figures = figures;
             match open_statement(&store, &statement, &at(NOW)) {
                 Err(StoreError::Figures(why)) => why,
                 other => panic!("not refused: {other:?}"),
             }
         };
-        assert!(refused(vec![segment("")], true)
-            .starts_with("buying_power is read from a plugin before v7"));
-        assert!(refused(vec![segment("a"), segment("a")], false)
+        assert!(refused(vec![segment("a"), segment("a")])
             .contains("figures[1].segment \"a\" is named twice"));
         let no_direction = StatementFigures {
             collateral: vec![ReportedCollateral {
@@ -1997,7 +1969,7 @@ mod tests {
             }],
             ..segment("")
         };
-        assert!(refused(vec![no_direction], false)
+        assert!(refused(vec![no_direction])
             .contains("figures[0].collateral[0].direction is unspecified"));
     }
 

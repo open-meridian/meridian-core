@@ -1719,9 +1719,6 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         let mut params = request.into_inner();
         let acting_for = params.acting_for.take();
         let mut message: domain::RecordHoldingsStatementRequest = self.as_domain(params)?;
-        self.exact_money("buying_power", message.buying_power.as_ref())?;
-        self.exact_money("margin_requirement", message.margin_requirement.as_ref())?;
-        self.exact_money("maintenance_excess", message.maintenance_excess.as_ref())?;
         for (i0, held0) in message.figures.iter().enumerate() {
             self.exact_money(&format!("figures[{i0}].buying_power"), held0.buying_power.as_ref())?;
             self.exact_money(&format!("figures[{i0}].margin_requirement"), held0.margin_requirement.as_ref())?;

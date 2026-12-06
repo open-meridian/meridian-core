@@ -188,8 +188,8 @@ impl Heard {
 }
 
 /// An account's kind as a person reads it (W2.8, contract v11): the kind,
-/// or not known with the venue's type as reported, or the venue's own type
-/// from a plugin before v11 that sends no kind.
+/// or not known with the venue's type as reported, or nothing where neither
+/// is sent.
 pub fn kind_words(account: &ExternalAccount) -> String {
     use meridian_domain::v1::AccountKind;
     match AccountKind::try_from(account.account_kind) {
@@ -198,7 +198,7 @@ pub fn kind_words(account: &ExternalAccount) -> String {
         Ok(AccountKind::Retirement) => "retirement".into(),
         _ => match &account.account_kind_as_reported {
             Some(reported) => format!("not known ({})", reported.text),
-            None => account.venue_account_type.clone(),
+            None => String::new(),
         },
     }
 }
@@ -351,28 +351,22 @@ mod tests {
 
     use super::*;
 
-    fn account(id: &str, name: &str, kind: &str) -> ExternalAccount {
+    fn account(id: &str, name: &str) -> ExternalAccount {
         ExternalAccount {
             external_account_id: id.into(),
             name: name.into(),
-            venue_account_type: kind.into(),
             ..Default::default()
         }
     }
 
     #[test]
-    fn the_kind_is_shown_and_the_venues_type_only_where_none_is_sent() {
+    fn the_kind_is_shown_and_the_venues_type_only_where_it_did_not_convert() {
         use meridian_domain::v1::AccountKind;
-        let mut held = account("SNAP-1", "Brokerage", "Individual");
-        assert_eq!(
-            kind_words(&held),
-            "Individual",
-            "a v10 plugin's type, shown"
-        );
+        let mut held = account("SNAP-1", "Brokerage");
+        assert_eq!(kind_words(&held), "", "neither sent");
         held.account_kind = AccountKind::Margin as i32;
         assert_eq!(kind_words(&held), "margin");
         held.account_kind = AccountKind::Unspecified as i32;
-        held.venue_account_type = String::new();
         held.account_kind_as_reported = Some(meridian_pb::v1::AsReported {
             scheme: "snaptrade:account-type".into(),
             code: "INDIVIDUAL".into(),
@@ -427,8 +421,11 @@ mod tests {
             "snaptrade-1",
             ExternalAccountsEvent {
                 accounts: vec![
-                    account("SNAP-1", "Individual Brokerage 1234", "Individual"),
-                    account("SNAP-2", "Roth IRA 5678", "Roth IRA"),
+                    account("SNAP-1", "Individual Brokerage 1234"),
+                    ExternalAccount {
+                        account_kind: meridian_domain::v1::AccountKind::Retirement as i32,
+                        ..account("SNAP-2", "Roth IRA 5678")
+                    },
                 ],
             },
         );
@@ -442,7 +439,7 @@ mod tests {
                 plugin_instance_id: "snaptrade-1".into(),
                 external_account_id: "SNAP-2".into(),
                 name: "Roth IRA 5678".into(),
-                kind: "Roth IRA".into(),
+                kind: "retirement".into(),
                 refused_rows: 0,
             }]
         );
@@ -460,7 +457,7 @@ mod tests {
     fn a_later_report_replaces_the_list_rather_than_adding_to_it() {
         let custody = Custody::default();
         let reported = |ids: &[&str]| ExternalAccountsEvent {
-            accounts: ids.iter().map(|id| account(id, id, "")).collect(),
+            accounts: ids.iter().map(|id| account(id, id)).collect(),
         };
         custody.hear_accounts("snaptrade-1", reported(&["SNAP-1", "SNAP-2"]));
         custody.hear_accounts("snaptrade-1", reported(&["SNAP-2"]));
@@ -476,7 +473,7 @@ mod tests {
         custody.hear_accounts(
             "snaptrade-1",
             ExternalAccountsEvent {
-                accounts: vec![account("SNAP-1", "Individual Brokerage 1234", "Individual")],
+                accounts: vec![account("SNAP-1", "Individual Brokerage 1234")],
             },
         );
         custody.hear_refused(UnlinkedExternalAccountsEvent {
@@ -564,7 +561,7 @@ mod tests {
             "platform.custody.snaptrade-1.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             ExternalAccountsEvent {
-                accounts: vec![account("SNAP-1", "Brokerage", "MARGIN")],
+                accounts: vec![account("SNAP-1", "Brokerage")],
             }
             .encode_to_vec(),
             None,

@@ -7211,15 +7211,6 @@ pub struct RecordHoldingsStatementRequest {
     /// knows this without reading anything twice.
     #[prost(int32, tag = "5")]
     pub expected_rows: i32,
-    /// Superseded from contract v7 by `figures` (W2.2): read from a plugin
-    /// before v7 as the set with no segment, refused from one at v7 sent
-    /// beside `figures`. Kept, never reused.
-    #[prost(message, optional, tag = "6")]
-    pub buying_power: ::core::option::Option<Money>,
-    #[prost(message, optional, tag = "7")]
-    pub margin_requirement: ::core::option::Option<Money>,
-    #[prost(message, optional, tag = "8")]
-    pub maintenance_excess: ::core::option::Option<Money>,
     /// Deprecated from contract v11, for `provenance` (a currency the venue did
     /// not state is derived by the plugin's rule, and says so): read from a
     /// plugin before v11 for the notice the stability list gives, then
@@ -8118,13 +8109,6 @@ pub struct ExternalAccount {
     /// The custodian's own name for it, as a person there would recognise it.
     #[prost(string, tag = "2")]
     pub name: ::prost::alloc::string::String,
-    /// Deprecated from contract v11, for `account_kind` (Q13, reversed on the
-    /// revision, 2026-10-01): the venue's own word, verbatim and for display
-    /// only. A plugin built for v11 leaves it empty; the sidecar accepts it
-    /// from an earlier one for the notice the stability list gives, and the
-    /// dashboard shows it only where no kind is sent; then it is reserved.
-    #[prost(string, tag = "3")]
-    pub venue_account_type: ::prost::alloc::string::String,
     /// The account's kind, converted by the plugin from the venue's own type
     /// (contract v11). For display and for grouping accounts across plugins;
     /// nothing gates on it, and what an account may do is the platform's

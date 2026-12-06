@@ -499,13 +499,11 @@ async fn the_accounts_a_connection_reaches_are_published_as_this_instance_unlink
                 ExternalAccount {
                     external_account_id: "ext-1".into(),
                     name: "Individual Brokerage 1234".into(),
-                    venue_account_type: "Individual".into(),
                     ..Default::default()
                 },
                 ExternalAccount {
                     external_account_id: "ext-nobody-linked".into(),
                     name: "Roth IRA 5678".into(),
-                    venue_account_type: "Roth IRA".into(),
                     ..Default::default()
                 },
             ],
@@ -521,7 +519,7 @@ async fn the_accounts_a_connection_reaches_are_published_as_this_instance_unlink
         .map(|account| account.external_account_id.as_str())
         .collect();
     assert_eq!(reported, ["ext-1", "ext-nobody-linked"]);
-    assert_eq!(event.accounts[1].venue_account_type, "Roth IRA");
+    assert_eq!(event.accounts[1].name, "Roth IRA 5678");
     assert!(
         sidecar.unlinked_now().is_none(),
         "reporting an account is not bringing data for it"
@@ -1683,22 +1681,6 @@ async fn a_statement_is_recorded_against_its_external_accounts_link() {
 async fn a_statements_figures_that_cannot_stand_are_refused_naming_the_field() {
     let (sidecar, bus, _) = registered_at(&["custody"], None, "v31").await;
     let opened = opening(&bus);
-    let mut both = statement("ext-1");
-    both.buying_power = Some(Money {
-        amount: Some(wire("1")),
-        currency_code: "USD".into(),
-        instrument_id: String::new(),
-    });
-    let refused = sidecar
-        .record_holdings_statement(Request::new(both))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), Code::InvalidArgument);
-    assert_eq!(
-        refused.message(),
-        "buying_power is read from a plugin before v7; send it in figures"
-    );
-
     let mut far = statement("ext-1");
     far.figures[0].collateral = vec![meridian_pb::plugin::v1::ReportedCollateral {
         direction: meridian_pb::plugin::v1::CollateralDirection::Posted as i32,
