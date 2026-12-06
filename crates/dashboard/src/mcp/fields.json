@@ -439,6 +439,7 @@
     "LinkExternalAccount": "meridian.v1.LinkExternalAccountRequest",
     "ListAccountAttributes": "meridian.v1.ListAccountAttributesRequest",
     "ListAccountFigures": "meridian.v1.ListAccountFiguresRequest",
+    "ListAccounts": "meridian.v1.ListAccountsRequest",
     "ListActivities": "meridian.v1.ListActivitiesRequest",
     "ListAlerts": "meridian.v1.ListAlertsRequest",
     "ListBars": "meridian.v1.ListBarsRequest",
@@ -485,7 +486,6 @@
     "QueryLake": "meridian.v1.QueryLakeRequest",
     "RaiseAlert": "meridian.v1.RaiseAlertRequest",
     "ReResolveActivity": "meridian.v1.ReResolveActivityRequest",
-    "ReadAccountsForLinking": "meridian.v1.ListAccountsRequest",
     "ReadAgentOrdersDemoOnly": "meridian.v1.ReadAgentOrdersDemoOnlyRequest",
     "ReadCalendar": "meridian.v1.ReadCalendarRequest",
     "ReadJobAnswer": "meridian.v1.ReadJobAnswerRequest",
@@ -651,7 +651,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.Job.reporting_currency",
+      "name": "meridian.v1.Job.reporting_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty answers each account in its base currency",
       "intent": "names the currency a job's figures are converted to (W12.1; approved 2026-10-19)",
@@ -974,7 +974,7 @@
       "type": "repeated message DerivedSeries",
       "empty": "none for a one-off job, and for a standing job none of whose figures is keyed by subject and series",
       "intent": "carries a standing job's figures keyed by subject and series, as its events carry them (W12.4; contract v30, approved 2026-11-09)",
-      "meaning": "each a DerivedSeries as DerivedSeriesUpdatedEvent.values carries it -- its rule the definition and version, its inputs the datasets and the as-of each was read at -- set only for a standing job, so a catch-up after a gap or a loss marker returns what the events carry; read in ReadJobAnswer's pages, the figures first, then these, then what was not evaluated",
+      "meaning": "each a DerivedSeries as DerivedSeriesChangedEvent.values carries it -- its rule the definition and version, its inputs the datasets and the as-of each was read at -- set only for a standing job, so a catch-up after a gap or a loss marker returns what the events carry; read in ReadJobAnswer's pages, the figures first, then these, then what was not evaluated",
       "not_meaning": "a recorded row: published, never recorded; or a one-off job's figures, which figures carries",
       "filled": "decided",
       "filled_by": "analytics",
@@ -3366,7 +3366,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.job_id",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.job_id",
       "type": "identifier message",
       "empty": "never empty",
       "intent": "names the standing job a figure is of (W12.4; approved by 1057)",
@@ -3379,7 +3379,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.client_instance_id",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.client_instance_id",
       "type": "identifier instance",
       "empty": "never empty",
       "intent": "names the instance holding the job that alone hears this event (W12.4; approved 2026-11-09, step 3c's question 2)",
@@ -3392,7 +3392,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.values",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.values",
       "type": "repeated message DerivedSeries",
       "bounds": {
         "count": [
@@ -3411,7 +3411,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.figures",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.figures",
       "type": "repeated message Figure",
       "bounds": {
         "count": [
@@ -3430,7 +3430,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.not_evaluated",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.not_evaluated",
       "type": "repeated message NotEvaluated",
       "bounds": {
         "count": [
@@ -3449,7 +3449,7 @@
       "store": "analytics"
     },
     {
-      "name": "meridian.v1.DerivedSeriesUpdatedEvent.sequence",
+      "name": "meridian.v1.DerivedSeriesChangedEvent.sequence",
       "type": "integer",
       "unit": "events in the job's sequence",
       "empty": "never zero",
@@ -3664,7 +3664,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.EntryMeta.event_time_ns",
+      "name": "meridian.v1.EntryMeta.published_at_ns",
       "type": "moment",
       "empty": "0 for the book's own act",
       "intent": "records when the message that caused the entry was sent",
@@ -8892,7 +8892,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Order.dealt_currency",
+      "name": "meridian.v1.Order.dealt_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the instrument is a pair",
       "intent": "says which currency of a pair the quantity is in",
@@ -8905,7 +8905,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Order.quote_currency",
+      "name": "meridian.v1.Order.quote_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the order is in a currency's cash instrument traded against another currency",
       "intent": "names an FX order's other currency, so a market order names its pair (W11.1)",
@@ -11293,7 +11293,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Placement.destination",
+      "name": "meridian.v1.Placement.destination_venue_id",
       "type": "identifier venue",
       "empty": "empty where the broker chooses",
       "intent": "names the placement's destination (requirement 56)",
@@ -14009,7 +14009,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ProposeOrderRequest.dealt_currency",
+      "name": "meridian.v1.ProposeOrderRequest.dealt_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless a pair",
       "intent": "says the dealt currency of a pair",
@@ -14022,7 +14022,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ProposeOrderRequest.quote_currency",
+      "name": "meridian.v1.ProposeOrderRequest.quote_currency_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the order is in a currency's cash instrument traded against another currency",
       "intent": "names the pair's quote currency on an FX order (W11.1)",
@@ -15344,7 +15344,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.CreatePlacementRequest.destination",
+      "name": "meridian.v1.CreatePlacementRequest.destination_venue_id",
       "type": "identifier venue",
       "empty": "empty where the broker chooses",
       "intent": "names the destination",
@@ -16989,7 +16989,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.ReportValueDateRollRequest.pair",
+      "name": "meridian.v1.ReportValueDateRollRequest.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -18026,7 +18026,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.order",
+      "name": "meridian.v1.OrderChangedEvent.order",
       "type": "message Order",
       "empty": "never unset",
       "intent": "delivers the order as it now stands",
@@ -18039,7 +18039,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.changed",
+      "name": "meridian.v1.OrderChangedEvent.changed",
       "type": "repeated text",
       "empty": "empty on the record's first delivery",
       "intent": "says what changed on the order",
@@ -18052,7 +18052,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.entry",
+      "name": "meridian.v1.OrderChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the change",
@@ -18065,7 +18065,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.journal",
+      "name": "meridian.v1.OrderChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -18078,7 +18078,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.OrderUpdatedEvent.cause",
+      "name": "meridian.v1.OrderChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -18091,7 +18091,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.placement",
+      "name": "meridian.v1.PlacementChangedEvent.placement",
       "type": "message Placement",
       "empty": "never unset",
       "intent": "delivers the placement as it now stands",
@@ -18104,7 +18104,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.changed",
+      "name": "meridian.v1.PlacementChangedEvent.changed",
       "type": "repeated text",
       "empty": "empty on the record's first delivery",
       "intent": "says what changed on the placement",
@@ -18117,7 +18117,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.entry",
+      "name": "meridian.v1.PlacementChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the change",
@@ -18130,7 +18130,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.journal",
+      "name": "meridian.v1.PlacementChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -18143,7 +18143,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.PlacementUpdatedEvent.cause",
+      "name": "meridian.v1.PlacementChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -18299,7 +18299,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.locate",
+      "name": "meridian.v1.LocateChangedEvent.locate",
       "type": "message Locate",
       "empty": "never unset",
       "intent": "delivers the locate as it now stands",
@@ -18312,7 +18312,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.entry",
+      "name": "meridian.v1.LocateChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the change",
@@ -18325,7 +18325,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.journal",
+      "name": "meridian.v1.LocateChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -18338,7 +18338,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.LocateUpdatedEvent.cause",
+      "name": "meridian.v1.LocateChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -18484,8 +18484,8 @@
       "name": "meridian.v1.ListOrdersReply.placements",
       "type": "repeated message Placement",
       "empty": "empty where none is in scope, or none changed above `since`",
-      "intent": "answers the placements, each as PlacementUpdated carries it",
-      "meaning": "each whole; with `since`, those whose last change is above it, which a catch-up of PlacementUpdated reads; a connectivity plugin's, those naming its instance",
+      "intent": "answers the placements, each as PlacementChanged carries it",
+      "meaning": "each whole; with `since`, those whose last change is above it, which a catch-up of PlacementChanged reads; a connectivity plugin's, those naming its instance",
       "not_meaning": "placements outside the reader's scope",
       "filled": "decided",
       "filled_by": "bor",
@@ -19864,7 +19864,7 @@
       "empty": "never unset",
       "intent": "answers the cross as recorded",
       "meaning": "with its minted identifier",
-      "not_meaning": "the orders it filled, which OrderUpdated carries",
+      "not_meaning": "the orders it filled, which OrderChanged carries",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v24",
@@ -19930,12 +19930,12 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.booking",
+      "name": "meridian.v1.BookingChangedEvent.booking",
       "type": "message Booking",
       "empty": "never unset",
       "intent": "delivers the booking whole (W11.30)",
       "meaning": "its whole new state, safe to apply twice",
-      "not_meaning": "the order, which OrderUpdated delivers",
+      "not_meaning": "the order, which OrderChanged delivers",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v24",
@@ -20113,7 +20113,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.Alert.due_by",
+      "name": "meridian.v1.Alert.due_by_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "zero unless the alert is a held booking's; zero too, from v26, where no operations instance is launched or none declares a deadline, and on every held booking raised before v26",
@@ -20450,7 +20450,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.entry",
+      "name": "meridian.v1.BookingChangedEvent.entry",
       "type": "message EntryMeta",
       "empty": "never unset",
       "intent": "says what the book recorded of the act",
@@ -20463,7 +20463,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.journal",
+      "name": "meridian.v1.BookingChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the account's journal",
@@ -20476,7 +20476,7 @@
       "store": "bor"
     },
     {
-      "name": "meridian.v1.BookingUpdatedEvent.cause",
+      "name": "meridian.v1.BookingChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says what caused the change",
@@ -27098,7 +27098,7 @@
       "store": "dashboard"
     },
     {
-      "name": "meridian.v1.TicketAuthor.instance",
+      "name": "meridian.v1.TicketAuthor.instance_id",
       "type": "identifier instance",
       "empty": "empty but for a plugin's filing",
       "intent": "names the plugin instance that filed for the person",
@@ -27194,7 +27194,7 @@
       "store": "dashboard"
     },
     {
-      "name": "meridian.v1.TicketNote.noted_ns",
+      "name": "meridian.v1.TicketNote.noted_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -27331,7 +27331,7 @@
       "store": "dashboard"
     },
     {
-      "name": "meridian.v1.Notice.changed_ns",
+      "name": "meridian.v1.Notice.changed_at_ns",
       "type": "moment",
       "unit": "nanoseconds since the epoch",
       "empty": "never 0",
@@ -31584,7 +31584,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.SpotDateInputs.pair",
+      "name": "meridian.v1.SpotDateInputs.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -31630,7 +31630,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.TenorDateInputs.pair",
+      "name": "meridian.v1.TenorDateInputs.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -31823,7 +31823,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.SpotDateRule.pair",
+      "name": "meridian.v1.SpotDateRule.pair_instrument_ids",
       "type": "repeated identifier instrument",
       "bounds": {
         "count": [
@@ -35367,7 +35367,7 @@
       "store": "instrument"
     },
     {
-      "name": "meridian.v1.Bond.stripped_from",
+      "name": "meridian.v1.Bond.stripped_from_instrument_id",
       "type": "identifier instrument",
       "empty": "empty unless the security type is TINT or TPRN",
       "intent": "links a STRIPS component to its whole bond",
@@ -39089,7 +39089,7 @@
       "store": "lake"
     },
     {
-      "name": "meridian.v1.SourceChoice.named",
+      "name": "meridian.v1.SourceChoice.named_datasets",
       "type": "repeated identifier dataset",
       "bounds": {
         "count": [
@@ -52005,7 +52005,7 @@
       "name": "meridian.v1.StoredSpan.bytes",
       "type": "integer",
       "unit": "bytes",
-      "empty": "0 where nothing of the kind is archived, or the instance has no archive; none in the conductor's spans of the archive (ReadMoves), which the plugin's report says",
+      "empty": "0 where nothing of the kind is archived, or the instance has no archive; none in the conductor's spans of the archive (ListMoves), which the plugin's report says",
       "intent": "says how much of the instance's archive the kind uses, which its bound is counted against",
       "meaning": "the bytes of the kind's units the plugin's index holds archived, a restored unit still counted, as the SDK sums them; the archive's bound is MERIDIAN_ARCHIVE_MOST_BYTES",
       "not_meaning": "the bytes the plugin's storage uses, which the volume the deployment sizes bounds",
@@ -54071,8 +54071,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.custodial_position_updated",
-      "type": "message CustodialPositionUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.custodial_position_changed",
+      "type": "message CustodialPositionChangedEvent",
       "empty": "unset unless the delivery is a custodial position that changed",
       "intent": "delivers a custodial position that changed (W2.6)",
       "meaning": "the position's whole new state, within the plugin's read scope",
@@ -54490,7 +54490,7 @@
       },
       "empty": "none: not a standing job's results",
       "intent": "selects a standing job's results (W4.3, W12.4; contract v30, approved by 1057)",
-      "meaning": "standing jobs the plugin registered by RunJob with Job.standing, set only with the row DerivedSeriesUpdated; one the plugin did not register is refused NOT_FOUND naming it; while the subscription is open the sidecar renews each in RenewJobs",
+      "meaning": "standing jobs the plugin registered by RunJob with Job.standing, set only with the row DerivedSeriesChanged; one the plugin did not register is refused NOT_FOUND naming it; while the subscription is open the sidecar renews each in RenewJobs",
       "not_meaning": "a one-off job, whose finishing JobFinished tells",
       "filled": "as-reported",
       "filled_by": "plugin",
@@ -54630,8 +54630,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.order_updated",
-      "type": "message OrderUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.order_changed",
+      "type": "message OrderChangedEvent",
       "empty": "unset unless the delivery is an order that changed",
       "intent": "delivers an order that changed (W11.13)",
       "meaning": "the order's whole new state with what changed, within the plugin's read scope",
@@ -54643,8 +54643,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.placement_updated",
-      "type": "message PlacementUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.placement_changed",
+      "type": "message PlacementChangedEvent",
       "empty": "unset unless the delivery is a placement that changed",
       "intent": "delivers a placement that changed (W11.13)",
       "meaning": "the placement's whole new state, within the plugin's read scope; to a connectivity plugin only at the instance the placement names (matrix/directed.tsv)",
@@ -54661,7 +54661,7 @@
       "empty": "unset unless the delivery is an execution the book recorded",
       "intent": "delivers an execution the book recorded (W11.13)",
       "meaning": "the execution's whole record, a superseding one included, within the plugin's read scope",
-      "not_meaning": "a booking, which BookingUpdated delivers from v24",
+      "not_meaning": "a booking, which BookingChanged delivers from v24",
       "filled": "decided",
       "filled_by": "bor",
       "since": "v22",
@@ -54669,7 +54669,7 @@
         {
           "version": "v24",
           "kind": "clarified",
-          "what": "a booking is delivered by BookingUpdated from v24 (W11.30)"
+          "what": "a booking is delivered by BookingChanged from v24 (W11.30)"
         }
       ],
       "stability": "preview",
@@ -54702,8 +54702,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.locate_updated",
-      "type": "message LocateUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.locate_changed",
+      "type": "message LocateChangedEvent",
       "empty": "unset unless the delivery is a locate that changed",
       "intent": "delivers a locate that changed (W11.18)",
       "meaning": "the locate's whole new state with its uses, within the plugin's read scope",
@@ -54877,16 +54877,16 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.ReadAccountsForLinkingParams.acting_for",
+      "name": "meridian.plugin.v1.ListAccountsParams.acting_for",
       "type": "message CallerAssertion",
       "required": [
         {
-          "row": "ReadAccountsForLinking",
+          "row": "ListAccounts",
           "since": "v2"
         }
       ],
       "empty": "never unset: the sidecar refuses a read of the deployment's configuration sent for no one",
-      "intent": "names the person ReadAccountsForLinking is sent for",
+      "intent": "names the person ListAccounts is sent for",
       "meaning": "the assertion the plugin was handed for them, the same bytes, never altered; answered only in a session at admin, opened by Manage, and stamped with the person (W4.9, W6.4)",
       "not_meaning": "the plugin's own identity, which the sidecar knows",
       "filled": "as-reported",
@@ -57235,8 +57235,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.booking_updated",
-      "type": "message BookingUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.booking_changed",
+      "type": "message BookingChangedEvent",
       "empty": "unset unless the delivery is a booking that changed",
       "intent": "delivers a booking that changed (W11.30)",
       "meaning": "the booking's whole new state with its entry, within the plugin's read scope",
@@ -59375,8 +59375,8 @@
       "store": "sidecar"
     },
     {
-      "name": "meridian.plugin.v1.Delivery.derived_series_updated",
-      "type": "message DerivedSeriesUpdatedEvent",
+      "name": "meridian.plugin.v1.Delivery.derived_series_changed",
+      "type": "message DerivedSeriesChangedEvent",
       "empty": "unset unless the delivery is a standing job's figures for this instance",
       "intent": "delivers a standing job's recomputed figures (W12.4; contract v30)",
       "meaning": "figures of a job this instance holds, latest first per job and figure key under load; after a gap in the job's sequence or a loss marker the plugin reads the job's answer again (ReadJobAnswer)",
@@ -62508,7 +62508,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.position",
+      "name": "meridian.v1.CustodialPositionChangedEvent.position",
       "type": "message CustodialPosition",
       "empty": "never unset",
       "intent": "carries the custodial position that changed",
@@ -62521,7 +62521,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.statement_id",
+      "name": "meridian.v1.CustodialPositionChangedEvent.statement_id",
       "type": "text",
       "empty": "empty for a change no statement caused, as a record merged into another",
       "intent": "names the statement that changed the position",
@@ -62534,7 +62534,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.previous_quantity",
+      "name": "meridian.v1.CustodialPositionChangedEvent.previous_quantity",
       "type": "Decimal",
       "bounds": {
         "digits": 38,
@@ -62555,7 +62555,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.journal",
+      "name": "meridian.v1.CustodialPositionChangedEvent.journal",
       "type": "message JournalRef",
       "empty": "never unset",
       "intent": "says where the change sits in the street's record",
@@ -62568,7 +62568,7 @@
       "store": "street"
     },
     {
-      "name": "meridian.v1.CustodialPositionUpdatedEvent.cause",
+      "name": "meridian.v1.CustodialPositionChangedEvent.cause",
       "type": "message ChangeCause",
       "empty": "never unset",
       "intent": "says who caused the change",

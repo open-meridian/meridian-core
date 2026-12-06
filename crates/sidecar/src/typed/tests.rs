@@ -16,7 +16,7 @@ use meridian_domain::v1::{
 use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 use meridian_pb::plugin::v1::{
     AssetClass, Decimal, ExternalAccount, HoldingSide, Identifier, LinkExternalAccountParams,
-    Money, ReadAccountsForLinkingParams, RecordHoldingParams, RecordHoldingsStatementParams,
+    ListAccountsParams, Money, RecordHoldingParams, RecordHoldingsStatementParams,
     ReportExternalAccountsParams, ReportMissingInstrumentParams, ReportSyncStatusParams,
 };
 use meridian_pb::v1::sidecar_service_server::SidecarService;
@@ -32,19 +32,19 @@ use crate::grants::Contract;
 use crate::service::{Identity, Sidecar};
 
 const RECORD_HOLDING: &str = "platform.street.command.record-holding";
-const INSTRUMENT_MISSING: &str = "platform.reference.event.instrument-missing";
+const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
 
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.street.command.record-holding\tcommand\tcustody\tstreet\n\
-         platform.reference.event.instrument-missing\tevent\tcustody\tinstrument\n\
-         platform.custody.*.event.sync-status\tevent\tcustody\tdashboard\n\
-         platform.custody.*.event.external-accounts\tevent\tcustody\tdashboard\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
-         platform.street.command.record-statement\tcommand\tcustody\tstreet\n\
+         platform.reference.event.missing-instrument-detected\tevent\tcustody\tinstrument\n\
+         platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard\n\
+         platform.custody.*.event.external-accounts-reported\tevent\tcustody\tdashboard\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.street.command.record-holdings-statement\tcommand\tcustody\tstreet\n\
          platform.config.command.link-external-account\tcommand\tcustody\tconductor\n\
-         platform.config.query.accounts\tquery\tcustody\tconductor\n\
+         platform.config.query.list-accounts\tquery\tcustody\tconductor\n\
          platform.reference.query.resolve-identifier\tquery\tcustody\tinstrument\n\
          platform.street.query.list-custodial-positions\tquery\toperations\tstreet\n\
          platform.street.query.list-statements\tquery\toperations\tstreet\n\
@@ -411,7 +411,8 @@ async fn an_asset_class_the_contract_does_not_define_is_refused_naming_the_field
 #[tokio::test]
 async fn a_sync_status_is_published_as_this_instance_and_its_account() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -433,7 +434,8 @@ async fn an_unlinked_accounts_sync_status_is_published_and_its_holdings_are_stil
     // link, with no account. Nothing is recorded against the account, and a
     // holding from it is refused exactly as before.
     let (sidecar, bus, recorded) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -464,7 +466,8 @@ async fn an_unlinked_accounts_sync_status_is_published_and_its_holdings_are_stil
 #[tokio::test]
 async fn a_sync_status_carries_why_and_how_fresh_as_the_plugin_said() {
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.sync-status-reported");
     sidecar
         .report_sync_status(Request::new(ReportSyncStatusParams {
             source: "snaptrade".into(),
@@ -488,7 +491,8 @@ async fn the_accounts_a_connection_reaches_are_published_as_this_instance_unlink
     // W2.8: before anything is recorded, so nothing is refused for want of a
     // link. The instance is the topic's, which is the one a link names.
     let (sidecar, bus, _) = registered(&["custody"]).await;
-    let mut listening = bus.subscribe_every("platform.custody.snaptrade-1.event.external-accounts");
+    let mut listening =
+        bus.subscribe_every("platform.custody.snaptrade-1.event.external-accounts-reported");
     sidecar
         .report_external_accounts(Request::new(ReportExternalAccountsParams {
             accounts: vec![
@@ -1082,9 +1086,9 @@ fn the_sidecars_stamp_names_a_person_as_one_by_itself() {
 #[tokio::test]
 async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_something() {
     let (sidecar, key, _) = for_people().await;
-    sidecar
-        .bus
-        .serve("platform.street.command.record-statement", |envelope| {
+    sidecar.bus.serve(
+        "platform.street.command.record-holdings-statement",
+        |envelope| {
             let meta = envelope.meta.clone().unwrap_or_default();
             assert_eq!(meta.acting_for_subject, "local|ada");
             // Contract 31, row 74: the person it acts for, stamped as one.
@@ -1100,12 +1104,13 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
                 }
                 .encode_to_vec(),
             ))
-        });
+        },
+    );
     // Since contract 31 every statement names its external account, so a
     // command naming no account is sent by the generic path directly.
     let send = |access| {
         sidecar.command_typed::<_, meridian_domain::v1::RecordHoldingsStatementReply>(
-            "platform.street.command.record-statement",
+            "platform.street.command.record-holdings-statement",
             "meridian.v1.RecordHoldingsStatementRequest",
             meridian_domain::v1::RecordHoldingsStatementRequest {
                 source: "snaptrade".into(),
@@ -1128,7 +1133,7 @@ async fn a_command_naming_no_account_is_sent_for_somebody_who_may_write_somethin
 // ── The deployment's configuration, for a deployment admin (W6.4) ───────────
 
 const LINK: &str = "platform.config.command.link-external-account";
-const ACCOUNTS: &str = "platform.config.query.accounts";
+const ACCOUNTS: &str = "platform.config.query.list-accounts";
 
 /// What the conductor heard: each link, and whom it was for.
 type Heard = Arc<Mutex<Vec<(LinkExternalAccountRequest, String)>>>;
@@ -1391,7 +1396,7 @@ async fn a_link_is_refused_for_an_external_account_this_plugin_did_not_report() 
 async fn the_deployments_accounts_are_read_only_for_a_deployment_admin() {
     let (sidecar, key, _, readers) = linking(&[]).await;
     let read = sidecar
-        .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+        .list_accounts(Request::new(ListAccountsParams {
             acting_for: Some(signed(&key, Held::default(), true)),
         }))
         .await
@@ -1417,9 +1422,7 @@ async fn the_deployments_accounts_are_read_only_for_a_deployment_admin() {
     );
     for by in [None, Some(signed(&key, reading(&["ACC-1"]), false))] {
         let refused = sidecar
-            .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
-                acting_for: by,
-            }))
+            .list_accounts(Request::new(ListAccountsParams { acting_for: by }))
             .await
             .unwrap_err();
         assert_eq!(refused.code(), Code::PermissionDenied);
@@ -1522,7 +1525,7 @@ async fn a_plugin_admin_links_to_an_existing_account_and_never_names_a_new_one()
     );
     assert_eq!(heard.lock().unwrap().len(), 1, "the refusal reached nobody");
     sidecar
-        .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+        .list_accounts(Request::new(ListAccountsParams {
             acting_for: manage(),
         }))
         .await
@@ -1602,7 +1605,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
 
 // ── Contract v7: a statement's account and figures, reads within a scope ────
 
-const RECORD_STATEMENT: &str = "platform.street.command.record-statement";
+const RECORD_STATEMENT: &str = "platform.street.command.record-holdings-statement";
 
 /// A street store that keeps each statement it is asked to open.
 fn opening(bus: &Bus) -> Arc<Mutex<Vec<meridian_domain::v1::RecordHoldingsStatementRequest>>> {
@@ -1834,7 +1837,7 @@ async fn before_the_book_holds_the_account() -> Sidecar {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -1907,7 +1910,7 @@ async fn an_incomplete_command_reaches_the_plugin_with_each_missing_field() {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -1982,7 +1985,7 @@ async fn a_command_the_book_could_not_check_is_unavailable_to_try_again() {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -2617,7 +2620,7 @@ async fn a_service_account_administers_nothing_whatever_it_holds() {
             refused.message()
         );
         let refused = sidecar
-            .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+            .list_accounts(Request::new(ListAccountsParams {
                 acting_for: Some(service_account(&key, Held::default(), level)),
             }))
             .await
@@ -2750,7 +2753,7 @@ async fn a_component_refusing_for_load_is_resource_exhausted_with_its_retry_afte
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.book.command.record-break\tcommand\toperations\tbor\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\nbor\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\n",
     )
@@ -2822,7 +2825,7 @@ async fn a_write_past_the_plugin_s_share_is_held_and_one_past_its_deadline_is_re
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.lake.command.record-prices\tcommand\tdata\tlake\n\
          platform.lake.command.decline-want\tcommand\tdata\tlake\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\ndata\trole\nlake\tcomponent\nsidecar\tcomponent\nconductor\tcomponent\n",
     )
     .unwrap();

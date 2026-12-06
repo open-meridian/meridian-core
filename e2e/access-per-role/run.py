@@ -212,7 +212,7 @@ def run():
     # before step 4 launches `both`'s sidecar again.
     logs = re.sub(r"\x1b\[[0-9;]*m", "", compose("logs", "--no-color", check=False).stdout)
     acts = [line for line in logs.splitlines() if "sent for a person" in line]
-    for topic, role in [("record-opening-balance", "operations"), ("record-statement", "custody"),
+    for topic, role in [("record-opening-balance", "operations"), ("record-holdings-statement", "custody"),
                         ("link-external-account", "custody")]:
         must(any(topic in line and f'roles="{role}"' in line for line in acts),
              f"step 7: no {topic} sent for a person was logged with the role {role}")

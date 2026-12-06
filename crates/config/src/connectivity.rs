@@ -46,8 +46,8 @@ use crate::store::{Author, HeldMapping, Snapshot};
 pub const SET_CONNECTIVITY_AVAILABLE: &str = "platform.config.command.set-connectivity-available";
 pub const LINK_CONNECTIVITY: &str = "platform.config.command.link-connectivity";
 pub const MAP_VENUE_ACCOUNT: &str = "platform.config.command.map-venue-account";
-pub const VENUE_CATALOGUE: &str = "platform.config.event.venue-catalogue";
-pub const READ_VENUE_CATALOGUE: &str = "platform.config.query.venue-catalogue";
+pub const VENUE_CATALOGUE: &str = "platform.config.event.venue-catalogue-reported";
+pub const READ_VENUE_CATALOGUE: &str = "platform.config.query.read-venue-catalogue";
 
 /// The role that reaches a venue, and the one it is linked to.
 pub const CONNECTIVITY: &str = "connectivity";

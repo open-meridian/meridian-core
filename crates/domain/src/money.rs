@@ -260,7 +260,7 @@ monies! {
     RecordOpeningBalanceRequest { positions }
     RecordAccountFiguresRequest { agreements }
     RecordBreakRequest { differences }
-    CustodialPositionUpdatedEvent { position }
+    CustodialPositionChangedEvent { position }
     ActivityRecordedEvent { activity }
     ListActivitiesReply { activities }
     ListCustodialPositionsReply { positions, unresolved }
@@ -294,8 +294,8 @@ monies! {
     OrderReply { order }
     PlacementReply { placement }
     FactReply { placement, execution, order, charge }
-    OrderUpdatedEvent { order }
-    PlacementUpdatedEvent { placement }
+    OrderChangedEvent { order }
+    PlacementChangedEvent { placement }
     ExecutionRecordedEvent { execution }
     ListOrdersReply { orders, placements, executions }
     // Venue-originated fills and the lake's outcomes (contract v23).
@@ -314,7 +314,7 @@ monies! {
     RecordSleeveCrossRequest { sleeve_cross }
     BookingReply { booking }
     SleeveCrossReply { sleeve_cross }
-    BookingUpdatedEvent { booking }
+    BookingChangedEvent { booking }
     ListBookingsReply { bookings }
     // Execution costs (contract v27, W10.11).
     ExecutionCost { benchmark_price, execution_price, notional }

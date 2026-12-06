@@ -91,8 +91,8 @@ FRONT_DOOR = os.environ.get("E2E_FRONT_DOOR", f"http://sidecar-{INSTANCE}:9292")
 # Obviously fake, and the same value the target greps the logs for.
 SECRET = os.environ.get("E2E_SETTING_SECRET", "sk-test-not-a-real-key-e2e")
 BROKER = os.environ.get("E2E_BROKER", "nats://tests:tests-dev-only@nats:4222")
-REPORT_TOPICS = ("platform.deployment.event.plugin-report",
-                 "platform.deployment.event.component-report")
+REPORT_TOPICS = ("platform.deployment.event.plugin-reported",
+                 "platform.deployment.event.component-reported")
 # Every page body the run fetched, to look for the secret in.
 PAGES = []
 

@@ -933,9 +933,9 @@ mod tests {
         Contract::parse(
             "topic\tkind\tpublisher\tsubscriber\n\
              platform.street.command.record-holding\tcommand\tcustody\tstreet\n\
-             platform.reference.event.instrument-missing\tevent\tcustody\tinstrument\n\
+             platform.reference.event.missing-instrument-detected\tevent\tcustody\tinstrument\n\
              platform.reference.query.resolve-identifier\tquery\tcustody\tinstrument\n\
-             platform.custody.*.event.sync-status\tevent\tcustody\tdashboard\n\
+             platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard\n\
              platform.reference.event.instrument-applied\tevent\tinstrument\tcustody\n\
              platform.street.event.*\tevent\tstreet\treporting\n",
             "name\tkind\ncustody\trole\nreporting\trole\noms\trole\nstreet\tcomponent\n",

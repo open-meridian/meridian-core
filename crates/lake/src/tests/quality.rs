@@ -28,7 +28,7 @@ fn judged(mut price: Price, state: QualityState, reasons: &[QualityReason]) -> P
 
 fn named(dataset: &str, include_quarantined: bool) -> SourceChoice {
     SourceChoice {
-        named: vec![dataset.into()],
+        named_datasets: vec![dataset.into()],
         include_quarantined,
         ..Default::default()
     }

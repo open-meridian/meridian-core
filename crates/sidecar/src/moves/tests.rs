@@ -40,7 +40,7 @@ fn key() -> SigningKey {
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.config.command.record-move\tcommand\tsidecar\tconductor\n",
         "name\tkind\ncustody\trole\noperations\trole\nsidecar\tcomponent\n\
          conductor\tcomponent\n",

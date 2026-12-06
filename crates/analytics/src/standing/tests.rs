@@ -593,25 +593,25 @@ fn moved_position(c: &Arc<Coordinator>, account: &str) {
     );
 }
 
-/// Every `DerivedSeriesUpdated` published, from now.
-struct Published(Arc<Mutex<Vec<DerivedSeriesUpdatedEvent>>>);
+/// Every `DerivedSeriesChanged` published, from now.
+struct Published(Arc<Mutex<Vec<DerivedSeriesChangedEvent>>>);
 
 impl Published {
     fn hear(bus: &Arc<Bus>) -> Published {
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let mut subscription = bus.subscribe_every(topics::DERIVED_SERIES_UPDATED);
+        let mut subscription = bus.subscribe_every(topics::DERIVED_SERIES_CHANGED);
         let keeping = Arc::clone(&heard);
         tokio::spawn(async move {
             while let Some(delivery) = subscription.recv().await {
                 keeping.lock().unwrap().push(
-                    DerivedSeriesUpdatedEvent::decode(&delivery.envelope.payload[..]).unwrap(),
+                    DerivedSeriesChangedEvent::decode(&delivery.envelope.payload[..]).unwrap(),
                 );
             }
         });
         Published(heard)
     }
 
-    async fn settled(&self) -> Vec<DerivedSeriesUpdatedEvent> {
+    async fn settled(&self) -> Vec<DerivedSeriesChangedEvent> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         self.0.lock().unwrap().clone()
     }

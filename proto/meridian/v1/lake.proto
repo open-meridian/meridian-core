@@ -974,7 +974,7 @@ message SourceChoice {
   bool default = 1;
 
   // These datasets, in this order: 0 to 16.
-  repeated string named = 2;
+  repeated string named_datasets = 2;
 
   // Every dataset the reader is entitled to, each row naming its own.
   bool side_by_side = 3;

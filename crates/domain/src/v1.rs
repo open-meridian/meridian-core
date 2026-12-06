@@ -2362,7 +2362,7 @@ pub struct SettlementDateRule {
 pub struct SpotDateRule {
     /// Two `INS-` IDs, each a cash instrument.
     #[prost(string, repeated, tag = "1")]
-    pub pair: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub pair_instrument_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(int32, tag = "2")]
     pub lag_days: i32,
     /// The calendars an intermediate day must be good in to count.
@@ -2604,7 +2604,7 @@ pub struct SettlementDateInputs {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SpotDateInputs {
     #[prost(string, repeated, tag = "1")]
-    pub pair: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub pair_instrument_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, tag = "2")]
     pub trade_date: ::prost::alloc::string::String,
     /// In place of trade_date: the moment, its trade date taken through the
@@ -2616,7 +2616,7 @@ pub struct SpotDateInputs {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TenorDateInputs {
     #[prost(string, repeated, tag = "1")]
-    pub pair: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub pair_instrument_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "2")]
     pub tenor: ::core::option::Option<Tenor>,
     #[prost(string, tag = "3")]
@@ -3665,7 +3665,7 @@ pub struct Bond {
     /// The whole bond's INS- record, a term on the record and never inferred.
     /// Empty unless the security type is TINT or TPRN.
     #[prost(string, tag = "35")]
-    pub stripped_from: ::prost::alloc::string::String,
+    pub stripped_from_instrument_id: ::prost::alloc::string::String,
 }
 /// Contract v29: a floater's terms -- its index, spread, multiplier, cap, floor,
 /// reset and lookback (ARRC's in-arrears convention) -- on a bond or a tranche.
@@ -7586,7 +7586,7 @@ pub struct StatementRecordedEvent {
 }
 /// A custodial position that changed, and the statement that changed it.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CustodialPositionUpdatedEvent {
+pub struct CustodialPositionChangedEvent {
     #[prost(message, optional, tag = "1")]
     pub position: ::core::option::Option<CustodialPosition>,
     /// The statement that caused this. Lets a reader explain any position by
@@ -8604,7 +8604,7 @@ pub struct EntryMeta {
     /// The time on the message that caused it, and when the book received it;
     /// when it committed is the cause's committed_at_ns.
     #[prost(int64, tag = "4")]
-    pub event_time_ns: i64,
+    pub published_at_ns: i64,
     #[prost(int64, tag = "5")]
     pub received_at_ns: i64,
     /// ISO 8601: the business date it stands for.
@@ -9744,12 +9744,12 @@ pub struct Order {
     pub stop_price: ::core::option::Option<Money>,
     /// On a pair: the dealt currency, by its cash instrument's ID.
     #[prost(string, tag = "11")]
-    pub dealt_currency: ::prost::alloc::string::String,
+    pub dealt_currency_instrument_id: ::prost::alloc::string::String,
     /// Contract v23 (W11.1): on an FX order, the pair's quote currency by its
     /// cash instrument's ID, so with the order's instrument, the base
     /// currency's, it names the pair; a limit or stop is in it.
     #[prost(string, tag = "44")]
-    pub quote_currency: ::prost::alloc::string::String,
+    pub quote_currency_instrument_id: ::prost::alloc::string::String,
     /// A slot of optional legs (FX swaps, spreads; step 5's Q26).
     #[prost(message, repeated, tag = "12")]
     pub legs: ::prost::alloc::vec::Vec<Leg>,
@@ -10217,7 +10217,7 @@ pub struct Placement {
     /// and route type by the `ems`; the routing time as the connectivity
     /// plugin sent it, on its acknowledgement.
     #[prost(string, tag = "11")]
-    pub destination: ::prost::alloc::string::String,
+    pub destination_venue_id: ::prost::alloc::string::String,
     #[prost(enumeration = "RouteType", tag = "12")]
     pub route_type: i32,
     #[prost(int64, tag = "13")]
@@ -10781,7 +10781,7 @@ pub struct ProposeOrderRequest {
     #[prost(message, optional, tag = "9")]
     pub limit_price: ::core::option::Option<Money>,
     #[prost(string, tag = "10")]
-    pub dealt_currency: ::prost::alloc::string::String,
+    pub dealt_currency_instrument_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "11")]
     pub legs: ::prost::alloc::vec::Vec<Leg>,
     #[prost(message, optional, tag = "12")]
@@ -10835,10 +10835,10 @@ pub struct ProposeOrderRequest {
     pub execution_instructions: ::prost::alloc::vec::Vec<i32>,
     /// Contract v23 (W11.1): an FX order's quote currency, by its cash
     /// instrument's ID. One naming the order's own instrument is refused
-    /// INVALID_ARGUMENT naming `quote_currency`; a limit or stop priced in
+    /// INVALID_ARGUMENT naming `quote_currency_instrument_id`; a limit or stop priced in
     /// another currency INVALID_ARGUMENT naming `limit_price` or `stop_price`.
     #[prost(string, tag = "35")]
-    pub quote_currency: ::prost::alloc::string::String,
+    pub quote_currency_instrument_id: ::prost::alloc::string::String,
     /// Contract v24 (W11.1; the order-path plan's v24 item 6): the `oms`'s
     /// block order, in the allocation account, naming its members, each a
     /// released order of one instrument and side in no other live block
@@ -11007,7 +11007,7 @@ pub struct CreatePlacementRequest {
     #[prost(message, optional, tag = "7")]
     pub strategy: ::core::option::Option<StrategyInstruction>,
     #[prost(string, tag = "8")]
-    pub destination: ::prost::alloc::string::String,
+    pub destination_venue_id: ::prost::alloc::string::String,
     #[prost(enumeration = "RouteType", tag = "9")]
     pub route_type: i32,
     #[prost(string, repeated, tag = "10")]
@@ -11483,7 +11483,7 @@ pub struct ReportValueDateRollRequest {
     pub venue_account_code: ::prost::alloc::string::String,
     /// The pair's two cash instruments, as the date read's spot inputs name it.
     #[prost(string, repeated, tag = "3")]
-    pub pair: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub pair_instrument_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// ISO 8601: the value date left, and the date read's answer moved to,
     /// with its basis.
     #[prost(string, tag = "4")]
@@ -11581,7 +11581,7 @@ pub struct LocateReply {
     pub journal: ::core::option::Option<::meridian_pb::v1::JournalRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct OrderUpdatedEvent {
+pub struct OrderChangedEvent {
     #[prost(message, optional, tag = "1")]
     pub order: ::core::option::Option<Order>,
     /// What changed, by field.
@@ -11597,7 +11597,7 @@ pub struct OrderUpdatedEvent {
 /// To the `ems`, `oms` and `compliance` within scope, and to the
 /// connectivity plugin it names, alone of its role (matrix/directed.tsv).
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PlacementUpdatedEvent {
+pub struct PlacementChangedEvent {
     #[prost(message, optional, tag = "1")]
     pub placement: ::core::option::Option<Placement>,
     #[prost(string, repeated, tag = "2")]
@@ -11643,7 +11643,7 @@ pub struct TradingInstructionChangedEvent {
     pub cause: ::core::option::Option<::meridian_pb::v1::ChangeCause>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct LocateUpdatedEvent {
+pub struct LocateChangedEvent {
     #[prost(message, optional, tag = "1")]
     pub locate: ::core::option::Option<Locate>,
     #[prost(message, optional, tag = "2")]
@@ -11999,7 +11999,7 @@ pub struct Alert {
     /// affirmation_deadline falls on the trade date, in the deployment's time
     /// zone; zero otherwise.
     #[prost(int64, tag = "7")]
-    pub due_by: i64,
+    pub due_by_ns: i64,
     /// Its latest entry, which a catch-up reads it by (W4.3).
     #[prost(message, optional, tag = "8")]
     pub last_change: ::core::option::Option<::meridian_pb::v1::JournalRef>,
@@ -12257,7 +12257,7 @@ pub struct AlertReply {
 /// W11.30: to `operations`, `oms`, `compliance`, `portfolio` and `reporting`
 /// within scope, by the account the booking is in.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct BookingUpdatedEvent {
+pub struct BookingChangedEvent {
     /// Its whole new state, safe to apply twice.
     #[prost(message, optional, tag = "1")]
     pub booking: ::core::option::Option<Booking>,
@@ -16502,7 +16502,7 @@ pub struct SourceChoice {
     pub default: bool,
     /// These datasets, in this order: 0 to 16.
     #[prost(string, repeated, tag = "2")]
-    pub named: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub named_datasets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Every dataset the reader is entitled to, each row naming its own.
     #[prost(bool, tag = "3")]
     pub side_by_side: bool,
@@ -20007,7 +20007,7 @@ pub struct Job {
     /// converted to, by its `INS-` ID; empty answers each account in its base
     /// currency.
     #[prost(string, tag = "6")]
-    pub reporting_currency: ::prost::alloc::string::String,
+    pub reporting_currency_instrument_id: ::prost::alloc::string::String,
     /// Contract v28: each an underlying, an expiration window or series keys;
     /// series not held are priced from their chain rows, never minted (ruling
     /// 561). None: the job is over its accounts alone.
@@ -20108,7 +20108,7 @@ pub struct JobAnswer {
     #[prost(string, tag = "5")]
     pub next_cursor: ::prost::alloc::string::String,
     /// Contract v30 (W12.4; approved 2026-11-09): a standing job's figures keyed
-    /// by subject and series, each as DerivedSeriesUpdatedEvent.values carries
+    /// by subject and series, each as DerivedSeriesChangedEvent.values carries
     /// it, set only for a standing job, so a catch-up after a gap or a loss
     /// marker returns what the events carry. Paged after the figures, before
     /// what was not evaluated. None for a one-off job.
@@ -20526,7 +20526,7 @@ pub struct RenewJobsReply {
 /// marker the reader reads the job's whole answer again (ReadJobAnswer) and
 /// applies the events above it.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct DerivedSeriesUpdatedEvent {
+pub struct DerivedSeriesChangedEvent {
     /// The standing job, as RunJobReply.job_id: the same for every holder.
     #[prost(string, tag = "1")]
     pub job_id: ::prost::alloc::string::String,

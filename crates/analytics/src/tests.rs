@@ -324,7 +324,7 @@ pub(crate) fn stores() -> Stores {
             if *quarantined.lock().unwrap() && wanted.contains(&AAPL) {
                 let sources = request.sources.clone().unwrap_or_default();
                 let named = sources.include_quarantined
-                    && sources.named == vec!["alpaca-1:daily".to_string()];
+                    && sources.named_datasets == vec!["alpaca-1:daily".to_string()];
                 for p in reply.prices.iter_mut() {
                     let meta = p.meta.as_mut().unwrap();
                     if meta.subjects[0].entity_id == AAPL && p.kind == PriceKind::Close as i32 {
@@ -417,7 +417,7 @@ pub(crate) fn job(measures: &[(&str, &[&str], &str)]) -> RunJobRequest {
             account_ids: vec!["ACC-1".into()],
             inputs: None,
             business_date: String::new(),
-            reporting_currency: String::new(),
+            reporting_currency_instrument_id: String::new(),
             chains: Vec::new(),
             scenario_set: None,
             scenario_ref: None,
@@ -1395,12 +1395,12 @@ async fn an_execution_cost_job_reads_the_order_path_and_records_its_rows() {
             entries: vec![
                 EntryMeta {
                     kind: "order-proposed".into(),
-                    event_time_ns: NOW - 1_000,
+                    published_at_ns: NOW - 1_000,
                     ..Default::default()
                 },
                 EntryMeta {
                     kind: "order-released".into(),
-                    event_time_ns: NOW - 5,
+                    published_at_ns: NOW - 5,
                     ..Default::default()
                 },
             ],
@@ -1686,7 +1686,10 @@ fn chain_stores_paying(
             if *quarantined.lock().unwrap() {
                 let sources = request.sources.clone().unwrap_or_default();
                 if sources.include_quarantined {
-                    assert_eq!(sources.named, vec!["tradier-1:options".to_string()]);
+                    assert_eq!(
+                        sources.named_datasets,
+                        vec!["tradier-1:options".to_string()]
+                    );
                     let deep = reply.quotes[2].meta.as_mut().unwrap();
                     deep.quality = QualityState::Invalid as i32;
                     deep.quality_reasons = vec![QualityReason::CrossedQuote as i32];

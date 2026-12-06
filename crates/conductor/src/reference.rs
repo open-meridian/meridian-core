@@ -23,7 +23,7 @@
 //! 2026-10-24): the bus delivers at most once, so a store not yet listening
 //! when the round is handed on misses it, and until the next daily round
 //! would send by the open schemes alone. The store says it started, as every
-//! component does (W5.20, `platform.deployment.event.component-report`,
+//! component does (W5.20, `platform.deployment.event.component-reported`,
 //! after it has subscribed); the puller hears it and, for a store started
 //! after its last hand-off, hands the round on again at once.
 
@@ -71,7 +71,7 @@ pub const AGAIN_AFTER: Duration = Duration::from_secs(300);
 pub const FIRST_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// Where each component says what it runs and when it started (W5.20).
-pub const COMPONENT_REPORT: &str = "platform.deployment.event.component-report";
+pub const COMPONENT_REPORT: &str = "platform.deployment.event.component-reported";
 
 /// The component the round is handed to.
 pub const STORE_COMPONENT: &str = "instrument";

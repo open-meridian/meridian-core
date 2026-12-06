@@ -29,7 +29,7 @@ use tonic::Status;
 
 use crate::service::Sidecar;
 
-pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.plugin-configuration";
+pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.read-plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
 
 /// A test's conductor, answering the configuration of a sidecar no launch

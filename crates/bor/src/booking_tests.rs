@@ -519,7 +519,7 @@ async fn a_block_is_booked_across_two_funds_and_each_member_is_filled_by_its_all
     .unwrap();
     assert_eq!(booking_state(&booking), BookingState::HandedOff);
     let heard =
-        BookingUpdatedEvent::decode(&next(&mut updated).await.envelope.payload[..]).unwrap();
+        BookingChangedEvent::decode(&next(&mut updated).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.booking.unwrap().booking_id, booking.booking_id);
 
     // The allocation account nets to zero, each fund holds its allocation at
@@ -659,7 +659,7 @@ async fn a_bust_holds_a_booking_its_cancel_clears_the_alert_and_it_is_booked_aga
     let alerts = alerts_in(&w, ACC);
     assert_eq!(alerts[0].kind, AlertKind::BookingHeld as i32);
     // Due by 21:00 EDT on its trade date, 2026-10-13: 01:00 UTC the next day.
-    assert_eq!(alerts[0].due_by, 1_791_939_600 * 1_000_000_000);
+    assert_eq!(alerts[0].due_by_ns, 1_791_939_600 * 1_000_000_000);
     crate::deadline::keep(None);
 
     // Its hand-off's check fails: it stays held.
@@ -1180,8 +1180,8 @@ async fn fx_released(
         side: side as i32,
         quantity: d(quantity),
         order_type: OrderType::Market as i32,
-        dealt_currency: EUR.into(),
-        quote_currency: CHF.into(),
+        dealt_currency_instrument_id: EUR.into(),
+        quote_currency_instrument_id: CHF.into(),
         time_in_force: TimeInForce::Day as i32,
         value_date: value_date.into(),
         ..Default::default()
@@ -1306,7 +1306,7 @@ async fn opposite_fx_orders_net_to_one_order_and_the_offset_is_crossed_internall
     assert_eq!(read(&net.quantity), "4000");
     assert_eq!(net.side, Side::Buy as i32);
     assert_eq!(net.instrument_id, EUR);
-    assert_eq!(net.quote_currency, CHF);
+    assert_eq!(net.quote_currency_instrument_id, CHF);
     assert_eq!(net.value_date, "2026-10-15");
     // Each member linked to it, by a child entry in its own account.
     for member in [&buyer, &seller] {

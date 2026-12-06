@@ -37,7 +37,7 @@ use crate::service::{answer_on, author, subject, Clock};
 use crate::store::{note_refused, Ending, Snapshot, Store};
 
 pub const RECORD_PLUGIN_UPLOAD: &str = "platform.config.command.record-plugin-upload";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 pub const LAUNCH_PLUGIN: &str = "platform.config.command.launch-plugin";
 pub const STOP_PLUGIN: &str = "platform.config.command.stop-plugin";
 pub const CREATE_PLUGIN: &str = "platform.deployment.command.create-plugin";
@@ -45,7 +45,7 @@ pub const REMOVE_PLUGIN: &str = "platform.deployment.command.remove-plugin";
 /// W8.15 (contract v25): a version retired from the catalogue.
 pub const RETIRE_PLUGIN_VERSION: &str = "platform.config.command.retire-plugin-version";
 /// W8.2 (contract v25): one version's declaration and documentation.
-pub const PLUGIN_DOCUMENTATION: &str = "platform.config.query.plugin-documentation";
+pub const PLUGIN_DOCUMENTATION: &str = "platform.config.query.read-plugin-documentation";
 
 /// What the conductor asks of the deployment's own registry, as it reaches it
 /// inside the cluster (spec/the-local-plugin-registry): from contract v25,

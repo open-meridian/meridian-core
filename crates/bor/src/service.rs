@@ -385,7 +385,7 @@ fn debt_says(record: &meridian_domain::v1::InstrumentRecord) -> Option<crate::de
         return Some(crate::decide::DebtSays {
             minimum_denomination: exact(bond.minimum_denomination.as_ref()),
             denomination_increment: exact(bond.denomination_increment.as_ref()),
-            stripped_from: bond.stripped_from.clone(),
+            stripped_from: bond.stripped_from_instrument_id.clone(),
             ..Default::default()
         });
     }

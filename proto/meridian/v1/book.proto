@@ -124,7 +124,7 @@ message EntryMeta {
   Actor actor = 3;
   // The time on the message that caused it, and when the book received it;
   // when it committed is the cause's committed_at_ns.
-  int64 event_time_ns = 4;
+  int64 published_at_ns = 4;
   int64 received_at_ns = 5;
   // ISO 8601: the business date it stands for.
   string effective_date = 6;
@@ -1652,11 +1652,11 @@ message Order {
   Money stop_price = 40;
 
   // On a pair: the dealt currency, by its cash instrument's ID.
-  string dealt_currency = 11;
+  string dealt_currency_instrument_id = 11;
   // Contract v23 (W11.1): on an FX order, the pair's quote currency by its
   // cash instrument's ID, so with the order's instrument, the base
   // currency's, it names the pair; a limit or stop is in it.
-  string quote_currency = 44;
+  string quote_currency_instrument_id = 44;
 
   // A slot of optional legs (FX swaps, spreads; step 5's Q26).
   repeated Leg legs = 12;
@@ -2011,7 +2011,7 @@ message Placement {
   // The reporting fields (requirement 56): the destination, a `VEN-` ID,
   // and route type by the `ems`; the routing time as the connectivity
   // plugin sent it, on its acknowledgement.
-  string destination = 11;
+  string destination_venue_id = 11;
   RouteType route_type = 12;
   int64 routed_at_ns = 13;
   TimePrecision routed_precision = 14;
@@ -2433,7 +2433,7 @@ message ProposeOrderRequest {
   optional Money cash_quantity = 7;
   OrderType order_type = 8;
   optional Money limit_price = 9;
-  string dealt_currency = 10;
+  string dealt_currency_instrument_id = 10;
   repeated Leg legs = 11;
   AllocationInstruction allocation_instruction = 12;
   TimeInForce time_in_force = 13;
@@ -2463,9 +2463,9 @@ message ProposeOrderRequest {
   repeated ExecutionInstruction execution_instructions = 34;
   // Contract v23 (W11.1): an FX order's quote currency, by its cash
   // instrument's ID. One naming the order's own instrument is refused
-  // INVALID_ARGUMENT naming `quote_currency`; a limit or stop priced in
+  // INVALID_ARGUMENT naming `quote_currency_instrument_id`; a limit or stop priced in
   // another currency INVALID_ARGUMENT naming `limit_price` or `stop_price`.
-  string quote_currency = 35;
+  string quote_currency_instrument_id = 35;
   // Contract v24 (W11.1; the order-path plan's v24 item 6): the `oms`'s
   // block order, in the allocation account, naming its members, each a
   // released order of one instrument and side in no other live block
@@ -2589,7 +2589,7 @@ message CreatePlacementRequest {
   optional Money limit_price = 5;
   TimeInForce time_in_force = 6;
   StrategyInstruction strategy = 7;
-  string destination = 8;
+  string destination_venue_id = 8;
   RouteType route_type = 9;
   repeated string handling_instructions = 10;
   // Offered empty: slice C's sell side and axes are not v27's.
@@ -2918,7 +2918,7 @@ message ReportValueDateRollRequest {
   string account_id = 1;
   string venue_account_code = 2;
   // The pair's two cash instruments, as the date read's spot inputs name it.
-  repeated string pair = 3;
+  repeated string pair_instrument_ids = 3;
   // ISO 8601: the value date left, and the date read's answer moved to,
   // with its basis.
   string from_value_date = 4;
@@ -2987,7 +2987,7 @@ message LocateReply {
 
 // ── W11.13, W11.16, W11.18: deliveries, records whole ──
 
-message OrderUpdatedEvent {
+message OrderChangedEvent {
   Order order = 1;
   // What changed, by field.
   repeated string changed = 2;
@@ -2998,7 +2998,7 @@ message OrderUpdatedEvent {
 
 // To the `ems`, `oms` and `compliance` within scope, and to the
 // connectivity plugin it names, alone of its role (matrix/directed.tsv).
-message PlacementUpdatedEvent {
+message PlacementChangedEvent {
   Placement placement = 1;
   repeated string changed = 2;
   EntryMeta entry = 3;
@@ -3028,7 +3028,7 @@ message TradingInstructionChangedEvent {
   ChangeCause cause = 3;
 }
 
-message LocateUpdatedEvent {
+message LocateChangedEvent {
   Locate locate = 1;
   EntryMeta entry = 2;
   JournalRef journal = 3;
@@ -3380,7 +3380,7 @@ message Alert {
   // A held booking's: the moment the `operations` plugin's
   // affirmation_deadline falls on the trade date, in the deployment's time
   // zone; zero otherwise.
-  int64 due_by = 7;
+  int64 due_by_ns = 7;
   // Its latest entry, which a catch-up reads it by (W4.3).
   JournalRef last_change = 8;
 }
@@ -3573,7 +3573,7 @@ message AlertReply {
 
 // W11.30: to `operations`, `oms`, `compliance`, `portfolio` and `reporting`
 // within scope, by the account the booking is in.
-message BookingUpdatedEvent {
+message BookingChangedEvent {
   // Its whole new state, safe to apply twice.
   Booking booking = 1;
   EntryMeta entry = 2;

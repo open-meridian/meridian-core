@@ -58,7 +58,7 @@ fn a_reply_to_outside_its_senders_inboxes_is_refused() {
         "_INBOX.dashboard-1.x",
         "_INBOX.Ab12",
         "_INBOX.truefx",
-        "platform.config.query.plugin-configuration",
+        "platform.config.query.read-plugin-configuration",
         "_INBOX.truefxx.Ab12",
     ] {
         assert_eq!(

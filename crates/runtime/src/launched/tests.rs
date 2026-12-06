@@ -165,7 +165,7 @@ fn a_launched_plugin_is_admitted_by_a_hash_and_its_roles_topics() {
         .expect("admitted");
     assert!(line.contains("password: \"$2b$12$abc\""), "{line}");
     assert!(
-        line.contains("platform.custody.snaptrade-2.event.sync-status"),
+        line.contains("platform.custody.snaptrade-2.event.sync-status-reported"),
         "speaking only as itself: {line}"
     );
     assert!(

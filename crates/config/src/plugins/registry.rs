@@ -21,7 +21,7 @@ use crate::service::{author, subject};
 use crate::store::{note_refused, Author, Ending};
 
 /// W8.10: Browse's copy of the catalogue.
-pub const REGISTRY_PLUGINS: &str = "platform.config.query.registry-plugins";
+pub const REGISTRY_PLUGINS: &str = "platform.config.query.list-registry-plugins";
 /// W8.10: install a listed version.
 pub const INSTALL_PLUGIN: &str = "platform.config.command.install-plugin";
 /// W8.11: move an instance to a newer or a listed version.

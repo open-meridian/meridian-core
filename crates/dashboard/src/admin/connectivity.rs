@@ -714,7 +714,7 @@ pub fn mapped_codes(records: &AccessRecords, instance: &str) -> Vec<String> {
 
 /// A connection's badge (W11.8; ruling 310), its sessions' environments
 /// read from the venue catalogues the conductor keeps
-/// (`platform.config.query.venue-catalogue`): what each reported, empty for
+/// (`platform.config.query.read-venue-catalogue`): what each reported, empty for
 /// one it has not published or that could not be read.
 pub async fn badge(
     bus: &meridian_bus::Bus,
@@ -831,7 +831,7 @@ pub async fn trading(app: &App, records: &AccessRecords, instance: &str) -> &'st
 
 /// The conductor's read of a venue's catalogue (W11.20), the dashboard's
 /// from ruling 310.
-pub const READ_VENUE_CATALOGUE: &str = "platform.config.query.venue-catalogue";
+pub const READ_VENUE_CATALOGUE: &str = "platform.config.query.read-venue-catalogue";
 
 /// What `dashboard__read_plugin_access` answers of an instance's link and
 /// map (W11.21, W11.22): its link, for a connectivity plugin; its plugins

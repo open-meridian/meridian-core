@@ -2,7 +2,7 @@
 //! W11.37, contract v24).
 //!
 //! Nine commands and facts in, three reads, two events out beside W11's
-//! OrderUpdated and W9's PositionChanged; and two acts of the book's own: the
+//! OrderChanged and W9's PositionChanged; and two acts of the book's own: the
 //! child entries a booking owes the other accounts it allocates to, made
 //! after the booking commits and swept for on start and every quarter hour,
 //! each idempotent by its key (decisions/024: no act writes two partitions);
@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
-    AcknowledgeAlertRequest, AlertChangedEvent, AlertReply, BookOrderRequest, BookingReply,
-    BookingUpdatedEvent, CorrectBookingRequest, FactReply, HandOffBookingRequest, ListAlertsReply,
+    AcknowledgeAlertRequest, AlertChangedEvent, AlertReply, BookOrderRequest, BookingChangedEvent,
+    BookingReply, CorrectBookingRequest, FactReply, HandOffBookingRequest, ListAlertsReply,
     ListAlertsRequest, ListBookingsReply, ListBookingsRequest, LocalRecordOrdersSetting,
     RaiseAlertRequest, ReadLocalRecordOrdersRequest, RecordSleeveCrossRequest, ReportGiveUpRequest,
     SetAllocationInstructionRequest, SetLocalRecordOrdersRequest, SleeveCrossReply,
@@ -56,7 +56,7 @@ pub const SET_LOCAL_RECORD_ORDERS: &str = "platform.book.command.set-local-recor
 pub const SET_AGENT_ORDERS_DEMO_ONLY: &str = "platform.book.command.set-agent-orders-demo-only";
 pub const READ_AGENT_ORDERS_DEMO_ONLY: &str = "platform.book.query.read-agent-orders-demo-only";
 
-pub const BOOKING_UPDATED: &str = "platform.book.event.booking-updated";
+pub const BOOKING_UPDATED: &str = "platform.book.event.booking-changed";
 pub const ALERT_CHANGED: &str = "platform.book.event.alert-changed";
 
 pub const LIST_BOOKINGS: &str = "platform.book.query.list-bookings";
@@ -72,7 +72,7 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     let entry = &decided.entry;
     for booking in &decided.changes.bookings {
-        let mut event = BookingUpdatedEvent {
+        let mut event = BookingChangedEvent {
             booking: Some(booking.clone()),
             entry: Some(entry.meta.clone()),
             journal: booking.last_change.clone(),
@@ -81,7 +81,7 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
         meridian_domain::money::fill_known(&mut event);
         say(
             BOOKING_UPDATED,
-            "meridian.v1.BookingUpdatedEvent",
+            "meridian.v1.BookingChangedEvent",
             event.encode_to_vec(),
         );
     }
@@ -236,7 +236,7 @@ pub fn member_views(store: &dyn Store, members: &[String]) -> BTreeMap<String, M
                 idle,
                 instructed,
                 in_block,
-                quote_currency: held.order.quote_currency.clone(),
+                quote_currency: held.order.quote_currency_instrument_id.clone(),
                 value_key,
             },
         );

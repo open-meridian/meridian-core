@@ -585,8 +585,8 @@
         "SetLocalRecordOrders",
         "SetModelRouting",
         "SetPluginSettings",
+        "SetReportsInstrumentUsage",
         "SetReportsPluginUsage",
-        "SetReportsUsage",
         "SetSeriesRequestRule",
         "SetSourcePriority",
         "SetStaleReferenceActionsPermitted",
@@ -917,7 +917,7 @@
       "read_only": true,
       "records": null,
       "sends": [
-        "ReadMoves"
+        "ListMoves"
       ],
       "tool": "read_moves"
     },
@@ -1011,8 +1011,8 @@
       "records": null,
       "sends": [
         "ListDatasets",
+        "ListMoves",
         "ListSourceSwitches",
-        "ReadMoves",
         "ReadPluginCatalogue"
       ],
       "tool": "read_plugin_summary"
@@ -1416,7 +1416,7 @@
       "read_only": false,
       "records": [],
       "sends": [
-        "SetReportsUsage"
+        "SetReportsInstrumentUsage"
       ],
       "tool": "set_reports_usage"
     },

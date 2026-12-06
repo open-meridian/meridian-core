@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
-    ChangeCause, CustodialPosition, CustodialPositionUpdatedEvent, JournalRef, PluginConfiguration,
+    ChangeCause, CustodialPosition, CustodialPositionChangedEvent, JournalRef, PluginConfiguration,
     StatementRecordedEvent,
 };
 use meridian_pb::plugin::v1 as plugin;
@@ -20,16 +20,16 @@ use super::{Loss, Waiting, QUEUE};
 use crate::grants::Contract;
 use crate::service::{Identity, Sidecar};
 
-const POSITIONS: &str = "platform.street.event.custodial-position-updated";
+const POSITIONS: &str = "platform.street.event.custodial-position-changed";
 const STATEMENTS: &str = "platform.street.event.statement-recorded";
 
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.street.event.custodial-position-updated\tevent\tstreet\tdashboard,operations\n\
+         platform.street.event.custodial-position-changed\tevent\tstreet\tdashboard,operations\n\
          platform.street.event.statement-recorded\tevent\tstreet\tdashboard,operations\n\
          platform.reference.event.instrument-applied\tevent\tinstrument\tdashboard\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\ncustody\trole\nstreet\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\ndashboard\tcomponent\ninstrument\tcomponent\n",
     )
@@ -77,7 +77,7 @@ async fn registered(roles: &[&str], scope: &[&str]) -> (Sidecar, Arc<Bus>) {
 }
 
 fn changed(account: &str, sequence: u64, previous: u64, by: &str) -> Vec<u8> {
-    CustodialPositionUpdatedEvent {
+    CustodialPositionChangedEvent {
         position: Some(CustodialPosition {
             account_id: account.into(),
             instrument_id: "INS-1".into(),
@@ -112,7 +112,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     let (sidecar, bus) = registered(&["operations"], &["ACC-1"]).await;
     let mut stream = sidecar
         .receive(Request::new(plugin::ReceiveRequest {
-            rows: vec!["CustodialPositionUpdated".into()],
+            rows: vec!["CustodialPositionChanged".into()],
             subjects: Vec::new(),
         }))
         .await
@@ -122,7 +122,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     // Outside the scope first: never delivered, and no gap for it either.
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-9", 41, 0, "custody-1"),
         Some("corr-9"),
         None,
@@ -130,7 +130,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     .unwrap();
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-1", 42, 37, "custody-1"),
         Some("corr-1"),
         Some("msg-cmd"),
@@ -139,7 +139,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
 
     let delivery = next(&mut stream).await;
     let meta = delivery.meta.unwrap();
-    assert_eq!(meta.row, "CustodialPositionUpdated");
+    assert_eq!(meta.row, "CustodialPositionChanged");
     assert_eq!(meta.correlation_id, "corr-1");
     assert_eq!(meta.causation_id, "msg-cmd");
     assert!(!meta.message_id.is_empty() && meta.published_at_ns > 0);
@@ -148,7 +148,7 @@ async fn a_change_in_the_scope_is_delivered_typed_with_what_is_known_of_it() {
     assert_eq!(meta.cause.unwrap().instance_id, "custody-1");
     assert!(!meta.own);
     match delivery.item {
-        Some(plugin::delivery::Item::CustodialPositionUpdated(event)) => {
+        Some(plugin::delivery::Item::CustodialPositionChanged(event)) => {
             assert_eq!(event.position.unwrap().account_id, "ACC-1")
         }
         other => panic!("not the position: {other:?}"),
@@ -166,7 +166,7 @@ async fn its_own_act_is_marked_and_every_row_is_heard_when_none_is_named() {
 
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-1", 1, 0, "operations-1"),
         None,
         None,
@@ -234,7 +234,7 @@ async fn an_empty_scope_hears_nothing_scoped() {
         .into_inner();
     bus.publish(
         POSITIONS,
-        "meridian.v1.CustodialPositionUpdatedEvent",
+        "meridian.v1.CustodialPositionChangedEvent",
         changed("ACC-1", 1, 0, "c"),
         None,
         None,
@@ -269,7 +269,7 @@ fn lost(item: Option<plugin::Delivery>) -> plugin::Lost {
 fn a_full_queue_drops_and_says_so_in_order_where_it_dropped() {
     let waiting = Waiting::default();
     for n in 0..(QUEUE as u64 + 3) {
-        waiting.push(delivery(n), "CustodialPositionUpdated");
+        waiting.push(delivery(n), "CustodialPositionChanged");
     }
     for n in 0..QUEUE as u64 {
         assert_eq!(
@@ -280,11 +280,11 @@ fn a_full_queue_drops_and_says_so_in_order_where_it_dropped() {
     // At the end of the stream: told at once, with no later delivery.
     let said = lost(waiting.pop());
     assert_eq!(said.dropped, 3);
-    assert_eq!(said.rows, ["CustodialPositionUpdated"]);
+    assert_eq!(said.rows, ["CustodialPositionChanged"]);
     assert!(waiting.pop().is_none(), "said once");
 
     // With room again, the next is queued after what was lost before it.
-    waiting.push(delivery(9), "CustodialPositionUpdated");
+    waiting.push(delivery(9), "CustodialPositionChanged");
     assert_eq!(waiting.pop().unwrap().meta.unwrap().message_id, "msg-9");
 }
 
@@ -322,7 +322,7 @@ async fn a_reader_hears_its_entitled_datasets_rows_about_its_subjects_stripped()
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.lake.{dataset}.event.prices-recorded\tevent\tlake\treporting\n\
          platform.config.event.entitlements-changed\tevent\tconductor\tlake,sidecar\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\nreporting\trole\nlake\tcomponent\nsidecar\tcomponent\nconductor\tcomponent\n",
     )
     .unwrap();
@@ -463,7 +463,7 @@ async fn shard(bus: &Arc<Bus>, mine: u32) -> (Sidecar, Arc<crate::shards::Shards
          platform.lake.event.observations-wanted\tevent\tlake\tdata\n\
          platform.lake.event.want-withdrawn\tevent\tlake\tdata\n\
          platform.config.event.entitlements-changed\tevent\tconductor\tlake,sidecar\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\ndata\trole\nlake\tcomponent\nsidecar\tcomponent\nconductor\tcomponent\n",
     )
     .unwrap();

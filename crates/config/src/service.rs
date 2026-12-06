@@ -92,12 +92,12 @@ use crate::store::{
 use crate::DEPLOYMENT_ADMIN;
 
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
-pub const ACCESS_RECORDS: &str = "platform.config.query.access-records";
+pub const ACCESS_RECORDS: &str = "platform.config.query.read-access-records";
 pub const REDEEM_CLAIM_CODE: &str = "platform.config.command.redeem-claim-code";
 pub const DEFINE_ACCOUNT: &str = "platform.config.command.define-account";
 pub const CLOSE_ACCOUNT: &str = "platform.config.command.close-account";
 /// W3.28 (contract v24): the usage statistics' setting, and the reports sent.
-pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-usage";
+pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-instrument-usage";
 /// W6.35 (contract v26): the deployment's time zone, set and read.
 pub const SET_DEPLOYMENT_TIME_ZONE: &str = "platform.config.command.set-deployment-time-zone";
 pub const READ_DEPLOYMENT_TIME_ZONE: &str = "platform.config.query.read-deployment-time-zone";
@@ -201,24 +201,24 @@ pub fn licensed_schemes_held(
     }
     Ok(held)
 }
-pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-usage-reports";
+pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-instrument-usage-reports";
 pub const LINK_EXTERNAL_ACCOUNT: &str = "platform.config.command.link-external-account";
-pub const ACCOUNTS: &str = "platform.config.query.accounts";
+pub const ACCOUNTS: &str = "platform.config.query.list-accounts";
 pub const SET_LINKABLE_ACCOUNTS: &str = "platform.config.command.set-linkable-accounts";
 pub const DEFINE_USER_GROUP: &str = "platform.config.command.define-user-group";
 pub const DEFINE_ACCOUNT_GROUP: &str = "platform.config.command.define-account-group";
 pub const DEFINE_ACCESS_GROUP: &str = "platform.config.command.define-access-group";
 pub const GRANT_PERMISSION: &str = "platform.config.command.grant-permission";
-pub const WITHDRAW_PERMISSION: &str = "platform.config.command.withdraw-permission";
+pub const WITHDRAW_PERMISSION: &str = "platform.config.command.revoke-permission";
 pub const SEND_DIAGNOSTIC_BUNDLE: &str = "platform.config.command.send-diagnostic-bundle";
 pub const SET_PLUGIN_SETTINGS: &str = "platform.config.command.set-plugin-settings";
-pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.plugin-configuration";
+pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.read-plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
 pub const PLUGIN_ACCESS: &str = "platform.config.query.read-plugin-access";
-pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-report";
+pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-reported";
 /// W2.8: the external accounts each custody connection reaches, which a
 /// table's external account cell is checked against (W6.11).
-pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts";
+pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts-reported";
 /// W3.6: a record by its ID, which a table's instrument cell is checked
 /// against (W6.11).
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
@@ -1272,7 +1272,7 @@ pub const BOOK: &str = "bor-1";
 static BOOK_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Name the book's instance, every member of it: the one publisher whose
-/// unscoped read of the accounts is answered in full (ReadAccountsForPlacement).
+/// unscoped read of the accounts is answered in full (ListAccounts).
 /// Set once, by the conductor's process at start; [`BOOK`] otherwise.
 pub fn reads_for_book(instance: &str) {
     let _ = BOOK_INSTANCE.set(instance.to_string());
@@ -2672,7 +2672,7 @@ pub fn serve_with(
         ("meridian.v1.ListAccountsRequest", "meridian.v1.Accounts"),
         |cx, _: ListAccountsRequest, envelope| {
             // The book reading as itself, to place a new account by its
-            // owner label (step 3d; matrix row ReadAccountsForPlacement,
+            // owner label (step 3d; matrix row ListAccounts,
             // W6.39, ruled 2026-11-13): every account's record, as held. Told
             // by the bus identity it arrived on -- the publisher the bus
             // stamps, which a plugin never sets, its sidecar stamping its own

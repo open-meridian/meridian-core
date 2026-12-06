@@ -33,7 +33,7 @@ use crate::service::author;
 use crate::store::{note_refused, HeldCatalogue, PackChange, PackChangeKind, PackJob, Snapshot};
 
 /// W8.18: Browse's pack view.
-pub const REGISTRY_PACKS: &str = "platform.config.query.registry-packs";
+pub const REGISTRY_PACKS: &str = "platform.config.query.list-registry-packs";
 /// W8.18: a pack's ticked members installed, one by one, as a job.
 pub const INSTALL_PACK: &str = "platform.config.command.install-pack";
 /// W8.19: a pack's page, the setup checklist.

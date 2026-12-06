@@ -47,10 +47,10 @@ use crate::html::{escape, page};
 use crate::session::{token, ABSOLUTE_NS};
 use crate::web::{cookie, set_cookie, App};
 
-pub const ENROLMENT_STATE: &str = "platform.config.query.enrolment";
+pub const ENROLMENT_STATE: &str = "platform.config.query.read-enrolment-state";
 pub const REDEEM_CLAIM_CODE: &str = "platform.config.command.redeem-claim-code";
 pub const ENROL_WITH_CODE: &str = "platform.config.command.enrol-with-code";
-pub const SEALING_KEY: &str = "platform.config.query.first-run-sealing-key";
+pub const SEALING_KEY: &str = "platform.config.query.read-first-run-sealing-key";
 pub const CHECK_ANSWER: &str = "platform.config.query.check-first-run-answer";
 pub const APPLY: &str = "platform.config.command.apply-first-run-configuration";
 pub const WIZARD_COOKIE: &str = "meridian_first_run";

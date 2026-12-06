@@ -871,8 +871,8 @@ def accounts_for(header):
     """The deployment's accounts, read for the person the header names."""
     ops = operations_pb2_grpc.PluginOperationsStub(grpc.insecure_channel(SIDECAR))
     try:
-        read = ops.ReadAccountsForLinking(
-            operations_pb2.ReadAccountsForLinkingParams(acting_for=assertion_of(header)),
+        read = ops.ListAccounts(
+            operations_pb2.ListAccountsParams(acting_for=assertion_of(header)),
             timeout=10)
     except grpc.RpcError as refused:
         return refused_as(refused)

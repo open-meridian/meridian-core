@@ -72,7 +72,7 @@
         "compliance",
         "signal"
       ],
-      "topic": "platform.analytics.event.derived-series-updated"
+      "topic": "platform.analytics.event.derived-series-changed"
     },
     {
       "also_granted": null,
@@ -105,7 +105,7 @@
       "subscriber": [
         "pricing"
       ],
-      "topic": "platform.analytics.event.price-batch"
+      "topic": "platform.analytics.event.price-batch-requested"
     },
     {
       "also_granted": [],
@@ -470,7 +470,7 @@
       "subscriber": [
         "bor"
       ],
-      "topic": "platform.book.command.move-partition"
+      "topic": "platform.book.command.move-book-partition"
     },
     {
       "also_granted": null,
@@ -1066,7 +1066,7 @@
         "portfolio",
         "reporting"
       ],
-      "topic": "platform.book.event.booking-updated"
+      "topic": "platform.book.event.booking-changed"
     },
     {
       "also_granted": null,
@@ -1141,7 +1141,7 @@
         "oms",
         "portfolio"
       ],
-      "topic": "platform.book.event.locate-updated"
+      "topic": "platform.book.event.locate-changed"
     },
     {
       "also_granted": null,
@@ -1161,7 +1161,7 @@
         "operations",
         "reporting"
       ],
-      "topic": "platform.book.event.order-updated"
+      "topic": "platform.book.event.order-changed"
     },
     {
       "also_granted": null,
@@ -1179,7 +1179,7 @@
         "oms",
         "compliance"
       ],
-      "topic": "platform.book.event.placement-updated"
+      "topic": "platform.book.event.placement-changed"
     },
     {
       "also_granted": null,
@@ -1513,25 +1513,6 @@
       "delivery": null,
       "interim": null,
       "publisher": [
-        "compliance",
-        "reporting",
-        "operations",
-        "oms",
-        "analytics"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "bor",
-      "subject_form": "request",
-      "subscriber": [
-        "bor"
-      ],
-      "topic": "platform.book.query.order-history"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "publisher": [
         "oms",
         "ems",
         "portfolio",
@@ -1584,6 +1565,25 @@
         "bor"
       ],
       "topic": "platform.book.query.read-local-record-orders"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "compliance",
+        "reporting",
+        "operations",
+        "oms",
+        "analytics"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "bor",
+      "subject_form": "request",
+      "subscriber": [
+        "bor"
+      ],
+      "topic": "platform.book.query.read-order-history"
     },
     {
       "also_granted": null,
@@ -2081,6 +2081,26 @@
       "interim": null,
       "kind": "command",
       "message": [
+        "RevokePermissionRequest",
+        "RevokePermissionReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.revoke-permission"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
         "DiagnosticBundle",
         "DiagnosticBundleReceipt"
       ],
@@ -2321,6 +2341,26 @@
       "interim": null,
       "kind": "command",
       "message": [
+        "SetReportsInstrumentUsageRequest",
+        "ReportsUsageSetting"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.set-reports-instrument-usage"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
         "SetReportsPluginUsageRequest",
         "ReportsPluginUsageSetting"
       ],
@@ -2334,26 +2374,6 @@
         "conductor"
       ],
       "topic": "platform.config.command.set-reports-plugin-usage"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "command",
-      "message": [
-        "SetReportsInstrumentUsageRequest",
-        "ReportsUsageSetting"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.command.set-reports-usage"
     },
     {
       "also_granted": null,
@@ -2479,26 +2499,6 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
-      "kind": "command",
-      "message": [
-        "RevokePermissionRequest",
-        "RevokePermissionReply"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.command.withdraw-permission"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
       "kind": "event",
       "message": [
         "EgressApprovalsChangedEvent"
@@ -2609,7 +2609,7 @@
       "subscriber": [
         "dashboard"
       ],
-      "topic": "platform.config.event.unlinked-external-accounts"
+      "topic": "platform.config.event.unlinked-external-accounts-reported"
     },
     {
       "also_granted": null,
@@ -2626,7 +2626,7 @@
         "ems",
         "oms"
       ],
-      "topic": "platform.config.event.venue-catalogue"
+      "topic": "platform.config.event.venue-catalogue-reported"
     },
     {
       "also_granted": [],
@@ -2673,42 +2673,6 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "ReadAccessRecordsRequest",
-        "AccessRecords"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.access-records"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "publisher": [
-        "custody",
-        "bor"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.accounts"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
         "CheckFirstRunAnswerRequest",
         "CheckFirstRunAnswerReply"
       ],
@@ -2729,46 +2693,6 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "ReadEnrolmentStateRequest",
-        "EnrolmentState"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.enrolment"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ReadFirstRunSealingKeyRequest",
-        "FirstRunSealingKey"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "first-run",
-      "subject_form": "request",
-      "subscriber": [
-        "first-run"
-      ],
-      "topic": "platform.config.query.first-run-sealing-key"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
         "ListAccessChangesRequest",
         "ListAccessChangesReply"
       ],
@@ -2782,6 +2706,22 @@
         "conductor"
       ],
       "topic": "platform.config.query.list-access-changes"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "custody",
+        "bor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-accounts"
     },
     {
       "also_granted": null,
@@ -2829,6 +2769,46 @@
       "interim": null,
       "kind": "query",
       "message": [
+        "ListInstrumentUsageReportsRequest",
+        "ListInstrumentUsageReportsReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-instrument-usage-reports"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ListMovesRequest",
+        "ListMovesReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-moves"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
         "ListPluginUsageReportsRequest",
         "ListPluginUsageReportsReply"
       ],
@@ -2842,6 +2822,46 @@
         "conductor"
       ],
       "topic": "platform.config.query.list-plugin-usage-reports"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ListRegistryPacksRequest",
+        "ListRegistryPacksReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-registry-packs"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ListRegistryPluginsRequest",
+        "ListRegistryPluginsReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.list-registry-plugins"
     },
     {
       "also_granted": null,
@@ -2869,8 +2889,8 @@
       "interim": null,
       "kind": "query",
       "message": [
-        "ListInstrumentUsageReportsRequest",
-        "ListInstrumentUsageReportsReply"
+        "ReadAccessRecordsRequest",
+        "AccessRecords"
       ],
       "publisher": [
         "dashboard"
@@ -2881,109 +2901,7 @@
       "subscriber": [
         "conductor"
       ],
-      "topic": "platform.config.query.list-usage-reports"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ListMovesRequest",
-        "ListMovesReply"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.moves"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ReadPluginCatalogueRequest",
-        "PluginCatalogue"
-      ],
-      "publisher": [
-        "dashboard",
-        "lake",
-        "instrument"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.plugin-catalogue"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ReadPluginConfigurationRequest",
-        "PluginConfiguration"
-      ],
-      "publisher": [
-        "sidecar"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.plugin-configuration"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ReadPluginDocumentationRequest",
-        "ReadPluginDocumentationReply"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.plugin-documentation"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ReadPreparedCallRequest",
-        "ReadPreparedCallReply"
-      ],
-      "publisher": [
-        "sidecar"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "dashboard",
-      "subject_form": "request",
-      "subscriber": [
-        "dashboard"
-      ],
-      "topic": "platform.config.query.prepared-call"
+      "topic": "platform.config.query.read-access-records"
     },
     {
       "also_granted": null,
@@ -3005,6 +2923,46 @@
         "conductor"
       ],
       "topic": "platform.config.query.read-deployment-time-zone"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadEnrolmentStateRequest",
+        "EnrolmentState"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-enrolment-state"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadFirstRunSealingKeyRequest",
+        "FirstRunSealingKey"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "first-run",
+      "subject_form": "request",
+      "subscriber": [
+        "first-run"
+      ],
+      "topic": "platform.config.query.read-first-run-sealing-key"
     },
     {
       "also_granted": null,
@@ -3093,6 +3051,88 @@
       "interim": null,
       "kind": "query",
       "message": [
+        "ReadPluginCatalogueRequest",
+        "PluginCatalogue"
+      ],
+      "publisher": [
+        "dashboard",
+        "lake",
+        "instrument"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-plugin-catalogue"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadPluginConfigurationRequest",
+        "PluginConfiguration"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-plugin-configuration"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadPluginDocumentationRequest",
+        "ReadPluginDocumentationReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.query.read-plugin-documentation"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ReadPreparedCallRequest",
+        "ReadPreparedCallReply"
+      ],
+      "publisher": [
+        "sidecar"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "dashboard",
+      "subject_form": "request",
+      "subscriber": [
+        "dashboard"
+      ],
+      "topic": "platform.config.query.read-prepared-call"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
         "ReadResilienceRequest",
         "ReadResilienceReply"
       ],
@@ -3168,46 +3208,6 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
-      "kind": "query",
-      "message": [
-        "ListRegistryPacksRequest",
-        "ListRegistryPacksReply"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.registry-packs"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "message": [
-        "ListRegistryPluginsRequest",
-        "ListRegistryPluginsReply"
-      ],
-      "publisher": [
-        "dashboard"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "conductor",
-      "subject_form": "request",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.config.query.registry-plugins"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
       "publisher": [
         "ems",
         "oms",
@@ -3219,7 +3219,7 @@
       "subscriber": [
         "conductor"
       ],
-      "topic": "platform.config.query.venue-catalogue"
+      "topic": "platform.config.query.read-venue-catalogue"
     },
     {
       "also_granted": null,
@@ -3235,7 +3235,7 @@
         "dashboard",
         "conductor"
       ],
-      "topic": "platform.custody.{instance}.event.external-accounts"
+      "topic": "platform.custody.{instance}.event.external-accounts-reported"
     },
     {
       "also_granted": null,
@@ -3251,7 +3251,7 @@
         "dashboard",
         "street"
       ],
-      "topic": "platform.custody.{instance}.event.sync-status"
+      "topic": "platform.custody.{instance}.event.sync-status-reported"
     },
     {
       "also_granted": null,
@@ -3337,7 +3337,7 @@
       "subscriber": [
         "conductor"
       ],
-      "topic": "platform.deployment.event.component-report"
+      "topic": "platform.deployment.event.component-reported"
     },
     {
       "also_granted": null,
@@ -3357,7 +3357,7 @@
         "dashboard",
         "conductor"
       ],
-      "topic": "platform.deployment.event.plugin-report"
+      "topic": "platform.deployment.event.plugin-reported"
     },
     {
       "also_granted": null,
@@ -3492,7 +3492,7 @@
       "subscriber": [
         "lake"
       ],
-      "topic": "platform.lake.command.move-partition"
+      "topic": "platform.lake.command.move-lake-partition"
     },
     {
       "also_granted": null,
@@ -4937,25 +4937,6 @@
       "interim": null,
       "kind": "event",
       "message": [
-        "MissingCalendarDetectedEvent"
-      ],
-      "publisher": [
-        "instrument"
-      ],
-      "publisher_scoped": false,
-      "queue_group": null,
-      "subject_form": "event",
-      "subscriber": [
-        "conductor"
-      ],
-      "topic": "platform.reference.event.calendar-missing"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "event",
-      "message": [
         "PullCalendarReply"
       ],
       "publisher": [
@@ -5016,24 +4997,6 @@
         "dashboard"
       ],
       "topic": "platform.reference.event.instrument-applied"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "publisher": [
-        "custody",
-        "data",
-        "connectivity"
-      ],
-      "publisher_scoped": false,
-      "queue_group": null,
-      "subject_form": "event",
-      "subscriber": [
-        "instrument",
-        "lake"
-      ],
-      "topic": "platform.reference.event.instrument-missing"
     },
     {
       "also_granted": null,
@@ -5110,6 +5073,61 @@
       "interim": null,
       "kind": "event",
       "message": [
+        "MissingCalendarDetectedEvent"
+      ],
+      "publisher": [
+        "instrument"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.reference.event.missing-calendar-detected"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "custody",
+        "data",
+        "connectivity"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "instrument",
+        "lake"
+      ],
+      "topic": "platform.reference.event.missing-instrument-detected"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "data",
+        "connectivity"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "instrument",
+        "conductor",
+        "lake"
+      ],
+      "topic": "platform.reference.event.missing-venue-detected"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "message": [
         "PullReplacementsReply"
       ],
       "publisher": [
@@ -5141,24 +5159,6 @@
         "instrument"
       ],
       "topic": "platform.reference.event.templates-pulled"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "publisher": [
-        "data",
-        "connectivity"
-      ],
-      "publisher_scoped": false,
-      "queue_group": null,
-      "subject_form": "event",
-      "subscriber": [
-        "instrument",
-        "conductor",
-        "lake"
-      ],
-      "topic": "platform.reference.event.venue-missing"
     },
     {
       "also_granted": [],
@@ -5681,7 +5681,7 @@
       "subscriber": [
         "street"
       ],
-      "topic": "platform.street.command.record-statement"
+      "topic": "platform.street.command.record-holdings-statement"
     },
     {
       "also_granted": null,
@@ -5726,7 +5726,7 @@
       "subscriber": [
         "operations"
       ],
-      "topic": "platform.street.event.custodial-position-updated"
+      "topic": "platform.street.event.custodial-position-changed"
     },
     {
       "also_granted": null,

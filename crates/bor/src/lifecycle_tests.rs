@@ -73,7 +73,7 @@ fn wired() -> (Arc<Bus>, Arc<MemoryStore>) {
             ..Default::default()
         };
         let stripped = |from: &str| Bond {
-            stripped_from: from.into(),
+            stripped_from_instrument_id: from.into(),
             ..Default::default()
         };
         let instrument = match asked.instrument_id.as_str() {

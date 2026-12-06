@@ -535,7 +535,7 @@ async fn a_proposal_is_proposed_entered_by_its_user_and_names_what_its_instrumen
     );
     let entered = order.person_roles.unwrap().entered_by.unwrap();
     assert!(matches!(entered.kind, Some(actor::Kind::Person(ref p)) if p.subject == PM));
-    let heard = OrderUpdatedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
+    let heard = OrderChangedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.order.unwrap().order_id, order.order_id);
     assert_eq!(heard.entry.unwrap().kind, "order-proposed");
 
@@ -738,7 +738,7 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
     );
     // Heard on the placement, as its connectivity plugin hears it.
     let heard =
-        PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
     assert_eq!(asked(&heard.placement.unwrap()), vec![replace.clone()]);
 
     // An order cancel carries a cancel to the placement, beside the replace;
@@ -767,7 +767,7 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
         .all(|request| request.placement_id.is_empty()));
     let heard = loop {
         let event =
-            PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+            PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
         let now = event.placement.unwrap();
         if now.change_requests.len() == 2 {
             break now;
@@ -1001,7 +1001,7 @@ async fn an_order_is_placed_acknowledged_filled_in_two_and_moves_the_position() 
         PlacementState::Queued as i32
     );
     let heard =
-        PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.placement.unwrap().connectivity_instance_id, ME);
     let working = order_now(&w, &order.order_id);
     assert_eq!(state(&working), OrderState::Working);
@@ -1102,7 +1102,7 @@ async fn a_placement_at_a_connectivity_plugin_the_caller_may_not_route_through_i
         .meta
         .reason
         .contains("REFUSAL_REASON_CONNECTIVITY_NOT_ALLOWED"));
-    let heard = OrderUpdatedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
+    let heard = OrderChangedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.entry.unwrap().kind, "placement-refused");
     // Nothing was placed.
     assert_eq!(state(&order_now(&w, &order.order_id)), OrderState::Released);
@@ -2500,7 +2500,7 @@ async fn an_accept_to_a_new_order_makes_it_filled_with_the_ems_s_placement_as_of
     assert_eq!(placement.connectivity_instance_id, ME);
     assert_eq!(placement.venue_account_code, "SNAP-ACCT-9F2");
     assert_eq!(placement.venue_order_id, "ALP-77310-004");
-    assert_eq!(placement.destination, "VEN-XNAS");
+    assert_eq!(placement.destination_venue_id, "VEN-XNAS");
     assert_eq!(read(&placement.quantity), "30");
     for execution in &done.executions {
         assert_eq!(execution.state, ExecutionState::Matched as i32);
@@ -2510,13 +2510,13 @@ async fn an_accept_to_a_new_order_makes_it_filled_with_the_ems_s_placement_as_of
     }
     // Compliance hears the order created after the trade, and the
     // connectivity plugin the placement it sends BN Accepted on.
-    let heard = OrderUpdatedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
+    let heard = OrderChangedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
     assert_eq!(
         heard.order.unwrap().origin,
         OrderOrigin::AcceptedExecution as i32
     );
     let heard =
-        PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.placement.unwrap().connectivity_instance_id, ME);
     // As of the trade date, by an entry recorded at the accept (ruling 13).
     let entry = w.store.journal(ACC).unwrap().last().unwrap().clone();
@@ -3055,8 +3055,8 @@ fn fx_market(quote: &str) -> ProposeOrderRequest {
         side: Side::Buy as i32,
         quantity: d("10000"),
         order_type: OrderType::Market as i32,
-        dealt_currency: EUR.into(),
-        quote_currency: quote.into(),
+        dealt_currency_instrument_id: EUR.into(),
+        quote_currency_instrument_id: quote.into(),
         time_in_force: TimeInForce::Day as i32,
         ..Default::default()
     }
@@ -3067,7 +3067,7 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
     let w = wired();
     // A market order names its pair through its instrument and the field.
     let order = propose(&w, &fx_market(CHF)).await.unwrap();
-    assert_eq!(order.quote_currency, CHF);
+    assert_eq!(order.quote_currency_instrument_id, CHF);
     assert_eq!(order.instrument_id, EUR);
     // Its own instrument as the quote currency: a pair is two currencies.
     let refused = propose(&w, &fx_market(EUR)).await.unwrap_err();
@@ -3075,7 +3075,7 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
         status_of(&refused),
         Some((
             meridian_bus::RefusalStatus::InvalidArgument,
-            vec!["quote_currency".to_string()]
+            vec!["quote_currency_instrument_id".to_string()]
         ))
     );
     // A limit, or a stop, priced in another currency.
@@ -3101,9 +3101,21 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
     let mut by_code = fx_market(CHF);
     by_code.order_type = OrderType::Limit as i32;
     by_code.limit_price = usd("0.93");
-    assert_eq!(propose(&w, &by_code).await.unwrap().quote_currency, CHF);
+    assert_eq!(
+        propose(&w, &by_code)
+            .await
+            .unwrap()
+            .quote_currency_instrument_id,
+        CHF
+    );
     limit.limit_price = priced_in(other);
-    assert_eq!(propose(&w, &limit).await.unwrap().quote_currency, other);
+    assert_eq!(
+        propose(&w, &limit)
+            .await
+            .unwrap()
+            .quote_currency_instrument_id,
+        other
+    );
     // No quote currency: checked as before.
     assert!(propose(&w, &buy("10")).await.is_ok());
 }
@@ -3142,7 +3154,7 @@ fn roll(from: &str, to: &str, key: &str) -> ReportValueDateRollRequest {
     ReportValueDateRollRequest {
         account_id: ACC.into(),
         venue_account_code: "SNAP-ACCT-9F2".into(),
-        pair: vec![EUR.into(), CHF.into()],
+        pair_instrument_ids: vec![EUR.into(), CHF.into()],
         from_value_date: from.into(),
         to_value_date: to.into(),
         value_date_basis: Some(meridian_pb::v1::DateBasis {
@@ -3245,8 +3257,8 @@ async fn a_roll_moves_the_pending_lines_in_the_pair_to_the_next_value_date_and_n
             Box::new(|r: &mut ReportValueDateRollRequest| r.to_value_date = "2026-10-15".into()),
         ),
         (
-            "pair",
-            Box::new(|r: &mut ReportValueDateRollRequest| r.pair.truncate(1)),
+            "pair_instrument_ids",
+            Box::new(|r: &mut ReportValueDateRollRequest| r.pair_instrument_ids.truncate(1)),
         ),
         (
             "value_date_basis",
@@ -3400,13 +3412,13 @@ async fn a_roll_moves_the_pending_lines_in_the_pair_to_the_next_value_date_and_n
     for account in [ACC, ""] {
         let mut equity = roll("2026-10-19", "2026-10-20", "6402");
         equity.account_id = account.into();
-        equity.pair = vec![EUR.into(), AAPL.into()];
+        equity.pair_instrument_ids = vec![EUR.into(), AAPL.into()];
         let refused = report_roll(&w, &equity).await.unwrap_err();
         assert_eq!(
             status_of(&refused),
             Some((
                 meridian_bus::RefusalStatus::InvalidArgument,
-                vec!["pair".to_string()]
+                vec!["pair_instrument_ids".to_string()]
             )),
             "{account:?}"
         );

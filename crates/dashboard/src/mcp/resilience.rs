@@ -15,8 +15,8 @@
 //!   sends the same act.
 //! - `move_partition` over MovePartition (step 3d, stage M; section 6.8,
 //!   `dashboard__move_partition` approved with the act): a lake range, to
-//!   the lake on `platform.lake.command.move-partition`, or a book partition,
-//!   to the book on `platform.book.command.move-partition`, moved to another
+//!   the lake on `platform.lake.command.move-lake-partition`, or a book partition,
+//!   to the book on `platform.book.command.move-book-partition`, moved to another
 //!   writer group; answered when the target begins to follow it.
 //! - `move_account` over MoveAccount (section 6.8; W9.8): an account
 //!   continued in another book partition, answered with its `AccountMoved`.
@@ -50,8 +50,8 @@ pub const SPLIT_PARTITION: &str = "platform.lake.command.split-partition";
 
 /// The acts a move sends (step 3d, stage M; section 6.8): a lake range's to
 /// the lake, a book partition's to the book.
-pub const MOVE_LAKE_PARTITION: &str = "platform.lake.command.move-partition";
-pub const MOVE_BOOK_PARTITION: &str = "platform.book.command.move-partition";
+pub const MOVE_LAKE_PARTITION: &str = "platform.lake.command.move-lake-partition";
+pub const MOVE_BOOK_PARTITION: &str = "platform.book.command.move-book-partition";
 
 /// An account's move, to the book (section 6.8; W9.8).
 pub const MOVE_ACCOUNT: &str = "platform.book.command.move-account";

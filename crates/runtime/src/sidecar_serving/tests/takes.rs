@@ -116,7 +116,7 @@ async fn deployment() -> Deployment {
         },
     );
     // The conductor's answer to a plugin's configuration.
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             meridian_domain::v1::PluginConfiguration::default().encode_to_vec(),

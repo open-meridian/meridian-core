@@ -326,7 +326,7 @@ pub async fn lines(
                         ..Default::default()
                     }],
                     sources: Some(SourceChoice {
-                        named: vec![dataset.dataset.clone()],
+                        named_datasets: vec![dataset.dataset.clone()],
                         ..Default::default()
                     }),
                     row_limit: 1,

@@ -199,7 +199,7 @@ def run():
     must(reading.get("outcome") == "made", f"step 3, Ben at read: {reading}")
     t4 = reading["ticket_id"]
     read = json.loads(runner("ticket", "read", t4, person="ben"))
-    must(read["filed_by"] == {"provenance": "plugin", "person": "Ben Ito", "instance": "operations"},
+    must(read["filed_by"] == {"provenance": "plugin", "person": "Ben Ito", "instance_id": "operations"},
          f"step 3: {read['filed_by']}")
     roleless = stand_in(None, "admin", instance="restarted", title="No role, still files",
                         key="r-1")

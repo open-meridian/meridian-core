@@ -23,7 +23,7 @@ use super::store::OwnChange;
 use crate::web::App;
 
 /// ReadPreparedCall on the bus (W4.14).
-pub const PREPARED_CALL: &str = "platform.config.query.prepared-call";
+pub const PREPARED_CALL: &str = "platform.config.query.read-prepared-call";
 /// PluginSetsOwnSettings on the bus (W6.31).
 pub const SET_OWN_SETTINGS: &str = "platform.config.command.set-own-settings";
 

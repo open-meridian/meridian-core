@@ -56,7 +56,7 @@ message Job {
   // Contract v27 (W12.1; ruling 459): the cash instrument the figures are
   // converted to, by its `INS-` ID; empty answers each account in its base
   // currency.
-  string reporting_currency = 6;
+  string reporting_currency_instrument_id = 6;
   // Contract v28: each an underlying, an expiration window or series keys;
   // series not held are priced from their chain rows, never minted (ruling
   // 561). None: the job is over its accounts alone.
@@ -135,7 +135,7 @@ message JobAnswer {
   // (contract v28's amendment, ruling 794).
   string next_cursor = 5;
   // Contract v30 (W12.4; approved 2026-11-09): a standing job's figures keyed
-  // by subject and series, each as DerivedSeriesUpdatedEvent.values carries
+  // by subject and series, each as DerivedSeriesChangedEvent.values carries
   // it, set only for a standing job, so a catch-up after a gap or a loss
   // marker returns what the events carry. Paged after the figures, before
   // what was not evaluated. None for a one-off job.
@@ -549,7 +549,7 @@ message RenewJobsReply {
 // split where it would be. After a gap in the job's sequence or a loss
 // marker the reader reads the job's whole answer again (ReadJobAnswer) and
 // applies the events above it.
-message DerivedSeriesUpdatedEvent {
+message DerivedSeriesChangedEvent {
   // The standing job, as RunJobReply.job_id: the same for every holder.
   string job_id = 1;
   // The instance holding the job that alone hears this event (step 3c's

@@ -1228,8 +1228,16 @@ async fn the_moves_the_split_and_the_resilience_read_are_a_deployment_admins_fro
             ))
         });
     for (topic, store, book) in [
-        ("platform.lake.command.move-partition", "lake move", false),
-        ("platform.book.command.move-partition", "book move", true),
+        (
+            "platform.lake.command.move-lake-partition",
+            "lake move",
+            false,
+        ),
+        (
+            "platform.book.command.move-book-partition",
+            "book move",
+            true,
+        ),
     ] {
         let moving = Arc::clone(&asked);
         h.app.bus.serve(topic, move |envelope| {

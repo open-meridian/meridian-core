@@ -311,11 +311,11 @@ pub const TAKE_SHARD: &str = "platform.lake.command.take-shard";
 pub const WANT_WITHDRAWN: &str = "platform.lake.event.want-withdrawn";
 pub const ENTITLEMENTS_CHANGED: &str = "platform.config.event.entitlements-changed";
 pub const INSTRUMENT_REPLACED: &str = "platform.reference.event.instrument-replaced";
-pub const INSTRUMENT_MISSING: &str = "platform.reference.event.instrument-missing";
-pub const VENUE_MISSING: &str = "platform.reference.event.venue-missing";
+pub const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
+pub const VENUE_MISSING: &str = "platform.reference.event.missing-venue-detected";
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 
 /// Every launch in the catalogue, read a page at a time with
 /// `launches_only` (contract v28's amendment, ruling 696), `ask` putting
@@ -4633,19 +4633,19 @@ impl Lake {
         let sources = request.sources.unwrap_or_default();
         let chosen = [
             sources.default,
-            !sources.named.is_empty(),
+            !sources.named_datasets.is_empty(),
             sources.side_by_side,
         ]
         .iter()
         .filter(|c| **c)
         .count();
         if chosen > 1 {
-            return Err("sources: one of default, named or side_by_side".into());
+            return Err("sources: one of default, named_datasets or side_by_side".into());
         }
-        if sources.named.len() > 16 {
+        if sources.named_datasets.len() > 16 {
             return Err(format!(
-                "sources.named names {}; at most 16",
-                sources.named.len()
+                "sources.named_datasets names {}; at most 16",
+                sources.named_datasets.len()
             ));
         }
         // The cut-off, carried by the cursor so every page reads as one.
@@ -4681,7 +4681,9 @@ impl Lake {
                     until_ns
                 };
                 for dataset in config.readable(&reader, request.data_type) {
-                    if !sources.named.is_empty() && !sources.named.contains(&dataset) {
+                    if !sources.named_datasets.is_empty()
+                        && !sources.named_datasets.contains(&dataset)
+                    {
                         continue;
                     }
                     read::within_a_day(&dataset, config.declaration(&dataset), from_ns, until_ns)?;

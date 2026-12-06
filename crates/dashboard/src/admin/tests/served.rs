@@ -17,7 +17,7 @@
 //! And, from contract v16, the instance's raw records on its Summary --
 //! two kinds, what storage and the archive hold of each, sixty moves paged
 //! -- with Allow archive and Withdraw, and the holds on the deployment's
-//! Settings, behind a stand-in conductor answering ReadMoves, AllowArchive,
+//! Settings, behind a stand-in conductor answering ListMoves, AllowArchive,
 //! WithdrawArchive and SetHold as the real one records them.
 //!
 //! And, from contract v18, the Data sources page: twenty-four datasets of
@@ -1668,7 +1668,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
             .map_err(|e| e.to_string())?;
         let dataset = asked
             .sources
-            .and_then(|s| s.named.first().cloned())
+            .and_then(|s| s.named_datasets.first().cloned())
             .unwrap_or_default();
         let price = meridian_domain::v1::Price {
             meta: Some(meridian_domain::v1::ObservationMeta {
@@ -1904,7 +1904,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         ))
     });
 
-    // The stand-in conductor's archive and moves (contract v16): ReadMoves
+    // The stand-in conductor's archive and moves (contract v16): ListMoves
     // answered from the moves above, an archive allowed or withdrawn as
     // asked, each hold kept as set.
     let archive: Arc<Mutex<Option<meridian_domain::v1::PluginArchive>>> = Arc::default();

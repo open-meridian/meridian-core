@@ -3,10 +3,10 @@ use super::*;
 const TOPICS: &str = "\
 topic\tkind\tpublisher\tsubscriber
 platform.config.command.apply-first-run-configuration\tcommand\tdashboard\tfirst-run
-platform.config.query.enrolment\tquery\tdashboard\tconductor
-platform.config.query.plugin-catalogue\tquery\tdashboard,instrument\tconductor
-platform.config.query.plugin-configuration\tquery\tsidecar\tconductor
-platform.custody.*.event.sync-status\tevent\tcustody\tdashboard
+platform.config.query.read-enrolment-state\tquery\tdashboard\tconductor
+platform.config.query.read-plugin-catalogue\tquery\tdashboard,instrument\tconductor
+platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor
+platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard
 platform.reference.event.instrument-applied\tevent\tinstrument\tdashboard,custody
 platform.street.command.record-holding\tcommand\tcustody\tstreet
 platform.street.query.list-positions\tquery\treporting\tstreet
@@ -42,11 +42,11 @@ fn an_instance_may_publish_only_as_itself() {
     let (publish, _) = permissions_for(&contract(), &roles(&["custody"]), "custody-1").unwrap();
 
     assert!(
-        publish.contains(&"platform.custody.custody-1.event.sync-status".to_string()),
+        publish.contains(&"platform.custody.custody-1.event.sync-status-reported".to_string()),
         "{publish:?}"
     );
     assert!(
-        !publish.contains(&"platform.custody.*.event.sync-status".to_string()),
+        !publish.contains(&"platform.custody.*.event.sync-status-reported".to_string()),
         "a role-wide credential would let two plugins publish as each other"
     );
 }
@@ -65,7 +65,7 @@ fn but_may_listen_to_every_instance_of_another_role() {
     assert!(
         user(&users, "dashboard-1")
             .subscribe
-            .contains(&"platform.custody.*.event.sync-status".to_string()),
+            .contains(&"platform.custody.*.event.sync-status-reported".to_string()),
         "{users:?}"
     );
 }
@@ -86,7 +86,7 @@ fn a_plugin_holding_several_roles_holds_their_union_under_one_credential() {
         .contains(&"platform.street.query.list-positions".to_string()));
     assert!(oems
         .publish
-        .contains(&"platform.custody.oems-1.event.sync-status".to_string()));
+        .contains(&"platform.custody.oems-1.event.sync-status-reported".to_string()));
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn every_plugin_credential_carries_its_sidecars_own_traffic() {
     assert_eq!(
         reference.publish,
         vec![
-            "platform.config.query.plugin-configuration".to_string(),
+            "platform.config.query.read-plugin-configuration".to_string(),
             "_INBOX.reference-1.>".to_string()
         ]
     );
@@ -141,11 +141,11 @@ fn the_dashboard_is_a_component_with_a_credential_of_its_own() {
     let runtime = user(&users, "runtime");
     assert!(dashboard
         .publish
-        .contains(&"platform.config.query.enrolment".to_string()));
+        .contains(&"platform.config.query.read-enrolment-state".to_string()));
     assert!(
         !runtime
             .publish
-            .contains(&"platform.config.query.enrolment".to_string()),
+            .contains(&"platform.config.query.read-enrolment-state".to_string()),
         "the dashboard's rights are not the runtime's"
     );
 }
@@ -185,7 +185,7 @@ fn the_instrument_store_reads_the_plugin_catalogue_with_its_own_credential() {
     assert!(
         instrument
             .publish
-            .contains(&"platform.config.query.plugin-catalogue".to_string()),
+            .contains(&"platform.config.query.read-plugin-catalogue".to_string()),
         "{:?}",
         instrument.publish
     );
@@ -206,7 +206,7 @@ fn the_instrument_store_reads_the_plugin_catalogue_with_its_own_credential() {
         !runtime
             .publish
             .iter()
-            .any(|s| s == "platform.config.query.plugin-catalogue"
+            .any(|s| s == "platform.config.query.read-plugin-catalogue"
                 || s == "platform.reference.event.instrument-applied"),
         "the runtime's shared credential carries the instrument store's topics: {:?}",
         runtime.publish
@@ -224,7 +224,7 @@ fn the_runtime_takes_the_contracts_own_columns() {
 
     assert!(runtime
         .subscribe
-        .contains(&"platform.config.query.enrolment".to_string()));
+        .contains(&"platform.config.query.read-enrolment-state".to_string()));
     assert!(runtime
         .subscribe
         .contains(&"platform.street.command.record-holding".to_string()));
@@ -373,7 +373,7 @@ platform.deployment.command.create-plugin\tcommand\tconductor\tlauncher
 platform.analytics.query.run-job\tquery\treporting\tanalytics
 platform.street.command.record-holding\tcommand\tcustody\tstreet
 platform.oms.query.read-working\tquery\toms\tcustody
-platform.custody.*.event.sync-status\tevent\tcustody\tdashboard
+platform.custody.*.event.sync-status-reported\tevent\tcustody\tdashboard
 platform.reference.event.instrument-applied\tevent\tinstrument\tdashboard,launcher
 ";
 
@@ -614,7 +614,7 @@ const ACCESS_CHANGES: [&str; 10] = [
     "platform.config.command.define-account-group",
     "platform.config.command.define-access-group",
     "platform.config.command.grant-permission",
-    "platform.config.command.withdraw-permission",
+    "platform.config.command.revoke-permission",
     "platform.config.command.link-connectivity",
     "platform.config.command.set-linkable-accounts",
     "platform.config.command.redeem-claim-code",
@@ -774,7 +774,7 @@ fn the_compiled_in_contract_generates() {
     .expect("generates");
     assert!(user(&users, "custody-test-1")
         .publish
-        .contains(&"platform.street.command.record-statement".to_string()));
+        .contains(&"platform.street.command.record-holdings-statement".to_string()));
 }
 
 /// Contract v18, W10.1 (approved 2026-10-10): a reader subscribes to the

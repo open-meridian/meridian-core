@@ -164,7 +164,7 @@ async fn a_request_carries_its_deadline_beside_its_sending_and_an_event_none() {
     );
     assert_eq!(shorter.deadline_ns, 1_000 + 250_000_000);
 
-    let event = "platform.street.event.position-updated";
+    let event = "platform.street.event.custodial-position-changed";
     let mut heard = core.subscribe_every(event);
     core.publish(event, "", Vec::new(), None, None).unwrap();
     let published = heard

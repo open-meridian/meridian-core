@@ -4045,7 +4045,7 @@ async fn capacity_book_partitions() {
         Arc::new(meridian_clock::SystemClock),
     ));
     let listing = Arc::clone(&known);
-    conductor.serve("platform.config.query.accounts", move |_| {
+    conductor.serve("platform.config.query.list-accounts", move |_| {
         let accounts = listing
             .lock()
             .unwrap()
@@ -4486,7 +4486,7 @@ async fn a_new_account_is_placed_by_its_owner_label_and_kept_there() {
         ]));
     let asked = Arc::new(AtomicU64::new(0));
     let (holding, counting) = (owners.clone(), asked.clone());
-    bus.serve("platform.config.query.accounts", move |envelope| {
+    bus.serve("platform.config.query.list-accounts", move |envelope| {
         counting.fetch_add(1, Ordering::SeqCst);
         let meta = envelope.meta.clone().unwrap_or_default();
         assert_eq!(

@@ -1622,7 +1622,7 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
 }
 
 /// The book reads every account's record as itself, to place a new one by
-/// its owner label (step 3d; ReadAccountsForPlacement, ruled 2026-11-13):
+/// its owner label (step 3d; ListAccounts, ruled 2026-11-13):
 /// told by the bus identity it arrived on. The same unscoped read from any
 /// other instance is refused PERMISSION_DENIED.
 #[tokio::test]
@@ -2460,7 +2460,7 @@ async fn a_table_cell_names_an_account_the_plugin_reported_or_links_and_an_instr
     );
     custody
         .publish(
-            "platform.custody.oms-1.event.external-accounts",
+            "platform.custody.oms-1.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             meridian_domain::v1::ExternalAccountsEvent {
                 accounts: vec![meridian_domain::v1::ExternalAccount {
@@ -2493,7 +2493,7 @@ async fn a_table_cell_names_an_account_the_plugin_reported_or_links_and_an_instr
     );
     elsewhere
         .publish(
-            "platform.custody.oms-2.event.external-accounts",
+            "platform.custody.oms-2.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             meridian_domain::v1::ExternalAccountsEvent {
                 accounts: vec![meridian_domain::v1::ExternalAccount {

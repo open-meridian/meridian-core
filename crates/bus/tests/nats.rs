@@ -418,7 +418,7 @@ async fn a_role_may_publish_what_the_grant_table_grants_it() {
     let listening = backend().await;
 
     // Granted to custody in deploy/grants.example.json.
-    let topic = "platform.reference.event.instrument-missing";
+    let topic = "platform.reference.event.missing-instrument-detected";
     let mut subscription = listening.subscribe(topic);
     settle().await;
 
@@ -441,7 +441,7 @@ async fn the_broker_refuses_a_topic_the_role_does_not_hold() {
     let custody = as_custody().await;
     let listening = backend().await;
 
-    let forbidden = "platform.street.event.custodial-position-updated";
+    let forbidden = "platform.street.event.custodial-position-changed";
     let mut subscription = listening.subscribe(forbidden);
     settle().await;
 
@@ -464,7 +464,7 @@ async fn the_broker_refuses_a_subscription_the_role_does_not_hold() {
     let custody = as_custody().await;
     let publisher = backend().await;
 
-    let forbidden = "platform.street.event.custodial-position-updated";
+    let forbidden = "platform.street.event.custodial-position-changed";
     let mut refused = custody.subscribe(forbidden);
     let granted = "platform.config.event.plugin-configuration-changed";
     let mut allowed = custody.subscribe(granted);
@@ -496,7 +496,7 @@ async fn a_plugin_holding_no_role_speaks_only_its_sidecars_own_traffic() {
         .expect("could not reach the test broker as the reference plugin");
     let listening = backend().await;
 
-    let its_sidecars = "platform.deployment.event.plugin-report";
+    let its_sidecars = "platform.deployment.event.plugin-reported";
     let a_roles = "platform.street.command.record-holding";
     let mut allowed = listening.subscribe(its_sidecars);
     let mut refused = listening.subscribe(a_roles);
@@ -828,7 +828,7 @@ async fn an_instance_may_publish_under_its_own_identifier() {
     let custody = as_custody().await;
     let listening = backend().await;
 
-    let own = "platform.custody.custody-test-1.event.sync-status";
+    let own = "platform.custody.custody-test-1.event.sync-status-reported";
     let mut subscription = listening.subscribe(own);
     settle().await;
 
@@ -848,7 +848,7 @@ async fn an_instance_cannot_publish_as_another_instance_of_its_role() {
     let custody_one = as_custody().await;
     let listening = backend().await;
 
-    let somebody_else = "platform.custody.custody-test-2.event.sync-status";
+    let somebody_else = "platform.custody.custody-test-2.event.sync-status-reported";
     let mut subscription = listening.subscribe(somebody_else);
     settle().await;
 
@@ -892,7 +892,7 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     let mut allowed = listening.subscribe(its_own);
 
     // And says only custody publishes this one. A component is not a
-    // connector. (Not instrument-missing, which the instrument store now
+    // connector. (Not missing-instrument-detected, which the instrument store now
     // publishes too, for its placeholders: W3.7.)
     let a_plugins = "platform.street.command.record-holding";
     let mut refused = listening.subscribe(a_plugins);
@@ -1271,7 +1271,7 @@ async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
         Arc::new(runtime),
         Arc::new(meridian_clock::SystemClock),
     );
-    let topic = "platform.config.query.plugin-configuration";
+    let topic = "platform.config.query.read-plugin-configuration";
     let tag = mark("inbox-answer");
     let expected = tag.clone();
     answering.serve(topic, move |envelope| {
@@ -1469,7 +1469,7 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
     .expect("could not reach the test broker as the runtime");
     let listening = backend().await;
 
-    let catalogue = "platform.config.query.plugin-catalogue";
+    let catalogue = "platform.config.query.read-plugin-catalogue";
     let mut asked = listening.subscribe(catalogue);
     let applied = "platform.reference.event.instrument-applied";
     let mut heard = listening.subscribe(applied);
@@ -1773,7 +1773,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     use prost::Message as _;
     let asking = bus("asking-for-too-much").await;
     let answering = bus("answering-too-much").await;
-    let topic = topic("query.plugin-catalogue");
+    let topic = topic("query.read-plugin-catalogue");
     let catalogue = a_catalogue_past_a_mebibyte().encode_to_vec();
     let size = catalogue.len();
     assert!(size > 1_048_576, "the catalogue is {size} bytes");
@@ -2370,7 +2370,7 @@ async fn a_member_whose_subscription_the_broker_refused_never_says_it_is_subscri
         .await
         .expect("what it may subscribe to is held");
     // The contract gives custody no subscription to another role's events.
-    let forbidden = "platform.street.event.custodial-position-updated";
+    let forbidden = "platform.street.event.custodial-position-changed";
     let _refused = custody.subscribe(forbidden);
     let said = custody.subscribed().await;
     let Err(BusError::HandlerFailed { detail, .. }) = &said else {
