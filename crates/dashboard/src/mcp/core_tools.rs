@@ -377,7 +377,7 @@ pub static CORE_TOOLS: [CoreTool; 99] = [
         level: Some("any"),
         read_only: false,
         preparable: false,
-        sends: &["AcknowledgePull", "AllowArchive", "ApplyInstrumentMigration", "AskPlatformForInstrument", "CloseAccount", "CompleteInstruments", "CreatePlugin", "InstallPack", "InstallPlugin", "LaunchPlugin", "ListInstrumentsToComplete", "ListMeasureDefinitions", "ListRegistryPacks", "ListSeries", "MergeInstruments", "MoveAccount", "MoveBookPartition", "MoveLakePartition", "ReadPluginCatalogue", "ReadSeriesRequestRule", "RemovePack", "RemovePlugin", "RequestSeriesRecords", "ResolveInstrument", "RetirePluginVersion", "SetAccountAttribute", "SetAgentOrdersDemoOnly", "SetDatasetEntitlement", "SetDatasetLicence", "SetDeploymentTimeZone", "SetFxPivotCurrencies", "SetHold", "SetLicensedSchemes", "SetLocalRecordOrders", "SetModelRouting", "SetPluginSettings", "SetReportsPluginUsage", "SetReportsUsage", "SetSeriesRequestRule", "SetSourcePriority", "SetStaleReferenceActionsPermitted", "SetTradingInstruction", "SplitPartition", "StopPlugin", "UpdatePack", "UpdatePlugin", "WithdrawArchive"],
+        sends: &["AcknowledgePull", "AllowArchive", "ApplyInstrumentMigration", "AskPlatformForInstrument", "CloseAccount", "CompleteInstruments", "CreatePlugin", "InstallPack", "InstallPlugin", "LaunchPlugin", "ListInstrumentsToComplete", "ListMeasureDefinitions", "ListRegistryPacks", "ListSeries", "MergeInstruments", "MoveAccount", "MoveBookPartition", "MoveLakePartition", "ReadPluginCatalogue", "ReadSeriesRequestRule", "RemovePack", "RemovePlugin", "RequestSeriesRecords", "ResolveInstrument", "RetirePluginVersion", "SetAccountAttribute", "SetAgentOrdersDemoOnly", "SetDatasetEntitlement", "SetDatasetLicence", "SetDeploymentTimeZone", "SetFxPivotCurrencies", "SetHold", "SetLicensedSchemes", "SetLocalRecordOrders", "SetModelRouting", "SetPluginSettings", "SetReportsInstrumentUsage", "SetReportsPluginUsage", "SetSeriesRequestRule", "SetSourcePriority", "SetStaleReferenceActionsPermitted", "SetTradingInstruction", "SplitPartition", "StopPlugin", "UpdatePack", "UpdatePlugin", "WithdrawArchive"],
     },
     CoreTool {
         name: "mark_notices_read",
@@ -587,7 +587,7 @@ pub static CORE_TOOLS: [CoreTool; 99] = [
         level: Some("admin"),
         read_only: true,
         preparable: false,
-        sends: &["ReadMoves"],
+        sends: &["ListMoves"],
     },
     CoreTool {
         name: "read_pack",
@@ -647,7 +647,7 @@ pub static CORE_TOOLS: [CoreTool; 99] = [
         level: Some("admin"),
         read_only: true,
         preparable: false,
-        sends: &["ListDatasets", "ListSourceSwitches", "ReadMoves", "ReadPluginCatalogue"],
+        sends: &["ListDatasets", "ListMoves", "ListSourceSwitches", "ReadPluginCatalogue"],
     },
     CoreTool {
         name: "read_prepared",
@@ -907,7 +907,7 @@ pub static CORE_TOOLS: [CoreTool; 99] = [
         level: None,
         read_only: false,
         preparable: true,
-        sends: &["SetReportsUsage"],
+        sends: &["SetReportsInstrumentUsage"],
     },
     CoreTool {
         name: "set_series_request_rule",

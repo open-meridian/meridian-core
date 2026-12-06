@@ -41,7 +41,7 @@
       "account_field": "booking.account_id",
       "arm": 40,
       "caught_up_by": "ListBookings",
-      "message": "meridian.v1.BookingUpdatedEvent"
+      "message": "meridian.v1.BookingChangedEvent"
     },
     {
       "account_field": "break_record.account_id",
@@ -65,13 +65,13 @@
       "account_field": "position.account_id",
       "arm": 17,
       "caught_up_by": "ListCustodialPositions",
-      "message": "meridian.v1.CustodialPositionUpdatedEvent"
+      "message": "meridian.v1.CustodialPositionChangedEvent"
     },
     {
       "account_field": "unscoped",
       "arm": 53,
       "caught_up_by": "ReadJobAnswer",
-      "message": "meridian.v1.DerivedSeriesUpdatedEvent"
+      "message": "meridian.v1.DerivedSeriesChangedEvent"
     },
     {
       "account_field": "unscoped",
@@ -371,7 +371,7 @@
       "account_field": "locate.account_id",
       "arm": 36,
       "caught_up_by": "ListLocates",
-      "message": "meridian.v1.LocateUpdatedEvent"
+      "message": "meridian.v1.LocateChangedEvent"
     },
     {
       "account_field": "unscoped",
@@ -383,7 +383,7 @@
       "account_field": "order.account_id",
       "arm": 31,
       "caught_up_by": "ListOrders",
-      "message": "meridian.v1.OrderUpdatedEvent"
+      "message": "meridian.v1.OrderChangedEvent"
     },
     {
       "account_field": "unscoped",
@@ -395,7 +395,7 @@
       "account_field": "placement.account_id",
       "arm": 32,
       "caught_up_by": "ListOrders",
-      "message": "meridian.v1.PlacementUpdatedEvent"
+      "message": "meridian.v1.PlacementChangedEvent"
     },
     {
       "account_field": "position.account_id",

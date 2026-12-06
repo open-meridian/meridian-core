@@ -309,6 +309,18 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.book.query.list-account-figures", "meridian.v1.ListAccountFiguresRequest", message, account, None).await
     }
 
+    /// W6.4: `platform.config.query.list-accounts` (stable).
+    async fn list_accounts(
+        &self,
+        request: Request<plugin::ListAccountsParams>,
+    ) -> Result<Response<plugin::ListAccountsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::ListAccountsRequest = self.as_domain(params)?;
+        let account = None;
+        self.call_typed("platform.config.query.list-accounts", "meridian.v1.ListAccountsRequest", message, account, acting_for).await
+    }
+
     /// W2.11: `platform.street.query.list-activities` (preview).
     async fn list_activities(
         &self,
@@ -990,18 +1002,6 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.street.command.re-resolve-activity", "meridian.v1.ReResolveActivityRequest", message, account, acting_for).await
     }
 
-    /// W6.4: `platform.config.query.accounts` (stable).
-    async fn read_accounts_for_linking(
-        &self,
-        request: Request<plugin::ReadAccountsForLinkingParams>,
-    ) -> Result<Response<plugin::ReadAccountsForLinkingResult>, Status> {
-        let mut params = request.into_inner();
-        let acting_for = params.acting_for.take();
-        let message: domain::ListAccountsRequest = self.as_domain(params)?;
-        let account = None;
-        self.call_typed("platform.config.query.accounts", "meridian.v1.ListAccountsRequest", message, account, acting_for).await
-    }
-
     /// W11.39: `platform.book.query.read-agent-orders-demo-only` (preview).
     async fn read_agent_orders_demo_only(
         &self,
@@ -1042,14 +1042,14 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.book.query.read-local-record-orders", "meridian.v1.ReadLocalRecordOrdersRequest", message, account, None).await
     }
 
-    /// W11.17: `platform.book.query.order-history` (stable).
+    /// W11.17: `platform.book.query.read-order-history` (stable).
     async fn read_order_history(
         &self,
         request: Request<plugin::ReadOrderHistoryParams>,
     ) -> Result<Response<plugin::ReadOrderHistoryResult>, Status> {
         let message: domain::ReadOrderHistoryRequest = self.as_domain(request.into_inner())?;
         let account = Some(message.account_id.clone());
-        self.call_typed("platform.book.query.order-history", "meridian.v1.ReadOrderHistoryRequest", message, account, None).await
+        self.call_typed("platform.book.query.read-order-history", "meridian.v1.ReadOrderHistoryRequest", message, account, None).await
     }
 
     /// W6.38: `platform.config.query.read-stale-reference-actions-permitted` (preview).
@@ -1072,7 +1072,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.call_typed("platform.reference.query.read-template", "meridian.v1.ReadTemplateRequest", message, account, None).await
     }
 
-    /// W11.20: `platform.config.query.venue-catalogue` (stable).
+    /// W11.20: `platform.config.query.read-venue-catalogue` (stable).
     async fn read_venue_catalogue(
         &self,
         request: Request<plugin::ReadVenueCatalogueParams>,
@@ -1081,7 +1081,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         let acting_for = params.acting_for.take();
         let message: domain::ReadVenueCatalogueRequest = self.as_domain(params)?;
         let account = None;
-        self.call_typed("platform.config.query.venue-catalogue", "meridian.v1.ReadVenueCatalogueRequest", message, account, acting_for).await
+        self.call_typed("platform.config.query.read-venue-catalogue", "meridian.v1.ReadVenueCatalogueRequest", message, account, acting_for).await
     }
 
     /// W9.5: `platform.book.command.record-account-figures` (stable).
@@ -1711,7 +1711,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.lake.command.record-holdings-reports", "meridian.v1.RecordHoldingsReportsRequest", message, account, acting_for).await
     }
 
-    /// W2.2: `platform.street.command.record-statement` (stable).
+    /// W2.2: `platform.street.command.record-holdings-statement` (stable).
     async fn record_holdings_statement(
         &self,
         request: Request<plugin::RecordHoldingsStatementParams>,
@@ -1755,7 +1755,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
             }
         }
         let account = Some(message.account_id.clone());
-        self.command_typed("platform.street.command.record-statement", "meridian.v1.RecordHoldingsStatementRequest", message, account, acting_for).await
+        self.command_typed("platform.street.command.record-holdings-statement", "meridian.v1.RecordHoldingsStatementRequest", message, account, acting_for).await
     }
 
     /// W9.16: `platform.book.command.record-lifecycle-event` (preview).
@@ -2795,7 +2795,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.report-execution", "meridian.v1.ReportExecutionRequest", message, account, acting_for).await
     }
 
-    /// W2.8: `platform.custody.{instance}.event.external-accounts` (stable).
+    /// W2.8: `platform.custody.{instance}.event.external-accounts-reported` (stable).
     async fn report_external_accounts(
         &self,
         request: Request<plugin::ReportExternalAccountsParams>,
@@ -2804,7 +2804,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         for (i0, held0) in message.accounts.iter().enumerate() {
             self.known(&format!("accounts[{i0}].account_kind"), held0.account_kind, domain::AccountKind::try_from(held0.account_kind).is_ok())?;
         }
-        self.publish_typed("platform.custody.{instance}.event.external-accounts", "meridian.v1.ExternalAccountsEvent", message).await
+        self.publish_typed("platform.custody.{instance}.event.external-accounts-reported", "meridian.v1.ExternalAccountsEvent", message).await
     }
 
     /// W11.32: `platform.book.command.report-give-up` (preview).
@@ -2850,7 +2850,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.deployment.command.report-latency", "meridian.v1.ReportLatencyRequest", message, account, acting_for).await
     }
 
-    /// W3.2: `platform.reference.event.instrument-missing` (stable).
+    /// W3.2: `platform.reference.event.missing-instrument-detected` (stable).
     async fn report_missing_instrument(
         &self,
         request: Request<plugin::ReportMissingInstrumentParams>,
@@ -2863,10 +2863,10 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
             stamped0.valid_from_ns = Default::default();
             stamped0.valid_until_ns = Default::default();
         }
-        self.publish_typed("platform.reference.event.instrument-missing", "meridian.v1.MissingInstrumentDetectedEvent", message).await
+        self.publish_typed("platform.reference.event.missing-instrument-detected", "meridian.v1.MissingInstrumentDetectedEvent", message).await
     }
 
-    /// W3.15: `platform.reference.event.venue-missing` (preview).
+    /// W3.15: `platform.reference.event.missing-venue-detected` (preview).
     async fn report_missing_venue(
         &self,
         request: Request<plugin::ReportMissingVenueParams>,
@@ -2878,7 +2878,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
             stamped0.valid_from_ns = Default::default();
             stamped0.valid_until_ns = Default::default();
         }
-        self.publish_typed("platform.reference.event.venue-missing", "meridian.v1.MissingVenueDetectedEvent", message).await
+        self.publish_typed("platform.reference.event.missing-venue-detected", "meridian.v1.MissingVenueDetectedEvent", message).await
     }
 
     /// W11.10: `platform.book.command.report-placement` (stable).
@@ -2916,7 +2916,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.report-placement-quote", "meridian.v1.ReportPlacementQuoteRequest", message, account, acting_for).await
     }
 
-    /// W2.1: `platform.custody.{instance}.event.sync-status` (stable).
+    /// W2.1: `platform.custody.{instance}.event.sync-status-reported` (stable).
     async fn report_sync_status(
         &self,
         request: Request<plugin::ReportSyncStatusParams>,
@@ -2924,7 +2924,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         let mut message: domain::SyncStatusEvent = self.as_domain(request.into_inner())?;
         self.known("state", message.state, domain::SyncState::try_from(message.state).is_ok())?;
         message.account_id = self.linked_account_if_any(&message.external_account_id).await?;
-        self.publish_typed("platform.custody.{instance}.event.sync-status", "meridian.v1.SyncStatusEvent", message).await
+        self.publish_typed("platform.custody.{instance}.event.sync-status-reported", "meridian.v1.SyncStatusEvent", message).await
     }
 
     /// W11.25: `platform.book.command.report-value-date-roll` (preview).
@@ -2945,7 +2945,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.report-value-date-roll", "meridian.v1.ReportValueDateRollRequest", message, account, acting_for).await
     }
 
-    /// W11.20: `platform.config.event.venue-catalogue` (stable).
+    /// W11.20: `platform.config.event.venue-catalogue-reported` (stable).
     async fn report_venue_catalogue(
         &self,
         request: Request<plugin::ReportVenueCatalogueParams>,
@@ -2973,7 +2973,7 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
             }
         }
         message.publisher_instance_id = self.instance_id().to_string();
-        self.publish_typed("platform.config.event.venue-catalogue", "meridian.v1.VenueCatalogueEvent", message).await
+        self.publish_typed("platform.config.event.venue-catalogue-reported", "meridian.v1.VenueCatalogueEvent", message).await
     }
 
     /// W11.3: `platform.book.command.request-order-change` (stable).
@@ -3264,11 +3264,11 @@ pub(crate) const DELIVERED: &[crate::receive::Row] = &[
         read: statement_recorded,
     },
     crate::receive::Row {
-        name: "CustodialPositionUpdated",
+        name: "CustodialPositionChanged",
         step: "W2.6",
-        topic: "platform.street.event.custodial-position-updated",
-        payload_type: "meridian.v1.CustodialPositionUpdatedEvent",
-        read: custodial_position_updated,
+        topic: "platform.street.event.custodial-position-changed",
+        payload_type: "meridian.v1.CustodialPositionChangedEvent",
+        read: custodial_position_changed,
     },
     crate::receive::Row {
         name: "PositionChanged",
@@ -3362,18 +3362,18 @@ pub(crate) const DELIVERED: &[crate::receive::Row] = &[
         read: quotes_recorded,
     },
     crate::receive::Row {
-        name: "OrderUpdated",
+        name: "OrderChanged",
         step: "W11.13",
-        topic: "platform.book.event.order-updated",
-        payload_type: "meridian.v1.OrderUpdatedEvent",
-        read: order_updated,
+        topic: "platform.book.event.order-changed",
+        payload_type: "meridian.v1.OrderChangedEvent",
+        read: order_changed,
     },
     crate::receive::Row {
-        name: "PlacementUpdated",
+        name: "PlacementChanged",
         step: "W11.13",
-        topic: "platform.book.event.placement-updated",
-        payload_type: "meridian.v1.PlacementUpdatedEvent",
-        read: placement_updated,
+        topic: "platform.book.event.placement-changed",
+        payload_type: "meridian.v1.PlacementChangedEvent",
+        read: placement_changed,
     },
     crate::receive::Row {
         name: "ExecutionRecorded",
@@ -3397,16 +3397,16 @@ pub(crate) const DELIVERED: &[crate::receive::Row] = &[
         read: trading_instruction_changed,
     },
     crate::receive::Row {
-        name: "LocateUpdated",
+        name: "LocateChanged",
         step: "W11.18",
-        topic: "platform.book.event.locate-updated",
-        payload_type: "meridian.v1.LocateUpdatedEvent",
-        read: locate_updated,
+        topic: "platform.book.event.locate-changed",
+        payload_type: "meridian.v1.LocateChangedEvent",
+        read: locate_changed,
     },
     crate::receive::Row {
         name: "ReportVenueCatalogue",
         step: "W11.20",
-        topic: "platform.config.event.venue-catalogue",
+        topic: "platform.config.event.venue-catalogue-reported",
         payload_type: "meridian.v1.VenueCatalogueEvent",
         read: report_venue_catalogue,
     },
@@ -3425,11 +3425,11 @@ pub(crate) const DELIVERED: &[crate::receive::Row] = &[
         read: replace_merged_instrument,
     },
     crate::receive::Row {
-        name: "BookingUpdated",
+        name: "BookingChanged",
         step: "W11.30",
-        topic: "platform.book.event.booking-updated",
-        payload_type: "meridian.v1.BookingUpdatedEvent",
-        read: booking_updated,
+        topic: "platform.book.event.booking-changed",
+        payload_type: "meridian.v1.BookingChangedEvent",
+        read: booking_changed,
     },
     crate::receive::Row {
         name: "AlertChanged",
@@ -3441,7 +3441,7 @@ pub(crate) const DELIVERED: &[crate::receive::Row] = &[
     crate::receive::Row {
         name: "PriceBatch",
         step: "W12.3",
-        topic: "platform.analytics.event.price-batch",
+        topic: "platform.analytics.event.price-batch-requested",
         payload_type: "meridian.v1.PriceBatchRequest",
         read: price_batch,
     },
@@ -3516,11 +3516,11 @@ pub(crate) const DELIVERED: &[crate::receive::Row] = &[
         read: factors_recorded,
     },
     crate::receive::Row {
-        name: "DerivedSeriesUpdated",
+        name: "DerivedSeriesChanged",
         step: "W12.4",
-        topic: "platform.analytics.event.derived-series-updated",
-        payload_type: "meridian.v1.DerivedSeriesUpdatedEvent",
-        read: derived_series_updated,
+        topic: "platform.analytics.event.derived-series-changed",
+        payload_type: "meridian.v1.DerivedSeriesChangedEvent",
+        read: derived_series_changed,
     },
 ];
 
@@ -3536,15 +3536,15 @@ fn statement_recorded(payload: &[u8]) -> Result<crate::receive::Read, prost::Dec
     })
 }
 
-/// W2.6: a CustodialPositionUpdatedEvent, its account at `position.account_id`.
-fn custodial_position_updated(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
-    let message = plugin::CustodialPositionUpdatedEvent::decode(payload)?;
+/// W2.6: a CustodialPositionChangedEvent, its account at `position.account_id`.
+fn custodial_position_changed(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
+    let message = plugin::CustodialPositionChangedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: Some(message.position.as_ref().map(|held| held.account_id.clone()).unwrap_or_default()),
         directed: Vec::new(),
         journal: message.journal.clone(),
         cause: message.cause.clone(),
-        item: plugin::delivery::Item::CustodialPositionUpdated(message),
+        item: plugin::delivery::Item::CustodialPositionChanged(message),
     })
 }
 
@@ -3704,27 +3704,27 @@ fn quotes_recorded(payload: &[u8]) -> Result<crate::receive::Read, prost::Decode
     })
 }
 
-/// W11.13: a OrderUpdatedEvent, its account at `order.account_id`.
-fn order_updated(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
-    let message = plugin::OrderUpdatedEvent::decode(payload)?;
+/// W11.13: a OrderChangedEvent, its account at `order.account_id`.
+fn order_changed(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
+    let message = plugin::OrderChangedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: Some(message.order.as_ref().map(|held| held.account_id.clone()).unwrap_or_default()),
         directed: Vec::new(),
         journal: message.journal.clone(),
         cause: message.cause.clone(),
-        item: plugin::delivery::Item::OrderUpdated(message),
+        item: plugin::delivery::Item::OrderChanged(message),
     })
 }
 
-/// W11.13: a PlacementUpdatedEvent, its account at `placement.account_id`.
-fn placement_updated(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
-    let message = plugin::PlacementUpdatedEvent::decode(payload)?;
+/// W11.13: a PlacementChangedEvent, its account at `placement.account_id`.
+fn placement_changed(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
+    let message = plugin::PlacementChangedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: Some(message.placement.as_ref().map(|held| held.account_id.clone()).unwrap_or_default()),
         directed: vec![("connectivity", message.placement.as_ref().map(|held| held.connectivity_instance_id.clone()).unwrap_or_default())],
         journal: message.journal.clone(),
         cause: message.cause.clone(),
-        item: plugin::delivery::Item::PlacementUpdated(message),
+        item: plugin::delivery::Item::PlacementChanged(message),
     })
 }
 
@@ -3764,15 +3764,15 @@ fn trading_instruction_changed(payload: &[u8]) -> Result<crate::receive::Read, p
     })
 }
 
-/// W11.18: a LocateUpdatedEvent, its account at `locate.account_id`.
-fn locate_updated(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
-    let message = plugin::LocateUpdatedEvent::decode(payload)?;
+/// W11.18: a LocateChangedEvent, its account at `locate.account_id`.
+fn locate_changed(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
+    let message = plugin::LocateChangedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: Some(message.locate.as_ref().map(|held| held.account_id.clone()).unwrap_or_default()),
         directed: Vec::new(),
         journal: message.journal.clone(),
         cause: message.cause.clone(),
-        item: plugin::delivery::Item::LocateUpdated(message),
+        item: plugin::delivery::Item::LocateChanged(message),
     })
 }
 
@@ -3812,15 +3812,15 @@ fn replace_merged_instrument(payload: &[u8]) -> Result<crate::receive::Read, pro
     })
 }
 
-/// W11.30: a BookingUpdatedEvent, its account at `booking.account_id`.
-fn booking_updated(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
-    let message = plugin::BookingUpdatedEvent::decode(payload)?;
+/// W11.30: a BookingChangedEvent, its account at `booking.account_id`.
+fn booking_changed(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
+    let message = plugin::BookingChangedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: Some(message.booking.as_ref().map(|held| held.account_id.clone()).unwrap_or_default()),
         directed: Vec::new(),
         journal: message.journal.clone(),
         cause: message.cause.clone(),
-        item: plugin::delivery::Item::BookingUpdated(message),
+        item: plugin::delivery::Item::BookingChanged(message),
     })
 }
 
@@ -3968,14 +3968,14 @@ fn factors_recorded(payload: &[u8]) -> Result<crate::receive::Read, prost::Decod
     })
 }
 
-/// W12.4: a DerivedSeriesUpdatedEvent, conflated, unscoped.
-fn derived_series_updated(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
-    let message = plugin::DerivedSeriesUpdatedEvent::decode(payload)?;
+/// W12.4: a DerivedSeriesChangedEvent, conflated, unscoped.
+fn derived_series_changed(payload: &[u8]) -> Result<crate::receive::Read, prost::DecodeError> {
+    let message = plugin::DerivedSeriesChangedEvent::decode(payload)?;
     Ok(crate::receive::Read {
         account: None,
         directed: vec![("compliance", message.client_instance_id.clone()), ("portfolio", message.client_instance_id.clone()), ("reporting", message.client_instance_id.clone()), ("signal", message.client_instance_id.clone())],
         journal: None,
         cause: None,
-        item: plugin::delivery::Item::DerivedSeriesUpdated(message),
+        item: plugin::delivery::Item::DerivedSeriesChanged(message),
     })
 }
