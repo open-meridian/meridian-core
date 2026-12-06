@@ -1242,10 +1242,11 @@ async fn a_resolution_naming_another_account_or_none_is_refused_and_its_breaks_s
         elsewhere.contains(&format!("account ACC-2 holds no break {break_id}")),
         "{elsewhere}"
     );
-    let unnamed = resolve(&bus, &closing(""), Some(PERSON))
-        .await
-        .unwrap_err();
-    assert!(unnamed.contains("the command names no account"), "{unnamed}");
+    let unnamed = resolve(&bus, &closing(""), Some(PERSON)).await.unwrap_err();
+    assert!(
+        unnamed.contains("the command names no account"),
+        "{unnamed}"
+    );
 
     // Still open: its own account closes it.
     let closed = resolve(&bus, &closing(ACC), Some(PERSON)).await.unwrap();
