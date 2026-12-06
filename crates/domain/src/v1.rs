@@ -7535,7 +7535,7 @@ pub struct StatementRecordedEvent {
     pub figures: ::prost::alloc::vec::Vec<StatementFigures>,
     /// Deprecated from contract v11, as on the statement: for `provenance`.
     /// INTERIM(v35): read until a street provenance backfill states each stored true.
-    /// A statement a plugin before v11 sent with the flag keeps it here; the
+    /// A statement recorded before contract 31 with the flag keeps it here; the
     /// backfill amends it, marked backfilled, and never overwrites the row.
     #[prost(bool, tag = "10")]
     pub currency_assumed: bool,
@@ -7624,7 +7624,8 @@ pub struct CustodialPosition {
     #[prost(message, optional, tag = "12")]
     pub settle_date_quantity: ::core::option::Option<::meridian_pb::v1::Decimal>,
     /// Deprecated from contract v11, as on RecordHoldingRequest: the street
-    /// counts each asset once. Set only from a plugin before v11.
+    /// counts each asset once. Set only from a row recorded before contract 31,
+    /// until a later statement restates the position.
     /// INTERIM(v35): read until a street provenance backfill states each stored true.
     /// The backfill amends the row, marked backfilled, and never overwrites it.
     #[prost(bool, tag = "13")]
