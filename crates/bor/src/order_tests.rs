@@ -4110,6 +4110,49 @@ async fn a_fill_naming_no_account_is_held_to_the_package_checks_before_it_is_kep
     assert!(kept.unplaced.is_empty(), "{:?}", kept.unplaced);
 }
 
+/// review-p31b-5a's finding 6 (DL 2026-12-06): where several of the
+/// package fill's executions are held, the first recorded is the one whose
+/// entry the account's journal holds first. One whose entry it does not
+/// hold is a book that is not what it wrote: a fault, never a guess by key
+/// order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_package_execution_whose_entry_the_journal_lacks_is_a_fault_not_a_guess() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut package = one_call(&placement, "PKG-V-6", MultiLegReportingType::Package);
+    package.finality = Some(Finality {
+        level: FinalityLevel::Matched as i32,
+        at_ns: NOW,
+    });
+    let first = execute(&w, &package).await.unwrap().execution.unwrap();
+    package.finality = Some(Finality {
+        level: FinalityLevel::Final as i32,
+        at_ns: NOW,
+    });
+    execute(&w, &package).await.unwrap();
+    let mut book = w.store.book(ACC).unwrap();
+    let held = &book.ledger.executions[&first.execution_id];
+    let entry = held.entry_id.clone();
+    book.entries.retain(|held| held.entry_id != entry);
+    let head = w.store.heads().unwrap()[crate::store::FIRST_PARTITION];
+    let ctx = crate::decide::Context {
+        instance_id: ME.into(),
+        received_at_ns: NOW,
+        ..Default::default()
+    };
+    let mut leg = one_call(&placement, "LEG-V-6", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-6".into();
+    let decided = crate::order_decide::report_execution(&book, head, &ctx, &leg);
+    assert!(
+        matches!(
+            &decided,
+            Err(crate::store::StoreError::Unavailable(words)) if words.contains(&entry)
+        ),
+        "{:?}",
+        decided.as_ref().err()
+    );
+}
+
 /// F6 (DL 2026-12-05, G7d(2) part A item 12): an execution ID source the
 /// contract does not define, from a component sender (the sidecar checks a
 /// plugin's), is recorded as reported.

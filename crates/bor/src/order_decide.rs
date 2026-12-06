@@ -3828,7 +3828,7 @@ pub fn report_execution(
             order.order.side
         },
         cross_rate_source: request.cross_rate_source,
-        ..execution_of(book, ctx, request, entered)
+        ..execution_of(book, ctx, request, entered)?
     };
     // A repeat of a fact already applied, by the venue's identifiers, is
     // recognised and answered as it stands (requirement 14).
@@ -4082,8 +4082,8 @@ fn execution_of(
     ctx: &Context,
     request: &ReportExecutionRequest,
     entered: bool,
-) -> Execution {
-    Execution {
+) -> Result<Execution> {
+    Ok(Execution {
         execution_id: ctx.mint(ids::EXECUTION),
         account_id: book.account_id.clone(),
         instrument_id: request.instrument_id.clone(),
@@ -4127,7 +4127,7 @@ fn execution_of(
             book,
             &ctx.instance_id,
             &request.package_venue_execution_id,
-        ),
+        )?,
         // Contract 31 (rows 42 and 43; M8 §9 items 4 and 8): whether the
         // venue stated the execution ID or the sender derived it, recorded as
         // reported (an unknown source too: G7d(2) part A item 12), and the
@@ -4156,7 +4156,7 @@ fn execution_of(
         special_price_reason: request.special_price_reason.clone(),
         treasury_trade_modifier: request.treasury_trade_modifier,
         ..Default::default()
-    }
+    })
 }
 
 /// Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
@@ -4199,10 +4199,16 @@ pub(crate) fn package_fields_hold(request: &ReportExecutionRequest) -> Result<()
 /// the book holds one as the leg is recorded, so a later finality move of
 /// the package's fill does not move it. Empty where it holds none, the
 /// stated limit: no other account is read, and nothing is filled in when
-/// the package's execution arrives later.
-fn package_execution_held(book: &Book, sender: &str, package_venue_execution_id: &str) -> String {
+/// the package's execution arrives later. A held execution whose entry the
+/// account's journal does not hold is a book that is not what it wrote: a
+/// fault, never a guess (review-p31b-5a's finding 6; DL 2026-12-06).
+fn package_execution_held(
+    book: &Book,
+    sender: &str,
+    package_venue_execution_id: &str,
+) -> Result<String> {
     if package_venue_execution_id.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     // venue_key's first two parts: the fact under every finality and every
     // `supersedes` it was recorded with.
@@ -4218,25 +4224,33 @@ fn package_execution_held(book: &Book, sender: &str, package_venue_execution_id:
         })
         .collect();
     let first = match held.as_slice() {
-        [] => return String::new(),
+        [] => return Ok(String::new()),
         [one] => *one,
         // A finality move or a correction recorded under the same ID: the
         // one whose entry the account's journal recorded first.
         several => {
-            let at = |entry_id: &str| {
-                book.entries
+            let mut first: Option<(usize, &orders::ExecutionHeld)> = None;
+            for each in several.iter().copied() {
+                let at = book
+                    .entries
                     .iter()
-                    .position(|entry| entry.entry_id == entry_id)
-                    .unwrap_or(usize::MAX)
-            };
-            several
-                .iter()
-                .copied()
-                .min_by_key(|held| at(&held.entry_id))
-                .expect("several held")
+                    .position(|entry| entry.entry_id == each.entry_id)
+                    .ok_or_else(|| {
+                        let (id, entry) = (&each.execution.execution_id, &each.entry_id);
+                        StoreError::Unavailable(format!(
+                            "execution {id} was recorded by entry {entry}, which account {}'s \
+                             journal does not hold; the journal is not what the book wrote",
+                            book.account_id
+                        ))
+                    })?;
+                if first.is_none_or(|(earliest, _)| at < earliest) {
+                    first = Some((at, each));
+                }
+            }
+            first.expect("several held").1
         }
     };
-    first.execution.execution_id.clone()
+    Ok(first.execution.execution_id.clone())
 }
 
 /// A later record claiming an unplaced fact of the same venue execution.
@@ -4356,7 +4370,7 @@ fn report_unmatched(
         ));
     }
     let sender = ctx.instance_id.clone();
-    let mut execution = execution_of(book, ctx, request, false);
+    let mut execution = execution_of(book, ctx, request, false)?;
     // The venue's client order ID (FIX 11), which FIX requires back on BN and
     // Q (approved 2026-10-13).
     execution.venue_client_order_id = request.venue_client_order_id.clone();
