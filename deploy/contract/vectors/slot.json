@@ -5,56 +5,56 @@
     {
       "expected": "082f",
       "input": {
-        "identifier": "INS-1"
+        "subject": "INS-1"
       },
       "name": "an ASCII subject"
     },
     {
       "expected": "993e",
       "input": {
-        "identifier": "注文-Ω-7"
+        "subject": "注文-Ω-7"
       },
       "name": "a non-ASCII subject"
     },
     {
       "expected": "10f5",
       "input": {
-        "identifier": "😀x"
+        "subject": "😀x"
       },
       "name": "a subject outside the basic plane"
     },
     {
       "expected": "c5be",
       "input": {
-        "identifier": "INS-é"
+        "subject": "INS-é"
       },
       "name": "a precomposed subject"
     },
     {
       "expected": "e735",
       "input": {
-        "identifier": "INS-é"
+        "subject": "INS-é"
       },
       "name": "the same subject decomposed is another slot: never normalised"
     },
     {
       "expected": "3cc1",
       "input": {
-        "identifier": "coinbase-1"
+        "subject": "coinbase-1"
       },
       "name": "an instance identifier, as a plugin instance's kept state is placed"
     },
     {
       "expected": "0000",
       "input": {
-        "identifier": "INS-48014"
+        "subject": "INS-48014"
       },
       "name": "slot 0000, the lowest of 65,536"
     },
     {
       "expected": "ffff",
       "input": {
-        "identifier": "INS-62485"
+        "subject": "INS-62485"
       },
       "name": "slot ffff, the highest of 65,536"
     }

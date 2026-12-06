@@ -61,7 +61,7 @@
     {
       "expected": 1,
       "input": {
-        "live": [
+        "live_shards": [
           0,
           1,
           2
@@ -73,7 +73,7 @@
     {
       "expected": 2,
       "input": {
-        "live": [
+        "live_shards": [
           0,
           1,
           2
@@ -85,7 +85,7 @@
     {
       "expected": 1,
       "input": {
-        "live": [
+        "live_shards": [
           0,
           1,
           2
@@ -97,7 +97,7 @@
     {
       "expected": 7,
       "input": {
-        "live": [
+        "live_shards": [
           7
         ],
         "subject": "INS-1"
@@ -107,7 +107,7 @@
     {
       "expected": null,
       "input": {
-        "live": [],
+        "live_shards": [],
         "subject": "INS-1"
       },
       "name": "no live shard: no keeper"
