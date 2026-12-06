@@ -2596,3 +2596,130 @@ fn a_pre_31_rows_flags_read_back_through_the_fields_that_stay() {
     assert!(held.currency_assumed, "the row's own currency_assumed");
     assert!(held.also_counted_in_cash, "the row's own also_counted_in_cash");
 }
+
+#[test]
+fn a_pre_31_positions_flag_reads_false_once_a_31_statement_restates_it() {
+    // C7 (contract 31), as ruled (decisions log 2026-12-06, review-c7 item 1):
+    // a position stored with also_counted_in_cash true keeps it only until a
+    // later statement restates the position. A 31 row cannot carry the flag,
+    // so the restated position takes false, and that is a change: one
+    // numbered change event, carrying false, though the quantity is the same.
+    // What the earlier statement said stays as it was recorded: its holding
+    // row keeps true, and its StatementRecordedEvent.currency_assumed reads
+    // the stored true.
+    let store = store();
+    let account = unique("ACC-C7R");
+    let instrument = unique("INS-C7R");
+    let first = Statement {
+        expected_rows: 1,
+        ..statement(&account)
+    };
+    let first = store.open(first, &at(NOW)).unwrap().0;
+    let mut fund = resolved(&first, &instrument);
+    fund.quantity = units("500");
+    fund.market_value = Some(usd("500.00"));
+    let fund_row = fund.holding_id.clone();
+    store.record(fund.clone(), &at(NOW)).unwrap();
+
+    let mut client = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    client
+        .execute(
+            "UPDATE statement SET currency_assumed = true WHERE statement_id = $1",
+            &[&first.statement_id],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE holding SET currency_assumed = true, also_counted_in_cash = true
+              WHERE holding_id = $1",
+            &[&fund_row],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE custodial_position SET also_counted_in_cash = true
+              WHERE account_id = $1 AND instrument_id = $2",
+            &[&account, &instrument],
+        )
+        .unwrap();
+    let before = store
+        .custodial_position(&account, &instrument, Side::Long)
+        .unwrap()
+        .unwrap();
+    assert!(before.also_counted_in_cash, "stored true before the restatement");
+
+    // A 31 statement restates the position with the same quantity and value.
+    let second = Statement {
+        expected_rows: 1,
+        as_of_date: "2026-09-09".into(),
+        ..statement(&account)
+    };
+    let second = store.open(second, &at(NOW + 1)).unwrap().0;
+    let restated = Holding {
+        holding_id: unique("HLD"),
+        statement_id: second.statement_id.clone(),
+        ..fund
+    };
+    let (settled, _) = store.record(restated, &at(NOW + 1)).unwrap();
+    let Settled::Changed {
+        position,
+        previous_quantity,
+    } = settled
+    else {
+        panic!("the restatement is a change: {settled:?}")
+    };
+    assert_eq!(previous_quantity, position.quantity, "the same quantity");
+    assert!(
+        !position.also_counted_in_cash,
+        "the change event carries false"
+    );
+    assert!(
+        position.last_change.sequence > before.last_change.sequence,
+        "numbered in the journal"
+    );
+
+    // Exactly one change since the stored row: the restatement's.
+    let changed = store
+        .page(&Read {
+            scope: Scope::Everything,
+            account_id: account.clone(),
+            include_unresolved: false,
+            limit: 10,
+            cursor: String::new(),
+            since: Some(before.last_change.sequence),
+        })
+        .unwrap();
+    let [only] = changed.positions.as_slice() else {
+        panic!("one change since the stored row: {:?}", changed.positions)
+    };
+    assert_eq!(only.last_change, position.last_change);
+    assert!(!only.also_counted_in_cash, "read false once restated");
+
+    let old_row: bool = client
+        .query_one(
+            "SELECT also_counted_in_cash FROM holding WHERE holding_id = $1",
+            &[&fund_row],
+        )
+        .unwrap()
+        .get(0);
+    assert!(old_row, "the earlier statement's holding row keeps true");
+
+    let statements = meridian_street::list_statements(
+        &store,
+        &meridian_domain::v1::ListStatementsRequest {
+            account_id: account.clone(),
+            ..Default::default()
+        },
+        &Scope::Everything,
+    )
+    .unwrap();
+    let recorded = statements
+        .statements
+        .iter()
+        .find(|recorded| recorded.statement_id == first.statement_id)
+        .unwrap_or_else(|| panic!("the earlier statement: {:?}", statements.statements));
+    assert!(
+        recorded.currency_assumed,
+        "the earlier StatementRecordedEvent.currency_assumed reads the stored true"
+    );
+}

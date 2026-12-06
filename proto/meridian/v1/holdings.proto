@@ -361,7 +361,8 @@ message RecordHoldingRequest {
   // net of any holding the custodian also counts as cash, netted by the
   // plugin at the edge (sdk-contract/the-street-counts-each-asset-once).
   // A row a plugin before v11 sent with the second keeps it, read as
-  // CustodialPosition.also_counted_in_cash.
+  // CustodialPosition.also_counted_in_cash until a later statement restates
+  // the position.
   reserved 13, 14;
   reserved "currency_assumed", "also_counted_in_cash";
 
@@ -643,7 +644,8 @@ message CustodialPosition {
   Decimal settle_date_quantity = 12;
 
   // Deprecated from contract v11, as on RecordHoldingRequest: the street
-  // counts each asset once. Set only from a plugin before v11.
+  // counts each asset once. Set only from a plugin before v11, until a later
+  // statement restates the position.
   // INTERIM(v35): read until a street provenance backfill states each stored true.
   // The backfill amends the row, marked backfilled, and never overwrites it.
   bool also_counted_in_cash = 13;
