@@ -2723,3 +2723,81 @@ fn a_pre_31_positions_flag_reads_false_once_a_31_statement_restates_it() {
         "the earlier StatementRecordedEvent.currency_assumed reads the stored true"
     );
 }
+
+#[test]
+fn both_stores_record_a_new_rows_flags_as_false() {
+    // C7 (contract 31), as ruled (decisions log 2026-12-06, review-c7 item 3):
+    // no request can carry currency_assumed or also_counted_in_cash, so a
+    // statement or row recorded now is false in both stores, whatever the
+    // struct a caller builds says. Only a row recorded before contract 31
+    // reads true. A caller passing true gets the same answer from the memory
+    // store and from Postgres: the statement, the unresolved row and the
+    // position all false. Every reading is collected, so a failure names
+    // each store's.
+    let memory = meridian_street::MemoryStore::new();
+    let postgres = store();
+    let mut true_readings = Vec::new();
+    for (name, store) in [
+        ("memory", &memory as &dyn Store),
+        ("postgres", &postgres as &dyn Store),
+    ] {
+        let mut read = |what: &str, value: bool| {
+            if value {
+                true_readings.push(format!("{name}: {what} reads true"));
+            }
+        };
+        let account = unique("ACC-C7S");
+        let instrument = unique("INS-C7S");
+        let open = Statement {
+            expected_rows: 2,
+            currency_assumed: true,
+            ..statement(&account)
+        };
+        let (opened, _, _) = store.open(open, &at(NOW)).unwrap();
+        read("the statement opened", opened.currency_assumed);
+
+        let mut row = resolved(&opened, &instrument);
+        row.currency_assumed = true;
+        row.also_counted_in_cash = true;
+        let mut unresolved = row.clone();
+        unresolved.holding_id = unique("HLD");
+        unresolved.instrument_id = None;
+        unresolved.unresolved_identifiers = vec![Identifier {
+            scheme: "symbol".into(),
+            value: unique("ZZ"),
+            source: "snaptrade".into(),
+        }];
+        let (settled, _) = store.record(row, &at(NOW)).unwrap();
+        let Settled::Changed { position, .. } = settled else {
+            panic!("{name}: a new position: {settled:?}")
+        };
+        read("the position's change", position.also_counted_in_cash);
+        store.record(unresolved, &at(NOW)).unwrap();
+
+        let held = store.statement(&opened.statement_id).unwrap().unwrap();
+        read("the statement as held", held.currency_assumed);
+        let page = store
+            .page(&Read {
+                scope: Scope::Everything,
+                account_id: account.clone(),
+                include_unresolved: true,
+                limit: 10,
+                cursor: String::new(),
+                since: None,
+            })
+            .unwrap();
+        let [position] = page.positions.as_slice() else {
+            panic!("{name}: one position: {:?}", page.positions)
+        };
+        read("the position", position.also_counted_in_cash);
+        let [row] = page.unresolved.as_slice() else {
+            panic!("{name}: one unresolved row: {:?}", page.unresolved)
+        };
+        read("the row's currency_assumed", row.currency_assumed);
+        read("the row's also_counted_in_cash", row.also_counted_in_cash);
+    }
+    assert!(
+        true_readings.is_empty(),
+        "a new row's flags read true: {true_readings:#?}"
+    );
+}

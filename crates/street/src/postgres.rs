@@ -360,6 +360,8 @@ impl Store for PostgresStore {
                 .map_err(unavailable)?;
             }
             let mut statement = statement;
+            // Not written (above): a statement recorded now reads false.
+            statement.currency_assumed = false;
             // Nothing is coming, so nothing is outstanding. Marked here, in the
             // same transaction that decides it, so a redelivery finds it done.
             let completion = if statement.expected_rows == 0 {
@@ -2138,7 +2140,10 @@ fn settle(
         quantity: holding.quantity,
         settle_date_quantity: holding.settle_date_quantity,
         market_value: holding.market_value.clone(),
-        also_counted_in_cash: holding.also_counted_in_cash,
+        // Not the struct's: no request carries the flag from contract 31
+        // (C7), so a row recorded now is false, and so is the position it
+        // settles.
+        also_counted_in_cash: false,
         cost: holding.cost.clone(),
         last_statement_id: holding.statement_id.clone(),
         as_of_date: as_of_date.to_string(),
