@@ -245,4 +245,30 @@ mod tests {
         assert_eq!(placed("d", &ranges, 0x7fff), "d/0000-7fff");
         assert_eq!(placed("d", &ranges, 0x8000), "d/8000-ffff");
     }
+
+    /// Every case of the bundle's `slot` vectors (M3 §12.2 row 18), as core
+    /// vendors them (deploy/contract/vectors/, the schema pin's): the slot
+    /// in lowercase hex, four digits.
+    #[test]
+    fn every_vendored_slot_vector_is_the_slot_the_bundle_says() {
+        let family: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/slot.json"
+        )))
+        .unwrap();
+        let cases = family["cases"].as_array().unwrap();
+        let mut wrong = Vec::new();
+        for case in cases {
+            let got = format!("{:04x}", hash(case["input"]["subject"].as_str().unwrap()));
+            let expected = case["expected"].as_str().unwrap();
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected}, placed {got}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 8, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

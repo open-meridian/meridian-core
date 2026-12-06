@@ -81,4 +81,35 @@ mod tests {
             "the order given and repeats do not move it"
         );
     }
+
+    /// Every case of the bundle's `scope-digest` vectors (M3 §12.2 row 31),
+    /// as core vendors them (deploy/contract/vectors/, the schema pin's).
+    #[test]
+    fn every_vendored_scope_digest_vector_digests_as_the_bundle_says() {
+        let family: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/scope-digest.json"
+        )))
+        .unwrap();
+        let cases = family["cases"].as_array().unwrap();
+        let mut wrong = Vec::new();
+        for case in cases {
+            let identifiers: Vec<&str> = case["input"]["identifiers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|identifier| identifier.as_str().unwrap())
+                .collect();
+            let got = hex(scope_digest(identifiers));
+            let expected = case["expected"].as_str().unwrap();
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected}, digested {got}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 9, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

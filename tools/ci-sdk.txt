@@ -10,4 +10,14 @@
 #     line names a release again;
 #   - a run by hand (workflow_dispatch) gives the `sdk_ref` input, for that
 #     run alone.
-contract-31
+#
+# P31b-5a: the head of the SDK's contract-31-legs branch, by its full SHA,
+# whose leg helper sends package_venue_execution_id. Core at this PR refuses a
+# leg carrying package_execution_id, which the SDK's contract-31 still sends,
+# so the SDK's side is held unmerged on that branch (decisions log 2026-12-06,
+# "review-p31b-5a's findings", item 1). A full SHA, not the branch's name, so
+# the pin cannot move under this PR (decisions log 2026-12-06, "Core's SDK pin
+# for P31b-5a"). The next core PR (P31b-5b) names the SDK's contract-31 head by
+# its full SHA, once the SDK has moved CORE_REV to this PR's merge and
+# fast-forwarded contract-31 to it, until G9 names a release.
+58aa35af95d2bd0455816587c458e23dfc4bf49d

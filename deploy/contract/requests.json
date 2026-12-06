@@ -2120,8 +2120,8 @@
       "key_source": "caller",
       "name": "ResolveBreak",
       "outcome_resolved_by": "key",
-      "owner_form": "any",
-      "routing_key": "none",
+      "owner_form": "g<n>",
+      "routing_key": "one-item:account_id",
       "sender": [
         "instance"
       ]

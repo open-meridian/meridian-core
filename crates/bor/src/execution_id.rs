@@ -1,6 +1,6 @@
 //! The one derivation of a venue execution ID, for a fill whose venue states
 //! none (contract 31; the book's posting rules, section 9 item 3), and the
-//! fact's key the book's repeat check reads (`fill:` + the ID). A pure
+//! fact's key (`fill:`, the finality level's number, `:`, the ID). A pure
 //! function: contract 31 sends no refusal of it, and the derivation is the
 //! SDK's to make; core's is the second implementation its golden vectors
 //! are checked against.
@@ -24,10 +24,10 @@ pub const PREFIX: &str = "d1:";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place<'a> {
     /// The venue's own trade sequence or trade number for the fill, exactly
-    /// as stated.
+    /// as stated; never empty.
     Sequence(&'a str),
     /// The fill's place among the order's fills in the venue's own order,
-    /// counted from 1.
+    /// counted from 1; never 0.
     Index(u64),
 }
 
@@ -55,6 +55,9 @@ pub enum NotDerived {
     Price,
     /// The quantity is not a decimal.
     Quantity,
+    /// The fill's place is not stated: an empty sequence, or a fill index
+    /// of 0 (fills are counted from 1).
+    Place,
 }
 
 /// The venue execution ID derived for `fill`.
@@ -65,6 +68,7 @@ pub fn derived(fill: &Fill<'_>) -> Result<String, NotDerived> {
     let price = canonical_decimal(fill.price).ok_or(NotDerived::Price)?;
     let quantity = canonical_decimal(fill.quantity).ok_or(NotDerived::Quantity)?;
     let (kind, place) = match fill.place {
+        Place::Sequence("") | Place::Index(0) => return Err(NotDerived::Place),
         Place::Sequence(sequence) => ("sequence", sequence.to_string()),
         Place::Index(index) => ("index", index.to_string()),
     };
@@ -88,10 +92,14 @@ pub fn derived(fill: &Fill<'_>) -> Result<String, NotDerived> {
     Ok(format!("{PREFIX}{hex}"))
 }
 
-/// The fact's key (M3 row 48): `fill:` followed by the venue execution ID,
-/// stated or derived. A composition, not a second derivation.
-pub fn fact_key(venue_execution_id: &str) -> String {
-    format!("fill:{venue_execution_id}")
+/// The fact's key (M3 row 48; M8 §9 items 3 and 6, DL 2026-12-05, G7d(2)
+/// part A item 11): `fill:`, the fact's finality level as its
+/// `FinalityLevel` number in base 10 (`0` where none is stated), `:`, then
+/// the venue execution ID, stated or derived. The level goes before the ID,
+/// which is arbitrary text, so a finality move gets a key of its own. A
+/// composition, not a second derivation.
+pub fn fact_key(finality_level: i32, venue_execution_id: &str) -> String {
+    format!("fill:{finality_level}:{venue_execution_id}")
 }
 
 /// The most an exponent in a venue's decimal text may move its point: past
@@ -288,6 +296,27 @@ mod tests {
         );
     }
 
+    /// DL 2026-12-05, "G7e(3)'s names, the suite case, and the decimals",
+    /// item 5: an empty sequence derives nothing; and G7d(2) part A item 10
+    /// (F3): nor does a fill index of 0, fills being counted from 1.
+    #[test]
+    fn an_empty_sequence_or_a_fill_index_of_0_derives_nothing() {
+        let a = fill("O-1001", Place::Sequence("7"), 0, "101.25", "300");
+        assert!(derived(&a).is_ok());
+        for place in [Place::Sequence(""), Place::Index(0)] {
+            assert_eq!(
+                derived(&Fill { place, ..a }),
+                Err(NotDerived::Place),
+                "{place:?}"
+            );
+        }
+        assert!(derived(&Fill {
+            place: Place::Index(1),
+            ..a
+        })
+        .is_ok());
+    }
+
     #[test]
     fn a_canonical_decimal_has_no_leading_or_trailing_zero_exponent_or_plus() {
         for (text, written) in [
@@ -312,11 +341,101 @@ mod tests {
         }
     }
 
+    /// A family of the bundle's golden vectors, as core vendors them
+    /// (deploy/contract/vectors/, the schema pin's): its cases.
+    fn vendored(json: &str) -> Vec<serde_json::Value> {
+        let family: serde_json::Value = serde_json::from_str(json).unwrap();
+        family["cases"].as_array().unwrap().clone()
+    }
+
+    /// Every case of the bundle's `execution-id` vectors (M3 §12.2 row 42;
+    /// M8 §9 item 3), under its input keys; `expected: null` derives
+    /// nothing. A sequence the venue states as a number with no text form
+    /// is written in base 10, as the case says.
     #[test]
-    fn the_facts_key_is_fill_followed_by_the_execution_id() {
+    fn every_vendored_execution_id_vector_derives_as_the_bundle_says() {
+        let mut wrong = Vec::new();
+        let cases = vendored(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/execution-id.json"
+        )));
+        for case in &cases {
+            let input = &case["input"];
+            let text = |key: &str| input[key].as_str().unwrap().to_string();
+            let sequence = match &input["sequence"] {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            };
+            let place = match (&sequence, input["index"].as_u64()) {
+                (Some(sequence), None) => Place::Sequence(sequence),
+                (None, Some(index)) => Place::Index(index),
+                _ => panic!("{}: a sequence or an index", case["name"]),
+            };
+            let (order_id, price, quantity) =
+                (text("venue_order_id"), text("price"), text("quantity"));
+            let fill = Fill {
+                order_id: &order_id,
+                place,
+                trade_time_ns: text("trade_time_ns").parse().unwrap(),
+                price: &price,
+                quantity: &quantity,
+            };
+            let got = derived(&fill).ok();
+            let expected = case["expected"].as_str().map(str::to_string);
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected:?}, derived {got:?}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 33, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Every case of the bundle's `fill-key` vectors (M8 §9 items 3 and 6).
+    #[test]
+    fn every_vendored_fill_key_vector_is_the_key_the_bundle_says() {
+        let mut wrong = Vec::new();
+        let cases = vendored(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/fill-key.json"
+        )));
+        for case in &cases {
+            let input = &case["input"];
+            let id = input["venue_execution_id"].as_str().unwrap();
+            // No level stated is 0.
+            let level = input["finality_level"].as_i64().unwrap_or(0);
+            let got = fact_key(i32::try_from(level).unwrap(), id);
+            let expected = case["expected"].as_str().unwrap();
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected:?}, keyed {got:?}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 6, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn the_facts_key_is_fill_the_finality_level_then_the_execution_id() {
+        use meridian_domain::v1::FinalityLevel;
+        let id = "d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3";
         assert_eq!(
-            fact_key("d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"),
-            "fill:d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"
+            fact_key(FinalityLevel::Final as i32, id),
+            format!("fill:4:{id}")
+        );
+        // A finality move gets its own key; no level stated is 0.
+        assert_ne!(
+            fact_key(FinalityLevel::Matched as i32, id),
+            fact_key(FinalityLevel::Final as i32, id)
+        );
+        assert_eq!(
+            fact_key(FinalityLevel::Unspecified as i32, id),
+            format!("fill:0:{id}")
         );
     }
 }

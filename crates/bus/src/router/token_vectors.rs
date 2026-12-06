@@ -102,3 +102,69 @@ fn the_shards_token_on_the_envelope_encodes_to_cores_candidate_vectors() {
         "reads back"
     );
 }
+
+/// A token from a case's input: `epoch` as decimal text (64 bits), and
+/// `generation` and `item` as given.
+fn token_of(input: &serde_json::Value) -> RoutedToken {
+    token(
+        u32::try_from(input["generation"].as_u64().unwrap()).unwrap(),
+        input["epoch"].as_str().unwrap().parse().unwrap(),
+        input["item"].as_str().unwrap(),
+    )
+}
+
+/// Every case of the bundle's `token` vectors (M3 §12.2 row 3), as core
+/// vendors them (deploy/contract/vectors/, the schema pin's): the message
+/// the case names, encoded, and read back as the same message.
+#[test]
+fn every_vendored_token_vector_encodes_as_the_bundle_says() {
+    let family: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/contract/vectors/token.json"
+    )))
+    .unwrap();
+    let cases = family["cases"].as_array().unwrap();
+    let mut wrong = Vec::new();
+    for case in cases {
+        let input = &case["input"];
+        let (got, reads_back) = match input["message"].as_str().unwrap() {
+            "RoutedToken" => {
+                let message = token_of(input);
+                let bytes = message.encode_to_vec();
+                (
+                    hex(&bytes),
+                    RoutedToken::decode(&bytes[..]).ok() == Some(message),
+                )
+            }
+            "MessageMeta" => {
+                let message = MessageMeta {
+                    shard_epoch: input["shard_epoch"].as_str().unwrap().parse().unwrap(),
+                    shard_generation: u32::try_from(input["shard_generation"].as_u64().unwrap())
+                        .unwrap(),
+                    routed_tokens: input["routed_tokens"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(token_of)
+                        .collect(),
+                    ..Default::default()
+                };
+                let bytes = message.encode_to_vec();
+                (
+                    hex(&bytes),
+                    MessageMeta::decode(&bytes[..]).ok() == Some(message),
+                )
+            }
+            other => panic!("{}: no message {other}", case["name"]),
+        };
+        let expected = case["expected"].as_str().unwrap();
+        if got != expected || !reads_back {
+            wrong.push(format!(
+                "{}: expected {expected}, encoded {got}, read back {reads_back}",
+                case["name"]
+            ));
+        }
+    }
+    assert!(cases.len() >= 9, "{} cases", cases.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

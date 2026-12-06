@@ -77,6 +77,8 @@ const ACCOUNT_FIRST: &[&str] = &[
     "platform.book.command.record-locate",
     "platform.book.command.handle-break",
     "platform.book.command.close-breaks-as-cleared",
+    // Contract 31's re-cut (DL 2026-12-06, P31b-5b's stopped items, A).
+    RESOLVE_BREAK,
     // Its close is the account's partition's writer's (step 3d).
     crate::moves::MOVE_ACCOUNT,
 ];
@@ -1697,6 +1699,28 @@ mod pre_check {
         );
         assert_eq!(
             account_of_write(crate::order_service::PROPOSE_ORDER, &[]),
+            None
+        );
+    }
+
+    /// Contract 31's re-cut (DL 2026-12-06, P31b-5b's stopped items, A):
+    /// ResolveBreak is routed by its account, its first field, to that
+    /// account's writer group; one naming no account is left to its
+    /// handler, which refuses it.
+    #[test]
+    fn a_resolution_is_read_for_its_account_and_one_naming_none_is_left_to_its_handler() {
+        let resolution = |account: &str| ResolveBreakRequest {
+            account_id: account.into(),
+            break_ids: vec!["BRK-1".into()],
+            reason: "why".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            account_of_write(RESOLVE_BREAK, &resolution("ACC-1").encode_to_vec()),
+            Some("ACC-1".into())
+        );
+        assert_eq!(
+            account_of_write(RESOLVE_BREAK, &resolution("").encode_to_vec()),
             None
         );
     }

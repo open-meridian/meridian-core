@@ -1245,4 +1245,48 @@ mod tests {
             .expect("the hold ended before its bound from the take");
         assert_eq!(ids(&held), vec!["w"]);
     }
+
+    /// Every case of the bundle's `share` vectors (M3 §12.2 row 58), as
+    /// core vendors them (deploy/contract/vectors/, the schema pin's): a
+    /// subject's weight at a shard, sixteen lowercase hex digits; or the
+    /// keeper among the live shards, `expected: null` where none is live.
+    #[test]
+    fn every_vendored_share_vector_weighs_and_keeps_as_the_bundle_says() {
+        let family: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/share.json"
+        )))
+        .unwrap();
+        let cases = family["cases"].as_array().unwrap();
+        let mut wrong = Vec::new();
+        for case in cases {
+            let input = &case["input"];
+            let subject = input["subject"].as_str().unwrap();
+            let shard_of =
+                |value: &serde_json::Value| u32::try_from(value.as_u64().unwrap()).unwrap();
+            let (got, expected) = match input.get("shard") {
+                Some(shard) => (
+                    serde_json::Value::from(format!("{:016x}", weight(subject, shard_of(shard)))),
+                    case["expected"].clone(),
+                ),
+                None => {
+                    let live: BTreeSet<u32> = input["live_shards"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(shard_of)
+                        .collect();
+                    (
+                        serde_json::Value::from(keeper(subject, &live)),
+                        case["expected"].clone(),
+                    )
+                }
+            };
+            if got != expected {
+                wrong.push(format!("{}: expected {expected}, got {got}", case["name"]));
+            }
+        }
+        assert!(cases.len() >= 12, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

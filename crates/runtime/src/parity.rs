@@ -308,7 +308,7 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         Vec::new(),
         "routing keys the stores' closures do not give"
     );
-    assert_eq!(routed, 71, "the requests routed by their owner");
+    assert_eq!(routed, 72, "the requests routed by their owner");
 
     // Pass 1's lines (G8): the table routes these by their rows, and the
     // lake's closure does not.

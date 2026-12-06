@@ -3749,22 +3749,7 @@ pub fn report_execution(
     if !bust && request.price.is_none() {
         return Err(malformed(&["price"], "a fill states its price"));
     }
-    // Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
-    // package fill it is part of, so the two are linked; nothing else does.
-    let leg =
-        request.multi_leg_reporting_type == meridian_domain::v1::MultiLegReportingType::Leg as i32;
-    if leg && request.package_execution_id.trim().is_empty() {
-        return Err(malformed(
-            &["package_execution_id"],
-            "a leg's fill names its package execution",
-        ));
-    }
-    if !leg && !request.package_execution_id.is_empty() {
-        return Err(malformed(
-            &["package_execution_id"],
-            "only a leg's fill names a package execution",
-        ));
-    }
+    package_fields_hold(request)?;
 
     // Placed on its placement or, done away, its order, in this account.
     let (order_id, placement_id) = if !request.placement_id.is_empty() {
@@ -3843,7 +3828,7 @@ pub fn report_execution(
             order.order.side
         },
         cross_rate_source: request.cross_rate_source,
-        ..execution_of(book, ctx, request, entered)
+        ..execution_of(book, ctx, request, entered)?
     };
     // A repeat of a fact already applied, by the venue's identifiers, is
     // recognised and answered as it stands (requirement 14).
@@ -4097,8 +4082,8 @@ fn execution_of(
     ctx: &Context,
     request: &ReportExecutionRequest,
     entered: bool,
-) -> Execution {
-    Execution {
+) -> Result<Execution> {
+    Ok(Execution {
         execution_id: ctx.mint(ids::EXECUTION),
         account_id: book.account_id.clone(),
         instrument_id: request.instrument_id.clone(),
@@ -4138,10 +4123,15 @@ fn execution_of(
         // the leg naming its package's -- kept, so a package's own fill
         // books nothing (a v28 omission, found at v29's stage B).
         multi_leg_reporting_type: request.multi_leg_reporting_type,
-        package_execution_id: request.package_execution_id.clone(),
-        // Contract 31 (rows 42 and 43; M8 §9 item 4): whether the venue
-        // stated the execution ID or the sender derived it, and the venue's
-        // own ID for the package's fill, beside the package execution kept.
+        package_execution_id: package_execution_held(
+            book,
+            &ctx.instance_id,
+            &request.package_venue_execution_id,
+        )?,
+        // Contract 31 (rows 42 and 43; M8 §9 items 4 and 8): whether the
+        // venue stated the execution ID or the sender derived it, recorded as
+        // reported (an unknown source too: G7d(2) part A item 12), and the
+        // venue's own ID for the package's fill, as reported.
         execution_id_source: request.execution_id_source,
         package_venue_execution_id: request.package_venue_execution_id.clone(),
         // Contract v29 (W11.11; rulings 689, 698, 709 to 723): what a TRACE
@@ -4166,7 +4156,101 @@ fn execution_of(
         special_price_reason: request.special_price_reason.clone(),
         treasury_trade_modifier: request.treasury_trade_modifier,
         ..Default::default()
+    })
+}
+
+/// Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
+/// package fill it is part of, so the two are linked; nothing else does.
+/// Contract 31 (row 43; M8 §9 item 8; DL 2026-12-05, G7d(2) part A items
+/// 8 and 12) moves the rule to the venue's ID for the package's fill,
+/// package_venue_execution_id. The book's own ID for the package's
+/// execution is the book's to set (package_execution_held), and a
+/// plugin's is not accepted. Held of every fill, a fill naming no account
+/// before it is kept too (review-p31b-5a's finding 3; DL 2026-12-06).
+pub(crate) fn package_fields_hold(request: &ReportExecutionRequest) -> Result<()> {
+    let leg =
+        request.multi_leg_reporting_type == meridian_domain::v1::MultiLegReportingType::Leg as i32;
+    if !request.package_execution_id.is_empty() {
+        return Err(malformed(
+            &["package_execution_id"],
+            "the book sets a leg's package execution; a leg names its package's fill by \
+             package_venue_execution_id",
+        ));
     }
+    if leg && request.package_venue_execution_id.trim().is_empty() {
+        return Err(malformed(
+            &["package_venue_execution_id"],
+            "a leg's fill names its package's fill",
+        ));
+    }
+    if !leg && !request.package_venue_execution_id.is_empty() {
+        return Err(malformed(
+            &["package_venue_execution_id"],
+            "only a leg's fill names a package's fill",
+        ));
+    }
+    Ok(())
+}
+
+/// Contract 31 (row 43; M8 §9 item 8, option (a); DL 2026-12-05, G7d(2)
+/// part A item 8): a leg's `package_execution_id`, the book's to set. The
+/// `execution_id` of the package's execution first recorded in this
+/// account under (the leg's sender, `package_venue_execution_id`), where
+/// the book holds one as the leg is recorded, so a later finality move of
+/// the package's fill does not move it. Empty where it holds none, the
+/// stated limit: no other account is read, and nothing is filled in when
+/// the package's execution arrives later. A held execution whose entry the
+/// account's journal does not hold is a book that is not what it wrote: a
+/// fault, never a guess (review-p31b-5a's finding 6; DL 2026-12-06).
+fn package_execution_held(
+    book: &Book,
+    sender: &str,
+    package_venue_execution_id: &str,
+) -> Result<String> {
+    if package_venue_execution_id.is_empty() {
+        return Ok(String::new());
+    }
+    // venue_key's first two parts: the fact under every finality and every
+    // `supersedes` it was recorded with.
+    let prefix = key_of(&[sender, package_venue_execution_id, ""]);
+    let held: Vec<&orders::ExecutionHeld> = book
+        .ledger
+        .venue_facts
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(_, id)| book.ledger.executions.get(id))
+        .filter(|held| {
+            held.sender == sender && held.execution.venue_execution_id == package_venue_execution_id
+        })
+        .collect();
+    let first = match held.as_slice() {
+        [] => return Ok(String::new()),
+        [one] => *one,
+        // A finality move or a correction recorded under the same ID: the
+        // one whose entry the account's journal recorded first.
+        several => {
+            let mut first: Option<(usize, &orders::ExecutionHeld)> = None;
+            for each in several.iter().copied() {
+                let at = book
+                    .entries
+                    .iter()
+                    .position(|entry| entry.entry_id == each.entry_id)
+                    .ok_or_else(|| {
+                        let (id, entry) = (&each.execution.execution_id, &each.entry_id);
+                        StoreError::Unavailable(format!(
+                            "execution {id} was recorded by entry {entry}, which account {}'s \
+                             journal does not hold; the journal is not what the book wrote",
+                            book.account_id
+                        ))
+                    })?;
+                if first.is_none_or(|(earliest, _)| at < earliest) {
+                    first = Some((at, each));
+                }
+            }
+            first.expect("several held").1
+        }
+    };
+    Ok(first.execution.execution_id.clone())
 }
 
 /// A later record claiming an unplaced fact of the same venue execution.
@@ -4286,7 +4370,7 @@ fn report_unmatched(
         ));
     }
     let sender = ctx.instance_id.clone();
-    let mut execution = execution_of(book, ctx, request, false);
+    let mut execution = execution_of(book, ctx, request, false)?;
     // The venue's client order ID (FIX 11), which FIX requires back on BN and
     // Q (approved 2026-10-13).
     execution.venue_client_order_id = request.venue_client_order_id.clone();

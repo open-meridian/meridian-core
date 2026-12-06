@@ -1763,6 +1763,7 @@ version = "0.1.0"
 dependencies = [
  "meridian-domain",
  "meridian-pb",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
@@ -1837,6 +1838,7 @@ dependencies = [
  "meridian-domain",
  "meridian-pb",
  "prost",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -2035,7 +2037,7 @@ dependencies = [
 [[package]]
 name = "meridian-pb"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=61fd1e235a7069b02c6bd17ee376795fc204e54c#61fd1e235a7069b02c6bd17ee376795fc204e54c"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=a1cc5b27fb4a94d62ad91f714dfbc537eb65791d#a1cc5b27fb4a94d62ad91f714dfbc537eb65791d"
 dependencies = [
  "prost",
  "tonic",

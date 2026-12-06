@@ -918,6 +918,13 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             }
             let fact = unplaced_fact::Fact::Execution(request.clone());
             if request.account_id.is_empty() {
+                // A leg's package fields, held before a fill naming no account
+                // is kept (review-p31b-5a's finding 3; DL 2026-12-06). A fill
+                // naming its account is held to them in report_execution,
+                // after the dedup, so a re-send of one an earlier core
+                // recorded is answered as it was (review-p31b-5a-2's
+                // finding 1).
+                orders::package_fields_hold(&request).map_err(|failed| failed.on_the_bus())?;
                 if !ctx.acting_for.is_empty() {
                     return Err(StoreError::Malformed {
                         fields: vec!["account_id".into()],
