@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use meridian_changes::scratch::Scratch;
 use meridian_instrument::store::{
-    Asked, Change, Conflict, Field, Identifier, IdentifierSet, Instrument, Offer, Replaced, Source,
-    Stood, Store, Version, Written,
+    Asked, Change, Conflict, Field, Identifier, IdentifierSet, Instrument, MergeWrite, Offer,
+    Replaced, Source, Stood, Store, Version, Written,
 };
 use meridian_instrument::PostgresStore;
 
@@ -429,6 +429,89 @@ fn a_conflict_is_listed_once_and_brought_up_to_date() {
     assert_eq!(mine[0].first_seen_ns, 10);
     assert_eq!(mine[0].last_seen_ns, 20);
     assert_eq!(mine[0].reported_by, "custody-1");
+}
+
+#[test]
+fn a_merge_is_written_whole_or_not_at_all() {
+    // review-f6-writes 4: both records and the replacement in one
+    // transaction, so a record moved on writes nothing, the other included.
+    let store = store();
+    let kept = minted(&store, "KEEP");
+    let gone = minted(&store, "GONE");
+    let merge = |stays_expected: i64, merged_expected: i64| {
+        let mut stays = kept.clone();
+        stays.version = 2;
+        stays.description = "merged".into();
+        stays.identifiers.extend(gone.identifiers.iter().cloned());
+        let mut merged = gone.clone();
+        merged.version = 2;
+        for identifier in &mut merged.identifiers {
+            identifier.valid_to_ns = Some(300);
+        }
+        MergeWrite {
+            stays,
+            stays_expected,
+            stays_entry: entry(&kept.instrument_id, 2, "merge"),
+            merged,
+            merged_expected,
+            merged_entry: entry(&gone.instrument_id, 2, "merged-into"),
+            replaced_at_ns: 300,
+        }
+    };
+    let versions = |id: &str| {
+        store
+            .history(id)
+            .unwrap()
+            .iter()
+            .map(|v| v.version)
+            .collect::<Vec<_>>()
+    };
+
+    assert!(
+        !store.write_merge(merge(1, 7)).unwrap(),
+        "the merged record is not at 7"
+    );
+    assert!(
+        !store.write_merge(merge(7, 1)).unwrap(),
+        "the record that stays is not at 7"
+    );
+    assert_eq!(store.by_id(&kept.instrument_id).unwrap().unwrap(), kept);
+    assert_eq!(store.by_id(&gone.instrument_id).unwrap().unwrap(), gone);
+    assert_eq!(
+        (versions(&kept.instrument_id), versions(&gone.instrument_id)),
+        (vec![1], vec![1])
+    );
+    assert_eq!(store.replacement_of(&gone.instrument_id).unwrap(), None);
+
+    assert!(store.write_merge(merge(1, 1)).unwrap());
+    let stays = store.by_id(&kept.instrument_id).unwrap().unwrap();
+    assert_eq!((stays.version, stays.identifiers.len()), (2, 2));
+    let merged = store.by_id(&gone.instrument_id).unwrap().unwrap();
+    assert_eq!(merged.version, 2);
+    assert!(merged
+        .identifiers
+        .iter()
+        .all(|held| held.valid_to_ns == Some(300)));
+    assert_eq!(
+        (versions(&kept.instrument_id), versions(&gone.instrument_id)),
+        (vec![2, 1], vec![2, 1])
+    );
+    let replaced = store
+        .replacement_record(&gone.instrument_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (replaced.replaced_by.as_str(), replaced.cause),
+        (
+            kept.instrument_id.as_str(),
+            meridian_domain::v1::ReplacementCause::Merged as i32
+        )
+    );
+    assert!(replaced.sequence > 0);
+
+    // Replaced already: nothing more, at whatever version it is asked.
+    assert!(!store.write_merge(merge(2, 2)).unwrap());
+    assert_eq!(versions(&kept.instrument_id), vec![2, 1]);
 }
 
 #[test]

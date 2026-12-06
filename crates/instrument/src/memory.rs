@@ -7,7 +7,8 @@
 use std::sync::RwLock;
 
 use crate::store::{
-    Conflict, Held, Instrument, Replaced, Result, Stood, Store, StoreError, Version, Written,
+    Conflict, Held, Instrument, MergeWrite, Replaced, Result, Stood, Store, StoreError, Version,
+    Written,
 };
 
 /// The instrument store, held in memory.
@@ -102,6 +103,10 @@ impl Store for MemoryStore {
         Ok(self
             .write_lock()?
             .replace(replaced_id, replaced_by, cause, now_ns))
+    }
+
+    fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
+        Ok(self.write_lock()?.write_merge(merge))
     }
 
     fn replacement_record(

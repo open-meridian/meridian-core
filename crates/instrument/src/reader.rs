@@ -178,6 +178,10 @@ impl Store for ReaderStore {
         Err(written())
     }
 
+    fn write_merge(&self, _: MergeWrite) -> Result<bool> {
+        Err(written())
+    }
+
     fn replacement_record(&self, replaced_id: &str) -> Result<Option<ReplacementKept>> {
         self.now().replacement_record(replaced_id)
     }

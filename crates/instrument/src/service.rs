@@ -631,22 +631,15 @@ pub fn serve_all_within(
             let now_ns = clock.now_ns();
             let merged = {
                 let _held = writing.lock().map_err(|_| "the write lock is poisoned")?;
-                let merged = merge_as(store.as_ref(), &request, &actor, now_ns)
+                // The replacement is recorded with the merge, before it is
+                // announced: a store keyed by instrument that misses the event
+                // finds it by its sweep, which asks what each ID it holds has
+                // become.
+                merge_as(store.as_ref(), &request, &actor, now_ns)
                     .map_err(|failed| failed.to_string())?
                     .map_err(|refused| {
                         meridian_bus::refusal(refused.reason as i32, refused.words)
-                    })?;
-                // Recorded before it is announced: a store keyed by instrument
-                // that misses the event finds it by its sweep, which asks what
-                // each ID it holds has become.
-                store
-                    .replace(
-                        &merged.merged.instrument_id,
-                        &merged.stays.instrument_id,
-                        now_ns,
-                    )
-                    .map_err(|failed| failed.to_string())?;
-                merged
+                    })?
             };
             let meta = envelope.meta.as_ref();
             if let Err(failed) = announcing.publish(
