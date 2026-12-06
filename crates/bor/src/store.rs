@@ -308,7 +308,7 @@ pub fn is_account(key: &str) -> bool {
 pub const PLACEMENT_RETRY_SECONDS: u32 = 5;
 
 /// The conductor's accounts read the book asks at an account's first
-/// placement (matrix row ReadAccountsForPlacement, ruled 2026-11-13).
+/// placement (matrix row ListAccounts, ruled 2026-11-13).
 pub const READ_ACCOUNTS: &str = "platform.config.query.list-accounts";
 
 /// The book's count of partitions in the environment (step 3d; section

@@ -1714,7 +1714,7 @@ impl Context<'_> {
         (json!({"outcome": "unchanged", "data": data}), level)
     }
 
-    /// ReadMoves, for the person through the delegation.
+    /// ListMoves, for the person through the delegation.
     async fn moves(&self, instance: &str, cursor: &str) -> Result<ListMovesReply, Value> {
         ask(
             self.app,

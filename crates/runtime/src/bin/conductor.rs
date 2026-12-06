@@ -237,7 +237,7 @@ fn run() -> Result<(), String> {
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "conductor-1".into());
     // The book beside it, whose read of the accounts as itself is answered
-    // in full, to place a new account (ReadAccountsForPlacement, step 3d).
+    // in full, to place a new account (ListAccounts, step 3d).
     if let Some(book) = meridian_config::service::book_beside(&instance_id) {
         meridian_config::service::reads_for_book(&book);
     }

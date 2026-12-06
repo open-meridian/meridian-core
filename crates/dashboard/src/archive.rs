@@ -8,7 +8,7 @@
 //! version's default -- and whether the hold over the instance overrides it,
 //! how many records its storage holds and from when to when, as the plugin's
 //! heartbeat last said (W4.5), and how many the archive holds and from when
-//! to when, summed by the conductor from the moves (ReadMoves), and the
+//! to when, summed by the conductor from the moves (ListMoves), and the
 //! bytes it uses of the archive, as the plugin's heartbeat said
 //! (`StoredSpan.bytes`, named 2026-10-07), with the bytes of every kind
 //! together in the table's foot. Then its moves, newest first, one line

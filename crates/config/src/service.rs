@@ -1272,7 +1272,7 @@ pub const BOOK: &str = "bor-1";
 static BOOK_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Name the book's instance, every member of it: the one publisher whose
-/// unscoped read of the accounts is answered in full (ReadAccountsForPlacement).
+/// unscoped read of the accounts is answered in full (ListAccounts).
 /// Set once, by the conductor's process at start; [`BOOK`] otherwise.
 pub fn reads_for_book(instance: &str) {
     let _ = BOOK_INSTANCE.set(instance.to_string());
@@ -2672,7 +2672,7 @@ pub fn serve_with(
         ("meridian.v1.ListAccountsRequest", "meridian.v1.Accounts"),
         |cx, _: ListAccountsRequest, envelope| {
             // The book reading as itself, to place a new account by its
-            // owner label (step 3d; matrix row ReadAccountsForPlacement,
+            // owner label (step 3d; matrix row ListAccounts,
             // W6.39, ruled 2026-11-13): every account's record, as held. Told
             // by the bus identity it arrived on -- the publisher the bus
             // stamps, which a plugin never sets, its sidecar stamping its own

@@ -1622,7 +1622,7 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
 }
 
 /// The book reads every account's record as itself, to place a new one by
-/// its owner label (step 3d; ReadAccountsForPlacement, ruled 2026-11-13):
+/// its owner label (step 3d; ListAccounts, ruled 2026-11-13):
 /// told by the bus identity it arrived on. The same unscoped read from any
 /// other instance is refused PERMISSION_DENIED.
 #[tokio::test]

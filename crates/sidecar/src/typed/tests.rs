@@ -16,7 +16,7 @@ use meridian_domain::v1::{
 use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
 use meridian_pb::plugin::v1::{
     AssetClass, Decimal, ExternalAccount, HoldingSide, Identifier, LinkExternalAccountParams,
-    Money, ReadAccountsForLinkingParams, RecordHoldingParams, RecordHoldingsStatementParams,
+    ListAccountsParams, Money, RecordHoldingParams, RecordHoldingsStatementParams,
     ReportExternalAccountsParams, ReportMissingInstrumentParams, ReportSyncStatusParams,
 };
 use meridian_pb::v1::sidecar_service_server::SidecarService;
@@ -1396,7 +1396,7 @@ async fn a_link_is_refused_for_an_external_account_this_plugin_did_not_report() 
 async fn the_deployments_accounts_are_read_only_for_a_deployment_admin() {
     let (sidecar, key, _, readers) = linking(&[]).await;
     let read = sidecar
-        .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+        .list_accounts(Request::new(ListAccountsParams {
             acting_for: Some(signed(&key, Held::default(), true)),
         }))
         .await
@@ -1422,9 +1422,7 @@ async fn the_deployments_accounts_are_read_only_for_a_deployment_admin() {
     );
     for by in [None, Some(signed(&key, reading(&["ACC-1"]), false))] {
         let refused = sidecar
-            .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
-                acting_for: by,
-            }))
+            .list_accounts(Request::new(ListAccountsParams { acting_for: by }))
             .await
             .unwrap_err();
         assert_eq!(refused.code(), Code::PermissionDenied);
@@ -1527,7 +1525,7 @@ async fn a_plugin_admin_links_to_an_existing_account_and_never_names_a_new_one()
     );
     assert_eq!(heard.lock().unwrap().len(), 1, "the refusal reached nobody");
     sidecar
-        .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+        .list_accounts(Request::new(ListAccountsParams {
             acting_for: manage(),
         }))
         .await
@@ -2622,7 +2620,7 @@ async fn a_service_account_administers_nothing_whatever_it_holds() {
             refused.message()
         );
         let refused = sidecar
-            .read_accounts_for_linking(Request::new(ReadAccountsForLinkingParams {
+            .list_accounts(Request::new(ListAccountsParams {
                 acting_for: Some(service_account(&key, Held::default(), level)),
             }))
             .await
