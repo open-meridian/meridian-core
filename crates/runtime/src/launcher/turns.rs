@@ -39,8 +39,10 @@ pub fn make_if_waited_for<T>(
 /// A create, in its turn (`Launcher::create` in `bin/launcher.rs`):
 /// `launching` held while it is `prepare`d -- its look for a workload, its
 /// account and Leases, its storage claim and copy -- and its Deployment
-/// `make`, made last ([`make_if_waited_for`]). On a handler's blocking
-/// thread, as every ask of the cluster there.
+/// `make`, made last ([`make_if_waited_for`]). Refused as its turn comes
+/// where its caller stopped waiting while it waited for it, so nothing of
+/// it is made (review finding 4). On a handler's blocking thread, as every
+/// ask of the cluster there.
 pub fn create_in_turn<P, T>(
     launching: &tokio::sync::Mutex<()>,
     instance: &str,
@@ -48,6 +50,7 @@ pub fn create_in_turn<P, T>(
     make: impl FnOnce(P) -> Result<T, String>,
 ) -> Result<T, String> {
     let _launching = launching.blocking_lock();
+    still_waited_for(instance, "made")?;
     let prepared = prepare()?;
     make_if_waited_for(instance, || make(prepared))
 }

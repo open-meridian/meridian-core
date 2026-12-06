@@ -452,7 +452,7 @@ impl Plugins {
             (running.shards, running.standby),
         );
         // A create not answered as made is unknown (unanswered.rs).
-        match self.create_or_remove(&request.instance_id, create) {
+        match self.create_or_remove(&request.instance_id, moved.launched_at_ns, create) {
             Ok(made) => {
                 self.pend_copy(&request.instance_id, &made)?;
                 tracing::info!(

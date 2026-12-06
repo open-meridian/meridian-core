@@ -498,7 +498,7 @@ async fn a_launch_stopped_while_it_clears_its_instance_leaves_nothing_running() 
     let launched = launching.await.unwrap();
     held_to_its_launch(&bus, &cluster, "a launch stopped while it cleared").await;
     let refused = launched.unwrap_err();
-    assert!(refused.contains("no longer live"), "{refused}");
+    assert!(refused.contains("was ended"), "{refused}");
     assert!(cluster.of(INSTANCE).is_empty());
 }
 

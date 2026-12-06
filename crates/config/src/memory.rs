@@ -94,6 +94,43 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// An instance's live launch ended, where it is the one begun at
+    /// `launched_at_ns` when that is said.
+    fn end_live(
+        &self,
+        instance_id: &str,
+        launched_at_ns: Option<i64>,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        let mut state = self.state.lock().expect("store lock poisoned");
+        let live = state.catalogue.launches.iter_mut().find(|held| {
+            held.instance_id == instance_id
+                && held.state == PluginLaunchState::Launched as i32
+                && launched_at_ns.is_none_or(|at| held.launched_at_ns == at)
+        });
+        let ended = live.map(|launch| {
+            *launch = ending.applied_to(launch);
+            launch.clone()
+        });
+        if let Some(launch) = ended
+            .as_ref()
+            .filter(|_| ending.state == PluginLaunchState::Stopped)
+        {
+            self.launch_notes
+                .lock()
+                .expect("store lock poisoned")
+                .push(LaunchNote {
+                    instance_id: launch.instance_id.clone(),
+                    launched_at_ns: launch.launched_at_ns,
+                    act: LaunchAct::Stopped,
+                    note: ending.note.clone(),
+                    gap: false,
+                    at_ns: ending.at_ns,
+                });
+        }
+        Ok(ended)
+    }
+
     /// Writes the group and its permissions, each recorded as granted by
     /// `author`, unless `held` says the records already have an admin; one
     /// lock, so two at once cannot both write.
@@ -901,31 +938,16 @@ impl Store for MemoryStore {
     }
 
     fn end_launch(&self, instance_id: &str, ending: &Ending) -> Result<Option<PluginLaunch>> {
-        let mut state = self.state.lock().expect("store lock poisoned");
-        let live = state.catalogue.launches.iter_mut().find(|held| {
-            held.instance_id == instance_id && held.state == PluginLaunchState::Launched as i32
-        });
-        let ended = live.map(|launch| {
-            *launch = ending.applied_to(launch);
-            launch.clone()
-        });
-        if let Some(launch) = ended
-            .as_ref()
-            .filter(|_| ending.state == PluginLaunchState::Stopped)
-        {
-            self.launch_notes
-                .lock()
-                .expect("store lock poisoned")
-                .push(LaunchNote {
-                    instance_id: launch.instance_id.clone(),
-                    launched_at_ns: launch.launched_at_ns,
-                    act: LaunchAct::Stopped,
-                    note: ending.note.clone(),
-                    gap: false,
-                    at_ns: ending.at_ns,
-                });
-        }
-        Ok(ended)
+        self.end_live(instance_id, None, ending)
+    }
+
+    fn end_launch_begun_at(
+        &self,
+        instance_id: &str,
+        launched_at_ns: i64,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        self.end_live(instance_id, Some(launched_at_ns), ending)
     }
 
     fn launch_notes(&self, instance_id: &str) -> Result<Vec<LaunchNote>> {

@@ -1061,7 +1061,7 @@ impl Plugins {
         }
         // Cleared first, then made: a launcher answer not heard is unknown
         // (unanswered.rs).
-        self.clear_before_create(&request.instance_id)?;
+        self.clear_before_create(&request.instance_id, launched.launched_at_ns)?;
         let create = self.create_request(
             &request.instance_id,
             version,
@@ -1070,7 +1070,7 @@ impl Plugins {
             request.limits,
             (request.shards, request.standby),
         );
-        match self.create_or_remove(&request.instance_id, create) {
+        match self.create_or_remove(&request.instance_id, launched.launched_at_ns, create) {
             Ok(made) => {
                 // Its own storage being copied into its shared storage
                 // (item 30): recorded once a pod of it is heard registered
@@ -1353,7 +1353,7 @@ impl Plugins {
             launch.limits,
             (launch.shards, launch.standby),
         );
-        match self.create_or_remove(instance, create) {
+        match self.create_or_remove(instance, launch.launched_at_ns, create) {
             Ok(made) => {
                 self.pend_copy(instance, &made)?;
                 tracing::info!(

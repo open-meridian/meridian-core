@@ -325,6 +325,19 @@ impl Store for Shared {
         said
     }
 
+    fn end_launch_begun_at(
+        &self,
+        instance_id: &str,
+        launched_at_ns: i64,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        let said = self
+            .inner
+            .end_launch_begun_at(instance_id, launched_at_ns, ending);
+        self.changed();
+        said
+    }
+
     fn launch_notes(&self, instance_id: &str) -> Result<Vec<LaunchNote>> {
         self.inner.launch_notes(instance_id)
     }
