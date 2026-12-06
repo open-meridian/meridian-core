@@ -2472,10 +2472,11 @@ fn a_link_change_is_made_of_the_link_standing_where_it_is_written() {
             })
         }
     };
-    let linked = store
+    let (was, linked) = store
         .change_connectivity_link("fix-1", &link_to("ems-1"), &by("linked"), 11)
         .unwrap()
         .unwrap();
+    assert!(was.available && was.ems_instance_id.is_empty());
     assert!(linked.available && linked.ems_instance_id == "ems-1");
     store
         .change_connectivity_link(

@@ -1208,7 +1208,7 @@ impl Store for MemoryStore {
         change: &dyn Fn(ConnectivityLink) -> std::result::Result<ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<std::result::Result<ConnectivityLink, String>> {
+    ) -> Result<std::result::Result<(ConnectivityLink, ConnectivityLink), String>> {
         let mut state = self.state.lock().expect("store lock poisoned");
         let instance = instance_id.to_string();
         let from = state.connectivity.get(&instance).cloned();
@@ -1221,7 +1221,7 @@ impl Store for MemoryStore {
             Err(refused) => return Ok(Err(refused)),
         };
         if standing == link {
-            return Ok(Ok(standing));
+            return Ok(Ok((standing, link)));
         }
         state.connectivity.insert(instance.clone(), link.clone());
         self.link_changes
@@ -1237,7 +1237,7 @@ impl Store for MemoryStore {
                 at_ns,
                 note: author.note.clone(),
             });
-        Ok(Ok(link))
+        Ok(Ok((standing, link)))
     }
 
     fn connectivity_link_changes(&self, instance_id: &str) -> Result<Vec<ConnectivityLinkChange>> {

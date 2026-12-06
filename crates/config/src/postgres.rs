@@ -2475,7 +2475,15 @@ impl Store for PostgresStore {
         ) -> std::result::Result<meridian_pb::v1::ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<std::result::Result<meridian_pb::v1::ConnectivityLink, String>> {
+    ) -> Result<
+        std::result::Result<
+            (
+                meridian_pb::v1::ConnectivityLink,
+                meridian_pb::v1::ConnectivityLink,
+            ),
+            String,
+        >,
+    > {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
         let instance = instance_id.to_string();
@@ -2512,7 +2520,7 @@ impl Store for PostgresStore {
         };
         if standing == link {
             tx.commit().map_err(unavailable)?;
-            return Ok(Ok(standing));
+            return Ok(Ok((standing, link)));
         }
         let to = link.encode_to_vec();
         tx.execute(
@@ -2540,7 +2548,7 @@ impl Store for PostgresStore {
         )
         .map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
-        Ok(Ok(link))
+        Ok(Ok((standing, link)))
     }
 
     fn connectivity_link_changes(&self, instance_id: &str) -> Result<Vec<ConnectivityLinkChange>> {

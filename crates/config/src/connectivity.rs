@@ -117,6 +117,26 @@ pub struct Told {
     pub mapped_accounts: BTreeSet<String>,
 }
 
+/// The plugins a stored link change moves (W11.21, contract v22): the
+/// connectivity plugin and the `ems` it was and is linked to; none where the
+/// store changed nothing. Told whatever a snapshot read before the change
+/// shows, since that snapshot may already hold the change another conductor
+/// made and this one undid (review-p31b-5b F1).
+pub fn moved_by(was: &ConnectivityLink, now: &ConnectivityLink) -> BTreeSet<String> {
+    if was == now {
+        return BTreeSet::new();
+    }
+    [
+        &now.connectivity_instance_id,
+        &was.ems_instance_id,
+        &now.ems_instance_id,
+    ]
+    .into_iter()
+    .filter(|instance| !instance.is_empty())
+    .cloned()
+    .collect()
+}
+
 pub fn told(snapshot: &Snapshot, instance: &str) -> Told {
     let roles = roles_of(snapshot, instance);
     let mut out = Told {

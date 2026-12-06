@@ -443,7 +443,7 @@ impl Store for Shared {
         change: &dyn Fn(ConnectivityLink) -> std::result::Result<ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<std::result::Result<ConnectivityLink, String>> {
+    ) -> Result<std::result::Result<(ConnectivityLink, ConnectivityLink), String>> {
         let said = self
             .inner
             .change_connectivity_link(instance_id, change, author, at_ns);

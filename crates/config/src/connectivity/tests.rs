@@ -603,3 +603,111 @@ async fn the_dashboard_reads_each_link_and_each_ems_map_with_the_access_records(
         growth.account_id
     );
 }
+
+#[tokio::test]
+async fn a_link_made_over_another_conductors_unlink_tells_the_plugins_it_changes() {
+    // W11.21 (contract v22): each plugin whose configuration a change moves
+    // is told. Conductor one holds a snapshot with fix-1 linked to ems-1;
+    // conductor two unlinks it; one links it again (review-p31b-5b F1). The
+    // stored link changed ("" -> ems-1) though one's snapshot shows none, so
+    // fix-1 and ems-1 are told all the same.
+    let backend = Arc::new(MemoryBackend::new());
+    let store = Arc::new(MemoryStore::new());
+    for (instance, role) in [("fix-1", "connectivity"), ("ems-1", "ems")] {
+        store
+            .record_plugin(&KnownPlugin {
+                plugin_instance_id: instance.into(),
+                roles: vec![role.into()],
+                last_reported_at_ns: 0,
+            })
+            .unwrap();
+    }
+    let conductor = |instance: &'static str| {
+        let bus = Arc::new(Bus::single(
+            instance,
+            backend.clone(),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let shared = Arc::new(crate::shared::Shared::new(store.clone() as Arc<dyn Store>));
+        serve(
+            Arc::clone(&bus),
+            shared.clone() as Arc<dyn Store>,
+            Arc::new(FixedClock),
+            Arc::new(NoPlatform),
+            Arc::new(SettingsKey::holding(&[7u8; 32])),
+        );
+        (bus, shared)
+    };
+    let ((one, one_shares), (two, _)) = (conductor("dashboard"), conductor("dashboard-2"));
+    let link = |bus: Arc<Bus>, ems: &'static str| async move {
+        ask::<_, ConnectivityLink>(
+            &bus,
+            LINK_CONNECTIVITY,
+            "meridian.v1.LinkConnectivityRequest",
+            LinkConnectivityRequest {
+                connectivity_instance_id: "fix-1".into(),
+                ems_instance_id: ems.into(),
+                users: vec![],
+                note: String::new(),
+            },
+            ADA,
+        )
+        .await
+    };
+    ask::<_, ConnectivityLink>(
+        &two,
+        SET_CONNECTIVITY_AVAILABLE,
+        "meridian.v1.SetConnectivityAvailableRequest",
+        SetConnectivityAvailableRequest {
+            connectivity_instance_id: "fix-1".into(),
+            available: true,
+            note: String::new(),
+        },
+        ADA,
+    )
+    .await
+    .unwrap();
+    link(two.clone(), "ems-1").await.unwrap();
+    // One reads the plugin linked, and keeps what it read.
+    one_shares
+        .put_account(&AccountRecord {
+            account_id: "ACC-1".into(),
+            name: "Desk one".into(),
+            state: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        one_shares.snapshot_shared().unwrap().connectivity["fix-1"].ems_instance_id,
+        "ems-1"
+    );
+    // Two unlinks it.
+    link(two.clone(), "").await.unwrap();
+    assert_eq!(
+        store.snapshot().unwrap().connectivity["fix-1"].ems_instance_id,
+        ""
+    );
+    let mut announced = one.subscribe_every(crate::service::PLUGIN_CONFIGURATION_CHANGED);
+    // One links it again: the stored link changes "" -> ems-1.
+    let relinked = link(one.clone(), "ems-1").await.unwrap();
+    assert_eq!(relinked.ems_instance_id, "ems-1");
+    assert_eq!(
+        store.connectivity_link_changes("fix-1").unwrap().len(),
+        4,
+        "available, linked, unlinked, linked again: each recorded"
+    );
+    let mut told = std::collections::BTreeSet::new();
+    while let Ok(Some(delivery)) =
+        tokio::time::timeout(Duration::from_millis(500), announced.recv()).await
+    {
+        let event = meridian_domain::v1::PluginConfigurationChangedEvent::decode(
+            &delivery.envelope.payload[..],
+        )
+        .unwrap();
+        told.insert(event.plugin_instance_id);
+    }
+    assert!(
+        told.contains("fix-1") && told.contains("ems-1"),
+        "the stored link changed, so the connectivity plugin and its ems are told: told {told:?}"
+    );
+}
