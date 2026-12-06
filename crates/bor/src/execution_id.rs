@@ -24,10 +24,10 @@ pub const PREFIX: &str = "d1:";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place<'a> {
     /// The venue's own trade sequence or trade number for the fill, exactly
-    /// as stated.
+    /// as stated; never empty.
     Sequence(&'a str),
     /// The fill's place among the order's fills in the venue's own order,
-    /// counted from 1.
+    /// counted from 1; never 0.
     Index(u64),
 }
 
@@ -55,6 +55,9 @@ pub enum NotDerived {
     Price,
     /// The quantity is not a decimal.
     Quantity,
+    /// The fill's place is not stated: an empty sequence, or a fill index
+    /// of 0 (fills are counted from 1).
+    Place,
 }
 
 /// The venue execution ID derived for `fill`.
@@ -65,6 +68,7 @@ pub fn derived(fill: &Fill<'_>) -> Result<String, NotDerived> {
     let price = canonical_decimal(fill.price).ok_or(NotDerived::Price)?;
     let quantity = canonical_decimal(fill.quantity).ok_or(NotDerived::Quantity)?;
     let (kind, place) = match fill.place {
+        Place::Sequence("") | Place::Index(0) => return Err(NotDerived::Place),
         Place::Sequence(sequence) => ("sequence", sequence.to_string()),
         Place::Index(index) => ("index", index.to_string()),
     };
@@ -286,6 +290,27 @@ mod tests {
             }),
             Err(NotDerived::Quantity)
         );
+    }
+
+    /// DL 2026-12-05, "G7e(3)'s names, the suite case, and the decimals",
+    /// item 5: an empty sequence derives nothing; and G7d(2) part A item 10
+    /// (F3): nor does a fill index of 0, fills being counted from 1.
+    #[test]
+    fn an_empty_sequence_or_a_fill_index_of_0_derives_nothing() {
+        let a = fill("O-1001", Place::Sequence("7"), 0, "101.25", "300");
+        assert!(derived(&a).is_ok());
+        for place in [Place::Sequence(""), Place::Index(0)] {
+            assert_eq!(
+                derived(&Fill { place, ..a }),
+                Err(NotDerived::Place),
+                "{place:?}"
+            );
+        }
+        assert!(derived(&Fill {
+            place: Place::Index(1),
+            ..a
+        })
+        .is_ok());
     }
 
     #[test]
