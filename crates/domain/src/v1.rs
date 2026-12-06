@@ -8725,7 +8725,9 @@ pub struct BookPosition {
     /// opening balance opened: unknown, never zero.
     #[prost(message, optional, tag = "5")]
     pub settled_quantity: ::core::option::Option<::meridian_pb::v1::Decimal>,
-    /// Zero on every position v9 records.
+    /// The live reading of the permanent NOT_STATED journal lines a v8 opening
+    /// balance opened: zero on every position v9 records, and never backfilled,
+    /// since a backfill would invent a fact. Not deprecated.
     #[prost(message, optional, tag = "6")]
     pub not_stated_quantity: ::core::option::Option<::meridian_pb::v1::Decimal>,
     #[prost(message, repeated, tag = "7")]
