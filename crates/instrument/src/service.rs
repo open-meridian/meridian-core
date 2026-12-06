@@ -2343,16 +2343,22 @@ pub const SERIES_REQUESTS_TODAY: &str = "series-requests-today";
 /// The prefix of each refused series request's own record (W3.31).
 pub const SERIES_REQUEST_REFUSED: &str = "series-request-refused/";
 
-/// The series asked of the platform on UTC day `day`, as the store keeps
-/// the count (W3.31): none where it holds another day's.
-fn asked_on(store: &dyn Store, day: i64) -> Result<u32, String> {
+/// The day's count as the store keeps it (W3.31): the UTC day and the
+/// series asked of the platform on it.
+fn kept_count(store: &dyn Store) -> Result<Option<(i64, u32)>, String> {
     Ok(store
         .state(SERIES_REQUESTS_TODAY)
         .map_err(|failed| failed.to_string())?
         .and_then(|held| {
             let (d, n) = held.split_once(' ')?;
             Some((d.parse::<i64>().ok()?, n.parse::<u32>().ok()?))
-        })
+        }))
+}
+
+/// The series asked of the platform on UTC day `day`, as the store keeps
+/// the count (W3.31): none where it holds another day's.
+fn asked_on(store: &dyn Store, day: i64) -> Result<u32, String> {
+    Ok(kept_count(store)?
         .filter(|(d, _)| *d == day)
         .map_or(0, |(_, n)| n))
 }
@@ -2639,17 +2645,24 @@ fn request_series_records(
                 // The day's count, kept in the store so a restart neither
                 // forgets nor resets it (W3.31): `day count`, the day in UTC
                 // days; taken as the ask is sent, and read again under its
-                // lock so two requests at once never pass the limit.
+                // lock so two requests at once never pass the limit. The day
+                // is the clock's under the lock, and a count never moves the
+                // kept day back (review-p31b-5b F2): an ask on a day the store
+                // has moved past is counted against that day, whose count it
+                // no longer keeps, and written over nothing.
                 let counted = {
                     let _counting = asked_today
                         .lock()
                         .map_err(|_| "the day's count is poisoned")?;
-                    let kept = asked_on(store.as_ref(), day)?;
+                    let today = clock.now_ns().div_euclid(86_400 * 1_000_000_000);
+                    let kept = asked_on(store.as_ref(), today)?;
+                    let moved_past = kept_count(store.as_ref())?.is_some_and(|(d, _)| d > today);
                     kept < rule.daily_limit.max(1)
-                        && store
-                            .set_state(SERIES_REQUESTS_TODAY, &format!("{day} {}", kept + 1))
-                            .map(|()| true)
-                            .map_err(|failed| failed.to_string())?
+                        && (moved_past
+                            || store
+                                .set_state(SERIES_REQUESTS_TODAY, &format!("{today} {}", kept + 1))
+                                .map(|()| true)
+                                .map_err(|failed| failed.to_string())?)
                 };
                 if !counted {
                     refuse(want, true, now_ns)?;
@@ -4736,5 +4749,96 @@ mod tests {
             NOW + 2,
         );
         assert_eq!(handled, Handled::Kept(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_taken_after_another_days_never_moves_the_kept_day_back() {
+        // W3.31 (review-p31b-5b F2): the store holds the next day's count
+        // (another request counted after midnight, or a clock ahead of this
+        // one); a series asked under an older day never writes that day over
+        // the newer day's count.
+        use meridian_domain::v1::{
+            ListSeriesReply, ListedSeries, ObservationMeta, RequestSeriesRecordsReply,
+            RequestSeriesRecordsRequest, SeriesRequestCause, SeriesWant, Source,
+        };
+        const OSI: &str = "AAPL  261120C00230000";
+        let (store_bus, plugin_bus) = two("portfolio-1");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        store
+            .keep_licence_list(
+                &meridian_domain::v1::LicenceList {
+                    version: 3,
+                    schemes: vec!["occ_osi".into()],
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .unwrap();
+        let day = NOW.div_euclid(86_400 * 1_000_000_000);
+        store
+            .set_state(SERIES_REQUESTS_TODAY, &format!("{} 3", day + 1))
+            .unwrap();
+        launched(&store_bus, &[("portfolio-1", &["portfolio"])]);
+        store_bus.serve(LIST_SERIES, move |envelope| {
+            let asked =
+                meridian_domain::v1::ListSeriesRequest::decode(&envelope.payload[..]).unwrap();
+            Ok((
+                "meridian.v1.ListSeriesReply".to_string(),
+                ListSeriesReply {
+                    series: vec![ListedSeries {
+                        meta: Some(ObservationMeta {
+                            series_key: asked.series_keys.clone(),
+                            source: Some(Source {
+                                dataset: "tradier-1:options".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        template_id: "TPL-listed-option".into(),
+                        template_version: "1".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+        });
+        let asked = Arc::new(Mutex::new(0usize));
+        let seen = asked.clone();
+        store_bus.serve(ASK_PLATFORM_FOR_INSTRUMENT, move |_| {
+            *seen.lock().unwrap() += 1;
+            Err("not in this test".to_string())
+        });
+        serve_queries(
+            &store_bus,
+            store.clone(),
+            Arc::new(meridian_clock::ManualClock::at(NOW)),
+        );
+        let _reply: RequestSeriesRecordsReply = ask(
+            &plugin_bus,
+            REQUEST_SERIES_RECORDS,
+            "meridian.v1.RequestSeriesRecordsRequest",
+            RequestSeriesRecordsRequest {
+                series: vec![SeriesWant {
+                    series_key: vec![PbIdentifier {
+                        scheme: "occ_osi".into(),
+                        value: OSI.into(),
+                        ..Default::default()
+                    }],
+                    underlying_instrument_id: "INS-AAPL".into(),
+                    cause: SeriesRequestCause::Order as i32,
+                }],
+                note: String::new(),
+            },
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(*asked.lock().unwrap(), 1, "the platform was asked");
+        assert_eq!(
+            store.state(SERIES_REQUESTS_TODAY).unwrap().unwrap(),
+            format!("{} 3", day + 1),
+            "the next day's count was overwritten by an older day's"
+        );
     }
 }
