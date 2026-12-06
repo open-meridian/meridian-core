@@ -1,6 +1,6 @@
 //! The one derivation of a venue execution ID, for a fill whose venue states
 //! none (contract 31; the book's posting rules, section 9 item 3), and the
-//! fact's key the book's repeat check reads (`fill:` + the ID). A pure
+//! fact's key (`fill:`, the finality level's number, `:`, the ID). A pure
 //! function: contract 31 sends no refusal of it, and the derivation is the
 //! SDK's to make; core's is the second implementation its golden vectors
 //! are checked against.
@@ -92,10 +92,14 @@ pub fn derived(fill: &Fill<'_>) -> Result<String, NotDerived> {
     Ok(format!("{PREFIX}{hex}"))
 }
 
-/// The fact's key (M3 row 48): `fill:` followed by the venue execution ID,
-/// stated or derived. A composition, not a second derivation.
-pub fn fact_key(venue_execution_id: &str) -> String {
-    format!("fill:{venue_execution_id}")
+/// The fact's key (M3 row 48; M8 §9 items 3 and 6, DL 2026-12-05, G7d(2)
+/// part A item 11): `fill:`, the fact's finality level as its
+/// `FinalityLevel` number in base 10 (`0` where none is stated), `:`, then
+/// the venue execution ID, stated or derived. The level goes before the ID,
+/// which is arbitrary text, so a finality move gets a key of its own. A
+/// composition, not a second derivation.
+pub fn fact_key(finality_level: i32, venue_execution_id: &str) -> String {
+    format!("fill:{finality_level}:{venue_execution_id}")
 }
 
 /// The most an exponent in a venue's decimal text may move its point: past
@@ -401,7 +405,9 @@ mod tests {
         for case in &cases {
             let input = &case["input"];
             let id = input["venue_execution_id"].as_str().unwrap();
-            let got = fact_key(id);
+            // No level stated is 0.
+            let level = input["finality_level"].as_i64().unwrap_or(0);
+            let got = fact_key(i32::try_from(level).unwrap(), id);
             let expected = case["expected"].as_str().unwrap();
             if got != expected {
                 wrong.push(format!(
@@ -415,10 +421,21 @@ mod tests {
     }
 
     #[test]
-    fn the_facts_key_is_fill_followed_by_the_execution_id() {
+    fn the_facts_key_is_fill_the_finality_level_then_the_execution_id() {
+        use meridian_domain::v1::FinalityLevel;
+        let id = "d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3";
         assert_eq!(
-            fact_key("d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"),
-            "fill:d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3"
+            fact_key(FinalityLevel::Final as i32, id),
+            format!("fill:4:{id}")
+        );
+        // A finality move gets its own key; no level stated is 0.
+        assert_ne!(
+            fact_key(FinalityLevel::Matched as i32, id),
+            fact_key(FinalityLevel::Final as i32, id)
+        );
+        assert_eq!(
+            fact_key(FinalityLevel::Unspecified as i32, id),
+            format!("fill:0:{id}")
         );
     }
 }
