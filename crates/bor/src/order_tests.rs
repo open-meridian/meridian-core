@@ -4066,6 +4066,50 @@ async fn a_plugins_package_execution_id_is_not_accepted_and_only_a_leg_names_a_p
     assert!(w.store.book(ACC).unwrap().ledger.executions.is_empty());
 }
 
+/// review-p31b-5a's finding 3 (DL 2026-12-06): a fill naming no account,
+/// which the book would keep as an unplaced fact, is held to the same
+/// three package checks first: none is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_naming_no_account_is_held_to_the_package_checks_before_it_is_kept() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let refused_naming = |field: &str, mut request: ReportExecutionRequest| {
+        let field = field.to_string();
+        let w = &w;
+        async move {
+            request.account_id = String::new();
+            let refused = execute(w, &request).await.unwrap_err();
+            assert_eq!(
+                status_of(&refused).map(|(_, f)| f).unwrap_or_default(),
+                vec![field],
+                "{refused}"
+            );
+        }
+    };
+    let mut leg = one_call(&placement, "LEG-V-5", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-5".into();
+    leg.package_execution_id = "X".into();
+    refused_naming("package_execution_id", leg.clone()).await;
+    leg.package_execution_id.clear();
+    leg.package_venue_execution_id.clear();
+    refused_naming("package_venue_execution_id", leg).await;
+    let mut single = one_call(&placement, "ONE-V-5", MultiLegReportingType::Single);
+    single.package_venue_execution_id = "PKG-V-5".into();
+    refused_naming("package_venue_execution_id", single).await;
+    let kept = w
+        .store
+        .orders(&OrdersRead {
+            scope: Scope::Everything,
+            account_id: crate::store::NO_ACCOUNT.into(),
+            since: None,
+            limit: 100,
+            cursor: String::new(),
+            execution_state: 0,
+        })
+        .unwrap();
+    assert!(kept.unplaced.is_empty(), "{:?}", kept.unplaced);
+}
+
 /// F6 (DL 2026-12-05, G7d(2) part A item 12): an execution ID source the
 /// contract does not define, from a component sender (the sidecar checks a
 /// plugin's), is recorded as reported.

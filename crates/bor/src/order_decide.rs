@@ -3749,34 +3749,7 @@ pub fn report_execution(
     if !bust && request.price.is_none() {
         return Err(malformed(&["price"], "a fill states its price"));
     }
-    // Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
-    // package fill it is part of, so the two are linked; nothing else does.
-    // Contract 31 (row 43; M8 §9 item 8; DL 2026-12-05, G7d(2) part A items
-    // 8 and 12) moves the rule to the venue's ID for the package's fill,
-    // package_venue_execution_id. The book's own ID for the package's
-    // execution is the book's to set (package_execution_held), and a
-    // plugin's is not accepted.
-    let leg =
-        request.multi_leg_reporting_type == meridian_domain::v1::MultiLegReportingType::Leg as i32;
-    if !request.package_execution_id.is_empty() {
-        return Err(malformed(
-            &["package_execution_id"],
-            "the book sets a leg's package execution; a leg names its package's fill by \
-             package_venue_execution_id",
-        ));
-    }
-    if leg && request.package_venue_execution_id.trim().is_empty() {
-        return Err(malformed(
-            &["package_venue_execution_id"],
-            "a leg's fill names its package's fill",
-        ));
-    }
-    if !leg && !request.package_venue_execution_id.is_empty() {
-        return Err(malformed(
-            &["package_venue_execution_id"],
-            "only a leg's fill names a package's fill",
-        ));
-    }
+    package_fields_hold(request)?;
 
     // Placed on its placement or, done away, its order, in this account.
     let (order_id, placement_id) = if !request.placement_id.is_empty() {
@@ -4184,6 +4157,39 @@ fn execution_of(
         treasury_trade_modifier: request.treasury_trade_modifier,
         ..Default::default()
     }
+}
+
+/// Contract v28 (W11.24; rulings 442, 527, 564): a leg's fill names the
+/// package fill it is part of, so the two are linked; nothing else does.
+/// Contract 31 (row 43; M8 §9 item 8; DL 2026-12-05, G7d(2) part A items
+/// 8 and 12) moves the rule to the venue's ID for the package's fill,
+/// package_venue_execution_id. The book's own ID for the package's
+/// execution is the book's to set (package_execution_held), and a
+/// plugin's is not accepted. Held of every fill, a fill naming no account
+/// before it is kept too (review-p31b-5a's finding 3; DL 2026-12-06).
+pub(crate) fn package_fields_hold(request: &ReportExecutionRequest) -> Result<()> {
+    let leg =
+        request.multi_leg_reporting_type == meridian_domain::v1::MultiLegReportingType::Leg as i32;
+    if !request.package_execution_id.is_empty() {
+        return Err(malformed(
+            &["package_execution_id"],
+            "the book sets a leg's package execution; a leg names its package's fill by \
+             package_venue_execution_id",
+        ));
+    }
+    if leg && request.package_venue_execution_id.trim().is_empty() {
+        return Err(malformed(
+            &["package_venue_execution_id"],
+            "a leg's fill names its package's fill",
+        ));
+    }
+    if !leg && !request.package_venue_execution_id.is_empty() {
+        return Err(malformed(
+            &["package_venue_execution_id"],
+            "only a leg's fill names a package's fill",
+        ));
+    }
+    Ok(())
 }
 
 /// Contract 31 (row 43; M8 §9 item 8, option (a); DL 2026-12-05, G7d(2)

@@ -917,6 +917,11 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 }
             }
             let fact = unplaced_fact::Fact::Execution(request.clone());
+            // A leg's package fields, held before a fill naming no account is
+            // kept as well as before one is recorded (review-p31b-5a's
+            // finding 3; DL 2026-12-06).
+            orders::package_fields_hold(&request)
+                .map_err(|failed| failed.on_the_bus())?;
             if request.account_id.is_empty() {
                 if !ctx.acting_for.is_empty() {
                     return Err(StoreError::Malformed {
