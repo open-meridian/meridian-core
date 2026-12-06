@@ -4757,6 +4757,7 @@ impl Lake {
             now_ns: self.clock.now_ns(),
             liveness: alive.as_ref(),
             live: request.as_of_ns == 0 && request.cursor.is_empty(),
+            asks_source: wants,
         };
         // A later page read from the answer its first page made, where it is
         // held, by its rows' places; otherwise the whole read is answered
@@ -6043,6 +6044,8 @@ impl Lake {
                 now_ns: self.clock.now_ns(),
                 liveness: None,
                 live: false,
+                // A source is never asked for an outcome.
+                asks_source: false,
             },
         )?;
         let heads = self.store.heads().map_err(|failed| failed.to_string())?;
@@ -6904,6 +6907,7 @@ impl Lake {
             now_ns: self.clock.now_ns(),
             liveness: None,
             live: false,
+            asks_source: true,
         };
         let mut asks = Vec::new();
         for (i, want) in request.wants.iter().enumerate() {

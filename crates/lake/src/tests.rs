@@ -2421,6 +2421,92 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
     assert_eq!(sender_mismatch(&another), vec!["instance_id".to_string()]);
 }
 
+/// W10.10 and W10.7 ("the lake never answers `asked_source` without the want
+/// sent"): a query asks no source, so a dataset that could be asked and
+/// holds nothing for the subject is answered SOURCE_SILENT -- each such
+/// dataset, none passed over for the one a list read would ask first --
+/// and no want is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_asks_no_source_and_never_says_it_asked() {
+    let h = harness();
+    let mut wanted = h.bus.subscribe_every(service::OBSERVATIONS_WANTED);
+    for (from_date, to_date) in [("", ""), ("2026-10-07", "2026-10-07")] {
+        let answer = tokio::task::block_in_place(|| {
+            h.lake.query_lake(
+                meridian_domain::v1::QueryLakeRequest {
+                    kind: "prices".into(),
+                    subjects: vec![SubjectRef {
+                        entity_id: AAPL.into(),
+                        ..Default::default()
+                    }],
+                    from_date: from_date.into(),
+                    to_date: to_date.into(),
+                    ..Default::default()
+                },
+                &envelope("reporting-1", true, ""),
+            )
+        })
+        .unwrap();
+        assert!(answer.prices.is_empty());
+        let said: Vec<(&str, i32)> = answer
+            .unanswered
+            .iter()
+            .map(|u| (u.dataset.as_str(), u.reason))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("coinbase-1:daily", UnansweredReason::SourceSilent as i32),
+                ("kraken-1:daily", UnansweredReason::SourceSilent as i32),
+            ],
+            "a query of {from_date:?}: nothing was asked, and it says so"
+        );
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), wanted.recv())
+            .await
+            .is_err(),
+        "a query publishes no want"
+    );
+}
+
+/// The twin of the query above, through a list read (W10.7): the first
+/// dataset that can be asked is, ASKED_SOURCE with its one want published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_read_of_the_same_asks_the_source_and_says_so() {
+    let h = harness();
+    let mut wanted = h.bus.subscribe_every(service::OBSERVATIONS_WANTED);
+    let answer = read(
+        &h,
+        "reporting-1",
+        &[AAPL],
+        "2026-10-07",
+        SourceChoice::default(),
+        0,
+    );
+    let said: Vec<(&str, i32)> = answer
+        .unanswered
+        .iter()
+        .map(|u| (u.dataset.as_str(), u.reason))
+        .collect();
+    assert_eq!(
+        said,
+        vec![
+            ("coinbase-1:daily", UnansweredReason::AskedSource as i32),
+            ("kraken-1:daily", UnansweredReason::NotCovered as i32),
+        ]
+    );
+    let want = ObservationsWantedEvent::decode(&wanted.recv().await.unwrap().envelope.payload[..])
+        .unwrap();
+    assert_eq!(want.dataset, "coinbase-1:daily");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), wanted.recv())
+            .await
+            .is_err(),
+        "one want, of the one dataset asked"
+    );
+}
+
 /// Contract 31 (P31b-0, item 4): a row whose source names an instance other
 /// than the one recording it is REFUSAL_REASON_SENDER_MISMATCH, naming the
 /// row's field, and nothing is recorded.
