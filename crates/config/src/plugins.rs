@@ -1859,6 +1859,4 @@ pub fn serve_plugins_on(
 mod unanswered;
 
 #[cfg(test)]
-mod lost_answer_tests;
-#[cfg(test)]
 mod tests;

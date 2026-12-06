@@ -115,3 +115,6 @@ impl Plugins {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

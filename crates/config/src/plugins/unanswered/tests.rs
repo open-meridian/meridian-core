@@ -22,8 +22,8 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
-use super::*;
 use crate::archive::ALLOW_ARCHIVE;
+use crate::plugins::*;
 use crate::service::Clock;
 use crate::MemoryStore;
 
