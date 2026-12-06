@@ -1213,6 +1213,45 @@ async fn an_adjustment_resolves_the_break_in_the_same_act() {
     assert_eq!(code(&refused), Some(RefusalReason::BreakState));
 }
 
+/// Contract 31's re-cut (DL 2026-12-06, P31b-5b's stopped items, A): a
+/// resolution is its account's writer's, read from its first field. Naming
+/// an account that is not the breaks', it reads that account's book, which
+/// holds none of them: refused, and the breaks stay open. Naming none, it
+/// is refused before any book is read. Either way, nothing is journalled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolution_naming_another_account_or_none_is_refused_and_its_breaks_stay_open() {
+    let (bus, _) = wired();
+    open(&bus).await;
+    let break_id = record_break(&bus, &aapl_break()).await.unwrap().breaks[0]
+        .break_id
+        .clone();
+    let closing = |account: &str| ResolveBreakRequest {
+        account_id: account.into(),
+        break_ids: vec![break_id.clone()],
+        reason: "custodian error".into(),
+        resolution: Some(resolve_break_request::Resolution::Explanation(
+            "the custodian reported it on the wrong account".into(),
+        )),
+        idempotency_key: String::new(),
+    };
+
+    let elsewhere = resolve(&bus, &closing("ACC-2"), Some(PERSON))
+        .await
+        .unwrap_err();
+    assert!(
+        elsewhere.contains(&format!("account ACC-2 holds no break {break_id}")),
+        "{elsewhere}"
+    );
+    let unnamed = resolve(&bus, &closing(""), Some(PERSON))
+        .await
+        .unwrap_err();
+    assert!(unnamed.contains("the command names no account"), "{unnamed}");
+
+    // Still open: its own account closes it.
+    let closed = resolve(&bus, &closing(ACC), Some(PERSON)).await.unwrap();
+    assert_eq!(closed.breaks[0].state, BreakState::Closed as i32);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_break_is_closed_with_an_explanation_or_as_cleared_and_nothing_moves() {
     let (bus, _) = wired();
