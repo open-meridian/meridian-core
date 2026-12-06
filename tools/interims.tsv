@@ -99,6 +99,7 @@ v33	crates/runtime/src/preflight.rs
 v33	crates/runtime/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v35	crates/dashboard/src/admin/data_sources.rs	reads `display` until each kept licence has a change stating both fields.
 v35	crates/domain/src/lake.rs	reads `derived_use` until each kept licence has a change stating both fields.
 v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
 v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
