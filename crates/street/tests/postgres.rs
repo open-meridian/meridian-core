@@ -2594,7 +2594,10 @@ fn a_pre_31_rows_flags_read_back_through_the_fields_that_stay() {
         panic!("one unresolved row: {:?}", page.unresolved)
     };
     assert!(held.currency_assumed, "the row's own currency_assumed");
-    assert!(held.also_counted_in_cash, "the row's own also_counted_in_cash");
+    assert!(
+        held.also_counted_in_cash,
+        "the row's own also_counted_in_cash"
+    );
 }
 
 #[test]
@@ -2646,7 +2649,10 @@ fn a_pre_31_positions_flag_reads_false_once_a_31_statement_restates_it() {
         .custodial_position(&account, &instrument, Side::Long)
         .unwrap()
         .unwrap();
-    assert!(before.also_counted_in_cash, "stored true before the restatement");
+    assert!(
+        before.also_counted_in_cash,
+        "stored true before the restatement"
+    );
 
     // A 31 statement restates the position with the same quantity and value.
     let second = Statement {
