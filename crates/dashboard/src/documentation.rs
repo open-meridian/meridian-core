@@ -43,7 +43,7 @@ use crate::web::App;
 pub const TAB: &str = "documentation";
 
 /// W8.2 (contract v25): one version's declaration and texts.
-pub const READ: &str = "platform.config.query.plugin-documentation";
+pub const READ: &str = "platform.config.query.read-plugin-documentation";
 
 /// The vendor's sections, as the tab draws them, in order.
 pub const SECTIONS: [(&str, &str); 5] = [

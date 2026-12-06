@@ -65,13 +65,13 @@ use crate::record::{move_positions, open_statement, record_holding};
 use crate::store::{Cause, Scope, Store};
 
 /// W2.2. A connector opening a statement.
-pub const RECORD_STATEMENT: &str = "platform.street.command.record-statement";
+pub const RECORD_STATEMENT: &str = "platform.street.command.record-holdings-statement";
 
 /// W2.3. A connector publishing one row.
 pub const RECORD_HOLDING: &str = "platform.street.command.record-holding";
 
 /// W2.6. A position moved.
-pub const CUSTODIAL_POSITION_UPDATED: &str = "platform.street.event.custodial-position-updated";
+pub const CUSTODIAL_POSITION_UPDATED: &str = "platform.street.event.custodial-position-changed";
 
 /// W2.5. A statement has every row it said was coming.
 pub const STATEMENT_RECORDED: &str = "platform.street.event.statement-recorded";
@@ -100,7 +100,7 @@ pub const ACTIVITY_RE_RESOLVED: &str = "platform.street.event.activity-re-resolv
 
 /// W2.1, heard (contract v14): every custody plugin's sync status, the
 /// instance the topic's.
-pub const SYNC_STATUS: &str = "platform.custody.*.event.sync-status";
+pub const SYNC_STATUS: &str = "platform.custody.*.event.sync-status-reported";
 
 /// W2.13. A sync status was recorded.
 pub const SYNC_STATUS_RECORDED: &str = "platform.street.event.sync-status-recorded";
@@ -1373,7 +1373,7 @@ mod tests {
             ..Default::default()
         };
         bus.publish(
-            "platform.custody.custody-snaptrade-1.event.sync-status",
+            "platform.custody.custody-snaptrade-1.event.sync-status-reported",
             "meridian.v1.SyncStatusEvent",
             status.encode_to_vec(),
             None,

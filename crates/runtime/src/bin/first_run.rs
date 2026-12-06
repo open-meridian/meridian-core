@@ -34,7 +34,7 @@ use meridian_first_run::{
 use meridian_runtime::{bus_from_env, required, shutdown, var};
 use prost::Message;
 
-const SEALING_KEY: &str = "platform.config.query.first-run-sealing-key";
+const SEALING_KEY: &str = "platform.config.query.read-first-run-sealing-key";
 const CHECK: &str = "platform.config.query.check-first-run-answer";
 const APPLY: &str = "platform.config.command.apply-first-run-configuration";
 

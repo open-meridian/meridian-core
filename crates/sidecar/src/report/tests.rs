@@ -22,7 +22,7 @@ fn sidecar(bus: Arc<Bus>) -> Arc<Sidecar> {
     crate::configuration::answer_unlaunched(&bus);
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.deployment.event.plugin-report\tevent\tsidecar\tconductor\n",
+         platform.deployment.event.plugin-reported\tevent\tsidecar\tconductor\n",
         "name\tkind\ncustody\trole\nsidecar\tcomponent\n",
     )
     .unwrap();
@@ -80,7 +80,7 @@ async fn what_the_plugin_said_and_what_it_was_refused_are_reported() {
     for _ in 0..2 {
         assert!(sidecar
             .command_typed::<_, meridian_domain::v1::RecordHoldingsStatementReply>(
-                "platform.street.command.record-statement",
+                "platform.street.command.record-holdings-statement",
                 "meridian.v1.RecordHoldingsStatementRequest",
                 meridian_domain::v1::RecordHoldingsStatementRequest {
                     source: "snaptrade".into(),
@@ -103,7 +103,7 @@ async fn what_the_plugin_said_and_what_it_was_refused_are_reported() {
     assert_eq!(report.refused_grants, 2);
     assert_eq!(
         report.last_refusal_reason,
-        "no grant for platform.street.command.record-statement: this plugin holds custody"
+        "no grant for platform.street.command.record-holdings-statement: this plugin holds custody"
     );
 
     sidecar

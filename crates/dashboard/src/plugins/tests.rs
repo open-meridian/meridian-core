@@ -153,7 +153,7 @@ async fn harness_full(
         Arc::new(meridian_clock::SystemClock),
     ));
     // The conductor's answer to a plugin's configuration.
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             prost::Message::encode_to_vec(&meridian_domain::v1::PluginConfiguration::default()),

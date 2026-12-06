@@ -113,7 +113,7 @@ pub(crate) const FOR_A_PERSON_AT_ANY_LEVEL: [&str; 2] = [FILE_TICKET, FILED_TICK
 /// main session's settlement, 2026-10-12). Sent for nobody, whatever
 /// assertion the call carries.
 pub(crate) const AS_ITSELF: [&str; 2] = [
-    "platform.config.query.venue-catalogue",
+    "platform.config.query.read-venue-catalogue",
     // Contract v28 (W6.38; ruling 600): an ems reads what the deployment
     // permits at its own role, as it reads its own settings.
     "platform.config.query.read-stale-reference-actions-permitted",

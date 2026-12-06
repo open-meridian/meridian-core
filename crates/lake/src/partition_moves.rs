@@ -37,7 +37,7 @@ use crate::postgres::{PostgresStore, Switched};
 use crate::store::{Result, StoreError};
 
 /// The act's topic (W6.39; approved 2026-11-09).
-pub const MOVE_PARTITION: &str = "platform.lake.command.move-partition";
+pub const MOVE_PARTITION: &str = "platform.lake.command.move-lake-partition";
 
 /// The record kinds a move logs in the lake's `control`.
 pub const MOVED: &str = "meridian.v1.PartitionMoved";

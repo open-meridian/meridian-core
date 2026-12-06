@@ -32,7 +32,7 @@ use crate::terminal::{rfc3339, Person};
 use crate::web::{caller_of, App};
 
 pub const RECORD_PLUGIN_UPLOAD: &str = "platform.config.command.record-plugin-upload";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 pub const LAUNCH_PLUGIN: &str = "platform.config.command.launch-plugin";
 pub const STOP_PLUGIN: &str = "platform.config.command.stop-plugin";
 /// W8.15 (contract v25): a version retired from the catalogue.

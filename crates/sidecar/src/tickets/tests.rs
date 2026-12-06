@@ -37,7 +37,7 @@ fn key() -> SigningKey {
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.config.command.file-ticket\tcommand\tsidecar\tdashboard\n\
          platform.config.query.list-filed-tickets\tquery\tsidecar\tdashboard\n",
         "name\tkind\noperations\trole\nsidecar\tcomponent\nconductor\tcomponent\n\

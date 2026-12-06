@@ -276,7 +276,7 @@ mod tests {
     async fn a_pattern_cannot_be_published_on() {
         let bus = MemoryBackend::new();
         let err = bus
-            .publish("platform.custody.*.event.sync-status", envelope("x"))
+            .publish("platform.custody.*.event.sync-status-reported", envelope("x"))
             .unwrap_err();
         assert!(matches!(err, BusError::NotPublishable(_)));
     }

@@ -169,7 +169,7 @@ impl Author {
             ("person", &self.person),
             ("delegation_id", &self.delegation_id),
             ("client_name", &self.client_name),
-            ("instance", &self.instance),
+            ("instance_id", &self.instance),
         ] {
             if !value.is_empty() {
                 said[name] = Value::String(value.clone());
@@ -531,7 +531,7 @@ pub fn note_json(note: &Note, withhold: bool) -> Value {
         "number": note.number,
         "kind": note_kind_name(note.kind),
         "author": note.author.json(),
-        "noted_ns": note.noted_ns,
+        "noted_at_ns": note.noted_ns,
         "note": if held { WITHHELD } else { note.note.as_str() },
         "suspect": note.suspect,
     });
@@ -555,7 +555,7 @@ pub fn notice_json(notice: &Notice, ticket: Option<&Ticket>, withhold: bool) -> 
         "title": title,
         "kind": notice.kind,
         "author": notice.author.json(),
-        "changed_ns": notice.changed_ns,
+        "changed_at_ns": notice.changed_ns,
         "read": notice.read,
     })
 }

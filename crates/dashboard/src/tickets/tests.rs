@@ -469,7 +469,7 @@ async fn a_plugin_files_for_a_person_on_the_bus_and_a_repeat_folds() {
     assert_eq!(ticket.concerns.instance, OPS);
     assert_eq!(
         Author::json(&ticket.filed_by),
-        serde_json::json!({"provenance": "plugin", "person": "Ben Ito", "instance": OPS})
+        serde_json::json!({"provenance": "plugin", "person": "Ben Ito", "instance_id": OPS})
     );
 
     // No person: the plugin as itself, refused.

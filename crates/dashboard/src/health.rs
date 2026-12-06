@@ -19,7 +19,7 @@ use prost::Message;
 use crate::clock::SECOND_NS;
 
 /// W4.8, from every plugin's sidecar.
-pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-report";
+pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-reported";
 
 /// A report older than this is from a sidecar that has stopped saying
 /// anything: three of its 30-second reports missed.

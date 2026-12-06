@@ -18,7 +18,7 @@ use crate::clock::{Clock, MINUTE_NS, SECOND_NS};
 pub const REFRESH_NS: i64 = 30 * SECOND_NS;
 pub const CEILING_NS: i64 = 10 * MINUTE_NS;
 
-pub const ACCESS_RECORDS: &str = "platform.config.query.access-records";
+pub const ACCESS_RECORDS: &str = "platform.config.query.read-access-records";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Stale {

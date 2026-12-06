@@ -41,7 +41,7 @@
 //! 25), which core holds by a property test.
 //!
 //! **Results.** Each recomputed figure that changed is published on
-//! `platform.analytics.event.derived-series-updated`, one event per holding
+//! `platform.analytics.event.derived-series-changed`, one event per holding
 //! instance, each numbered densely in that holder's own sequence (ruled
 //! 2026-11-09), never over 512 KiB or 4,096 entries a list, split where it
 //! would be. A figure keyed by a chain's series alone, at the base scenario,

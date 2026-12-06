@@ -65,7 +65,7 @@ pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifie
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
 
 /// W3.2. A connector reporting that a resolve was ambiguous.
-pub const INSTRUMENT_MISSING: &str = "platform.reference.event.instrument-missing";
+pub const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
 
 /// W3.3. What the conductor got from the platform when a person asked.
 pub const INSTRUMENT_PULLED: &str = "platform.reference.event.instrument-pulled";
@@ -107,7 +107,7 @@ pub const CALENDAR_PULLED: &str = "platform.reference.event.calendar-pulled";
 pub const CALENDAR_APPLIED: &str = "platform.reference.event.calendar-applied";
 
 /// W3.18 (contract v22). A calendar or a rule not held, by its subject.
-pub const CALENDAR_MISSING: &str = "platform.reference.event.calendar-missing";
+pub const CALENDAR_MISSING: &str = "platform.reference.event.missing-calendar-detected";
 
 /// How often the subjects held are named to the conductor to refresh
 /// (W3.16): daily, and once soon after a start, so a conductor that started
@@ -980,7 +980,7 @@ fn announce(bus: &Bus, record: &Instrument, caused_by: &Envelope, now_ns: i64) {
 }
 
 /// The conductor's catalogue, the launch records (W8.2).
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 
 /// Every launch in the catalogue, read a page at a time with
 /// `launches_only` (contract v28's amendment, ruling 696), `ask` putting

@@ -49,7 +49,7 @@ fn main() {
 
 /// W7.2, the wizard's first question. In the config domain, which is where
 /// everything the dashboard asks the conductor lives.
-const ENROLMENT_STATE: &str = "platform.config.query.enrolment";
+const ENROLMENT_STATE: &str = "platform.config.query.read-enrolment-state";
 const ENROL_WITH_CODE: &str = "platform.config.command.enrol-with-code";
 
 /// Where the chart mounts the settings key's Secret.

@@ -37,10 +37,10 @@ pub const LIST_INSTRUMENTS_TO_COMPLETE: &str =
     "platform.reference.query.list-instruments-to-complete";
 pub const READ_INSTRUMENT_HISTORY: &str = "platform.reference.query.read-instrument-history";
 /// W3.28 (contract v24): the usage report's setting, and the reports sent.
-pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-usage";
+pub const SET_REPORTS_USAGE: &str = "platform.config.command.set-reports-instrument-usage";
 /// W3.28 (contract v25): the identifier schemes declared as licensed.
 pub const SET_LICENSED_SCHEMES: &str = "platform.config.command.set-licensed-schemes";
-pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-usage-reports";
+pub const LIST_USAGE_REPORTS: &str = "platform.config.query.list-instrument-usage-reports";
 /// W3.26 (contract v24): the deployment admin making the migration's lines.
 pub const APPLY_INSTRUMENT_MIGRATION: &str =
     "platform.reference.command.apply-instrument-migration";

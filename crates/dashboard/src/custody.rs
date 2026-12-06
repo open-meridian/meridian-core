@@ -29,13 +29,13 @@ use meridian_domain::v1::{
 use prost::Message;
 
 /// W2.8, from every connector at once.
-pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts";
+pub const EXTERNAL_ACCOUNTS: &str = "platform.custody.*.event.external-accounts-reported";
 
 /// W2.1, from every connector at once.
-pub const SYNC_STATUS: &str = "platform.custody.*.event.sync-status";
+pub const SYNC_STATUS: &str = "platform.custody.*.event.sync-status-reported";
 
 /// W4.8: what a sidecar refused because nobody had linked the account.
-pub const UNLINKED_EXTERNAL_ACCOUNTS: &str = "platform.config.event.unlinked-external-accounts";
+pub const UNLINKED_EXTERNAL_ACCOUNTS: &str = "platform.config.event.unlinked-external-accounts-reported";
 
 /// Everything heard, keyed by the plugin instance that said it.
 #[derive(Debug, Clone, Default)]
@@ -529,7 +529,7 @@ mod tests {
         listen(&bus, Arc::clone(&custody));
 
         bus.publish(
-            "platform.custody.snaptrade-1.event.external-accounts",
+            "platform.custody.snaptrade-1.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             ExternalAccountsEvent {
                 accounts: vec![account("SNAP-1", "Brokerage", "MARGIN")],
@@ -540,7 +540,7 @@ mod tests {
         )
         .unwrap();
         bus.publish(
-            "platform.custody.snaptrade-1.event.sync-status",
+            "platform.custody.snaptrade-1.event.sync-status-reported",
             "meridian.v1.SyncStatusEvent",
             SyncStatusEvent {
                 external_account_id: "SNAP-1".into(),

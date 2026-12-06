@@ -79,10 +79,10 @@ mod tests {
 
     #[test]
     fn single_wildcard_takes_exactly_one_segment() {
-        let pattern = "platform.custody.*.event.sync-status";
+        let pattern = "platform.custody.*.event.sync-status-reported";
         assert!(matches(
             pattern,
-            "platform.custody.snaptrade-1.event.sync-status"
+            "platform.custody.snaptrade-1.event.sync-status-reported"
         ));
         // Zero segments: the instance is missing entirely.
         assert!(!matches(pattern, "platform.custody.event.sync-status"));
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn publishable_rejects_patterns_and_malformed_topics() {
         assert!(is_publishable("platform.street.command.record-holding"));
-        assert!(!is_publishable("platform.custody.*.event.sync-status"));
+        assert!(!is_publishable("platform.custody.*.event.sync-status-reported"));
         assert!(!is_publishable("platform.street.**"));
         assert!(!is_publishable(""));
         assert!(!is_publishable("platform..kernel"));

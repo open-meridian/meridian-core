@@ -38,12 +38,12 @@ fn contract() -> Contract {
          platform.lake.{dataset}.event.series-recorded\tevent\tlake\tsignal\n\
          platform.lake.query.list-series\tquery\tsignal\tlake\n\
          platform.lake.command.renew-wants\tcommand\tsidecar\tlake\n\
-         platform.street.event.custodial-position-updated\tevent\tstreet\toperations\n\
+         platform.street.event.custodial-position-changed\tevent\tstreet\toperations\n\
          platform.config.event.entitlements-changed\tevent\tconductor\tlake,sidecar\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.analytics.query.run-job\tquery\tsignal\tanalytics\n\
          platform.analytics.command.renew-jobs\tcommand\tsidecar\tanalytics\n\
-         platform.analytics.event.derived-series-updated\tevent\tanalytics\tsignal\n",
+         platform.analytics.event.derived-series-changed\tevent\tanalytics\tsignal\n",
         "name\tkind\nsignal\trole\noperations\trole\nlake\tcomponent\nstreet\tcomponent\n\
          sidecar\tcomponent\nconductor\tcomponent\nanalytics\tcomponent\n",
     )
@@ -672,7 +672,7 @@ async fn register_standing(sidecar: &Sidecar) -> String {
 
 fn publish_figures(bus: &Bus, job: &str, holder: &str, sequence: i64) {
     bus.publish(
-        "platform.analytics.event.derived-series-updated",
+        "platform.analytics.event.derived-series-changed",
         "meridian.v1.DerivedSeriesUpdatedEvent",
         meridian_domain::v1::DerivedSeriesUpdatedEvent {
             job_id: job.into(),

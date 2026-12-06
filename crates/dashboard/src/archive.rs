@@ -46,7 +46,7 @@ use crate::custody::utc;
 use crate::html::escape;
 use crate::web::App;
 
-pub const READ_MOVES: &str = "platform.config.query.moves";
+pub const READ_MOVES: &str = "platform.config.query.list-moves";
 pub const ALLOW_ARCHIVE: &str = "platform.config.command.allow-archive";
 pub const WITHDRAW_ARCHIVE: &str = "platform.config.command.withdraw-archive";
 

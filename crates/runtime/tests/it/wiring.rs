@@ -59,7 +59,7 @@ fn runtime() -> (Arc<Bus>, Sidecar) {
     );
     // The conductor's part, stood in for: this plugin's external account
     // `ext-1` is linked to ACC-1, which somebody may write through it.
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration {
@@ -581,7 +581,7 @@ fn the_contract_admits_each_role_to_exactly_its_own_work() {
     let custody = contract.grants_for(&roles(&["custody"])).unwrap();
     assert!(custody.may_publish(meridian_street::service::RECORD_STATEMENT));
     assert!(custody.may_publish(meridian_street::service::RECORD_HOLDING));
-    assert!(custody.may_publish("platform.custody.custody-snaptrade-1.event.sync-status"));
+    assert!(custody.may_publish("platform.custody.custody-snaptrade-1.event.sync-status-reported"));
     // A connector states what it holds; it does not announce that a position
     // moved. That is the street store's to say.
     assert!(!custody.may_publish(meridian_street::service::CUSTODIAL_POSITION_UPDATED));
@@ -979,7 +979,7 @@ async fn a_plugin_asks_for_a_date_and_is_answered_from_the_calendars_pulled() {
         Arc::new(meridian_clock::SystemClock),
     ));
     let mut applied = bus.subscribe_every("platform.reference.event.calendar-applied");
-    let mut missing = bus.subscribe_every("platform.reference.event.calendar-missing");
+    let mut missing = bus.subscribe_every("platform.reference.event.missing-calendar-detected");
     tokio::spawn(
         meridian_instrument::InstrumentService::new(
             Arc::clone(&bus),
@@ -988,7 +988,7 @@ async fn a_plugin_asks_for_a_date_and_is_answered_from_the_calendars_pulled() {
         )
         .start(),
     );
-    bus.serve("platform.config.query.plugin-configuration", |_| {
+    bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration::default().encode_to_vec(),
@@ -1154,7 +1154,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
             .encode_to_vec(),
         ))
     });
-    core.serve("platform.config.query.plugin-configuration", |_| {
+    core.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration {
@@ -1196,7 +1196,7 @@ async fn a_quote_recorded_reaches_a_subscribed_plugin_within_the_budget() {
 
     let reader_bus = Arc::new(Bus::single("signal-1", backend.clone(), clock.clone()));
     // The conductor's answer, heard on the plugin's own bus at registering.
-    reader_bus.serve("platform.config.query.plugin-configuration", |_| {
+    reader_bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
             PluginConfiguration {

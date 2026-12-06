@@ -2460,7 +2460,7 @@ async fn a_table_cell_names_an_account_the_plugin_reported_or_links_and_an_instr
     );
     custody
         .publish(
-            "platform.custody.oms-1.event.external-accounts",
+            "platform.custody.oms-1.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             meridian_domain::v1::ExternalAccountsEvent {
                 accounts: vec![meridian_domain::v1::ExternalAccount {
@@ -2493,7 +2493,7 @@ async fn a_table_cell_names_an_account_the_plugin_reported_or_links_and_an_instr
     );
     elsewhere
         .publish(
-            "platform.custody.oms-2.event.external-accounts",
+            "platform.custody.oms-2.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             meridian_domain::v1::ExternalAccountsEvent {
                 accounts: vec![meridian_domain::v1::ExternalAccount {

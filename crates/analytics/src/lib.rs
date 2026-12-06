@@ -31,7 +31,7 @@ mod tests;
 pub mod topics {
     pub const RUN_JOB: &str = "platform.analytics.query.run-job";
     pub const LIST_MEASURE_DEFINITIONS: &str = "platform.analytics.query.list-measure-definitions";
-    pub const PRICE_BATCH: &str = "platform.analytics.event.price-batch";
+    pub const PRICE_BATCH: &str = "platform.analytics.event.price-batch-requested";
     pub const LIST_PRICE_BATCHES: &str = "platform.analytics.query.list-price-batches";
     pub const ANSWER_PRICE_BATCH: &str = "platform.analytics.command.answer-price-batch";
     pub const JOB_FINISHED: &str = "platform.analytics.event.job-finished";
@@ -41,7 +41,7 @@ pub mod topics {
     /// Contract v30 (W12.4): a sidecar's renewal of its plugin's standing
     /// jobs, and a standing job's recomputed figures.
     pub const RENEW_JOBS: &str = "platform.analytics.command.renew-jobs";
-    pub const DERIVED_SERIES_UPDATED: &str = "platform.analytics.event.derived-series-updated";
+    pub const DERIVED_SERIES_UPDATED: &str = "platform.analytics.event.derived-series-changed";
 
     pub const LIST_POSITIONS: &str = "platform.book.query.list-positions";
     pub const LIST_ACCOUNT_ATTRIBUTES: &str = "platform.book.query.list-account-attributes";
@@ -55,7 +55,7 @@ pub mod topics {
     /// Contract v27 (W11.17; ruling 510): an `execution_cost` job's orders,
     /// their placements and executions, and an order's history.
     pub const LIST_ORDERS: &str = "platform.book.query.list-orders";
-    pub const ORDER_HISTORY: &str = "platform.book.query.order-history";
+    pub const ORDER_HISTORY: &str = "platform.book.query.read-order-history";
     /// Contract v27 (W10.11): the execution costs a job records.
     pub const RECORD_EXECUTION_COSTS: &str = "platform.lake.command.record-execution-costs";
     /// Contract v28 (W12.1, W12.2, W12.8): a job's chains, their series,

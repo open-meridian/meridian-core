@@ -1983,7 +1983,7 @@ mod tests {
         let bus = bus();
         let err = bus
             .publish(
-                "platform.custody.*.event.sync-status",
+                "platform.custody.*.event.sync-status-reported",
                 "t",
                 vec![],
                 None,

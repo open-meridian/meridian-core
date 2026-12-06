@@ -68,15 +68,15 @@ pub const REPORT_VALUE_DATE_ROLL: &str = "platform.book.command.report-value-dat
 pub const REPORT_PLACEMENT_QUOTE: &str = "platform.book.command.report-placement-quote";
 pub const PICK_PLACEMENT_QUOTE: &str = "platform.book.command.pick-placement-quote";
 
-pub const ORDER_UPDATED: &str = "platform.book.event.order-updated";
-pub const PLACEMENT_UPDATED: &str = "platform.book.event.placement-updated";
+pub const ORDER_UPDATED: &str = "platform.book.event.order-changed";
+pub const PLACEMENT_UPDATED: &str = "platform.book.event.placement-changed";
 pub const EXECUTION_RECORDED: &str = "platform.book.event.execution-recorded";
 pub const UNPLACED_FACT_RECORDED: &str = "platform.book.event.unplaced-fact-recorded";
 pub const TRADING_INSTRUCTION_CHANGED: &str = "platform.book.event.trading-instruction-changed";
-pub const LOCATE_UPDATED: &str = "platform.book.event.locate-updated";
+pub const LOCATE_UPDATED: &str = "platform.book.event.locate-changed";
 
 pub const LIST_ORDERS: &str = "platform.book.query.list-orders";
-pub const ORDER_HISTORY: &str = "platform.book.query.order-history";
+pub const ORDER_HISTORY: &str = "platform.book.query.read-order-history";
 pub const LIST_TRADING_INSTRUCTIONS: &str = "platform.book.query.list-trading-instructions";
 pub const LIST_LOCATES: &str = "platform.book.query.list-locates";
 

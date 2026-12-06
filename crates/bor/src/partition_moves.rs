@@ -42,7 +42,7 @@ use crate::postgres::{PostgresStore, Switched};
 use crate::store::{Result, Store, StoreError};
 
 /// The act's topic (W6.39; approved 2026-11-09).
-pub const MOVE_PARTITION: &str = "platform.book.command.move-partition";
+pub const MOVE_PARTITION: &str = "platform.book.command.move-book-partition";
 
 pub use meridian_changes::moves::{
     Asked, Settings, DIGEST_FILE_VAR, LAG_FILE_VAR, SWITCH_SECONDS, SWITCH_SECONDS_VAR,

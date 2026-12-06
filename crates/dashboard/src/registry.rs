@@ -40,7 +40,7 @@ use crate::html::escape;
 use crate::session::Session;
 use crate::web::App;
 
-pub const REGISTRY_PLUGINS: &str = "platform.config.query.registry-plugins";
+pub const REGISTRY_PLUGINS: &str = "platform.config.query.list-registry-plugins";
 pub const INSTALL_PLUGIN: &str = "platform.config.command.install-plugin";
 pub const UPDATE_PLUGIN: &str = "platform.config.command.update-plugin";
 pub const ACKNOWLEDGE_PULL: &str = "platform.config.command.acknowledge-pull";

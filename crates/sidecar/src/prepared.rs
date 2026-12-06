@@ -10,7 +10,7 @@
 //! other, with the person stamped on the envelope; the dashboard decides
 //! whether the person may see the change (shown to them and theirs to make
 //! now) and keeps their values under them. Both rows are the sidecar's own
-//! (`platform.config.query.prepared-call`,
+//! (`platform.config.query.read-prepared-call`,
 //! `platform.config.command.set-own-settings`): no role is granted them.
 //!
 //! **What is checked here first.** A prepared change's ID is `PC-` and a
@@ -33,7 +33,7 @@ use crate::typed::{level_named, refused_naming};
 
 /// ReadPreparedCall on the bus (W4.14): the sidecar asks, the dashboard
 /// answers.
-pub const PREPARED_CALL: &str = "platform.config.query.prepared-call";
+pub const PREPARED_CALL: &str = "platform.config.query.read-prepared-call";
 /// PluginSetsOwnSettings on the bus (W6.31).
 pub const SET_OWN_SETTINGS: &str = "platform.config.command.set-own-settings";
 

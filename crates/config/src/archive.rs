@@ -38,7 +38,7 @@ use crate::store::{in_the_archive, note_refused, Author, Snapshot, Store};
 
 pub const SET_HOLD: &str = "platform.config.command.set-hold";
 pub const RECORD_MOVE: &str = "platform.config.command.record-move";
-pub const READ_MOVES: &str = "platform.config.query.moves";
+pub const READ_MOVES: &str = "platform.config.query.list-moves";
 pub const ALLOW_ARCHIVE: &str = "platform.config.command.allow-archive";
 pub const WITHDRAW_ARCHIVE: &str = "platform.config.command.withdraw-archive";
 

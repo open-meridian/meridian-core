@@ -56,7 +56,7 @@ pub const SET_LOCAL_RECORD_ORDERS: &str = "platform.book.command.set-local-recor
 pub const SET_AGENT_ORDERS_DEMO_ONLY: &str = "platform.book.command.set-agent-orders-demo-only";
 pub const READ_AGENT_ORDERS_DEMO_ONLY: &str = "platform.book.query.read-agent-orders-demo-only";
 
-pub const BOOKING_UPDATED: &str = "platform.book.event.booking-updated";
+pub const BOOKING_UPDATED: &str = "platform.book.event.booking-changed";
 pub const ALERT_CHANGED: &str = "platform.book.event.alert-changed";
 
 pub const LIST_BOOKINGS: &str = "platform.book.query.list-bookings";

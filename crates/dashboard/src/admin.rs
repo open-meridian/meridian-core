@@ -2454,7 +2454,7 @@ async fn withdraw(
         let reply: Result<RevokePermissionReply, String> = command(
             &app,
             &session,
-            "platform.config.command.withdraw-permission",
+            "platform.config.command.revoke-permission",
             "meridian.v1.RevokePermissionRequest",
             request,
         )

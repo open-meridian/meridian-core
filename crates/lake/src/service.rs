@@ -311,11 +311,11 @@ pub const TAKE_SHARD: &str = "platform.lake.command.take-shard";
 pub const WANT_WITHDRAWN: &str = "platform.lake.event.want-withdrawn";
 pub const ENTITLEMENTS_CHANGED: &str = "platform.config.event.entitlements-changed";
 pub const INSTRUMENT_REPLACED: &str = "platform.reference.event.instrument-replaced";
-pub const INSTRUMENT_MISSING: &str = "platform.reference.event.instrument-missing";
-pub const VENUE_MISSING: &str = "platform.reference.event.venue-missing";
+pub const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
+pub const VENUE_MISSING: &str = "platform.reference.event.missing-venue-detected";
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
-pub const PLUGIN_CATALOGUE: &str = "platform.config.query.plugin-catalogue";
+pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 
 /// Every launch in the catalogue, read a page at a time with
 /// `launches_only` (contract v28's amendment, ruling 696), `ask` putting

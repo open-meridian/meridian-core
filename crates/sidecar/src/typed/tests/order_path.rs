@@ -76,7 +76,7 @@ async fn plugin(instance: &str, roles: &[&str], map: Option<VenueAccountMap>) ->
         });
     }
     let keeping = Arc::clone(&heard);
-    bus.serve("platform.config.query.venue-catalogue", move |envelope| {
+    bus.serve("platform.config.query.read-venue-catalogue", move |envelope| {
         let asked = meridian_domain::v1::ReadVenueCatalogueRequest::decode(&envelope.payload[..])
             .unwrap_or_default();
         keeping
@@ -539,7 +539,7 @@ async fn a_code_its_map_holds_for_another_account_is_refused_before_the_conducto
 fn a_placement_reaches_a_connectivity_plugin_only_at_the_instance_it_names() {
     // matrix/directed.tsv (contract v22): directed to the connectivity role
     // alone; every other role hearing the row hears it by its scope.
-    const PLACEMENT: &str = "platform.book.event.placement-updated";
+    const PLACEMENT: &str = "platform.book.event.placement-changed";
     let directed = vec![("connectivity", "fix-1".to_string())];
     let here = |roles: &[&str], instance: &str| {
         let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();

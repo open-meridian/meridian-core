@@ -372,7 +372,7 @@ pub fn json(notice: &Notice) -> Value {
         "kind": notice.kind,
         "plugin_instance_id": notice.plugin_instance_id,
         "about": notice.about,
-        "changed_ns": notice.changed_ns,
+        "changed_at_ns": notice.changed_ns,
     })
 }
 

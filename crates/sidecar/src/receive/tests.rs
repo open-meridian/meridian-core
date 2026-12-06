@@ -20,16 +20,16 @@ use super::{Loss, Waiting, QUEUE};
 use crate::grants::Contract;
 use crate::service::{Identity, Sidecar};
 
-const POSITIONS: &str = "platform.street.event.custodial-position-updated";
+const POSITIONS: &str = "platform.street.event.custodial-position-changed";
 const STATEMENTS: &str = "platform.street.event.statement-recorded";
 
 fn contract() -> Contract {
     Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.street.event.custodial-position-updated\tevent\tstreet\tdashboard,operations\n\
+         platform.street.event.custodial-position-changed\tevent\tstreet\tdashboard,operations\n\
          platform.street.event.statement-recorded\tevent\tstreet\tdashboard,operations\n\
          platform.reference.event.instrument-applied\tevent\tinstrument\tdashboard\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\noperations\trole\ncustody\trole\nstreet\tcomponent\nsidecar\tcomponent\n\
          conductor\tcomponent\ndashboard\tcomponent\ninstrument\tcomponent\n",
     )
@@ -322,7 +322,7 @@ async fn a_reader_hears_its_entitled_datasets_rows_about_its_subjects_stripped()
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.lake.{dataset}.event.prices-recorded\tevent\tlake\treporting\n\
          platform.config.event.entitlements-changed\tevent\tconductor\tlake,sidecar\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\nreporting\trole\nlake\tcomponent\nsidecar\tcomponent\nconductor\tcomponent\n",
     )
     .unwrap();
@@ -463,7 +463,7 @@ async fn shard(bus: &Arc<Bus>, mine: u32) -> (Sidecar, Arc<crate::shards::Shards
          platform.lake.event.observations-wanted\tevent\tlake\tdata\n\
          platform.lake.event.want-withdrawn\tevent\tlake\tdata\n\
          platform.config.event.entitlements-changed\tevent\tconductor\tlake,sidecar\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n",
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n",
         "name\tkind\ndata\trole\nlake\tcomponent\nsidecar\tcomponent\nconductor\tcomponent\n",
     )
     .unwrap();

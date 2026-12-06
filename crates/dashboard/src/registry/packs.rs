@@ -44,7 +44,7 @@ use crate::html::escape;
 use crate::session::Session;
 use crate::web::App;
 
-pub const REGISTRY_PACKS: &str = "platform.config.query.registry-packs";
+pub const REGISTRY_PACKS: &str = "platform.config.query.list-registry-packs";
 pub const INSTALL_PACK: &str = "platform.config.command.install-pack";
 pub const READ_PACK: &str = "platform.config.query.read-pack";
 pub const UPDATE_PACK: &str = "platform.config.command.update-pack";
