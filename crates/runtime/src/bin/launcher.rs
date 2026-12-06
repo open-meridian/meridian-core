@@ -20,7 +20,7 @@ use meridian_domain::v1::{
 };
 use meridian_first_run::cluster::ApiServer;
 use meridian_runtime::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
-use meridian_runtime::launcher::turns::{make_if_waited_for, remove_in_turn, Removed};
+use meridian_runtime::launcher::turns::{create_in_turn, remove_in_turn, Removed};
 use meridian_runtime::launcher::{
     archive_account, checked, identity_of, left_of, make_shards_account, manifest,
     one_pod_as_shard, remove_shards_account_once_ended, runs_shared, several, shards_objects,
@@ -106,6 +106,14 @@ impl Workloads for Kube<'_> {
     }
 }
 
+/// A create, made ready for its Deployment in its turn.
+struct Prepared {
+    request: CreatePluginRequest,
+    made: serde_json::Value,
+    storage_copied_from: Option<String>,
+    ran_shared: bool,
+}
+
 struct Launcher {
     api: ApiServer,
     /// The chart's shapes: the plugin's, the live one on a development
@@ -139,8 +147,21 @@ impl Launcher {
 
     fn create(&self, request: CreatePluginRequest) -> Result<CreatePluginReply, String> {
         checked(&request, &self.registry)?;
-        // On a handler's blocking thread, as every ask of the cluster here.
-        let _launching = self.launching.blocking_lock();
+        let instance = request.instance_id.clone();
+        // In its turn: its Deployment last, and only while its caller still
+        // waits, else the remove the conductor asks once its wait has passed
+        // could find nothing, and this land after it (`turns`).
+        create_in_turn(
+            &self.launching,
+            &instance,
+            || self.prepare(request),
+            |prepared| self.make(prepared),
+        )
+    }
+
+    /// All a create makes before its Deployment, and the Deployment's
+    /// manifest.
+    fn prepare(&self, request: CreatePluginRequest) -> Result<Prepared, String> {
         // Any workload for the instance, the chart's own included: two would
         // share a name, a hostname and a credential.
         if let Some(there) = self.existing(&request.instance_id, "")?.first() {
@@ -223,14 +244,25 @@ impl Launcher {
                 "its own storage copied into its shared storage's shard-0/ before its pods start"
             );
         }
-        // Last, and only while its caller still waits: else the remove the
-        // conductor asks once its wait has passed could find nothing, and
-        // this land after it (`turns`).
-        let workload = make_if_waited_for(&request.instance_id, || {
-            tokio::runtime::Handle::current()
-                .block_on(self.api.create_deployment(&made))
-                .map_err(|failed| failed.0)
-        })?;
+        Ok(Prepared {
+            request,
+            made,
+            storage_copied_from,
+            ran_shared,
+        })
+    }
+
+    /// A create's Deployment, made.
+    fn make(&self, prepared: Prepared) -> Result<CreatePluginReply, String> {
+        let Prepared {
+            request,
+            made,
+            storage_copied_from,
+            ran_shared,
+        } = prepared;
+        let workload = tokio::runtime::Handle::current()
+            .block_on(self.api.create_deployment(&made))
+            .map_err(|failed| failed.0)?;
         tracing::info!(
             instance = request.instance_id,
             workload,

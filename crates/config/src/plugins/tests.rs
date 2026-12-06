@@ -353,7 +353,6 @@ async fn an_instance_runs_once_and_is_free_again_when_stopped() {
     launch(&bus, launching("snaptrade-2", &["custody"]))
         .await
         .unwrap();
-
     let stopped: PluginLaunch = ask(
         &bus,
         STOP_PLUGIN,
@@ -367,7 +366,8 @@ async fn an_instance_runs_once_and_is_free_again_when_stopped() {
     .unwrap();
     assert_eq!(stopped.state, PluginLaunchState::Stopped as i32);
     assert_eq!(stopped.stopped_by, ADA);
-    assert_eq!(launcher.removed.lock().unwrap()[2..], ["snaptrade-1"]);
+    let removed = launcher.removed.lock().unwrap().join(" ");
+    assert_eq!(removed, "snaptrade-1 snaptrade-2 snaptrade-1");
     let again: Result<PluginLaunch, _> = ask(
         &bus,
         STOP_PLUGIN,

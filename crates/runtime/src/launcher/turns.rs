@@ -36,6 +36,22 @@ pub fn make_if_waited_for<T>(
     make()
 }
 
+/// A create, in its turn (`Launcher::create` in `bin/launcher.rs`):
+/// `launching` held while it is `prepare`d -- its look for a workload, its
+/// account and Leases, its storage claim and copy -- and its Deployment
+/// `make`, made last ([`make_if_waited_for`]). On a handler's blocking
+/// thread, as every ask of the cluster there.
+pub fn create_in_turn<P, T>(
+    launching: &tokio::sync::Mutex<()>,
+    instance: &str,
+    prepare: impl FnOnce() -> Result<P, String>,
+    make: impl FnOnce(P) -> Result<T, String>,
+) -> Result<T, String> {
+    let _launching = launching.blocking_lock();
+    let prepared = prepare()?;
+    make_if_waited_for(instance, || make(prepared))
+}
+
 /// What a remove found in its turn.
 pub struct Removed {
     /// The instance's own account, where it runs as several pods and the

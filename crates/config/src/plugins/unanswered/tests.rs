@@ -7,9 +7,11 @@
 //! one, the chart's own included, and removes only what carries its
 //! `meridian.dev/launched` label. An answer is lost as on the broker: the
 //! stand-in goes on past the conductor's wait ([`LAUNCHER`], short in
-//! tests), so the conductor's ask times out while the work is done.
+//! tests), so the conductor's ask times out while the work is done. A
+//! remove can be held, its work done, while a stop or a launch comes
+//! between it and its answer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,12 +20,15 @@ use meridian_domain::v1::{
     AllowArchiveRequest, CreatePluginReply, CreatePluginRequest, LaunchPluginRequest,
     PluginArchive, PluginCatalogue, PluginLaunch, PluginLaunchState, PluginMetadata, PluginVersion,
     ReadPluginCatalogueRequest, RecordPluginUploadRequest, RemovePluginReply, RemovePluginRequest,
-    StopPluginRequest,
+    StopPluginRequest, UpdatePluginRequest,
 };
 use prost::Message;
 
 use crate::archive::ALLOW_ARCHIVE;
+use crate::plugins::registry::tests as registry;
+use crate::plugins::registry::UPDATE_PLUGIN;
 use crate::plugins::*;
+use crate::registries::tests::LISTING;
 use crate::service::Clock;
 use crate::MemoryStore;
 
@@ -35,10 +40,12 @@ const PAST_THE_WAIT: Duration = Duration::from_secs(LAUNCHER.as_secs() + 1);
 /// What a test waits for one ask of the conductor, its launcher asks within.
 const ASKED_WITHIN: Duration = Duration::from_secs(30);
 
-struct At(i64);
-impl Clock for At {
+/// A nanosecond on at each reading, as a deployment's clock moves: each
+/// launch its own `launched_at_ns`.
+struct Ticking(AtomicI64);
+impl Clock for Ticking {
     fn now_ns(&self) -> i64 {
-        self.0
+        self.0.fetch_add(1, Ordering::SeqCst)
     }
 }
 
@@ -63,6 +70,13 @@ struct Cluster {
     /// removes nothing, until a test reaches it again.
     unreachable_after_create: AtomicBool,
     unreachable: AtomicBool,
+    /// The next remove is held once its work is done, its answer kept until
+    /// a test releases it.
+    hold_remove: AtomicBool,
+    /// From the next lost create on, the next remove is held.
+    hold_remove_after_create: AtomicBool,
+    remove_held: AtomicBool,
+    remove_released: AtomicBool,
 }
 
 impl Cluster {
@@ -93,13 +107,19 @@ fn harness(archive: ArchiveGrant) -> (Arc<Bus>, Arc<Cluster>) {
     crate::plugins::serve_plugins_on(
         Arc::clone(&bus),
         Arc::new(MemoryStore::new()),
-        Arc::new(At(1_790_380_800_000_000_000)),
+        Arc::new(Ticking(AtomicI64::new(1_790_380_800_000_000_000))),
         "localhost:5000".into(),
         archive,
         None,
         None,
         crate::plugins::Several::leased(None),
     );
+    let cluster = stand_in(&bus);
+    (bus, cluster)
+}
+
+/// The stand-in launcher, serving its create and remove on `bus`.
+fn stand_in(bus: &Bus) -> Arc<Cluster> {
     let cluster = Arc::new(Cluster::default());
     let creating = Arc::clone(&cluster);
     bus.serve(CREATE_PLUGIN, move |envelope| {
@@ -122,6 +142,12 @@ fn harness(archive: ArchiveGrant) -> (Arc<Bus>, Arc<Cluster>) {
             if creating.unreachable_after_create.load(Ordering::SeqCst) {
                 creating.unreachable.store(true, Ordering::SeqCst);
             }
+            if creating
+                .hold_remove_after_create
+                .swap(false, Ordering::SeqCst)
+            {
+                creating.hold_remove.store(true, Ordering::SeqCst);
+            }
             std::thread::sleep(PAST_THE_WAIT);
         }
         Ok((
@@ -141,18 +167,36 @@ fn harness(archive: ArchiveGrant) -> (Arc<Bus>, Arc<Cluster>) {
             return Err("the launcher was not reached".into());
         }
         // Only what carries its label.
-        let mut held = removing.workloads.lock().unwrap();
-        let before = held.len();
-        held.retain(|w| !w.launched || w.instance != request.instance_id);
+        let removed = {
+            let mut held = removing.workloads.lock().unwrap();
+            let before = held.len();
+            held.retain(|w| !w.launched || w.instance != request.instance_id);
+            held.len() < before
+        };
+        if removing.hold_remove.swap(false, Ordering::SeqCst) {
+            removing.remove_held.store(true, Ordering::SeqCst);
+            while !removing.remove_released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         Ok((
             "meridian.v1.RemovePluginReply".into(),
-            RemovePluginReply {
-                removed: held.len() < before,
-            }
-            .encode_to_vec(),
+            RemovePluginReply { removed }.encode_to_vec(),
         ))
     });
-    (bus, cluster)
+    cluster
+}
+
+/// Once `flag` is set, within a test's wait for one ask.
+async fn until(flag: &AtomicBool) {
+    let by = tokio::time::Instant::now() + ASKED_WITHIN;
+    while !flag.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < by,
+            "not reached in {ASKED_WITHIN:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn ask<Q: Message, A: Message + Default>(
@@ -325,8 +369,19 @@ async fn a_restart_whose_answer_is_lost_after_its_workload_is_made_is_launched_a
     upload(&bus).await;
     launch(&bus, "first").await.unwrap();
     cluster.lose_create.store(true, Ordering::SeqCst);
-    let lost = ask::<_, PluginArchive>(
-        &bus,
+    let lost = allow_archive(&bus).await.unwrap_err();
+    assert!(lost.contains("timed out"), "{lost}");
+    held_to_its_launch(&bus, &cluster, "the lost restart").await;
+
+    launch(&bus, "again").await.unwrap();
+    assert_eq!(cluster.of(INSTANCE).len(), 1);
+    held_to_its_launch(&bus, &cluster, "the repeated launch").await;
+}
+
+/// A restart, allowing an archive: the instance removed and created again.
+async fn allow_archive(bus: &Bus) -> Result<PluginArchive, String> {
+    ask(
+        bus,
         ALLOW_ARCHIVE,
         "meridian.v1.AllowArchiveRequest",
         AllowArchiveRequest {
@@ -336,13 +391,150 @@ async fn a_restart_whose_answer_is_lost_after_its_workload_is_made_is_launched_a
         },
     )
     .await
+}
+
+/// Condition (i), on restart: the create's answer is lost, and the remove
+/// that follows is not answered either. The launch stays live, with the
+/// failure said, so `stop` can be asked again once the launcher is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_whose_answer_and_remove_are_both_lost_stays_live_to_be_stopped() {
+    let (bus, cluster) = harness(ArchiveGrant {
+        kind: ArchiveKind::Path,
+        locks: false,
+    });
+    upload(&bus).await;
+    launch(&bus, "first").await.unwrap();
+    cluster
+        .unreachable_after_create
+        .store(true, Ordering::SeqCst);
+    cluster.lose_create.store(true, Ordering::SeqCst);
+    let lost = allow_archive(&bus).await.unwrap_err();
+    assert!(lost.contains("stays live"), "{lost}");
+    assert_eq!(live(&bus).await.len(), 1, "the launch stays live");
+    held_to_its_launch(&bus, &cluster, "both answers lost on restart").await;
+
+    cluster.unreachable.store(false, Ordering::SeqCst);
+    stop(&bus).await.unwrap();
+    assert!(cluster.of(INSTANCE).is_empty());
+    held_to_its_launch(&bus, &cluster, "the stop").await;
+}
+
+/// The move to another version (`registry.rs`): its create's answer is lost
+/// after its workload is made. Nothing runs without a live launch, and a
+/// repeated launch of the new version succeeds, with one workload after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_answer_is_lost_after_its_workload_is_made_is_launched_again() {
+    let h = registry::harness();
+    let cluster = stand_in(&h.bus);
+    upload(&h.bus).await;
+    launch(&h.bus, "first").await.unwrap();
+    registry::pull(&h).await;
+    cluster.lose_create.store(true, Ordering::SeqCst);
+    let lost = ask::<_, PluginLaunch>(
+        &h.bus,
+        UPDATE_PLUGIN,
+        "meridian.v1.UpdatePluginRequest",
+        UpdatePluginRequest {
+            instance_id: INSTANCE.into(),
+            listing: LISTING.into(),
+            version: "1.4.0".into(),
+            approved_roles: vec!["custody".into()],
+            note: "Onto the listing.".into(),
+            approved_egress_hosts: Vec::new(),
+        },
+    )
+    .await
     .unwrap_err();
     assert!(lost.contains("timed out"), "{lost}");
-    held_to_its_launch(&bus, &cluster, "the lost restart").await;
+    held_to_its_launch(&h.bus, &cluster, "the lost move").await;
 
-    launch(&bus, "again").await.unwrap();
+    registry::launch(&h, LISTING, "1.4.0", &["custody"])
+        .await
+        .unwrap();
     assert_eq!(cluster.of(INSTANCE).len(), 1);
-    held_to_its_launch(&bus, &cluster, "the repeated launch").await;
+    held_to_its_launch(&h.bus, &cluster, "the repeated launch").await;
+}
+
+/// Amendment 5: a launch whose instance the launcher does not clear is
+/// recorded failed, and no create is asked; the instance is free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_whose_instance_is_not_cleared_is_failed_and_asks_no_create() {
+    let (bus, cluster) = harness(ArchiveGrant::default());
+    upload(&bus).await;
+    cluster.unreachable.store(true, Ordering::SeqCst);
+    let refused = launch(&bus, "first").await.unwrap_err();
+    assert!(refused.contains("did not clear"), "{refused}");
+    assert!(
+        cluster.creates.lock().unwrap().is_empty(),
+        "no create asked"
+    );
+    let launches = catalogue(&bus).await.launches;
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    assert_eq!(launches[0].state, PluginLaunchState::Failed as i32);
+
+    cluster.unreachable.store(false, Ordering::SeqCst);
+    launch(&bus, "again").await.unwrap();
+    held_to_its_launch(&bus, &cluster, "the launch after").await;
+}
+
+/// A stop asked while a launch clears its instance (review finding 1): the
+/// stop finds nothing to remove and records the launch stopped, and the
+/// launch's create, asked after, makes its workload. Nothing may run with no
+/// live launch of it, so the launch removes what it made and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_stopped_while_it_clears_its_instance_leaves_nothing_running() {
+    let (bus, cluster) = harness(ArchiveGrant::default());
+    upload(&bus).await;
+    cluster.hold_remove.store(true, Ordering::SeqCst);
+    let launching = {
+        let bus = Arc::clone(&bus);
+        tokio::spawn(async move { launch(&bus, "first").await })
+    };
+    until(&cluster.remove_held).await;
+    let stopped = stop(&bus).await.unwrap();
+    assert_eq!(stopped.state, PluginLaunchState::Stopped as i32);
+    cluster.remove_released.store(true, Ordering::SeqCst);
+
+    let launched = launching.await.unwrap();
+    held_to_its_launch(&bus, &cluster, "a launch stopped while it cleared").await;
+    let refused = launched.unwrap_err();
+    assert!(refused.contains("no longer live"), "{refused}");
+    assert!(cluster.of(INSTANCE).is_empty());
+}
+
+/// The remove after a lost create, answered late (review finding 2):
+/// meanwhile the launch was stopped and launched again. The late answer
+/// ends only the launch that asked it, already stopped, never the newer
+/// one, which runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_remove_after_a_lost_create_ends_only_its_own_launch() {
+    let (bus, cluster) = harness(ArchiveGrant::default());
+    upload(&bus).await;
+    cluster
+        .hold_remove_after_create
+        .store(true, Ordering::SeqCst);
+    cluster.lose_create.store(true, Ordering::SeqCst);
+    let first = {
+        let bus = Arc::clone(&bus);
+        tokio::spawn(async move { launch(&bus, "first").await })
+    };
+    // Its create's answer lost, the remove after it has removed, and holds
+    // its answer.
+    until(&cluster.remove_held).await;
+    stop(&bus).await.unwrap();
+    let again = launch(&bus, "again").await.unwrap();
+    cluster.remove_released.store(true, Ordering::SeqCst);
+    let lost = first.await.unwrap().unwrap_err();
+    assert!(lost.contains("timed out"), "{lost}");
+
+    let live = live(&bus).await;
+    assert_eq!(
+        live.iter().map(|l| l.launched_at_ns).collect::<Vec<_>>(),
+        [again.launched_at_ns],
+        "the newer launch stays live: {live:?}"
+    );
+    assert_eq!(cluster.of(INSTANCE).len(), 1);
+    held_to_its_launch(&bus, &cluster, "the late remove").await;
 }
 
 /// Condition (iii): a launched workload left by 31 -- labelled, with no live
@@ -405,7 +597,10 @@ async fn a_workload_the_chart_runs_is_never_removed_by_a_launch() {
 /// (decisions-log 2026-12-06, "The late-create race: CONSENSUS as amended"),
 /// covered by (ii) and (iii): a create that reached the launcher late, its
 /// deadline counted from its receipt; an ask that failed early with no
-/// answer; and a launcher lease that moved while a create ran.
+/// answer; and a launcher lease that moved while a create ran. And where a
+/// newer launch's create came ahead of the remove that follows a lost
+/// create, that remove takes the newer workload, and the newer launch is
+/// left live with no workload, which (ii) reports.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "the residue of v32 condition (i): left to v32's detection, (ii) and (iii)"]
 async fn a_create_made_late_lands_after_the_remove_that_follows_its_lost_answer() {
