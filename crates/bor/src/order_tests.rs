@@ -3822,7 +3822,8 @@ async fn a_package_is_two_to_sixteen_legs_in_lowest_terms_each_opening_or_closin
 #[tokio::test(flavor = "multi_thread")]
 async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package() {
     // Contract v28 (559; FIX 231): one option bought at 2.50 is 250.00 of
-    // cost and cash; a leg's fill names its package execution.
+    // cost and cash; a leg's fill names its package's fill (contract 31:
+    // by package_venue_execution_id, row 43).
     let w = wired();
     let order = propose(
         &w,
@@ -3849,7 +3850,7 @@ async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package(
     let refused = execute(&w, &leg).await.unwrap_err();
     assert_eq!(
         status_of(&refused).map(|(_, f)| f).unwrap_or_default(),
-        vec!["package_execution_id"]
+        vec!["package_venue_execution_id"]
     );
     execute(&w, &filled).await.unwrap();
     let positions = w
@@ -3880,9 +3881,10 @@ async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fills_execution_id_source_and_its_packages_venue_execution_id_are_recorded_with_it() {
-    // Contract 31 (rows 42 and 43; M8 §9 item 4): the source of the
+    // Contract 31 (rows 42 and 43; M8 §9 items 4 and 8): the source of the
     // execution ID and the venue's ID for the package's fill are kept on the
-    // execution recorded, beside the package execution it names.
+    // execution recorded, as reported; the package execution is the book's
+    // to set, and the book holds none here.
     let w = wired();
     let order = propose(
         &w,
@@ -3909,7 +3911,6 @@ async fn a_fills_execution_id_source_and_its_packages_venue_execution_id_are_rec
     );
     leg.price = usd("2.50");
     leg.multi_leg_reporting_type = MultiLegReportingType::Leg as i32;
-    leg.package_execution_id = "EXE-PACKAGE-1".into();
     leg.package_venue_execution_id = "VENUE-PACKAGE-1".into();
     leg.execution_id_source = ExecutionIdSource::Derived as i32;
     let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
@@ -3925,5 +3926,158 @@ async fn a_fills_execution_id_source_and_its_packages_venue_execution_id_are_rec
         ExecutionIdSource::Derived as i32
     );
     assert_eq!(recorded.package_venue_execution_id, "VENUE-PACKAGE-1");
-    assert_eq!(recorded.package_execution_id, "EXE-PACKAGE-1");
+    assert_eq!(recorded.package_execution_id, "");
+}
+
+/// A released order for ten calls, placed at this connectivity instance.
+async fn option_placement(w: &Wired) -> Placement {
+    let order = propose(
+        w,
+        &ProposeOrderRequest {
+            instrument_id: CALL_230.into(),
+            position_effect: PositionEffect::Open as i32,
+            limit_price: usd("2.50"),
+            ..buy("10")
+        },
+    )
+    .await
+    .unwrap();
+    waits(w, ACC, false).await;
+    release(w, &order.order_id).await.unwrap();
+    place(w, &order.order_id, "10", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap()
+}
+
+/// A fill of one call on `placement`: a package's, a leg's or a single's.
+fn one_call(
+    placement: &Placement,
+    venue_id: &str,
+    kind: MultiLegReportingType,
+) -> ReportExecutionRequest {
+    let mut filled = fill(&placement.placement_id, "1", venue_id);
+    filled.price = usd("2.50");
+    filled.multi_leg_reporting_type = kind as i32;
+    filled
+}
+
+/// The execution as the book recorded it in `ACC`.
+fn recorded_in_acc(w: &Wired, execution_id: &str) -> Execution {
+    w.store
+        .book(ACC)
+        .unwrap()
+        .ledger
+        .executions
+        .get(execution_id)
+        .expect("recorded")
+        .execution
+        .clone()
+}
+
+/// T26 (M8 §9 item 8; DL 2026-12-05, G7d(2) part A item 8, option (a)): a
+/// leg's `package_venue_execution_id` is the venue's, as reported; its
+/// `package_execution_id` is the book's own, the package's execution first
+/// recorded in the leg's account under (sender, that venue ID), so a later
+/// finality move of the package's fill does not move it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legs_package_execution_is_the_books_first_recorded_under_the_package_fills_venue_id() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut package = one_call(&placement, "PKG-V-1", MultiLegReportingType::Package);
+    package.finality = Some(Finality {
+        level: FinalityLevel::Matched as i32,
+        at_ns: NOW,
+    });
+    let first = execute(&w, &package).await.unwrap().execution.unwrap();
+    // The package fill's finality moves: a fact of its own under the same
+    // venue execution ID.
+    package.finality = Some(Finality {
+        level: FinalityLevel::Final as i32,
+        at_ns: NOW,
+    });
+    let moved = execute(&w, &package).await.unwrap().execution.unwrap();
+    assert_ne!(moved.execution_id, first.execution_id);
+    let mut leg = one_call(&placement, "LEG-V-1", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-1".into();
+    let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
+    let recorded = recorded_in_acc(&w, &reported.execution_id);
+    assert_eq!(recorded.package_venue_execution_id, "PKG-V-1");
+    assert_eq!(recorded.package_execution_id, first.execution_id);
+}
+
+/// The stated limit (M8 §9 item 8): where the book held no package
+/// execution in the leg's account when the leg was recorded, the leg's
+/// `package_execution_id` is empty -- a package fill in another account is
+/// never read, and one recorded after the leg is never filled in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legs_package_execution_is_empty_where_its_account_held_none_and_never_filled_in_later() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut elsewhere = unmatched("1", "PKG-V-2", Side::Buy);
+    elsewhere.account_id = OTHER.into();
+    elsewhere.multi_leg_reporting_type = MultiLegReportingType::Package as i32;
+    execute(&w, &elsewhere).await.unwrap();
+    let mut leg = one_call(&placement, "LEG-V-2", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-2".into();
+    let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
+    execute(
+        &w,
+        &one_call(&placement, "PKG-V-2", MultiLegReportingType::Package),
+    )
+    .await
+    .unwrap();
+    let recorded = recorded_in_acc(&w, &reported.execution_id);
+    assert_eq!(recorded.package_venue_execution_id, "PKG-V-2");
+    assert_eq!(recorded.package_execution_id, "");
+}
+
+/// Row 43 (DL 2026-12-05, G7d(2) part A items 8 and 12): a plugin's
+/// `package_execution_id` is not accepted; a leg names its package's fill
+/// by `package_venue_execution_id`, and a fill that is not a leg naming one
+/// is refused, as contract v28 refused it on the field before the rename.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_package_execution_id_is_not_accepted_and_only_a_leg_names_a_package_fill() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let refused_naming = |field: &str, request: ReportExecutionRequest| {
+        let field = field.to_string();
+        let w = &w;
+        async move {
+            let refused = execute(w, &request).await.unwrap_err();
+            assert_eq!(
+                status_of(&refused).map(|(_, f)| f).unwrap_or_default(),
+                vec![field],
+                "{refused}"
+            );
+        }
+    };
+    let mut leg = one_call(&placement, "LEG-V-3", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-3".into();
+    leg.package_execution_id = "EXE-PACKAGE-1".into();
+    refused_naming("package_execution_id", leg.clone()).await;
+    leg.package_execution_id.clear();
+    leg.package_venue_execution_id.clear();
+    refused_naming("package_venue_execution_id", leg).await;
+    let mut single = one_call(&placement, "ONE-V-3", MultiLegReportingType::Single);
+    single.package_venue_execution_id = "PKG-V-3".into();
+    refused_naming("package_venue_execution_id", single).await;
+    assert!(w.store.book(ACC).unwrap().ledger.executions.is_empty());
+}
+
+/// F6 (DL 2026-12-05, G7d(2) part A item 12): an execution ID source the
+/// contract does not define, from a component sender (the sidecar checks a
+/// plugin's), is recorded as reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_execution_id_source_is_recorded_as_reported() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut single = one_call(&placement, "ONE-V-4", MultiLegReportingType::Single);
+    single.execution_id_source = 7;
+    let reported = execute(&w, &single).await.unwrap().execution.unwrap();
+    assert_eq!(
+        recorded_in_acc(&w, &reported.execution_id).execution_id_source,
+        7
+    );
 }
