@@ -708,6 +708,13 @@ fn one_live_launch_per_instance_and_it_ends_once() {
         .any(|n| n.act == meridian_config::LaunchAct::Stopped
             && n.note == "Retiring this connection."
             && !n.gap));
+    // A handler ends only the launch it began, matched on when it began
+    // (G8 item 41): another's is left live.
+    let at = launch("snaptrade-1").launched_at_ns;
+    let other = store.end_launch_begun_at("snaptrade-1", at + 1, &stop);
+    assert!(other.unwrap().is_none(), "another launch's is not ended");
+    let own = store.end_launch_begun_at("snaptrade-1", at, &stop).unwrap();
+    assert_eq!(own.expect("its own").launched_at_ns, at);
 }
 
 /// Contract v17 (W8.3, W8.4): a launch names the delegation and client it

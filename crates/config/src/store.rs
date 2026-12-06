@@ -983,6 +983,17 @@ pub trait Store: Send + Sync {
     /// none was live; a stop's note kept with it.
     fn end_launch(&self, instance_id: &str, ending: &Ending) -> Result<Option<PluginLaunch>>;
 
+    /// End an instance's live launch only where it is the one begun at
+    /// `launched_at_ns`: a handler ends only the launch it began, never a
+    /// newer one begun meanwhile (G8 item 41). None where that launch is not
+    /// live.
+    fn end_launch_begun_at(
+        &self,
+        instance_id: &str,
+        launched_at_ns: i64,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>>;
+
     /// Each launch's and stop's note of one instance, and the gap records of
     /// those made before v17, in the order recorded (contract v17).
     fn launch_notes(&self, instance_id: &str) -> Result<Vec<LaunchNote>>;

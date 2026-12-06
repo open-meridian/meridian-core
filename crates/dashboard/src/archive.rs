@@ -574,8 +574,9 @@ async fn command(
             request_type,
             request.encode_to_vec(),
             None,
-            // A restart waits on the launcher's two asks.
-            Some(Duration::from_secs(50)),
+            // A restart waits on the launcher's asks: its remove, its create
+            // and the remove after a create not answered.
+            Some(Duration::from_secs(70)),
             subject,
         )
         .await;

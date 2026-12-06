@@ -82,8 +82,12 @@ pub fn repository_of(version: &PluginVersion) -> String {
 }
 
 /// How long the launcher has to make or remove a plugin's workload: it asks
-/// the cluster's API and waits for nothing to start.
+/// the cluster's API and waits for nothing to start. Short in tests, which
+/// lose its answers.
+#[cfg(not(test))]
 const LAUNCHER: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const LAUNCHER: Duration = Duration::from_secs(2);
 
 struct Plugins {
     bus: Arc<Bus>,
@@ -1055,6 +1059,9 @@ impl Plugins {
                 request.instance_id
             ));
         }
+        // Cleared first, then made: a launcher answer not heard is unknown
+        // (unanswered.rs).
+        self.clear_before_create(&request.instance_id, launched.launched_at_ns)?;
         let create = self.create_request(
             &request.instance_id,
             version,
@@ -1063,11 +1070,7 @@ impl Plugins {
             request.limits,
             (request.shards, request.standby),
         );
-        match self.ask_launcher::<_, CreatePluginReply>(
-            CREATE_PLUGIN,
-            "meridian.v1.CreatePluginRequest",
-            create,
-        ) {
+        match self.create_or_remove(&request.instance_id, launched.launched_at_ns, create) {
             Ok(made) => {
                 // Its own storage being copied into its shared storage
                 // (item 30): recorded once a pod of it is heard registered
@@ -1085,17 +1088,10 @@ impl Plugins {
                 crate::data::publish(&self.bus, self.store.as_ref(), self.clock.now_ns());
                 Ok(launched)
             }
-            Err(failed) => {
-                // Recorded as failed, which frees the instance to try again.
-                let ending = Ending::failed(self.clock.now_ns(), failed.clone());
-                self.store
-                    .end_launch(&request.instance_id, &ending)
-                    .map_err(|f| f.to_string())?;
-                Err(format!(
-                    "the launcher did not create {}: {failed}",
-                    request.instance_id
-                ))
-            }
+            Err(failed) => Err(format!(
+                "the launcher did not create {}: {failed}",
+                request.instance_id
+            )),
         }
     }
 
@@ -1357,11 +1353,7 @@ impl Plugins {
             launch.limits,
             (launch.shards, launch.standby),
         );
-        match self.ask_launcher::<_, CreatePluginReply>(
-            CREATE_PLUGIN,
-            "meridian.v1.CreatePluginRequest",
-            create,
-        ) {
+        match self.create_or_remove(instance, launch.launched_at_ns, create) {
             Ok(made) => {
                 self.pend_copy(instance, &made)?;
                 tracing::info!(
@@ -1371,15 +1363,9 @@ impl Plugins {
                 );
                 Ok(())
             }
-            Err(failed) => {
-                let ending = Ending::failed(self.clock.now_ns(), failed.clone());
-                self.store
-                    .end_launch(instance, &ending)
-                    .map_err(|f| f.to_string())?;
-                Err(format!(
-                    "recorded; the launcher did not create {instance} again: {failed}"
-                ))
-            }
+            Err(failed) => Err(format!(
+                "recorded; the launcher did not create {instance} again: {failed}"
+            )),
         }
     }
 
@@ -1869,6 +1855,8 @@ pub fn serve_plugins_on(
         |plugins, request: StopPluginRequest, envelope| plugins.stop(request, envelope),
     );
 }
+
+mod unanswered;
 
 #[cfg(test)]
 mod tests;

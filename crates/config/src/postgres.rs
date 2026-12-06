@@ -136,6 +136,44 @@ struct KeptDeclaration {
 }
 
 impl PostgresStore {
+    /// An instance's live launch ended, where it is the one begun at
+    /// `launched_at_ns` when that is said.
+    fn end_live(
+        &self,
+        instance_id: &str,
+        launched_at_ns: Option<i64>,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        let state = ending.state as i16;
+        let ended = self
+            .conn()?
+            .query_opt(
+                &format!(
+                    "UPDATE config_plugin_launch
+                        SET state = $2, stopped_by = $3, stopped_at_ns = $4, failure = $5,
+                            stopped_through_delegation = $6, stopped_client_name = $7,
+                            stop_note = $8, stopped_prepared_call_id = $9
+                      WHERE instance_id = $1 AND state = 1
+                        AND ($10::bigint IS NULL OR launched_at_ns = $10)
+                  RETURNING {LAUNCH_COLUMNS}"
+                ),
+                &[
+                    &instance_id,
+                    &state,
+                    &ending.by,
+                    &ending.at_ns,
+                    &ending.failure,
+                    &ending.delegation,
+                    &ending.client,
+                    &ending.note,
+                    &ending.prepared_call_id,
+                    &launched_at_ns,
+                ],
+            )
+            .map_err(unavailable)?;
+        Ok(ended.as_ref().map(launch_from))
+    }
+
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
         let manager = PostgresConnectionManager::new(
@@ -1930,32 +1968,16 @@ impl Store for PostgresStore {
     }
 
     fn end_launch(&self, instance_id: &str, ending: &Ending) -> Result<Option<PluginLaunch>> {
-        let state = ending.state as i16;
-        let ended = self
-            .conn()?
-            .query_opt(
-                &format!(
-                    "UPDATE config_plugin_launch
-                        SET state = $2, stopped_by = $3, stopped_at_ns = $4, failure = $5,
-                            stopped_through_delegation = $6, stopped_client_name = $7,
-                            stop_note = $8, stopped_prepared_call_id = $9
-                      WHERE instance_id = $1 AND state = 1
-                  RETURNING {LAUNCH_COLUMNS}"
-                ),
-                &[
-                    &instance_id,
-                    &state,
-                    &ending.by,
-                    &ending.at_ns,
-                    &ending.failure,
-                    &ending.delegation,
-                    &ending.client,
-                    &ending.note,
-                    &ending.prepared_call_id,
-                ],
-            )
-            .map_err(unavailable)?;
-        Ok(ended.as_ref().map(launch_from))
+        self.end_live(instance_id, None, ending)
+    }
+
+    fn end_launch_begun_at(
+        &self,
+        instance_id: &str,
+        launched_at_ns: i64,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        self.end_live(instance_id, Some(launched_at_ns), ending)
     }
 
     fn launch_notes(&self, instance_id: &str) -> Result<Vec<LaunchNote>> {
