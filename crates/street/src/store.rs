@@ -250,8 +250,8 @@ pub struct Statement {
     pub figures: Vec<Figures>,
 
     /// The venue stated no currency for the figures, and the connector's is
-    /// its own stated assumption. Read from a statement a plugin before v11
-    /// sent; its request field is removed at contract 31 (C7), so a statement
+    /// its own stated assumption. Read from a statement recorded before
+    /// contract 31, which removed its request field (C7): a statement
     /// recorded now is false here, and its row takes the column's default.
     pub currency_assumed: bool,
 
@@ -591,15 +591,15 @@ pub struct Holding {
     pub market_value: Option<Money>,
 
     /// The venue stated no currency, and the one here is the connector's.
-    /// Read from a row a plugin before v11 sent; its request field is removed
-    /// at contract 31 (C7), so a row recorded now is false here, and takes
-    /// the column's default.
+    /// Read from a row recorded before contract 31, which removed its request
+    /// field (C7): a row recorded now is false here, and takes the column's
+    /// default.
     pub currency_assumed: bool,
 
     /// This position's value is also in the account's cash holding as the
     /// venue reports it (a money-market fund SnapTrade counts in cash). Both
     /// are kept as reported; the mark is what lets the book count it once.
-    /// Read from a row a plugin before v11 sent, as `currency_assumed` is.
+    /// Read from a row recorded before contract 31, as `currency_assumed` is.
     pub also_counted_in_cash: bool,
 
     /// Its cost, lots and margin requirement, as reported.

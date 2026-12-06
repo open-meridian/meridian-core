@@ -2505,8 +2505,8 @@ fn a_pre_31_rows_flags_read_back_through_the_fields_that_stay() {
     // C7 (contract 31): the request flags RecordHoldingsStatementRequest's
     // currency_assumed (9) and RecordHoldingRequest's currency_assumed (13)
     // and also_counted_in_cash (14) are reserved, and the store stops writing
-    // their columns, which stay. A statement and rows a plugin before v11
-    // sent with each flag true are made here as that writer left them: recorded,
+    // their columns, which stay. A statement and rows recorded before contract
+    // 31 with each flag true are made here as that writer left them: recorded,
     // then their columns set as its insert set them. Each reads back true
     // through the fields that stay: StatementRecordedEvent.currency_assumed,
     // CustodialPosition.also_counted_in_cash, and an unresolved row's own

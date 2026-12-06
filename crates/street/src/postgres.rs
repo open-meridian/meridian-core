@@ -310,7 +310,7 @@ impl Store for PostgresStore {
         // connectors sending the same statement at once cannot both open it.
         // `currency_assumed` is not written: its request field is removed at
         // contract 31 (C7), so a new row takes the column's default, and a
-        // row a plugin before v11 left keeps its own.
+        // row recorded before contract 31 keeps its own.
         let inserted = tx
             .execute(
                 "INSERT INTO statement
@@ -462,8 +462,8 @@ impl Store for PostgresStore {
         let raw_key_column = raw_key(&holding.cost.raw_record);
         // `currency_assumed` and `also_counted_in_cash` are not written: their
         // request fields are removed at contract 31 (C7), so a new row takes
-        // the columns' defaults, and a row a plugin before v11 left keeps its
-        // own.
+        // the columns' defaults, and a row recorded before contract 31 keeps
+        // its own.
         let parameters: [&(dyn ToSql + Sync); 22] = [
             &holding.holding_id,
             &holding.statement_id,

@@ -527,8 +527,8 @@ def symbol(value):
 # What the connector's read finds in a linked account, chosen so the harness's
 # street.sql prints every column a plugin can fill: a FIGI and a symbol with a
 # settle-date quantity and a value; a short; a money-market fund; and cash.
-# (Its `assumed` and `in-cash` marks are a row's from a plugin before v11: the
-# request flags are removed at contract 31.)
+# (Its `assumed` and `in-cash` marks come only from a row recorded before
+# contract 31, which removed the request flags.)
 SOURCE = "stand-in"
 STATEMENT_ROWS = [
     {"identifiers": [figi("BBG000HARNES"), symbol("HRN")], "side": "long",
