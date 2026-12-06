@@ -82,8 +82,12 @@ pub fn repository_of(version: &PluginVersion) -> String {
 }
 
 /// How long the launcher has to make or remove a plugin's workload: it asks
-/// the cluster's API and waits for nothing to start.
+/// the cluster's API and waits for nothing to start. Short in tests, which
+/// lose its answers.
+#[cfg(not(test))]
 const LAUNCHER: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const LAUNCHER: Duration = Duration::from_secs(2);
 
 struct Plugins {
     bus: Arc<Bus>,
@@ -1870,5 +1874,7 @@ pub fn serve_plugins_on(
     );
 }
 
+#[cfg(test)]
+mod lost_answer_tests;
 #[cfg(test)]
 mod tests;

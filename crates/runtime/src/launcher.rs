@@ -1772,4 +1772,6 @@ fn placeholder(text: &str) -> Option<&str> {
 pub mod copy;
 
 #[cfg(test)]
+mod race_tests;
+#[cfg(test)]
 mod tests;
