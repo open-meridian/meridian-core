@@ -612,6 +612,20 @@ pub enum Replaced {
     AlreadyRecorded { replaced_by: String },
 }
 
+/// A person's merge, written whole (W3.13, W3.8): the record that stays and
+/// the record merged into it, each as its next version with its history
+/// entry, and the merged record's replacement by the one that stays.
+#[derive(Debug, Clone)]
+pub struct MergeWrite {
+    pub stays: Instrument,
+    pub stays_expected: i64,
+    pub stays_entry: Version,
+    pub merged: Instrument,
+    pub merged_expected: i64,
+    pub merged_entry: Version,
+    pub replaced_at_ns: i64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("the instrument store is unavailable: {0}")]
@@ -715,6 +729,12 @@ pub trait Store: Send + Sync {
         cause: i32,
         now_ns: i64,
     ) -> Result<Replaced>;
+
+    /// Write a merge whole, in one transaction (review-f6-writes 4): both
+    /// records and the replacement, or nothing where either record has moved
+    /// past its expected version or is not held, or either is replaced
+    /// already. True when it was written.
+    fn write_merge(&self, merge: MergeWrite) -> Result<bool>;
 
     /// The replacement of `replaced_id`, as kept, where there is one.
     fn replacement_record(&self, replaced_id: &str) -> Result<Option<ReplacementKept>>;
@@ -1033,5 +1053,31 @@ impl Held {
             backfilled: false,
         });
         Replaced::Recorded
+    }
+
+    pub(crate) fn write_merge(&mut self, merge: MergeWrite) -> bool {
+        let (stays_id, merged_id) = (
+            merge.stays.instrument_id.clone(),
+            merge.merged.instrument_id.clone(),
+        );
+        let at = |id: &str| self.by_id.get(id).map(|held| held.version);
+        if stays_id == merged_id
+            || at(&stays_id) != Some(merge.stays_expected)
+            || at(&merged_id) != Some(merge.merged_expected)
+            || self.replacements.contains_key(&stays_id)
+            || self.replacements.contains_key(&merged_id)
+        {
+            return false;
+        }
+        // Both checked under the one lock, so both are stored.
+        self.write(merge.stays, merge.stays_expected, merge.stays_entry);
+        self.write(merge.merged, merge.merged_expected, merge.merged_entry);
+        self.replace(
+            &merged_id,
+            &stays_id,
+            meridian_domain::v1::ReplacementCause::Merged as i32,
+            merge.replaced_at_ns,
+        );
+        true
     }
 }

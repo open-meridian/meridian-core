@@ -117,6 +117,26 @@ pub struct Told {
     pub mapped_accounts: BTreeSet<String>,
 }
 
+/// The plugins a stored link change moves (W11.21, contract v22): the
+/// connectivity plugin and the `ems` it was and is linked to; none where the
+/// store changed nothing. Told whatever a snapshot read before the change
+/// shows, since that snapshot may already hold the change another conductor
+/// made and this one undid (review-p31b-5b F1).
+pub fn moved_by(was: &ConnectivityLink, now: &ConnectivityLink) -> BTreeSet<String> {
+    if was == now {
+        return BTreeSet::new();
+    }
+    [
+        &now.connectivity_instance_id,
+        &was.ems_instance_id,
+        &now.ems_instance_id,
+    ]
+    .into_iter()
+    .filter(|instance| !instance.is_empty())
+    .cloned()
+    .collect()
+}
+
 pub fn told(snapshot: &Snapshot, instance: &str) -> Told {
     let roles = roles_of(snapshot, instance);
     let mut out = Told {
@@ -203,11 +223,14 @@ fn person(author: &Author, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// W11.21, a deployment admin's: the link the change makes, or the refusal.
-/// The dashboard admits the person; here, the instance is one holding
-/// `connectivity` the deployment knows, and the note within its bound.
+/// W11.21, a deployment admin's: the link the change makes of `standing`,
+/// the link as the store holds it where it writes it (review-f6-writes), or
+/// the refusal. The dashboard admits the person; here, the instance is one
+/// holding `connectivity` the deployment knows, and the note within its
+/// bound.
 pub fn availability(
     snapshot: &Snapshot,
+    standing: ConnectivityLink,
     request: &SetConnectivityAvailableRequest,
     author: &Author,
 ) -> Result<ConnectivityLink, String> {
@@ -226,18 +249,20 @@ pub fn availability(
         &request.note,
         SET_CONNECTIVITY_AVAILABLE_REQUEST_NOTE_LENGTH.most,
     )?;
-    let mut link = link_of(snapshot, instance);
+    let mut link = standing;
     link.available = request.available;
     Ok(link)
 }
 
-/// W11.21, the `ems` plugin's admin's: the link the change makes, or the
-/// refusal -- an instance not available, one linked to another `ems`
+/// W11.21, the `ems` plugin's admin's: the link the change makes of
+/// `standing`, as [`availability`] does, or the refusal -- an instance not
+/// available, one linked to another `ems`
 /// (REFUSAL_REASON_CONNECTIVITY_LINKED), an `ems` that is none, a user
 /// naming nobody. An empty `ems_instance_id` unlinks it from the `ems` it
 /// is linked to, and its users go with the link.
 pub fn linked(
     snapshot: &Snapshot,
+    standing: ConnectivityLink,
     request: &LinkConnectivityRequest,
     author: &Author,
 ) -> Result<ConnectivityLink, String> {
@@ -253,7 +278,7 @@ pub fn linked(
         ));
     }
     note_within(&request.note, LINK_CONNECTIVITY_REQUEST_NOTE_LENGTH.most)?;
-    let mut link = link_of(snapshot, instance);
+    let mut link = standing;
     let ems = request.ems_instance_id.trim();
     if ems.is_empty() {
         link.ems_instance_id.clear();

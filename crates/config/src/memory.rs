@@ -1202,28 +1202,33 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn set_connectivity_link(
+    fn change_connectivity_link(
         &self,
-        link: &ConnectivityLink,
+        instance_id: &str,
+        change: &dyn Fn(ConnectivityLink) -> std::result::Result<ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<ConnectivityLink> {
+    ) -> Result<std::result::Result<(ConnectivityLink, ConnectivityLink), String>> {
         let mut state = self.state.lock().expect("store lock poisoned");
-        let instance = &link.connectivity_instance_id;
-        let from = state.connectivity.get(instance).cloned();
+        let instance = instance_id.to_string();
+        let from = state.connectivity.get(&instance).cloned();
         let standing = from.clone().unwrap_or_else(|| ConnectivityLink {
             connectivity_instance_id: instance.clone(),
             ..Default::default()
         });
-        if standing == *link {
-            return Ok(standing);
+        let link = match change(standing.clone()) {
+            Ok(link) => link,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if standing == link {
+            return Ok(Ok((standing, link)));
         }
         state.connectivity.insert(instance.clone(), link.clone());
         self.link_changes
             .lock()
             .expect("store lock poisoned")
             .push(ConnectivityLinkChange {
-                connectivity_instance_id: instance.clone(),
+                connectivity_instance_id: instance,
                 from_link: from,
                 to_link: link.clone(),
                 by: author.by.clone(),
@@ -1232,7 +1237,7 @@ impl Store for MemoryStore {
                 at_ns,
                 note: author.note.clone(),
             });
-        Ok(link.clone())
+        Ok(Ok((standing, link)))
     }
 
     fn connectivity_link_changes(&self, instance_id: &str) -> Result<Vec<ConnectivityLinkChange>> {

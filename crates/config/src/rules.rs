@@ -342,6 +342,22 @@ pub fn linkable(
             ));
         }
     }
+    // An account granted and withdrawn in one change: refused, so neither
+    // it nor a repeat of it records a change that changed nothing
+    // (review-f6-writes 6).
+    for (j, id) in request.withdraw_account_ids.iter().enumerate() {
+        if request.grant_account_ids.contains(id) {
+            let field = format!("withdraw_account_ids[{j}]");
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::InvalidArgument,
+                std::slice::from_ref(&field),
+                format!(
+                    "{field}: {id} is granted in the same change; a change grants an account \
+                     or withdraws it, not both"
+                ),
+            ));
+        }
+    }
     for (i, id) in request.grant_account_ids.iter().enumerate() {
         if !snapshot
             .records

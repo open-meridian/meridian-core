@@ -2467,25 +2467,36 @@ impl Store for PostgresStore {
             .collect())
     }
 
-    fn set_connectivity_link(
+    fn change_connectivity_link(
         &self,
-        link: &meridian_pb::v1::ConnectivityLink,
+        instance_id: &str,
+        change: &dyn Fn(
+            meridian_pb::v1::ConnectivityLink,
+        ) -> std::result::Result<meridian_pb::v1::ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<meridian_pb::v1::ConnectivityLink> {
+    ) -> Result<
+        std::result::Result<
+            (
+                meridian_pb::v1::ConnectivityLink,
+                meridian_pb::v1::ConnectivityLink,
+            ),
+            String,
+        >,
+    > {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
-        let instance = &link.connectivity_instance_id;
+        let instance = instance_id.to_string();
         // One instance's link in turn, so two changes never interleave.
         tx.execute(
             "SELECT pg_advisory_xact_lock(hashtext('config_connectivity_link:' || $1))",
-            &[instance],
+            &[&instance],
         )
         .map_err(unavailable)?;
         let from: Option<Vec<u8>> = tx
             .query_opt(
                 "SELECT link FROM config_connectivity_link WHERE connectivity_instance_id = $1",
-                &[instance],
+                &[&instance],
             )
             .map_err(unavailable)?
             .map(|row| row.get(0));
@@ -2498,16 +2509,25 @@ impl Store for PostgresStore {
                 ..Default::default()
             },
         };
-        if standing == *link {
+        // The change made of the link as it stands under the lock, never of
+        // one read before it (review-f6-writes).
+        let link = match change(standing.clone()) {
+            Ok(link) => link,
+            Err(refused) => {
+                tx.rollback().map_err(unavailable)?;
+                return Ok(Err(refused));
+            }
+        };
+        if standing == link {
             tx.commit().map_err(unavailable)?;
-            return Ok(standing);
+            return Ok(Ok((standing, link)));
         }
         let to = link.encode_to_vec();
         tx.execute(
             "INSERT INTO config_connectivity_link (connectivity_instance_id, link)
              VALUES ($1, $2)
              ON CONFLICT (connectivity_instance_id) DO UPDATE SET link = excluded.link",
-            &[instance, &to],
+            &[&instance, &to],
         )
         .map_err(unavailable)?;
         tx.execute(
@@ -2516,7 +2536,7 @@ impl Store for PostgresStore {
                      through_delegation, client_name, changed_at_ns, note)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
-                instance,
+                &instance,
                 &from,
                 &to,
                 &author.by,
@@ -2528,7 +2548,7 @@ impl Store for PostgresStore {
         )
         .map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
-        Ok(link.clone())
+        Ok(Ok((standing, link)))
     }
 
     fn connectivity_link_changes(&self, instance_id: &str) -> Result<Vec<ConnectivityLinkChange>> {

@@ -688,6 +688,31 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
     .placement
     .unwrap();
     assert!(placement.change_requests.is_empty());
+    // A cause from a sender that is not the placement's connectivity plugin
+    // is refused, never ignored (RequestPlacementChange's `person_required`,
+    // `user|none:cause`), and records nothing: the one change request read
+    // below is the replace.
+    let caused = send_from(
+        &w.bus,
+        REQUEST_PLACEMENT_CHANGE,
+        "meridian.v1.RequestPlacementChangeRequest",
+        &RequestPlacementChangeRequest {
+            placement_id: placement.placement_id.clone(),
+            change: Some(PlacementChange {
+                kind: PlacementChangeKind::Cancel as i32,
+                ..Default::default()
+            }),
+            cause: Some(EntryMeta {
+                entry_id: "ENT-1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &person(TRADER),
+    )
+    .await
+    .unwrap_err();
+    assert!(caused.contains("cause"), "{caused}");
     let mut placed = w.bus.subscribe_every(PLACEMENT_UPDATED);
     let replaced = send_from(
         &w.bus,

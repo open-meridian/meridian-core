@@ -1111,8 +1111,16 @@ impl Context {
     /// Announce each plugin whose configuration a change moved. Carries no
     /// setting, so every sidecar may hear it.
     fn announce(&self, before: &Snapshot) -> Result<(), String> {
+        self.announce_also(before, BTreeSet::new())
+    }
+
+    /// As [`Context::announce`], telling `also` too: the plugins the store
+    /// says its write moved, whatever the two snapshots show.
+    fn announce_also(&self, before: &Snapshot, also: BTreeSet<String>) -> Result<(), String> {
         let after = self.snapshot()?;
-        for plugin in changed_plugins(before, &after) {
+        let mut plugins: BTreeSet<String> = changed_plugins(before, &after).into_iter().collect();
+        plugins.extend(also);
+        for plugin in plugins {
             let event = PluginConfigurationChangedEvent {
                 plugin_instance_id: plugin,
                 changed_at_ns: self.clock.now_ns(),
@@ -3058,18 +3066,26 @@ pub fn serve_with(
                 note: request.note.clone(),
                 ..author(envelope)
             };
-            let link = crate::connectivity::availability(&before, &request, &author)?;
-            let link = cx
+            // Made of the link as the store holds it where it writes it, so a
+            // change made meanwhile is never written over (review-f6-writes).
+            let (was, link) = cx
                 .store
-                .set_connectivity_link(&link, &author, cx.clock.now_ns())
-                .map_err(|f| f.to_string())?;
+                .change_connectivity_link(
+                    request.connectivity_instance_id.trim(),
+                    &|standing| {
+                        crate::connectivity::availability(&before, standing, &request, &author)
+                    },
+                    &author,
+                    cx.clock.now_ns(),
+                )
+                .map_err(|f| f.to_string())??;
             tracing::info!(
                 connectivity = link.connectivity_instance_id,
                 available = link.available,
                 by = author.by,
                 "connectivity availability set"
             );
-            cx.announce(&before)?;
+            cx.announce_also(&before, crate::connectivity::moved_by(&was, &link))?;
             Ok(link)
         },
     );
@@ -3087,11 +3103,15 @@ pub fn serve_with(
                 note: request.note.clone(),
                 ..author(envelope)
             };
-            let link = crate::connectivity::linked(&before, &request, &author)?;
-            let link = cx
+            let (was, link) = cx
                 .store
-                .set_connectivity_link(&link, &author, cx.clock.now_ns())
-                .map_err(|f| f.to_string())?;
+                .change_connectivity_link(
+                    request.connectivity_instance_id.trim(),
+                    &|standing| crate::connectivity::linked(&before, standing, &request, &author),
+                    &author,
+                    cx.clock.now_ns(),
+                )
+                .map_err(|f| f.to_string())??;
             tracing::info!(
                 connectivity = link.connectivity_instance_id,
                 ems = link.ems_instance_id,
@@ -3099,7 +3119,7 @@ pub fn serve_with(
                 by = author.by,
                 "connectivity link set"
             );
-            cx.announce(&before)?;
+            cx.announce_also(&before, crate::connectivity::moved_by(&was, &link))?;
             Ok(link)
         },
     );
