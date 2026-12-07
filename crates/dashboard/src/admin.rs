@@ -625,7 +625,7 @@ pub mod time_zone;
 pub(crate) use overview::listing;
 pub mod people;
 pub(crate) mod picker;
-pub mod terminal;
+pub(crate) mod terminal;
 pub mod trading;
 
 /// Everybody this dashboard can name for a user group (people.rs): those the
