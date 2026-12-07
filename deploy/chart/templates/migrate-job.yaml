@@ -64,10 +64,8 @@ spec:
         {{- include "meridian-runtime.labels" . | nindent 8 }}
     spec:
       restartPolicy: Never
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       {{/*
         Each component migrates its own schema, in its own container, at the
         version being released. Init containers for the configuration store,

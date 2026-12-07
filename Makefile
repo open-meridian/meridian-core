@@ -2718,6 +2718,44 @@ chart-check:
 		&& { echo "chart-check FAILED: the chart pins a uid by default" >&2; \
 		     echo "  OpenShift assigns each namespace its own range and refuses a pod asking outside it" >&2; exit 1; } \
 		|| true
+	@# v31b item 7, the restricted chart's first part. Every pod and container
+	@# the chart renders, the launcher's templates too, held to Pod Security's
+	@# `restricted` level: on the default render and on those bringing what it
+	@# does not (ha with the stores' readers, a sidecars[] entry with storage and
+	@# one without, shards, a backup with its WAL archive); and to OpenShift's restricted-v2 on the same with the chart's
+	@# fixed fsGroup unset. tools/chart_restricted.py lists the pods that may
+	@# still break a check (the registry's node proxy until v33, the rest until
+	@# K2); an unlisted violation fails, so does a listed one nothing breaks,
+	@# and against the base the list only shrinks. Each check is red on a
+	@# planted violation (--self-test), and the judgement on this render.
+	@$(PY) tools/chart_restricted.py --self-test >/dev/null \
+		|| { $(PY) tools/chart_restricted.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	ha="--set resilience.profile=ha --set key.existingSecret=k --set key.generate=false \
+		--set lake.readers=1 --set bor.readers=1 --set instrument.readers=1"; \
+	plugins="--set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		--set sidecars[1].instanceId=inner-1 --set sidecars[1].roles={operations} --set sidecars[1].plugin.image=x/inner:1"; \
+	sharded="--set sidecars[0].instanceId=feed-1 --set sidecars[0].roles={data} --set sidecars[0].plugin.image=example/plugin:1 \
+		--set sidecars[0].shards=2 --set sidecars[0].standby=true --set pluginStorage.enabled=false"; \
+	backup="--set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true"; \
+	renders() { for extra in "" "$$ha" "$$plugins" "$$sharded" "$$backup"; do \
+		made="$$($(HELM_TEMPLATE) check deploy/chart $$base $$extra "$$@" 2>&1)" \
+			|| { echo "chart-check FAILED: the restricted check's render ($$extra $$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; done; }; \
+	all="$$(renders)" || exit 1; \
+	echo "$$all" | $(PY) tools/chart_restricted.py restricted --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))" || exit 1; \
+	unset="$$(renders --set pluginStorage.fsGroup=)" || exit 1; \
+	echo "$$unset" | $(PY) tools/chart_restricted.py restricted-v2 || exit 1; \
+	for plant in '{ sub(/runAsNonRoot: true$$/, "runAsNonRoot: false") } 1' '{ sub(/type: RuntimeDefault$$/, "type: Unconfined") } 1' \
+		'/^      securityContext:$$/ { print "      hostNetwork: true" } 1'; do \
+		echo "$$all" | awk "$$plant" | $(PY) tools/chart_restricted.py restricted 2>/dev/null \
+			&& { echo "chart-check FAILED: the restricted check passed a render with a violation planted ($$plant), so it proves nothing" >&2; exit 1; }; \
+	done; \
+	echo "$$unset" | awk '1; /^      securityContext:$$/ { print "        fsGroup: 2000" }' | $(PY) tools/chart_restricted.py restricted-v2 2>/dev/null \
+		&& { echo "chart-check FAILED: the restricted-v2 check passed a render with a fixed fsGroup planted, so it proves nothing" >&2; exit 1; }; \
+	echo "$$all" | awk '/^# chart-check: a render ends$$/ { n++ } n < 4' | $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null \
+		| grep -q 'backup: .*nothing rendered breaks it' \
+		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check \
 		--set key.generate=true --set database.existingSecret=d --set broker.existingSecret=b 2>/dev/null \
 		| grep -q "PersistentVolumeClaim" \

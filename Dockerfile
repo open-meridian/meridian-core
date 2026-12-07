@@ -145,6 +145,10 @@ COPY --from=build /usr/local/bin/meridian-analytics /usr/local/bin/meridian-anal
 COPY LICENSE NOTICE /usr/share/doc/meridian/
 # A command is chosen -- coordinator or worker -- never inherited.
 ENTRYPOINT []
+# A numeric user that is not root, so Pod Security's `restricted` admits it
+# with runAsNonRoot and no uid named (v31b item 7); group 0, as OpenShift's
+# arbitrary-uid convention has it, for a cluster that assigns its own uid.
+USER 10001:0
 # The release its binary reports, said on the image too: publish reads it to
 # package the chart at the version the image was built and tested as
 # (ruling 1071). Last, so a version changes no layer.

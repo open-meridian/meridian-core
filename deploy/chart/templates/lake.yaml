@@ -58,10 +58,8 @@ spec:
       {{- end }}
     spec:
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "lake" "values" $.Values.lake) | nindent 6 }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: lake
           image: "{{ .Values.image.repository }}:{{ .Values.lake.image.tag | default .Values.image.tag }}"

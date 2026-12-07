@@ -38,10 +38,8 @@ spec:
       {{- end }}
     spec:
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "street" "values" $.Values.street) | nindent 6 }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: street
           image: "{{ .Values.image.repository }}:{{ .Values.street.image.tag | default .Values.image.tag }}"

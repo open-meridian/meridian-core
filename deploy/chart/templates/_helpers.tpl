@@ -10,6 +10,23 @@
 {{- end -}}
 {{- end -}}
 
+{{/*
+  A pod's securityContext under Pod Security's `restricted` level (v31b
+  item 7, its first part): the RuntimeDefault seccomp profile, and
+  runAsNonRoot where the pod's image runs as a numeric user of its own
+  (nonRoot), beneath what podSecurityContext names, which wins. No uid,
+  gid or fsGroup: OpenShift assigns them from the namespace's range.
+  INTERIM(v31b): the runtime image runs as root until K2 gives it a numeric user, so its pods are not yet held to runAsNonRoot here, and those holding a volume take none of this
+  Takes (dict "base" .Values.podSecurityContext "nonRoot" bool).
+*/}}
+{{- define "meridian-runtime.restrictedPod" -}}
+{{- $held := merge (deepCopy (.base | default dict)) (dict "seccompProfile" (dict "type" "RuntimeDefault")) -}}
+{{- if .nonRoot -}}
+{{- $held = merge $held (dict "runAsNonRoot" true) -}}
+{{- end -}}
+{{- toYaml $held -}}
+{{- end -}}
+
 {{- define "meridian-runtime.labels" -}}
 {{ include "meridian-runtime.unversionedLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}

@@ -197,9 +197,12 @@ key:
 #
 # Empty by default, and that is the portable answer rather than a lax one. A
 # fixed uid is refused by OpenShift, which assigns each namespace its own
-# range, so a chart that pins one does not install there at all. The image runs
-# as a non-root user already, and a cluster with its own policy applies it here
-# without this chart arguing.
+# range, so a chart that pins one does not install there at all. The analytics
+# image runs as a non-root user of its own (uid 10001, group 0), and its pods
+# are held to runAsNonRoot; the runtime image runs as root today, so its pods
+# are not. Pods that hold no volume of their own take the RuntimeDefault
+# seccomp profile beneath what is set here. A cluster with its own policy
+# applies it here without this chart arguing.
 #
 # Set it if your cluster expects you to:
 #   podSecurityContext:
