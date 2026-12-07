@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/clock", "crates/budget", "crates/bus", "crates/sidecar", "crates/instrument", "crates/street", "crates/bor", "crates/lake", "crates/symbology", "crates/conductor", "crates/domain", "crates/access", "crates/config", "crates/dashboard", "crates/dashboard-base", "crates/dashboard-sign-in", "crates/first-run", "crates/analytics-engine", "crates/analytics", "crates/changes", "crates/bor-migrations", "crates/lake-migrations", "crates/street-migrations", "crates/dashboard-migrations", "crates/grants", "crates/member", "crates/street-bin", "crates/bor-bin", "crates/lake-bin", "crates/instrument-bin", "crates/sidecar-bin", "crates/conductor-bin", "crates/dashboard-bin", "crates/broker-config-bin", "crates/first-run-bin", "crates/launcher-bin", "crates/analytics-bin"]
+members = ["crates/clock", "crates/budget", "crates/bus", "crates/sidecar", "crates/instrument", "crates/street", "crates/bor", "crates/lake", "crates/symbology", "crates/conductor", "crates/domain", "crates/access", "crates/config", "crates/dashboard", "crates/dashboard-base", "crates/dashboard-sign-in", "crates/first-run", "crates/analytics-engine", "crates/analytics", "crates/changes", "crates/bor-migrations", "crates/lake-migrations", "crates/street-migrations", "crates/dashboard-migrations", "crates/grants", "crates/member", "crates/telemetry", "crates/street-bin", "crates/bor-bin", "crates/lake-bin", "crates/instrument-bin", "crates/sidecar-bin", "crates/conductor-bin", "crates/dashboard-bin", "crates/broker-config-bin", "crates/first-run-bin", "crates/launcher-bin", "crates/analytics-bin"]
 
 [workspace.package]
 edition = "2021"
@@ -143,6 +143,21 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 webpki-roots = "1"
+# OpenTelemetry for a component's metrics and logs (spec/a-deployment-is-
+# observable-by-open-standards; the product owner's ruling of 2026-11-09:
+# open standards, no vendor SDK), used by meridian-telemetry alone. The API
+# and the SDK with metrics and logs; the OTLP exporter over HTTP with
+# protobuf bodies, on the reqwest client already in the tree (its blocking
+# form, as the SDK's readers and processors export from threads of their
+# own), so no gRPC stack enters. Apache-2.0. The SDK's custom reader is for
+# the OpenMetrics text the crate renders itself for `/metrics`.
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "logs", "internal-logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = [
+  "metrics", "logs", "internal-logs", "experimental_metrics_custom_reader",
+] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+  "http-proto", "reqwest-blocking-client", "metrics", "logs", "internal-logs",
+] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -69,6 +69,13 @@ kind = "library"
 deps = ["meridian-bus"]
 dev = ["meridian-domain"]
 
+# A component's metrics and logs by open standards: OpenTelemetry, OTLP,
+# `/metrics` and JSON logs through the redaction step. The member crate and
+# the binary crates take it as they are wired to it; no crate does yet.
+[crates.meridian-telemetry]
+kind = "library"
+deps = ["meridian-clock"]
+
 # What every component's process shares: its bus, its key, its environment,
 # its writer's lease and its database's probe, provisioning, reach and scrub;
 # and what more than one binary calls: the shards, resilience, the broker's
@@ -281,8 +288,7 @@ modules = ["fair", "not_served", "timing", "web"]
 
 # ── Still to come ──────────────────────────────────────────────────────────
 # The target's crates, each added here as uncommented rows by the change that
-# makes it, and the rows above narrowed as they go. Libraries:
-#   meridian-telemetry         deps: none yet
+# makes it, and the rows above narrowed as they go.
 # Component crates, the dashboard's (base < sign-in < admin < {pages, MCP}),
 # each with relinks:
 #   meridian-dashboard-admin   component dashboard; deps: dashboard-base, -sign-in
