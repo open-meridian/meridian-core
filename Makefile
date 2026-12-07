@@ -9,7 +9,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-interims check-pins check-licences check-size check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -24,7 +24,8 @@ help:
 	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
-	@echo "  make check-structure  the code-structure rules: S3, S4, S5, S10, and S2 as a warning"
+	@echo "  make check-structure  the code-structure rules: S1, S3, S4, S5, S10, and S2 as a warning"
+	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
 	@echo "  make test-store     run the Postgres store's tests against Postgres"
@@ -252,9 +253,10 @@ PRE_PUSH_MAP := \
 	crates/bor/src/transitions.rs=codegen \
 	crates/dashboard/src/mcp/fields.json=codegen \
 	crates/sidecar/src/operations.rs=codegen \
-	crates/sidecar/src/broker_tables.rs=codegen \
+	crates/grants/src/broker_tables.rs=codegen \
 	crates/sidecar/src/refusals.rs=codegen \
 	crates/sidecar/src/contract.rs=codegen \
+	crates/grants/src/contract.rs=codegen \
 	crates/bus/src/constants.rs=codegen \
 	crates/bus/src/bus_tables.rs=codegen \
 	crates/dashboard/src/mcp/core_tools.rs=codegen \
@@ -290,6 +292,25 @@ pre-push:
 		|| { echo "pre-push: FAILED after $$(( $$(date +%s) - began ))s" >&2; exit 1; }; \
 	took=$$(( $$(date +%s) - began )); \
 	echo; echo "pre-push: GREEN in $$((took / 60))m$$(printf %02d $$((took % 60)))s; CI runs everything else"
+
+# What a change rebuilds and what it costs (S8): a warm-up build, then for
+# each crate in REPORT_BUILD_TOUCH a one-line change to its src/lib.rs, built
+# REPORT_BUILD_RUNS times in the gate's profile over the gate's cargo caches,
+# and the binaries linked again, the time compiling and the time linking, and
+# the peak disk, as medians (tools/report_build.py, which also reads what a
+# proto file's change would rebuild: `report_build.py protos`). Its figures
+# are private: run it with nothing else building, and keep them out of CI's
+# output; they are written under .gate/report-build/.
+REPORT_BUILD_LABEL ?= report
+REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config dashboard sidecar
+REPORT_BUILD_RUNS ?= 3
+report-build:
+	@$(PY) tools/report_build.py --self-test >/dev/null
+	@$(PY) tools/report_build.py build --label $(REPORT_BUILD_LABEL) --runs 1
+	@for crate in $(REPORT_BUILD_TOUCH); do \
+		$(PY) tools/report_build.py build --label $(REPORT_BUILD_LABEL) --touch $$crate --runs $(REPORT_BUILD_RUNS) || exit 1; \
+	done
+	@$(PY) tools/report_build.py summary --label $(REPORT_BUILD_LABEL)
 
 pre-push-run: GATE_BUDGETS = $(PRE_PUSH_BUDGETS)
 pre-push-run: GATE_BUDGETS_COLD = $(PRE_PUSH_BUDGETS_COLD)
@@ -392,10 +413,11 @@ licence-check-test:
 # CI's checks job gives the pull request's or merge group's base as
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
 # tools/code_structure.py is the same in every repository that runs it.
-check-structure: check-structure-selftest check-interims check-pins check-licences check-size check-baselines
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
+	@$(PY) tools/report_build.py --self-test
 
 check-interims:
 	@$(PY) tools/code_structure.py interims
@@ -411,6 +433,15 @@ check-size:
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+	@$(PY) tools/crate_split.py --self-test
+	@$(PY) tools/crate_split.py check --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+
+# S1: each crate's edges are the ones tools/crate-layers.toml lists, in its
+# layer, nothing depends on a binary crate, and the binaries that link a store
+# or a dashboard part are the ones its row names. The tree's state only.
+check-layers:
+	@$(PY) tools/check_layers.py --self-test
+	@$(PY) tools/check_layers.py --repo-root .
 
 # Storage separation without API separation is decorative: two stores fuse into
 # one the moment a second component links against either, because from then on
@@ -603,7 +634,24 @@ test: tests-image
 # an earlier run -- one killed, whose drops never ran -- is named as that and
 # never blamed on this one; and a failed run is checked for leftovers too, a
 # failed test's being what PO 65 is about (review c5p M2, L5).
+#
+# It starts from a fresh test database: one an earlier run left up holds that
+# run's rows, and a suite run over them is slower for it. The compose project
+# is named for the checkout's directory, so another checkout's run can share
+# it; the database is taken down only when nothing else of the project is
+# running, and the run refuses otherwise rather than pull it from under one.
 test-store: network tests-image
+	@mkdir -p .junit
+	@project="$$($(COMPOSE_TEST) config --format json | $(PY) -c 'import json, sys; print(json.load(sys.stdin)["name"])')" \
+		|| { echo "test-store FAILED: compose could not name its project" >&2; exit 1; }; \
+	running="$$(docker ps --filter "label=com.docker.compose.project=$$project" \
+		--format '{{.Label "com.docker.compose.service"}}{{if eq (.Label "com.docker.compose.oneoff") "True"}} (a run){{end}}' \
+		| grep -vx postgres | sort -u | paste -sd, -)"; \
+	if [ -n "$$running" ]; then \
+		echo "test-store FAILED: compose project $$project has a run in flight ($$running); it starts from a fresh test database, so run it when that has ended" >&2; exit 1; \
+	fi; \
+	$(COMPOSE_TEST) down >/dev/null 2>&1 \
+		|| { echo "test-store FAILED: the test database left by an earlier run could not be taken down" >&2; exit 1; }
 	@$(COMPOSE_TEST) up -d --wait postgres >/dev/null 2>&1 \
 		&& $(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -Atc "$(STORE_LEFTOVERS)" \
 			>.test-store-before \
@@ -4129,6 +4177,10 @@ lint:
 	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target lint $(VERDICT) . >/dev/null 2>&1 \
 		|| { echo "lint FAILED; see it with:" >&2; \
 		     echo "  DOCKER_BUILDKIT=1 docker build -f Dockerfile.rust --target lint --progress=plain ." >&2; exit 1; }
+	@# check-layers reads the manifests on the host; cargo's own reading of them
+	@# must agree, or a manifest form the host's parse misses would pass unseen.
+	@$(DOCKER) run --rm --network none -v "$(CURDIR)":/w:ro -w /w -e CARGO_HOME=/tmp/cargo rust:$(RUST_VERSION)-slim-bookworm \
+		cargo metadata --no-deps --format-version 1 --offline | $(PY) tools/check_layers.py --metadata -
 	@echo "lint OK: formatting and clippy clean"
 
 # Formatting is applied in a container and written back, because the host has no

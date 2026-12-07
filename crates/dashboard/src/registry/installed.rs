@@ -64,7 +64,7 @@ pub fn runs_here(version: &PluginVersion, listings: &[PluginListing]) -> Result<
     let Some(listed) = listed_of(version, listings) else {
         return Ok(());
     };
-    match meridian_sidecar::contract::admit(&listed.schema_version) {
+    match meridian_grants::contract::admit(&listed.schema_version) {
         Ok(_) => Ok(()),
         Err(_) => Err(format!(
             "needs contract {}; this deployment runs v{}",
@@ -73,7 +73,7 @@ pub fn runs_here(version: &PluginVersion, listings: &[PluginListing]) -> Result<
             } else {
                 listed.schema_version.as_str()
             },
-            meridian_sidecar::contract::CONTRACT_CURRENT
+            meridian_grants::contract::CONTRACT_CURRENT
         )),
     }
 }

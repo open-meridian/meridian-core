@@ -28,6 +28,10 @@ v31b	tools/chart_restricted.py	the runtime image runs as root until K2 gives it 
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
+v31b	tools/crate-layers.toml	one crate holds all eleven binaries and links every component, until each binary has its own crate.
+v31b	tools/crate-layers.toml	the dashboard is one crate until it is cut into its base, sign-in, admin, pages and MCP crates.
+v31b	tools/crate-split.toml	the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
+v31b	tools/crate_split.py	this script and its map are deleted by the change that ends the crate split.
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the platform runs read meridian-platform's main, as design's gates read their siblings; pinned to a platform commit with the bundle

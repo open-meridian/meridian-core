@@ -422,7 +422,7 @@ fn vendor_section(page: &Page, section: &str, present: &[&str]) -> (String, Stri
 /// reads; an event it subscribes to it hears; a command, or an event it
 /// publishes and does not hear, it publishes.
 fn role_rows(role: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let contract = meridian_sidecar::Contract::embedded();
+    let contract = meridian_grants::Contract::embedded();
     let named = contract.component(role);
     let (mut reads, mut hears, mut publishes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for topic in &named.subscribe {
