@@ -13,6 +13,7 @@
 //! With one group, the default, group 0 owns every partition and nothing is
 //! handed on.
 
+use meridian_bus::constants::TOP;
 use sha2::{Digest, Sha256};
 
 /// This member's writer group (`MERIDIAN_WRITER_GROUP`, approved
@@ -294,6 +295,34 @@ fn weight(partition: &str, group: u32) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(first)
+}
+
+/// A partition ID read: its dataset and its range. An ID that does not end
+/// in a range is a dataset's full range.
+pub fn parse(partition: &str) -> (&str, u16, u16) {
+    if let Some((dataset, range)) = partition.rsplit_once('/') {
+        if let Some((lo, hi)) = range.split_once('-') {
+            let hex = |said: &str| {
+                (said.len() == 4
+                    && said
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .then(|| u16::from_str_radix(said, 16).ok())
+                .flatten()
+            };
+            if let (Some(lo), Some(hi)) = (hex(lo), hex(hi)) {
+                if lo <= hi && !dataset.is_empty() {
+                    return (dataset, lo, hi);
+                }
+            }
+        }
+    }
+    (partition, 0, TOP)
+}
+
+/// The dataset a partition is a range of.
+pub fn dataset_of(partition: &str) -> &str {
+    parse(partition).0
 }
 
 #[cfg(test)]

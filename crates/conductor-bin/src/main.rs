@@ -24,15 +24,15 @@
 use std::sync::{Arc, Mutex};
 
 use meridian_conductor::Conductor;
+use meridian_conductor_bin::{
+    key_at, platform_from_env, report_forever, PlatformRegistries, PlatformUpstream,
+    RegistryRelease,
+};
 use meridian_config::store::StoreError;
 use meridian_config::PostgresStore;
 use meridian_domain::v1::{EnrolWithCodeRequest, EnrolmentState};
 use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
-};
-use meridian_runtime::{
-    key_at, platform_from_env, report_forever, PlatformRegistries, PlatformUpstream,
-    RegistryRelease,
 };
 
 fn main() {
@@ -75,7 +75,7 @@ fn run() -> Result<(), String> {
     // report is one JSON object on stdout; blocked exits non-zero, which
     // stops the upgrade before anything changes.
     if command.as_deref() == Some("preflight") {
-        use meridian_runtime::preflight::{overall, report_json, run, Inputs, Verdict};
+        use meridian_conductor_bin::preflight::{overall, report_json, run, Inputs, Verdict};
         let findings = run(&Inputs::from_env(meridian_member::now_ns()));
         for f in &findings {
             eprintln!("{:<11} {:<22} {}", f.verdict.word(), f.check, f.why);
@@ -114,8 +114,8 @@ fn run() -> Result<(), String> {
     // The database's members compared, and a standby whose copy is bad
     // re-cloned (step 3b part 4): the chart's replica scrub Job, once.
     if command.as_deref() == Some("replicas") {
-        let setup = meridian_runtime::replicas::Setup::from_env()?;
-        let said = meridian_runtime::replicas::run(&setup)?;
+        let setup = meridian_conductor_bin::replicas::Setup::from_env()?;
+        let said = meridian_conductor_bin::replicas::run(&setup)?;
         println!("{said}");
         return Ok(());
     }
@@ -507,9 +507,9 @@ fn run() -> Result<(), String> {
         // control partition; the chart's values as the release states them
         // (MERIDIAN_RESILIENCE_VALUES), or what runs where the chart says
         // none.
-        meridian_runtime::resilience::serve(
+        meridian_conductor_bin::resilience::serve(
             &bus,
-            meridian_runtime::resilience::Answering {
+            meridian_conductor_bin::resilience::Answering {
                 heard,
                 restarts: pods,
                 own: Arc::new(move || {
@@ -518,7 +518,7 @@ fn run() -> Result<(), String> {
                 cluster: meridian_first_run::cluster::ApiServer::in_cluster(clock())
                     .ok()
                     .map(Arc::new),
-                values: meridian_runtime::resilience::values_from_env(),
+                values: meridian_conductor_bin::resilience::values_from_env(),
                 history: Default::default(),
             },
         );
@@ -757,9 +757,10 @@ async fn enrol_with_code(
             // Whole and synced, as the key beside it is: a marker lost or
             // emptied by a power loss is an enrolled deployment that reads as
             // not enrolled, or as enrolled under no fingerprint.
-            if let Err(failed) =
-                meridian_runtime::durable::write_whole(&marker, enrolled.fingerprint.as_bytes())
-            {
+            if let Err(failed) = meridian_conductor_bin::durable::write_whole(
+                &marker,
+                enrolled.fingerprint.as_bytes(),
+            ) {
                 tracing::warn!(
                     %failed,
                     "the key is enrolled and the marker could not be written; \
@@ -876,7 +877,8 @@ fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
 /// the launch from the nodes the release's pods run on, as the resilience
 /// profile counts them.
 fn several_pods() -> meridian_config::Several {
-    let Some(values) = meridian_runtime::resilience::values_from_env().filter(|v| v.stated) else {
+    let Some(values) = meridian_conductor_bin::resilience::values_from_env().filter(|v| v.stated)
+    else {
         return meridian_config::Several::default();
     };
     let nodes: Arc<dyn Fn() -> Result<usize, String> + Send + Sync> = Arc::new(|| {
@@ -885,7 +887,7 @@ fn several_pods() -> meridian_config::Several {
         let list = tokio::runtime::Handle::current()
             .block_on(api.pods())
             .map_err(|failed| failed.0)?;
-        Ok(meridian_runtime::resilience::pods_of(&list)
+        Ok(meridian_conductor_bin::resilience::pods_of(&list)
             .into_iter()
             .filter(|pod| !pod.node.is_empty())
             .map(|pod| pod.node)

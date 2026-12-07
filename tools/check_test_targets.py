@@ -17,9 +17,10 @@ Naming it is not the same as running it, and this gate does not claim to check
 the second thing. What it removes is the case nobody notices.
 
 A crate's tests can also be one binary of modules, `tests/<name>/main.rs`
-(the runtime's, ruling 354, so the whole runtime is linked once rather than
-once a file). The binary is then named as a file's would be, `--test <name>`,
-and each of its modules by the filter a target selects it with, `<module>::`:
+(the member's and the conductor binary crate's, ruling 354, so each crate is
+linked once rather than once a file). The binary is then named as a file's
+would be, `--test <name>`, and each of its modules by the filter a target
+selects it with, `<module>::`:
 a module no target filters for is the same absent test one binary down.
 """
 

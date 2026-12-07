@@ -64,3 +64,16 @@ pub use meridian_domain::v1::Envelope;
 pub use meridian_pb::v1::MessageMeta;
 
 pub type Result<T> = std::result::Result<T, BusError>;
+
+/// How often a want asked and not answered is asked again.
+pub const ASK_AGAIN_NS: i64 = 60 * 1_000_000_000;
+
+/// How often a standing want is delivered again, the same want under the
+/// same ID: a data plugin restarted -- relaunched, upgraded -- holds nothing it
+/// cannot lose, and the lake hears no registration, so a stream it kept
+/// current resumes on the next delivery, within this.
+pub const REDELIVER_STANDING_NS: i64 = ASK_AGAIN_NS;
+
+/// How often the standing wants are swept for withdrawal, and how often
+/// retention is applied.
+pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(15);

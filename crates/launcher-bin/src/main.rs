@@ -19,16 +19,16 @@ use meridian_domain::v1::{
     RemovePluginRequest,
 };
 use meridian_first_run::cluster::ApiServer;
-use meridian_member::{bus_from_env, required, shutdown, var, Ready};
-use meridian_runtime::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
-use meridian_runtime::launcher::turns::{create_in_turn, remove_in_turn, Removed};
-use meridian_runtime::launcher::{
+use meridian_launcher_bin::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_launcher_bin::launcher::turns::{create_in_turn, remove_in_turn, Removed};
+use meridian_launcher_bin::launcher::{
     archive_account, checked, identity_of, left_of, make_shards_account, manifest,
     one_pod_as_shard, remove_shards_account_once_ended, runs_shared, several, shards_objects,
     shards_template, shared_kept, storage_and_copy, template_for, with_archive, with_limits,
     with_shards, Kind, Objects, Removal, Shapes, StorageShapes, Workloads, CREATE_PLUGIN,
     REMOVE_PLUGIN,
 };
+use meridian_member::{bus_from_env, required, shutdown, var, Ready};
 use prost::Message;
 
 fn main() {
@@ -268,7 +268,7 @@ impl Launcher {
             workload,
             image = request.image,
             live = request.live,
-            archive = meridian_runtime::launcher::archive_allowed(&request),
+            archive = meridian_launcher_bin::launcher::archive_allowed(&request),
             shards = request.shards,
             standby = request.standby,
             storage_copied_from = storage_copied_from.as_deref().unwrap_or_default(),

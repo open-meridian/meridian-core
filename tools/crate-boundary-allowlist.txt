@@ -14,8 +14,10 @@ meridian-street-bin->meridian-street	The same composition root, for the street s
 meridian-bor-bin->meridian-bor	The same composition root, for the book of record: it opens the store and hands it to the service, and calls no store method itself but `rebuild`, the binary's own subcommand.
 meridian-conductor-bin->meridian-config	The composition root for the configuration store: the conductor's binary opens the database and hands it to the service that uses it, joined to the platform through an Upstream. It calls no store method itself.
 meridian-lake-bin->meridian-lake	The same composition root, for the lake (contract v18): it opens the store and hands it to the service, and calls no store method itself.
-meridian-runtime->meridian-instrument	INTERIM(v31b): the replicas check reads the instrument store's change tables, until it moves to its component's crate.
-meridian-runtime->meridian-street	INTERIM(v31b): the upgrade preflight lists the street store's migrations and the replicas check reads its change tables, until each moves to its component's crate.
-meridian-runtime->meridian-bor	INTERIM(v31b): the upgrade preflight lists the book's migrations and resilience reads its control records, until each moves to its component's crate. Its wiring test reads the book's topic names.
-meridian-runtime->meridian-config	INTERIM(v31b): the upgrade preflight lists the configuration store's migrations and reads its access records, the replicas check its change tables and the launcher its registries' listings, until each moves to its component's crate.
-meridian-runtime->meridian-lake	INTERIM(v31b): the upgrade preflight lists the lake's migrations, the replicas check logs its findings, resilience reads its datasets, and the shards and a plugin's serving its topics, until each moves to its component's crate.
+meridian-member->meridian-lake	A test edge only: the broker's tests grant the lake's topics, and the Postgres suites migrate and read its database.
+meridian-member->meridian-street	A test edge only: the Postgres suites start the street store before its database answers.
+meridian-conductor-bin->meridian-bor	A test edge only: the parity tests hold the book's routing against the bus's tables, the upgrade preflight's suite its migrations against its own list, and the wiring test reads its topic names.
+meridian-conductor-bin->meridian-lake	A test edge only: the parity tests hold the lake's routing against the bus's tables, the replicas check's test reads its log names, and the preflight and wiring tests its migrations and topics.
+meridian-conductor-bin->meridian-street	A test edge only: the replicas check's test reads the street store's log names, and the preflight, wiring and outage tests its migrations and service.
+meridian-conductor-bin->meridian-instrument	A test edge only: the replicas check's test reads the instrument store's log names, and the wiring, outage and end-to-end tests its service.
+meridian-sidecar-bin->meridian-lake	A test edge only: a plugin's serving's tests take a shard through an in-memory lake.

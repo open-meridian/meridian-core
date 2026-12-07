@@ -10,12 +10,16 @@
 //! Each binary has a crate of its own, and each is small enough to read in one
 //! sitting, which is the point of them being separate.
 
+pub mod broker;
+pub mod launched;
 pub mod lease;
 pub mod member;
 pub mod probe;
 pub mod provision;
 pub mod reach;
+pub mod resilience;
 pub mod scrub;
+pub mod shards;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1448,6 +1452,33 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
 
     tracing::info!(%role, %schema, "the serving role may read and write what was migrated");
     Ok(())
+}
+
+/// A Kubernetes quantity in bytes: `8Gi`, `512Mi`, `1G`, `1048576`; `1MB` as
+/// NATS writes it, 1,048,576.
+pub fn quantity(said: &str) -> Option<u64> {
+    let said = said.trim();
+    if said.is_empty() {
+        return None;
+    }
+    let split = said
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(said.len());
+    let (number, unit) = said.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let factor: f64 = match unit {
+        "" => 1.0,
+        "Ki" | "KB" | "kb" => 1024.0,
+        "Mi" | "MB" | "mb" => 1024.0 * 1024.0,
+        "Gi" | "GB" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" => 1024.0_f64.powi(4),
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        _ => return None,
+    };
+    Some((number * factor) as u64)
 }
 
 #[cfg(test)]

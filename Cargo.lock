@@ -1813,6 +1813,7 @@ name = "meridian-bor"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "meridian-bor-migrations",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
@@ -1839,11 +1840,14 @@ dependencies = [
  "meridian-changes",
  "meridian-clock",
  "meridian-member",
- "meridian-runtime",
  "tokio",
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "meridian-bor-migrations"
+version = "0.1.0"
 
 [[package]]
 name = "meridian-broker-config-bin"
@@ -1853,7 +1857,6 @@ dependencies = [
  "meridian-first-run",
  "meridian-grants",
  "meridian-member",
- "meridian-runtime",
  "serde_json",
  "tokio",
  "tracing",
@@ -1892,6 +1895,7 @@ dependencies = [
 name = "meridian-changes"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "lz4_flex",
  "meridian-bus",
  "meridian-clock",
@@ -1900,6 +1904,7 @@ dependencies = [
  "prost",
  "r2d2",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -1938,17 +1943,35 @@ dependencies = [
 name = "meridian-conductor-bin"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "libc",
+ "meridian-analytics-engine",
+ "meridian-bor",
+ "meridian-bor-migrations",
  "meridian-bus",
  "meridian-changes",
+ "meridian-clock",
  "meridian-conductor",
  "meridian-config",
+ "meridian-dashboard",
  "meridian-domain",
  "meridian-first-run",
+ "meridian-instrument",
+ "meridian-lake",
+ "meridian-lake-migrations",
  "meridian-member",
- "meridian-runtime",
+ "meridian-pb",
+ "meridian-sidecar",
+ "meridian-street",
+ "meridian-street-migrations",
  "postgres",
  "prost",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2030,7 +2053,6 @@ dependencies = [
  "meridian-dashboard",
  "meridian-first-run",
  "meridian-member",
- "meridian-runtime",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2141,6 +2163,7 @@ dependencies = [
  "meridian-changes",
  "meridian-clock",
  "meridian-domain",
+ "meridian-lake-migrations",
  "meridian-pb",
  "postgres",
  "prost",
@@ -2168,13 +2191,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-lake-migrations"
+version = "0.1.0"
+
+[[package]]
 name = "meridian-launcher-bin"
 version = "0.1.0"
 dependencies = [
+ "meridian-bus",
+ "meridian-clock",
+ "meridian-config",
  "meridian-domain",
  "meridian-first-run",
  "meridian-member",
- "meridian-runtime",
  "prost",
  "serde_json",
  "tokio",
@@ -2187,14 +2216,21 @@ name = "meridian-member"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bcrypt",
  "libc",
+ "meridian-analytics",
  "meridian-budget",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
+ "meridian-config",
+ "meridian-dashboard",
  "meridian-domain",
  "meridian-first-run",
+ "meridian-grants",
+ "meridian-lake",
  "meridian-pb",
+ "meridian-street",
  "postgres",
  "prost",
  "rand 0.8.8",
@@ -2214,44 +2250,6 @@ source = "git+https://github.com/open-meridian/meridian-schema.git?rev=9241fcbbb
 dependencies = [
  "prost",
  "tonic",
-]
-
-[[package]]
-name = "meridian-runtime"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bcrypt",
- "ed25519-dalek",
- "hyper-util",
- "libc",
- "meridian-analytics",
- "meridian-analytics-engine",
- "meridian-bor",
- "meridian-bus",
- "meridian-changes",
- "meridian-clock",
- "meridian-conductor",
- "meridian-config",
- "meridian-dashboard",
- "meridian-domain",
- "meridian-first-run",
- "meridian-instrument",
- "meridian-lake",
- "meridian-member",
- "meridian-pb",
- "meridian-sidecar",
- "meridian-street",
- "postgres",
- "prost",
- "rand 0.8.8",
- "reqwest",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tonic",
- "tracing",
 ]
 
 [[package]]
@@ -2284,16 +2282,22 @@ dependencies = [
 name = "meridian-sidecar-bin"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "hyper-util",
  "meridian-budget",
+ "meridian-bus",
  "meridian-changes",
+ "meridian-clock",
  "meridian-domain",
+ "meridian-lake",
  "meridian-member",
  "meridian-pb",
- "meridian-runtime",
  "meridian-sidecar",
+ "prost",
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tonic",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2307,6 +2311,7 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",
+ "meridian-street-migrations",
  "postgres",
  "prost",
  "r2d2",
@@ -2329,6 +2334,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "meridian-street-migrations"
+version = "0.1.0"
 
 [[package]]
 name = "meridian-symbology"

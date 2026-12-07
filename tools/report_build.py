@@ -67,8 +67,9 @@ STORE_SUITES = [
     ("lake", ["-p", "meridian-lake", "--test", "postgres"]),
     ("config", ["-p", "meridian-config", "--test", "postgres"]),
     ("dashboard", ["-p", "meridian-dashboard", "--test", "postgres"]),
-    ("runtime", ["-p", "meridian-runtime", "--test", "it", "--", "grants::", "waiting::", "preflight::",
-                 "probe::", "serving::", "scratch::", "database_rights::"]),
+    ("member", ["-p", "meridian-member", "--test", "postgres", "-p", "meridian-conductor-bin", "--test", "postgres",
+                "--", "grants::", "waiting::", "preflight::", "probe::", "serving::", "scratch::",
+                "database_rights::"]),
 ]
 PROTOS = Path("proto/meridian/v1")
 DOMAIN = "meridian-domain"

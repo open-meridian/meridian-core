@@ -529,7 +529,7 @@ impl PostgresStore {
             member,
             started_at_ns,
             finished_at_ns,
-            log_finding,
+            meridian_changes::integrity::logged_bytes("lake", LOG_PREFIX, LOG_HEAD),
         )
         .map_err(unavailable)
     }
@@ -5864,8 +5864,10 @@ fn raise(
     )?;
     // And in the control partition, in the same transaction (contract v30,
     // stage D): the record the conductor reads.
-    log_record(
+    meridian_changes::captured::log_control_bytes(
         tx,
+        LOG_PREFIX,
+        LOG_HEAD,
         &meridian_changes::records::Record::TookOver(meridian_changes::records::took_over(
             "lake",
             by,
@@ -5951,8 +5953,10 @@ fn record_adopted(
         ],
     )?;
     if made == 1 {
-        log_record(
+        meridian_changes::captured::log_control_bytes(
             &mut tx,
+            LOG_PREFIX,
+            LOG_HEAD,
             &meridian_changes::records::Record::TookOver(meridian_changes::records::took_over(
                 "lake",
                 &by,
@@ -6069,47 +6073,11 @@ fn end_deposed_holders(
     Ok(ended)
 }
 
-/// A finding of the lake's, kept for the first time, appended to its
-/// `control` partition in `tx` as its `IntegrityFinding` (contract v30,
-/// stage D): the scrub's, and the replica scrub Job's.
-pub fn log_finding(
-    tx: &mut Transaction<'_>,
-    finding: &meridian_changes::integrity::Finding,
-    found_at_ns: i64,
-) -> std::result::Result<(), postgres::Error> {
-    log_record(
-        tx,
-        &meridian_changes::records::Record::Finding(meridian_changes::records::finding(
-            "lake",
-            meridian_domain::v1::IntegrityCheck::RowDigest,
-            finding,
-            found_at_ns,
-        )),
-        found_at_ns,
-    )
-}
-
-/// Append one of the lake's own records to its `control` partition in `tx`
-/// (contract v30, stage D; [`meridian_changes::records`]): the next
-/// sequence from the control head row, under that row's lock and its epoch
-/// now, its body the record's protobuf, as the lake's other control kinds.
-/// Its followers pass over the kind; the conductor reads it.
-fn log_record(
-    tx: &mut Transaction<'_>,
-    record: &meridian_changes::records::Record,
-    at_ns: i64,
-) -> std::result::Result<(), postgres::Error> {
-    let (kind, body) = meridian_changes::records::to_bytes(record);
-    tx.execute(
-        "WITH next AS (
-            UPDATE lake_change_head SET sequence = sequence + 1
-             WHERE partition = 'control' RETURNING sequence, epoch)
-         INSERT INTO lake_control_change (sequence, epoch, committed_at_ns, kind, body)
-         SELECT next.sequence, next.epoch, $1, $2, $3 FROM next",
-        &[&at_ns, &kind, &body],
-    )?;
-    Ok(())
-}
+/// The lake's log's names, by which its own records are appended to its
+/// `control` partition: its control change table `{LOG_PREFIX}_control_change`
+/// and its head table ([`meridian_changes::captured::log_control_bytes`]).
+pub const LOG_PREFIX: &str = "lake";
+pub const LOG_HEAD: &str = "lake_change_head";
 
 /// [`PostgresStore::scrub`]'s reading, its errors Postgres's own so a page
 /// failing its checksum is told apart.

@@ -11,7 +11,9 @@ The map names a base commit and what moves from there:
                  stays at `from` (a re-export), else `from` goes
     [[take]]     the lines of `from` starting at the line `start` and ending
                  before the line `stop_before` (each found once), appended to
-                 `to` in the map's order
+                 `to` in the map's order, or put before its line `before`
+                 (found once) where given; a `to` the base has starts as the
+                 base has it
     [[new]]      a file the move needs that has no source: a manifest, or a
                  crate root of `mod`s and `use`s; a [[take]]'s `to` starts
                  with its text
@@ -121,6 +123,16 @@ def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | None], list[str]]
             continue
         taken = lines[starts[0]:stops[0]]
         out[src] = "".join(lines[:starts[0]] + lines[stops[0]:])
+        if dst not in out and exists_at_base(dst):
+            out[dst] = git(root, "show", f"{base}:{dst}")
+        if "before" in entry:
+            into = (out.get(dst) or "").splitlines(keepends=True)
+            at = [i for i, line in enumerate(into) if line.rstrip("\n") == entry["before"]]
+            if len(at) != 1:
+                problems.append(f"[[take]] {dst}: `before` must be one line of it (found {len(at)})")
+                continue
+            out[dst] = "".join(into[:at[0]] + taken + into[at[0]:])
+            continue
         # One newline at the end, as rustfmt has it, whatever the last take
         # carried after it.
         out[dst] = ((out.get(dst) or "") + "".join(taken)).rstrip("\n") + "\n"
@@ -250,8 +262,11 @@ def self_test() -> int:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(text, encoding="utf-8")
 
-        write("crates/a/src/lib.rs", "pub mod x;\n\nfn kept() {}\n\nfn taken() {}\n\nfn after() {}\n")
+        write("crates/a/src/lib.rs",
+              "pub mod x;\n\nfn kept() {}\n\nfn taken() {}\n\nfn after() {}\n\nfn last() {}\n// end\n")
         write("crates/a/src/x.rs", "use crate::y;\npub fn x() {}\n")
+        write("crates/c/src/lib.rs", "pub fn c() {}\n\n#[cfg(test)]\nmod tests;\n")
+        write("crates/c/src/more.rs", "pub fn more() {}\n")
         write("tools/.keep", "")
         g("add", "-A")
         g("commit", "-qm", "base")
@@ -262,6 +277,10 @@ def self_test() -> int:
                   '[[new]]\npath = "crates/b/src/lib.rs"\ntext = "//! b\\npub mod x;\\n"\n'
                   '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/b/src/lib.rs"\n'
                   'start = "fn taken() {}"\nstop_before = "fn after() {}"\n'
+                  '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/c/src/lib.rs"\n'
+                  'start = "fn after() {}"\nstop_before = "fn last() {}"\nbefore = "#[cfg(test)]"\n'
+                  '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/c/src/more.rs"\n'
+                  'start = "fn last() {}"\nstop_before = "// end"\n'
                   '[[rewrite]]\npath = "crates/b/src/x.rs"\nold = "crate::y"\nnew = "a::y"\n')
         write(MAP, mapped)
         expect("apply runs", apply(root) == 0)
@@ -269,6 +288,13 @@ def self_test() -> int:
         expect("apply left the re-export", (root / "crates/a/src/x.rs").read_text() == "pub use b::x;\n")
         expect("apply took the lines",
                (root / "crates/b/src/lib.rs").read_text() == "//! b\npub mod x;\nfn taken() {}\n")
+        expect("apply put lines before a line of a file the base has",
+               (root / "crates/c/src/lib.rs").read_text()
+               == "pub fn c() {}\n\nfn after() {}\n\n#[cfg(test)]\nmod tests;\n")
+        expect("apply appended to a file the base has",
+               (root / "crates/c/src/more.rs").read_text() == "pub fn more() {}\nfn last() {}\n")
+        expect("apply left the rest", (root / "crates/a/src/lib.rs").read_text()
+               == "pub mod x;\n\nfn kept() {}\n\n// end\n")
         g("add", "-A")
         g("commit", "-qm", "the move")
         expect("a move as the map makes it passes", check(root, base) == 0)
@@ -286,6 +312,12 @@ def self_test() -> int:
         expect("a function the map writes by hand is refused", check(root, base) == 1)
         g("reset", "-q", "--hard", "HEAD~1")
 
+        # A `before` line the file does not have.
+        write(MAP, mapped.replace('before = "#[cfg(test)]"', 'before = "#[cfg(not(test))]"'))
+        g("commit", "-qam", "a before that is not there")
+        expect("a `before` line not in the file is refused", check(root, base) == 1)
+        g("reset", "-q", "--hard", "HEAD~1")
+
         # A rewrite that finds nothing.
         write(MAP, mapped.replace('old = "crate::y"', 'old = "crate::z"'))
         g("commit", "-qam", "a stale rewrite")
@@ -294,8 +326,8 @@ def self_test() -> int:
 
         # A file gone to another crate with no entry; the map unchanged.
         later = g("rev-parse", "HEAD").strip()
-        (root / "crates/c/src").mkdir(parents=True)
-        g("mv", "crates/a/src/lib.rs", "crates/c/src/lib.rs")
+        (root / "crates/d/src").mkdir(parents=True)
+        g("mv", "crates/a/src/lib.rs", "crates/d/src/lib.rs")
         g("commit", "-qm", "a move by hand")
         expect("a move with no map entry is refused, the map unchanged", check(root, later) == 1)
         g("reset", "-q", "--hard", "HEAD~1")
@@ -309,8 +341,9 @@ def self_test() -> int:
     if failures:
         print("crate_split self-test FAILED:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
-    print("crate_split self-test OK: a move as the map makes it passes; an edit carried with it, a "
-          "function written by hand, a rewrite finding nothing, a move with no entry and a map from "
+    print("crate_split self-test OK: a move as the map makes it passes, a take put before a line of a "
+          "file the base has too; an edit carried with it, a function written by hand, a `before` "
+          "line not there, a rewrite finding nothing, a move with no entry and a map from "
           "another base are refused")
     return 0
 
