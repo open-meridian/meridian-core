@@ -26,6 +26,9 @@ import urllib.request
 
 import rollout
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import chart_restricted  # noqa: E402
+
 # What home's header shows a deployment admin and nobody else: the gear to
 # Settings, named for a screen reader.
 ADMIN_HOME = 'href="/admin" aria-label="Settings"'
@@ -640,6 +643,9 @@ def main():
     ).splitlines()[-1]
     s.check(enrolment_code.startswith("ENR-"), "and it has an enrolment code to carry")
 
+    if ENFORCED_INSTALL:
+        enforced_install(s)
+
     if DRIVER == "cli":
         print("B-E: meridian up, answering the wizard from a file", flush=True)
         by_cli(s, deployment_id, enrolment_code)
@@ -837,6 +843,8 @@ def main():
         access_rules(s)
 
     footprint(s)
+    if not UPGRADE_FROM:
+        restricted(s)
 
     print("G: the administrator the wizard named", flush=True)
     # The thing no other test here can reach: the Job wrote the name into a
@@ -913,6 +921,9 @@ def main():
         told_by_helms_own_entry(s)
         upgraded(s)
         kept_by_the_first_upgrade(s, held)
+        # Held once every pod is this checkout's chart's: the published
+        # chart's were rendered before the restricted defaults.
+        restricted(s)
         # The lake's rows partitioned by the upgrade's own migration (step
         # 3d, stage T; the resilience spec's section 15, the online
         # conversions): `lake_row` a partitioned table over what the release
@@ -1418,6 +1429,100 @@ def access_rules(s):
             f"the database's access rules from database.brought.pgHba admit a role over the network: {admitted}")
     s.check(refused[0] != 0 and "pg_hba.conf rejects connection" in refused[1],
             f"and refuse the role they name, its password right: {refused}")
+
+
+# The chart installed where Pod Security's restricted level is enforced (v31b
+# item 7), ahead of this run's own install.
+# INTERIM(v31b): off until K2 gives the runtime image and each pod holding a volume a numeric user of its own, so restricted admits them; K2 turns it on and removes this marker
+ENFORCED_INSTALL = False
+
+
+def enforced_install(s):
+    """The chart into a namespace of its own labelled enforce=restricted,
+    with a deployment of its own on the platform: the registry off (its node
+    proxy's host port is refused at baseline until v33), every pod of the
+    release admitted and Ready, and `meridian status` serving. Uninstalled
+    and its namespace deleted after, before this run's own install."""
+    namespace, release = f"{NAMESPACE}-restricted", f"{RELEASE}-restricted"
+    print(f"R0: installed in {namespace}, where Pod Security's restricted level is enforced", flush=True)
+    deployment_id = platform(
+        "register_deployment", "--organisation", "E2E", "--deployment", f"{release}-{RUN}"
+    ).splitlines()[-1]
+    enrolment_code = platform("issue_enrolment_code", "--deployment", deployment_id).splitlines()[-1]
+    run("kubectl", "create", "namespace", namespace)
+    run("kubectl", "label", "namespace", namespace, "pod-security.kubernetes.io/enforce=restricted",
+        "pod-security.kubernetes.io/warn=restricted", "pod-security.kubernetes.io/audit=restricted")
+    wait_for(
+        f"the default service account in {namespace}",
+        lambda: subprocess.run(
+            ["kubectl", "--namespace", namespace, "get", "serviceaccount", "default"], capture_output=True,
+        ).returncode == 0,
+        seconds=120,
+    )
+    values = [
+        "--set", f"deployment.id={deployment_id}",
+        "--set", f"deployment.enrolmentCode={enrolment_code}",
+        "--set", f"platform.address={PLATFORM_FROM_POD}",
+        "--set", "registry.enabled=false",
+    ]
+    if IMAGE:
+        repository, _, tag = IMAGE.rpartition(":")
+        values += ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
+    try:
+        installed = subprocess.run([HELM, "install", release, CHART, "--namespace", namespace, *values],
+                                   capture_output=True, text=True, errors="replace")
+        s.check(installed.returncode == 0, f"helm install where restricted is enforced: exit {installed.returncode}"
+                + (f": {installed.stderr.strip()[-300:]}" if installed.returncode else ""))
+
+        def refused():
+            # A pod restricted refuses is never made: its ReplicaSet,
+            # StatefulSet or Job says why in its events.
+            said = subprocess.run(["kubectl", "--namespace", namespace, "get", "events", "-o", "json"],
+                                  capture_output=True, text=True, errors="replace")
+            return sorted({e.get("message", "")[:200] for e in json.loads(said.stdout or "{}").get("items", [])
+                           if "violates PodSecurity" in e.get("message", "")})
+
+        def ready():
+            said = json.loads(subprocess.run(
+                ["kubectl", "--namespace", namespace, "get", "pods", "-l", f"app.kubernetes.io/instance={release}",
+                 "-o", "json"], capture_output=True, text=True, errors="replace").stdout or "{}").get("items", [])
+            serving = [p for p in said if p.get("status", {}).get("phase") != "Succeeded"]
+            return bool(serving) and all(
+                any(c.get("type") == "Ready" and c.get("status") == "True"
+                    for c in p.get("status", {}).get("conditions", []))
+                for p in serving) and not refused()
+
+        try:
+            wait_for(f"every pod in {namespace} Ready", ready, seconds=600)
+            s.check(True, "every pod of the release admitted where restricted is enforced, and Ready")
+        except SystemExit:
+            s.check(False, "every pod of the release admitted where restricted is enforced, and Ready; refused: "
+                    + ("; ".join(refused()[:4]) or "none, but not every pod is Ready"))
+        kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
+        status = subprocess.run(
+            ["docker", "run", "--rm", "--network", "host",
+             "-v", f"{kubeconfig}:/kube/config:ro", "-e", "KUBECONFIG=/kube/config",
+             CLI_IMAGE, "status", "--release", release, "-n", namespace],
+            capture_output=True, text=True, errors="replace")
+        for line in status.stdout.splitlines():
+            print(f"    {line}", flush=True)
+        s.check(status.returncode == 0, f"meridian status serves it: exit {status.returncode}"
+                + (f": {status.stderr.strip()[-300:]}" if status.returncode else ""))
+    finally:
+        subprocess.run([HELM, "uninstall", release, "--namespace", namespace, "--wait"], capture_output=True)
+        subprocess.run(["kubectl", "delete", "namespace", namespace, "--wait", "--timeout=300s"],
+                       capture_output=True)
+
+
+def restricted(s):
+    """Pod Security's restricted level on the namespace (v31b item 7): warn
+    and audit labelled on it, and every pod of the release the API server
+    would refuse under enforce=restricted one tools/chart_restricted.py's
+    exceptions name, the check's own reading of each pod agreeing with the
+    server's."""
+    print("R: the release's pods, at Pod Security's restricted level", flush=True)
+    s.check(chart_restricted.cluster(NAMESPACE, f"{RELEASE}-meridian-runtime") == 0,
+            "every pod the API server would refuse at restricted is one the exceptions list")
 
 
 def footprint(s):

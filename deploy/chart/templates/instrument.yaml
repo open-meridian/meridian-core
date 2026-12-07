@@ -30,10 +30,8 @@ spec:
       {{- end }}
     spec:
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "instrument" "values" $.Values.instrument) | nindent 6 }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: instrument
           image: "{{ .Values.image.repository }}:{{ .Values.instrument.image.tag | default .Values.image.tag }}"

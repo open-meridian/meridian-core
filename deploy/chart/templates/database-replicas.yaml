@@ -42,10 +42,8 @@ spec:
             meridian.dev/component: database-scrub
         spec:
           restartPolicy: Never
-          {{- with .Values.podSecurityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 12 }}
           containers:
             - name: replicas
               image: "{{ .Values.image.repository }}:{{ .Values.conductor.image.tag | default .Values.image.tag }}"
