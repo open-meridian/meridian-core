@@ -20,7 +20,7 @@ use meridian_pb::v1::{
 use prost::Message;
 
 use super::store::OwnChange;
-use crate::web::App;
+use crate::admin::Admin;
 
 /// ReadPreparedCall on the bus (W4.14).
 pub const PREPARED_CALL: &str = "platform.config.query.read-prepared-call";
@@ -31,7 +31,7 @@ pub const SET_OWN_SETTINGS: &str = "platform.config.command.set-own-settings";
 pub const MOST_BYTES: usize = 32 * 1024;
 
 /// What the plugin declared per_person, by the records the conductor keeps.
-pub fn declared(app: &App, instance: &str) -> Vec<SettingDeclaration> {
+pub fn declared(app: &Admin, instance: &str) -> Vec<SettingDeclaration> {
     app.records
         .current(app.clock.now_ns())
         .ok()
@@ -83,7 +83,7 @@ pub fn checked_value(
 }
 
 /// SetOwnSettings, for the person the sidecar stamped on the envelope.
-pub fn set(app: &App, envelope: &Envelope) -> Result<SetOwnSettingsReply, String> {
+pub fn set(app: &Admin, envelope: &Envelope) -> Result<SetOwnSettingsReply, String> {
     let meta = envelope.meta.clone().unwrap_or_default();
     let instance = meta.publisher_instance_id;
     if !crate::plugins::is_instance(&instance) {
@@ -177,7 +177,7 @@ pub fn set(app: &App, envelope: &Envelope) -> Result<SetOwnSettingsReply, String
 
 /// The person's own values for the claims of their request to `instance`:
 /// only what the plugin still declares per_person, within the bound.
-pub async fn for_claims(app: &App, instance: &str, subject: &str) -> Vec<SettingValue> {
+pub async fn for_claims(app: &Admin, instance: &str, subject: &str) -> Vec<SettingValue> {
     let declared: Vec<String> = declared(app, instance)
         .into_iter()
         .map(|declaration| declaration.name)
@@ -203,7 +203,7 @@ pub async fn for_claims(app: &App, instance: &str, subject: &str) -> Vec<Setting
 }
 
 /// Answer PluginSetsOwnSettings on the bus, from now on.
-pub fn serve(app: Arc<App>) {
+pub fn serve(app: Arc<Admin>) {
     let setting = Arc::clone(&app);
     app.bus.serve(SET_OWN_SETTINGS, move |envelope| {
         let reply = set(&setting, &envelope)?;

@@ -19,8 +19,8 @@ use meridian_domain::v1::{
 use prost::Message;
 use serde_json::{json, Value};
 
+use crate::admin::Admin;
 use crate::html::escape;
-use crate::web::App;
 
 pub mod notices;
 
@@ -137,7 +137,7 @@ pub fn receive(
 }
 
 /// Answer the monitor's topic on the bus, from now on.
-pub fn serve(app: Arc<App>) {
+pub fn serve(app: Arc<Admin>) {
     let clock = Arc::clone(&app.clock);
     app.bus.serve(REPORT_LATENCY, move |envelope| {
         let publisher = envelope

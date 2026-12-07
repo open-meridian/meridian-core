@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use meridian_domain::v1::{AccessRecords, DatasetGap, GapCause, GapState};
 
+use crate::admin::Admin;
 use crate::latency::notices::Notice;
-use crate::web::App;
 
 /// The notice's kind (ruled 2026-11-11), a lowercase past tense as the
 /// inbox's kinds are.
@@ -136,7 +136,7 @@ pub fn unfiled(gaps: &[DatasetGap], filed: &mut BTreeSet<String>) -> Vec<Dataset
 
 /// Every gap the lake holds, its latest state each, up to [`PAGES_MOST`]
 /// pages.
-async fn every_gap(app: &App) -> Result<Vec<DatasetGap>, String> {
+async fn every_gap(app: &Admin) -> Result<Vec<DatasetGap>, String> {
     let mut gaps = Vec::new();
     let mut cursor = String::new();
     for _ in 0..PAGES_MOST {
@@ -154,7 +154,7 @@ async fn every_gap(app: &App) -> Result<Vec<DatasetGap>, String> {
 /// filed are read from the notices first; until they are, nothing is filed.
 /// The task is handed back, for the component to end before its runtime
 /// stops.
-pub fn judge_forever(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+pub fn judge_forever(app: Arc<Admin>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut filed: Option<BTreeSet<String>> = None;
         let mut every = tokio::time::interval(ASK_EVERY);

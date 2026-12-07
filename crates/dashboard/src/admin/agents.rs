@@ -35,12 +35,12 @@ pub struct ActLine {
 
 /// Every act the pages set: core's thirteen and the three on a prepared
 /// change, then each running plugin's acts.
-pub fn acts(app: &crate::web::App) -> Vec<ActLine> {
+pub fn acts(app: &crate::admin::Admin) -> Vec<ActLine> {
     let mut lines: Vec<ActLine> = crate::prepared::CORE_PREPARABLE
         .iter()
         .chain(levels::ON_A_PREPARED_CHANGE.iter())
         .filter_map(|name| {
-            crate::mcp::core_spec(name).map(|spec| ActLine {
+            crate::tools::core_spec(name).map(|spec| ActLine {
                 act: name.to_string(),
                 instance: String::new(),
                 title: spec.title.to_string(),

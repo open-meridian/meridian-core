@@ -31,9 +31,9 @@ use super::{
     ask, ask_naming, back, error_line, field, hidden, listings, pull_kind, pull_warning,
     registry_label, token_ok, update_for, widening, Fields, PLUGINS_PATH, READING,
 };
+use crate::admin::Admin;
 use crate::html::escape;
 use crate::session::Session;
-use crate::web::App;
 
 /// A plugin's Versions page: a listing's `organisation/plugin` one path
 /// segment, its slash escaped (the route decodes it back).
@@ -177,7 +177,7 @@ pub fn filter_bar(tab: &str, search: &str, registry: &str, role: &str, roles: &[
 
 /// `?tab=installed`: one row per plugin.
 pub(super) async fn installed(
-    app: &App,
+    app: &Admin,
     session: &Session,
     asked: &HashMap<String, String>,
 ) -> String {
@@ -363,7 +363,7 @@ pub fn sources(versions: &[&PluginVersion]) -> String {
 
 /// `GET /admin/plugins/versions/{name}?show=all`: a plugin's Versions.
 pub(super) async fn versions_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
@@ -673,7 +673,7 @@ fn shards_entered(text: &str) -> Result<u32, String> {
 
 /// `GET /admin/plugins/versions/{name}/launch?version=`: the launch sheet.
 pub(super) async fn launch_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
@@ -865,7 +865,7 @@ fn to_versions(name: &str, done: Result<String, String>) -> Response {
 /// `POST /admin/plugins/versions/launch`: LaunchPlugin, as the launch tool
 /// sends it (W8.3).
 pub(super) async fn launch(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -938,7 +938,7 @@ pub(super) async fn launch(
 
 /// The Launch sheet again, as it was filled, its refusal at Shards.
 async fn launch_sheet_refused(
-    app: &App,
+    app: &Admin,
     session: &Session,
     name: &str,
     version: &str,
@@ -965,7 +965,7 @@ async fn launch_sheet_refused(
 /// `POST /admin/plugins/versions/retire`: RetirePluginVersion (W8.15), its
 /// own record.
 pub(super) async fn retire(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -989,7 +989,7 @@ pub(super) async fn retire(
 }
 
 async fn retire_one(
-    app: &App,
+    app: &Admin,
     session: &Session,
     name: &str,
     version: &str,
@@ -1012,7 +1012,7 @@ async fn retire_one(
 }
 
 /// The versions of `name` this deployment cannot run that no instance runs.
-async fn unrunnable(app: &App, session: &Session, name: &str) -> Result<Vec<String>, String> {
+async fn unrunnable(app: &Admin, session: &Session, name: &str) -> Result<Vec<String>, String> {
     let catalogue = crate::catalogue::catalogue(app).await?;
     let listings = listings(
         app,
@@ -1043,7 +1043,7 @@ async fn unrunnable(app: &App, session: &Session, name: &str) -> Result<Vec<Stri
 /// `GET /admin/plugins/versions/{name}/retire-these`: the confirmation,
 /// naming the count.
 pub(super) async fn retire_these_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
@@ -1083,7 +1083,7 @@ pub(super) async fn retire_these_sheet(
 /// deployment cannot run retired, one record each; refused where the count
 /// confirmed is no longer the count.
 pub(super) async fn retire_these(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {

@@ -2653,7 +2653,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         let history = Arc::new(history);
         // The Partitions tab's three acts, answered as the stores answer
         // them (step 3d, stage M).
-        bus.serve(crate::mcp::resilience::MOVE_LAKE_PARTITION, move |_| {
+        bus.serve(crate::tools::resilience::MOVE_LAKE_PARTITION, move |_| {
             Ok((
                 "meridian.v1.MoveLakePartitionReply".into(),
                 MoveLakePartitionReply {
@@ -2663,7 +2663,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
                 .encode_to_vec(),
             ))
         });
-        bus.serve(crate::mcp::resilience::MOVE_BOOK_PARTITION, move |_| {
+        bus.serve(crate::tools::resilience::MOVE_BOOK_PARTITION, move |_| {
             Ok((
                 "meridian.v1.MoveBookPartitionReply".into(),
                 MoveBookPartitionReply {
@@ -2673,7 +2673,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
                 .encode_to_vec(),
             ))
         });
-        bus.serve(crate::mcp::resilience::SPLIT_PARTITION, move |envelope| {
+        bus.serve(crate::tools::resilience::SPLIT_PARTITION, move |envelope| {
             let asked = meridian_domain::v1::SplitPartitionRequest::decode(&envelope.payload[..])
                 .map_err(|e| e.to_string())?;
             Ok((
@@ -2694,7 +2694,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
                 .encode_to_vec(),
             ))
         });
-        bus.serve(crate::mcp::resilience::MOVE_ACCOUNT, move |envelope| {
+        bus.serve(crate::tools::resilience::MOVE_ACCOUNT, move |envelope| {
             let asked = meridian_domain::v1::MoveAccountRequest::decode(&envelope.payload[..])
                 .map_err(|e| e.to_string())?;
             Ok((
@@ -3021,31 +3021,33 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         });
     }
     let app = Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: Arc::clone(&cache),
-            sessions,
-            delegations: Arc::new(crate::delegation::Delegations::default()),
-            public_url: String::new(),
-            clock: Arc::new(clock),
-            bus: Arc::clone(&bus),
-            oidc: None,
-            directory: None,
-            accounts: None,
-            sign_in_failures: Default::default(),
-            secure_cookies: false,
-            custody: Arc::default(),
-            health,
-            kit: Some(Arc::new(kit)),
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: Arc::clone(&cache),
+                sessions,
+                delegations: Arc::new(crate::delegation::Delegations::default()),
+                public_url: String::new(),
+                clock: Arc::new(clock),
+                bus: Arc::clone(&bus),
+                oidc: None,
+                directory: None,
+                accounts: None,
+                sign_in_failures: Default::default(),
+                secure_cookies: false,
+                custody: Arc::default(),
+                health,
+                kit: Some(Arc::new(kit)),
+            }),
+            plugins: Some(Arc::new(plugins)),
+            registry: None,
+            tickets: Arc::default(),
+            prepared: Arc::default(),
+            service_accounts: Arc::new(service_accounts()),
         }),
-        plugins: Some(Arc::new(plugins)),
-        registry: None,
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets: Arc::default(),
-        prepared: Arc::default(),
-        service_accounts: Arc::new(service_accounts()),
     });
     tokio::spawn(crate::records::refresh_forever(
         bus,

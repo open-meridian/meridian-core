@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value};
 
 use super::{refused, Caller};
 use crate::admin::instruments as page;
-use crate::web::App;
+use crate::admin::Admin;
 
 /// The most completions one call takes, as the row does.
 pub const MOST_COMPLETIONS: usize = 500;
@@ -1184,7 +1184,7 @@ fn version_json(version: &InstrumentVersion) -> Value {
 /// One row on the bus, for the person through the delegation, stamped
 /// beside them (requirement 18).
 pub(super) async fn ask<R: Message + Default>(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     topic: &str,
     request_type: &str,
@@ -1281,7 +1281,7 @@ pub(super) fn bus_refused(
 }
 
 /// The tool, called: its arguments read, the row sent, the answer typed.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
     match spec.name {
         "list_instruments_to_complete" => list(app, caller, &arguments).await,
         "read_instrument" => read(app, caller, &arguments).await,
@@ -1310,7 +1310,7 @@ const WAIT: Duration = Duration::from_secs(5);
 const CHANGING: Duration = Duration::from_secs(20);
 
 async fn list_one(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     instrument_id: &str,
 ) -> Result<Option<InstrumentToComplete>, Value> {
@@ -1338,7 +1338,7 @@ async fn list_one(
     }))
 }
 
-async fn list(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1447,7 +1447,7 @@ fn one_id(arguments: &Value) -> Result<String, Value> {
     }
 }
 
-async fn read(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn read(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let id = match one_id(arguments) {
         Ok(id) => id,
         Err(refusal) => return refusal,
@@ -1464,7 +1464,7 @@ async fn read(app: &App, caller: &Caller, arguments: &Value) -> Value {
 }
 
 /// W3.33 (contract v28): the picker's one search, as the Sources page's.
-async fn find(app: &App, arguments: &Value) -> Value {
+async fn find(app: &Admin, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1510,7 +1510,7 @@ async fn find(app: &App, arguments: &Value) -> Value {
 
 /// W3.1 for a candidate chosen (ruling 774), as the Sources page's picker
 /// brings one in: on the person's behalf, with the delegation's stamp.
-async fn bring_in(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn bring_in(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1555,7 +1555,7 @@ async fn bring_in(app: &App, caller: &Caller, arguments: &Value) -> Value {
 }
 
 /// Ruling 728: the per-source view, as the Sources page draws it.
-async fn sources(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn sources(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let id = match one_id(arguments) {
         Ok(id) => id,
         Err(refusal) => return refusal,
@@ -1585,7 +1585,7 @@ async fn sources(app: &App, caller: &Caller, arguments: &Value) -> Value {
 }
 
 /// W3.30 (contract v26): ListEventGroups, as the instrument page's tab.
-async fn list_event_groups(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_event_groups(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1657,7 +1657,7 @@ async fn list_event_groups(app: &App, caller: &Caller, arguments: &Value) -> Val
     }
 }
 
-async fn history(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn history(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1703,7 +1703,7 @@ async fn history(app: &App, caller: &Caller, arguments: &Value) -> Value {
 }
 
 /// W3.28 (contract v24): the usage report's setting, sent to the conductor.
-async fn set_reports_usage(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_reports_usage(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1744,7 +1744,7 @@ async fn set_reports_usage(app: &App, caller: &Caller, arguments: &Value) -> Val
 
 /// W3.28 (contract v25): the licensed schemes declared, sent to the
 /// conductor, which holds them to the licence list.
-async fn set_licensed_schemes(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_licensed_schemes(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1819,7 +1819,7 @@ fn ids(top: &serde_json::Map<String, Value>, name: &str, problems: &mut Problems
 }
 
 /// W3.26 (contract v24): the migration's lines made, a deployment admin's.
-async fn apply_migration(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn apply_migration(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1859,7 +1859,7 @@ async fn apply_migration(app: &App, caller: &Caller, arguments: &Value) -> Value
 }
 
 /// W3.21: the calendars and rules held, a page at a time.
-async fn list_calendars(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_calendars(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1943,7 +1943,7 @@ async fn list_calendars(app: &App, caller: &Caller, arguments: &Value) -> Value 
 }
 
 /// W3.19: one calendar's days over a range.
-async fn read_calendar(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn read_calendar(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -2015,7 +2015,7 @@ async fn read_calendar(app: &App, caller: &Caller, arguments: &Value) -> Value {
 /// W3.10, each record's own outcome in order: made at a new version,
 /// unchanged where nothing it said differed, or refused naming its fields
 /// by their path in the tool's input.
-async fn complete(app: &App, caller: &Caller, request: CompleteInstrumentsRequest) -> Value {
+async fn complete(app: &Admin, caller: &Caller, request: CompleteInstrumentsRequest) -> Value {
     let asked: Vec<(String, i64)> = request
         .completions
         .iter()
@@ -2085,7 +2085,7 @@ fn results(asked: &[(String, i64)], reply: &CompleteInstrumentsReply, under: &st
     out
 }
 
-async fn accept(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn accept(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -2169,7 +2169,7 @@ async fn accept(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }
 }
 
-async fn merge(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn merge(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -2234,7 +2234,7 @@ async fn merge(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }
 }
 
-async fn ask_platform(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn ask_platform(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let id = match one_id(arguments) {
         Ok(id) => id,
         Err(refusal) => return refusal,

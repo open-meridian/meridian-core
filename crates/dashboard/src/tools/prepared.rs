@@ -24,9 +24,9 @@ use serde_json::{json, Map, Value};
 
 use super::instruments::{object, only, text, Problems};
 use super::{refused, Caller, Spec};
+use crate::admin::Admin;
 use crate::prepared as prep;
 use crate::prepared::store::StepKind;
-use crate::web::App;
 
 const fn spec(
     name: &'static str,
@@ -150,7 +150,7 @@ fn read_top<'a>(
 }
 
 /// The tool, called; and the level its record names.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> (Value, String) {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> (Value, String) {
     let answered = match spec.name {
         "prepare_call" => prepare_call(app, caller, &arguments).await,
         "list_prepared" => list_prepared(app, caller, &arguments).await,
@@ -164,7 +164,7 @@ pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> 
     (answered, String::new())
 }
 
-async fn prepare_call(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn prepare_call(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = read_top(arguments, &["tool", "arguments", "reason"], &mut problems) else {
         return problems.refusal();
@@ -195,7 +195,7 @@ async fn prepare_call(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }
 }
 
-async fn list_prepared(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_prepared(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     read_top(arguments, &[], &mut problems);
     if !problems.is_empty() {
@@ -252,7 +252,7 @@ fn id_of(top: &Map<String, Value>, problems: &mut Problems) -> String {
     id
 }
 
-async fn read_prepared(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn read_prepared(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = read_top(arguments, &["prepared_call_id"], &mut problems) else {
         return problems.refusal();
@@ -301,7 +301,7 @@ async fn read_prepared(app: &App, caller: &Caller, arguments: &Value) -> Value {
     json!({"outcome": "unchanged", "data": data})
 }
 
-async fn make_prepared(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn make_prepared(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = read_top(
         arguments,
@@ -333,7 +333,7 @@ async fn make_prepared(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }
 }
 
-async fn decided(app: &App, caller: &Caller, arguments: &Value, kind: StepKind) -> Value {
+async fn decided(app: &Admin, caller: &Caller, arguments: &Value, kind: StepKind) -> Value {
     let mut problems = Problems::default();
     let Some(top) = read_top(arguments, &["prepared_call_id", "note"], &mut problems) else {
         return problems.refusal();

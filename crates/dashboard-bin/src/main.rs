@@ -578,48 +578,50 @@ fn run() -> Result<(), String> {
                 .map(|values| values.lease_right()),
         );
         let app = Arc::new(App {
-            sign_in: Arc::new(meridian_dashboard::sign_in::SignIn {
-                first_run,
-                wizard: Arc::new(WizardSession::suggesting(
-                    var("MERIDIAN_DASHBOARD_SUGGESTED_URL").unwrap_or_default(),
-                )),
-                records,
-                sessions,
-                delegations,
-                public_url: public_url.clone(),
-                clock,
-                bus,
-                oidc,
-                directory: directory.map(Arc::new),
-                accounts: accounts.clone(),
-                sign_in_failures: Default::default(),
-                secure_cookies,
-                custody,
-                health,
-                kit,
+            admin: Arc::new(meridian_dashboard::admin::Admin {
+                sign_in: Arc::new(meridian_dashboard::sign_in::SignIn {
+                    first_run,
+                    wizard: Arc::new(WizardSession::suggesting(
+                        var("MERIDIAN_DASHBOARD_SUGGESTED_URL").unwrap_or_default(),
+                    )),
+                    records,
+                    sessions,
+                    delegations,
+                    public_url: public_url.clone(),
+                    clock,
+                    bus,
+                    oidc,
+                    directory: directory.map(Arc::new),
+                    accounts: accounts.clone(),
+                    sign_in_failures: Default::default(),
+                    secure_cookies,
+                    custody,
+                    health,
+                    kit,
+                }),
+                plugins,
+                registry,
+                tickets,
+                prepared,
+                service_accounts,
             }),
-            plugins,
-            registry,
             bounds: Arc::default(),
             turns: Arc::default(),
-            tickets,
-            prepared,
-            service_accounts,
         });
         // A plugin's filing and its read-back, answered on the bus for the
         // instance its sidecar names (W4.12): the first topics the
         // dashboard answers.
-        meridian_dashboard::tickets::plugin::serve(Arc::clone(&app));
+        meridian_dashboard::tickets::plugin::serve(Arc::clone(&app.admin));
         // Contract 31's operations the dashboard answers whose build is
         // v32's (F-P6), each UNIMPLEMENTED by a stub of its own.
         meridian_dashboard::not_served::serve(&app.bus);
         // Core's latency monitor (contract v28; W4.16): every plugin's
         // ReportLatency, merged for the Age tab and dashboard__read_data_age.
-        meridian_dashboard::latency::serve(Arc::clone(&app));
+        meridian_dashboard::latency::serve(Arc::clone(&app.admin));
         // Its judge: each whole minute, each episode opened or closed a
         // notice to the people it concerns (W4.16; ruling 427).
         meridian_member::keep(meridian_dashboard::latency::notices::judge_forever(
-            Arc::clone(&app),
+            Arc::clone(&app.admin),
         ));
         // Each component's and plugin's health, asked of the conductor each
         // minute and judged (W6.40; stage M): a restart, a crossed budget,
@@ -628,17 +630,17 @@ fn run() -> Result<(), String> {
         // A gap's notice, once per gap, to every deployment admin (W10.14;
         // contract v30, stage D; `gap_found`, ruled 2026-11-11).
         meridian_member::keep(meridian_dashboard::dataset_gaps::judge_forever(Arc::clone(
-            &app,
+            &app.admin,
         )));
         meridian_member::keep(meridian_dashboard::component_health::judge_forever(
-            Arc::clone(&app),
+            Arc::clone(&app.admin),
         ));
         // The prepared change a page was opened from, and a person's own
         // settings (W4.14, W6.31, contract v20).
-        meridian_dashboard::prepared::serve(Arc::clone(&app));
+        meridian_dashboard::prepared::serve(Arc::clone(&app.admin));
         // A plugin's act called as its role's service account (W4.15,
         // contract v21): made, prepared or refused naming the field.
-        meridian_dashboard::service_accounts::admission::serve(Arc::clone(&app));
+        meridian_dashboard::service_accounts::admission::serve(Arc::clone(&app.admin));
         // The service accounts read once, so whom their prepared changes are
         // shown to is known from the start.
         if let Err(failed) = app.service_accounts.accounts().await {

@@ -24,9 +24,9 @@ use meridian_domain::v1::AccessRecords;
 use super::store::{RunsAs, ServiceAccount, Setting, State as AccountState};
 use super::{Asked, By};
 use crate::admin::people::Person;
+use crate::admin::Admin;
 use crate::html::{crumb_here, crumb_link, escape, page_with, Chrome, Report, Viewer};
 use crate::session::Session;
-use crate::web::App;
 
 /// The routes and parts these pages draw, each against the tool that reads
 /// it or its ruled exception (the plan's "Its pages and tools, under
@@ -50,7 +50,7 @@ pub const PARITY: &[(&str, &str)] = &[
     ),
 ];
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route("/admin/service-accounts", post(define))
         .route("/admin/service-accounts/state", post(set_state))
@@ -296,7 +296,7 @@ pub fn settings_section(
 /// chosen and its level, or nobody; set there by the role's admin among the
 /// accounts granted on it.
 pub fn runs_as_part(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     instance: &str,
     chosen: &[RunsAs],
@@ -408,7 +408,7 @@ pub fn runs_as_part(
 
 /// `POST /admin/service-accounts`: create one, or change one named.
 async fn define(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -458,7 +458,7 @@ async fn define(
 /// `POST /admin/service-accounts/state`: disable (a deployment admin or the
 /// owner), re-enable or remove (a deployment admin).
 async fn set_state(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -512,7 +512,7 @@ fn person_chrome<'a>(session: &'a Session, admin: bool, crumbs: String) -> Chrom
 /// `GET /service-accounts`: the service accounts the person owns, read
 /// only, each with Disable and what it did (W6.34); every one for a
 /// deployment admin.
-async fn owned_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn owned_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     let (session, records) = match crate::admin::gate(&app, &headers, false) {
         Ok(gated) => gated,
         Err(response) => return *response,
@@ -523,7 +523,7 @@ async fn owned_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
         app.service_accounts.runs_as().await,
     ) {
         (Ok(accounts), Ok(chosen)) => (accounts, chosen),
-        (Err(why), _) | (_, Err(why)) => return crate::web::refused(&why),
+        (Err(why), _) | (_, Err(why)) => return crate::admin::refused(&why),
     };
     let mine: Vec<&ServiceAccount> = accounts
         .iter()
@@ -574,7 +574,7 @@ async fn owned_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
 /// and a deployment admin. A prepared change's contents open on its own page,
 /// within the reader's own read access.
 async fn account_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -596,7 +596,7 @@ async fn account_page(
             )),
         )
             .into_response(),
-        Err(why) => return crate::web::refused(&why),
+        Err(why) => return crate::admin::refused(&why),
     };
     let calls = app
         .delegations
@@ -760,7 +760,7 @@ async fn account_page(
 /// `POST /admin/plugins/{instance}/runs-as`: a role's admin chooses what the
 /// role runs as, or clears it (W6.33).
 async fn choose(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(fields): Form<Fields>,

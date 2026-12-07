@@ -297,35 +297,37 @@ async fn harness() -> Harness {
     let health: Arc<crate::health::Health> = Arc::default();
     health.hear(INSTANCE, report);
     let app = Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: cache,
-            sessions: Arc::default(),
-            delegations: Arc::new(crate::delegation::Delegations::default()),
-            public_url: String::new(),
-            clock: Arc::new(SystemClock),
-            bus: Arc::new(Bus::single(
-                "dashboard-1",
-                Arc::new(MemoryBackend::new()),
-                Arc::new(SystemClock),
-            )),
-            oidc: None,
-            directory: None,
-            accounts: None,
-            sign_in_failures: Default::default(),
-            secure_cookies: true,
-            custody: Arc::default(),
-            health,
-            kit: None,
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: cache,
+                sessions: Arc::default(),
+                delegations: Arc::new(crate::delegation::Delegations::default()),
+                public_url: String::new(),
+                clock: Arc::new(SystemClock),
+                bus: Arc::new(Bus::single(
+                    "dashboard-1",
+                    Arc::new(MemoryBackend::new()),
+                    Arc::new(SystemClock),
+                )),
+                oidc: None,
+                directory: None,
+                accounts: None,
+                sign_in_failures: Default::default(),
+                secure_cookies: true,
+                custody: Arc::default(),
+                health,
+                kit: None,
+            }),
+            plugins: Some(Arc::new(plugins)),
+            registry: None,
+            tickets: Arc::default(),
+            prepared: Arc::default(),
+            service_accounts: Arc::default(),
         }),
-        plugins: Some(Arc::new(plugins)),
-        registry: None,
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets: Arc::default(),
-        prepared: Arc::default(),
-        service_accounts: Arc::default(),
     });
     Harness { app, reached }
 }
@@ -1038,7 +1040,7 @@ async fn the_owner_reads_their_own_rows_and_a_deployment_admin_every_one() {
     )
     .await
     .unwrap();
-    let caller = |subject: &str| crate::mcp::Caller {
+    let caller = |subject: &str| crate::tools::Caller {
         subject: subject.into(),
         display_name: subject.into(),
         directory_groups: vec![],
@@ -1047,9 +1049,10 @@ async fn the_owner_reads_their_own_rows_and_a_deployment_admin_every_one() {
         covers: crate::delegation::Covers::everything(),
         owner_subject: String::new(),
     };
-    let spec = &crate::mcp::service_accounts::SPECS[0];
+    let spec = &crate::tools::service_accounts::SPECS[0];
     let (said, _) =
-        crate::mcp::service_accounts::call(&h.app, &caller(CAT), spec, serde_json::json!({})).await;
+        crate::tools::service_accounts::call(&h.app, &caller(CAT), spec, serde_json::json!({}))
+            .await;
     let ids: Vec<&str> = said["data"]["service_accounts"]
         .as_array()
         .unwrap()
@@ -1073,7 +1076,7 @@ async fn the_owner_reads_their_own_rows_and_a_deployment_admin_every_one() {
         access_group_id: meridian_access::DEPLOYMENT_ADMIN.into(),
     });
     h.app.records.store(with_admin, h.app.clock.now_ns());
-    let (said, level) = crate::mcp::service_accounts::call(
+    let (said, level) = crate::tools::service_accounts::call(
         &h.app,
         &caller(ADMIN),
         spec,
@@ -1086,7 +1089,7 @@ async fn the_owner_reads_their_own_rows_and_a_deployment_admin_every_one() {
         1
     );
     assert_eq!(said["data"]["next_cursor"], "1");
-    let (said, _) = crate::mcp::service_accounts::call(
+    let (said, _) = crate::tools::service_accounts::call(
         &h.app,
         &caller(ADMIN),
         spec,
@@ -1118,9 +1121,9 @@ fn every_service_account_page_names_its_tool_or_its_exception() {
         }
         found
     }
-    let tools: Vec<&str> = crate::mcp::service_accounts::SPECS
+    let tools: Vec<&str> = crate::tools::service_accounts::SPECS
         .iter()
-        .chain(crate::mcp::plugin_area::SPECS)
+        .chain(crate::tools::plugin_area::SPECS)
         .map(|spec| spec.name)
         .collect();
     let drawn = routes(include_str!("pages.rs"));

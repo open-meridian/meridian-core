@@ -40,11 +40,11 @@ use super::{
     quarantine, visibility, Act, Actor, Author, Filter, Notice, Provenance, Reader, Refused,
     State as TicketState, Ticket,
 };
+use crate::admin::Admin;
 use crate::html::{crumb_here, crumb_link, escape, page_with, Chrome, Report, Viewer};
 use crate::session::Session;
-use crate::web::App;
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route("/tickets", get(tickets_page).post(file_posted))
         .route("/tickets/new", get(report_page))
@@ -124,7 +124,7 @@ fn refused(headers: &HeaderMap, refused: &Refused) -> Response {
 /// hold; or the answer refusing the request. A bearer token is a client's,
 /// which reaches tickets through `/mcp`: refused here.
 fn person(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     work: bool,
 ) -> Result<(Session, AccessRecords, Access), Box<Response>> {
@@ -415,7 +415,7 @@ fn concerns_said(ticket: &Ticket) -> String {
 // ── The Tickets page and ListTickets ────────────────────────────────────
 
 async fn tickets_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
@@ -691,7 +691,7 @@ fn seen_of(fields: &Value) -> String {
 }
 
 async fn report_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
@@ -734,7 +734,7 @@ async fn report_page(
     Html(page_with("Report a problem", &body, &chrome)).into_response()
 }
 
-async fn file_posted(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn file_posted(State(app): State<Arc<Admin>>, headers: HeaderMap, body: Bytes) -> Response {
     let (session, _, access) = match person(&app, &headers, false) {
         Ok(found) => found,
         Err(response) => return *response,
@@ -759,7 +759,7 @@ async fn file_posted(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
             "seen_count": filed.seen_count,
         }))
         .into_response(),
-        Ok(filed) => crate::web::redirect(&format!("/tickets/{}?filed=1", filed.ticket_id)),
+        Ok(filed) => crate::admin::redirect(&format!("/tickets/{}?filed=1", filed.ticket_id)),
         Err(why) => refused(&headers, &why),
     }
 }
@@ -803,7 +803,7 @@ fn filing_from_form(fields: &Value) -> Result<FileTicketRequest, Refused> {
 // ── The ticket's page and ReadTicket ────────────────────────────────────
 
 async fn ticket_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(ticket_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -1143,7 +1143,7 @@ fn acts(
 // ── AddTicketNote and WorkTicket ────────────────────────────────────────
 
 async fn note_posted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(ticket_id): Path<String>,
     body: Bytes,
@@ -1170,13 +1170,13 @@ async fn note_posted(
     .await
     {
         Ok(number) if json => Json(json!({"outcome": "made", "number": number})).into_response(),
-        Ok(_) => crate::web::redirect(&format!("/tickets/{ticket_id}?done=Noted.")),
+        Ok(_) => crate::admin::redirect(&format!("/tickets/{ticket_id}?done=Noted.")),
         Err(why) => refused(&headers, &why),
     }
 }
 
 async fn work_posted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(ticket_id): Path<String>,
     body: Bytes,
@@ -1209,7 +1209,7 @@ async fn work_posted(
                 .find(|n| n.kind == meridian_pb::v1::TicketNoteKind::Change as i32)
                 .map(|n| n.note.clone())
                 .unwrap_or_default();
-            crate::web::redirect(&format!(
+            crate::admin::redirect(&format!(
                 "/tickets/{ticket_id}?done={}",
                 crate::admin::query_text(&said)
             ))
@@ -1221,7 +1221,7 @@ async fn work_posted(
 // ── CountTickets ────────────────────────────────────────────────────────
 
 async fn counts(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1261,7 +1261,7 @@ fn notice_said(notice: &Notice) -> &'static str {
     }
 }
 
-async fn inbox_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn inbox_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     let (session, _, access) = match person(&app, &headers, false) {
         Ok(found) => found,
         Err(response) => return *response,
@@ -1363,7 +1363,7 @@ async fn inbox_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
     .into_response()
 }
 
-async fn read_posted(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn read_posted(State(app): State<Arc<Admin>>, headers: HeaderMap, body: Bytes) -> Response {
     let (session, _, _) = match person(&app, &headers, false) {
         Ok(found) => found,
         Err(response) => return *response,
@@ -1382,14 +1382,14 @@ async fn read_posted(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     };
     match super::mark_read(&app, &session.subject, &ids).await {
         Ok(marked) if json => Json(json!({"outcome": "made", "marked": marked})).into_response(),
-        Ok(_) => crate::web::redirect("/inbox"),
+        Ok(_) => crate::admin::redirect("/inbox"),
         Err(why) => refused(&headers, &why),
     }
 }
 
 /// The header's count, polled every 30 seconds while a page is open
 /// (requirement 36): no stream.
-async fn inbox_count(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn inbox_count(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     let (session, _, access) = match person(&app, &headers, false) {
         Ok(found) => found,
         Err(response) => return *response,

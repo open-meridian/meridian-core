@@ -40,9 +40,9 @@ use super::{
     ask, chrome, error_line, field, floor_mark, hidden, notice_line, notice_read, registry_label,
     token_ok, Fields, INSTALLING, NOTICE_FIRST, NOTICE_READ, PLUGINS_PATH, PULLING, READING,
 };
+use crate::admin::Admin;
 use crate::html::escape;
 use crate::session::Session;
-use crate::web::App;
 
 pub const REGISTRY_PACKS: &str = "platform.config.query.list-registry-packs";
 pub const INSTALL_PACK: &str = "platform.config.command.install-pack";
@@ -65,7 +65,7 @@ pub fn pack_path(pack: &str) -> String {
 /// Browse's pack view.
 pub const PACKS_VIEW: &str = "/admin/plugins/versions?tab=browse&view=packs";
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route("/admin/plugins/packs/{organisation}/{pack}", get(pack_page))
         .route(
@@ -89,7 +89,7 @@ pub fn routes() -> Router<Arc<App>> {
 
 /// Browse's pack view, from the conductor's copy of the catalogue.
 pub async fn registry_packs(
-    app: &App,
+    app: &Admin,
     subject: &str,
     request: ListRegistryPacksRequest,
 ) -> Result<ListRegistryPacksReply, String> {
@@ -108,7 +108,7 @@ pub async fn registry_packs(
 /// One pack from the copy; none where it is not offered (withdrawn, or not
 /// in the catalogue).
 pub async fn registry_pack(
-    app: &App,
+    app: &Admin,
     subject: &str,
     pack: &str,
 ) -> Result<Option<PluginPack>, String> {
@@ -128,7 +128,7 @@ pub async fn registry_pack(
 }
 
 /// A pack's status as the conductor keeps it, without the setup steps.
-pub async fn pack_status(app: &App, subject: &str, pack: &str) -> Result<PackStatus, String> {
+pub async fn pack_status(app: &Admin, subject: &str, pack: &str) -> Result<PackStatus, String> {
     ask(
         app,
         subject,
@@ -146,7 +146,7 @@ pub async fn pack_status(app: &App, subject: &str, pack: &str) -> Result<PackSta
 /// (requirement 19): "Set up", the next step's words and where it is done,
 /// or "Not answering" where the instance has not reported.
 pub async fn connection(
-    app: &App,
+    app: &Admin,
     instance: &str,
     records: &AccessRecords,
     subject: &str,
@@ -175,7 +175,7 @@ pub struct Checklist {
 }
 
 pub async fn checklist(
-    app: &App,
+    app: &Admin,
     subject: &str,
     pack: &str,
     records: &AccessRecords,
@@ -326,7 +326,7 @@ fn group_key(group: &str) -> String {
 /// The catalogue's listings by name, for each member's name, roles and
 /// terms: one read of Browse's copy, and one more per member it missed.
 async fn listings_of(
-    app: &App,
+    app: &Admin,
     subject: &str,
     members: &[PackMember],
 ) -> BTreeMap<String, PluginListing> {
@@ -384,16 +384,16 @@ pub fn pack_json(pack: &PluginPack) -> Value {
     let revision = pack.revision.clone().unwrap_or_default();
     json!({
         "pack": pack.pack,
-        "curator": crate::mcp::others_words(&pack.curator),
+        "curator": crate::tools::others_words(&pack.curator),
         "revision": revision.revision,
-        "title": crate::mcp::others_words(&revision.title),
-        "description": crate::mcp::others_words(&revision.description),
+        "title": crate::tools::others_words(&revision.title),
+        "description": crate::tools::others_words(&revision.description),
         "asset_classes": revision.asset_classes,
         "members": revision.members.iter().map(|m| json!({
             "listing": m.listing,
             "registry": m.registry,
             "selection": selection_key(m.selection),
-            "group": crate::mcp::others_words(&m.group),
+            "group": crate::tools::others_words(&m.group),
             "minimum_version": m.minimum_version,
         })).collect::<Vec<_>>(),
         "withdrawn_at_ns": pack.withdrawn_at_ns,
@@ -404,7 +404,7 @@ pub fn pack_json(pack: &PluginPack) -> Value {
 pub fn member_json(member: &PackMemberStatus) -> Value {
     json!({
         "listing": member.listing,
-        "group": crate::mcp::others_words(&member.group),
+        "group": crate::tools::others_words(&member.group),
         "installed_version": member.installed_version,
         "latest_version": member.latest_version,
         "state": state_key(member.state),
@@ -421,7 +421,7 @@ pub fn status_json(status: &PackStatus) -> Value {
     json!({
         "pack": status.pack,
         // Contract v29 (616): the pack's title as its curator states it.
-        "title": crate::mcp::others_words(&status.title),
+        "title": crate::tools::others_words(&status.title),
         "installed_revision": status.installed_revision,
         "latest_revision": status.latest_revision,
         "withdrawn": status.withdrawn,
@@ -541,7 +541,7 @@ pub fn switch(view: &str) -> String {
 }
 
 /// Browse's "Starter packs" view: one line a pack (requirement 16).
-pub async fn view(app: &App, session: &Session, asked: &HashMap<String, String>) -> String {
+pub async fn view(app: &Admin, session: &Session, asked: &HashMap<String, String>) -> String {
     let search = asked.get("search").cloned().unwrap_or_default();
     let reply = match registry_packs(
         app,
@@ -675,7 +675,7 @@ fn tickable(status: Option<&PackMemberStatus>) -> bool {
 /// `GET /admin/plugins/packs/{organisation}/{pack}/install?step=&member=`:
 /// the install sheet, a step per group and then the review.
 async fn install_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path((organisation, pack)): Path<(String, String)>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
@@ -951,7 +951,7 @@ fn review(
 
 /// `POST /admin/plugins/packs/install`: InstallPack.
 async fn install(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -1109,7 +1109,7 @@ fn member_row(
 
 /// `GET /admin/plugins/packs/{organisation}/{pack}?tab=`: the pack page.
 async fn pack_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path((organisation, pack)): Path<(String, String)>,
     Query(asked): Query<HashMap<String, String>>,
@@ -1319,7 +1319,7 @@ async fn pack_page(
 
 /// `GET .../update`: "Update all"'s sheet, what each member would do.
 async fn update_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path((organisation, pack)): Path<(String, String)>,
 ) -> Response {
@@ -1372,7 +1372,7 @@ async fn update_sheet(
 
 /// `POST /admin/plugins/packs/update`: UpdatePack.
 async fn update(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -1427,7 +1427,7 @@ async fn update(
 
 /// `GET .../remove`: "Remove pack"'s sheet, every member that stays.
 async fn remove_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path((organisation, pack)): Path<(String, String)>,
 ) -> Response {
@@ -1487,7 +1487,7 @@ async fn remove_sheet(
 
 /// `POST /admin/plugins/packs/remove`: RemovePack.
 async fn remove(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {

@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use crate::web::App;
 use axum::body::{to_bytes, Body};
 use axum::http::header::COOKIE;
 use axum::http::Request;
@@ -161,31 +162,33 @@ fn harness_holding(
     let session = sessions.start(ADA, "Ada", vec![], T0);
     let form_token = sessions.find(&session, T0).unwrap().form_token;
     let app = Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: cache,
-            sessions,
-            delegations: Arc::new(crate::delegation::Delegations::default()),
-            public_url: String::new(),
-            clock: Arc::new(At(T0)),
-            bus,
-            oidc: None,
-            directory: None,
-            accounts,
-            sign_in_failures: Default::default(),
-            secure_cookies: true,
-            custody: Arc::default(),
-            health: Arc::default(),
-            kit: None,
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: cache,
+                sessions,
+                delegations: Arc::new(crate::delegation::Delegations::default()),
+                public_url: String::new(),
+                clock: Arc::new(At(T0)),
+                bus,
+                oidc: None,
+                directory: None,
+                accounts,
+                sign_in_failures: Default::default(),
+                secure_cookies: true,
+                custody: Arc::default(),
+                health: Arc::default(),
+                kit: None,
+            }),
+            plugins,
+            registry: None,
+            tickets: Arc::default(),
+            prepared: Arc::default(),
+            service_accounts: Arc::default(),
         }),
-        plugins,
-        registry: None,
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets: Arc::default(),
-        prepared: Arc::default(),
-        service_accounts: Arc::default(),
     });
     Harness {
         app,

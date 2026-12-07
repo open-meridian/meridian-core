@@ -53,8 +53,8 @@ use prost::Message;
 use serde_json::Value;
 
 use super::store::{ServiceAccount, Setting, State};
+use crate::admin::Admin;
 use crate::prepared::levels::Level;
-use crate::web::App;
 
 /// PluginCallsAsServiceAccount (W4.15): the sixth named exception to a
 /// `config` command being sent only for a plugin's admin (W4.9).
@@ -104,8 +104,8 @@ const UNAVAILABLE: &str = "unavailable";
 /// The service account a call is made as, as the code that calls a plugin
 /// takes a caller: its subject, its name, everything its grants give, and
 /// its owner beside it.
-pub fn caller_of(account: &ServiceAccount) -> crate::mcp::Caller {
-    crate::mcp::Caller {
+pub fn caller_of(account: &ServiceAccount) -> crate::tools::Caller {
+    crate::tools::Caller {
         subject: account.service_account_id.clone(),
         display_name: account.name.clone(),
         directory_groups: Vec::new(),
@@ -169,7 +169,7 @@ pub(crate) fn opening_on(
 /// One act's route called with the account's claims (W4.15): the act made,
 /// or its check run.
 async fn call_route(
-    app: &App,
+    app: &Admin,
     account: &ServiceAccount,
     instance: &str,
     role: &str,
@@ -178,7 +178,7 @@ async fn call_route(
     algorithm_id: &str,
 ) -> Value {
     let Some(plugins) = app.plugins.as_deref() else {
-        return crate::mcp::refused(
+        return crate::tools::refused(
             "unavailable",
             "this dashboard serves no plugin pages: it needs its own address",
             Vec::new(),
@@ -187,10 +187,10 @@ async fn call_route(
     let now = app.clock.now_ns();
     let records = match app.records.current(now) {
         Ok(records) => records,
-        Err(stale) => return crate::mcp::refused("unavailable", &stale.to_string(), Vec::new()),
+        Err(stale) => return crate::tools::refused("unavailable", &stale.to_string(), Vec::new()),
     };
     let Some(opened) = opening_on(&records, account, instance, role) else {
-        return crate::mcp::refused(
+        return crate::tools::refused(
             "not_listed",
             &format!("{} no longer holds write on {role}", account.name),
             Vec::new(),
@@ -226,7 +226,7 @@ struct Called {
 }
 
 /// Answer the row on the bus, from now on.
-pub fn serve(app: Arc<App>) {
+pub fn serve(app: Arc<Admin>) {
     let answering = Arc::clone(&app);
     app.bus
         .serve(CALL_AS_SERVICE_ACCOUNT, move |envelope: Envelope| {
@@ -260,7 +260,7 @@ pub fn serve(app: Arc<App>) {
 /// W4.15: the call admitted, made or prepared, or refused naming the field;
 /// recorded either way once the account is known.
 pub async fn admit(
-    app: &App,
+    app: &Admin,
     instance: &str,
     asked: CallAsServiceAccountRequest,
 ) -> Result<CallAsServiceAccountReply, Refusal> {
@@ -310,7 +310,7 @@ pub async fn admit(
     called.outcome
 }
 
-async fn decided(app: &App, instance: &str, asked: &CallAsServiceAccountRequest) -> Called {
+async fn decided(app: &Admin, instance: &str, asked: &CallAsServiceAccountRequest) -> Called {
     let mut called = Called {
         account: None,
         tool: format!("{instance}__{}", asked.tool_name),
@@ -321,7 +321,7 @@ async fn decided(app: &App, instance: &str, asked: &CallAsServiceAccountRequest)
 }
 
 async fn decide(
-    app: &App,
+    app: &Admin,
     instance: &str,
     asked: &CallAsServiceAccountRequest,
     account_found: &mut Option<ServiceAccount>,

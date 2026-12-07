@@ -14,11 +14,11 @@ use meridian_access::person_access;
 use meridian_domain::v1::AccessRecords;
 
 use super::{Answering, Counts, Read, Status, STANDARD};
+use crate::admin::Admin;
 use crate::html::{crumb_here, crumb_link, escape, page_with, Chrome, Report, Viewer};
 use crate::session::Session;
-use crate::web::App;
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route("/professional-test", get(test_page).post(answer_test))
         .route("/admin/data-sources/professional-status", post(set_status))
@@ -119,7 +119,7 @@ fn form(test: &str, standing: Option<Status>, then: &str, token: &str) -> String
 /// with what it asks and, unanswered, its two answers; where none is owed,
 /// on to `then`.
 async fn test_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(asked): Query<Fields>,
 ) -> Response {
@@ -131,7 +131,7 @@ async fn test_page(
     let tests = super::tests_for(&records, &session.subject, &session.directory_groups).await;
     let answers = match super::answers().await {
         Ok(answers) => answers,
-        Err(why) => return crate::web::refused(&why),
+        Err(why) => return crate::admin::refused(&why),
     };
     let token = crate::admin::token_input(&session);
     let owed = tests
@@ -179,7 +179,7 @@ async fn test_page(
 
 /// `POST /professional-test`: the person's own answer, its own record.
 async fn answer_test(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -204,7 +204,7 @@ async fn answer_test(
     };
     let answers = match super::answers().await {
         Ok(answers) => answers,
-        Err(why) => return crate::web::refused(&why),
+        Err(why) => return crate::admin::refused(&why),
     };
     if answers.contains_key(&(session.subject.clone(), test.to_string())) {
         return crate::admin::not_done(
@@ -226,7 +226,7 @@ async fn answer_test(
     )
     .await
     {
-        Ok(_) => crate::web::redirect(&back),
+        Ok(_) => crate::admin::redirect(&back),
         Err(why) => crate::admin::not_done(&why, &back),
     }
 }
@@ -236,7 +236,7 @@ const USE: &str = "/admin/data-sources#use";
 /// `POST /admin/data-sources/professional-status`: a deployment admin
 /// changes a person's status, with a note.
 async fn set_status(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -258,7 +258,7 @@ async fn set_status(
     )
     .await
     {
-        Ok(change) => crate::web::redirect(&format!(
+        Ok(change) => crate::admin::redirect(&format!(
             "/admin/data-sources?done={}#use",
             crate::documentation::urlencode(&format!(
                 "{} is {}",
@@ -274,7 +274,7 @@ async fn set_status(
 /// tool both make it: the person known, the test one their data asks or
 /// the standard one, a note. Refused naming the field.
 pub(crate) async fn admin_change(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     subject: &str,
     test: &str,
@@ -335,7 +335,7 @@ pub(crate) async fn admin_change(
 /// `GET /admin/data-sources/use.csv?month=`: the month's counts as the
 /// report's fields, for the deployment admin to file.
 async fn export(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(asked): Query<Fields>,
 ) -> Response {
@@ -345,12 +345,12 @@ async fn export(
     };
     let listed = match crate::admin::data_sources::datasets(&app.bus, &session.subject).await {
         Ok(listed) => listed,
-        Err(why) => return crate::web::refused(&format!("the lake did not answer: {why}")),
+        Err(why) => return crate::admin::refused(&format!("the lake did not answer: {why}")),
     };
     let month = Some(field(&asked, "month")).filter(|m| !m.is_empty());
     let read = match super::read(&app, &listed, &records, month).await {
         Ok(read) => read,
-        Err(why) => return crate::web::refused(&why),
+        Err(why) => return crate::admin::refused(&why),
     };
     let body = super::csv(&read.month, &read.rows, &read.listed, |subject| {
         crate::tickets::display_name(&records, subject)
@@ -448,7 +448,7 @@ pub fn tab(
                 plugins = c.plugins_total(),
                 plugins_said = escape(&c.plugins_said()),
                 sa = c.service_accounts,
-                beside = escape(&crate::mcp::others_words(&c.beside)),
+                beside = escape(&crate::tools::others_words(&c.beside)),
             )
         })
         .collect();

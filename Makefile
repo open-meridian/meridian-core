@@ -251,7 +251,7 @@ PRE_PUSH_MAP := \
 	tools/generate_transitions.py=codegen \
 	crates/domain/src/v1.rs=codegen \
 	crates/bor/src/transitions.rs=codegen \
-	crates/dashboard/src/mcp/fields.json=codegen \
+	crates/dashboard/src/tools/fields.json=codegen \
 	crates/sidecar/src/operations.rs=codegen \
 	crates/grants/src/broker_tables.rs=codegen \
 	crates/sidecar/src/refusals.rs=codegen \
@@ -259,7 +259,7 @@ PRE_PUSH_MAP := \
 	crates/grants/src/contract.rs=codegen \
 	crates/bus/src/constants.rs=codegen \
 	crates/bus/src/bus_tables.rs=codegen \
-	crates/dashboard/src/mcp/core_tools.rs=codegen \
+	crates/dashboard/src/tools/core_tools.rs=codegen \
 	deploy/chart/files/database-logins.json=codegen \
 	deploy/chart/files/kubernetes-roles.json=codegen \
 	deploy/contract/*=codegen \
@@ -504,7 +504,7 @@ DOMAIN_RS := crates/domain/src/v1.rs
 TRANSITIONS_RS := crates/bor/src/transitions.rs
 # The data dictionary core carries (contract v26): meridian-schema's
 # boundaries/fields.json, whole.
-FIELDS_JSON := crates/dashboard/src/mcp/fields.json
+FIELDS_JSON := crates/dashboard/src/tools/fields.json
 SCRATCH   := .codegen-scratch
 # The meridian-schema revision the workspace links, whose protos a domain
 # proto may import (bus.proto takes MessageMeta from there), and whose

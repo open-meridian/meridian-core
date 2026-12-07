@@ -49,7 +49,7 @@ use meridian_domain::v1::{AccessRecords, ListDatasetsReply};
 use meridian_pb::v1::{DatasetLicence, LicenceMeter, ProfessionalDefinition};
 
 use crate::admin::data_sources::{self, Row};
-use crate::web::App;
+use crate::admin::Admin;
 use store::{DataUseStore, InMemory, Seen, SeenRow, StatusChange};
 
 /// A note's bound, as every change's.
@@ -608,7 +608,7 @@ pub struct Read {
 /// month's rows as kept, and, for the current month, what is seen now laid
 /// over them. Notes which tests each instance asks, as a sweep does.
 pub async fn read(
-    app: &App,
+    app: &Admin,
     listed: &ListDatasetsReply,
     records: &AccessRecords,
     month: Option<&str>,
@@ -781,7 +781,7 @@ pub async fn changes_of(subject: &str) -> Result<Vec<StatusChange>, String> {
 
 /// The sweep: who could use each dataset now, kept for the month. Run each
 /// minute; a failure is logged and the next minute tries again.
-pub async fn sweep(app: &App, now_ns: i64) -> usize {
+pub async fn sweep(app: &Admin, now_ns: i64) -> usize {
     let Ok(records) = app.records.current(now_ns) else {
         return 0;
     };

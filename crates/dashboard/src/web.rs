@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Form, Query, State};
-use axum::http::header::{LOCATION, SET_COOKIE};
+use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,59 +26,40 @@ use prost::Message;
 use crate::accounts;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
-use crate::session::{Session, ABSOLUTE_NS};
+use crate::session::ABSOLUTE_NS;
 
 mod delegations;
 pub(crate) mod oauth;
 mod reset;
-mod terminal;
-pub(crate) use delegations::path_segment;
-pub(crate) use terminal::bearer as bearer_token;
-pub use terminal::{caller_of, Caller, Through};
+pub(crate) use crate::admin::terminal::bearer as bearer_token;
+pub use crate::admin::terminal::{caller_of, Caller, Through};
+pub(crate) use crate::admin::{monogram, redirect};
+pub use crate::admin::{refused, session_of, SESSION_COOKIE};
 
 pub use crate::session::cookie_name;
 pub(crate) use crate::session::{cookie, set_cookie};
-use crate::sign_in::SignIn;
 
-pub const SESSION_COOKIE: &str = "meridian_session";
 pub const SIGN_IN_COOKIE: &str = "meridian_signin";
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
 
 pub struct App {
-    /// Its state below the admin pages, the MCP surface and this router.
-    pub sign_in: Arc<SignIn>,
-    /// Plugins' pages, each on its own host (decisions/021). None when this
-    /// dashboard has no public address to put them under, or no front door
-    /// to send them to; it says so rather than serving them from its own.
-    pub plugins: Option<Arc<crate::plugins::Plugins>>,
-    /// The deployment's own registry, which a plugin's image is pushed to
-    /// through here (W8.1). None where the deployment runs none.
-    pub registry: Option<Arc<crate::catalogue::Registry>>,
+    /// Its state below this router and the MCP surface.
+    pub admin: Arc<crate::admin::Admin>,
     /// The deployment's MCP surface's bounds, per delegation and per plugin
     /// instance (W6.20, Q7), held for every request this process serves.
     pub bounds: Arc<crate::mcp::bounds::Bounds>,
     /// The dashboard's turns (the resilience spec's section 10a): each
     /// request in its person's, terminal's or delegation's turn.
     pub turns: Arc<crate::fair::Turns>,
-    /// Tickets, their notes, notices and each reader's place in an inbox
-    /// (W6.21 to W6.24, contract v13), kept in the dashboard's own tables.
-    pub tickets: Arc<crate::tickets::Tickets>,
-    /// Prepared changes, the admins' levels and each person's own settings
-    /// (W6.26 to W6.31, contract v20), kept in the dashboard's own tables.
-    pub prepared: Arc<crate::prepared::Prepared>,
-    /// Service accounts, each role's "runs as" and each change's record
-    /// (W6.32 to W6.34, W4.15, contract v21), kept in the dashboard's own
-    /// tables.
-    pub service_accounts: Arc<crate::service_accounts::ServiceAccounts>,
 }
 
 /// Only so `App`'s fields that moved down are reached as they were; a later
-/// change may reach them through `sign_in` instead.
+/// change may reach them through `admin` instead.
 impl std::ops::Deref for App {
-    type Target = SignIn;
+    type Target = crate::admin::Admin;
 
-    fn deref(&self) -> &SignIn {
-        &self.sign_in
+    fn deref(&self) -> &crate::admin::Admin {
+        &self.admin
     }
 }
 
@@ -98,31 +79,37 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/apple-touch-icon.png", get(icon))
         .merge(oauth::routes())
         .merge(crate::mcp::routes())
-        .merge(crate::tickets::pages::routes())
-        .merge(crate::prepared::pages::routes())
-        .merge(crate::service_accounts::pages::routes())
+        .merge(crate::tickets::pages::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::prepared::pages::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::service_accounts::pages::routes().with_state(Arc::clone(&app.admin)))
         // Contract v28 (W10.1, W10.13): the professional test, a status
         // changed, the counts exported.
-        .merge(crate::data_use::pages::routes())
+        .merge(crate::data_use::pages::routes().with_state(Arc::clone(&app.admin)))
         .merge(delegations::routes())
         .merge(reset::routes())
-        .merge(crate::catalogue::routes())
-        .merge(crate::admin::routes())
-        .merge(crate::documentation::routes())
-        .merge(crate::registry::routes())
+        .merge(crate::catalogue::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::admin::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::documentation::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::registry::routes().with_state(Arc::clone(&app.admin)))
         .merge(crate::first_run::routes().with_state(Arc::clone(&app.sign_in)))
-        .route("/plugins/{instance}", get(crate::plugins::frame))
+        .route(
+            "/plugins/{instance}",
+            get(crate::plugins::frame).with_state(Arc::clone(&app.admin)),
+        )
         // Its archive, a deployment admin's to allow and withdraw from its
         // Manage page (W8.7, contract v16).
         .route(
             "/plugins/{instance}/archive",
-            axum::routing::post(crate::archive::allow),
+            axum::routing::post(crate::archive::allow).with_state(Arc::clone(&app.admin)),
         )
         .route(
             "/plugins/{instance}/archive/withdraw",
-            axum::routing::post(crate::archive::withdraw),
+            axum::routing::post(crate::archive::withdraw).with_state(Arc::clone(&app.admin)),
         )
-        .route("/plugins/{instance}/enter", get(crate::plugins::open))
+        .route(
+            "/plugins/{instance}/enter",
+            get(crate::plugins::open).with_state(Arc::clone(&app.admin)),
+        )
         .with_state(Arc::clone(&app))
         // The route each request matched, for its timing line (ruling 798).
         .route_layer(axum::middleware::from_fn(crate::timing::named))
@@ -137,11 +124,13 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(axum::middleware::map_response(framed_only_here))
         // A CLI this does not serve is told so before any terminal path
         // reads what it sent (W6.13).
-        .layer(axum::middleware::from_fn(terminal::cli_version))
+        .layer(axum::middleware::from_fn(
+            crate::admin::terminal::cli_version,
+        ))
         // Outermost, so a request for a plugin's host meets none of the
         // dashboard's pages, whatever its path.
         .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&app),
+            Arc::clone(&app.admin),
             crate::plugins::on_plugin_host,
         ))
         // Outermost of all: each request's timing line (ruling 798), a
@@ -230,16 +219,6 @@ async fn mode(
     response
 }
 
-/// The person's mode, as the header's menu set it: `light`, `dark`, or
-/// `system` for anything else.
-pub(crate) fn mode_of(app: &App, headers: &HeaderMap) -> &'static str {
-    match cookie(app, headers, crate::html::MODE_COOKIE).as_deref() {
-        Some("light") => "light",
-        Some("dark") => "dark",
-        _ => "system",
-    }
-}
-
 /// Alive, and whether the records are fresh enough to serve. A load balancer
 /// takes a stale dashboard out rather than sending people to a refusal.
 async fn healthz(State(app): State<Arc<App>>) -> Response {
@@ -251,16 +230,6 @@ async fn healthz(State(app): State<Arc<App>>) -> Response {
         Ok(_) => (StatusCode::OK, "serving\n").into_response(),
         Err(stale) => (StatusCode::SERVICE_UNAVAILABLE, format!("{stale}\n")).into_response(),
     }
-}
-
-/// The session a request carries, if it carries a live one.
-pub fn session_of(app: &App, headers: &HeaderMap) -> Option<Session> {
-    let key = cookie(app, headers, SESSION_COOKIE)?;
-    app.sessions.find(&key, app.clock.now_ns())
-}
-
-pub(crate) fn redirect(to: &str) -> Response {
-    (StatusCode::SEE_OTHER, [(LOCATION, to.to_string())]).into_response()
 }
 
 async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -487,16 +456,6 @@ fn open_level(levels: &[meridian_access::AccessLevel]) -> Option<meridian_access
     [Write, Read, Admin]
         .into_iter()
         .find(|wanted| levels.contains(wanted))
-}
-
-/// A mark's initials: the first letters of a name's first two
-/// hyphen-separated words, or of a one-word name ("fed-board" FB, "alpaca"
-/// A); upper-cased by the kit.
-pub(crate) fn monogram(name: &str) -> String {
-    name.split(['-', '_', ' '])
-        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
-        .take(2)
-        .collect()
 }
 
 /// One tile (or list row): the whole of it a link, its mark, its short name
@@ -958,21 +917,6 @@ async fn sign_out(
     response
 }
 
-/// A refusal a person can read, with the status that says it is not their doing.
-pub fn refused(sentence: &str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Html(page(
-            "Unavailable",
-            &format!(
-                "<h1>Unavailable</h1><p class=\"refused\">{}</p>",
-                escape(sentence)
-            ),
-        )),
-    )
-        .into_response()
-}
-
 fn bad_request(sentence: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -988,4 +932,4 @@ fn bad_request(sentence: &str) -> Response {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -141,37 +141,39 @@ pub(crate) fn app_as(instance: &str, tickets: Arc<Tickets>) -> Arc<App> {
     let cache = Arc::new(RecordsCache::default());
     cache.store(records(), SystemClock.now_ns());
     let app = Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: cache,
-            sessions: Arc::new(Sessions::default()),
-            delegations: Arc::new(crate::delegation::Delegations::default()),
-            public_url: String::new(),
-            clock: Arc::new(SystemClock),
-            bus: Arc::new(Bus::single(
-                instance,
-                Arc::new(MemoryBackend::new()),
-                Arc::new(SystemClock),
-            )),
-            oidc: None,
-            directory: None,
-            accounts: None,
-            sign_in_failures: Default::default(),
-            secure_cookies: true,
-            custody: Arc::default(),
-            health: Arc::default(),
-            kit: None,
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: cache,
+                sessions: Arc::new(Sessions::default()),
+                delegations: Arc::new(crate::delegation::Delegations::default()),
+                public_url: String::new(),
+                clock: Arc::new(SystemClock),
+                bus: Arc::new(Bus::single(
+                    instance,
+                    Arc::new(MemoryBackend::new()),
+                    Arc::new(SystemClock),
+                )),
+                oidc: None,
+                directory: None,
+                accounts: None,
+                sign_in_failures: Default::default(),
+                secure_cookies: true,
+                custody: Arc::default(),
+                health: Arc::default(),
+                kit: None,
+            }),
+            plugins: None,
+            registry: None,
+            tickets,
+            prepared: Arc::default(),
+            service_accounts: Arc::default(),
         }),
-        plugins: None,
-        registry: None,
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets,
-        prepared: Arc::default(),
-        service_accounts: Arc::default(),
     });
-    plugin::serve(Arc::clone(&app));
+    plugin::serve(Arc::clone(&app.admin));
     app
 }
 

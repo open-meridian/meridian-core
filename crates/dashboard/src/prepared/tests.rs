@@ -206,10 +206,10 @@ fn routes(source: &str) -> Vec<String> {
 
 #[test]
 fn every_prepared_page_and_the_agents_tab_names_its_tool_or_its_exception() {
-    let tools: Vec<&str> = crate::mcp::prepared::SPECS
+    let tools: Vec<&str> = crate::tools::prepared::SPECS
         .iter()
-        .chain(crate::mcp::plugin_area::SPECS)
-        .chain(crate::mcp::tickets::SPECS)
+        .chain(crate::tools::plugin_area::SPECS)
+        .chain(crate::tools::tickets::SPECS)
         .map(|spec| spec.name)
         .collect();
     let mut drawn = routes(include_str!("pages.rs"));
@@ -227,7 +227,7 @@ fn every_prepared_page_and_the_agents_tab_names_its_tool_or_its_exception() {
         let named = by.split([' ', ';']).any(|word| tools.contains(&word));
         assert!(named, "{path}: {by}");
     }
-    for spec in crate::mcp::prepared::SPECS {
+    for spec in crate::tools::prepared::SPECS {
         assert!(
             PARITY
                 .iter()
@@ -248,7 +248,7 @@ async fn a_service_account_sent_with_no_kind_reads_no_prepared_change() {
     use prost::Message as _;
     let sidecar =
         crate::tickets::tests::app_as(crate::tickets::tests::OPS, std::sync::Arc::default());
-    serve(std::sync::Arc::clone(&sidecar));
+    serve(std::sync::Arc::clone(&sidecar.admin));
     let asked = sidecar
         .bus
         .call_stamped(

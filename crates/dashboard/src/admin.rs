@@ -39,14 +39,143 @@ use meridian_domain::v1::{
 use prost::Message;
 
 use crate::html::{escape, page, page_with, Chrome, Viewer};
-use crate::mcp::resilience::MoveRequest;
 use crate::records;
 use crate::session::Session;
-use crate::web::{refused, session_of, App};
+use crate::tools::resilience::MoveRequest;
+use axum::http::header::{HOST, LOCATION};
+
+use crate::delegation::GROUPS_BOUND_NS;
+use crate::session::cookie;
+use crate::sign_in::SignIn;
+
+/// The dashboard's state that its admin acts and pages, and core's MCP
+/// tools, run on: its sign-in below, and the stores and links above it.
+/// [`crate::web::App`] holds it with what only the router and the MCP
+/// surface use.
+pub struct Admin {
+    /// Its state below the admin pages, the MCP surface and the router.
+    pub sign_in: Arc<SignIn>,
+    /// Plugins' pages, each on its own host (decisions/021). None when this
+    /// dashboard has no public address to put them under, or no front door
+    /// to send them to; it says so rather than serving them from its own.
+    pub plugins: Option<Arc<crate::plugins::Plugins>>,
+    /// The deployment's own registry, which a plugin's image is pushed to
+    /// through here (W8.1). None where the deployment runs none.
+    pub registry: Option<Arc<crate::catalogue::Registry>>,
+    /// Tickets, their notes, notices and each reader's place in an inbox
+    /// (W6.21 to W6.24, contract v13), kept in the dashboard's own tables.
+    pub tickets: Arc<crate::tickets::Tickets>,
+    /// Prepared changes, the admins' levels and each person's own settings
+    /// (W6.26 to W6.31, contract v20), kept in the dashboard's own tables.
+    pub prepared: Arc<crate::prepared::Prepared>,
+    /// Service accounts, each role's "runs as" and each change's record
+    /// (W6.32 to W6.34, W4.15, contract v21), kept in the dashboard's own
+    /// tables.
+    pub service_accounts: Arc<crate::service_accounts::ServiceAccounts>,
+}
+
+/// Only so the fields that moved down are reached as they were; a later
+/// change may reach them through `sign_in` instead.
+impl std::ops::Deref for Admin {
+    type Target = SignIn;
+
+    fn deref(&self) -> &SignIn {
+        &self.sign_in
+    }
+}
+
+pub const SESSION_COOKIE: &str = "meridian_session";
+
+/// The person's mode, as the header's menu set it: `light`, `dark`, or
+/// `system` for anything else.
+pub(crate) fn mode_of(app: &Admin, headers: &HeaderMap) -> &'static str {
+    match cookie(app, headers, crate::html::MODE_COOKIE).as_deref() {
+        Some("light") => "light",
+        Some("dark") => "dark",
+        _ => "system",
+    }
+}
+
+/// The session a request carries, if it carries a live one.
+pub fn session_of(app: &Admin, headers: &HeaderMap) -> Option<Session> {
+    let key = cookie(app, headers, SESSION_COOKIE)?;
+    app.sessions.find(&key, app.clock.now_ns())
+}
+
+pub(crate) fn redirect(to: &str) -> Response {
+    (StatusCode::SEE_OTHER, [(LOCATION, to.to_string())]).into_response()
+}
+
+/// A mark's initials: the first letters of a name's first two
+/// hyphen-separated words, or of a one-word name ("fed-board" FB, "alpaca"
+/// A); upper-cased by the kit.
+pub(crate) fn monogram(name: &str) -> String {
+    name.split(['-', '_', ' '])
+        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .collect()
+}
+
+/// A refusal a person can read, with the status that says it is not their doing.
+pub fn refused(sentence: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Html(page(
+            "Unavailable",
+            &format!(
+                "<h1>Unavailable</h1><p class=\"refused\">{}</p>",
+                escape(sentence)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// This dashboard's own address: its configured public address, or where a
+/// development one was reached.
+pub(crate) fn issuer(app: &Admin, headers: &HeaderMap) -> String {
+    let given = if app.public_url.is_empty() {
+        let host = headers
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("localhost");
+        let scheme = if app.secure_cookies { "https" } else { "http" };
+        format!("{scheme}://{host}")
+    } else {
+        app.public_url.clone()
+    };
+    // As an origin, so it compares with a resource indicator's however
+    // either was written: case, a default port, a trailing slash.
+    match reqwest::Url::parse(&given) {
+        Ok(url) if url.has_host() => url.origin().ascii_serialization(),
+        _ => given.trim_end_matches('/').to_string(),
+    }
+}
+
+/// The provider branch's bound on a delegation's directory groups
+/// (requirement 7); none on the other two, whose groups the dashboard reads
+/// for itself.
+pub(crate) fn groups_bound(app: &Admin) -> Option<i64> {
+    app.oidc.is_some().then_some(GROUPS_BOUND_NS)
+}
+
+/// A subject as one path segment: `local|ada` and a provider's
+/// `https://idp|8812` both, every byte that is not plainly safe escaped.
+pub(crate) fn path_segment(subject: &str) -> String {
+    subject
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
 
 pub(crate) type Fields = HashMap<String, String>;
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route("/claim", get(claim_page).post(claim))
         .route("/admin", get(admin_page))
@@ -179,7 +308,7 @@ pub(crate) fn status_page(status: StatusCode, title: &str, sentence: &str) -> Re
 /// Who is asking, what the records say now, and whether they hold
 /// deployment admin; or the response that refuses them.
 pub(crate) fn gate(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     need_admin: bool,
 ) -> Result<(Session, AccessRecords), Box<Response>> {
@@ -210,7 +339,7 @@ pub(crate) fn gate(
 /// they hold; or the response refusing anybody who neither administers the
 /// plugin nor the deployment. `settings`: only its admins.
 fn gate_plugin(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     instance: &str,
     settings: bool,
@@ -246,7 +375,7 @@ pub(crate) fn form_token_matches(session: &Session, fields: &Fields) -> Result<(
 /// One command to the configuration store on the person's behalf. The
 /// store's refusal sentence is returned as it is.
 async fn command<Rep: Message + Default>(
-    app: &App,
+    app: &Admin,
     session: &Session,
     topic: &str,
     request_type: &str,
@@ -295,7 +424,7 @@ pub(crate) enum Posted {
 /// nothing changed; otherwise whether the act's second pair of eyes refuses
 /// the person doing it alone.
 pub(crate) async fn prepare_or_gate(
-    app: &App,
+    app: &Admin,
     session: &Session,
     fields: &Fields,
     tool: &str,
@@ -381,7 +510,7 @@ pub(crate) fn after_to(outcome: Result<(), String>, done: &str, back: &str) -> R
 
 // ── The first deployment admin ──────────────────────────────────────────────
 
-async fn claim_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn claim_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     let (session, records) = match gate(&app, &headers, false) {
         Ok(gated) => gated,
         Err(response) => return *response,
@@ -410,7 +539,7 @@ async fn claim_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
 }
 
 async fn claim(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -496,6 +625,7 @@ pub mod time_zone;
 pub(crate) use overview::listing;
 pub mod people;
 pub(crate) mod picker;
+pub mod terminal;
 pub mod trading;
 
 /// Everybody this dashboard can name for a user group (people.rs): those the
@@ -504,7 +634,7 @@ pub mod trading;
 /// threads, as a sign-in reads them; if they cannot be read, the page still
 /// lists the rest and says so in the log.
 async fn people_known(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     holders: &[(String, String, usize)],
 ) -> Vec<people::Person> {
@@ -548,7 +678,7 @@ async fn people_known(
 }
 
 async fn admin_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
@@ -560,7 +690,7 @@ async fn admin_page(
         Ok(delegating) => delegating,
         Err(unavailable) => {
             tracing::error!(%unavailable, "delegations could not be listed");
-            return crate::web::refused(&unavailable.to_string());
+            return crate::admin::refused(&unavailable.to_string());
         }
     };
     let custody = app.custody.view();
@@ -654,7 +784,7 @@ async fn admin_page(
 
 /// Every plugin instance known anywhere, with its health and what it needs.
 async fn plugin_lines(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     custody: &crate::custody::Heard,
 ) -> Vec<view::Line> {
@@ -678,7 +808,7 @@ async fn plugin_lines(
 pub mod view;
 
 async fn plugin_view(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Query(query): Query<Fields>,
@@ -899,7 +1029,7 @@ fn no_such_plugin(instance: &str) -> Response {
 /// The settings form is in the plugin's admin view now; its old address
 /// goes there.
 async fn settings_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
 ) -> Response {
@@ -918,7 +1048,7 @@ async fn settings_page(
 
 /// The form, from the admin portal's Settings tab or a table's, back to it.
 async fn set_settings(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
@@ -933,7 +1063,7 @@ async fn set_settings(
 /// under Manage ([`settings_tab`], [`table_tab`]), back to the tab it came
 /// from there.
 async fn set_settings_in_area(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
@@ -954,7 +1084,7 @@ async fn set_settings_in_area(
 /// secret's field goes there and nowhere else: not into a log line, and not
 /// back into a page, including the one saying it was refused.
 async fn save_settings(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     instance: &str,
     fields: &Fields,
@@ -1062,7 +1192,7 @@ async fn save_settings(
     let outcome = match &made_from {
         // Made from a prepared change: stamped with it (W4.9, W6.27).
         Some(kept) => {
-            crate::mcp::Acting::making(
+            crate::tools::Acting::making(
                 &kept.prepared_call_id,
                 command_stamped::<PluginSettingsRecord>(
                     app,
@@ -1224,9 +1354,9 @@ pub(crate) fn settings_args(instance: &str, fields: &Fields) -> Result<serde_jso
 }
 
 /// [`command`], stamped with the prepared change the code making it runs
-/// from ([`crate::mcp::Acting`], contract v20).
+/// from ([`crate::tools::Acting`], contract v20).
 async fn command_stamped<Rep: Message + Default>(
-    app: &App,
+    app: &Admin,
     session: &Session,
     topic: &str,
     request_type: &str,
@@ -1234,7 +1364,7 @@ async fn command_stamped<Rep: Message + Default>(
 ) -> Result<Rep, String> {
     let stamp = meridian_bus::Stamp {
         acting_for_subject: session.subject.clone(),
-        prepared_call_id: crate::mcp::Acting::now().prepared_call_id,
+        prepared_call_id: crate::tools::Acting::now().prepared_call_id,
         ..meridian_bus::Stamp::default()
     };
     let answered = app
@@ -1276,7 +1406,7 @@ pub(crate) enum SettingsRefused {
 /// setting serving several roles is set by an admin of every one (W6.11,
 /// decisions/033 point 2). None when the fields ask for no change.
 pub(crate) async fn settings_change(
-    app: &App,
+    app: &Admin,
     record: &PluginSettingsRecord,
     records: &AccessRecords,
     access: &Access,
@@ -1361,7 +1491,7 @@ pub mod setting_up;
 /// connector's accounts and links, the account grants, and the lake's
 /// licences and entitlements where its role needs them.
 pub(crate) async fn setting_up_steps(
-    app: &App,
+    app: &Admin,
     instance: &str,
     records: &AccessRecords,
     subject: &str,
@@ -1377,7 +1507,7 @@ pub(crate) async fn setting_up_steps(
 
 /// An instance's roles now: as its sidecar last reported them, or as the
 /// records know them.
-pub(crate) fn roles_of(app: &App, records: &AccessRecords, instance: &str) -> Vec<String> {
+pub(crate) fn roles_of(app: &Admin, records: &AccessRecords, instance: &str) -> Vec<String> {
     let roles: Vec<String> = app
         .health
         .view()
@@ -1401,7 +1531,7 @@ pub(crate) fn reads_data(roles: &[String]) -> bool {
 /// judging several instances by one read (the home page's status badges);
 /// None where it could not be read, as there.
 pub(crate) fn setting_up_steps_from(
-    app: &App,
+    app: &Admin,
     instance: &str,
     records: &AccessRecords,
     deployment_admin: bool,
@@ -1701,7 +1831,7 @@ pub(crate) fn summary_tab(manage: &Manage) -> String {
 
 /// The Summary's parts, by key and title, in the order drawn: each has a
 /// plugin-area tool reaching it (W6.20, contract v17; the parity check in
-/// [`crate::mcp::plugin_area`]).
+/// [`crate::tools::plugin_area`]).
 pub(crate) const SUMMARY_PART_KEYS: [(&str, &str); 4] = [
     ("status", "Status"),
     ("setting-up", "Setting up"),
@@ -1917,7 +2047,11 @@ pub(crate) fn table_section(
 
 /// The tab a table's page posted from, `?tab=<key>`, where it names one of
 /// the plugin's table settings: where the save comes back to.
-fn table_tab_posted(app: &App, instance: &str, asked: &HashMap<String, String>) -> Option<String> {
+fn table_tab_posted(
+    app: &Admin,
+    instance: &str,
+    asked: &HashMap<String, String>,
+) -> Option<String> {
     let key = asked.get("tab")?;
     let records = app.records.current(app.clock.now_ns()).ok()?;
     let record = settings_of(&records, instance)?;
@@ -1928,7 +2062,7 @@ fn table_tab_posted(app: &App, instance: &str, asked: &HashMap<String, String>) 
 /// accounts it reported or links, and the deployment's instrument records,
 /// read only where a table has such a column.
 pub(crate) async fn choices(
-    app: &App,
+    app: &Admin,
     instance: &str,
     record: &PluginSettingsRecord,
     records: &AccessRecords,
@@ -2019,7 +2153,7 @@ macro_rules! admin_form {
 }
 
 async fn define_account(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2049,7 +2183,7 @@ async fn define_account(
 /// whether its releases wait for compliance among them, and one change
 /// prepared for someone to make (dashboard__set_account_attribute, W6.20).
 async fn set_book(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2110,7 +2244,7 @@ async fn set_book(
 const SET_ACCOUNT_ATTRIBUTE_TOOL: &str = "dashboard__set_account_attribute";
 
 async fn close_account(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2184,7 +2318,7 @@ fn logins_of(pairs: &[(String, String)]) -> Vec<String> {
 }
 
 async fn define_user_group(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -2214,7 +2348,7 @@ async fn define_user_group(
 /// the last of a repeated name, so they are gathered here into the one list
 /// the older form typed.
 async fn define_account_group(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -2385,7 +2519,7 @@ pub fn entries_of(
 }
 
 async fn define_access_group(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -2418,7 +2552,7 @@ async fn define_access_group(
 }
 
 async fn grant(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2441,7 +2575,7 @@ async fn grant(
 }
 
 async fn withdraw(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2495,7 +2629,7 @@ fn instruments_chrome<'a>(session: &'a Session, record: Option<&str>) -> Chrome<
 /// instrument store, the row it sent, and the refusal in its words (W6.21,
 /// Q12: the page's last refusal, on the dashboard's own pages).
 fn instruments_refused(
-    app: &App,
+    app: &Admin,
     session: &Session,
     sentence: &str,
     operation: &str,
@@ -2534,7 +2668,7 @@ fn instruments_refused(
 
 /// W3.11: the Instruments page, for a deployment admin.
 async fn instruments_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
 ) -> Response {
@@ -2593,7 +2727,7 @@ async fn instruments_page(
 /// One record, as its page draws it: the record and what it lacks, and its
 /// history; or the sentence saying why not.
 async fn one_record(
-    app: &App,
+    app: &Admin,
     instrument: &str,
 ) -> Result<
     (
@@ -2617,7 +2751,7 @@ async fn one_record(
 
 /// W3.10, W3.12: one record's page.
 async fn instrument_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instrument): Path<String>,
     Query(query): Query<Fields>,
@@ -2695,7 +2829,7 @@ async fn instrument_page(
 
 /// W3.10: one record's form, sent for the person signed in.
 async fn complete_instruments(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -2756,7 +2890,7 @@ async fn complete_instruments(
 
 /// W3.10: the values offered for the records ticked, accepted in one command.
 async fn accept_offers(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -2805,7 +2939,7 @@ async fn accept_offers(
 
 /// W3.13: a conflict's records merged, the one chosen staying.
 async fn merge_instruments(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2871,7 +3005,7 @@ async fn merge_instruments(
 /// W3.3: ask the platform about a record, when the person chooses to; the
 /// answer is drawn on the record's page, and kept by the instrument store.
 async fn ask_the_platform(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instrument): Path<String>,
     Form(fields): Form<Fields>,
@@ -2932,7 +3066,7 @@ mod tests;
 /// W6.25: a deployment admin sets, changes or clears (0 days) a hold on raw
 /// records, from the deployment's Settings.
 async fn set_hold(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -2999,7 +3133,7 @@ async fn set_hold(
 /// it too, for a deployment admin, and brings a chosen one in (meridian-ui
 /// 0.15.0; ruling 786: one search everywhere a person picks an instrument).
 async fn search_instruments(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
 ) -> Response {
@@ -3055,7 +3189,7 @@ async fn search_instruments(
 /// search's picker, and the instrument picked as each source has it, side
 /// by side; a deployment admin's.
 async fn instrument_sources_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
 ) -> Response {
@@ -3101,7 +3235,7 @@ async fn instrument_sources_page(
 /// with the record as the picker reads it. Only the candidate's open
 /// identifiers travel (ruling 761); nobody is asked for an exchange (778).
 async fn bring_in_instrument(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3225,7 +3359,7 @@ fn scope_posted(
 /// The Agents tab's change (W6.29): a deployment admin's, for core's acts
 /// and the ceiling on a plugin's, each also per access group.
 async fn set_agents_may(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3277,7 +3411,7 @@ async fn set_agents_may(
 
 /// The lapse period (W6.28), a deployment admin's, its own record.
 async fn set_lapse(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3305,7 +3439,7 @@ async fn set_lapse(
 /// A plugin's act's level and gate, set by an admin of every role it
 /// serves, within the ceiling (W6.29).
 async fn set_plugin_agents_may(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(fields): Form<Fields>,
@@ -3357,7 +3491,7 @@ async fn set_plugin_agents_may(
 /// The plugin's Accounts tab (W6.30): a deployment admin grants or
 /// withdraws an account, each its own record in the conductor.
 async fn set_linkable(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(fields): Form<Fields>,
@@ -3402,7 +3536,7 @@ async fn set_linkable(
 /// Who is asking about the trading instructions: a deployment admin, or a
 /// plugin's admin for what names their plugins; or the refusal.
 fn gate_trading(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
 ) -> Result<(Session, AccessRecords, Access), Box<Response>> {
     let (session, records) = gate(app, headers, false)?;
@@ -3431,7 +3565,7 @@ fn trading_chrome(session: &Session) -> Chrome<'_> {
 /// W11.15, W11.16: the trading instructions in force, and the dialog that
 /// sets one.
 async fn trading_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
 ) -> Response {
@@ -3468,7 +3602,7 @@ async fn trading_page(
 /// between a person and a stop but the act's own second pair of eyes, where
 /// an admin turned it on.
 async fn set_trading_instruction(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3552,7 +3686,7 @@ fn said_of_refusal(failed: BusError) -> String {
 /// W11.36 (contract v24): "Allow orders on local records", a deployment
 /// admin's, with a reason; or prepared for someone to make.
 async fn set_local_record_orders(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3623,7 +3757,7 @@ const SET_LOCAL_RECORD_ORDERS_TOOL: &str = "dashboard__set_local_record_orders";
 /// admin's, with a reason; or prepared for someone to make. The conductor
 /// checks the ID and keeps each change its own record.
 async fn set_deployment_time_zone(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3679,7 +3813,7 @@ const SET_DEPLOYMENT_TIME_ZONE_TOOL: &str = "dashboard__set_deployment_time_zone
 /// fiat cash instrument; the conductor checks each and keeps each change
 /// its own record.
 async fn set_fx_pivot_currencies(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3762,7 +3896,7 @@ const SET_FX_PIVOT_CURRENCIES_TOOL: &str = "dashboard__set_fx_pivot_currencies";
 /// with a reason; or prepared for someone to make. The conductor checks the
 /// day's limit and keeps each change its own record.
 async fn set_series_request_rule(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3839,7 +3973,7 @@ const SET_SERIES_REQUEST_RULE_TOOL: &str = "dashboard__set_series_request_rule";
 /// W3.31 (contract v28): one series asked of the platform by a deployment
 /// admin, under the rule, with a reason; or prepared for someone to make.
 async fn request_series_records(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -3946,7 +4080,7 @@ const REQUEST_SERIES_RECORDS_TOOL: &str = "dashboard__request_series_records";
 /// W6.38 (contract v28): the stale reference actions permitted set, a
 /// deployment admin's, with a reason; or prepared for someone to make.
 async fn set_stale_reference_actions_permitted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4006,7 +4140,7 @@ const SET_STALE_REFERENCE_ACTIONS_PERMITTED_TOOL: &str =
 /// reason; or prepared for someone to make. The conductor checks the
 /// implementation and keeps each change its own record.
 async fn set_model_routing(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4062,7 +4196,7 @@ const SET_MODEL_ROUTING_TOOL: &str = "dashboard__set_model_routing";
 /// W3.28 (contract v24): "Report identifier usage", a deployment admin's,
 /// with a reason; or prepared for someone to make.
 async fn set_reports_usage(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4127,7 +4261,7 @@ const SET_REPORTS_USAGE_TOOL: &str = "dashboard__set_reports_usage";
 /// W3.28 (contract v25): the licensed schemes declared, a deployment
 /// admin's, the whole list with a note; or prepared for someone to make.
 async fn set_licensed_schemes(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -4184,7 +4318,7 @@ const SET_LICENSED_SCHEMES_TOOL: &str = "dashboard__set_licensed_schemes";
 /// uncertain line made or held back -- with a note saying why; or prepared
 /// for someone to make (W6.26, W6.27).
 async fn apply_migration_lines(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
@@ -4292,7 +4426,7 @@ fn data_sources_chrome(session: &Session) -> Chrome<'_> {
 
 /// W10.1, W10.2: the Data sources page, for a deployment admin.
 async fn data_sources_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
 ) -> Response {
@@ -4347,7 +4481,7 @@ const DATA_SOURCES: &str = "/admin/data-sources";
 /// admin: the profile, the members, the partitions and the history, and
 /// the Partitions tab's dialogs (step 3d, stage M).
 async fn resilience_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
 ) -> Response {
@@ -4379,7 +4513,7 @@ const PARTITIONS_TAB: &str = "/admin/resilience#partitions";
 /// asked, refused where its second pair of eyes says so, otherwise sent.
 #[allow(clippy::too_many_arguments)]
 async fn resilience_act<Rep: Message + Default>(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     fields: &Fields,
     tool: &str,
@@ -4408,7 +4542,7 @@ async fn resilience_act<Rep: Message + Default>(
 
 /// The Move dialog (section 6.8): a partition to another writer group.
 async fn move_partition(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4431,7 +4565,7 @@ async fn move_partition(
                 &fields,
                 "dashboard__move_partition",
                 arguments,
-                crate::mcp::resilience::MOVE_BOOK_PARTITION,
+                crate::tools::resilience::MOVE_BOOK_PARTITION,
                 "meridian.v1.MoveBookPartitionRequest",
                 request,
             )
@@ -4444,7 +4578,7 @@ async fn move_partition(
                 &fields,
                 "dashboard__move_partition",
                 arguments,
-                crate::mcp::resilience::MOVE_LAKE_PARTITION,
+                crate::tools::resilience::MOVE_LAKE_PARTITION,
                 "meridian.v1.MoveLakePartitionRequest",
                 request,
             )
@@ -4456,7 +4590,7 @@ async fn move_partition(
 /// The Split dialog (section 6.1): a lake range halved, the act
 /// `dashboard__split_partition` sends.
 async fn split_partition(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4474,7 +4608,7 @@ async fn split_partition(
         &fields,
         "dashboard__split_partition",
         arguments,
-        crate::mcp::resilience::SPLIT_PARTITION,
+        crate::tools::resilience::SPLIT_PARTITION,
         "meridian.v1.SplitPartitionRequest",
         request,
     )
@@ -4484,7 +4618,7 @@ async fn split_partition(
 /// The Move account dialog (section 6.8; W9.8): an account continued in
 /// another book partition.
 async fn move_account(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4505,7 +4639,7 @@ async fn move_account(
         &fields,
         "dashboard__move_account",
         arguments,
-        crate::mcp::resilience::MOVE_ACCOUNT,
+        crate::tools::resilience::MOVE_ACCOUNT,
         "meridian.v1.MoveAccountRequest",
         request,
     )
@@ -4524,7 +4658,7 @@ fn refusal_words(detail: String) -> String {
 
 /// W10.1: a deployment admin licenses a dataset, replacing its terms whole.
 async fn set_dataset_licence(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4632,7 +4766,7 @@ async fn set_dataset_licence(
 /// W10.1: a deployment admin entitles a plugin instance to a dataset, or
 /// withdraws it (no `allowed`).
 async fn set_dataset_entitlement(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -4684,7 +4818,7 @@ async fn set_dataset_entitlement(
 /// W10.2: a deployment admin sets a priority, replaced whole, against the
 /// priority as it was read.
 async fn set_source_priority(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {

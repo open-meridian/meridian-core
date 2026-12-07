@@ -239,7 +239,7 @@ fn plugins_table(
                 let plugin = match &line.name {
                     Some(full) => format!(
                         "<span class=\"monogram small\" aria-hidden=\"true\">{mark}</span><strong title=\"{full}\">{name}</strong>{publisher}",
-                        mark = escape(&crate::web::monogram(&name)),
+                        mark = escape(&crate::admin::monogram(&name)),
                         full = escape(full),
                         name = escape(&name),
                         publisher = full
@@ -253,7 +253,7 @@ fn plugins_table(
                     None => format!(
                         "<span class=\"monogram small\" aria-hidden=\"true\">{mark}</span><strong>{name}</strong> \
                          <span class=\"hint wide-only\">not from the catalogue</span>",
-                        mark = escape(&crate::web::monogram(&name)),
+                        mark = escape(&crate::admin::monogram(&name)),
                         name = escape(&name),
                     ),
                 };
@@ -1335,7 +1335,7 @@ pub fn render(
                 } else {
                     &person.name
                 };
-                let path = crate::web::path_segment(&person.login);
+                let path = crate::admin::path_segment(&person.login);
                 format!(
                     "<tr data-id=\"{login}\" data-name=\"{name}\"><td><span class=\"name\">{user}</span></td>\
                      <td>{named}</td><td data-count=\"{count}\">{count}</td><td class=\"actions\">\

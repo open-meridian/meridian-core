@@ -29,7 +29,7 @@
 //! conductor's, a priority the lake's. The page shows no price: prices are
 //! the reading roles'. A licence records what the admin entered; nothing
 //! here says a deployment meets a vendor's terms. Every act here has its
-//! tool ([`crate::mcp::data_sources`]), and a tool's answer is what this
+//! tool ([`crate::tools::data_sources`]), and a tool's answer is what this
 //! page shows the same person (Q30): both read [`rows`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -597,16 +597,16 @@ fn datasets_tab(rows: &[Row], records: &AccessRecords, token: &str) -> (String, 
                 id = escape(&d.dataset),
                 fill = escape(&fill.to_string()),
                 entitle = escape(&entitle.to_string()),
-                carried = escape(&crate::mcp::others_words(&carried)),
+                carried = escape(&crate::tools::others_words(&carried)),
                 // Contract v30 (W10.1; ruling 1032): the vendor's terms and
                 // pricing in its words, read whole in the cell's title.
                 carried_said = escape(&if declaration.terms_and_pricing.is_empty() {
-                    crate::mcp::others_words(&carried)
+                    crate::tools::others_words(&carried)
                 } else {
                     format!(
                         "{}; terms and pricing: {}",
-                        crate::mcp::others_words(&carried),
-                        crate::mcp::others_words(&declaration.terms_and_pricing)
+                        crate::tools::others_words(&carried),
+                        crate::tools::others_words(&declaration.terms_and_pricing)
                     )
                 }),
                 serves = escape(&serves.join(", ")),
@@ -731,7 +731,7 @@ fn entitlements_tab(rows: &[Row], records: &AccessRecords, token: &str) -> Strin
                 dataset = escape(&e.dataset),
                 instance = escape(&e.instance_id),
                 fields = escape(&fields),
-                note = escape(&crate::mcp::others_words(&e.note)),
+                note = escape(&crate::tools::others_words(&e.note)),
                 by = escape(&by),
                 day = escape(&day),
                 time = escape(&time),
@@ -807,7 +807,7 @@ fn priority_tab(
                 } else {
                     format!("{SWITCHED} {}", p.datasets.join(" then "))
                 }),
-                note = escape(&crate::mcp::others_words(&p.note)),
+                note = escape(&crate::tools::others_words(&p.note)),
                 by = escape(&by),
                 day = escape(&day),
                 time = escape(&time),

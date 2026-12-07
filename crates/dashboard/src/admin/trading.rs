@@ -276,14 +276,14 @@ pub fn instruction_json(records: &AccessRecords, held: &TradingInstruction) -> s
         .entry
         .as_ref()
         .and_then(|entry| entry.actor.as_ref())
-        .map(|actor| crate::mcp::others_words(&actor_named(records, actor)))
+        .map(|actor| crate::tools::others_words(&actor_named(records, actor)))
         .unwrap_or_default();
     serde_json::json!({
         "target": target_json(&target),
         "target_said": target_said(records, &target),
         "value": value_word(held.value),
         "setter_level": level_word(held.setter_level),
-        "reason": crate::mcp::others_words(&held.reason),
+        "reason": crate::tools::others_words(&held.reason),
         "set_by": set_by,
         "entry_id": held.entry.as_ref().map(|entry| entry.entry_id.clone()).unwrap_or_default(),
         "last_change": held.last_change.as_ref().map(|change| serde_json::json!({

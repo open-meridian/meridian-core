@@ -249,7 +249,7 @@ deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
 deps = []
 modules = ["admin", "archive", "area", "catalogue", "component_health", "data_use", "dataset_gaps",
            "documentation", "figures", "latency", "markdown", "notice", "plugin_status", "plugins",
-           "prepared", "registry", "service_accounts", "signing", "tickets"]
+           "prepared", "registry", "service_accounts", "signing", "tickets", "tools"]
 
 [modules.meridian-dashboard.parts.meridian-dashboard-mcp]
 deps = ["meridian-dashboard-admin"]
@@ -260,31 +260,9 @@ deps = ["meridian-dashboard-admin"]
 modules = ["fair", "not_served", "timing", "web"]
 
 [modules.meridian-dashboard.upward]
-"admin->mcp" = 16
-"admin->web" = 7
-"archive->web" = 1
-"catalogue->mcp" = 9
-"catalogue->web" = 2
-"component_health->web" = 1
-"data_use->mcp" = 1
-"data_use->web" = 8
-"dataset_gaps->web" = 1
-"documentation->web" = 1
 "fair->mcp" = 1
-"latency->web" = 2
-"mcp->web" = 14
-"plugin_status->web" = 1
-"plugins->mcp" = 1
-"plugins->web" = 6
-"prepared->mcp" = 22
-"prepared->web" = 5
-"registry->mcp" = 6
-"registry->web" = 3
-"service_accounts->mcp" = 9
-"service_accounts->web" = 5
-"tickets->mcp" = 1
-"tickets->web" = 7
-"web->mcp" = 6
+"mcp->web" = 1
+"web->mcp" = 2
 
 # ── Still to come ──────────────────────────────────────────────────────────
 # The target's crates, each added here as uncommented rows by the change that

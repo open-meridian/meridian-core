@@ -36,9 +36,9 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
+use crate::admin::Admin;
 use crate::html::escape;
 use crate::session::Session;
-use crate::web::App;
 
 pub const REGISTRY_PLUGINS: &str = "platform.config.query.list-registry-plugins";
 pub const INSTALL_PLUGIN: &str = "platform.config.command.install-plugin";
@@ -64,7 +64,7 @@ pub fn listing_path(listing: &str) -> String {
 pub mod installed;
 pub mod packs;
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         // Contract v27's wire, built in v28 (W8.18, W8.19): starter packs.
         .merge(packs::routes())
@@ -112,7 +112,7 @@ pub fn routes() -> Router<Arc<App>> {
 // ── Reading and asking, as the person ───────────────────────────────────
 
 async fn ask<R: Message + Default>(
-    app: &App,
+    app: &Admin,
     subject: &str,
     topic: &str,
     request_type: &str,
@@ -143,7 +143,7 @@ pub(crate) fn lease_right() -> Option<bool> {
 /// As [`ask`], a refusal with the fields it names too (the Launch sheet
 /// shows a refusal naming shards at its field, contract v30).
 async fn ask_naming<R: Message + Default>(
-    app: &App,
+    app: &Admin,
     subject: &str,
     topic: &str,
     request_type: &str,
@@ -178,7 +178,7 @@ async fn ask_naming<R: Message + Default>(
 
 /// Browse's copy, as the conductor keeps it.
 pub async fn listings(
-    app: &App,
+    app: &Admin,
     subject: &str,
     request: ListRegistryPluginsRequest,
 ) -> Result<ListRegistryPluginsReply, String> {
@@ -209,7 +209,7 @@ const MOST_PAGES: usize = 1000;
 /// conductor's budget whatever its size asks (found on dev 2026-10-26, a
 /// page of 200 reached 1,445,337 bytes and was never sent), so a reader
 /// of the whole copy follows the cursor to the last.
-pub async fn every_listing(app: &App, subject: &str) -> Result<Vec<PluginListing>, String> {
+pub async fn every_listing(app: &Admin, subject: &str) -> Result<Vec<PluginListing>, String> {
     every_page(app, subject, ListRegistryPluginsRequest::default())
         .await
         .map(|reply| reply.listings)
@@ -218,7 +218,7 @@ pub async fn every_listing(app: &App, subject: &str) -> Result<Vec<PluginListing
 /// Every page `request` reads, as one answer: its listings in order and the
 /// catalogue's age.
 pub async fn every_page(
-    app: &App,
+    app: &Admin,
     subject: &str,
     request: ListRegistryPluginsRequest,
 ) -> Result<ListRegistryPluginsReply, String> {
@@ -247,7 +247,7 @@ pub async fn every_page(
 
 /// The Registries tab's reports, setting and catalogue age.
 pub async fn reports(
-    app: &App,
+    app: &Admin,
     subject: &str,
     cursor: &str,
 ) -> Result<ListPluginUsageReportsReply, String> {
@@ -472,7 +472,7 @@ fn error_line(said: &str) -> String {
 
 /// `GET /admin/plugins/versions?tab=`: the Plugins page.
 async fn plugins_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
@@ -503,7 +503,7 @@ async fn plugins_page(
     .into_response()
 }
 
-async fn browse(app: &App, session: &Session, asked: &HashMap<String, String>) -> String {
+async fn browse(app: &Admin, session: &Session, asked: &HashMap<String, String>) -> String {
     // Browse's two-way switch (W8.18; spec/starter-packs, requirement 16).
     if asked.get("view").map(String::as_str) == Some("packs") {
         return format!(
@@ -519,7 +519,7 @@ async fn browse(app: &App, session: &Session, asked: &HashMap<String, String>) -
     )
 }
 
-async fn browse_plugins(app: &App, session: &Session, asked: &HashMap<String, String>) -> String {
+async fn browse_plugins(app: &Admin, session: &Session, asked: &HashMap<String, String>) -> String {
     let field = |name: &str| asked.get(name).cloned().unwrap_or_default();
     // Every page, for the page's own pager: a page of the conductor's ends
     // at its byte budget.
@@ -651,7 +651,7 @@ fn browse_row(listing: &PluginListing) -> String {
     )
 }
 
-async fn registries_tab(app: &App, session: &Session, asked: &HashMap<String, String>) -> String {
+async fn registries_tab(app: &Admin, session: &Session, asked: &HashMap<String, String>) -> String {
     let cursor = asked.get("cursor").map(String::as_str).unwrap_or_default();
     let held = match reports(app, &session.subject, cursor).await {
         Ok(held) => held,
@@ -704,7 +704,7 @@ async fn registries_tab(app: &App, session: &Session, asked: &HashMap<String, St
 
 /// `GET /admin/plugins/registry/{organisation}/{plugin}?tab=`.
 async fn listing_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path((organisation, plugin)): Path<(String, String)>,
     Query(asked): Query<HashMap<String, String>>,
@@ -951,7 +951,7 @@ fn hidden(name: &str, value: &str) -> String {
 
 /// `GET .../install?version=&registry=`: the install sheet.
 async fn install_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path((organisation, plugin)): Path<(String, String)>,
     Query(asked): Query<HashMap<String, String>>,
@@ -1079,7 +1079,7 @@ fn token_ok(session: &Session, fields: &Fields) -> bool {
 
 /// `POST /admin/plugins/registry/install`: InstallPlugin.
 async fn install(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -1126,7 +1126,7 @@ async fn install(
 /// `GET /admin/plugins/registry/update?instance=&version=`: the update
 /// sheet, the difference and the notice.
 async fn update_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1223,7 +1223,7 @@ async fn update_sheet(
 
 /// `POST /admin/plugins/registry/update`: UpdatePlugin.
 async fn update(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -1268,7 +1268,7 @@ async fn update(
 
 /// `GET /admin/plugins/registry/acknowledge?instance=`: keep or stop.
 async fn acknowledge_sheet(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1302,7 +1302,7 @@ async fn acknowledge_sheet(
 
 /// `POST /admin/plugins/registry/acknowledge`: AcknowledgePull.
 async fn acknowledge(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -1336,7 +1336,7 @@ async fn acknowledge(
 
 /// `POST /admin/plugins/registry/pull`: "Pull now".
 async fn pull_now(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -1368,7 +1368,7 @@ async fn pull_now(
 
 /// `POST /admin/plugins/registry/usage`: SetReportsPluginUsage.
 async fn set_usage(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {

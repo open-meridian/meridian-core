@@ -30,7 +30,7 @@ use super::instruments::{
 };
 use super::{others_words, refused, Caller, Spec};
 use crate::admin::data_sources::{self as page, kind_of, kind_word, type_word};
-use crate::web::App;
+use crate::admin::Admin;
 use meridian_domain::lake;
 use meridian_domain::v1::{
     DatasetEntitlement, DatasetGap, GapState, ListDatasetGapsReply, ListDatasetGapsRequest,
@@ -433,7 +433,7 @@ fn priority_json(p: &SourcePriority) -> Value {
 // ── Calling ─────────────────────────────────────────────────────────────
 
 /// The tool, called: its arguments read, the row sent, the answer typed.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
     match spec.name {
         "list_datasets" => list_datasets(app, caller, &arguments).await,
         "read_data_age" => read_data_age(app, caller, &arguments),
@@ -466,7 +466,7 @@ fn paged(top: &Map<String, Value>, problems: &mut Problems) -> (u32, String) {
     )
 }
 
-async fn list_switches(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_switches(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -513,7 +513,7 @@ async fn list_switches(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }})
 }
 
-async fn list_gaps(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_gaps(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -564,7 +564,7 @@ async fn list_gaps(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }})
 }
 
-async fn list_datasets(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_datasets(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     if let Some(refusal) = nothing(arguments) {
         return refusal;
     }
@@ -620,7 +620,7 @@ async fn list_datasets(app: &App, caller: &Caller, arguments: &Value) -> Value {
     json!({"outcome": "unchanged", "data": {"datasets": datasets}})
 }
 
-async fn set_licence(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_licence(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -712,7 +712,7 @@ async fn set_licence(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }
 }
 
-async fn set_entitlement(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_entitlement(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -751,7 +751,7 @@ async fn set_entitlement(app: &App, caller: &Caller, arguments: &Value) -> Value
 }
 
 /// W10.9 (contract v28): the monitor's read, the deployment admin's.
-fn read_data_age(app: &App, caller: &Caller, arguments: &Value) -> Value {
+fn read_data_age(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     if let Some(refusal) = nothing(arguments) {
         return refusal;
     }
@@ -773,7 +773,7 @@ fn read_data_age(app: &App, caller: &Caller, arguments: &Value) -> Value {
     }})
 }
 
-async fn list_priorities(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_priorities(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     if let Some(refusal) = nothing(arguments) {
         return refusal;
     }
@@ -794,7 +794,7 @@ async fn list_priorities(app: &App, caller: &Caller, arguments: &Value) -> Value
     }
 }
 
-async fn set_priority(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_priority(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
