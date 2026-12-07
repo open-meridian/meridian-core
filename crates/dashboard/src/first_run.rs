@@ -44,8 +44,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::html::{escape, page};
-use crate::session::{token, ABSOLUTE_NS};
-use crate::web::{cookie, set_cookie, App};
+use crate::session::{cookie, set_cookie, token, ABSOLUTE_NS};
+use crate::sign_in::SignIn;
 
 pub const ENROLMENT_STATE: &str = "platform.config.query.read-enrolment-state";
 pub const REDEEM_CLAIM_CODE: &str = "platform.config.command.redeem-claim-code";
@@ -120,7 +120,7 @@ impl WizardSession {
     }
 }
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<SignIn>> {
     Router::new()
         .route("/first-run", get(first_page))
         .route("/first-run/enrol", post(enrol))
@@ -130,7 +130,7 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 /// What the wizard answers before a code is redeemed, and after.
-async fn first_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn first_page(State(app): State<Arc<SignIn>>, headers: HeaderMap) -> Response {
     if !app.first_run {
         return not_here();
     }
@@ -161,7 +161,7 @@ async fn first_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
 /// with. Requirement 9 promised this page would take a new code; until this
 /// existed it told the reader to supply one and offered nowhere to put it.
 async fn enrol(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<SignIn>>,
     Form(fields): Form<HashMap<String, String>>,
 ) -> Response {
     if !app.first_run {
@@ -209,7 +209,7 @@ async fn enrol(
 
 /// W7.3. Redeem a first-run code, and start the one wizard session.
 async fn claim(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<SignIn>>,
     Form(fields): Form<HashMap<String, String>>,
 ) -> Response {
     if !app.first_run {
@@ -279,7 +279,7 @@ fn not_here() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
-async fn enrolment_state(app: &Arc<App>) -> EnrolmentState {
+async fn enrolment_state(app: &Arc<SignIn>) -> EnrolmentState {
     match app
         .bus
         .call(
@@ -400,7 +400,7 @@ fn account_findings(fields: &Fields) -> Vec<(Step, String)> {
 
 /// W7.4. Test what has been filled in, and write nothing.
 async fn check(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<SignIn>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -481,7 +481,7 @@ async fn check(
 
 /// W7.5. Apply everything at once, and show the first administrator's code.
 async fn apply(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<SignIn>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
 ) -> Response {
@@ -555,7 +555,7 @@ async fn apply(
     .into_response()
 }
 
-fn live(app: &Arc<App>, headers: &HeaderMap) -> Option<Wizard> {
+fn live(app: &Arc<SignIn>, headers: &HeaderMap) -> Option<Wizard> {
     if !app.first_run {
         return None;
     }
@@ -565,7 +565,7 @@ fn live(app: &Arc<App>, headers: &HeaderMap) -> Option<Wizard> {
     )
 }
 
-async fn closed(app: &Arc<App>, refusal: &str) -> Response {
+async fn closed(app: &Arc<SignIn>, refusal: &str) -> Response {
     if !app.first_run {
         return not_here();
     }
@@ -594,7 +594,7 @@ const APPLYING: Duration = Duration::from_secs(120);
 const TESTING: Duration = Duration::from_secs(60);
 
 async fn ask(
-    app: &Arc<App>,
+    app: &Arc<SignIn>,
     topic: &str,
     payload_type: &str,
     payload: Vec<u8>,
@@ -710,7 +710,7 @@ impl Answers {
 /// The key is asked for on every request. A Job that has restarted has a new
 /// one, and the seal names which one it used, so the alternative to asking is
 /// a credential the Job cannot open and a wizard that cannot say why.
-async fn answers(app: &Arc<App>, fields: &Fields) -> Result<Answers, String> {
+async fn answers(app: &Arc<SignIn>, fields: &Fields) -> Result<Answers, String> {
     let key = ask(
         app,
         SEALING_KEY,
@@ -1329,7 +1329,7 @@ fn open_page(
         choice(
             "deployment_time_zone",
             "Deployment time zone",
-            crate::admin::time_zone::DEFAULT,
+            crate::clock::DEFAULT_TIME_ZONE,
             &meridian_domain::zones::NAMES
                 .iter()
                 .map(|name| (*name, *name))

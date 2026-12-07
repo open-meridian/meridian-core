@@ -225,7 +225,8 @@ modules = ["brand", "clock", "custody", "health", "html", "kit", "records", "ter
 
 [modules.meridian-dashboard.parts.meridian-dashboard-sign-in]
 deps = ["meridian-dashboard-base"]
-modules = ["accounts", "database", "delegation", "directory", "first_run", "in_flight", "oidc", "session"]
+modules = ["accounts", "database", "delegation", "directory", "first_run", "in_flight", "oidc", "session",
+           "sign_in"]
 
 [modules.meridian-dashboard.parts.meridian-dashboard-admin]
 deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in"]
@@ -250,12 +251,9 @@ modules = ["fair", "not_served", "timing", "web"]
 "component_health->web" = 1
 "data_use->mcp" = 1
 "data_use->web" = 8
-"database->prepared" = 2
 "dataset_gaps->web" = 1
 "documentation->web" = 1
 "fair->mcp" = 1
-"first_run->admin" = 1
-"first_run->web" = 1
 "latency->web" = 2
 "mcp->web" = 14
 "plugin_status->web" = 1

@@ -15,23 +15,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Form, Query, State};
-use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
+use axum::http::header::{LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use meridian_bus::Bus;
 use meridian_domain::v1::SignInRecord;
 use prost::Message;
 
-use crate::accounts::{self, Accounts};
-use crate::clock::Clock;
-use crate::delegation::Delegations;
-use crate::directory::Directory;
+use crate::accounts;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
-use crate::oidc::Oidc;
-use crate::records::{refresh, RecordsCache};
-use crate::session::{Session, Sessions, ABSOLUTE_NS};
+use crate::records::refresh;
+use crate::session::{Session, ABSOLUTE_NS};
 
 mod delegations;
 pub(crate) mod oauth;
@@ -41,45 +36,17 @@ pub(crate) use delegations::path_segment;
 pub(crate) use terminal::bearer as bearer_token;
 pub use terminal::{caller_of, Caller, Through};
 
+pub use crate::session::cookie_name;
+pub(crate) use crate::session::{cookie, set_cookie};
+use crate::sign_in::SignIn;
+
 pub const SESSION_COOKIE: &str = "meridian_session";
 pub const SIGN_IN_COOKIE: &str = "meridian_signin";
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
 
 pub struct App {
-    /// Whether this deployment has been configured yet. False is the wizard;
-    /// true is a directory and everything else. Read from whether a directory
-    /// is configured at all, so ending first run is the configuration landing
-    /// rather than a flag somebody could flip back.
-    pub first_run: bool,
-    pub wizard: Arc<crate::first_run::WizardSession>,
-    pub records: Arc<RecordsCache>,
-    pub sessions: Arc<Sessions>,
-    /// Clients, the delegations people make to them, and the authorisations
-    /// in flight (W6.14, W6.17, W6.18; decisions/029).
-    pub delegations: Arc<Delegations>,
-    /// This dashboard's own address, `MERIDIAN_DASHBOARD_URL`: the issuer
-    /// its OAuth metadata names. Empty on a developer's machine, where the
-    /// address a request reached it at stands in.
-    pub public_url: String,
-    pub clock: Arc<dyn Clock>,
-    pub bus: Arc<Bus>,
-    /// None when no directory is configured, which the sign-in page says.
-    pub oidc: Option<Arc<Oidc>>,
-    /// The firm's LDAP, bound directly rather than brokered by an identity
-    /// server of ours (decisions/018). At most one of this and `oidc` is set:
-    /// two ways in would mean a person's groups depending on which they used.
-    pub directory: Option<Arc<Directory>>,
-    /// Accounts this deployment holds, where the firm has no directory at
-    /// all. None on the other two branches, which is what keeps a dashboard
-    /// signing people in through a provider or through LDAP holding nothing
-    /// but its sessions.
-    pub accounts: Option<Arc<dyn Accounts>>,
-    /// Failed password sign-ins by the name typed, for the warning before the
-    /// lock (W6.16).
-    pub sign_in_failures: Arc<accounts::Failures>,
-    /// Whether cookies carry `Secure`: true whenever this dashboard is served
-    /// over HTTPS, which is always outside a developer's machine.
-    pub secure_cookies: bool,
+    /// Its state below the admin pages, the MCP surface and this router.
+    pub sign_in: Arc<SignIn>,
     /// Plugins' pages, each on its own host (decisions/021). None when this
     /// dashboard has no public address to put them under, or no front door
     /// to send them to; it says so rather than serving them from its own.
@@ -87,15 +54,6 @@ pub struct App {
     /// The deployment's own registry, which a plugin's image is pushed to
     /// through here (W8.1). None where the deployment runs none.
     pub registry: Option<Arc<crate::catalogue::Registry>>,
-    /// What custody connectors last said about their accounts and their
-    /// connections, heard on the bus (W2.1, W2.8, W4.8).
-    pub custody: Arc<crate::custody::Custody>,
-    /// What each plugin's sidecar last said about it (W4.8, W6.10).
-    pub health: Arc<crate::health::Health>,
-    /// The plugin UI kit, served on every plugin host and on this one
-    /// (spec/plugin-pages-share-one-kit.md, Q2). None where this process
-    /// carries none, which only a build outside the image does.
-    pub kit: Option<Arc<crate::kit::Kit>>,
     /// The deployment's MCP surface's bounds, per delegation and per plugin
     /// instance (W6.20, Q7), held for every request this process serves.
     pub bounds: Arc<crate::mcp::bounds::Bounds>,
@@ -112,6 +70,16 @@ pub struct App {
     /// (W6.32 to W6.34, W4.15, contract v21), kept in the dashboard's own
     /// tables.
     pub service_accounts: Arc<crate::service_accounts::ServiceAccounts>,
+}
+
+/// Only so `App`'s fields that moved down are reached as they were; a later
+/// change may reach them through `sign_in` instead.
+impl std::ops::Deref for App {
+    type Target = SignIn;
+
+    fn deref(&self) -> &SignIn {
+        &self.sign_in
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -142,7 +110,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::admin::routes())
         .merge(crate::documentation::routes())
         .merge(crate::registry::routes())
-        .merge(crate::first_run::routes())
+        .merge(crate::first_run::routes().with_state(Arc::clone(&app.sign_in)))
         .route("/plugins/{instance}", get(crate::plugins::frame))
         // Its archive, a deployment admin's to allow and withdraw from its
         // Manage page (W8.7, contract v16).
@@ -283,58 +251,6 @@ async fn healthz(State(app): State<Arc<App>>) -> Response {
         Ok(_) => (StatusCode::OK, "serving\n").into_response(),
         Err(stale) => (StatusCode::SERVICE_UNAVAILABLE, format!("{stale}\n")).into_response(),
     }
-}
-
-/// A cookie's name as the browser holds it. Over HTTPS every cookie of ours
-/// is `__Host-`: the browser then refuses one set with a `Domain`, or from
-/// anywhere but this host. That matters since plugin pages are served from
-/// subdomains of this host (decisions/021): without it, a plugin's script
-/// could set `meridian_session` for the parent domain and have the dashboard
-/// read it -- somebody else's session, or one it chose. Over plain HTTP, on a
-/// developer's machine, no prefix is possible and none is used.
-pub fn cookie_name(secure: bool, name: &str) -> String {
-    if secure {
-        format!("__Host-{name}")
-    } else {
-        name.to_string()
-    }
-}
-
-/// The value of one of our cookies, by its unprefixed name.
-pub(crate) fn cookie(app: &App, headers: &HeaderMap, name: &str) -> Option<String> {
-    named(headers, &cookie_name(app.secure_cookies, name))
-}
-
-pub(crate) fn named(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_string())
-}
-
-/// `__Host-` requires the whole host, so a prefixed cookie's path is `/`
-/// whatever the caller asked for; the narrower path was only ever tidiness.
-pub(crate) fn set_cookie(
-    app: &App,
-    name: &str,
-    value: &str,
-    path: &str,
-    max_age_s: i64,
-) -> HeaderValue {
-    let (secure, path) = if app.secure_cookies {
-        ("; Secure", "/")
-    } else {
-        ("", path)
-    };
-    let name = cookie_name(app.secure_cookies, name);
-    HeaderValue::from_str(&format!(
-        "{name}={value}; Path={path}; Max-Age={max_age_s}; HttpOnly; SameSite=Lax{secure}"
-    ))
-    .expect("cookie values are url-safe")
 }
 
 /// The session a request carries, if it carries a live one.

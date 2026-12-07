@@ -1,11 +1,15 @@
 use axum::body::{to_bytes, Body};
+use axum::http::header::COOKIE;
 use axum::http::Request;
-use meridian_bus::MemoryBackend;
+use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{AccessRecords, Permission, UserGroup};
 use tower::ServiceExt;
 
 use super::*;
-use crate::records::CEILING_NS;
+use crate::accounts::Accounts;
+use crate::clock::Clock;
+use crate::records::{RecordsCache, CEILING_NS};
+use crate::session::{named, Sessions};
 
 pub(in crate::web) struct At(pub i64);
 impl Clock for At {
@@ -23,28 +27,30 @@ pub(in crate::web) fn app_with(records: Option<AccessRecords>, read_at: i64, now
         cache.store(records, read_at);
     }
     Arc::new(App {
-        first_run: false,
-        wizard: Arc::new(crate::first_run::WizardSession::default()),
-        records: cache,
-        sessions: Arc::new(Sessions::default()),
-        delegations: Arc::new(crate::delegation::Delegations::default()),
-        public_url: String::new(),
-        clock: Arc::new(At(now)),
-        bus: Arc::new(Bus::single(
-            "dashboard-1",
-            Arc::new(MemoryBackend::new()),
-            Arc::new(meridian_clock::SystemClock),
-        )),
-        oidc: None,
-        directory: None,
-        accounts: None,
-        sign_in_failures: Default::default(),
-        secure_cookies: true,
+        sign_in: Arc::new(crate::sign_in::SignIn {
+            first_run: false,
+            wizard: Arc::new(crate::first_run::WizardSession::default()),
+            records: cache,
+            sessions: Arc::new(Sessions::default()),
+            delegations: Arc::new(crate::delegation::Delegations::default()),
+            public_url: String::new(),
+            clock: Arc::new(At(now)),
+            bus: Arc::new(Bus::single(
+                "dashboard-1",
+                Arc::new(MemoryBackend::new()),
+                Arc::new(meridian_clock::SystemClock),
+            )),
+            oidc: None,
+            directory: None,
+            accounts: None,
+            sign_in_failures: Default::default(),
+            secure_cookies: true,
+            custody: Arc::default(),
+            health: Arc::default(),
+            kit: None,
+        }),
         plugins: None,
         registry: None,
-        custody: Arc::default(),
-        health: Arc::default(),
-        kit: None,
         bounds: Arc::default(),
         turns: Arc::default(),
         tickets: Arc::default(),
@@ -166,7 +172,8 @@ fn cookies_are_http_only_lax_and_secure_over_https() {
 #[test]
 fn over_plain_http_cookies_are_neither_secure_nor_prefixed() {
     let mut app = Arc::try_unwrap(app_with(None, 0, T0)).ok().unwrap();
-    app.secure_cookies = false;
+    let sign_in = Arc::get_mut(&mut app.sign_in).expect("one reference");
+    sign_in.secure_cookies = false;
     let text = set_cookie(&app, SIGN_IN_COOKIE, "k", "/callback", 60);
     assert_eq!(
         text.to_str().unwrap(),
@@ -203,7 +210,8 @@ fn a_cookie_is_read_by_name_among_others() {
 fn app_with_a_directory() -> Arc<App> {
     let app = app_with(Some(admins()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    built.directory = Some(Arc::new(crate::directory::Directory {
+    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    sign_in.directory = Some(Arc::new(crate::directory::Directory {
         // No servers: every test here refuses before anything is dialled, and
         // a test that reached the network would be an e2e wearing a disguise.
         base_dn: "ou=people,dc=example,dc=org".into(),
@@ -304,7 +312,8 @@ pub(in crate::web) fn app_holding_ada() -> Arc<App> {
 
     let app = app_with(Some(admins()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    built.accounts = Some(Arc::new(accounts));
+    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    sign_in.accounts = Some(Arc::new(accounts));
     Arc::new(built)
 }
 

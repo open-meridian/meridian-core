@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 
 use crate::html::escape;
 
-/// The zone a deployment holds until one is set (US first).
-pub const DEFAULT: &str = "America/New_York";
+/// The zone a deployment holds until one is set.
+pub use crate::clock::DEFAULT_TIME_ZONE as DEFAULT;
 
 pub const SET_DEPLOYMENT_TIME_ZONE: &str = "platform.config.command.set-deployment-time-zone";
 pub const READ_DEPLOYMENT_TIME_ZONE: &str = "platform.config.query.read-deployment-time-zone";

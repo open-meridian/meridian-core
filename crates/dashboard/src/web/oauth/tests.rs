@@ -98,9 +98,10 @@ pub(in crate::web) fn app() -> (Arc<App>, Arc<Moving>) {
     let clock = Arc::new(Moving(AtomicI64::new(T0)));
     let app = app_with(Some(records()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    built.accounts = Some(Arc::new(accounts));
-    built.clock = clock.clone();
-    built.public_url = format!("https://{HOST_NAME}");
+    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    sign_in.accounts = Some(Arc::new(accounts));
+    sign_in.clock = clock.clone();
+    sign_in.public_url = format!("https://{HOST_NAME}");
     (Arc::new(built), clock)
 }
 
@@ -396,7 +397,8 @@ async fn the_metadata_names_the_endpoints_and_no_identity_server() {
 async fn a_local_https_address_is_the_issuer_and_the_mcp_resource() {
     let (app, _) = app();
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    built.public_url = "https://meridian.localhost".into();
+    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    sign_in.public_url = "https://meridian.localhost".into();
     let app = Arc::new(built);
     let resource = json_of(get_page(&app, "/.well-known/oauth-protected-resource/mcp").await).await;
     assert_eq!(resource["resource"], "https://meridian.localhost/mcp");
@@ -780,7 +782,8 @@ async fn an_account_removed_ends_its_delegations_at_the_next_refresh() {
     let (client_id, said) = connected(&app, "covers=everything&days=30").await;
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
     // The same dashboard, its accounts emptied: the account is gone.
-    built.accounts = Some(Arc::new(crate::accounts::InMemory::default()));
+    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    sign_in.accounts = Some(Arc::new(crate::accounts::InMemory::default()));
     let app = Arc::new(built);
     let refused = refreshed(&app, &client_id, said["refresh_token"].as_str().unwrap()).await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
@@ -1249,9 +1252,10 @@ fn app_of_three() -> Arc<App> {
     };
     let app = app_with(Some(three_kinds()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    built.accounts = Some(Arc::new(accounts));
-    built.clock = Arc::new(Moving(AtomicI64::new(T0)));
-    built.public_url = format!("https://{HOST_NAME}");
+    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    sign_in.accounts = Some(Arc::new(accounts));
+    sign_in.clock = Arc::new(Moving(AtomicI64::new(T0)));
+    sign_in.public_url = format!("https://{HOST_NAME}");
     built.health.hear(
         "ops-1",
         PluginReport {
