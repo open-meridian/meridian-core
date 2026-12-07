@@ -1,6 +1,6 @@
 //! What the dashboard keeps of service accounts (contract v21), in memory
 //! for tests and a deployment with no database, and in its own tables
-//! (migrations/0009_a_service_account.sql).
+//! (crates/dashboard-migrations/migrations/0009_a_service_account.sql).
 //!
 //! Every change is its own record (decisions/031): an account created, each
 //! part of it changed, its state changed, a role's "runs as" chosen, changed

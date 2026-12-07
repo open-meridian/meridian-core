@@ -5,7 +5,7 @@
 //! and session) are retired: the CLI connects by delegation since 0.1.25
 //! (decisions/029; spec/clients-act-on-a-persons-delegation, requirement 22),
 //! and from contract v15 the dashboard serves no older CLI
-//! ([`crate::web::terminal::OLDEST_CLI`]) and keeps no terminal session
+//! (`web::terminal::OLDEST_CLI`) and keeps no terminal session
 //! (dashboard migration 6). What remains here is what a delegation uses.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -23,17 +23,17 @@ pub struct Person {
     pub signed_in_at_ns: i64,
 }
 
-pub(crate) fn url_safe(byte: u8) -> bool {
+pub fn url_safe(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
-pub(crate) fn unreserved(byte: u8) -> bool {
+pub fn unreserved(byte: u8) -> bool {
     url_safe(byte) || byte == b'.' || byte == b'~'
 }
 
 /// RFC 7636's S256: the challenge is the verifier's SHA-256, base64url, as
-/// delegations' authorisation codes check it ([`crate::delegation`]).
-pub(crate) fn verifies(verifier: &str, challenge: &str) -> bool {
+/// delegations' authorisation codes check it (`delegation`).
+pub fn verifies(verifier: &str, challenge: &str) -> bool {
     if !(43..=128).contains(&verifier.len()) || !verifier.bytes().all(unreserved) {
         return false;
     }
@@ -42,7 +42,7 @@ pub(crate) fn verifies(verifier: &str, challenge: &str) -> bool {
 }
 
 /// Equal, in a time that does not depend on where they differ.
-pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 

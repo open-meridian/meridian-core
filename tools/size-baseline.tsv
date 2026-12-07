@@ -28,6 +28,10 @@ crates/config/src/postgres.rs	3725
 crates/config/src/service.rs	3490
 crates/config/src/tests.rs	4915
 crates/config/tests/postgres.rs	3804
+crates/dashboard-base/src/html.rs	2350
+crates/dashboard-sign-in/src/delegation.rs	1684
+crates/dashboard-sign-in/src/delegation/store.rs	1628
+crates/dashboard-sign-in/src/first_run.rs	1620
 crates/dashboard/src/admin.rs	4742
 crates/dashboard/src/admin/instruments.rs	3782
 crates/dashboard/src/admin/overview.rs	1769
@@ -36,10 +40,6 @@ crates/dashboard/src/admin/tests.rs	3250
 crates/dashboard/src/admin/tests/served.rs	3788
 crates/dashboard/src/catalogue.rs	1919
 crates/dashboard/src/catalogue/tests.rs	1556
-crates/dashboard/src/delegation.rs	1688
-crates/dashboard/src/delegation/store.rs	1630
-crates/dashboard/src/first_run.rs	1620
-crates/dashboard/src/html.rs	2350
 crates/dashboard/src/mcp/book.rs	1820
 crates/dashboard/src/mcp/instruments.rs	2445
 crates/dashboard/src/mcp/plugin_area.rs	3733

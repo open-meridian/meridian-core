@@ -182,7 +182,7 @@ mod tests {
     /// component in the greatest alone, a file beside the versions and a
     /// directory like one that is not a version.
     fn carrying(versions: &[&str]) -> (Kit, PathBuf) {
-        let root = std::env::temp_dir().join(format!("meridian-kit-{}", crate::session::token()));
+        let root = std::env::temp_dir().join(format!("meridian-kit-{}", rand::random::<u64>()));
         for version in versions.iter().chain(&["latest"]) {
             std::fs::create_dir_all(root.join(version).join("components")).unwrap();
             std::fs::write(root.join(version).join("meridian.css"), *version).unwrap();

@@ -8,7 +8,7 @@
 //! one-time code to the client's redirect address, which the client exchanges
 //! with its verifier for an access token (ten minutes, one resource) and a
 //! refresh token (single use). This module is that state, and nothing about
-//! HTTP ([`crate::web`] serves it).
+//! HTTP (`web` serves it).
 //!
 //! **A delegation is the person's authority, lent.** It names a person and a
 //! client and what it covers, and nothing the person may do: every request on
@@ -122,7 +122,7 @@ pub const CLI_SOFTWARE_ID: &str = "meridian-cli";
 pub enum Resource {
     /// The CLI's surface, `/terminal/`.
     Terminal,
-    /// The deployment's MCP surface, `/mcp` ([`crate::mcp`]).
+    /// The deployment's MCP surface, `/mcp` (`mcp`).
     Mcp,
 }
 
@@ -1597,12 +1597,8 @@ impl Delegations {
 /// A delegation covering everything a person holds, to the CLI on a computer,
 /// for the terminal's paths, as `meridian connect` makes one: its access
 /// token. For other modules' tests of what a terminal path does.
-#[cfg(test)]
-pub(crate) async fn connected_for_tests(
-    delegations: &Delegations,
-    subject: &str,
-    now_ns: i64,
-) -> String {
+#[cfg(any(test, feature = "fakes"))]
+pub async fn connected_for_tests(delegations: &Delegations, subject: &str, now_ns: i64) -> String {
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     const BACK: &str = "http://127.0.0.1:53682/callback";

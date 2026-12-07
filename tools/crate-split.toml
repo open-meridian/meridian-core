@@ -4,1374 +4,891 @@
 # the rewrites listed here; nothing else.
 #
 # INTERIM(v31b): the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
-base = "3eeb88b57562e1fa8292c8d4dab1b9ec7904c966"
+base = "0c9d0be2ec39bb6dd2a9ed6f941118809238f39c"
 
-# ── Down: what the launcher reads of the configuration store's registries, a
-#    listing's name and an RFC 3339 time, to the libraries.
-
-[[take]]
-from = "crates/config/src/registries/wire.rs"
-to = "crates/domain/src/semver.rs"
-start = "/// A listing's name, `organisation/plugin`, each a lower-case DNS label."
-stop_before = "fn pull(value: &Value) -> Option<PluginPull> {"
-
-# A blank line before it, as between the rest.
-[[rewrite]]
-path = "crates/domain/src/semver.rs"
-old = "/// A listing's name, `organisation/plugin`"
-new = '''
-
-/// A listing's name, `organisation/plugin`'''
-
-# Its callers keep their paths.
-[[rewrite]]
-path = "crates/config/src/registries/wire.rs"
-old = "fn pull(value: &Value) -> Option<PluginPull> {"
-new = '''
-pub use meridian_domain::semver::is_listing;
-
-fn pull(value: &Value) -> Option<PluginPull> {'''
-
-[[take]]
-from = "crates/config/src/registries/verify.rs"
-to = "crates/clock/src/lib.rs"
-start = "/// An RFC 3339 time (`2026-10-16T12:00:00.123456+00:00`, `...Z`) as"
-stop_before = "#[cfg(test)]"
-before = "#[cfg(test)]"
-
-[[rewrite]]
-path = "crates/config/src/registries/verify.rs"
-old = '''
-#[cfg(test)]
-pub(crate) mod tests;'''
-new = '''
-pub use meridian_clock::rfc3339_ns;
-
-#[cfg(test)]
-pub(crate) mod tests;'''
-
-# ── Down: the lake's topics a member hands on and a shard's take raises, and the
-#    timings a plugin's serving waits by, to the bus; the lake re-exports them.
-
-[[take]]
-from = "crates/lake/src/service.rs"
-to = "crates/bus/src/owners.rs"
-start = "/// Contract v27 (W10.4, W10.5; ruling 418): a dataset's liveness."
-stop_before = '''
-pub const LIST_RATES: &str = "platform.lake.query.list-rates";'''
-
-[[take]]
-from = "crates/lake/src/service.rs"
-to = "crates/bus/src/owners.rs"
-start = "/// Whether `topic` is a lake write of datasets' rows, which a member hands"
-stop_before = "/// The writer group a lake write is its owner's by, read from its request"
-
-[[take]]
-from = "crates/lake/src/service.rs"
-to = "crates/bus/src/owners.rs"
-start = "/// A deployment admin halves a lake range (step 3d; section 6.1, approved"
-stop_before = '''
-pub const WANT_WITHDRAWN: &str = "platform.lake.event.want-withdrawn";'''
-
-[[take]]
-from = "crates/lake/src/service.rs"
-to = "crates/bus/src/lib.rs"
-start = "/// How often a want asked and not answered is asked again."
-stop_before = "pub const RETENTION_EVERY: Duration = Duration::from_secs(3600);"
-
-[[rewrite]]
-path = "crates/bus/src/owners.rs"
-old = "/// Contract v27 (W10.4, W10.5; ruling 418): a dataset's liveness."
-new = '''
-
-/// Contract v27 (W10.4, W10.5; ruling 418): a dataset's liveness.'''
-
-[[rewrite]]
-path = "crates/bus/src/owners.rs"
-old = "/// Whether `topic` is a lake write of datasets' rows, which a member hands"
-new = '''
-
-/// Whether `topic` is a lake write of datasets' rows, which a member hands'''
-
-[[rewrite]]
-path = "crates/bus/src/owners.rs"
-old = "/// A deployment admin halves a lake range (step 3d; section 6.1, approved"
-new = '''
-
-/// A deployment admin halves a lake range (step 3d; section 6.1, approved'''
-
-[[rewrite]]
-path = "crates/bus/src/lib.rs"
-old = "/// How often a want asked and not answered is asked again."
-new = '''
-
-/// How often a want asked and not answered is asked again.'''
-
-# The lake asks again by it, from here.
-[[rewrite]]
-path = "crates/bus/src/lib.rs"
-old = '''
-
-const ASK_AGAIN_NS: i64'''
-new = '''
-
-pub const ASK_AGAIN_NS: i64'''
-
-[[rewrite]]
-path = "crates/bus/src/lib.rs"
-old = "pub const SWEEP_EVERY: Duration = Duration::from_secs(15);"
-new = "pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(15);"
-
-[[rewrite]]
-path = "crates/lake/src/service.rs"
-old = '''
-use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus};
-'''
-new = '''
-pub use meridian_bus::owners::{
-    is_record_write, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION, TAKE_SHARD,
-};
-use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
-pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
-'''
-
-# ── Down: a shard's take's control record kind, beside the shard's fence, and a
-#    lake range's dataset, beside the writer groups that own by it.
-
-[[take]]
-from = "crates/lake/src/store.rs"
-to = "crates/changes/src/shard_fence.rs"
-start = "/// A plugin shard's take (step 3d, checkpoint 5, item 32): its"
-stop_before = "/// What a batch did."
-before = "#[cfg(test)]"
-
-[[rewrite]]
-path = "crates/lake/src/store.rs"
-old = "pub use meridian_changes::shard_fence::{ShardFenced, ShardStamp};"
-new = "pub use meridian_changes::shard_fence::{ShardFenced, ShardStamp, CONTROL_SHARD_TOOK_OVER};"
-
-[[rewrite]]
-path = "crates/lake/src/store.rs"
-old = '''
-pub const CONTROL_SPLIT: &str = "meridian.v1.PartitionSplit";
-'''
-new = '''
-pub const CONTROL_SPLIT: &str = "meridian.v1.PartitionSplit";
-
-'''
-
-[[take]]
-from = "crates/lake/src/range.rs"
-to = "crates/changes/src/groups.rs"
-start = "/// A partition ID read: its dataset and its range. An ID that does not end"
-stop_before = "/// Whether `partition` is one of `dataset`'s ranges, the full one among them."
-before = "#[cfg(test)]"
-
-[[rewrite]]
-path = "crates/changes/src/groups.rs"
-old = "use sha2::{Digest, Sha256};"
-new = '''
-use meridian_bus::constants::TOP;
-use sha2::{Digest, Sha256};'''
-
-[[rewrite]]
-path = "crates/lake/src/range.rs"
-old = "pub use meridian_bus::constants::TOP;"
-new = '''
-pub use meridian_bus::constants::TOP;
-pub use meridian_changes::groups::{dataset_of, parse};'''
-
-# ── Each store's schema migrations, as data in a crate of their own, so the
-#    upgrade preflight lists them and links no store; each store re-exports its
-#    list.
+# ── meridian-dashboard-base: the dashboard's clock, page kit, records, custody
+#    and health, its brand and its terminal's bounds: what every part reads.
 
 [[new]]
-path = "crates/bor-migrations/src/lib.rs"
+path = "crates/dashboard-base/Cargo.toml"
 text = '''
-//! The book of record's schema migrations, as data: each one's version, name and
+[package]
+name = "meridian-dashboard-base"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's base: its clock, its pages' HTML, the UI kit and brand, the records, custody and health"
+
+[dependencies]
+meridian-clock.workspace = true
+meridian-bus = { path = "../bus" }
+meridian-domain.workspace = true
+meridian-pb.workspace = true
+axum.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+rand.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+'''
+
+[[new]]
+path = "crates/dashboard-sign-in/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-sign-in"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Signing a person in to the dashboard: its ways in, sessions, delegations, first run and database"
+
+[features]
+# A delegation as `meridian connect` makes one (delegation::connected_for_tests),
+# for the tests of the crates above this one.
+fakes = []
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+# The migrations its database applies, as data.
+meridian-dashboard-migrations = { path = "../dashboard-migrations" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+# Its database's TLS through the stores' one connector (ruling 1084).
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+axum.workspace = true
+http.workspace = true
+openidconnect.workspace = true
+ldap3.workspace = true
+argon2.workspace = true
+postgres.workspace = true
+r2d2.workspace = true
+r2d2_postgres.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+'''
+
+[[new]]
+path = "crates/dashboard-migrations/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-migrations"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's schema migrations, as data: each one's version, name and SQL"
+
+[lib]
+doctest = false
+'''
+
+[[new]]
+path = "crates/dashboard-base/src/lib.rs"
+text = '''
+//! The dashboard's base: its clock, the HTML its pages are drawn in, the
+//! plugin UI kit and the brand it serves, the access records, what custody
+//! connectors and plugins last said, and the terminal's checks. Every part of
+//! the dashboard reads it; it reads none of them, and holds no table.
+
+pub mod brand;
+pub mod clock;
+pub mod custody;
+pub mod health;
+pub mod html;
+pub mod kit;
+pub mod records;
+pub mod terminal;
+
+pub use clock::Clock;
+pub use records::{refresh, refresh_forever, RecordsCache, Stale};
+'''
+
+[[move]]
+from = "crates/dashboard/src/brand.rs"
+to = "crates/dashboard-base/src/brand.rs"
+
+[[move]]
+from = "crates/dashboard/src/clock.rs"
+to = "crates/dashboard-base/src/clock.rs"
+
+[[move]]
+from = "crates/dashboard/src/custody.rs"
+to = "crates/dashboard-base/src/custody.rs"
+
+[[move]]
+from = "crates/dashboard/src/health.rs"
+to = "crates/dashboard-base/src/health.rs"
+
+[[move]]
+from = "crates/dashboard/src/html.rs"
+to = "crates/dashboard-base/src/html.rs"
+
+[[move]]
+from = "crates/dashboard/src/kit.rs"
+to = "crates/dashboard-base/src/kit.rs"
+
+[[move]]
+from = "crates/dashboard/src/records.rs"
+to = "crates/dashboard-base/src/records.rs"
+
+[[move]]
+from = "crates/dashboard/src/terminal.rs"
+to = "crates/dashboard-base/src/terminal.rs"
+
+[[move]]
+from = "crates/dashboard/src/terminal/tests.rs"
+to = "crates/dashboard-base/src/terminal/tests.rs"
+
+[[move]]
+from = "crates/dashboard/brand/apple-touch-icon.png"
+to = "crates/dashboard-base/brand/apple-touch-icon.png"
+
+[[move]]
+from = "crates/dashboard/brand/favicon-32.png"
+to = "crates/dashboard-base/brand/favicon-32.png"
+
+[[move]]
+from = "crates/dashboard/brand/favicon.ico"
+to = "crates/dashboard-base/brand/favicon.ico"
+
+[[move]]
+from = "crates/dashboard/brand/favicon.svg"
+to = "crates/dashboard-base/brand/favicon.svg"
+
+# A test's directory named at random without the session's token, which is
+# sign-in's.
+[[rewrite]]
+path = "crates/dashboard-base/src/kit.rs"
+old = '''
+format!("meridian-kit-{}", crate::session::token())'''
+new = '''
+format!("meridian-kit-{}", rand::random::<u64>())'''
+
+# Twelve hours by the clock's hour, without the session's bound, which is sign-in's.
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal/tests.rs"
+old = '''
+use crate::session::ABSOLUTE_NS;
+'''
+new = '''
+use crate::clock::HOUR_NS;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal/tests.rs"
+old = "rfc3339(T0 + ABSOLUTE_NS + 61 * SECOND_NS + 999_999_999)"
+new = "rfc3339(T0 + 12 * HOUR_NS + 61 * SECOND_NS + 999_999_999)"
+
+# A link to a module above this crate, as words.
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal.rs"
+old = "([`crate::web::terminal::OLDEST_CLI`])"
+new = "(`web::terminal::OLDEST_CLI`)"
+
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal.rs"
+old = "([`crate::delegation`])"
+new = "(`delegation`)"
+
+[[rewrite]]
+path = "crates/dashboard-base/src/html.rs"
+old = "[`crate::documentation`]"
+new = "`documentation`"
+
+[[rewrite]]
+path = "crates/dashboard-base/src/html.rs"
+old = "[`crate::documentation::policy`]"
+new = "`documentation::policy`"
+
+# ── meridian-dashboard-sign-in: the ways in, sessions, delegations, the first
+#    run's wizard, and the dashboard's database with the tables sign-in keeps.
+
+[[new]]
+path = "crates/dashboard-sign-in/src/lib.rs"
+text = '''
+//! Signing a person in to the dashboard: the firm's directory over OpenID
+//! Connect or LDAP, or the accounts this deployment holds; sessions; the
+//! delegations people make to their clients; the first run's wizard; and the
+//! dashboard's database, with its migrations' runner and the tables these
+//! keep. The admin pages, MCP surface and router are above it.
+
+pub mod accounts;
+pub mod database;
+pub mod delegation;
+pub mod directory;
+pub mod first_run;
+pub mod in_flight;
+pub mod oidc;
+pub mod session;
+pub mod sign_in;
+
+pub use first_run::WizardSession;
+pub use session::{Session, Sessions};
+
+// The base's modules, by the paths they had beside these.
+use meridian_dashboard_base::{clock, custody, health, html, kit, records, terminal, Clock};
+'''
+
+[[new]]
+path = "crates/dashboard/src/tests.rs"
+text = '''
+//! Tests of the whole app that reach into a part it is built from.
+
+/// The first run's wizard, served by the dashboard's router.
+mod first_run;
+'''
+
+[[move]]
+from = "crates/dashboard/src/accounts.rs"
+to = "crates/dashboard-sign-in/src/accounts.rs"
+
+[[move]]
+from = "crates/dashboard/src/accounts/tests.rs"
+to = "crates/dashboard-sign-in/src/accounts/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/database.rs"
+to = "crates/dashboard-sign-in/src/database.rs"
+
+[[move]]
+from = "crates/dashboard/src/delegation.rs"
+to = "crates/dashboard-sign-in/src/delegation.rs"
+
+[[move]]
+from = "crates/dashboard/src/delegation/record.rs"
+to = "crates/dashboard-sign-in/src/delegation/record.rs"
+
+[[move]]
+from = "crates/dashboard/src/delegation/store.rs"
+to = "crates/dashboard-sign-in/src/delegation/store.rs"
+
+[[move]]
+from = "crates/dashboard/src/delegation/tests.rs"
+to = "crates/dashboard-sign-in/src/delegation/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/directory.rs"
+to = "crates/dashboard-sign-in/src/directory.rs"
+
+[[move]]
+from = "crates/dashboard/src/first_run.rs"
+to = "crates/dashboard-sign-in/src/first_run.rs"
+
+[[move]]
+from = "crates/dashboard/src/first_run/tests.rs"
+to = "crates/dashboard-sign-in/src/first_run/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/in_flight.rs"
+to = "crates/dashboard-sign-in/src/in_flight.rs"
+
+[[move]]
+from = "crates/dashboard/src/oidc.rs"
+to = "crates/dashboard-sign-in/src/oidc.rs"
+
+[[move]]
+from = "crates/dashboard/src/session.rs"
+to = "crates/dashboard-sign-in/src/session.rs"
+
+[[move]]
+from = "crates/dashboard/src/sign_in.rs"
+to = "crates/dashboard-sign-in/src/sign_in.rs"
+
+# ── meridian-dashboard-migrations: the dashboard's schema migrations, as data
+#    in a crate of their own, so the upgrade preflight lists them and links no
+#    part of the dashboard. Sign-in's `database` keeps the runner, and pairs
+#    each record a migration owes the past with its version.
+
+[[new]]
+path = "crates/dashboard-migrations/src/lib.rs"
+text = '''
+//! The dashboard's schema migrations, as data: each one's version, name and
 //! SQL, in order. Its own crate, so a binary that lists them -- the upgrade
-//! preflight -- links no store; meridian-bor's `migrations` applies them.
+//! preflight -- links no part of the dashboard; meridian-dashboard-sign-in's
+//! `database` applies them, with the records each owes the past.
 
 '''
 
 [[take]]
-from = "crates/bor/src/migrations.rs"
-to = "crates/bor-migrations/src/lib.rs"
-start = "pub struct Migration {"
-stop_before = '''
-pub const HISTORY: &str = "\'''
+from = "crates/dashboard-sign-in/src/database.rs"
+to = "crates/dashboard-migrations/src/lib.rs"
+start = "struct Migration {"
+stop_before = "/// The upgrade's record (decisions/031)."
+
+[[move]]
+from = "crates/dashboard/migrations/0001_local_account.sql"
+to = "crates/dashboard-migrations/migrations/0001_local_account.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0002_terminal_session.sql"
+to = "crates/dashboard-migrations/migrations/0002_terminal_session.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0003_delegation.sql"
+to = "crates/dashboard-migrations/migrations/0003_delegation.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0004_tool_call.sql"
+to = "crates/dashboard-migrations/migrations/0004_tool_call.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0005_ticket.sql"
+to = "crates/dashboard-migrations/migrations/0005_ticket.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0006_terminal_sessions_retired.sql"
+to = "crates/dashboard-migrations/migrations/0006_terminal_sessions_retired.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0007_a_new_tool_asks_again.sql"
+to = "crates/dashboard-migrations/migrations/0007_a_new_tool_asks_again.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0008_an_agents_prepared_change.sql"
+to = "crates/dashboard-migrations/migrations/0008_an_agents_prepared_change.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0009_a_service_account.sql"
+to = "crates/dashboard-migrations/migrations/0009_a_service_account.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0010_a_latency_episode.sql"
+to = "crates/dashboard-migrations/migrations/0010_a_latency_episode.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0011_data_use.sql"
+to = "crates/dashboard-migrations/migrations/0011_data_use.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0012_a_browser_session.sql"
+to = "crates/dashboard-migrations/migrations/0012_a_browser_session.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0013_a_plugin_page_session.sql"
+to = "crates/dashboard-migrations/migrations/0013_a_plugin_page_session.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0014_in_flight.sql"
+to = "crates/dashboard-migrations/migrations/0014_in_flight.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0015_the_inbox_in_commit_order.sql"
+to = "crates/dashboard-migrations/migrations/0015_the_inbox_in_commit_order.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0016_each_delegation_change_its_own_record.sql"
+to = "crates/dashboard-migrations/migrations/0016_each_delegation_change_its_own_record.sql"
+
+[[move]]
+from = "crates/dashboard/migrations/0017_append_only_records.sql"
+to = "crates/dashboard-migrations/migrations/0017_append_only_records.sql"
+
+# The data alone: the record each owes the past stays with the runner.
+[[rewrite]]
+path = "crates/dashboard-migrations/src/lib.rs"
+old = '''
+struct Migration {
+    version: i64,
+    name: &'static str,
+    sql: &'static str,
+    /// What it writes that needs the deployment's time (decisions/024): a
+    /// record it owes the past, at the moment it ran, in its transaction.
+    then: Option<Then>,
+}'''
+new = '''
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}'''
 
 [[rewrite]]
-path = "crates/bor/src/migrations.rs"
+path = "crates/dashboard-migrations/src/lib.rs"
+old = "const MIGRATIONS: &[Migration] = &["
+new = "pub const MIGRATIONS: &[Migration] = &["
+
+[[rewrite]]
+path = "crates/dashboard-migrations/src/lib.rs"
 old = '''
-use crate::store::{Result, StoreError};
+        then: None,
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-migrations/src/lib.rs"
+old = '''
+        then: Some(levels_at_the_upgrade),
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-migrations/src/lib.rs"
+old = '''
+        then: Some(crate::delegation::held_when_records_began),
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = '''
+//! that needs logic above them is a design question, never a new upward use.
 '''
 new = '''
-use crate::store::{Result, StoreError};
+//! that needs logic above them is a design question, never a new upward use.
 
-pub use meridian_bor_migrations::{Migration, MIGRATIONS};
+use meridian_dashboard_migrations::{Migration, MIGRATIONS};
 '''
 
-[[move]]
-from = "crates/bor/migrations/0001_book.sql"
-to = "crates/bor-migrations/migrations/0001_book.sql"
-
-[[move]]
-from = "crates/bor/migrations/0002_money_names_its_instrument.sql"
-to = "crates/bor-migrations/migrations/0002_money_names_its_instrument.sql"
-
-[[move]]
-from = "crates/bor/migrations/0003_the_order_path.sql"
-to = "crates/bor-migrations/migrations/0003_the_order_path.sql"
-
-[[move]]
-from = "crates/bor/migrations/0004_venue_originated_fills.sql"
-to = "crates/bor-migrations/migrations/0004_venue_originated_fills.sql"
-
-[[move]]
-from = "crates/bor/migrations/0005_booking.sql"
-to = "crates/bor-migrations/migrations/0005_booking.sql"
-
-[[move]]
-from = "crates/bor/migrations/0006_book_snapshots.sql"
-to = "crates/bor-migrations/migrations/0006_book_snapshots.sql"
-
-[[move]]
-from = "crates/bor/migrations/0007_change_log.sql"
-to = "crates/bor-migrations/migrations/0007_change_log.sql"
-
-[[move]]
-from = "crates/bor/migrations/0008_writer_took_over.sql"
-to = "crates/bor-migrations/migrations/0008_writer_took_over.sql"
-
-[[move]]
-from = "crates/bor/migrations/0009_journal_chain.sql"
-to = "crates/bor-migrations/migrations/0009_journal_chain.sql"
-
-[[move]]
-from = "crates/bor/migrations/0010_database_identity.sql"
-to = "crates/bor-migrations/migrations/0010_database_identity.sql"
-
-[[move]]
-from = "crates/bor/migrations/0011_placement.sql"
-to = "crates/bor-migrations/migrations/0011_placement.sql"
-
-[[move]]
-from = "crates/bor/migrations/0012_writer_group.sql"
-to = "crates/bor-migrations/migrations/0012_writer_group.sql"
-
-[[move]]
-from = "crates/bor/migrations/0013_writer_group_epoch.sql"
-to = "crates/bor-migrations/migrations/0013_writer_group_epoch.sql"
-
-[[move]]
-from = "crates/bor/migrations/0014_control_owed.sql"
-to = "crates/bor-migrations/migrations/0014_control_owed.sql"
-
-[[move]]
-from = "crates/bor/migrations/0015_member.sql"
-to = "crates/bor-migrations/migrations/0015_member.sql"
-
-[[move]]
-from = "crates/bor/migrations/0016_member_serves.sql"
-to = "crates/bor-migrations/migrations/0016_member_serves.sql"
-
-[[move]]
-from = "crates/bor/migrations/0017_shard_fence.sql"
-to = "crates/bor-migrations/migrations/0017_shard_fence.sql"
-
-[[new]]
-path = "crates/lake-migrations/src/lib.rs"
-text = '''
-//! The lake's schema migrations, as data: each one's version, name and
-//! SQL, in order. Its own crate, so a binary that lists them -- the upgrade
-//! preflight -- links no store; meridian-lake's `migrations` applies them.
-
-'''
-
-[[take]]
-from = "crates/lake/src/migrations.rs"
-to = "crates/lake-migrations/src/lib.rs"
-start = "pub struct Migration {"
-stop_before = '''
-pub const HISTORY: &str = "\'''
-
+# Each record a migration owes the past, by its version: the migration itself
+# is data, in meridian-dashboard-migrations.
 [[rewrite]]
-path = "crates/lake/src/migrations.rs"
+path = "crates/dashboard-sign-in/src/database.rs"
 old = '''
-use crate::store::{Result, StoreError};
+type Then = fn(&mut postgres::Transaction<'_>, i64) -> Result<(), postgres::Error>;
 '''
 new = '''
-use crate::store::{Result, StoreError};
+type Then = fn(&mut postgres::Transaction<'_>, i64) -> Result<(), postgres::Error>;
 
-pub use meridian_lake_migrations::{Migration, MIGRATIONS};
+/// What a migration writes that needs the deployment's time (decisions/024):
+/// a record it owes the past, at the moment it ran, in its transaction; by
+/// the migration's version.
+const THEN: &[(i64, Then)] = &[
+    (8, levels_at_the_upgrade),
+    (16, crate::delegation::held_when_records_began),
+];
 '''
-
-[[move]]
-from = "crates/lake/migrations/0001_lake.sql"
-to = "crates/lake-migrations/migrations/0001_lake.sql"
-
-[[move]]
-from = "crates/lake/migrations/0002_closed_day.sql"
-to = "crates/lake-migrations/migrations/0002_closed_day.sql"
-
-[[move]]
-from = "crates/lake/migrations/0003_quality.sql"
-to = "crates/lake-migrations/migrations/0003_quality.sql"
-
-[[move]]
-from = "crates/lake/migrations/0004_latest.sql"
-to = "crates/lake-migrations/migrations/0004_latest.sql"
-
-[[move]]
-from = "crates/lake/migrations/0005_latest_index.sql"
-to = "crates/lake-migrations/migrations/0005_latest_index.sql"
-
-[[move]]
-from = "crates/lake/migrations/0006_dataset_counts.sql"
-to = "crates/lake-migrations/migrations/0006_dataset_counts.sql"
-
-[[move]]
-from = "crates/lake/migrations/0007_listing.sql"
-to = "crates/lake-migrations/migrations/0007_listing.sql"
-
-[[move]]
-from = "crates/lake/migrations/0008_quality_counts.sql"
-to = "crates/lake-migrations/migrations/0008_quality_counts.sql"
-
-[[move]]
-from = "crates/lake/migrations/0009_change_log.sql"
-to = "crates/lake-migrations/migrations/0009_change_log.sql"
-
-[[move]]
-from = "crates/lake/migrations/0010_writer_took_over.sql"
-to = "crates/lake-migrations/migrations/0010_writer_took_over.sql"
-
-[[move]]
-from = "crates/lake/migrations/0011_control_log.sql"
-to = "crates/lake-migrations/migrations/0011_control_log.sql"
-
-[[move]]
-from = "crates/lake/migrations/0012_row_digest.sql"
-to = "crates/lake-migrations/migrations/0012_row_digest.sql"
-
-[[move]]
-from = "crates/lake/migrations/0013_subject_sequence.sql"
-to = "crates/lake-migrations/migrations/0013_subject_sequence.sql"
-
-[[move]]
-from = "crates/lake/migrations/0014_write_ahead.sql"
-to = "crates/lake-migrations/migrations/0014_write_ahead.sql"
-
-[[move]]
-from = "crates/lake/migrations/0015_dataset_gap.sql"
-to = "crates/lake-migrations/migrations/0015_dataset_gap.sql"
-
-[[move]]
-from = "crates/lake/migrations/0016_database_identity.sql"
-to = "crates/lake-migrations/migrations/0016_database_identity.sql"
-
-[[move]]
-from = "crates/lake/migrations/0017_unattributed_gap.sql"
-to = "crates/lake-migrations/migrations/0017_unattributed_gap.sql"
-
-[[move]]
-from = "crates/lake/migrations/0018_writer_group.sql"
-to = "crates/lake-migrations/migrations/0018_writer_group.sql"
-
-[[move]]
-from = "crates/lake/migrations/0019_ranges.sql"
-to = "crates/lake-migrations/migrations/0019_ranges.sql"
-
-[[move]]
-from = "crates/lake/migrations/0020_partitioned_prepare.sql"
-to = "crates/lake-migrations/migrations/0020_partitioned_prepare.sql"
-
-[[move]]
-from = "crates/lake/migrations/0021_partitioned_validate.sql"
-to = "crates/lake-migrations/migrations/0021_partitioned_validate.sql"
-
-[[move]]
-from = "crates/lake/migrations/0022_partitioned.sql"
-to = "crates/lake-migrations/migrations/0022_partitioned.sql"
-
-[[move]]
-from = "crates/lake/migrations/0023_leaves.sql"
-to = "crates/lake-migrations/migrations/0023_leaves.sql"
-
-[[move]]
-from = "crates/lake/migrations/0024_analyse_months.sql"
-to = "crates/lake-migrations/migrations/0024_analyse_months.sql"
-
-[[move]]
-from = "crates/lake/migrations/0025_writer_group.sql"
-to = "crates/lake-migrations/migrations/0025_writer_group.sql"
-
-[[move]]
-from = "crates/lake/migrations/0026_write_ahead_part.sql"
-to = "crates/lake-migrations/migrations/0026_write_ahead_part.sql"
-
-[[move]]
-from = "crates/lake/migrations/0027_member.sql"
-to = "crates/lake-migrations/migrations/0027_member.sql"
-
-[[move]]
-from = "crates/lake/migrations/0028_taken_from.sql"
-to = "crates/lake-migrations/migrations/0028_taken_from.sql"
-
-[[move]]
-from = "crates/lake/migrations/0029_part_refused.sql"
-to = "crates/lake-migrations/migrations/0029_part_refused.sql"
-
-[[move]]
-from = "crates/lake/migrations/0030_member_serves.sql"
-to = "crates/lake-migrations/migrations/0030_member_serves.sql"
-
-[[move]]
-from = "crates/lake/migrations/0031_shard_fence.sql"
-to = "crates/lake-migrations/migrations/0031_shard_fence.sql"
-
-[[move]]
-from = "crates/lake/migrations/0032_taken_in.sql"
-to = "crates/lake-migrations/migrations/0032_taken_in.sql"
-
-[[new]]
-path = "crates/street-migrations/src/lib.rs"
-text = '''
-//! The street store's schema migrations, as data: each one's version, name and
-//! SQL, in order. Its own crate, so a binary that lists them -- the upgrade
-//! preflight -- links no store; meridian-street's `migrations` applies them.
-
-'''
-
-[[take]]
-from = "crates/street/src/migrations.rs"
-to = "crates/street-migrations/src/lib.rs"
-start = "pub struct Migration {"
-stop_before = '''
-pub const HISTORY: &str = "\'''
 
 [[rewrite]]
-path = "crates/street/src/migrations.rs"
+path = "crates/dashboard-sign-in/src/database.rs"
 old = '''
-use crate::store::{Result, StoreError};
+    if let Some(then) = migration.then {
 '''
 new = '''
-use crate::store::{Result, StoreError};
-
-pub use meridian_street_migrations::{Migration, MIGRATIONS};
-'''
-
-[[move]]
-from = "crates/street/migrations/0001_street.sql"
-to = "crates/street-migrations/migrations/0001_street.sql"
-
-[[move]]
-from = "crates/street/migrations/0002_custodial_position_and_completion.sql"
-to = "crates/street-migrations/migrations/0002_custodial_position_and_completion.sql"
-
-[[move]]
-from = "crates/street/migrations/0003_numbers_carry_their_own_scale.sql"
-to = "crates/street-migrations/migrations/0003_numbers_carry_their_own_scale.sql"
-
-[[move]]
-from = "crates/street/migrations/0004_the_account_side.sql"
-to = "crates/street-migrations/migrations/0004_the_account_side.sql"
-
-[[move]]
-from = "crates/street/migrations/0005_every_change_numbered.sql"
-to = "crates/street-migrations/migrations/0005_every_change_numbered.sql"
-
-[[move]]
-from = "crates/street/migrations/0006_what_cannot_move.sql"
-to = "crates/street-migrations/migrations/0006_what_cannot_move.sql"
-
-[[move]]
-from = "crates/street/migrations/0007_the_edge_keeps_its_own.sql"
-to = "crates/street-migrations/migrations/0007_the_edge_keeps_its_own.sql"
-
-[[move]]
-from = "crates/street/migrations/0008_the_custodians_activity.sql"
-to = "crates/street-migrations/migrations/0008_the_custodians_activity.sql"
-
-[[move]]
-from = "crates/street/migrations/0009_the_gap_before_the_street_listened.sql"
-to = "crates/street-migrations/migrations/0009_the_gap_before_the_street_listened.sql"
-
-[[move]]
-from = "crates/street/migrations/0010_an_activity_re_resolved.sql"
-to = "crates/street-migrations/migrations/0010_an_activity_re_resolved.sql"
-
-[[move]]
-from = "crates/street/migrations/0011_money_names_its_instrument.sql"
-to = "crates/street-migrations/migrations/0011_money_names_its_instrument.sql"
-
-[[move]]
-from = "crates/street/migrations/0012_a_computed_date_keeps_its_basis.sql"
-to = "crates/street-migrations/migrations/0012_a_computed_date_keeps_its_basis.sql"
-
-[[move]]
-from = "crates/street/migrations/0013_change_log.sql"
-to = "crates/street-migrations/migrations/0013_change_log.sql"
-
-[[move]]
-from = "crates/street/migrations/0014_writer_took_over.sql"
-to = "crates/street-migrations/migrations/0014_writer_took_over.sql"
-
-# ── meridian-member: the shards, resilience, the broker's configuration and the
-#    launched plugins, which more than one binary calls.
-
-[[move]]
-from = "crates/runtime/src/shards.rs"
-to = "crates/member/src/shards.rs"
-
-[[move]]
-from = "crates/runtime/src/resilience.rs"
-to = "crates/member/src/resilience.rs"
-
-[[move]]
-from = "crates/runtime/src/resilience/tests.rs"
-to = "crates/member/src/resilience/tests.rs"
-
-[[move]]
-from = "crates/runtime/src/broker.rs"
-to = "crates/member/src/broker.rs"
-
-[[move]]
-from = "crates/runtime/src/broker/tests.rs"
-to = "crates/member/src/broker/tests.rs"
-
-[[move]]
-from = "crates/runtime/src/launched.rs"
-to = "crates/member/src/launched.rs"
-
-[[move]]
-from = "crates/runtime/src/launched/tests.rs"
-to = "crates/member/src/launched/tests.rs"
-
-[[rewrite]]
-path = "crates/member/src/lib.rs"
-old = '''
-pub mod lease;
-'''
-new = '''
-pub mod broker;
-pub mod launched;
-pub mod lease;
-'''
-
-[[rewrite]]
-path = "crates/member/src/lib.rs"
-old = '''
-pub mod reach;
-'''
-new = '''
-pub mod reach;
-pub mod resilience;
-'''
-
-[[rewrite]]
-path = "crates/member/src/lib.rs"
-old = '''
-pub mod scrub;
-'''
-new = '''
-pub mod scrub;
-pub mod shards;
-'''
-
-[[rewrite]]
-path = "crates/member/src/shards.rs"
-old = "meridian_lake::service::is_record_write"
-new = "meridian_bus::owners::is_record_write"
-
-[[rewrite]]
-path = "crates/member/src/shards.rs"
-old = "meridian_lake::service::TAKE_SHARD"
-new = "meridian_bus::owners::TAKE_SHARD"
-
-[[rewrite]]
-path = "crates/member/src/shards.rs"
-old = "meridian_lake::store::CONTROL_SHARD_TOOK_OVER"
-new = "meridian_changes::shard_fence::CONTROL_SHARD_TOOK_OVER"
-
-# A link to a crate this one does not depend on, as words.
-[[rewrite]]
-path = "crates/member/src/shards.rs"
-old = "([`meridian_sidecar::shards`])"
-new = "(`meridian_sidecar::shards`)"
-
-[[rewrite]]
-path = "crates/member/src/broker.rs"
-old = '''
-use meridian_sidecar::broker_tables as tables;
-use meridian_sidecar::Contract;'''
-new = '''
-use meridian_grants::broker_tables as tables;
-use meridian_grants::Contract;'''
-
-[[rewrite]]
-path = "crates/member/src/launched.rs"
-old = "meridian_sidecar::Contract"
-new = "meridian_grants::Contract"
-
-[[rewrite]]
-path = "crates/member/src/launched/tests.rs"
-old = "meridian_sidecar::Contract"
-new = "meridian_grants::Contract"
-
-[[rewrite]]
-path = "crates/member/src/resilience.rs"
-old = "meridian_lake::range::dataset_of"
-new = "meridian_changes::groups::dataset_of"
-
-[[rewrite]]
-path = "crates/member/src/resilience.rs"
-old = "meridian_bor::control::record_of_change"
-new = "meridian_changes::records::of_book_change"
-
-[[new]]
-path = "crates/member/src/shards/fakes.rs"
-text = '''
-//! The namespace's Leases in memory, as the API server keeps them: for the
-//! shards' tests, and for a plugin's serving's in the sidecar's binary crate.
-
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-
-use super::lease_name;
-use crate::lease::{Leases, Record, Wrote};
-
-'''
-
-[[take]]
-from = "crates/member/src/shards.rs"
-to = "crates/member/src/shards/fakes.rs"
-start = "    /// The namespace's Leases, as the API server keeps them: every write"
-stop_before = "    const RENEW: Duration = Duration::from_secs(2);"
-
-# Out of the tests module, a level up.
-[[rewrite]]
-path = "crates/member/src/shards/fakes.rs"
-old = '''
-
-    '''
-new = '''
-
-'''
-
-[[rewrite]]
-path = "crates/member/src/shards/fakes.rs"
-old = "pub(crate) "
-new = "pub "
-
-[[rewrite]]
-path = "crates/member/src/shards/fakes.rs"
-old = "    fn written_at("
-new = "    pub fn written_at("
-
-[[rewrite]]
-path = "crates/member/src/shards.rs"
-old = '''
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-'''
-new = '''
-#[cfg(any(test, feature = "fakes"))]
-pub mod fakes;
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::fakes::Memory;
-    use super::*;
-'''
-
-# The map went with the double.
-[[rewrite]]
-path = "crates/member/src/shards.rs"
-old = '''
-    use crate::lease::{Record, Wrote};
-    use std::collections::HashMap;
-'''
-new = '''
-    use crate::lease::{Record, Wrote};
-'''
-
-# ── meridian-conductor-bin: the upgrade preflight, the replicas check, the
-#    durable write and the platform's glue, which the conductor's binary alone
-#    calls; and the parity tests.
-
-[[move]]
-from = "crates/runtime/src/lib.rs"
-to = "crates/conductor-bin/src/lib.rs"
-
-[[move]]
-from = "crates/runtime/src/preflight.rs"
-to = "crates/conductor-bin/src/preflight.rs"
-
-[[move]]
-from = "crates/runtime/src/preflight/tests.rs"
-to = "crates/conductor-bin/src/preflight/tests.rs"
-
-[[move]]
-from = "crates/runtime/src/replicas.rs"
-to = "crates/conductor-bin/src/replicas.rs"
-
-[[move]]
-from = "crates/runtime/src/durable.rs"
-to = "crates/conductor-bin/src/durable.rs"
-
-[[move]]
-from = "crates/runtime/src/durable/tests.rs"
-to = "crates/conductor-bin/src/durable/tests.rs"
-
-[[move]]
-from = "crates/runtime/src/parity.rs"
-to = "crates/conductor-bin/src/parity.rs"
-
-[[rewrite]]
-path = "crates/conductor-bin/src/lib.rs"
-old = '''
-//! The component modules the binaries still share, and a component's glue to
-//! the platform: its client, its reports and its configuration's upstream.
-//!
-//! INTERIM(v31b): each module moves to its component's crate, and the binary crates' edges to this one go with it.
-//! What every process shares is meridian-member's, re-exported here so the
-//! modules' paths are what they were.
-
-pub mod broker;
-pub mod durable;
-pub mod launched;
-pub mod launcher;
-pub mod preflight;
-pub mod replicas;
-pub mod resilience;
-pub mod shards;
-pub mod sidecar_serving;
-'''
-new = '''
-//! The conductor's own modules: the upgrade preflight, the replicas check,
-//! the durable write, and its glue to the platform -- its client, its
-//! reports and the configuration store's upstream. What every process shares
-//! is meridian-member's, re-exported here so the modules' paths are what they
-//! were.
-
-pub mod durable;
-pub mod preflight;
-pub mod replicas;
-'''
-
-[[take]]
-from = "crates/conductor-bin/src/preflight.rs"
-to = "crates/member/src/lib.rs"
-start = "/// A Kubernetes quantity in bytes: `8Gi`, `512Mi`, `1G`, `1048576`; `1MB` as"
-stop_before = "/// The filesystem the database's volume is on, as the check's own pod reads"
-before = "#[cfg(test)]"
-
-[[rewrite]]
-path = "crates/conductor-bin/src/preflight.rs"
-old = '''
-use meridian_member::reach::with_causes;
-'''
-new = '''
-use meridian_member::quantity;
-use meridian_member::reach::with_causes;
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/preflight.rs"
-old = "meridian_bor::migrations::MIGRATIONS"
-new = "meridian_bor_migrations::MIGRATIONS"
-
-[[rewrite]]
-path = "crates/conductor-bin/src/preflight.rs"
-old = "meridian_lake::migrations::MIGRATIONS"
-new = "meridian_lake_migrations::MIGRATIONS"
-
-[[rewrite]]
-path = "crates/conductor-bin/src/preflight.rs"
-old = "meridian_street::migrations::MIGRATIONS"
-new = "meridian_street_migrations::MIGRATIONS"
-
-[[rewrite]]
-path = "crates/conductor-bin/src/main.rs"
-old = "meridian_runtime"
-new = "meridian_conductor_bin"
-
-# The replicas check: each store's findings appended by its log's names, which
-# LOGS holds, held to each store's own by a test (replicas/logs.rs).
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-    /// The `<prefix>_integrity_finding` its findings are kept in.
-    pub prefix: &'static str,
-'''
-new = '''
-    /// The `<prefix>_integrity_finding` its findings are kept in.
-    pub prefix: &'static str,
-    /// The head table its `control` partition is numbered in, where its
-    /// findings are appended too; none for the book's journal, which does
-    /// not keep them there yet.
-    pub head: Option<&'static str>,
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-        prefix: "config",
-'''
-new = '''
-        prefix: "config",
-        head: Some("config_change_head"),
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-        prefix: "instrument",
-'''
-new = '''
-        prefix: "instrument",
-        head: Some("instrument_change_head"),
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-        prefix: "street",
-'''
-new = '''
-        prefix: "street",
-        head: Some("partition_head"),
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-        prefix: "lake",
-'''
-new = '''
-        prefix: "lake",
-        head: Some("lake_change_head"),
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-        prefix: "book",
-'''
-new = '''
-        prefix: "book",
-        head: None,
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
-old = '''
-    let captured = match prefix {
-        "config" => Some(&meridian_config::postgres::CHANGES),
-        "instrument" => Some(&meridian_instrument::postgres::CHANGES),
-        "street" => Some(&meridian_street::postgres::CHANGES),
-        _ => None,
-    };
-    let log = |tx: &mut postgres::Transaction<'_>,
-               finding: &meridian_changes::integrity::Finding,
-               at: i64| match (captured, prefix) {
-        (Some(spec), _) => meridian_changes::integrity::logged_in(spec)(tx, finding, at),
-        (None, "lake") => meridian_lake::postgres::log_finding(tx, finding, at),
-        _ => meridian_changes::integrity::unlogged(tx, finding, at),
-    };
-'''
-new = '''
-    let logger = LOGS
+    if let Some(&(_, then)) = THEN
         .iter()
-        .find(|log| log.prefix == prefix)
-        .map_or(Logger::Unlogged, logger);
-    let log = |tx: &mut postgres::Transaction<'_>,
-               finding: &meridian_changes::integrity::Finding,
-               at: i64| match logger {
-        Logger::Bytes {
-            store,
-            prefix,
-            head,
-        } => meridian_changes::integrity::logged_bytes(store, prefix, head)(tx, finding, at),
-        Logger::Named {
-            store,
-            prefix,
-            head,
-        } => meridian_changes::integrity::logged_named(store, prefix, head)(tx, finding, at),
-        Logger::Unlogged => meridian_changes::integrity::unlogged(tx, finding, at),
-    };
+        .find(|(version, _)| *version == migration.version)
+    {
 '''
 
+# A test that each pairing names one migration, and that 8 and 16 keep theirs.
 [[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
+path = "crates/dashboard-sign-in/src/database.rs"
 old = '''
-];
-
-/// Each partition's lowest and highest sequence, by partition.
+    detail
+}
 '''
 new = '''
-];
-
-/// How a finding is appended to its store's log, by the store's [`Log`]:
-/// the lake's body is bytes, a captured store's JSON by its names, and the
-/// book's journal keeps none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Logger {
-    Bytes {
-        store: &'static str,
-        prefix: &'static str,
-        head: &'static str,
-    },
-    Named {
-        store: &'static str,
-        prefix: &'static str,
-        head: &'static str,
-    },
-    Unlogged,
+    detail
 }
 
-/// The [`Logger`] of a store's log, by its row.
-pub fn logger(log: &Log) -> Logger {
-    match log.head {
-        None => Logger::Unlogged,
-        Some(head) if log.store == "lake" => Logger::Bytes {
-            store: log.store,
-            prefix: log.prefix,
-            head,
-        },
-        Some(head) => Logger::Named {
-            store: log.store,
-            prefix: log.prefix,
-            head,
-        },
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each record a migration owes the past is paired with one migration
+    /// this release carries: migrations 8 and 16, as before they were data.
+    #[test]
+    fn each_record_owed_is_paired_with_its_migration() {
+        for (version, _) in THEN {
+            let carried = MIGRATIONS.iter().filter(|m| m.version == *version).count();
+            assert_eq!(carried, 1, "migration {version}");
+        }
+        let versions: Vec<i64> = THEN.iter().map(|(version, _)| *version).collect();
+        assert_eq!(versions, [8, 16]);
     }
 }
-
-/// Each partition's lowest and highest sequence, by partition.
 '''
 
+# A link to a module above this crate, as words.
 [[rewrite]]
-path = "crates/conductor-bin/src/replicas.rs"
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "([`crate::tickets`]"
+new = "(`tickets`"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "([`crate::prepared`]"
+new = "(`prepared`"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "([`crate::service_accounts`]"
+new = "(`service_accounts`"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "([`crate::data_use`]"
+new = "(`data_use`"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "([`crate::plugins`]"
+new = "(`plugins`"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/delegation.rs"
+old = "([`crate::web`] serves it)"
+new = "(`web` serves it)"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/delegation.rs"
+old = "`/mcp` ([`crate::mcp`])"
+new = "`/mcp` (`mcp`)"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/sign_in.rs"
+old = "[`crate::App`] holds it"
+new = "`App` holds it"
+
+[[take]]
+from = "crates/dashboard-sign-in/src/first_run/tests.rs"
+to = "crates/dashboard/src/tests/first_run.rs"
+start = "use std::sync::Arc;"
+stop_before = "fn a_page_shown_again_keeps_what_was_chosen() {"
+
+[[take]]
+from = "crates/dashboard-sign-in/src/first_run/tests.rs"
+to = "crates/dashboard/src/tests/first_run.rs"
+start = "async fn home_before_setup_points_at_the_wizard_rather_than_a_sign_in() {"
+stop_before = "fn the_ingress_address_is_offered_and_what_was_sent_is_kept() {"
+
+# Each test's attribute with its own test: a take starts at a test's `fn`.
+[[rewrite]]
+path = "crates/dashboard/src/tests/first_run.rs"
 old = '''
-#[cfg(test)]
-mod tests {
+}
+
+#[test]
+async fn home_before_setup'''
+new = '''
+}
+
+#[tokio::test]
+async fn home_before_setup'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/first_run.rs"
+old = '''
+    assert!(!body.contains("/sign-in"), "{body}");
+}
+
+#[test]
 '''
 new = '''
-#[cfg(test)]
-mod logs;
-
-#[cfg(test)]
-mod tests {
-'''
-
-# ── meridian-launcher-bin and meridian-sidecar-bin: the launcher, and a plugin's
-#    serving, each its own binary's.
-
-[[new]]
-path = "crates/launcher-bin/src/lib.rs"
-text = '''
-//! The launcher's own module: a plugin's workloads, made and removed. What
-//! every process shares is meridian-member's, re-exported here so the
-//! module's paths are what they were.
-
-pub mod launcher;
-
-pub use meridian_member::*;
-'''
-
-[[move]]
-from = "crates/runtime/src/launcher.rs"
-to = "crates/launcher-bin/src/launcher.rs"
-
-[[move]]
-from = "crates/runtime/src/launcher/copy.rs"
-to = "crates/launcher-bin/src/launcher/copy.rs"
-
-[[move]]
-from = "crates/runtime/src/launcher/race_tests.rs"
-to = "crates/launcher-bin/src/launcher/race_tests.rs"
-
-[[move]]
-from = "crates/runtime/src/launcher/tests.rs"
-to = "crates/launcher-bin/src/launcher/tests.rs"
-
-[[move]]
-from = "crates/runtime/src/launcher/turns.rs"
-to = "crates/launcher-bin/src/launcher/turns.rs"
-
-[[rewrite]]
-path = "crates/launcher-bin/src/launcher.rs"
-old = "crate::preflight::quantity"
-new = "crate::quantity"
-
-[[rewrite]]
-path = "crates/launcher-bin/src/launcher.rs"
-old = "meridian_config::registries::wire::is_listing"
-new = "meridian_domain::semver::is_listing"
-
-[[rewrite]]
-path = "crates/launcher-bin/src/launcher.rs"
-old = "meridian_config::registries::verify::rfc3339_ns"
-new = "meridian_clock::rfc3339_ns"
-
-[[rewrite]]
-path = "crates/launcher-bin/src/main.rs"
-old = "meridian_runtime"
-new = "meridian_launcher_bin"
-
-[[new]]
-path = "crates/sidecar-bin/src/lib.rs"
-text = '''
-//! A plugin's serving: its sidecar's front door and its shards. What every
-//! process shares is meridian-member's, re-exported here so the module's
-//! paths are what they were.
-
-pub mod sidecar_serving;
-
-pub use meridian_member::*;
-'''
-
-[[move]]
-from = "crates/runtime/src/sidecar_serving.rs"
-to = "crates/sidecar-bin/src/sidecar_serving.rs"
-
-[[move]]
-from = "crates/runtime/src/sidecar_serving/tests.rs"
-to = "crates/sidecar-bin/src/sidecar_serving/tests.rs"
-
-[[move]]
-from = "crates/runtime/src/sidecar_serving/tests/takes.rs"
-to = "crates/sidecar-bin/src/sidecar_serving/tests/takes.rs"
-
-[[rewrite]]
-path = "crates/sidecar-bin/src/sidecar_serving.rs"
-old = "meridian_lake::service::REDELIVER_STANDING_NS"
-new = "meridian_bus::REDELIVER_STANDING_NS"
-
-[[rewrite]]
-path = "crates/sidecar-bin/src/sidecar_serving.rs"
-old = "meridian_lake::service::SWEEP_EVERY"
-new = "meridian_bus::SWEEP_EVERY"
-
-[[rewrite]]
-path = "crates/sidecar-bin/src/sidecar_serving/tests.rs"
-old = "use crate::shards::tests::Memory;"
-new = "use crate::shards::fakes::Memory;"
-
-[[rewrite]]
-path = "crates/sidecar-bin/src/sidecar_serving/tests.rs"
-old = "meridian_lake::service::TAKE_SHARD"
-new = "meridian_bus::owners::TAKE_SHARD"
-
-[[rewrite]]
-path = "crates/sidecar-bin/src/main.rs"
-old = "meridian_runtime"
-new = "meridian_sidecar_bin"
-
-# ── The binaries that call the shared modules, from meridian-member.
-
-[[rewrite]]
-path = "crates/bor-bin/src/main.rs"
-old = "meridian_runtime"
-new = "meridian_member"
-
-[[rewrite]]
-path = "crates/dashboard-bin/src/main.rs"
-old = "meridian_runtime"
-new = "meridian_member"
-
-# ── meridian-broker-config-bin: its code a library, so its tests run with every
-#    crate's (`--lib`); the binary is the library's `main`.
-
-[[move]]
-from = "crates/broker-config-bin/src/main.rs"
-to = "crates/broker-config-bin/src/lib.rs"
-leave = '''
-//! The meridian-broker-config binary: the library's `main`.
-
-use meridian_broker_config_bin::main;
+    assert!(!body.contains("/sign-in"), "{body}");
+}
 '''
 
 [[rewrite]]
-path = "crates/broker-config-bin/src/lib.rs"
+path = "crates/dashboard-sign-in/src/first_run/tests.rs"
 old = '''
+}
 
-fn main()'''
+#[tokio::test]
+fn the_ingress_address'''
 new = '''
+}
 
-pub fn main()'''
-
-[[rewrite]]
-path = "crates/broker-config-bin/src/lib.rs"
-old = "meridian_runtime"
-new = "meridian_member"
-
-# ── The integration tests: the Postgres suites of what every process shares,
-#    meridian-member's; the upgrade preflight's, and the in-process and platform
-#    suites, the conductor's binary crate's.
-
-[[move]]
-from = "crates/runtime/tests/it/main.rs"
-to = "crates/member/tests/postgres/main.rs"
-
-[[move]]
-from = "crates/runtime/tests/it/database_rights.rs"
-to = "crates/member/tests/postgres/database_rights.rs"
+#[test]
+fn the_ingress_address'''
 
 [[rewrite]]
-path = "crates/member/tests/postgres/database_rights.rs"
-old = "meridian_runtime"
-new = "meridian_member"
+path = "crates/dashboard-sign-in/src/first_run/tests.rs"
+old = "fn a_page_shown_again_keeps_what_was_chosen() {"
+new = '''
+use super::*;
 
-[[move]]
-from = "crates/runtime/tests/it/grants.rs"
-to = "crates/member/tests/postgres/grants.rs"
+#[test]
+fn a_page_shown_again_keeps_what_was_chosen() {'''
 
+# The first run's items from its crate, by its path here.
 [[rewrite]]
-path = "crates/member/tests/postgres/grants.rs"
-old = "meridian_runtime"
-new = "meridian_member"
-
-[[move]]
-from = "crates/runtime/tests/it/probe.rs"
-to = "crates/member/tests/postgres/probe.rs"
-
-[[rewrite]]
-path = "crates/member/tests/postgres/probe.rs"
-old = "meridian_runtime"
-new = "meridian_member"
-
-[[move]]
-from = "crates/runtime/tests/it/scratch.rs"
-to = "crates/member/tests/postgres/scratch.rs"
-
-[[move]]
-from = "crates/runtime/tests/it/serving.rs"
-to = "crates/member/tests/postgres/serving.rs"
-
-[[move]]
-from = "crates/runtime/tests/it/waiting.rs"
-to = "crates/member/tests/postgres/waiting.rs"
-
-[[rewrite]]
-path = "crates/member/tests/postgres/main.rs"
+path = "crates/dashboard/src/tests/first_run.rs"
 old = '''
-//! The runtime's integration tests, as one binary.
-//!
-//! Each `tests/` file used to be its own binary, and each linked the whole
-//! runtime and everything under it again: five copies in the gate's target
-//! cache and five more in the image its test stage runs (ruling 354, keeping
-//! the tests stage at least 2 GB under its 15 GB budget on CI). One binary
-//! links it once; a module here is what a file was, and a target picks its
-//! module by name:
-//!
-//! - `wiring`, which stands up its own world in-process: Dockerfile.rust's
-//!   `test` stage, `run-tests -p meridian-runtime --test it -- wiring::`;
-//! - `grants`, `waiting`, `preflight`, `probe`, `serving` and `scratch`, against Postgres:
-//!   `make test-store`;
-//! - `end_to_end` and `outage`, against a running platform: `make demo`.
-//!
-//! A filter names the module with its `::`, so it matches only that module's
-//! tests, and a module added here is named by a target or runs nowhere, as a
-//! new `tests/` file was (tools/check_test_targets.py).
+use super::*;
 '''
 new = '''
-//! meridian-member's Postgres suites, as one binary: `make test-store`,
-//! `run-tests -p meridian-member --test postgres -- <module>::`.
-//!
-//! A module here is what a file would be, linked once; a target picks its
-//! module by name. A filter names the module with its `::`, so it matches only
-//! that module's tests, and a module added here is named by a target or runs
-//! nowhere (tools/check_test_targets.py).
-'''
-
-[[rewrite]]
-path = "crates/member/tests/postgres/main.rs"
-old = '''
-mod end_to_end;
-'''
-new = ''
-
-[[rewrite]]
-path = "crates/member/tests/postgres/main.rs"
-old = '''
-mod outage;
-'''
-new = ''
-
-[[rewrite]]
-path = "crates/member/tests/postgres/main.rs"
-old = '''
-mod preflight;
-'''
-new = ''
-
-[[rewrite]]
-path = "crates/member/tests/postgres/main.rs"
-old = '''
-mod wiring;
-'''
-new = ''
-
-[[new]]
-path = "crates/conductor-bin/tests/postgres/main.rs"
-text = '''
-//! The upgrade preflight's Postgres suite, as one binary: `make test-store`,
-//! `run-tests -p meridian-conductor-bin --test postgres -- preflight::`.
-
-mod preflight;
-'''
-
-[[move]]
-from = "crates/runtime/tests/it/preflight.rs"
-to = "crates/conductor-bin/tests/postgres/preflight.rs"
-
-[[rewrite]]
-path = "crates/conductor-bin/tests/postgres/preflight.rs"
-old = "meridian_runtime"
-new = "meridian_conductor_bin"
-
-[[new]]
-path = "crates/conductor-bin/tests/it/main.rs"
-text = '''
-//! The conductor's integration tests that want no database, as one binary:
-//!
-//! - `wiring`, which stands up its own world in-process: Dockerfile.rust's
-//!   `test` stage, `run-tests -p meridian-conductor-bin --test it -- wiring::`;
-//! - `end_to_end` and `outage`, against a running platform: `make demo`.
-//!
-//! A filter names the module with its `::`, so it matches only that module's
-//! tests, and a module added here is named by a target or runs nowhere
-//! (tools/check_test_targets.py).
-
-mod end_to_end;
-mod outage;
-mod wiring;
-'''
-
-[[move]]
-from = "crates/runtime/tests/it/wiring.rs"
-to = "crates/conductor-bin/tests/it/wiring.rs"
-
-[[move]]
-from = "crates/runtime/tests/it/end_to_end.rs"
-to = "crates/conductor-bin/tests/it/end_to_end.rs"
-
-[[move]]
-from = "crates/runtime/tests/it/outage.rs"
-to = "crates/conductor-bin/tests/it/outage.rs"
-
-[[rewrite]]
-path = "crates/conductor-bin/tests/it/wiring.rs"
-old = "meridian_runtime"
-new = "meridian_conductor_bin"
-
-# ── rustfmt's layout of the lines a path's new name made longer, or its `use`
-#    reordered.
-
-[[rewrite]]
-path = "crates/conductor-bin/src/main.rs"
-old = '''
-use meridian_conductor::Conductor;
-use meridian_config::store::StoreError;
-'''
-new = '''
-use meridian_conductor::Conductor;
-use meridian_conductor_bin::{
-    key_at, platform_from_env, report_forever, PlatformRegistries, PlatformUpstream,
-    RegistryRelease,
-};
-use meridian_config::store::StoreError;
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/main.rs"
-old = '''
-    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
-};
-use meridian_conductor_bin::{
-    key_at, platform_from_env, report_forever, PlatformRegistries, PlatformUpstream,
-    RegistryRelease,
-};
-'''
-new = '''
-    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
-};
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/main.rs"
-old = '''
-            // not enrolled, or as enrolled under no fingerprint.
-            if let Err(failed) =
-                meridian_conductor_bin::durable::write_whole(&marker, enrolled.fingerprint.as_bytes())
-            {
-                tracing::warn!(
-'''
-new = '''
-            // not enrolled, or as enrolled under no fingerprint.
-            if let Err(failed) = meridian_conductor_bin::durable::write_whole(
-                &marker,
-                enrolled.fingerprint.as_bytes(),
-            ) {
-                tracing::warn!(
-'''
-
-[[rewrite]]
-path = "crates/conductor-bin/src/main.rs"
-old = '''
-fn several_pods() -> meridian_config::Several {
-    let Some(values) = meridian_conductor_bin::resilience::values_from_env().filter(|v| v.stated) else {
-        return meridian_config::Several::default();
-'''
-new = '''
-fn several_pods() -> meridian_config::Several {
-    let Some(values) = meridian_conductor_bin::resilience::values_from_env().filter(|v| v.stated)
-    else {
-        return meridian_config::Several::default();
-'''
-
-[[rewrite]]
-path = "crates/launcher-bin/src/main.rs"
-old = '''
-use meridian_first_run::cluster::ApiServer;
-use meridian_member::{bus_from_env, required, shutdown, var, Ready};
-use meridian_launcher_bin::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
-'''
-new = '''
-use meridian_first_run::cluster::ApiServer;
-use meridian_launcher_bin::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
-'''
-
-[[rewrite]]
-path = "crates/launcher-bin/src/main.rs"
-old = '''
+use meridian_domain::v1::{
+    ClaimCodePurpose, EnrolWithCodeRequest, EnrolmentState, RedeemClaimCodeReply,
+    RedeemClaimCodeRequest,
 };
 use prost::Message;
+
+use crate::first_run::*;
+use crate::session::ABSOLUTE_NS;
+'''
+
+# The first migration's file, where it moved.
+[[rewrite]]
+path = "crates/dashboard/tests/postgres.rs"
+old = '''
+.batch_execute(include_str!("../migrations/0001_local_account.sql"))'''
+new = '''
+.batch_execute(include_str!(
+            "../../dashboard-migrations/migrations/0001_local_account.sql"
+        ))'''
+
+# ── meridian-dashboard: what stays reads the base's and sign-in's modules by
+#    the paths it had, re-exported.
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod brand;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod clock;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod custody;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod health;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod html;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod kit;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod records;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod terminal;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod accounts;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod database;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod delegation;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod directory;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod first_run;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod in_flight;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod oidc;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod session;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod sign_in;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod web;
 '''
 new = '''
+pub mod web;
+
+// The base's and sign-in's modules, by the paths they had here.
+pub use meridian_dashboard_base::{brand, clock, custody, health, html, kit, records, terminal};
+pub use meridian_dashboard_sign_in::{
+    accounts, database, delegation, directory, first_run, in_flight, oidc, session, sign_in,
 };
-use meridian_member::{bus_from_env, required, shutdown, var, Ready};
-use prost::Message;
+
+#[cfg(test)]
+mod tests;
+'''
+
+# ── The upgrade preflight lists the dashboard's migrations from their crate;
+#    the first run checks its directory and issuer through sign-in's.
+
+[[rewrite]]
+path = "crates/conductor-bin/src/preflight.rs"
+old = '''
+            meridian_dashboard::database::migrations(),
+'''
+new = '''
+            meridian_dashboard_migrations::MIGRATIONS
+                .iter()
+                .map(|m| (m.version, m.name, m.sql))
+                .collect(),
 '''
 
 [[rewrite]]
-path = "crates/sidecar-bin/src/main.rs"
+path = "crates/first-run-bin/src/main.rs"
+old = "meridian_dashboard::"
+new = "meridian_dashboard_sign_in::"
+
+[[rewrite]]
+path = "crates/member/tests/postgres/waiting.rs"
+old = "meridian_dashboard::database::Database"
+new = "meridian_dashboard_sign_in::database::Database"
+
+# ── What the parts above reach across the crate line, made `pub`.
+
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal.rs"
+old = "pub(crate) fn url_safe("
+new = "pub fn url_safe("
+
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal.rs"
+old = "pub(crate) fn unreserved("
+new = "pub fn unreserved("
+
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal.rs"
+old = "pub(crate) fn verifies("
+new = "pub fn verifies("
+
+[[rewrite]]
+path = "crates/dashboard-base/src/terminal.rs"
+old = "pub(crate) fn same("
+new = "pub fn same("
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "pub(crate) type Connection = r2d2"
+new = "pub type Connection = r2d2"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "pub(crate) fn conn(&self)"
+new = "pub fn conn(&self)"
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/database.rs"
+old = "pub(crate) fn said("
+new = "pub fn said("
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/session.rs"
+old = "pub(crate) fn blocking<T>("
+new = "pub fn blocking<T>("
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/delegation.rs"
 old = '''
-    // Each shard holds the instance's share divided by the count.
-    let shard_count =
-        meridian_sidecar_bin::shards::count(var(meridian_sidecar_bin::shards::SHARDS_ENV).as_deref())?;
-    let limits = limits.per_shard(shard_count.unwrap_or(1));
-'''
+#[cfg(test)]
+pub(crate) async fn connected_for_tests('''
 new = '''
-    // Each shard holds the instance's share divided by the count.
-    let shard_count = meridian_sidecar_bin::shards::count(
-        var(meridian_sidecar_bin::shards::SHARDS_ENV).as_deref(),
-    )?;
-    let limits = limits.per_shard(shard_count.unwrap_or(1));
-'''
+#[cfg(any(test, feature = "fakes"))]
+pub async fn connected_for_tests('''
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/session.rs"
+old = "pub(crate) fn cookie("
+new = "pub fn cookie("
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/session.rs"
+old = "pub(crate) fn named("
+new = "pub fn named("
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/session.rs"
+old = "pub(crate) fn set_cookie("
+new = "pub fn set_cookie("
+
+# ── rustfmt's layout of the lines a rename made longer, or its `use` reordered.
+
+[[rewrite]]
+path = "crates/dashboard-sign-in/src/delegation.rs"
+old = '''
+pub async fn connected_for_tests(
+    delegations: &Delegations,
+    subject: &str,
+    now_ns: i64,
+) -> String {'''
+new = "pub async fn connected_for_tests(delegations: &Delegations, subject: &str, now_ns: i64) -> String {"

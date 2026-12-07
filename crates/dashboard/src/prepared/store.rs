@@ -1,7 +1,7 @@
 //! What the dashboard keeps of prepared changes, the admins' levels and a
 //! person's own settings (contract v20), in memory for tests and a
 //! deployment with no database, and in its own tables
-//! (migrations/0008_an_agents_prepared_change.sql).
+//! (crates/dashboard-migrations/migrations/0008_an_agents_prepared_change.sql).
 //!
 //! Every change is its own record (decisions/031): a prepared change's
 //! steps, each level's and gate's change, each own setting's. Records are

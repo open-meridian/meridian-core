@@ -232,7 +232,7 @@ struct Ldap;
 
 impl DirectoryProbe for Ldap {
     fn check(&self, answer: &LdapDirectoryAnswer, bind_password: &[u8]) -> Vec<String> {
-        let directory = meridian_dashboard::directory::Directory {
+        let directory = meridian_dashboard_sign_in::directory::Directory {
             servers: answer.servers.clone(),
             start_tls: answer.start_tls,
             base_dn: answer.base_dn.clone(),
@@ -254,7 +254,7 @@ impl ProviderProbe for Provider {
     fn check(&self, answer: &OidcProviderAnswer) -> Vec<String> {
         let issuer = answer.issuer.trim().to_string();
         apart("provider", async move {
-            meridian_dashboard::oidc::check(&issuer).await
+            meridian_dashboard_sign_in::oidc::check(&issuer).await
         })
     }
 }

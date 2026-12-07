@@ -1,0 +1,43 @@
+[package]
+name = "meridian-dashboard-sign-in"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Signing a person in to the dashboard: its ways in, sessions, delegations, first run and database"
+
+[features]
+# A delegation as `meridian connect` makes one (delegation::connected_for_tests),
+# for the tests of the crates above this one.
+fakes = []
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+# The migrations its database applies, as data.
+meridian-dashboard-migrations = { path = "../dashboard-migrations" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+# Its database's TLS through the stores' one connector (ruling 1084).
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+axum.workspace = true
+http.workspace = true
+openidconnect.workspace = true
+ldap3.workspace = true
+argon2.workspace = true
+postgres.workspace = true
+r2d2.workspace = true
+r2d2_postgres.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

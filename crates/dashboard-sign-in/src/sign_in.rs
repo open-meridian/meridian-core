@@ -2,7 +2,7 @@
 //! bus, the access records, the sessions, delegations and the ways in (the
 //! firm's directory over OpenID Connect or LDAP, or the accounts this
 //! deployment holds), the first run's wizard, and what the pages above draw
-//! from it. [`crate::App`] holds it and the rest, and dereferences to it.
+//! from it. `App` holds it and the rest, and dereferences to it.
 
 use std::sync::Arc;
 

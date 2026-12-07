@@ -1954,6 +1954,7 @@ dependencies = [
  "meridian-conductor",
  "meridian-config",
  "meridian-dashboard",
+ "meridian-dashboard-migrations",
  "meridian-domain",
  "meridian-first-run",
  "meridian-instrument",
@@ -2009,40 +2010,57 @@ dependencies = [
 name = "meridian-dashboard"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
  "http",
- "ldap3",
  "meridian-access",
  "meridian-budget",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
  "meridian-grants",
  "meridian-pb",
  "meridian-sidecar",
- "openidconnect",
  "postgres",
  "prost",
  "pulldown-cmark",
- "r2d2",
- "r2d2_postgres",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
  "tokio",
  "tonic",
  "tower",
  "tracing",
  "unicode-normalization",
+]
+
+[[package]]
+name = "meridian-dashboard-base"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "meridian-bus",
+ "meridian-clock",
+ "meridian-domain",
+ "meridian-pb",
+ "prost",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2056,6 +2074,40 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "meridian-dashboard-migrations"
+version = "0.1.0"
+
+[[package]]
+name = "meridian-dashboard-sign-in"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "ldap3",
+ "meridian-access",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-dashboard-base",
+ "meridian-dashboard-migrations",
+ "meridian-domain",
+ "meridian-first-run",
+ "openidconnect",
+ "postgres",
+ "prost",
+ "r2d2",
+ "r2d2_postgres",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2091,7 +2143,7 @@ name = "meridian-first-run-bin"
 version = "0.1.0"
 dependencies = [
  "meridian-changes",
- "meridian-dashboard",
+ "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
  "meridian-member",
@@ -2224,7 +2276,7 @@ dependencies = [
  "meridian-changes",
  "meridian-clock",
  "meridian-config",
- "meridian-dashboard",
+ "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
  "meridian-grants",
