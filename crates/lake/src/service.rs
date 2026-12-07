@@ -29,7 +29,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus};
+pub use meridian_bus::owners::{
+    is_record_write, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION, TAKE_SHARD,
+};
+use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
+pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
 use meridian_domain::date::Date;
 use meridian_domain::lake;
 use meridian_domain::money::{asset_of, Asset, CashInstruments, ISO4217};
@@ -86,10 +90,6 @@ pub const RECORD_QUOTES: &str = "platform.lake.command.record-quotes";
 pub const RECORD_OUTCOMES: &str = "platform.lake.command.record-outcomes";
 /// Contract v27, the rates slice (W10.4, W10.6).
 pub const RECORD_RATES: &str = "platform.lake.command.record-rates";
-/// Contract v27 (W10.4, W10.5; ruling 418): a dataset's liveness.
-pub const RECORD_LIVENESS: &str = "platform.lake.command.record-liveness";
-/// Contract v28 (W10.12; ruling 423): a signal plugin's escalations.
-pub const RECORD_QUALITY_ASSESSMENTS: &str = "platform.lake.command.record-quality-assessments";
 pub const LIST_RATES: &str = "platform.lake.query.list-rates";
 /// Contract v28, listed options and futures (W10.4, W10.6; ruling 561).
 pub const RECORD_SERIES: &str = "platform.lake.command.record-series";
@@ -178,19 +178,6 @@ pub const READ_FROM_WRITER: &str = "platform.lake.internal.read-from-writer";
 /// resilience spec's section 6.7): the public write, unchanged.
 /// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
-
-/// Whether `topic` is a lake write of datasets' rows, which a member hands
-/// to the writer group owning each dataset: every `record-` command but a
-/// dataset's liveness and an assessment, which are group 0's own.
-pub fn is_record_write(topic: &str) -> bool {
-    (topic
-        .strip_prefix("platform.lake.")
-        .is_some_and(|rest| rest.starts_with("command.record-"))
-        && topic != RECORD_LIVENESS
-        && topic != RECORD_QUALITY_ASSESSMENTS)
-        // A range's split is its writer's one transaction (step 3d).
-        || topic == SPLIT_PARTITION
-}
 
 /// The writer group a lake write is its owner's by, read from its request
 /// before its handler checks any row (step 3d; the ownership pre-check
@@ -301,13 +288,6 @@ pub fn whole_owner(groups: meridian_changes::groups::Groups, dataset: &str) -> O
         .then_some(first)
 }
 
-/// A deployment admin halves a lake range (step 3d; section 6.1, approved
-/// 2026-11-12): answered by the range's writer once the split commits.
-pub const SPLIT_PARTITION: &str = "platform.lake.command.split-partition";
-/// A sidecar that took a shard's Lease has the lake raise the shard's epoch
-/// (step 3d, checkpoint 5, item 32; approved 2026-11-16): answered by the
-/// control writer once every lake and book writer group has raised it.
-pub const TAKE_SHARD: &str = "platform.lake.command.take-shard";
 pub const WANT_WITHDRAWN: &str = "platform.lake.event.want-withdrawn";
 pub const ENTITLEMENTS_CHANGED: &str = "platform.config.event.entitlements-changed";
 pub const INSTRUMENT_REPLACED: &str = "platform.reference.event.instrument-replaced";
@@ -386,18 +366,6 @@ pub fn recorded_topic(dataset: &str, data_type: DataType) -> String {
 /// batch the store does not answer in it is refused to be tried again.
 const ASKING: Duration = Duration::from_secs(3);
 
-/// How often a want asked and not answered is asked again.
-const ASK_AGAIN_NS: i64 = 60 * 1_000_000_000;
-
-/// How often a standing want is delivered again, the same want under the
-/// same ID: a data plugin restarted -- relaunched, upgraded -- holds nothing it
-/// cannot lose, and the lake hears no registration, so a stream it kept
-/// current resumes on the next delivery, within this.
-pub const REDELIVER_STANDING_NS: i64 = ASK_AGAIN_NS;
-
-/// How often the standing wants are swept for withdrawal, and how often
-/// retention is applied.
-pub const SWEEP_EVERY: Duration = Duration::from_secs(15);
 pub const RETENTION_EVERY: Duration = Duration::from_secs(3600);
 
 /// How often the trades recorded are logged, per second over the minute:

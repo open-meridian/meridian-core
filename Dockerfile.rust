@@ -134,7 +134,7 @@ RUN --mount=type=bind,from=fetched,target=/fetched \
 # them. Kept, with a manifest saying whose each is, in /tests -- with the
 # workspace's binaries a test starts, and only those, from the build of every
 # binary the check stage made (fresh here, so compiled again by nothing), kept
-# beside the test binaries where a test finds them (the runtime's waiting
+# beside the test binaries where a test finds them (the member's waiting
 # tests, by name) -- the only part of the target
 # directory this image holds; tools/run-tests.sh runs them as `cargo test`
 # would. test-store, test-broker and test-directory run this image
@@ -165,7 +165,7 @@ RUN run-tests link
 
 # The unit tests, and the integration tests that stand up their own world
 # in-process, are run from this image by `make test` (`run-tests --workspace
-# --lib`, and the runtime's wiring module on its own run), as the services'
+# --lib`, and the conductor's wiring module on its own run), as the services'
 # suites are: the image is built once and every stage that needs a test
 # binary runs it (ruling 1068), rather than a build stage of its own running
 # them again on top of it.

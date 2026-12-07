@@ -122,8 +122,52 @@ pub fn journal_one(bus: &Bus, store: &dyn Store, record: &Owed) -> Result<bool, 
 
 /// The record a book change carries, where it is a `~control` entry with
 /// one: its kind and its protobuf. What the conductor's history reads of
-/// the book's control partition.
+/// the book's control partition, by meridian-changes' reader of the two
+/// fields it needs ([`meridian_changes::records::of_book_change`]).
 pub fn record_of_change(change: &meridian_changes::Change) -> Option<(String, Vec<u8>)> {
-    let entry = crate::journal::Entry::from_change(change).ok()?;
-    entry.body.record
+    meridian_changes::records::of_book_change(change)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::journal::{Body, Entry};
+
+    fn entry(record: Option<(String, Vec<u8>)>) -> Entry {
+        Entry {
+            entry_id: "ENT-1".into(),
+            account_id: "~control".into(),
+            partition: meridian_changes::CONTROL.into(),
+            first_sequence: 1,
+            last_sequence: 1,
+            message_id: String::new(),
+            idempotency_key: String::new(),
+            meta: Default::default(),
+            cause: Default::default(),
+            body: Body {
+                record,
+                ..Default::default()
+            },
+            previous_digest: Vec::new(),
+            digest: Vec::new(),
+        }
+    }
+
+    /// The reader in meridian-changes reads the record the book's own
+    /// change carries: the same kind and bytes back, and none for an entry
+    /// without one.
+    #[test]
+    fn a_control_entrys_record_reads_back_from_its_change() {
+        let record = ("meridian.v1.WriterTookOver".to_string(), vec![8, 7, 0, 255]);
+        let change = entry(Some(record.clone())).to_change(3, "om-bor-0");
+        assert_eq!(super::record_of_change(&change), Some(record));
+        assert_eq!(
+            super::record_of_change(&entry(None).to_change(3, "om-bor-0")),
+            None
+        );
+        let unreadable = meridian_changes::Change {
+            body: b"{not json".to_vec(),
+            ..change
+        };
+        assert_eq!(super::record_of_change(&unreadable), None);
+    }
 }

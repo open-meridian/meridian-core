@@ -7,6 +7,9 @@ license.workspace = true
 description = "The deployment's end of the link to the platform, as its own process: the meridian-conductor binary"
 autobins = false
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "meridian-conductor"
 path = "src/main.rs"
@@ -21,10 +24,43 @@ meridian-bus = { path = "../bus" }
 meridian-changes = { path = "../changes" }
 meridian-domain.workspace = true
 meridian-first-run = { path = "../first-run" }
-# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
-meridian-runtime = { path = "../runtime" }
+# The upgrade preflight lists each store's migrations, as data.
+meridian-bor-migrations = { path = "../bor-migrations" }
+meridian-lake-migrations = { path = "../lake-migrations" }
+meridian-street-migrations = { path = "../street-migrations" }
+# INTERIM(v31b): the upgrade preflight lists the dashboard's migrations, until they are data of their own.
+meridian-dashboard = { path = "../dashboard" }
+meridian-analytics-engine = { path = "../analytics-engine" }
+serde_json.workspace = true
+# Patroni's REST API, as the replicas check reaches each member (replicas.rs).
+reqwest.workspace = true
+rand.workspace = true
+# The free space the upgrade preflight reads (statvfs).
+libc.workspace = true
 postgres.workspace = true
 prost.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# The servers a test stands in for a database with (the upgrade preflight's).
+meridian-member = { path = "../member", features = ["fakes"] }
+# The stores' own names and topics the tests hold these modules to: each
+# store's change log's names (the replicas check), the book's and the lake's
+# routing (parity), and the in-process world and the platform's suites.
+meridian-bor = { path = "../bor" }
+meridian-lake = { path = "../lake" }
+meridian-street = { path = "../street" }
+meridian-instrument = { path = "../instrument" }
+meridian-sidecar = { path = "../sidecar" }
+meridian-clock.workspace = true
+meridian-pb.workspace = true
+# The schemas and databases its tests make, dropped with them (PO 65).
+meridian-changes = { path = "../changes", features = ["scratch"] }
+# Signing a deployment admin's assertion, as the dashboard does, and reading
+# the plugin's scope stream, in the wiring test.
+ed25519-dalek.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

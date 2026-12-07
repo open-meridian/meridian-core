@@ -554,27 +554,7 @@ impl Spec {
         record: &crate::records::Record,
         at_ns: i64,
     ) -> Result<(), postgres::Error> {
-        let kind = match record {
-            crate::records::Record::TookOver(_) => crate::records::TOOK_OVER,
-            crate::records::Record::Finding(_) => crate::records::FINDING,
-        };
-        let body = crate::records::to_json(record).to_string();
-        tx.execute(
-            &format!(
-                "WITH next AS (
-                    UPDATE {head} SET sequence = sequence + 1
-                     WHERE partition = '{CONTROL}' RETURNING sequence, epoch)
-                 INSERT INTO {change} (partition, sequence, ordinal, epoch, committed_at_ns, kind,
-                                       body, digest)
-                 SELECT '{CONTROL}', next.sequence, 0, next.epoch, $1, $2, $3::text::jsonb,
-                        sha256(convert_to($3::text::jsonb::text, 'UTF8'))
-                   FROM next",
-                head = self.head,
-                change = self.change_table()
-            ),
-            &[&at_ns, &kind, &body],
-        )?;
-        Ok(())
+        log_control_named(tx, self.prefix, self.head, record, at_ns)
     }
 
     /// The partition's epoch now, as its head row says: what a writer
@@ -1198,4 +1178,62 @@ fn contended(failed: &postgres::Error) -> bool {
         *code == postgres::error::SqlState::T_R_DEADLOCK_DETECTED
             || *code == postgres::error::SqlState::LOCK_NOT_AVAILABLE
     })
+}
+
+/// [`Spec::log_control`] by the log's names alone: its change table,
+/// `{prefix}_change`, and its head table. The replica scrub's, which holds
+/// each store's names rather than its `Spec`.
+pub fn log_control_named(
+    tx: &mut postgres::Transaction<'_>,
+    prefix: &str,
+    head: &str,
+    record: &crate::records::Record,
+    at_ns: i64,
+) -> Result<(), postgres::Error> {
+    let kind = match record {
+        crate::records::Record::TookOver(_) => crate::records::TOOK_OVER,
+        crate::records::Record::Finding(_) => crate::records::FINDING,
+    };
+    let body = crate::records::to_json(record).to_string();
+    tx.execute(
+        &format!(
+            "WITH next AS (
+                UPDATE {head} SET sequence = sequence + 1
+                 WHERE partition = '{CONTROL}' RETURNING sequence, epoch)
+             INSERT INTO {prefix}_change (partition, sequence, ordinal, epoch, committed_at_ns,
+                                          kind, body, digest)
+             SELECT '{CONTROL}', next.sequence, 0, next.epoch, $1, $2, $3::text::jsonb,
+                    sha256(convert_to($3::text::jsonb::text, 'UTF8'))
+               FROM next"
+        ),
+        &[&at_ns, &kind, &body],
+    )?;
+    Ok(())
+}
+
+/// The same append for a log whose bodies are bytes, the lake's: one of the
+/// store's own records to its `control` partition in `tx`, into
+/// `{prefix}_control_change`, the next sequence from `head`'s control row,
+/// under that row's lock and its epoch now, its body the record's protobuf,
+/// as the store's other control kinds. Its followers pass over the kind; the
+/// conductor reads it.
+pub fn log_control_bytes(
+    tx: &mut postgres::Transaction<'_>,
+    prefix: &str,
+    head: &str,
+    record: &crate::records::Record,
+    at_ns: i64,
+) -> Result<(), postgres::Error> {
+    let (kind, body) = crate::records::to_bytes(record);
+    tx.execute(
+        &format!(
+            "WITH next AS (
+                UPDATE {head} SET sequence = sequence + 1
+                 WHERE partition = '{CONTROL}' RETURNING sequence, epoch)
+             INSERT INTO {prefix}_control_change (sequence, epoch, committed_at_ns, kind, body)
+             SELECT next.sequence, next.epoch, $1, $2, $3 FROM next"
+        ),
+        &[&at_ns, &kind, &body],
+    )?;
+    Ok(())
 }

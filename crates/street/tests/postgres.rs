@@ -1189,7 +1189,9 @@ fn a_database_made_before_the_history_is_adopted_with_its_rows_intact() {
     // rebuild.
     let (url, mut client) = own_schema("adopted");
     client
-        .batch_execute(include_str!("../migrations/0001_street.sql"))
+        .batch_execute(include_str!(
+            "../../street-migrations/migrations/0001_street.sql"
+        ))
         .expect("could not create the old schema");
     client
         .batch_execute(

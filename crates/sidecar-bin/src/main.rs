@@ -16,7 +16,7 @@ use meridian_member::lease::KubeLeases;
 use meridian_member::{
     bus_from_env, bus_from_env_writing_ahead, names_from, required, stopping, var,
 };
-use meridian_runtime::sidecar_serving::{serve, serve_as_shards, MakeBus, Serving};
+use meridian_sidecar_bin::sidecar_serving::{serve, serve_as_shards, MakeBus, Serving};
 use std::sync::Arc;
 
 use meridian_sidecar::front_door::Verifier;
@@ -134,8 +134,9 @@ fn run() -> Result<(), String> {
     // Its instance's shards (step 3d; the resilience spec's section 7): set
     // by the launcher on a launch with several shards or a standby pod.
     // Each shard holds the instance's share divided by the count.
-    let shard_count =
-        meridian_runtime::shards::count(var(meridian_runtime::shards::SHARDS_ENV).as_deref())?;
+    let shard_count = meridian_sidecar_bin::shards::count(
+        var(meridian_sidecar_bin::shards::SHARDS_ENV).as_deref(),
+    )?;
     let limits = limits.per_shard(shard_count.unwrap_or(1));
     // A data plugin's lake write share (section 6.9), refused at start
     // where it is not one; no other role writes the lake's rows.

@@ -1,0 +1,10 @@
+[package]
+name = "meridian-lake-migrations"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The lake's schema migrations, as data: each one's version, name and SQL"
+
+[lib]
+doctest = false

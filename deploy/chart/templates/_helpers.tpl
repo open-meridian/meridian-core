@@ -1352,7 +1352,7 @@ found as connections refused while the new pods start. Takes the chart.
 The brought database's memory limit: where it runs with
 standbys -- the ha profile -- what the preflight's memory judge counts it
 may use, shared buffers and work memory for every connection it allows
-(crates/runtime/src/preflight.rs, judge_memory), with a quarter's room as
+(crates/conductor-bin/src/preflight.rs, judge_memory), with a quarter's room as
 max_connections keeps, rounded up to 64 MiB; database.brought.resources'
 own where that is more. Postgres's defaults, which this chart leaves as they
 are: shared_buffers 128 MiB, work_mem 4 MiB. Alone, its own limit, as set.

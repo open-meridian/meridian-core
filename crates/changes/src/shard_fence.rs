@@ -704,6 +704,10 @@ impl Memory {
     }
 }
 
+/// A plugin shard's take (step 3d, checkpoint 5, item 32): its
+/// `ShardTookOver`, in the `control` partition.
+pub const CONTROL_SHARD_TOOK_OVER: &str = "meridian.v1.ShardTookOver";
+
 #[cfg(test)]
 mod tests {
     use super::*;
