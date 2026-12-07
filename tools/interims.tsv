@@ -31,6 +31,7 @@ v31b	tools/chart_restricted.py	the store's reader members, its image and pod; un
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/crate-layers.toml	the dashboard is one crate until it is cut into its base, sign-in, admin, pages and MCP crates.
 v31b	tools/crate-layers.toml	the upgrade preflight lists the dashboard's migrations, until they are data of their own"
+v31b	tools/crate-layers.toml	this table goes when the dashboard is cut into these crates.
 v31b	tools/crate-split.toml	each module moves to its component's crate, and the binary crates' edges to this one go with it.
 v31b	tools/crate-split.toml	the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
 v31b	tools/crate_split.py	this script and its map are deleted by the change that ends the crate split.
