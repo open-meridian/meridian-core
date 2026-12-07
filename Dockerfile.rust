@@ -291,3 +291,42 @@ FROM ${SETTINGS_BINARY} AS settings-binary-from
 FROM ${RUNTIME_IMAGE} AS settings-page
 COPY --from=settings-binary-from /settings-page /usr/local/bin/settings-page
 ENTRYPOINT ["settings-page", "--ignored", "--exact", "admin::tests::served::serve_a_plugins_settings_pages_for_a_browser", "--nocapture"]
+
+# The build's report (make report-build; S8): what a change rebuilds and
+# what it costs. The gate's debug build of the workspace, as check and fast
+# run it -- the same cargo caches, flags and features, so the caches stay the
+# gate's -- with cargo's own timings, its JSON (which units
+# were rebuilt, `fresh: false`, and which binaries were linked again), and
+# the linker timed: ld.lld wrapped, so each link's start, end and output are
+# recorded and a rebuild's time splits into compiling and linking. The
+# wrapper is outside cargo's fingerprints, so it rebuilds nothing.
+FROM toolchain AS report-toolchain
+COPY tools/report-build-ld.sh /usr/local/bin/report-build-ld
+RUN mkdir -p /usr/local/libexec/report-build \
+ && ln -s "$(readlink -f /usr/bin/ld.lld)" /usr/local/libexec/report-build/ld.lld \
+ && rm /usr/bin/ld.lld \
+ && ln -s /usr/local/bin/report-build-ld /usr/bin/ld.lld \
+ && ld.lld --version
+
+FROM report-toolchain AS report-build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY deploy/ deploy/
+# A value per run, so a run is never answered from the build cache.
+ARG REPORT_BUILD_NONCE=
+RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=meridian-core-target,target=/w/target \
+    mkdir -p /report && : >/tmp/report-links.log && echo "$REPORT_BUILD_NONCE" >/report/nonce \
+ && rm -f target/cargo-timings/cargo-timing*.html \
+ && date +%s.%N >/report/began \
+ && { fresh-sources cargo build --workspace --locked --timings --message-format=json \
+        >/report/build.json 2>/report/build.err; echo $? >/report/status; } \
+ && date +%s.%N >/report/ended \
+ && cp /tmp/report-links.log /report/links.log \
+ && cp target/cargo-timings/cargo-timing.html /report/timing.html \
+ && rm -f target/cargo-timings/cargo-timing*.html \
+ && nproc >/report/nproc && rustc -vV >/report/rustc
+
+FROM scratch AS report-build-export
+COPY --from=report-build /report /

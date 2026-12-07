@@ -11,6 +11,7 @@ meridian-clock.workspace = true
 meridian-pb.workspace = true
 meridian-domain.workspace = true
 meridian-bus = { path = "../bus" }
+meridian-grants = { path = "../grants" }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true

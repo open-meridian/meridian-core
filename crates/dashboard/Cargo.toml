@@ -32,7 +32,7 @@ prost.workspace = true
 rand.workspace = true
 meridian-pb.workspace = true
 # The contract range a listed version's floor is marked against (W8.10).
-meridian-sidecar = { path = "../sidecar" }
+meridian-grants = { path = "../grants" }
 ed25519-dalek.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -45,6 +45,7 @@ pulldown-cmark.workspace = true
 # The schemas and databases its tests make, dropped with them (PO 65).
 meridian-changes = { path = "../changes", features = ["scratch"] }
 # The real sidecar's front door, so a test proves what it verifies.
+meridian-sidecar = { path = "../sidecar" }
 tonic.workspace = true
 async-trait.workspace = true
 tower = { version = "0.5", features = ["util"] }
