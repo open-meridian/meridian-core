@@ -4601,7 +4601,7 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
         declaration: Some(declaration.clone()),
     };
     assert_eq!(
-        meridian_sidecar::held::difference(&registering(&declared), &uploaded),
+        meridian_grants::held::difference(&registering(&declared), &uploaded),
         None
     );
     let mut wider = declared.clone();
@@ -4610,7 +4610,7 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
         ..Default::default()
     });
     assert!(
-        meridian_sidecar::held::difference(&registering(&wider), &uploaded)
+        meridian_grants::held::difference(&registering(&wider), &uploaded)
             .is_some_and(|first| first.contains("venue")),
     );
 }

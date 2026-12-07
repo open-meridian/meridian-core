@@ -4,7 +4,7 @@
 An internal row (`subject_form` `internal` in deploy/contract/topics.json) is
 a component's own subject, which no plugin holds: a change log, a write handed
 to a writer group, the analytics component's units. The broker grants each one
-from its row and from nothing else (crates/sidecar/src/broker_tables.rs), so a
+from its row and from nothing else (crates/grants/src/broker_tables.rs), so a
 subject core's code uses that the bundle does not carry is one no credential
 is granted, refused at the broker the first time it is used.
 

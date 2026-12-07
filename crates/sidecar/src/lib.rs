@@ -16,8 +16,8 @@ pub mod contract;
 pub mod daily;
 pub mod figures;
 pub mod front_door;
-pub mod grants;
-pub mod held;
+pub use meridian_grants::grants;
+pub use meridian_grants::held;
 pub mod lake;
 pub mod live;
 mod moves;
@@ -29,8 +29,7 @@ mod operations;
 // codegen/refusals.py from the contract bundle at the workspace's pin (make
 // codegen); their layout is the generators'. The broker's tables are the
 // runtime's too, so public.
-#[rustfmt::skip]
-pub mod broker_tables;
+pub use meridian_grants::broker_tables;
 // The generated is_refusal has no caller in core 31: no component sends
 // REFUSAL_REASON_OUTCOME_NOT_KNOWN, the one reason that is not a refusal,
 // and the sidecar passes it on as it does any other (its status UNKNOWN).

@@ -305,7 +305,7 @@ pub fn installs(listing: &PluginListing) -> String {
 
 /// A listed version's floor against this deployment's sidecar.
 pub fn floor_mark(version: &ListedVersion) -> (bool, String) {
-    match meridian_sidecar::contract::admit(&version.schema_version) {
+    match meridian_grants::contract::admit(&version.schema_version) {
         Ok(_) => (true, format!("{} · served here", version.schema_version)),
         Err(why) => (
             false,

@@ -154,7 +154,7 @@ pub fn offered(version: &ListedVersion) -> bool {
 /// The floor of a listed version against this deployment's sidecar: the
 /// contract it declares, which the sidecar must serve (requirement 35).
 pub fn floor_refused(version: &ListedVersion) -> Option<String> {
-    meridian_sidecar::contract::admit(&version.schema_version)
+    meridian_grants::contract::admit(&version.schema_version)
         .err()
         .map(|why| {
             format!(
@@ -568,7 +568,7 @@ impl Hold {
             bundle.digest,
         )?;
         if !listed.floor.is_empty() {
-            meridian_sidecar::contract::admit(&listed.floor).map_err(|why| {
+            meridian_grants::contract::admit(&listed.floor).map_err(|why| {
                 format!(
                     "the floor: {} {} declares {why}",
                     bundle.listing, bundle.version

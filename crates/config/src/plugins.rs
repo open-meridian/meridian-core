@@ -25,8 +25,8 @@ use meridian_domain::v1::{
     RecordPluginUploadRequest, RemovePluginReply, RemovePluginRequest, RetirePluginVersionRequest,
     SidecarLimits, StopPluginRequest, WithdrawArchiveRequest,
 };
+use meridian_grants::Contract;
 use meridian_pb::v1::PluginDeclaration;
-use meridian_sidecar::Contract;
 use prost::Message;
 
 use crate::archive::{
@@ -502,7 +502,7 @@ fn declared(declaration: &PluginDeclaration, roles: &[String]) -> Result<(), Str
         // Its kinds of raw record (contract v16): each named once and of its
         // form, labelled, its window within bounds, as `meridian plugin
         // check` says first and the sidecar again at registration.
-        if let Some(refused) = meridian_sidecar::edge::kinds_refused(&storage.record_kinds, &[]) {
+        if let Some(refused) = meridian_grants::edge::kinds_refused(&storage.record_kinds, &[]) {
             return Err(refused);
         }
     }

@@ -1,0 +1,21 @@
+[package]
+name = "meridian-grants"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What the contract grants a Meridian plugin, and the checks its registration runs"
+
+[lib]
+doctest = false
+
+[dependencies]
+meridian-bus = { path = "../bus" }
+meridian-pb.workspace = true
+serde.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+meridian-domain.workspace = true
+prost.workspace = true
+serde_json.workspace = true
