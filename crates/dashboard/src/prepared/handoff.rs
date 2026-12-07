@@ -25,10 +25,10 @@ use meridian_pb::v1::ToolDeclaration;
 use serde_json::{Map, Value};
 
 use super::store::Kept;
+use crate::admin::Admin;
 use crate::html::escape;
-use crate::mcp::Caller;
 use crate::plugins::Plugins;
-use crate::web::App;
+use crate::tools::Caller;
 
 /// The reserved field (W6.26): a plugin's own field of that name is refused
 /// by its SDK.
@@ -169,7 +169,7 @@ pub fn record_of_form(pairs: &[(String, String)], input_schema: &str) -> Value {
 
 /// The act whose route a request is: an act of the instance's at this
 /// method and path.
-fn act_at(app: &App, instance: &str, method: &Method, path: &str) -> Option<ToolDeclaration> {
+fn act_at(app: &Admin, instance: &str, method: &Method, path: &str) -> Option<ToolDeclaration> {
     let path = path.split('?').next().unwrap_or(path);
     app.health.view().get(instance).and_then(|report| {
         report
@@ -216,7 +216,7 @@ fn answer_page(status: StatusCode, title: &str, said: &str, link: &str) -> Respo
 /// W6.26, Q20: a form posted with the reserved field is prepared, never
 /// passed on; any other request comes back to be passed on as it was.
 pub async fn prepare_on_page(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     instance: &str,
     request: Request,
@@ -290,7 +290,7 @@ pub async fn prepare_on_page(
 /// the act's own route, the prepared change settled on the answer.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_settling(
-    app: &App,
+    app: &Admin,
     plugins: &Plugins,
     instance: &str,
     request: Request,

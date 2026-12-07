@@ -14,8 +14,8 @@ use serde_json::{json, Map, Value};
 
 use super::instruments::{ask, bus_refused, object, only, text, Problems};
 use super::{refused, Caller, Spec};
+use crate::admin::Admin;
 use crate::data_use::{self, Answering, Status, STANDARD};
-use crate::web::App;
 use meridian_domain::v1::{ListDatasetsReply, ListDatasetsRequest};
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -104,7 +104,7 @@ fn answer_schema() -> Value {
 }
 
 /// The tool, called.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
     match spec.name {
         "read_data_use" => read(app, caller, &arguments, false).await,
         "export_data_use" => read(app, caller, &arguments, true).await,
@@ -124,7 +124,7 @@ fn month_of(top: &Map<String, Value>, problems: &mut Problems) -> Option<String>
     Some(month)
 }
 
-async fn read(app: &App, caller: &Caller, arguments: &Value, export: bool) -> Value {
+async fn read(app: &Admin, caller: &Caller, arguments: &Value, export: bool) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -208,7 +208,7 @@ async fn read(app: &App, caller: &Caller, arguments: &Value, export: bool) -> Va
     json!({"outcome": "unchanged", "data": data})
 }
 
-async fn answer(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn answer(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();

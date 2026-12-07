@@ -29,9 +29,9 @@ use meridian_domain::v1::{
 use serde_json::{json, Value};
 
 use crate::admin::setting_up::Step;
+use crate::admin::Admin;
 use crate::health::SILENT_NS;
 use crate::html::escape;
-use crate::web::App;
 
 /// The five states, in the order they are judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -328,7 +328,7 @@ pub(crate) fn badge(status: &Status) -> String {
 /// reports and the lake's listing: what the home page, Settings › Plugins
 /// and `list_plugins` all use.
 pub(crate) async fn every(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     subject: &str,
     deployment_admin: bool,

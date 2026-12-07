@@ -26,8 +26,8 @@ use meridian_pb::v1::{connectivity_user, ConnectivityLink, ConnectivityUser};
 
 use prost::Message;
 
+use crate::admin::Admin;
 use crate::html::escape;
-use crate::web::App;
 
 pub const SET_CONNECTIVITY_AVAILABLE: &str = "platform.config.command.set-connectivity-available";
 pub const LINK_CONNECTIVITY: &str = "platform.config.command.link-connectivity";
@@ -503,7 +503,7 @@ fn field<'a>(fields: &'a super::Fields, name: &str) -> &'a str {
 /// `POST /admin/plugins/{instance}/connectivity/available`: a deployment
 /// admin's (W11.21).
 pub async fn available(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(pairs): Form<Pairs>,
@@ -537,7 +537,7 @@ pub async fn available(
 /// for an `ems` they administer -- the one it is linked to, to unlink it
 /// (W11.21).
 pub async fn link(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(pairs): Form<Pairs>,
@@ -817,7 +817,7 @@ pub const NOT_REACHED: &str = "Not reached yet";
 
 /// [`trading_word`] for a connectivity instance, from its setting and what
 /// its sessions reported under every code they may have published by.
-pub async fn trading(app: &App, records: &AccessRecords, instance: &str) -> &'static str {
+pub async fn trading(app: &Admin, records: &AccessRecords, instance: &str) -> &'static str {
     let set_demo = DEMO_ENVIRONMENTS.contains(&environment_set(records, instance).as_str());
     let heard = app.custody.view();
     let accounts = heard

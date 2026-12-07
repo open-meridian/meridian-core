@@ -294,10 +294,11 @@ fn no_tool_in_any_catalogue_sends_what_changes_who_holds_access() {
     // plugin's.
     for (file, source) in [
         ("mcp.rs", include_str!("../../mcp.rs")),
-        ("mcp/plugin_area.rs", include_str!("../plugin_area.rs")),
-        ("mcp/instruments.rs", include_str!("../instruments.rs")),
-        ("mcp/tickets.rs", include_str!("../tickets.rs")),
-        ("mcp/bounds.rs", include_str!("../bounds.rs")),
+        ("tools.rs", include_str!("../../tools.rs")),
+        ("tools/plugin_area.rs", include_str!("../plugin_area.rs")),
+        ("tools/instruments.rs", include_str!("../instruments.rs")),
+        ("tools/tickets.rs", include_str!("../tickets.rs")),
+        ("mcp/bounds.rs", include_str!("../../mcp/bounds.rs")),
     ] {
         for named in ACCESS_CHANGES {
             assert!(!source.contains(named), "{file} names {named}");

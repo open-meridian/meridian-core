@@ -11,8 +11,8 @@ use axum::Router;
 use tower::ServiceExt;
 
 use super::*;
-use crate::web::router;
 use crate::web::tests::{app_holding_ada, body_of};
+use crate::web::{router, App};
 
 /// The dashboard's routes, and one terminal path that answers with who its
 /// credential names.

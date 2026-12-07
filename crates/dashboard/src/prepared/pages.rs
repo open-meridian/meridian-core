@@ -18,13 +18,13 @@ use serde_json::Value;
 
 use super::store::{Kept, StepKind};
 use super::{Act, Prepared};
+use crate::admin::Admin;
 use crate::html::{crumb_here, crumb_link, escape, page_with, Chrome, Report, Viewer};
 use crate::session::Session;
-use crate::web::App;
 
 type Fields = HashMap<String, String>;
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route("/inbox/prepared", get(waiting_page))
         .route("/prepared/{id}", get(prepared_page))
@@ -133,7 +133,7 @@ pub fn band(kept: &Kept) -> String {
     )
 }
 
-async fn waiting_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn waiting_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     let (session, records) = match crate::admin::gate(&app, &headers, false) {
         Ok(gated) => gated,
         Err(response) => return *response,
@@ -199,7 +199,7 @@ fn made_on_link(act: &Act, kept: &Kept) -> Option<String> {
                 "/plugins/{}?level=write&prepared={}&path={}",
                 instance,
                 kept.prepared_call_id,
-                crate::web::path_segment(path)
+                crate::admin::path_segment(path)
             )
         }),
         Act::Core(spec) if spec.name == "set_plugin_settings" => {
@@ -239,7 +239,7 @@ fn arguments_facts(kept: &Kept) -> String {
 }
 
 async fn prepared_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -409,7 +409,7 @@ async fn prepared_page(
     .into_response()
 }
 
-fn person_of(session: &Session) -> crate::mcp::Caller {
+fn person_of(session: &Session) -> crate::tools::Caller {
     super::person_caller(
         &session.subject,
         &session.display_name,
@@ -417,7 +417,11 @@ fn person_of(session: &Session) -> crate::mcp::Caller {
     )
 }
 
-fn checked_form(app: &App, headers: &HeaderMap, fields: &Fields) -> Result<Session, Box<Response>> {
+fn checked_form(
+    app: &Admin,
+    headers: &HeaderMap,
+    fields: &Fields,
+) -> Result<Session, Box<Response>> {
     let (session, _) = crate::admin::gate(app, headers, false)?;
     crate::admin::form_token_matches(&session, fields)?;
     Ok(session)
@@ -450,7 +454,7 @@ fn refusal_words(refusal: &Value) -> String {
 }
 
 async fn make_posted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Form(fields): Form<Fields>,
@@ -467,7 +471,7 @@ async fn make_posted(
 }
 
 async fn decided(
-    app: Arc<App>,
+    app: Arc<Admin>,
     headers: HeaderMap,
     id: String,
     fields: Fields,
@@ -485,7 +489,7 @@ async fn decided(
 }
 
 async fn discard_posted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Form(fields): Form<Fields>,
@@ -494,7 +498,7 @@ async fn discard_posted(
 }
 
 async fn share_posted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Form(fields): Form<Fields>,
@@ -503,7 +507,7 @@ async fn share_posted(
 }
 
 async fn withdraw_posted(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Form(fields): Form<Fields>,

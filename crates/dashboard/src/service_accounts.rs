@@ -41,7 +41,7 @@ use std::sync::{Arc, RwLock};
 use meridian_access::AccessLevel;
 use meridian_domain::v1::AccessRecords;
 
-use crate::web::App;
+use crate::admin::Admin;
 use store::{
     Change, InMemory, Notice, RunsAs, ServiceAccount, ServiceAccountStore, Setting, State,
 };
@@ -225,7 +225,7 @@ impl ServiceAccounts {
 /// or as the account this deployment holds for them names them, or else
 /// their subject.
 pub async fn owner_names(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     accounts: &[ServiceAccount],
 ) -> BTreeMap<String, String> {
@@ -260,7 +260,7 @@ pub async fn owner_names(
 /// A person the deployment knows (W6.1): one who has signed in, one a user
 /// group names by login, or an account it holds itself. Never a service
 /// account: an owner is a person.
-pub async fn known_person(app: &App, records: &AccessRecords, subject: &str) -> bool {
+pub async fn known_person(app: &Admin, records: &AccessRecords, subject: &str) -> bool {
     if subject.is_empty() || is_service_account(subject) {
         return false;
     }
@@ -306,7 +306,7 @@ fn bounded(field: &str, said: &str, least: usize, most: usize) -> Result<(), Ref
 }
 
 /// The account a change at a page names, or why not.
-async fn found(app: &App, id: &str) -> Result<ServiceAccount, Refused> {
+async fn found(app: &Admin, id: &str) -> Result<ServiceAccount, Refused> {
     app.service_accounts
         .account(id)
         .await
@@ -329,7 +329,7 @@ fn change(id: &str, from: String, to: String, by: &By, at_ns: i64, note: &str) -
 /// W6.32: a deployment admin creates one, active, granted nothing, its
 /// setting prepare only unless they chose act; one record.
 pub async fn create(
-    app: &App,
+    app: &Admin,
     by: &By,
     asked: &Asked,
     note: &str,
@@ -403,7 +403,7 @@ pub async fn create(
 /// each part changed its own record; nothing when nothing changes. A removed
 /// one is changed no more.
 pub async fn change_parts(
-    app: &App,
+    app: &Admin,
     by: &By,
     id: &str,
     asked: &Asked,
@@ -504,7 +504,7 @@ pub async fn change_parts(
 /// removing its pending prepared changes lapsed, each its own record, its
 /// owner told of each. Returns how many lapsed.
 pub async fn set_state(
-    app: &App,
+    app: &Admin,
     by: &By,
     id: &str,
     to: State,
@@ -605,7 +605,7 @@ pub async fn set_state(
 
 /// Its pending prepared changes lapsed, each its own record naming why, its
 /// owner told of each but where they did it themselves (W6.28, W6.34).
-pub async fn lapse(app: &App, account: &ServiceAccount, by: &By, now_ns: i64) -> usize {
+pub async fn lapse(app: &Admin, account: &ServiceAccount, by: &By, now_ns: i64) -> usize {
     use crate::prepared::store::StepKind;
     use meridian_pb::v1::PreparedCallState;
     let Ok(pending) = app.prepared.blocking(|store| store.pending()).await else {
@@ -616,7 +616,7 @@ pub async fn lapse(app: &App, account: &ServiceAccount, by: &By, now_ns: i64) ->
         account.name,
         account.state.value()
     );
-    let lapser = crate::mcp::Caller {
+    let lapser = crate::tools::Caller {
         subject: by.subject.clone(),
         display_name: by.display_name.clone(),
         directory_groups: Vec::new(),
@@ -703,7 +703,7 @@ pub fn roles_of(records: &AccessRecords, instance: &str) -> Vec<String> {
 /// The active and disabled accounts granted on a role, for its choice: the
 /// permitted set (the plan's Q8).
 pub fn granted_accounts(
-    app: &App,
+    app: &Admin,
     records: &AccessRecords,
     instance: &str,
     role: &str,
@@ -728,7 +728,7 @@ pub fn granted_accounts(
 /// record. Nothing when nothing changes.
 #[allow(clippy::too_many_arguments)]
 pub async fn choose(
-    app: &App,
+    app: &Admin,
     by: &By,
     administers: bool,
     instance: &str,
@@ -861,8 +861,8 @@ pub fn row_json(
 ) -> serde_json::Value {
     serde_json::json!({
         "service_account_id": account.service_account_id,
-        "name": crate::mcp::others_words(&account.name),
-        "purpose": crate::mcp::others_words(&account.purpose),
+        "name": crate::tools::others_words(&account.name),
+        "purpose": crate::tools::others_words(&account.purpose),
         "owner_subject": account.owner_subject,
         "owner": owners
             .get(&account.owner_subject)
@@ -875,7 +875,7 @@ pub fn row_json(
             .map(|roles| roles.iter().cloned().collect::<Vec<_>>())
             .unwrap_or_default(),
         "last_used_ns": account.last_used_ns,
-        "last_refusal": crate::mcp::others_words(&account.last_refusal),
+        "last_refusal": crate::tools::others_words(&account.last_refusal),
         "last_refusal_ns": account.last_refusal_ns,
     })
 }
@@ -896,7 +896,7 @@ pub fn notice_json(notice: &Notice) -> serde_json::Value {
 
 /// The owner's notices as the Inbox draws them, above the tickets': one
 /// line each. Empty where there are none.
-pub fn notices_rows(app: &App, notices: &[Notice]) -> String {
+pub fn notices_rows(app: &Admin, notices: &[Notice]) -> String {
     use crate::html::escape;
     if notices.is_empty() {
         return String::new();
@@ -944,7 +944,7 @@ pub fn notices_rows(app: &App, notices: &[Notice]) -> String {
 
 /// Lapse what any account no longer active left pending: the sweep's half
 /// (W6.28), for a change prepared in the moment it was disabled.
-pub async fn sweep(app: &App, now_ns: i64) -> usize {
+pub async fn sweep(app: &Admin, now_ns: i64) -> usize {
     let Ok(all) = app.service_accounts.accounts().await else {
         return 0;
     };

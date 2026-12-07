@@ -36,8 +36,8 @@ use std::time::Duration;
 use meridian_domain::v1::{AccessRecords, ComponentReport, ReadComponentHealthReply};
 use prost::Message;
 
+use crate::admin::Admin;
 use crate::latency::notices::Notice;
-use crate::web::App;
 
 /// The conductor's read of every member's health (W6.40).
 pub const READ_COMPONENT_HEALTH: &str = "platform.deployment.query.read-component-health";
@@ -623,7 +623,7 @@ pub fn notices_of(records: &AccessRecords, opened: &[Opened], now_ns: i64) -> Ve
 /// Ask the conductor every [`ASK_EVERY`], judge its answer or its silence,
 /// and file what opened on the latency judge's path. The task is handed
 /// back, for the component to end before its runtime stops.
-pub fn judge_forever(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+pub fn judge_forever(app: Arc<Admin>) -> tokio::task::JoinHandle<()> {
     let judge = Arc::new(Mutex::new(Judge::default()));
     tokio::spawn(async move {
         let mut every = tokio::time::interval(ASK_EVERY);

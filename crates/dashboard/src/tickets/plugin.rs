@@ -24,7 +24,7 @@ use meridian_pb::v1::{FileTicketRequest, ListFiledTicketsRequest};
 use prost::Message;
 
 use super::{Actor, Author, Provenance, Refused};
-use crate::web::App;
+use crate::admin::Admin;
 
 /// The words a sidecar reads its status from.
 fn refusal(refused: &Refused) -> String {
@@ -39,7 +39,7 @@ fn refusal(refused: &Refused) -> String {
 
 /// The person a plugin's request is for, and the instance it came from;
 /// refused when no person is stamped.
-fn acting(app: &App, envelope: &Envelope) -> Result<(Actor, String), String> {
+fn acting(app: &Admin, envelope: &Envelope) -> Result<(Actor, String), String> {
     let meta = envelope.meta.clone().unwrap_or_default();
     let instance = meta.publisher_instance_id;
     if !crate::plugins::is_instance(&instance) {
@@ -97,7 +97,7 @@ fn acting(app: &App, envelope: &Envelope) -> Result<(Actor, String), String> {
 }
 
 /// Answer both topics on the bus, from now on.
-pub fn serve(app: Arc<App>) {
+pub fn serve(app: Arc<Admin>) {
     let filing = Arc::clone(&app);
     app.bus.serve(super::FILE_TICKET, move |envelope| {
         let (actor, _) = acting(&filing, &envelope)?;

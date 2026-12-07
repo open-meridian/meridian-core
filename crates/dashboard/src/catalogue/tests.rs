@@ -1,6 +1,7 @@
 //! Plugins from a terminal: against a registry that records what reached it
 //! and a conductor stood in for on the bus.
 
+use crate::web::App;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
@@ -374,31 +375,33 @@ async fn harness() -> Harness {
     let bob = crate::delegation::connected_for_tests(&delegations, "local|bob", T0).await;
     let browser = sessions.start("local|ada", "Ada", vec![], T0);
     let app = Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: cache,
-            sessions,
-            delegations,
-            public_url: String::new(),
-            clock: Arc::new(At(T0)),
-            bus,
-            oidc: None,
-            directory: None,
-            accounts: None,
-            sign_in_failures: Default::default(),
-            secure_cookies: true,
-            custody: Arc::default(),
-            health: Arc::default(),
-            kit: None,
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: cache,
+                sessions,
+                delegations,
+                public_url: String::new(),
+                clock: Arc::new(At(T0)),
+                bus,
+                oidc: None,
+                directory: None,
+                accounts: None,
+                sign_in_failures: Default::default(),
+                secure_cookies: true,
+                custody: Arc::default(),
+                health: Arc::default(),
+                kit: None,
+            }),
+            plugins: None,
+            registry: Some(Arc::new(Registry::new(base).unwrap())),
+            tickets: Arc::default(),
+            prepared: Arc::default(),
+            service_accounts: Arc::default(),
         }),
-        plugins: None,
-        registry: Some(Arc::new(Registry::new(base).unwrap())),
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets: Arc::default(),
-        prepared: Arc::default(),
-        service_accounts: Arc::default(),
     });
     Harness {
         app,

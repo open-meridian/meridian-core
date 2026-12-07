@@ -28,8 +28,8 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
+use crate::admin::terminal::caller_of;
 use crate::terminal::{rfc3339, Person};
-use crate::web::{caller_of, App};
 
 pub const RECORD_PLUGIN_UPLOAD: &str = "platform.config.command.record-plugin-upload";
 pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
@@ -63,7 +63,7 @@ impl Registry {
     }
 }
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<crate::admin::Admin>> {
     Router::new()
         .route(
             "/terminal/registry/v2/plugins/{name}/{*rest}",
@@ -132,7 +132,7 @@ struct Admin {
 
 /// A deployment admin acting from a terminal -- on a delegation covering the
 /// deployment admin's capabilities -- or the refusal.
-async fn admin(app: &App, headers: &HeaderMap) -> Result<Admin, Box<Response>> {
+async fn admin(app: &crate::admin::Admin, headers: &HeaderMap) -> Result<Admin, Box<Response>> {
     let caller = caller_of(app, headers).await?;
     let records = app
         .records
@@ -155,7 +155,7 @@ async fn admin(app: &App, headers: &HeaderMap) -> Result<Admin, Box<Response>> {
         caller.refused(app, why).await;
         return Err(Box::new(refused(StatusCode::FORBIDDEN, why)));
     }
-    let crate::web::Through::Delegation {
+    let crate::admin::terminal::Through::Delegation {
         id, client_name, ..
     } = &caller.through;
     let stamp = meridian_bus::Stamp {
@@ -175,7 +175,7 @@ async fn admin(app: &App, headers: &HeaderMap) -> Result<Admin, Box<Response>> {
 /// The admin, then their JSON: who is asking is settled before what they
 /// sent is read, so a stranger learns nothing from a body's refusal.
 async fn admin_asking<T: serde::de::DeserializeOwned>(
-    app: &App,
+    app: &crate::admin::Admin,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<(Admin, T), Box<Response>> {
@@ -192,7 +192,7 @@ async fn admin_asking<T: serde::de::DeserializeOwned>(
 /// A bus command or query sent for the admin, stamped with the delegation
 /// and client they acted through, and its refusal's words.
 async fn ask<Rep: Message + Default>(
-    app: &App,
+    app: &crate::admin::Admin,
     admin: &Admin,
     topic: &str,
     request_type: &str,
@@ -286,7 +286,7 @@ const PASSED: [&str; 8] = [
 ];
 
 async fn pass_through(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     Path((name, rest)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -403,7 +403,7 @@ fn mounts_from_a_plugin(query: Option<&str>) -> bool {
 /// answers whether the instance is live on a development deployment; this
 /// holds the request to one of the three paths and the size of a change.
 async fn develop(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     Path((instance, what)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -469,7 +469,7 @@ async fn has_manifest(registry: &Registry, name: &str, digest: &str) -> Result<b
 // ── The catalogue ───────────────────────────────────────────────────────────
 
 /// The whole catalogue, every version and every launch, live or ended.
-pub(crate) async fn catalogue(app: &App) -> Result<PluginCatalogue, String> {
+pub(crate) async fn catalogue(app: &crate::admin::Admin) -> Result<PluginCatalogue, String> {
     catalogue_within(app, Duration::from_secs(10)).await
 }
 
@@ -477,7 +477,7 @@ pub(crate) async fn catalogue(app: &App) -> Result<PluginCatalogue, String> {
 /// the home page, which names both, and a deployment admin's, which lists
 /// them all. None, said in the log, when the catalogue cannot be read in
 /// time, since a page that waits on the conductor is a page that hangs.
-pub(crate) async fn launches(app: &App) -> Vec<PluginLaunch> {
+pub(crate) async fn launches(app: &crate::admin::Admin) -> Vec<PluginLaunch> {
     every_launch(app)
         .await
         .into_iter()
@@ -487,7 +487,7 @@ pub(crate) async fn launches(app: &App) -> Vec<PluginLaunch> {
 
 /// Every launch, live or ended, the same way: for the home page, whose
 /// status badges say an instance stopped, when and by whom.
-pub(crate) async fn every_launch(app: &App) -> Vec<PluginLaunch> {
+pub(crate) async fn every_launch(app: &crate::admin::Admin) -> Vec<PluginLaunch> {
     // The launches alone (contract v28's amendment, ruling 696): no page
     // here needs a version's declaration.
     let asked = ReadPluginCatalogueRequest {
@@ -503,7 +503,10 @@ pub(crate) async fn every_launch(app: &App) -> Vec<PluginLaunch> {
     }
 }
 
-async fn catalogue_within(app: &App, within: Duration) -> Result<PluginCatalogue, String> {
+async fn catalogue_within(
+    app: &crate::admin::Admin,
+    within: Duration,
+) -> Result<PluginCatalogue, String> {
     let mut held = pages_within(app, ReadPluginCatalogueRequest::default(), within).await?;
     sort_versions(&mut held);
     Ok(held)
@@ -514,7 +517,7 @@ async fn catalogue_within(app: &App, within: Duration) -> Result<PluginCatalogue
 /// about 512 KiB at a time, so its answer always crosses the broker; each
 /// page waits `within`.
 pub(crate) async fn pages_within(
-    app: &App,
+    app: &crate::admin::Admin,
     mut asked: ReadPluginCatalogueRequest,
     within: Duration,
 ) -> Result<PluginCatalogue, String> {
@@ -638,7 +641,7 @@ struct UploadedSection {
 }
 
 async fn upload(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -787,7 +790,7 @@ fn state_name(state: i32) -> &'static str {
 /// ruling 155), for a deployment admin's terminal: each account's journal,
 /// the entries a command replays after its last snapshot, and when that was
 /// taken. A count about the book's own working, never an account's data.
-async fn book_health(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn book_health(State(app): State<Arc<crate::admin::Admin>>, headers: HeaderMap) -> Response {
     let admin = match admin(&app, &headers).await {
         Ok(admin) => admin,
         Err(refusal) => return *refusal,
@@ -812,7 +815,11 @@ async fn book_health(State(app): State<Arc<App>>, headers: HeaderMap) -> Respons
             Ok(page) => page,
             Err(failed) => return refused(StatusCode::BAD_GATEWAY, failed),
         };
-        accounts.extend(page.accounts.iter().map(crate::mcp::book::book_health_json));
+        accounts.extend(
+            page.accounts
+                .iter()
+                .map(crate::tools::book::book_health_json),
+        );
         if page.next_cursor.is_empty() || accounts.len() >= 100_000 {
             break;
         }
@@ -823,7 +830,10 @@ async fn book_health(State(app): State<Arc<App>>, headers: HeaderMap) -> Respons
 
 /// `GET /terminal/resilience-profile`: the resilience profile, a deployment
 /// admin's read, answered as `dashboard__read_resilience_profile` answers it.
-async fn resilience_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn resilience_profile(
+    State(app): State<Arc<crate::admin::Admin>>,
+    headers: HeaderMap,
+) -> Response {
     let admin = match admin(&app, &headers).await {
         Ok(admin) => admin,
         Err(refusal) => return *refusal,
@@ -838,7 +848,10 @@ async fn resilience_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     )
     .await;
     match reply {
-        Ok(reply) => json(StatusCode::OK, crate::mcp::resilience::profile_json(&reply)),
+        Ok(reply) => json(
+            StatusCode::OK,
+            crate::tools::resilience::profile_json(&reply),
+        ),
         Err(failed) => refused(StatusCode::BAD_GATEWAY, failed),
     }
 }
@@ -924,7 +937,7 @@ fn reasoned(note: &str) -> Result<(), Box<Response>> {
             "note: say why; it is kept with the record as its reason",
         )));
     }
-    if !crate::mcp::resilience::check_note_len(note) {
+    if !crate::tools::resilience::check_note_len(note) {
         return Err(Box::new(refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "note: at most 2,000 characters",
@@ -961,7 +974,7 @@ struct ReadResilience {
 /// partitions and history, answered as `dashboard__read_resilience`
 /// answers them; `page_size` and `cursor` as the tool takes them.
 async fn resilience(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     asked: Result<axum::extract::Query<ReadResilience>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
@@ -989,7 +1002,7 @@ async fn resilience(
     match reply {
         Ok(reply) => json(
             StatusCode::OK,
-            crate::mcp::resilience::resilience_json(&reply),
+            crate::tools::resilience::resilience_json(&reply),
         ),
         Err(failed) => store_refused(failed),
     }
@@ -1005,7 +1018,7 @@ struct SplitPartition {
 /// `POST /terminal/partitions/split` (SplitPartitionFromTerminal): a lake
 /// range halved, answered as `dashboard__split_partition` answers it.
 async fn split_partition(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1023,7 +1036,7 @@ async fn split_partition(
     let reply: Result<meridian_domain::v1::SplitPartitionReply, String> = ask(
         &app,
         &admin,
-        crate::mcp::resilience::SPLIT_PARTITION,
+        crate::tools::resilience::SPLIT_PARTITION,
         "meridian.v1.SplitPartitionRequest",
         meridian_domain::v1::SplitPartitionRequest {
             partition,
@@ -1035,7 +1048,7 @@ async fn split_partition(
     match reply {
         Ok(meridian_domain::v1::SplitPartitionReply { split: Some(split) }) => json(
             StatusCode::OK,
-            serde_json::json!({ "split": crate::mcp::resilience::split_json(&split) }),
+            serde_json::json!({ "split": crate::tools::resilience::split_json(&split) }),
         ),
         Ok(_) => refused(
             StatusCode::BAD_GATEWAY,
@@ -1058,7 +1071,7 @@ struct MovePartition {
 /// store that holds it and answered as `dashboard__move_partition` answers
 /// it: begun.
 async fn move_partition(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1073,7 +1086,7 @@ async fn move_partition(
     if let Err(refusal) = reasoned(&asked.note) {
         return *refusal;
     }
-    use crate::mcp::resilience::{
+    use crate::tools::resilience::{
         move_began_book, move_began_lake, moving_json, MoveRequest, MOVE_BOOK_PARTITION,
         MOVE_LAKE_PARTITION,
     };
@@ -1120,7 +1133,7 @@ struct MoveAccount {
 /// continued in another book partition, answered as
 /// `dashboard__move_account` answers it: the move as recorded.
 async fn move_account(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1141,7 +1154,7 @@ async fn move_account(
     let reply: Result<meridian_domain::v1::MoveAccountReply, String> = ask(
         &app,
         &admin,
-        crate::mcp::resilience::MOVE_ACCOUNT,
+        crate::tools::resilience::MOVE_ACCOUNT,
         "meridian.v1.MoveAccountRequest",
         meridian_domain::v1::MoveAccountRequest {
             account_id,
@@ -1155,7 +1168,7 @@ async fn move_account(
     match reply {
         Ok(meridian_domain::v1::MoveAccountReply { moved: Some(moved) }) => json(
             StatusCode::OK,
-            serde_json::json!({ "moved": crate::mcp::resilience::account_moved_json(&moved) }),
+            serde_json::json!({ "moved": crate::tools::resilience::account_moved_json(&moved) }),
         ),
         Ok(_) => refused(
             StatusCode::BAD_GATEWAY,
@@ -1165,7 +1178,7 @@ async fn move_account(
     }
 }
 
-async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn list(State(app): State<Arc<crate::admin::Admin>>, headers: HeaderMap) -> Response {
     let person: Result<Admin, ()> = match admin(&app, &headers).await {
         Ok(admin) => Ok(admin),
         Err(refusal) => return *refusal,
@@ -1336,7 +1349,7 @@ struct Launch {
 }
 
 async fn launch(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1412,7 +1425,7 @@ struct Stop {
 }
 
 async fn stop(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1497,7 +1510,7 @@ struct Install {
 /// turns into InstallPlugin for the deployment admin, under their
 /// delegation.
 async fn install(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1558,7 +1571,7 @@ fn pack_named(name: &str) -> String {
 
 /// ListPacksFromTerminal: `meridian plugin pack list`, Browse's view with
 /// each pack's state here.
-async fn list_packs(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn list_packs(State(app): State<Arc<crate::admin::Admin>>, headers: HeaderMap) -> Response {
     use crate::registry::packs;
     let person = match admin(&app, &headers).await {
         Ok(person) => person,
@@ -1609,7 +1622,7 @@ async fn list_packs(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
 
 /// ReadPackFromTerminal: `meridian plugin pack show`, the checklist.
 async fn read_pack(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     Path((organisation, pack)): Path<(String, String)>,
 ) -> Response {
@@ -1653,7 +1666,7 @@ struct InstallPack {
 /// dashboard turns into InstallPack; a name that is not a member refused
 /// before anything moves.
 async fn install_pack(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1731,7 +1744,7 @@ struct PackNote {
 
 /// UpdatePackFromTerminal: `meridian plugin pack update`.
 async fn update_pack(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1741,14 +1754,19 @@ async fn update_pack(
 /// RemovePackFromTerminal: `meridian plugin pack remove`; every member
 /// stays installed and running.
 async fn remove_pack(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     pack_act(&app, &headers, &body, false).await
 }
 
-async fn pack_act(app: &App, headers: &HeaderMap, body: &[u8], update: bool) -> Response {
+async fn pack_act(
+    app: &crate::admin::Admin,
+    headers: &HeaderMap,
+    body: &[u8],
+    update: bool,
+) -> Response {
     use crate::registry::packs;
     let (person, asked): (Admin, PackNote) = match admin_asking(app, headers, body).await {
         Ok(asked) => asked,
@@ -1803,7 +1821,7 @@ struct Update {
 
 /// UpdatePluginFromTerminal (contract v26, W8.11).
 async fn update(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1891,7 +1909,7 @@ struct Retire {
 
 /// RetirePluginVersionFromTerminal (contract v26, W8.15).
 async fn retire(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<crate::admin::Admin>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {

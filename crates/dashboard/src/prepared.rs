@@ -8,7 +8,7 @@
 //! checks it as the act's own check would -- a plugin's act by its check
 //! tool (`checked_by`), called with the preparer's claims at the act's
 //! level; one of core's thirteen by the page's own code, run with the act's
-//! bus row held back ([`crate::mcp::Acting`]) -- and keeps it if it passes,
+//! bus row held back ([`crate::tools::Acting`]) -- and keeps it if it passes,
 //! a `PC-` ID and its first step; nothing in the deployment changes.
 //!
 //! **Who it is shown to.** Everyone who may make the act -- by their access
@@ -45,8 +45,8 @@ use meridian_domain::v1::AccessRecords;
 use meridian_pb::v1::{PreparedCall, PreparedCallState, ToolDeclaration};
 use serde_json::{json, Value};
 
-use crate::mcp::{Caller, Spec};
-use crate::web::App;
+use crate::admin::Admin;
+use crate::tools::{Caller, Spec};
 use levels::{Applies, Level, Levels};
 use store::{InMemory, Kept, LevelChange, LevelRow, PreparedNotice, PreparedStore, Step, StepKind};
 
@@ -59,7 +59,7 @@ const DAY_NS: i64 = 24 * 3_600 * 1_000_000_000;
 /// Core's acts that can be prepared (the plan's Q13; from contract v22 the
 /// order path's two, Q44), by their names on the surface, in name order: the
 /// contract's tools table's.
-pub use crate::mcp::core_tools::CORE_PREPARABLE;
+pub use crate::tools::core_tools::CORE_PREPARABLE;
 
 /// v20's own tools, never prepared and never levelled but for the three on
 /// a prepared change.
@@ -89,7 +89,7 @@ pub fn is_prepared_call_id(id: &str) -> bool {
 pub type Refusal = Value;
 
 fn refusal(reason: &str, detail: impl Into<String>, paths: &[&str]) -> Refusal {
-    crate::mcp::refused(
+    crate::tools::refused(
         reason,
         &detail.into(),
         paths.iter().map(|path| json!({"path": path})).collect(),
@@ -471,7 +471,7 @@ impl Prepared {
 
     /// Every person who may make `kept`'s act now, by the records (W6.26).
     fn may_make_act(
-        app: &App,
+        app: &Admin,
         records: &AccessRecords,
         act: &Act,
         kept: &Kept,
@@ -483,7 +483,7 @@ impl Prepared {
                 spec.area().open_to(&access)
                     && match instance_named(kept) {
                         Some(instance) => {
-                            crate::mcp::plugin_area::gate_holds(spec, &access, &instance)
+                            crate::tools::plugin_area::gate_holds(spec, &access, &instance)
                         }
                         None => true,
                     }
@@ -493,7 +493,7 @@ impl Prepared {
             } => {
                 let held = access.plugin(instance);
                 let Some(level) =
-                    crate::mcp::level_by_role(&declared.levels, &declared.roles, &held)
+                    crate::tools::level_by_role(&declared.levels, &declared.roles, &held)
                 else {
                     return false;
                 };
@@ -514,7 +514,7 @@ impl Prepared {
     /// through until shared, else everyone who may make it, its preparer
     /// left out where the gate is on and they prepared it at a page.
     pub fn shown_to(
-        app: &App,
+        app: &Admin,
         records: &AccessRecords,
         act: &Act,
         kept: &Kept,
@@ -556,7 +556,7 @@ impl Prepared {
     /// they may make the act, and under the gate they neither prepared it nor
     /// stand behind the agent that did.
     pub fn may_make(
-        app: &App,
+        app: &Admin,
         records: &AccessRecords,
         act: &Act,
         kept: &Kept,
@@ -647,7 +647,7 @@ impl Prepared {
     #[allow(clippy::too_many_arguments)]
     pub async fn settle(
         &self,
-        app: &App,
+        app: &Admin,
         kept: &Kept,
         to: PreparedCallState,
         kind: StepKind,
@@ -688,7 +688,7 @@ impl Prepared {
     }
 
     /// The act's gate as it stands now, for a prepared change's preparer.
-    pub async fn eyes(&self, app: &App, act: &Act, kept: &Kept) -> bool {
+    pub async fn eyes(&self, app: &Admin, act: &Act, kept: &Kept) -> bool {
         let Ok(levels) = self.levels().await else {
             return false;
         };
@@ -705,7 +705,7 @@ impl Prepared {
     /// Lapse what is past the lapse period, prepared through a delegation
     /// that ended, or naming an act set to may not (W6.28), each its own
     /// record. Returns how many lapsed.
-    pub async fn sweep(&self, app: &App, now_ns: i64) -> usize {
+    pub async fn sweep(&self, app: &Admin, now_ns: i64) -> usize {
         let days = i64::from(self.lapse_days().await);
         let Ok(pending) = self.blocking(|store| store.pending()).await else {
             return 0;
@@ -780,7 +780,7 @@ impl Prepared {
 /// a service account's, `subject` is its owner, and the owner may not read
 /// every account it names (contract v21, the plan's Q18): owning an
 /// automation never opens accounts the owner may not read.
-pub fn contents_withheld(app: &App, records: &AccessRecords, kept: &Kept, subject: &str) -> bool {
+pub fn contents_withheld(app: &Admin, records: &AccessRecords, kept: &Kept, subject: &str) -> bool {
     if app
         .service_accounts
         .owner_of(&kept.preparer_subject)
@@ -823,7 +823,7 @@ pub const MOST_EYES_IN_CLAIMS: usize = 200;
 /// named in every assertion the dashboard mints for the plugin, so its pages
 /// draw Prepare in place of Save. For showing only; the dashboard refuses a
 /// direct make whatever a page draws.
-pub async fn eyes_for_claims(app: &App, instance: &str, caller: &Caller) -> Vec<String> {
+pub async fn eyes_for_claims(app: &Admin, instance: &str, caller: &Caller) -> Vec<String> {
     let acts: Vec<ToolDeclaration> = app
         .health
         .view()
@@ -864,9 +864,9 @@ pub async fn eyes_for_claims(app: &App, instance: &str, caller: &Caller) -> Vec<
 
 /// A prepared change's act by its title where the dashboard knows it, else
 /// by its tool's name.
-pub fn act_title(app: &App, kept: &Kept) -> String {
+pub fn act_title(app: &Admin, kept: &Kept) -> String {
     let title = if kept.instance.is_empty() {
-        crate::mcp::core_spec(&kept.tool_name).map(|spec| spec.title.to_string())
+        crate::tools::core_spec(&kept.tool_name).map(|spec| spec.title.to_string())
     } else {
         kept.tool_name.split_once("__").and_then(|(_, name)| {
             app.health.view().get(&kept.instance).and_then(|report| {
@@ -883,9 +883,9 @@ pub fn act_title(app: &App, kept: &Kept) -> String {
         .unwrap_or_else(|| kept.tool_name.clone())
 }
 
-pub async fn resolve_kept(app: &App, kept: &Kept, _records: &AccessRecords) -> Option<Act> {
+pub async fn resolve_kept(app: &Admin, kept: &Kept, _records: &AccessRecords) -> Option<Act> {
     if kept.instance.is_empty() {
-        return crate::mcp::core_spec(&kept.tool_name).map(Act::Core);
+        return crate::tools::core_spec(&kept.tool_name).map(Act::Core);
     }
     let reports = app.health.view();
     let report = reports.get(&kept.instance)?;
@@ -916,7 +916,7 @@ pub async fn resolve_kept(app: &App, kept: &Kept, _records: &AccessRecords) -> O
 
 /// The act a caller names, if they may reach it: core's thirteen by their
 /// page's gate, a plugin's from what `/mcp` lists them. Refused naming why.
-pub async fn resolve(app: &App, caller: &Caller, tool_name: &str) -> Result<Act, Refusal> {
+pub async fn resolve(app: &Admin, caller: &Caller, tool_name: &str) -> Result<Act, Refusal> {
     if OWN_TOOLS.contains(&tool_name) {
         return Err(refusal(
             "not_preparable",
@@ -924,7 +924,7 @@ pub async fn resolve(app: &App, caller: &Caller, tool_name: &str) -> Result<Act,
             &["tool"],
         ));
     }
-    let tools = crate::mcp::reachable(app, caller)
+    let tools = crate::tools::reachable(app, caller)
         .await
         .map_err(|why| refusal("unavailable", why, &[]))?;
     let Some(tool) = tools.into_iter().find(|tool| tool.name == tool_name) else {
@@ -935,7 +935,7 @@ pub async fn resolve(app: &App, caller: &Caller, tool_name: &str) -> Result<Act,
         ));
     };
     match tool.owner {
-        crate::mcp::Owner::Dashboard(spec) => {
+        crate::tools::Owner::Dashboard(spec) => {
             if CORE_PREPARABLE.contains(&tool_name) {
                 Ok(Act::Core(spec))
             } else {
@@ -949,7 +949,7 @@ pub async fn resolve(app: &App, caller: &Caller, tool_name: &str) -> Result<Act,
                 ))
             }
         }
-        crate::mcp::Owner::Plugin {
+        crate::tools::Owner::Plugin {
             instance,
             declared,
             level,
@@ -990,7 +990,7 @@ pub async fn resolve(app: &App, caller: &Caller, tool_name: &str) -> Result<Act,
 }
 
 /// The level and gate that apply to `caller` on `tool_name` now.
-pub async fn applies(app: &App, caller: &Caller, tool_name: &str, preparable: bool) -> Applies {
+pub async fn applies(app: &Admin, caller: &Caller, tool_name: &str, preparable: bool) -> Applies {
     let levels = app.prepared.levels().await.unwrap_or_default();
     let groups = app
         .records
@@ -1004,14 +1004,14 @@ pub async fn applies(app: &App, caller: &Caller, tool_name: &str, preparable: bo
 
 /// What a check answered: passed, with its answer kept, or refused.
 pub async fn check(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     act: &Act,
     arguments: &Value,
 ) -> Result<String, Refusal> {
     match act {
         Act::Core(spec) => {
-            let answered = crate::mcp::Acting::checking(crate::mcp::run_core(
+            let answered = crate::tools::Acting::checking(crate::tools::run_core(
                 app,
                 caller,
                 spec,
@@ -1021,7 +1021,7 @@ pub async fn check(
             let outcome = answered.get("outcome").and_then(Value::as_str);
             let reason = answered.get("reason").and_then(Value::as_str);
             match (outcome, reason) {
-                (Some("refused"), Some(crate::mcp::CHECKED)) => {
+                (Some("refused"), Some(crate::tools::CHECKED)) => {
                     Ok("passed the page's own checks".into())
                 }
                 (Some("unchanged"), _) => Err(refusal(
@@ -1043,7 +1043,7 @@ pub async fn check(
             let Some(check) = check else {
                 return Err(refusal("not_preparable", "no check tool", &["tool"]));
             };
-            let answered = crate::mcp::plugin_call_as(
+            let answered = crate::tools::plugin_call_as(
                 app,
                 caller,
                 instance,
@@ -1070,7 +1070,7 @@ pub async fn check(
 /// W6.26: prepare `tool_name` with `arguments` for `caller` -- a person at a
 /// page when the caller names no delegation -- or the refusal, nothing kept.
 pub async fn prepare(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     tool_name: &str,
     arguments: Value,
@@ -1114,7 +1114,7 @@ pub async fn prepare(
 /// step and its notices to everyone it is shown to; nothing in the
 /// deployment changes.
 pub async fn keep(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     tool_name: &str,
     act: &Act,
@@ -1185,7 +1185,7 @@ pub async fn keep(
 /// the prepared change settled `made` or `changed`. Refused, settling
 /// nothing, where they may not make it or the act refuses.
 pub async fn make(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     id: &str,
     changed: Option<Value>,
@@ -1282,9 +1282,9 @@ pub async fn make(
     }
     let answered = match &act {
         Act::Core(spec) => {
-            crate::mcp::Acting::making(
+            crate::tools::Acting::making(
                 id,
-                crate::mcp::run_core(app, caller, spec, arguments.clone()),
+                crate::tools::run_core(app, caller, spec, arguments.clone()),
             )
             .await
         }
@@ -1294,7 +1294,7 @@ pub async fn make(
             level,
             ..
         } => {
-            crate::mcp::plugin_call_as(
+            crate::tools::plugin_call_as(
                 app,
                 caller,
                 instance,
@@ -1350,7 +1350,7 @@ pub async fn make(
 
 /// Settle a prepared change on a plugin's answer to the person's request
 /// from its page (W6.27): made or changed. Nothing on a refusal.
-pub async fn settle_from_page(app: &App, who: &Caller, id: &str, made: &Value) {
+pub async fn settle_from_page(app: &Admin, who: &Caller, id: &str, made: &Value) {
     let Ok(Some(kept)) = app.prepared.get(id).await else {
         return;
     };
@@ -1380,7 +1380,7 @@ pub async fn settle_from_page(app: &App, who: &Caller, id: &str, made: &Value) {
 
 /// Discard, share or withdraw (W6.27, W6.28).
 pub async fn decide(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     id: &str,
     kind: StepKind,
@@ -1494,7 +1494,7 @@ pub fn as_shown(kept: &Kept) -> PreparedCall {
 pub fn as_json(kept: &Kept, steps: &[Step]) -> Value {
     let arguments: Value = serde_json::from_str(&kept.arguments_json).unwrap_or(Value::Null);
     let mut arguments = arguments;
-    crate::mcp::others_json(&mut arguments);
+    crate::tools::others_json(&mut arguments);
     json!({
         "prepared_call_id": kept.prepared_call_id,
         "tool": kept.tool_name,
@@ -1505,7 +1505,7 @@ pub fn as_json(kept: &Kept, steps: &[Step]) -> Value {
         "reason": if kept.reason_suspect {
             "[withheld: held as suspect until a person releases it]".to_string()
         } else {
-            crate::mcp::others_words(&kept.reason)
+            crate::tools::others_words(&kept.reason)
         },
         "state": state_name(kept.state),
         "checked": kept.checked,
@@ -1518,13 +1518,13 @@ pub fn as_json(kept: &Kept, steps: &[Step]) -> Value {
             "through_delegation": step.through_delegation,
             "client_name": step.client_name,
             "at_ns": step.at_ns,
-            "note": crate::mcp::others_words(&step.note),
+            "note": crate::tools::others_words(&step.note),
         })).collect::<Vec<_>>(),
     })
 }
 
 /// The pending prepared changes shown to `subject` now, newest first.
-pub async fn waiting_for(app: &App, subject: &str) -> Vec<Kept> {
+pub async fn waiting_for(app: &Admin, subject: &str) -> Vec<Kept> {
     let now = app.clock.now_ns();
     let Ok(records) = app.records.current(now) else {
         return Vec::new();
@@ -1553,7 +1553,7 @@ pub async fn waiting_for(app: &App, subject: &str) -> Vec<Kept> {
 /// the envelope names and the person the sidecar stamped, only a prepared
 /// change of that instance's, shown to the person and theirs to make now;
 /// otherwise unset, never saying which.
-pub fn serve(app: Arc<App>) {
+pub fn serve(app: Arc<Admin>) {
     let reading = Arc::clone(&app);
     app.bus
         .serve(crate::prepared::own::PREPARED_CALL, move |envelope| {

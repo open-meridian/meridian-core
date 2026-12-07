@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use super::instruments::{ask, bus_refused, integer, object, only, stamp_said, text, Problems};
 use super::{Caller, Spec};
 use crate::admin::resilience as page;
-use crate::web::App;
+use crate::admin::Admin;
 use meridian_domain::v1::{
     AccountMoved, ComponentReport, MoveAccountReply, MoveAccountRequest, MoveBookPartitionReply,
     MoveBookPartitionRequest, MoveLakePartitionReply, MoveLakePartitionRequest, PartitionOwner,
@@ -402,7 +402,7 @@ pub fn resilience_json(r: &ReadResilienceReply) -> Value {
 }
 
 /// The tool, called: its arguments read, the row sent, the answer typed.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(&arguments, "", &mut problems) else {
         return problems.refusal();
@@ -603,7 +603,7 @@ pub const PARITY: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::Area;
+    use crate::tools::Area;
 
     fn names_tools(by: &str) -> bool {
         let tools: Vec<&str> = SPECS.iter().map(|spec| spec.name).collect();

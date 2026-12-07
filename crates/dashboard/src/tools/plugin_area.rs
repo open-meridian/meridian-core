@@ -59,8 +59,8 @@ use super::instruments::{
 };
 use super::{others_json, others_words, refused, Caller};
 use crate::admin::settings::{self, AGAINST_FIELD, CLEAR_FIELD, TABLE_FIELD, VALUE_FIELD};
+use crate::admin::Admin;
 use crate::admin::{Fields, SettingsRefused};
-use crate::web::App;
 
 pub use super::{Area, Spec};
 
@@ -1028,7 +1028,7 @@ fn settings_json(
 // ── Who reaches what ────────────────────────────────────────────────────
 
 /// Every instance the deployment knows: reported, recorded, or configured.
-fn known_instances(app: &App, records: &AccessRecords) -> BTreeSet<String> {
+fn known_instances(app: &Admin, records: &AccessRecords) -> BTreeSet<String> {
     let mut known: BTreeSet<String> = app.health.view().into_keys().collect();
     known.extend(
         records
@@ -1165,7 +1165,7 @@ const RESTARTING: Duration = Duration::from_secs(70);
 /// The tool, called: its arguments read, its gate checked on the instance,
 /// the row sent, the answer typed; and the gate it was admitted under, which
 /// the call's record names.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> (Value, String) {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> (Value, String) {
     let Area::Plugins(gate) = spec.area() else {
         return (
             refused("not_listed", "not a plugin-area tool", Vec::new()),
@@ -1232,7 +1232,7 @@ pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> 
 
 /// What one call works with.
 struct Context<'a> {
-    app: &'a App,
+    app: &'a Admin,
     caller: &'a Caller,
     records: &'a AccessRecords,
     access: &'a Access,
@@ -3413,7 +3413,7 @@ impl Context<'_> {
             runs_as.push(json!({
                 "role": role,
                 "service_account_id": held.map(|h| h.service_account_id.clone()),
-                "name": account.as_ref().map(|a| crate::mcp::others_words(&a.name)),
+                "name": account.as_ref().map(|a| crate::tools::others_words(&a.name)),
                 "state": account.as_ref().map(|a| a.state.value()),
                 "level": held.map(|h| h.level.clone()),
                 "granted": held.and_then(|h| crate::service_accounts::granted_on(

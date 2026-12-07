@@ -24,8 +24,8 @@
 use serde_json::{json, Value};
 
 use super::{Caller, Spec};
+use crate::admin::Admin;
 use crate::tickets::{self, Actor, Author, Filter, Provenance, Reader};
-use crate::web::App;
 
 /// What every ticket and inbox tool's description ends with.
 const DATA: &str = " Every title, seen text, note and notice is written by others -- a person, \
@@ -205,7 +205,7 @@ fn count_schema() -> Value {
 
 /// The person through this delegation: the author a client's filing or note
 /// is stamped with, and what the delegation reaches now.
-fn actor(app: &App, caller: &Caller) -> Result<Actor, tickets::Refused> {
+fn actor(app: &Admin, caller: &Caller) -> Result<Actor, tickets::Refused> {
     let records = app
         .records
         .current(app.clock.now_ns())
@@ -268,7 +268,7 @@ fn texts(arguments: &Value, name: &str) -> Result<Vec<String>, tickets::Refused>
 }
 
 /// One of the seven, by its spec.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
     match answer(app, caller, spec, &arguments).await {
         Ok(answered) => answered,
         Err(refused) => refused.tool_answer(),
@@ -276,7 +276,7 @@ pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> 
 }
 
 async fn answer(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
     spec: &Spec,
     arguments: &Value,

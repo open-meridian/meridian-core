@@ -1,6 +1,7 @@
 //! A person reaching a plugin's page: through this router, to the real
 //! sidecar's front door, to a stand-in plugin that records what reached it.
 
+use crate::web::App;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
@@ -255,35 +256,37 @@ fn dashboard(
         None => sessions.start(ADA, "Ada", vec![], clock.now_ns()),
     };
     let app = Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: cache,
-            sessions,
-            delegations: Arc::new(crate::delegation::Delegations::default()),
-            public_url: String::new(),
-            clock: Arc::new(clock),
-            bus: Arc::new(Bus::single(
-                "dashboard-1",
-                Arc::new(MemoryBackend::new()),
-                Arc::new(meridian_clock::SystemClock),
-            )),
-            oidc: None,
-            directory: None,
-            accounts: None,
-            sign_in_failures: Default::default(),
-            secure_cookies: true,
-            custody: Arc::default(),
-            health: Arc::default(),
-            kit: Some(Arc::new(kit())),
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: cache,
+                sessions,
+                delegations: Arc::new(crate::delegation::Delegations::default()),
+                public_url: String::new(),
+                clock: Arc::new(clock),
+                bus: Arc::new(Bus::single(
+                    "dashboard-1",
+                    Arc::new(MemoryBackend::new()),
+                    Arc::new(meridian_clock::SystemClock),
+                )),
+                oidc: None,
+                directory: None,
+                accounts: None,
+                sign_in_failures: Default::default(),
+                secure_cookies: true,
+                custody: Arc::default(),
+                health: Arc::default(),
+                kit: Some(Arc::new(kit())),
+            }),
+            plugins: Some(Arc::new(plugins)),
+            registry: None,
+            tickets: Arc::default(),
+            prepared: Arc::default(),
+            service_accounts: Arc::default(),
         }),
-        plugins: Some(Arc::new(plugins)),
-        registry: None,
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets: Arc::default(),
-        prepared: Arc::default(),
-        service_accounts: Arc::default(),
     });
     (app, session)
 }

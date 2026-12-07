@@ -8,6 +8,7 @@
 //! Nothing goes to the conductor: delegations are this dashboard's, and so is
 //! ending them.
 
+pub(crate) use crate::admin::path_segment;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -490,20 +491,6 @@ async fn persons(
         crumb_here(&called, None)
     );
     Html(page_with("Connected clients", &body, &chrome)).into_response()
-}
-
-/// A subject as one path segment: `local|ada` and a provider's
-/// `https://idp|8812` both, every byte that is not plainly safe escaped.
-pub(crate) fn path_segment(subject: &str) -> String {
-    subject
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect()
 }
 
 /// Why a revocation was made: the note its dialog took (351's audit), or the

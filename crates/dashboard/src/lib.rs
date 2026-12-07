@@ -40,6 +40,7 @@ pub mod service_accounts;
 pub mod signing;
 pub mod tickets;
 pub mod timing;
+pub mod tools;
 pub mod web;
 
 // The base's and sign-in's modules, by the paths they had here.

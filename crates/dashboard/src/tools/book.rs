@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use super::instruments::{ask, bus_refused, object, only, text, Problems};
 use super::{refused, Caller, Spec};
 use crate::admin::trading;
-use crate::web::App;
+use crate::admin::Admin;
 use meridian_domain::v1::{
     set_account_attribute_request, AccountAttributeReply, AccountAttributes,
     ListAccountAttributesReply, ListAccountAttributesRequest, ListTradingInstructionsReply,
@@ -516,7 +516,7 @@ fn close_account_schema() -> Value {
 // ── Calling ─────────────────────────────────────────────────────────────
 
 /// The tool, called: its arguments read, the row sent, the answer typed.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> Value {
     match spec.name {
         "list_account_attributes" => list_attributes(app, caller, &arguments).await,
         "set_account_attribute" => set_attribute(app, caller, &arguments).await,
@@ -565,7 +565,7 @@ pub fn book_health_json(health: &meridian_domain::v1::AccountBookHealth) -> Valu
 }
 
 /// W9.10 (contract v25): every page of the book's health read.
-async fn read_book_health(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn read_book_health(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -611,7 +611,7 @@ fn nothing(arguments: &Value) -> Option<Value> {
     (!problems.is_empty()).then(|| problems.refusal())
 }
 
-async fn list_attributes(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_attributes(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     if let Some(refusal) = nothing(arguments) {
         return refusal;
     }
@@ -644,7 +644,7 @@ async fn list_attributes(app: &App, caller: &Caller, arguments: &Value) -> Value
     json!({"outcome": "unchanged", "data": {"accounts": found}})
 }
 
-async fn set_attribute(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_attribute(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -747,7 +747,7 @@ async fn set_attribute(app: &App, caller: &Caller, arguments: &Value) -> Value {
 
 /// The caller's access now, from the records.
 fn access_of(
-    app: &App,
+    app: &Admin,
     caller: &Caller,
 ) -> Result<(meridian_domain::v1::AccessRecords, meridian_access::Access), Value> {
     let records = app
@@ -758,7 +758,7 @@ fn access_of(
     Ok((records, access))
 }
 
-async fn list_instructions(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_instructions(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     if let Some(refusal) = nothing(arguments) {
         return refusal;
     }
@@ -847,7 +847,7 @@ fn target_of(top: &Map<String, Value>, problems: &mut Problems) -> TradingInstru
     }
 }
 
-async fn set_instruction(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_instruction(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -889,7 +889,7 @@ async fn set_instruction(app: &App, caller: &Caller, arguments: &Value) -> Value
 }
 
 /// W11.36 (contract v24): the escape hatch's setting, a deployment admin's.
-async fn set_local_record_orders(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_local_record_orders(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -946,7 +946,7 @@ async fn set_local_record_orders(app: &App, caller: &Caller, arguments: &Value) 
 }
 
 /// W11.39 (contract v26): the agents' guard read, a deployment admin's.
-async fn read_agent_orders_demo_only(app: &App, caller: &Caller) -> Value {
+async fn read_agent_orders_demo_only(app: &Admin, caller: &Caller) -> Value {
     let (_, access) = match access_of(app, caller) {
         Ok(held) => held,
         Err(refusal) => return refusal,
@@ -968,7 +968,7 @@ async fn read_agent_orders_demo_only(app: &App, caller: &Caller) -> Value {
 
 /// W11.38 (contract v26): the agents' guard set, a deployment admin's own
 /// act; the book refuses it off, and refuses an agent's.
-async fn set_agent_orders_demo_only(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_agent_orders_demo_only(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1029,7 +1029,7 @@ async fn set_agent_orders_demo_only(app: &App, caller: &Caller, arguments: &Valu
 
 /// W6.35 (contract v26): the deployment's time zone read, a deployment
 /// admin's.
-async fn read_deployment_time_zone(app: &App, caller: &Caller) -> Value {
+async fn read_deployment_time_zone(app: &Admin, caller: &Caller) -> Value {
     let (_, access) = match access_of(app, caller) {
         Ok(held) => held,
         Err(refusal) => return refusal,
@@ -1051,7 +1051,7 @@ async fn read_deployment_time_zone(app: &App, caller: &Caller) -> Value {
 
 /// W6.35 (contract v26): the deployment's time zone set, a deployment
 /// admin's; the conductor checks the ID and keeps the change.
-async fn set_deployment_time_zone(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_deployment_time_zone(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1100,7 +1100,7 @@ async fn set_deployment_time_zone(app: &App, caller: &Caller, arguments: &Value)
 /// W10.11 (contract v27): one account's execution costs, read only where the
 /// person holds read on that account through some plugin, or administers
 /// the deployment.
-async fn list_execution_costs(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn list_execution_costs(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1191,7 +1191,7 @@ async fn list_execution_costs(app: &App, caller: &Caller, arguments: &Value) -> 
 }
 
 /// W6.36 (contract v27): the FX pivot currencies read, a deployment admin's.
-async fn read_fx_pivot_currencies(app: &App, caller: &Caller) -> Value {
+async fn read_fx_pivot_currencies(app: &Admin, caller: &Caller) -> Value {
     let (_, access) = match access_of(app, caller) {
         Ok(held) => held,
         Err(refusal) => return refusal,
@@ -1215,7 +1215,7 @@ async fn read_fx_pivot_currencies(app: &App, caller: &Caller) -> Value {
 
 /// W6.36 (contract v27): the FX pivot currencies set, a deployment admin's;
 /// the conductor checks each is fiat and keeps the change.
-async fn set_fx_pivot_currencies(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_fx_pivot_currencies(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1268,7 +1268,7 @@ async fn set_fx_pivot_currencies(app: &App, caller: &Caller, arguments: &Value) 
 
 /// W6.38 (contract v28): the stale reference actions read, a deployment
 /// admin's.
-async fn read_stale_reference(app: &App, caller: &Caller) -> Value {
+async fn read_stale_reference(app: &Admin, caller: &Caller) -> Value {
     let (_, access) = match access_of(app, caller) {
         Ok(held) => held,
         Err(refusal) => return refusal,
@@ -1290,7 +1290,7 @@ async fn read_stale_reference(app: &App, caller: &Caller) -> Value {
 
 /// W6.38 (contract v28): the stale reference actions set, a deployment
 /// admin's; the conductor keeps the change.
-async fn set_stale_reference(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_stale_reference(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1343,7 +1343,7 @@ async fn set_stale_reference(app: &App, caller: &Caller, arguments: &Value) -> V
 }
 
 /// W6.37 (contract v28): the series request rule read, a deployment admin's.
-async fn read_series_request_rule(app: &App, caller: &Caller) -> Value {
+async fn read_series_request_rule(app: &Admin, caller: &Caller) -> Value {
     let (_, access) = match access_of(app, caller) {
         Ok(held) => held,
         Err(refusal) => return refusal,
@@ -1363,7 +1363,7 @@ async fn read_series_request_rule(app: &App, caller: &Caller) -> Value {
 
 /// W6.37 (contract v28): the series request rule set, a deployment admin's;
 /// the conductor checks the day's limit and keeps the change.
-async fn set_series_request_rule(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_series_request_rule(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1432,7 +1432,7 @@ async fn set_series_request_rule(app: &App, caller: &Caller, arguments: &Value) 
 /// W3.31 (contract v28): series asked of the platform by a deployment admin,
 /// under the rule, with a note; each answered as the instrument store
 /// answers it.
-async fn request_series_records(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn request_series_records(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     use meridian_domain::v1::{
         RequestSeriesRecordsReply, RequestSeriesRecordsRequest, SeriesRequestCause, SeriesWant,
     };
@@ -1551,7 +1551,7 @@ async fn request_series_records(app: &App, caller: &Caller, arguments: &Value) -
 const REQUEST_SERIES_RECORDS: &str = "platform.reference.command.request-series-records";
 
 /// W12.6 (contract v26): the routing table read, a deployment admin's.
-async fn list_model_routing(app: &App, caller: &Caller) -> Value {
+async fn list_model_routing(app: &Admin, caller: &Caller) -> Value {
     let (_, access) = match access_of(app, caller) {
         Ok(held) => held,
         Err(refusal) => return refusal,
@@ -1574,7 +1574,7 @@ async fn list_model_routing(app: &App, caller: &Caller) -> Value {
 
 /// W12.6 (contract v26): a model id routed, a deployment admin's; the
 /// conductor checks the implementation and keeps the change.
-async fn set_model_routing(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn set_model_routing(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();
@@ -1634,7 +1634,7 @@ async fn set_model_routing(app: &App, caller: &Caller, arguments: &Value) -> Val
 /// W6.3 (contract v24): an account closed, a deployment admin's. No tool
 /// sets a grant (W6.30), so "Unlink all and close" is refused while one
 /// stands, naming it: a person withdraws it at the page.
-async fn close_account(app: &App, caller: &Caller, arguments: &Value) -> Value {
+async fn close_account(app: &Admin, caller: &Caller, arguments: &Value) -> Value {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return problems.refusal();

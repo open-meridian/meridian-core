@@ -41,10 +41,10 @@ use meridian_domain::{thousands, EDGE_ROLES};
 use meridian_pb::v1::{MoveOutcome, RawRecordKind, StoredSpan};
 use prost::Message;
 
+use crate::admin::Admin;
 use crate::admin::{form_token_matches, gate, Fields};
 use crate::custody::utc;
 use crate::html::escape;
-use crate::web::App;
 
 pub const READ_MOVES: &str = "platform.config.query.list-moves";
 pub const ALLOW_ARCHIVE: &str = "platform.config.command.allow-archive";
@@ -79,7 +79,7 @@ pub fn keeps_records(report: Option<&PluginReport>) -> bool {
 
 /// The instance's moves and archive, as the conductor answers them, from
 /// `cursor` (empty for the newest); or why they could not be read.
-pub async fn read(app: &App, instance: &str, cursor: &str) -> Result<ListMovesReply, String> {
+pub async fn read(app: &Admin, instance: &str, cursor: &str) -> Result<ListMovesReply, String> {
     let (_, bytes) = app
         .bus
         .call(
@@ -561,7 +561,7 @@ fn back(instance: &str, outcome: Result<(), String>) -> Response {
 
 /// One archive command, for the deployment admin signed in.
 async fn command(
-    app: &App,
+    app: &Admin,
     subject: &str,
     topic: &str,
     request_type: &str,
@@ -614,7 +614,7 @@ pub fn bound_posted(fields: &Fields) -> Result<u64, String> {
 /// `POST /plugins/{instance}/archive`: a deployment admin allows an archive,
 /// or changes its bound (W8.7).
 pub async fn allow(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(fields): Form<Fields>,
@@ -662,7 +662,7 @@ pub async fn allow(
 
 /// `POST /plugins/{instance}/archive/withdraw` (W8.7).
 pub async fn withdraw(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     headers: HeaderMap,
     Path(instance): Path<String>,
     Form(fields): Form<Fields>,

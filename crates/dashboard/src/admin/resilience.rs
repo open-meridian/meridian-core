@@ -21,7 +21,7 @@
 //!
 //! The counts that add members stay chart values (`meridian
 //! upgrade-deployment --set`), never set here. Every tab and dialog has its
-//! tool ([`crate::mcp::resilience`]), and a tool's answer is what this page
+//! tool ([`crate::tools::resilience`]), and a tool's answer is what this page
 //! shows.
 
 use std::time::Duration;

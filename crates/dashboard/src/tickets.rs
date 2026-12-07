@@ -31,7 +31,7 @@
 //! ([`read_inbox`], [`mark_read`]); and the plugin's two bus rows,
 //! PluginFilesTicket and ListFiledTickets ([`plugin`]). Over HTTP, and as
 //! the pages a person works them on, [`pages`]; through `/mcp`,
-//! [`crate::mcp::tickets`].
+//! [`crate::tools::tickets`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,7 @@ use meridian_pb::v1::{
 };
 use serde_json::{json, Value};
 
-use crate::web::App;
+use crate::admin::Admin;
 
 pub mod pages;
 pub mod plugin;
@@ -614,7 +614,7 @@ impl Refused {
 
     /// As a tool's answer carries it.
     pub fn tool_answer(&self) -> Value {
-        crate::mcp::refused(
+        crate::tools::refused(
             self.reason,
             &self.detail,
             self.fields
@@ -1035,7 +1035,7 @@ pub fn filing_from_json(said: &Value, also: &[&str]) -> Result<FileTicketRequest
 /// (W4.12, the actor's author a plugin's). A plugin's repeat under an open
 /// ticket's key folds into it and is answered `unchanged`.
 pub async fn file(
-    app: &App,
+    app: &Admin,
     actor: &Actor,
     asked: FileTicketRequest,
 ) -> Result<FileTicketReply, Refused> {
@@ -1391,7 +1391,7 @@ pub async fn file(
 /// A plugin's repeat: the open ticket's seen count and last seen, and its
 /// seen text, checked again, where it changed (W4.12).
 async fn fold(
-    app: &App,
+    app: &Admin,
     open: &Ticket,
     again: &Ticket,
     now: i64,
@@ -1472,7 +1472,7 @@ impl Filter {
 }
 
 /// The tickets the reader may see now, newest first, cut by `filter`.
-pub async fn list(app: &App, reader: &Reader, filter: &Filter) -> Result<Vec<Ticket>, Refused> {
+pub async fn list(app: &Admin, reader: &Reader, filter: &Filter) -> Result<Vec<Ticket>, Refused> {
     let mut kept = Vec::new();
     each_ticket(app, |t| {
         if visibility::may_see(reader, &t) && filter.admits(reader, &t) {
@@ -1489,7 +1489,7 @@ const TICKETS_AT_ONCE: usize = 500;
 /// Every ticket, newest first, a chunk at a time (stage M; the store memory
 /// audit of 2026-11-09, item 9): a reader keeps what it answers -- the
 /// tickets it may see, a count -- never the table and its references whole.
-pub async fn each_ticket(app: &App, mut each: impl FnMut(Ticket)) -> Result<(), Refused> {
+pub async fn each_ticket(app: &Admin, mut each: impl FnMut(Ticket)) -> Result<(), Refused> {
     let mut before = String::new();
     loop {
         let after = before.clone();
@@ -1511,7 +1511,7 @@ pub async fn each_ticket(app: &App, mut each: impl FnMut(Ticket)) -> Result<(), 
 
 /// One ticket with its notes, if the reader may see it; one they may not is
 /// answered as not found, as one that does not exist is.
-pub async fn read(app: &App, reader: &Reader, ticket_id: &str) -> Result<Ticket, Refused> {
+pub async fn read(app: &Admin, reader: &Reader, ticket_id: &str) -> Result<Ticket, Refused> {
     let id = ticket_id.to_string();
     match app.tickets.blocking(move |store| store.ticket(&id)).await? {
         Some(ticket) if visibility::may_see(reader, &ticket) => Ok(ticket),
@@ -1522,7 +1522,7 @@ pub async fn read(app: &App, reader: &Reader, ticket_id: &str) -> Result<Ticket,
 /// The firm's tally (requirement 45): the tickets the reader may see,
 /// counted by what they concern and their state, as asked. Counts carry no
 /// text and never leave the deployment.
-pub async fn count(app: &App, reader: &Reader, by: &[String]) -> Result<Value, Refused> {
+pub async fn count(app: &Admin, reader: &Reader, by: &[String]) -> Result<Value, Refused> {
     for (n, field) in by.iter().enumerate() {
         if field != "concerns" && field != "state" {
             return Err(Refused::invalid(&format!("by[{n}]"), "concerns or state"));
@@ -1569,7 +1569,7 @@ pub async fn count(app: &App, reader: &Reader, by: &[String]) -> Result<Value, R
 /// A note or advice on a ticket the actor may see. A change is a person's
 /// act at the page, never a note: refused naming `kind`.
 pub async fn add_note(
-    app: &App,
+    app: &Admin,
     actor: &Actor,
     ticket_id: &str,
     kind: &str,
@@ -1688,7 +1688,7 @@ fn is_date(said: &str) -> bool {
 /// tool's or a delegation's: recorded as a note of kind change in the same
 /// transaction (W6.23). The ticket as it stands after.
 pub async fn work(
-    app: &App,
+    app: &Admin,
     subject: &str,
     person: &str,
     access: &Access,
@@ -2009,7 +2009,7 @@ pub async fn work(
 /// and the reader's place advanced past it, so each client sees every new
 /// notice once. With each notice, its ticket as it stands.
 pub async fn read_inbox(
-    app: &App,
+    app: &Admin,
     reader: &Reader,
     place: &str,
 ) -> Result<Vec<(Notice, Ticket)>, Refused> {
@@ -2026,7 +2026,7 @@ pub async fn read_inbox(
 }
 
 /// A person's latest notices, newest first, for their Inbox page.
-pub async fn latest(app: &App, reader: &Reader) -> Result<Vec<(Notice, Ticket)>, Refused> {
+pub async fn latest(app: &Admin, reader: &Reader) -> Result<Vec<(Notice, Ticket)>, Refused> {
     let subject = reader.subject.clone();
     let notices = app
         .tickets
@@ -2040,7 +2040,11 @@ pub async fn latest(app: &App, reader: &Reader) -> Result<Vec<(Notice, Ticket)>,
 }
 
 /// Mark the person's own notices of these tickets read. Changes no ticket.
-pub async fn mark_read(app: &App, subject: &str, ticket_ids: &[String]) -> Result<usize, Refused> {
+pub async fn mark_read(
+    app: &Admin,
+    subject: &str,
+    ticket_ids: &[String],
+) -> Result<usize, Refused> {
     if ticket_ids.is_empty() {
         return Err(Refused::invalid(
             "ticket_ids",
@@ -2065,7 +2069,7 @@ pub async fn mark_read(app: &App, subject: &str, ticket_ids: &[String]) -> Resul
 /// counts and answers only: never a note, an owner or a due date
 /// (requirement 11).
 pub async fn filed(
-    app: &App,
+    app: &Admin,
     instance: &str,
     asked: &ListFiledTicketsRequest,
 ) -> Result<ListFiledTicketsReply, Refused> {

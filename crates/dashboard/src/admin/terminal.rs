@@ -1,6 +1,6 @@
 //! A terminal path's credential: an access token on a delegation (W6.18,
 //! decisions/029), which `meridian connect` obtains through the dashboard's
-//! OAuth authorisation ([`super::oauth`]).
+//! OAuth authorisation ([`crate::web::oauth`]).
 //!
 //! The terminal sessions from before delegations -- W6.13's own sign-in at
 //! `/terminal/authorize`, its code at `/terminal/token`, `/terminal/sign-out`
@@ -21,7 +21,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use super::App;
+use crate::admin::Admin;
 use crate::delegation::{narrow, Covers, Refusal, Resource, ACCESS_PREFIX};
 use crate::terminal::{Person, Unavailable};
 use meridian_domain::v1::AccessRecords;
@@ -121,7 +121,7 @@ impl Caller {
 
     /// Note why a request through a delegation was refused, for the person
     /// and the admin to read beside it.
-    pub async fn refused(&self, app: &App, why: &str) {
+    pub async fn refused(&self, app: &Admin, why: &str) {
         if let Some(id) = self.delegation_id() {
             if let Err(failed) = app.delegations.refused(id, why, app.clock.now_ns()).await {
                 tracing::warn!(%failed, "a delegation's refusal was not recorded");
@@ -144,7 +144,7 @@ fn unavailable(unavailable: Unavailable) -> Box<Response> {
 /// agent acting without a person present reports as what stopped it. A terminal session's
 /// keeps the answer the CLIs that hold one already read.
 fn invalid_token(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     reason: &str,
     sentence: Option<&str>,
@@ -157,7 +157,7 @@ fn invalid_token(
     // Where a client finds who issues this surface's tokens (RFC 9728).
     let metadata = format!(
         "Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/terminal\"",
-        super::oauth::issuer(app, headers)
+        super::issuer(app, headers)
     );
     response.headers_mut().insert(
         WWW_AUTHENTICATE,
@@ -170,7 +170,7 @@ fn invalid_token(
 
 /// Who a request on a terminal path acts for -- an access token on a
 /// delegation -- or the refusal to send back. Only for `/terminal/` paths, and it reads no cookie.
-pub async fn caller_of(app: &App, headers: &HeaderMap) -> Result<Caller, Box<Response>> {
+pub async fn caller_of(app: &Admin, headers: &HeaderMap) -> Result<Caller, Box<Response>> {
     let now = app.clock.now_ns();
     let Some(presented) = bearer(headers) else {
         return Err(invalid_token(app, headers, Refusal::Unknown.reason(), None));
@@ -181,7 +181,7 @@ pub async fn caller_of(app: &App, headers: &HeaderMap) -> Result<Caller, Box<Res
             .check(
                 &presented,
                 Resource::Terminal,
-                super::oauth::groups_bound(app),
+                super::groups_bound(app),
                 now,
             )
             .await

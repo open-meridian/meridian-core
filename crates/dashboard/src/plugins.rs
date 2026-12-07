@@ -75,14 +75,16 @@ use meridian_access::{button, level_name, parse_level, AccessLevel};
 use meridian_pb::v1::CallerClaims;
 use prost::Message;
 
+use crate::admin::Admin;
+use crate::admin::{redirect, refused, SESSION_COOKIE};
 use crate::clock::SECOND_NS;
 use crate::delegation::Delegations;
 use crate::html::{escape, page};
 use crate::in_flight::{kind, InFlightStore, InMemory};
+use crate::session::{cookie, set_cookie};
 use crate::session::{token, Sessions, ABSOLUTE_NS};
 use crate::signing::Signer;
 use crate::terminal::Unavailable;
-use crate::web::{cookie, redirect, refused, set_cookie, App, SESSION_COOKIE};
 
 /// The plugin host's own session.
 pub const PLUGIN_COOKIE: &str = "meridian_plugin_session";
@@ -144,7 +146,7 @@ impl Came {
     /// The person, if the session is still live; touched, since this is
     /// them using it. An error only when a terminal's could not be asked
     /// about, which is not the same as its having ended.
-    async fn who(&self, app: &App, now_ns: i64) -> Result<Option<Who>, Unavailable> {
+    async fn who(&self, app: &Admin, now_ns: i64) -> Result<Option<Who>, Unavailable> {
         Ok(match self {
             Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns).map(|s| Who {
                 subject: s.subject,
@@ -157,10 +159,7 @@ impl Came {
                 .delegations
                 .delegation(id)
                 .await?
-                .filter(|d| {
-                    d.refusal(now_ns, crate::web::oauth::groups_bound(app))
-                        .is_none()
-                })
+                .filter(|d| d.refusal(now_ns, crate::admin::groups_bound(app)).is_none())
                 .map(|d| Who {
                     subject: d.subject,
                     display_name: d.display_name,
@@ -870,7 +869,7 @@ pub(crate) fn level_to_open(
 /// tabs (contract v25, the documentation plan's Q7); the last of the answer
 /// says whether it runs.
 async fn may_open<'a>(
-    app: &'a App,
+    app: &'a Admin,
     instance: &str,
     headers: &HeaderMap,
     named: Option<&str>,
@@ -893,7 +892,7 @@ async fn may_open<'a>(
         .map_err(|stale| Box::new(refused(&stale.to_string())))?;
     let (Some(key), Some(session)) = (
         cookie(app, headers, SESSION_COOKIE),
-        crate::web::session_of(app, headers),
+        crate::admin::session_of(app, headers),
     ) else {
         return Err(Box::new(redirect("/sign-in")));
     };
@@ -941,7 +940,7 @@ async fn may_open<'a>(
 /// row, the pages the plugin declared at that level, and the page asked for
 /// below them in a seamless frame.
 pub(crate) async fn frame(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -987,7 +986,7 @@ pub(crate) async fn frame(
             ));
         }
     }
-    let theme = Theme::of_mode(crate::web::mode_of(&app, &headers));
+    let theme = Theme::of_mode(crate::admin::mode_of(&app, &headers));
     let reports = app.health.view();
     let held_roles: Vec<(String, AccessLevel)> = access
         .plugin(&instance)
@@ -1264,7 +1263,7 @@ pub(crate) async fn frame(
 /// An instance's pull warning (W8.12, contract v25): its version's pull in
 /// the catalogue's copy, where no deployment admin has kept it since.
 async fn pulled_of(
-    app: &App,
+    app: &Admin,
     subject: &str,
     launch: Option<&meridian_domain::v1::PluginLaunch>,
     catalogue: &meridian_domain::v1::PluginCatalogue,
@@ -1295,7 +1294,7 @@ async fn pulled_of(
 /// The Documentation tab: the version the instance was launched from, its
 /// sections and Reference ([`crate::documentation`]).
 async fn documentation_tab(
-    app: &App,
+    app: &Admin,
     subject: &str,
     instance: &str,
     level: AccessLevel,
@@ -1344,7 +1343,7 @@ async fn documentation_tab(
 
 /// The plugin's table settings as tabs of its area under Manage, each its
 /// key and label; none while its settings are not known.
-fn table_tabs(app: &App, instance: &str) -> Vec<(String, String)> {
+fn table_tabs(app: &Admin, instance: &str) -> Vec<(String, String)> {
     let Ok(records) = app.records.current(app.clock.now_ns()) else {
         return Vec::new();
     };
@@ -1371,7 +1370,7 @@ fn table_tabs(app: &App, instance: &str) -> Vec<(String, String)> {
 /// there (under Manage, the one after the dashboard's own Summary and
 /// Settings), and its `/` only where it declares none. A `/` serving Open
 /// and View alone would refuse Manage with the plugin's 403.
-fn first_page(app: &App, instance: &str, level: AccessLevel) -> String {
+fn first_page(app: &Admin, instance: &str, level: AccessLevel) -> String {
     // The dashboard's own tabs, its table settings' among them, frame nothing.
     crate::area::tabs(app.health.view().get(instance), level, &[])
         .into_iter()
@@ -1402,7 +1401,7 @@ fn enter_url(
 /// level ([`first_page`]) -- with the theme, which is what the frame loads;
 /// opened on its own, the page unframed.
 pub(crate) async fn open(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -1782,13 +1781,13 @@ fn declined(status: StatusCode, reason: impl Into<String>) -> Response {
 /// end with. A request naming no level opens at the first held, as the
 /// home's first button does.
 async fn from_terminal(
-    app: &App,
+    app: &Admin,
     headers: &HeaderMap,
     instance: &str,
     named: Option<&str>,
     now: i64,
 ) -> Result<(Who, Opening, Came), Box<Response>> {
-    let caller = crate::web::caller_of(app, headers).await?;
+    let caller = crate::admin::terminal::caller_of(app, headers).await?;
     if !is_instance(instance) {
         return Err(Box::new(declined(
             StatusCode::NOT_FOUND,
@@ -1820,7 +1819,7 @@ async fn from_terminal(
         &access.user_group_ids,
     );
     let (came, covers, delegation) = match caller.through {
-        crate::web::Through::Delegation {
+        crate::admin::terminal::Through::Delegation {
             id,
             client_name,
             covers,
@@ -1841,7 +1840,7 @@ async fn from_terminal(
 }
 
 /// The plugins a terminal can reach, and that this one runs.
-async fn running<'a>(app: &'a App, instance: &str) -> Result<&'a Plugins, Box<Response>> {
+async fn running<'a>(app: &'a Admin, instance: &str) -> Result<&'a Plugins, Box<Response>> {
     let Some(plugins) = app.plugins.as_deref() else {
         return Err(Box::new(declined(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1863,7 +1862,7 @@ async fn running<'a>(app: &'a App, instance: &str) -> Result<&'a Plugins, Box<Re
 /// host alone, at that level, until the delegation ends,
 /// landing where the area would at that level ([`first_page`]).
 pub(crate) async fn open_from_terminal(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -1924,7 +1923,7 @@ pub(crate) fn page_path(path: &str) -> Result<(), String> {
 /// browser's request is, no redirect followed, and handed back with the
 /// plugin's own status.
 pub(crate) async fn page_from_terminal(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -2022,7 +2021,7 @@ pub(crate) struct Development {
 /// Every request, before the dashboard's routes: one for a plugin's host is
 /// answered here and never reaches them.
 pub(crate) async fn on_plugin_host(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -2046,7 +2045,7 @@ pub(crate) async fn on_plugin_host(
     }
 }
 
-async fn serve(app: &App, plugins: &Plugins, instance: &str, request: Request) -> Response {
+async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request) -> Response {
     // The icon the dashboard's pages here link, before anything about who
     // asks, as the kit is.
     if crate::brand::is_icon(request.uri().path()) {
@@ -2127,7 +2126,7 @@ async fn serve(app: &App, plugins: &Plugins, instance: &str, request: Request) -
         &session.display_name,
         &session.directory_groups,
     );
-    let caller = crate::mcp::Caller {
+    let caller = crate::tools::Caller {
         delegation_id: session
             .delegation
             .as_ref()
@@ -2239,7 +2238,7 @@ fn again(
 }
 
 async fn enter(
-    app: &App,
+    app: &Admin,
     plugins: &Plugins,
     instance: &str,
     uri: &axum::http::Uri,

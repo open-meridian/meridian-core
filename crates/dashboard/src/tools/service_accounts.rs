@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use super::instruments::{object, only, text, Problems};
 use super::{Caller, Spec};
-use crate::web::App;
+use crate::admin::Admin;
 
 /// The most rows one read answers, and how many by default.
 pub const MOST_ROWS: usize = 200;
@@ -43,7 +43,7 @@ fn list_schema() -> Value {
 }
 
 /// The tool, called; and the level its record names.
-pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> (Value, String) {
+pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -> (Value, String) {
     match spec.name {
         "list_service_accounts" => list(app, caller, &arguments).await,
         other => (
@@ -53,7 +53,7 @@ pub async fn call(app: &App, caller: &Caller, spec: &Spec, arguments: Value) -> 
     }
 }
 
-async fn list(app: &App, caller: &Caller, arguments: &Value) -> (Value, String) {
+async fn list(app: &Admin, caller: &Caller, arguments: &Value) -> (Value, String) {
     let mut problems = Problems::default();
     let Some(top) = object(arguments, "", &mut problems) else {
         return (problems.refusal(), String::new());

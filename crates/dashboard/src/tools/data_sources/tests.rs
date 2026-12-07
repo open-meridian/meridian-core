@@ -5,7 +5,7 @@
 //! the build.
 
 use super::{PARITY, SPECS};
-use crate::mcp::Area;
+use crate::tools::Area;
 
 fn reached(key: &str) -> Option<&'static str> {
     PARITY
@@ -38,7 +38,7 @@ fn routes(source: &str) -> Vec<String> {
 fn every_tab_the_page_draws_names_its_tool() {
     for (id, _) in crate::admin::data_sources::TABS {
         // The Use tab's tools are the data terms' (contract v28), whose own
-        // parity names them (crate::mcp::data_use).
+        // parity names them (crate::tools::data_use).
         if id == "use" {
             continue;
         }

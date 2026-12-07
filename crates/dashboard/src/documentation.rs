@@ -11,7 +11,7 @@
 //!   versions list, `/admin/plugins/versions`, each linking its page,
 //!   `/admin/plugins/versions/{name}/{version}/documentation`;
 //! - **an agent's** `dashboard__read_plugin_documentation`
-//!   ([`crate::mcp::plugin_area`]), each section under a key saying it is the
+//!   ([`crate::tools::plugin_area`]), each section under a key saying it is the
 //!   vendor's text, a section the screen holds as suspect withheld.
 //!
 //! One screen: the sections (Overview, Setup, Pages, Troubleshooting, Terms,
@@ -36,8 +36,8 @@ use meridian_domain::v1::{ReadPluginDocumentationReply, ReadPluginDocumentationR
 use meridian_pb::v1::{AccessLevel, PluginDeclaration, SettingType};
 use prost::Message;
 
+use crate::admin::Admin;
 use crate::html::escape;
-use crate::web::App;
 
 /// The tab in a plugin's area, at every level.
 pub const TAB: &str = "documentation";
@@ -76,7 +76,7 @@ pub fn version_path(name: &str, version: &str) -> String {
 /// The portal's list of versions.
 pub const VERSIONS_PATH: &str = "/admin/plugins/versions";
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes() -> Router<Arc<Admin>> {
     Router::new()
         .route(
             "/admin/plugins/versions/{name}/{version}/documentation",
@@ -91,7 +91,7 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 async fn listed_version_page(
-    state: State<Arc<App>>,
+    state: State<Arc<Admin>>,
     Path((organisation, plugin, version)): Path<(String, String, String)>,
     asked: Query<Asked>,
     headers: HeaderMap,
@@ -107,7 +107,7 @@ async fn listed_version_page(
 
 /// One version's documentation, read as the person.
 pub async fn read(
-    app: &App,
+    app: &Admin,
     subject: &str,
     name: &str,
     version: &str,
@@ -827,7 +827,7 @@ struct Asked {
 /// `GET /admin/plugins/versions/{name}/{version}/documentation`: one
 /// version's documentation, before it is launched, a deployment admin's.
 async fn version_page(
-    State(app): State<Arc<App>>,
+    State(app): State<Arc<Admin>>,
     Path((name, version)): Path<(String, String)>,
     Query(asked): Query<Asked>,
     headers: HeaderMap,

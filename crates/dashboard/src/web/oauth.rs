@@ -15,12 +15,13 @@
 //! reads no bearer token. A token is accepted only on `/terminal/` paths
 //! ([`super::terminal::caller_of`]).
 
+pub(crate) use crate::admin::{groups_bound, issuer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Form, Query, State};
-use axum::http::header::{CACHE_CONTROL, HOST, LOCATION, PRAGMA, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, LOCATION, PRAGMA, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -33,7 +34,7 @@ use super::{
 use crate::admin::picker::{self, Choice};
 use crate::delegation::{
     check_asked, listed, Asked, Consent, Covers, Delegation, Refusal, Registration, Resource, DAYS,
-    DAY_NS, GROUPS_BOUND_NS, LEVELS_DOWN, NOTICE_NS,
+    DAY_NS, LEVELS_DOWN, NOTICE_NS,
 };
 use crate::html::{escape, page};
 use crate::terminal::{rfc3339, Person};
@@ -53,34 +54,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize", get(authorize).post(decide))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke))
-}
-
-/// This dashboard's own address: its configured public address, or where a
-/// development one was reached.
-pub(crate) fn issuer(app: &App, headers: &HeaderMap) -> String {
-    let given = if app.public_url.is_empty() {
-        let host = headers
-            .get(HOST)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("localhost");
-        let scheme = if app.secure_cookies { "https" } else { "http" };
-        format!("{scheme}://{host}")
-    } else {
-        app.public_url.clone()
-    };
-    // As an origin, so it compares with a resource indicator's however
-    // either was written: case, a default port, a trailing slash.
-    match reqwest::Url::parse(&given) {
-        Ok(url) if url.has_host() => url.origin().ascii_serialization(),
-        _ => given.trim_end_matches('/').to_string(),
-    }
-}
-
-/// The provider branch's bound on a delegation's directory groups
-/// (requirement 7); none on the other two, whose groups the dashboard reads
-/// for itself.
-pub(crate) fn groups_bound(app: &App) -> Option<i64> {
-    app.oidc.is_some().then_some(GROUPS_BOUND_NS)
 }
 
 fn json(status: StatusCode, body: serde_json::Value) -> Response {
@@ -635,7 +608,7 @@ struct Granted {
 /// (W6.17, W6.20, Q5): under each plugin, role and level held, and under
 /// the deployment admin's capabilities, every tool a delegation covering
 /// that row alone is listed by `tools/list` now -- the plugin's own and
-/// core's, reads and acts apart. Each is [`crate::mcp::listed_to`] over the
+/// core's, reads and acts apart. Each is [`crate::tools::listed_to`] over the
 /// person's access narrowed to the row, the one source `tools/list` answers
 /// from, so the page and the surface cannot drift; and since every gate is
 /// "any of", what a delegation lists is the union of its rows'.
@@ -661,9 +634,9 @@ fn tool_rows(
     let groups = crate::prepared::access_groups_of(&records, &access);
     let granted = |covers: Covers| -> Vec<Granted> {
         let narrowed = crate::delegation::narrow(access.clone(), &covers, &records);
-        let every = crate::mcp::listed_to(&narrowed, &reports, now);
+        let every = crate::tools::listed_to(&narrowed, &reports, now);
         let listed: BTreeSet<String> =
-            crate::mcp::within_levels(every.clone(), &levels, &groups, &Default::default())
+            crate::tools::within_levels(every.clone(), &levels, &groups, &Default::default())
                 .iter()
                 .map(|tool| tool.name.clone())
                 .collect();
@@ -771,7 +744,7 @@ fn prepare_only_of(
 }
 
 /// The tools that change something a delegation covering `covers` lists
-/// now: [`crate::mcp::listed_to`] over the person's access narrowed to it,
+/// now: [`crate::tools::listed_to`] over the person's access narrowed to it,
 /// the one source the consent page and `tools/list` answer from.
 fn consented_acting(
     app: &App,
@@ -786,8 +759,8 @@ fn consented_acting(
     let access = person_access(&records, &person.subject, &person.directory_groups);
     let groups = crate::prepared::access_groups_of(&records, &access);
     let narrowed = crate::delegation::narrow(access, covers, &records);
-    Ok(crate::mcp::within_levels(
-        crate::mcp::listed_to(&narrowed, &app.health.view(), now),
+    Ok(crate::tools::within_levels(
+        crate::tools::listed_to(&narrowed, &app.health.view(), now),
         &app.prepared.levels_now(),
         &groups,
         &Default::default(),

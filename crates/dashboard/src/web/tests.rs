@@ -27,35 +27,37 @@ pub(in crate::web) fn app_with(records: Option<AccessRecords>, read_at: i64, now
         cache.store(records, read_at);
     }
     Arc::new(App {
-        sign_in: Arc::new(crate::sign_in::SignIn {
-            first_run: false,
-            wizard: Arc::new(crate::first_run::WizardSession::default()),
-            records: cache,
-            sessions: Arc::new(Sessions::default()),
-            delegations: Arc::new(crate::delegation::Delegations::default()),
-            public_url: String::new(),
-            clock: Arc::new(At(now)),
-            bus: Arc::new(Bus::single(
-                "dashboard-1",
-                Arc::new(MemoryBackend::new()),
-                Arc::new(meridian_clock::SystemClock),
-            )),
-            oidc: None,
-            directory: None,
-            accounts: None,
-            sign_in_failures: Default::default(),
-            secure_cookies: true,
-            custody: Arc::default(),
-            health: Arc::default(),
-            kit: None,
+        admin: Arc::new(crate::admin::Admin {
+            sign_in: Arc::new(crate::sign_in::SignIn {
+                first_run: false,
+                wizard: Arc::new(crate::first_run::WizardSession::default()),
+                records: cache,
+                sessions: Arc::new(Sessions::default()),
+                delegations: Arc::new(crate::delegation::Delegations::default()),
+                public_url: String::new(),
+                clock: Arc::new(At(now)),
+                bus: Arc::new(Bus::single(
+                    "dashboard-1",
+                    Arc::new(MemoryBackend::new()),
+                    Arc::new(meridian_clock::SystemClock),
+                )),
+                oidc: None,
+                directory: None,
+                accounts: None,
+                sign_in_failures: Default::default(),
+                secure_cookies: true,
+                custody: Arc::default(),
+                health: Arc::default(),
+                kit: None,
+            }),
+            plugins: None,
+            registry: None,
+            tickets: Arc::default(),
+            prepared: Arc::default(),
+            service_accounts: Arc::default(),
         }),
-        plugins: None,
-        registry: None,
         bounds: Arc::default(),
         turns: Arc::default(),
-        tickets: Arc::default(),
-        prepared: Arc::default(),
-        service_accounts: Arc::default(),
     })
 }
 
@@ -172,7 +174,8 @@ fn cookies_are_http_only_lax_and_secure_over_https() {
 #[test]
 fn over_plain_http_cookies_are_neither_secure_nor_prefixed() {
     let mut app = Arc::try_unwrap(app_with(None, 0, T0)).ok().unwrap();
-    let sign_in = Arc::get_mut(&mut app.sign_in).expect("one reference");
+    let sign_in = Arc::get_mut(&mut Arc::get_mut(&mut app.admin).expect("one reference").sign_in)
+        .expect("one reference");
     sign_in.secure_cookies = false;
     let text = set_cookie(&app, SIGN_IN_COOKIE, "k", "/callback", 60);
     assert_eq!(
@@ -210,7 +213,12 @@ fn a_cookie_is_read_by_name_among_others() {
 fn app_with_a_directory() -> Arc<App> {
     let app = app_with(Some(admins()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    let sign_in = Arc::get_mut(
+        &mut Arc::get_mut(&mut built.admin)
+            .expect("one reference")
+            .sign_in,
+    )
+    .expect("one reference");
     sign_in.directory = Some(Arc::new(crate::directory::Directory {
         // No servers: every test here refuses before anything is dialled, and
         // a test that reached the network would be an e2e wearing a disguise.
@@ -222,7 +230,7 @@ fn app_with_a_directory() -> Arc<App> {
     Arc::new(built)
 }
 
-pub(in crate::web) async fn body_of(response: Response) -> String {
+pub(crate) async fn body_of(response: Response) -> String {
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("a body");
@@ -297,7 +305,7 @@ async fn a_password_post_where_no_directory_is_bound_is_refused() {
 
 // ── And the branch where this deployment holds the account ──────────────────
 
-pub(in crate::web) fn app_holding_ada() -> Arc<App> {
+pub(crate) fn app_holding_ada() -> Arc<App> {
     let accounts = crate::accounts::InMemory::default();
     accounts
         .put(&crate::accounts::LocalAccount {
@@ -312,7 +320,12 @@ pub(in crate::web) fn app_holding_ada() -> Arc<App> {
 
     let app = app_with(Some(admins()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
-    let sign_in = Arc::get_mut(&mut built.sign_in).expect("one reference");
+    let sign_in = Arc::get_mut(
+        &mut Arc::get_mut(&mut built.admin)
+            .expect("one reference")
+            .sign_in,
+    )
+    .expect("one reference");
     sign_in.accounts = Some(Arc::new(accounts));
     Arc::new(built)
 }

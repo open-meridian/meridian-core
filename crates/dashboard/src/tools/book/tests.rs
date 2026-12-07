@@ -4,7 +4,7 @@
 //! tool reaches something drawn.
 
 use super::{PARITY, SPECS};
-use crate::mcp::Area;
+use crate::tools::Area;
 
 fn names_tools(by: &str) -> bool {
     let tools: Vec<&str> = SPECS.iter().map(|spec| spec.name).collect();
