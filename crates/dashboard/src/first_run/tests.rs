@@ -20,7 +20,7 @@ thread_local! {
 use crate::clock::Clock;
 use crate::records::RecordsCache;
 use crate::session::Sessions;
-use crate::web::router;
+use crate::web::{router, App};
 
 const T0: i64 = 1_790_380_800_000_000_000;
 const FINGERPRINT: &str = "SHA256:3b6f0c9d2a41e8f7c5d1a09b4e62f38c7d15a9e0b2c46f81d3e7a95c0b28f614";
@@ -155,24 +155,26 @@ fn app_with(
     let records = Arc::new(RecordsCache::default());
     records.store(AccessRecords::default(), T0);
     Arc::new(App {
-        first_run,
-        wizard: Arc::new(WizardSession::default()),
-        records,
-        sessions: Arc::new(Sessions::default()),
-        delegations: Arc::new(crate::delegation::Delegations::default()),
-        public_url: String::new(),
-        clock: Arc::new(At(T0)),
-        bus,
-        oidc: None,
-        directory: None,
-        accounts: None,
-        sign_in_failures: Default::default(),
-        secure_cookies: true,
+        sign_in: Arc::new(crate::sign_in::SignIn {
+            first_run,
+            wizard: Arc::new(WizardSession::default()),
+            records,
+            sessions: Arc::new(Sessions::default()),
+            delegations: Arc::new(crate::delegation::Delegations::default()),
+            public_url: String::new(),
+            clock: Arc::new(At(T0)),
+            bus,
+            oidc: None,
+            directory: None,
+            accounts: None,
+            sign_in_failures: Default::default(),
+            secure_cookies: true,
+            custody: Arc::default(),
+            health: Arc::default(),
+            kit: None,
+        }),
         plugins: None,
         registry: None,
-        custody: Arc::default(),
-        health: Arc::default(),
-        kit: None,
         bounds: Arc::default(),
         turns: Arc::default(),
         tickets: Arc::default(),

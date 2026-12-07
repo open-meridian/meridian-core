@@ -32,11 +32,6 @@ pub const CEILING: &str = "ceiling";
 pub const ACT: &str = "act";
 pub const GROUP: &str = "group:";
 
-/// The upgrade's record (decisions/031).
-pub const AT_THE_UPGRADE_SAID: &str = "may make, second pair of eyes off";
-pub const AT_THE_UPGRADE_NOTE: &str = "at the upgrade to contract v20, for no person: every act \
-     at may make and every second pair of eyes off, which is what the deployment allowed before";
-
 /// The lapse period's name, its default and bounds (W6.28).
 pub const LAPSE_DAYS: &str = "prepared_lapse_days";
 pub const LAPSE_DEFAULT: u32 = 30;

@@ -37,7 +37,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use rand::RngCore;
 
+use axum::http::header::COOKIE;
+use axum::http::{HeaderMap, HeaderValue};
+
 use crate::clock::{HOUR_NS, MINUTE_NS};
+use crate::sign_in::SignIn;
 
 /// Decisions/015. Changing either amends that decision.
 pub const IDLE_NS: i64 = 30 * MINUTE_NS;
@@ -575,6 +579,58 @@ impl SessionStore for InPostgres {
             .map_err(crate::database::said)?;
         Ok(row.get::<_, Option<i64>>(0))
     }
+}
+
+/// A cookie's name as the browser holds it. Over HTTPS every cookie of ours
+/// is `__Host-`: the browser then refuses one set with a `Domain`, or from
+/// anywhere but this host. That matters since plugin pages are served from
+/// subdomains of this host (decisions/021): without it, a plugin's script
+/// could set `meridian_session` for the parent domain and have the dashboard
+/// read it -- somebody else's session, or one it chose. Over plain HTTP, on a
+/// developer's machine, no prefix is possible and none is used.
+pub fn cookie_name(secure: bool, name: &str) -> String {
+    if secure {
+        format!("__Host-{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The value of one of our cookies, by its unprefixed name.
+pub(crate) fn cookie(app: &SignIn, headers: &HeaderMap, name: &str) -> Option<String> {
+    named(headers, &cookie_name(app.secure_cookies, name))
+}
+
+pub(crate) fn named(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_string())
+}
+
+/// `__Host-` requires the whole host, so a prefixed cookie's path is `/`
+/// whatever the caller asked for; the narrower path was only ever tidiness.
+pub(crate) fn set_cookie(
+    app: &SignIn,
+    name: &str,
+    value: &str,
+    path: &str,
+    max_age_s: i64,
+) -> HeaderValue {
+    let (secure, path) = if app.secure_cookies {
+        ("; Secure", "/")
+    } else {
+        ("", path)
+    };
+    let name = cookie_name(app.secure_cookies, name);
+    HeaderValue::from_str(&format!(
+        "{name}={value}; Path={path}; Max-Age={max_age_s}; HttpOnly; SameSite=Lax{secure}"
+    ))
+    .expect("cookie values are url-safe")
 }
 
 #[cfg(test)]

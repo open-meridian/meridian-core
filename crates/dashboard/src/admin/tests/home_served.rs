@@ -583,19 +583,24 @@ async fn serve_the_home_for_a_browser() {
     let session = sessions.start(ADMIN, "Ada Admin", vec![], clock.now_ns());
     let member = sessions.start(MEMBER, "Max Member", vec![], clock.now_ns());
     let app = Arc::new(App {
-        first_run: false,
-        wizard: Arc::new(crate::first_run::WizardSession::default()),
-        records: Arc::clone(&cache),
-        sessions,
-        delegations: Arc::new(crate::delegation::Delegations::default()),
-        public_url: String::new(),
-        clock: Arc::new(clock),
-        bus: Arc::clone(&bus),
-        oidc: None,
-        directory: None,
-        accounts: None,
-        sign_in_failures: Default::default(),
-        secure_cookies: false,
+        sign_in: Arc::new(crate::sign_in::SignIn {
+            first_run: false,
+            wizard: Arc::new(crate::first_run::WizardSession::default()),
+            records: Arc::clone(&cache),
+            sessions,
+            delegations: Arc::new(crate::delegation::Delegations::default()),
+            public_url: String::new(),
+            clock: Arc::new(clock),
+            bus: Arc::clone(&bus),
+            oidc: None,
+            directory: None,
+            accounts: None,
+            sign_in_failures: Default::default(),
+            secure_cookies: false,
+            custody,
+            health,
+            kit: Some(Arc::new(kit)),
+        }),
         // Each instance openable from its card, as on a deployment.
         plugins: Some(Arc::new(
             crate::plugins::Plugins::new(
@@ -609,9 +614,6 @@ async fn serve_the_home_for_a_browser() {
             .unwrap(),
         )),
         registry: None,
-        custody,
-        health,
-        kit: Some(Arc::new(kit)),
         bounds: Arc::default(),
         turns: Arc::default(),
         tickets: Arc::default(),

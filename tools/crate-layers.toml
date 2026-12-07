@@ -210,6 +210,65 @@ kind = "binary"
 component = "analytics"
 deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
 
+# ── The dashboard's modules, by the crate each is to be cut into ──────────
+# INTERIM(v31b): this table goes when the dashboard is cut into these crates.
+# Each part's `deps` are the parts it may use. A use is a path in a module's
+# code outside #[cfg(test)] that starts `crate::` (or a `super::` reaching the
+# crate root) and names another top-level module, a braced list counting once
+# for each module it names; `upward` lists, for each pair of top-level modules
+# where the first's part may not use the second's, how many uses there are.
+# make check-layers holds each count to the source, and check-baselines holds
+# it at or below the base's, changed only with a `Baseline-Change:` trailer.
+[modules.meridian-dashboard.parts.meridian-dashboard-base]
+deps = []
+modules = ["brand", "clock", "custody", "health", "html", "kit", "records", "terminal"]
+
+[modules.meridian-dashboard.parts.meridian-dashboard-sign-in]
+deps = ["meridian-dashboard-base"]
+modules = ["accounts", "database", "delegation", "directory", "first_run", "in_flight", "oidc", "session",
+           "sign_in"]
+
+[modules.meridian-dashboard.parts.meridian-dashboard-admin]
+deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in"]
+modules = ["admin", "archive", "area", "catalogue", "component_health", "data_use", "dataset_gaps",
+           "documentation", "figures", "latency", "markdown", "notice", "plugin_status", "plugins",
+           "prepared", "registry", "service_accounts", "signing", "tickets"]
+
+[modules.meridian-dashboard.parts.meridian-dashboard-mcp]
+deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in", "meridian-dashboard-admin"]
+modules = ["mcp"]
+
+[modules.meridian-dashboard.parts.meridian-dashboard-pages]
+deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in", "meridian-dashboard-admin"]
+modules = ["fair", "not_served", "timing", "web"]
+
+[modules.meridian-dashboard.upward]
+"admin->mcp" = 16
+"admin->web" = 7
+"archive->web" = 1
+"catalogue->mcp" = 9
+"catalogue->web" = 2
+"component_health->web" = 1
+"data_use->mcp" = 1
+"data_use->web" = 8
+"dataset_gaps->web" = 1
+"documentation->web" = 1
+"fair->mcp" = 1
+"latency->web" = 2
+"mcp->web" = 14
+"plugin_status->web" = 1
+"plugins->mcp" = 1
+"plugins->web" = 6
+"prepared->mcp" = 22
+"prepared->web" = 5
+"registry->mcp" = 6
+"registry->web" = 3
+"service_accounts->mcp" = 9
+"service_accounts->web" = 5
+"tickets->mcp" = 1
+"tickets->web" = 7
+"web->mcp" = 6
+
 # ── Still to come ──────────────────────────────────────────────────────────
 # The target's crates, each added here as uncommented rows by the change that
 # makes it, and the rows above narrowed as they go. Libraries:

@@ -52,6 +52,7 @@ pub mod records;
 pub mod registry;
 pub mod service_accounts;
 pub mod session;
+pub mod sign_in;
 pub mod signing;
 pub mod terminal;
 pub mod tickets;

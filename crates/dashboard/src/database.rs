@@ -26,6 +26,11 @@
 //! as the migrating role, and a starting dashboard only verifies it: the
 //! other stores' rule, for the same reason -- the role the dashboard serves
 //! as may not create a table.
+//!
+//! A migration's record it owes the past (its `then`) is either SQL and
+//! constants kept here beside the runner, or a call to logic at or below the
+//! sign-in modules (as migration 16's is to the delegations' backfill). One
+//! that needs logic above them is a design question, never a new upward use.
 
 type Pool =
     r2d2::Pool<r2d2_postgres::PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
@@ -164,6 +169,11 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
+/// The upgrade's record (decisions/031).
+pub const AT_THE_UPGRADE_SAID: &str = "may make, second pair of eyes off";
+pub const AT_THE_UPGRADE_NOTE: &str = "at the upgrade to contract v20, for no person: every act \
+     at may make and every second pair of eyes off, which is what the deployment allowed before";
+
 /// Migration 8's record (W6.29, decisions/031): every act at may make and
 /// every gate off at the upgrade to contract v20, which is what the
 /// deployment allowed before, said once, at the moment it ran.
@@ -176,9 +186,9 @@ fn levels_at_the_upgrade(
          SELECT '*', 'deployment', '', $1, $2, $3
           WHERE NOT EXISTS (SELECT 1 FROM dashboard_agents_may_change WHERE act = '*')",
         &[
-            &crate::prepared::levels::AT_THE_UPGRADE_SAID,
+            &AT_THE_UPGRADE_SAID,
             &at_ns,
-            &crate::prepared::levels::AT_THE_UPGRADE_NOTE,
+            &AT_THE_UPGRADE_NOTE,
         ],
     )?;
     Ok(())
