@@ -11,16 +11,16 @@
 //!   fingerprint, and each delegation change's record ([`crate::delegation`],
 //!   decisions/029, decision 47), for the same reason;
 //! - tickets, their references and notes, notices and each reader's place
-//!   in a person's inbox ([`crate::tickets`], contract v13);
+//!   in a person's inbox (`tickets`, contract v13);
 //! - prepared changes, the admins' levels and a person's own settings
-//!   ([`crate::prepared`], contract v20);
+//!   (`prepared`, contract v20);
 //! - service accounts, each role's "runs as" and their records
-//!   ([`crate::service_accounts`], contract v21);
+//!   (`service_accounts`, contract v21);
 //! - a person's answer to the professional test and who could use each
-//!   dataset each month ([`crate::data_use`], contract v28);
+//!   dataset each month (`data_use`, contract v28);
 //! - browsers' sessions, by their tokens' hashes ([`crate::session`],
 //!   ruling 811), and plugin pages' sessions beside them, each ending with
-//!   the session it came from ([`crate::plugins`], ruling 855).
+//!   the session it came from (`plugins`, ruling 855).
 //!
 //! The schema is applied by `meridian-dashboard migrate`, once per release,
 //! as the migrating role, and a starting dashboard only verifies it: the
@@ -32,9 +32,11 @@
 //! sign-in modules (as migration 16's is to the delegations' backfill). One
 //! that needs logic above them is a design question, never a new upward use.
 
+use meridian_dashboard_migrations::{Migration, MIGRATIONS};
+
 type Pool =
     r2d2::Pool<r2d2_postgres::PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
-pub(crate) type Connection = r2d2::PooledConnection<
+pub type Connection = r2d2::PooledConnection<
     r2d2_postgres::PostgresConnectionManager<meridian_changes::tls::DatabaseTls>,
 >;
 
@@ -48,125 +50,12 @@ const SCHEMA_LOCK: i64 = 0x6461_7368_626f_6172_u64 as i64;
 /// (review-core-3d F4).
 type Then = fn(&mut postgres::Transaction<'_>, i64) -> Result<(), postgres::Error>;
 
-struct Migration {
-    version: i64,
-    name: &'static str,
-    sql: &'static str,
-    /// What it writes that needs the deployment's time (decisions/024): a
-    /// record it owes the past, at the moment it ran, in its transaction.
-    then: Option<Then>,
-}
-
-/// In order, and never reordered or edited after release: the record of what
-/// ran names a version, and editing one makes that record a lie.
-///
-/// The first predates the history table, which is why it -- and every one
-/// after it -- is written to be run again harmlessly: a database made by a
-/// release before the history existed has the accounts table and no record
-/// of it, and is brought up to date by running everything once.
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "local_account",
-        sql: include_str!("../migrations/0001_local_account.sql"),
-        then: None,
-    },
-    Migration {
-        version: 2,
-        name: "terminal_session",
-        sql: include_str!("../migrations/0002_terminal_session.sql"),
-        then: None,
-    },
-    Migration {
-        version: 3,
-        name: "delegation",
-        sql: include_str!("../migrations/0003_delegation.sql"),
-        then: None,
-    },
-    Migration {
-        version: 4,
-        name: "tool_call",
-        sql: include_str!("../migrations/0004_tool_call.sql"),
-        then: None,
-    },
-    Migration {
-        version: 5,
-        name: "ticket",
-        sql: include_str!("../migrations/0005_ticket.sql"),
-        then: None,
-    },
-    Migration {
-        version: 6,
-        name: "terminal_sessions_retired",
-        sql: include_str!("../migrations/0006_terminal_sessions_retired.sql"),
-        then: None,
-    },
-    Migration {
-        version: 7,
-        name: "a_new_tool_asks_again",
-        sql: include_str!("../migrations/0007_a_new_tool_asks_again.sql"),
-        then: None,
-    },
-    Migration {
-        version: 8,
-        name: "an_agents_prepared_change",
-        sql: include_str!("../migrations/0008_an_agents_prepared_change.sql"),
-        then: Some(levels_at_the_upgrade),
-    },
-    Migration {
-        version: 9,
-        name: "a_service_account",
-        sql: include_str!("../migrations/0009_a_service_account.sql"),
-        then: None,
-    },
-    Migration {
-        version: 10,
-        name: "a_latency_episode",
-        sql: include_str!("../migrations/0010_a_latency_episode.sql"),
-        then: None,
-    },
-    Migration {
-        version: 11,
-        name: "data_use",
-        sql: include_str!("../migrations/0011_data_use.sql"),
-        then: None,
-    },
-    Migration {
-        version: 12,
-        name: "a_browser_session",
-        sql: include_str!("../migrations/0012_a_browser_session.sql"),
-        then: None,
-    },
-    Migration {
-        version: 13,
-        name: "a_plugin_page_session",
-        sql: include_str!("../migrations/0013_a_plugin_page_session.sql"),
-        then: None,
-    },
-    Migration {
-        version: 14,
-        name: "in_flight",
-        sql: include_str!("../migrations/0014_in_flight.sql"),
-        then: None,
-    },
-    Migration {
-        version: 15,
-        name: "the_inbox_in_commit_order",
-        sql: include_str!("../migrations/0015_the_inbox_in_commit_order.sql"),
-        then: None,
-    },
-    Migration {
-        version: 16,
-        name: "each_delegation_change_its_own_record",
-        sql: include_str!("../migrations/0016_each_delegation_change_its_own_record.sql"),
-        then: Some(crate::delegation::held_when_records_began),
-    },
-    Migration {
-        version: 17,
-        name: "append_only_records",
-        sql: include_str!("../migrations/0017_append_only_records.sql"),
-        then: None,
-    },
+/// What a migration writes that needs the deployment's time (decisions/024):
+/// a record it owes the past, at the moment it ran, in its transaction; by
+/// the migration's version.
+const THEN: &[(i64, Then)] = &[
+    (8, levels_at_the_upgrade),
+    (16, crate::delegation::held_when_records_began),
 ];
 
 /// The upgrade's record (decisions/031).
@@ -323,7 +212,7 @@ impl Database {
         }
     }
 
-    pub(crate) fn conn(&self) -> Result<Connection, String> {
+    pub fn conn(&self) -> Result<Connection, String> {
         self.pool
             .get()
             .map_err(|failed| format!("no connection to the dashboard's database: {failed}"))
@@ -378,7 +267,10 @@ fn tried(
 ) -> Result<(), postgres::Error> {
     tx.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAITS_AT_MOST}'"))?;
     tx.batch_execute(migration.sql)?;
-    if let Some(then) = migration.then {
+    if let Some(&(_, then)) = THEN
+        .iter()
+        .find(|(version, _)| *version == migration.version)
+    {
         then(tx, at_ns)?;
     }
     tx.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
@@ -407,7 +299,7 @@ fn applied(conn: &mut Connection) -> Result<Option<i64>, String> {
 
 /// A failure with its causes, because this driver's own word for most of
 /// them is "db error" and everything useful is one level down.
-pub(crate) fn said(failed: impl std::error::Error) -> String {
+pub fn said(failed: impl std::error::Error) -> String {
     let mut detail = failed.to_string();
     let mut cause = failed.source();
     while let Some(next) = cause {
@@ -416,4 +308,21 @@ pub(crate) fn said(failed: impl std::error::Error) -> String {
         cause = next.source();
     }
     detail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each record a migration owes the past is paired with one migration
+    /// this release carries: migrations 8 and 16, as before they were data.
+    #[test]
+    fn each_record_owed_is_paired_with_its_migration() {
+        for (version, _) in THEN {
+            let carried = MIGRATIONS.iter().filter(|m| m.version == *version).count();
+            assert_eq!(carried, 1, "migration {version}");
+        }
+        let versions: Vec<i64> = THEN.iter().map(|(version, _)| *version).collect();
+        assert_eq!(versions, [8, 16]);
+    }
 }

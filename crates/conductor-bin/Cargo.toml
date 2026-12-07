@@ -28,8 +28,7 @@ meridian-first-run = { path = "../first-run" }
 meridian-bor-migrations = { path = "../bor-migrations" }
 meridian-lake-migrations = { path = "../lake-migrations" }
 meridian-street-migrations = { path = "../street-migrations" }
-# INTERIM(v31b): the upgrade preflight lists the dashboard's migrations, until they are data of their own.
-meridian-dashboard = { path = "../dashboard" }
+meridian-dashboard-migrations = { path = "../dashboard-migrations" }
 meridian-analytics-engine = { path = "../analytics-engine" }
 serde_json.workspace = true
 # Patroni's REST API, as the replicas check reaches each member (replicas.rs).
@@ -54,6 +53,9 @@ meridian-lake = { path = "../lake" }
 meridian-street = { path = "../street" }
 meridian-instrument = { path = "../instrument" }
 meridian-sidecar = { path = "../sidecar" }
+# The dashboard's database the preflight's suite opens, and its access the
+# wiring test reads.
+meridian-dashboard = { path = "../dashboard" }
 meridian-clock.workspace = true
 meridian-pb.workspace = true
 # The schemas and databases its tests make, dropped with them (PO 65).

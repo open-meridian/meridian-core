@@ -76,7 +76,9 @@ fn a_database_from_before_the_history_is_brought_up_to_date() {
     let url = scratch("before");
     postgres::Client::connect(&url, postgres::NoTls)
         .unwrap()
-        .batch_execute(include_str!("../migrations/0001_local_account.sql"))
+        .batch_execute(include_str!(
+            "../../dashboard-migrations/migrations/0001_local_account.sql"
+        ))
         .unwrap();
     let database = Database::connect(&url, 2).unwrap();
     accounts::InPostgres::on(database.clone())

@@ -17,47 +17,39 @@
 //! than configuration, because a bound somebody can widen in a values file is
 //! not a bound.
 
-pub mod accounts;
 pub mod admin;
 pub mod archive;
 pub mod area;
-pub mod brand;
 pub mod catalogue;
-pub mod clock;
 pub mod component_health;
-pub mod custody;
 pub mod data_use;
-pub mod database;
 pub mod dataset_gaps;
-pub mod delegation;
-pub mod directory;
 pub mod documentation;
 pub mod fair;
 pub mod figures;
-pub mod first_run;
-pub mod health;
-pub mod html;
-pub mod in_flight;
-pub mod kit;
 pub mod latency;
 pub mod markdown;
 pub mod mcp;
 pub mod not_served;
 pub mod notice;
-pub mod oidc;
 pub mod plugin_status;
 pub mod plugins;
 pub mod prepared;
-pub mod records;
 pub mod registry;
 pub mod service_accounts;
-pub mod session;
-pub mod sign_in;
 pub mod signing;
-pub mod terminal;
 pub mod tickets;
 pub mod timing;
 pub mod web;
+
+// The base's and sign-in's modules, by the paths they had here.
+pub use meridian_dashboard_base::{brand, clock, custody, health, html, kit, records, terminal};
+pub use meridian_dashboard_sign_in::{
+    accounts, database, delegation, directory, first_run, in_flight, oidc, session, sign_in,
+};
+
+#[cfg(test)]
+mod tests;
 
 /// A version's declaration as the SDK prints it, the domain's (contract v25).
 pub use meridian_domain::{declaration, protojson};

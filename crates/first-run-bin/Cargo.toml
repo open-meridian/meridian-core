@@ -17,7 +17,7 @@ test = false
 meridian-member = { path = "../member" }
 meridian-first-run = { path = "../first-run" }
 meridian-changes = { path = "../changes" }
-meridian-dashboard = { path = "../dashboard" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
 meridian-domain.workspace = true
 postgres.workspace = true
 prost.workspace = true

@@ -237,7 +237,7 @@ fn a_dashboard_started_before_its_database_waits_for_it_and_serves() {
     // The dashboard's tables made where it will find them, and the
     // dashboard pointed at a port where nothing answers yet.
     let schema = scratch_schema("dashboard");
-    meridian_dashboard::database::Database::connect(&url_for(schema.name(), None), 1)
+    meridian_dashboard_sign_in::database::Database::connect(&url_for(schema.name(), None), 1)
         .and_then(|database| database.migrate(&meridian_clock::SystemClock))
         .expect("could not make the dashboard's tables");
     let database = free_port();

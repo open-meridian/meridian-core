@@ -46,6 +46,10 @@ deps = []
 kind = "library"
 deps = []
 
+[crates.meridian-dashboard-migrations]
+kind = "library"
+deps = []
+
 [crates.meridian-access]
 kind = "library"
 deps = ["meridian-domain"]
@@ -73,8 +77,8 @@ dev = ["meridian-domain"]
 kind = "library"
 deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
         "meridian-first-run", "meridian-grants"]
-dev = ["meridian-analytics", "meridian-changes", "meridian-config", "meridian-dashboard", "meridian-lake",
-       "meridian-street"]
+dev = ["meridian-analytics", "meridian-changes", "meridian-config", "meridian-dashboard-sign-in",
+       "meridian-lake", "meridian-street"]
 
 # ── Component crates ───────────────────────────────────────────────────────
 [crates.meridian-bor]
@@ -132,14 +136,31 @@ component = "sidecar"
 deps = ["meridian-bus", "meridian-clock", "meridian-domain", "meridian-grants"]
 dev = ["meridian-budget"]
 
-# INTERIM(v31b): the dashboard is one crate until it is cut into its base, sign-in, admin, pages and MCP crates.
+# What every part of the dashboard shares: the page kit, the clock, the custody
+# and health checks, the record cache and the terminal's sign-in checks.
+[crates.meridian-dashboard-base]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-bus", "meridian-clock", "meridian-domain"]
+relinks = ["meridian-dashboard-bin", "meridian-first-run-bin"]
+
+# Who is signed in, and how: accounts, the directory, OIDC, sessions,
+# delegations, the first run, and the dashboard's database.
+[crates.meridian-dashboard-sign-in]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-bus", "meridian-changes", "meridian-dashboard-base",
+        "meridian-dashboard-migrations", "meridian-domain", "meridian-first-run"]
+relinks = ["meridian-dashboard-bin", "meridian-first-run-bin"]
+
+# INTERIM(v31b): the rest of the dashboard is one crate until it is cut into its admin, pages and MCP crates.
 [crates.meridian-dashboard]
 kind = "component"
 component = "dashboard"
-deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock",
-        "meridian-domain", "meridian-first-run", "meridian-grants"]
-dev = ["meridian-changes", "meridian-sidecar"]
-relinks = ["meridian-conductor-bin", "meridian-dashboard-bin", "meridian-first-run-bin"]
+deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-dashboard-base",
+        "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run", "meridian-grants"]
+dev = ["meridian-changes", "meridian-clock", "meridian-dashboard-sign-in", "meridian-sidecar"]
+relinks = ["meridian-dashboard-bin"]
 
 # ── Binary crates ──────────────────────────────────────────────────────────
 [crates.meridian-street-bin]
@@ -173,13 +194,10 @@ dev = ["meridian-lake", "meridian-member"]
 kind = "binary"
 component = "conductor"
 deps = ["meridian-analytics-engine", "meridian-bor-migrations", "meridian-bus", "meridian-changes",
-        "meridian-conductor", "meridian-config", "meridian-dashboard", "meridian-domain", "meridian-first-run",
-        "meridian-lake-migrations", "meridian-member", "meridian-street-migrations"]
-dev = ["meridian-bor", "meridian-changes", "meridian-clock", "meridian-instrument", "meridian-lake",
-       "meridian-member", "meridian-sidecar", "meridian-street"]
-
-[crates.meridian-conductor-bin.exceptions]
-meridian-dashboard = "INTERIM(v31b): the upgrade preflight lists the dashboard's migrations, until they are data of their own"
+        "meridian-conductor", "meridian-config", "meridian-dashboard-migrations", "meridian-domain",
+        "meridian-first-run", "meridian-lake-migrations", "meridian-member", "meridian-street-migrations"]
+dev = ["meridian-bor", "meridian-changes", "meridian-clock", "meridian-dashboard", "meridian-instrument",
+       "meridian-lake", "meridian-member", "meridian-sidecar", "meridian-street"]
 
 [crates.meridian-dashboard-bin]
 kind = "binary"
@@ -194,10 +212,11 @@ deps = ["meridian-first-run", "meridian-grants", "meridian-member"]
 [crates.meridian-first-run-bin]
 kind = "binary"
 component = "first-run"
-deps = ["meridian-changes", "meridian-dashboard", "meridian-domain", "meridian-first-run", "meridian-member"]
+deps = ["meridian-changes", "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run",
+        "meridian-member"]
 
 [crates.meridian-first-run-bin.exceptions]
-meridian-dashboard = "the directory and the OIDC issuer the first run checks, the ones the dashboard signs in through"
+meridian-dashboard-sign-in = "the directory and the OIDC issuer the first run checks, the ones the dashboard signs in through"
 
 [crates.meridian-launcher-bin]
 kind = "binary"
@@ -219,27 +238,18 @@ deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
 # where the first's part may not use the second's, how many uses there are.
 # make check-layers holds each count to the source, and check-baselines holds
 # it at or below the base's, changed only with a `Baseline-Change:` trailer.
-[modules.meridian-dashboard.parts.meridian-dashboard-base]
-deps = []
-modules = ["brand", "clock", "custody", "health", "html", "kit", "records", "terminal"]
-
-[modules.meridian-dashboard.parts.meridian-dashboard-sign-in]
-deps = ["meridian-dashboard-base"]
-modules = ["accounts", "database", "delegation", "directory", "first_run", "in_flight", "oidc", "session",
-           "sign_in"]
-
 [modules.meridian-dashboard.parts.meridian-dashboard-admin]
-deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in"]
+deps = []
 modules = ["admin", "archive", "area", "catalogue", "component_health", "data_use", "dataset_gaps",
            "documentation", "figures", "latency", "markdown", "notice", "plugin_status", "plugins",
            "prepared", "registry", "service_accounts", "signing", "tickets"]
 
 [modules.meridian-dashboard.parts.meridian-dashboard-mcp]
-deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in", "meridian-dashboard-admin"]
+deps = ["meridian-dashboard-admin"]
 modules = ["mcp"]
 
 [modules.meridian-dashboard.parts.meridian-dashboard-pages]
-deps = ["meridian-dashboard-base", "meridian-dashboard-sign-in", "meridian-dashboard-admin"]
+deps = ["meridian-dashboard-admin"]
 modules = ["fair", "not_served", "timing", "web"]
 
 [modules.meridian-dashboard.upward]
@@ -273,15 +283,8 @@ modules = ["fair", "not_served", "timing", "web"]
 # The target's crates, each added here as uncommented rows by the change that
 # makes it, and the rows above narrowed as they go. Libraries:
 #   meridian-telemetry         deps: none yet
-#   meridian-dashboard-migrations
-#                              deps: none; the dashboard's schema migrations, as data
 # Component crates, the dashboard's (base < sign-in < admin < {pages, MCP}),
 # each with relinks:
-#   meridian-dashboard-base    component dashboard
-#   meridian-dashboard-sign-in component dashboard; deps: dashboard-base
 #   meridian-dashboard-admin   component dashboard; deps: dashboard-base, -sign-in
 #   meridian-dashboard-pages   component dashboard; deps: dashboard-base, -sign-in, -admin
 #   meridian-dashboard-mcp     component dashboard; deps: dashboard-base, -sign-in, -admin
-# The binary crates, each on meridian-member and its own component's crates
-# alone: conductor-bin's exception goes with meridian-dashboard-migrations,
-# and first-run-bin's then names meridian-dashboard-sign-in.

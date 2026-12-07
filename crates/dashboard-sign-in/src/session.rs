@@ -147,7 +147,7 @@ fn within_bounds(session: &Session, now_ns: i64) -> bool {
 
 /// Run a store's blocking call: off the async runtime's workers where this
 /// is one of them, so a page waiting on the table stalls no other task.
-pub(crate) fn blocking<T>(call: impl FnOnce() -> T) -> T {
+pub fn blocking<T>(call: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(call)
@@ -597,11 +597,11 @@ pub fn cookie_name(secure: bool, name: &str) -> String {
 }
 
 /// The value of one of our cookies, by its unprefixed name.
-pub(crate) fn cookie(app: &SignIn, headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn cookie(app: &SignIn, headers: &HeaderMap, name: &str) -> Option<String> {
     named(headers, &cookie_name(app.secure_cookies, name))
 }
 
-pub(crate) fn named(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn named(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(COOKIE)
         .iter()
@@ -614,7 +614,7 @@ pub(crate) fn named(headers: &HeaderMap, name: &str) -> Option<String> {
 
 /// `__Host-` requires the whole host, so a prefixed cookie's path is `/`
 /// whatever the caller asked for; the narrower path was only ever tidiness.
-pub(crate) fn set_cookie(
+pub fn set_cookie(
     app: &SignIn,
     name: &str,
     value: &str,

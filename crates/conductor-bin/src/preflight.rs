@@ -902,7 +902,10 @@ fn migrations_of(store: &str) -> Option<(&'static str, Vec<Migration>)> {
         )),
         "dashboard" => Some((
             "dashboard_schema_migration",
-            meridian_dashboard::database::migrations(),
+            meridian_dashboard_migrations::MIGRATIONS
+                .iter()
+                .map(|m| (m.version, m.name, m.sql))
+                .collect(),
         )),
         _ => None,
     }

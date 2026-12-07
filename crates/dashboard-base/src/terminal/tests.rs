@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::ABSOLUTE_NS;
+use crate::clock::HOUR_NS;
 
 const T0: i64 = 1_790_380_800_000_000_000;
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -22,7 +22,7 @@ fn a_moment_is_written_as_rfc_3339() {
     assert_eq!(rfc3339(T0), "2026-09-26T00:00:00Z");
     assert_eq!(rfc3339(951_782_400 * SECOND_NS), "2000-02-29T00:00:00Z");
     assert_eq!(
-        rfc3339(T0 + ABSOLUTE_NS + 61 * SECOND_NS + 999_999_999),
+        rfc3339(T0 + 12 * HOUR_NS + 61 * SECOND_NS + 999_999_999),
         "2026-09-26T12:01:01Z"
     );
 }

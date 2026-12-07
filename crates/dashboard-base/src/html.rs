@@ -480,7 +480,7 @@ main.sheet:has(form.consent){margin:0;padding:.75rem 1rem}\
 form.consent section.summary{padding:.5rem .75rem}form.consent section.summary h2{display:none}\
 form.consent section.summary .hint{display:none}}";
 
-/// A version's documentation (W6.9, contract v25; [`crate::documentation`]):
+/// A version's documentation (W6.9, contract v25; `documentation`):
 /// drawn only on a page holding it, so no other page carries its weight.
 /// The Plugins pages' own (rulings 274, 276, 305): the filter bar, the
 /// plugin tables and their row menus, and the Terms line; drawn only on a
@@ -687,7 +687,7 @@ pub const MODE_COOKIE: &str = "meridian_mode";
 /// script shows in a note ([`noted_badge`]) is not also a line of the page.
 /// The page's own inline scripts by their SHA-256, as a content security
 /// policy names them (`'sha256-…'`): what a page under
-/// [`crate::documentation::policy`] may run besides the kit's modules.
+/// `documentation::policy` may run besides the kit's modules.
 pub fn inline_script_hashes() -> Vec<String> {
     use base64::Engine;
     use sha2::Digest;
