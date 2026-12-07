@@ -170,7 +170,7 @@ RULES: list[tuple[list[str], dict]] = [
     (["e2e/failover/*", "crates/changes/*", "crates/member/src/member*", "crates/*/src/postgres.rs",
       "crates/*/migrations/*", "deploy/claims-ledger.json", "tools/claims.py"],
      {"clusters": FAILOVER + ["e2e-cluster-k3d (e2e-cluster-upgrade)", "e2e-cluster-k3d (e2e-cluster-backup)"]}),
-    (["e2e/backup/*", "crates/runtime/src/backup*", "crates/runtime/src/restore*"],
+    (["e2e/backup/*"],
      {"clusters": ["e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["crates/first-run/*", "e2e/first-run/*"],
      {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:6]}),
@@ -185,12 +185,14 @@ RULES: list[tuple[list[str], dict]] = [
       "crates/analytics-engine/reference_cases/*"],
      {"stages": ["sdk first-run image"], "harness": ["lake", "orders", "tickets"]}),
     # Each store and its suites.
-    (["crates/lake/*", "crates/analytics/*", "crates/analytics-engine/*", "e2e/lake/*", "e2e/prepared/*",
-      "e2e/activity/*"], {"harness": ["lake"]}),
-    (["crates/bor/*", "e2e/orders/*", "e2e/access-per-role/*", "e2e/plugin-area/*"], {"harness": ["orders"]}),
-    (["crates/config/*", "crates/conductor/*", "crates/instrument/*", "crates/street/*", "e2e/tickets/*",
-      "e2e/one-id/*", "e2e/service-account/*", "e2e/archive/*"], {"harness": ["tickets"]}),
-    (["crates/runtime/*", "crates/member/*", "crates/*-bin/*", "crates/launcher/*"],
+    (["crates/lake/*", "crates/lake-migrations/*", "crates/analytics/*", "crates/analytics-engine/*", "e2e/lake/*",
+      "e2e/prepared/*", "e2e/activity/*"], {"harness": ["lake"]}),
+    (["crates/bor/*", "crates/bor-migrations/*", "e2e/orders/*", "e2e/access-per-role/*", "e2e/plugin-area/*"],
+     {"harness": ["orders"]}),
+    (["crates/config/*", "crates/conductor/*", "crates/instrument/*", "crates/street/*",
+      "crates/street-migrations/*", "e2e/tickets/*", "e2e/one-id/*", "e2e/service-account/*", "e2e/archive/*"],
+     {"harness": ["tickets"]}),
+    (["crates/member/*", "crates/*-bin/*", "crates/launcher/*"],
      {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:6] + FAILOVER}),
 ]
 
@@ -1105,6 +1107,11 @@ def self_test() -> int:
     fo = plan("pull_request", ["e2e/failover/run.py"])
     names = {cluster_name(r) for r in json.loads(fo["clusters"])["include"]}
     assert set(FAILOVER) <= names and "e2e-cluster-k3d (e2e-cluster-oidc)" not in names
+    # A store's migrations, in a crate of their own, select its harness suite.
+    for path, suite in [("crates/bor-migrations/migrations/0099_x.sql", "orders"),
+                        ("crates/lake-migrations/migrations/0099_x.sql", "lake"),
+                        ("crates/street-migrations/migrations/0099_x.sql", "tickets")]:
+        assert suite in select([path]).get("harness", []), path
     assert plan("pull_request", [".github/workflows/ci.yaml"])["full"] == "true"
     assert plan("pull_request", None)["full"] == "true"
     assert plan("workflow_dispatch", ["INSTALL.md"])["full"] == "true"

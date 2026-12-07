@@ -96,6 +96,41 @@ pub const LOGS: &[Log] = &[
     },
 ];
 
+/// How a finding is appended to its store's log, by the store's [`Log`]:
+/// the lake's body is bytes, a captured store's JSON by its names, and the
+/// book's journal keeps none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Logger {
+    Bytes {
+        store: &'static str,
+        prefix: &'static str,
+        head: &'static str,
+    },
+    Named {
+        store: &'static str,
+        prefix: &'static str,
+        head: &'static str,
+    },
+    Unlogged,
+}
+
+/// The [`Logger`] of a store's log, by its row.
+pub fn logger(log: &Log) -> Logger {
+    match log.head {
+        None => Logger::Unlogged,
+        Some(head) if log.store == "lake" => Logger::Bytes {
+            store: log.store,
+            prefix: log.prefix,
+            head,
+        },
+        Some(head) => Logger::Named {
+            store: log.store,
+            prefix: log.prefix,
+            head,
+        },
+    }
+}
+
 /// Each partition's lowest and highest sequence, by partition.
 pub type Ranges = BTreeMap<String, (i64, i64)>;
 
@@ -625,20 +660,24 @@ fn keep(
     let now = clock.now_ns();
     // Each store's findings in its control partition too, where its log
     // carries them (contract v30, stage D): the book's journal does not yet.
-    let named = LOGS
+    let logger = LOGS
         .iter()
         .find(|log| log.prefix == prefix)
-        .and_then(|log| log.head.map(|head| (log.store, log.prefix, head)));
+        .map_or(Logger::Unlogged, logger);
     let log = |tx: &mut postgres::Transaction<'_>,
                finding: &meridian_changes::integrity::Finding,
-               at: i64| match named {
-        Some(("lake", prefix, head)) => {
-            meridian_changes::integrity::logged_bytes("lake", prefix, head)(tx, finding, at)
-        }
-        Some((store, prefix, head)) => {
-            meridian_changes::integrity::logged_named(store, prefix, head)(tx, finding, at)
-        }
-        None => meridian_changes::integrity::unlogged(tx, finding, at),
+               at: i64| match logger {
+        Logger::Bytes {
+            store,
+            prefix,
+            head,
+        } => meridian_changes::integrity::logged_bytes(store, prefix, head)(tx, finding, at),
+        Logger::Named {
+            store,
+            prefix,
+            head,
+        } => meridian_changes::integrity::logged_named(store, prefix, head)(tx, finding, at),
+        Logger::Unlogged => meridian_changes::integrity::unlogged(tx, finding, at),
     };
     meridian_changes::integrity::record(&mut client, prefix, &scrubbed, member, now, now + 1, log)
         .map_err(|failed| crate::reach::with_causes(&failed))

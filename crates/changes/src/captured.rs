@@ -1182,11 +1182,12 @@ fn contended(failed: &postgres::Error) -> bool {
 
 /// [`Spec::log_control`] by the log's names alone: its change table,
 /// `{prefix}_change`, and its head table. The replica scrub's, which holds
-/// each store's names rather than its `Spec`.
+/// each store's names rather than its `Spec`. Each name is `'static`, the
+/// store's own, so no string read at run time reaches the SQL it builds.
 pub fn log_control_named(
     tx: &mut postgres::Transaction<'_>,
-    prefix: &str,
-    head: &str,
+    prefix: &'static str,
+    head: &'static str,
     record: &crate::records::Record,
     at_ns: i64,
 ) -> Result<(), postgres::Error> {
@@ -1219,8 +1220,8 @@ pub fn log_control_named(
 /// conductor reads it.
 pub fn log_control_bytes(
     tx: &mut postgres::Transaction<'_>,
-    prefix: &str,
-    head: &str,
+    prefix: &'static str,
+    head: &'static str,
     record: &crate::records::Record,
     at_ns: i64,
 ) -> Result<(), postgres::Error> {

@@ -194,25 +194,125 @@ pub fn of_change(change: &crate::Change) -> Vec<Record> {
 }
 
 /// The record a book change carries, where it is a `~control` entry with
-/// one: its kind and its protobuf. The book's journal carries each entry as
-/// JSON, its `body` the base64 of the entry's own JSON, whose `record` is the
-/// kind and the base64 of the protobuf; this reads those two fields and
-/// nothing else of the entry. What the conductor's history reads of the
-/// book's control partition; anything unreadable is none.
+/// one: its kind and its protobuf. What the conductor's history reads of the
+/// book's control partition. The book's journal carries each entry as JSON
+/// ([`BookCarried`]), its `body` the base64 of the entry's kept JSON
+/// ([`BookKept`]), whose `record` is the kind and the base64 of the
+/// protobuf. An entry is read whole, each field decoded as the book's own
+/// reader decodes it (`meridian_bor::journal::Entry::from_change`), and
+/// anything unreadable is none: a record whose entry does not read is not
+/// taken. One part is read by shape alone, the order path's acts, whose
+/// types are the book's; a control entry carries none.
 pub fn of_book_change(change: &crate::Change) -> Option<(String, Vec<u8>)> {
+    use meridian_domain::v1::{
+        AccountAttributes, AccountFigures, BasisAdjustment, Break, ChangeCause, Encumbrance,
+        EntryMeta, LifecycleEvent, MovementLine, OpeningBalance, OpeningSource,
+    };
+
+    let carried: BookCarried = serde_json::from_slice(&change.body).ok()?;
+    decoded::<EntryMeta>(&carried.meta)?;
+    decoded::<ChangeCause>(&carried.cause)?;
+    base64(&carried.previous_digest)?;
+    let kept: BookKept = serde_json::from_slice(&base64(&carried.body)?).ok()?;
+    all::<MovementLine>(&kept.lines)?;
+    all::<BasisAdjustment>(&kept.basis_adjustments)?;
+    all::<OpeningSource>(&kept.sources)?;
+    all::<OpeningBalance>(kept.opening.as_slice())?;
+    all::<Break>(&kept.breaks)?;
+    all::<AccountFigures>(&kept.figures)?;
+    all::<AccountAttributes>(kept.attributes.as_slice())?;
+    for (_, _, held) in &kept.encumbrances {
+        all::<Encumbrance>(held)?;
+    }
+    all::<LifecycleEvent>(&kept.lifecycle_events)?;
+    all::<MovementLine>(&kept.clearing)?;
+    let (kind, record) = kept.record?;
+    Some((kind, base64(&record)?))
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
+    STANDARD.decode(text).ok()
+}
 
-    let carried: Value = serde_json::from_slice(&change.body).ok()?;
-    let body = STANDARD.decode(carried.get("body")?.as_str()?).ok()?;
-    let kept: Value = serde_json::from_slice(&body).ok()?;
-    let [kind, record] = kept.get("record")?.as_array()?.as_slice() else {
-        return None;
-    };
-    Some((
-        kind.as_str()?.to_string(),
-        STANDARD.decode(record.as_str()?).ok()?,
-    ))
+fn decoded<M: Message + Default>(text: &str) -> Option<M> {
+    M::decode(base64(text)?.as_slice()).ok()
+}
+
+fn all<M: Message + Default>(texts: &[String]) -> Option<()> {
+    texts
+        .iter()
+        .try_for_each(|text| decoded::<M>(text).map(drop))
+}
+
+/// A book entry as its partition's change carries it: the book's `Carried`,
+/// field for field, as its reader reads it.
+#[derive(serde::Deserialize)]
+#[allow(dead_code)] // Read to refuse what the book's reader refuses.
+struct BookCarried {
+    entry_id: String,
+    account_id: String,
+    first_sequence: u64,
+    last_sequence: u64,
+    message_id: String,
+    idempotency_key: String,
+    meta: String,
+    cause: String,
+    body: String,
+    #[serde(default)]
+    previous_digest: String,
+}
+
+/// A book entry's body as it is kept: the book's `Kept`, field for field,
+/// its acts by shape alone.
+#[derive(serde::Deserialize)]
+#[allow(dead_code)] // Read to refuse what the book's reader refuses.
+struct BookKept {
+    #[serde(default)]
+    lines: Vec<String>,
+    #[serde(default)]
+    basis_adjustments: Vec<String>,
+    #[serde(default)]
+    prior_holding_period_starts: Vec<String>,
+    #[serde(default)]
+    restored_unknown_costs: Vec<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    opening: Option<String>,
+    #[serde(default)]
+    clears_opening: bool,
+    #[serde(default)]
+    breaks: Vec<String>,
+    #[serde(default)]
+    resolved_by_this: Vec<String>,
+    #[serde(default)]
+    figures: Vec<String>,
+    #[serde(default)]
+    attributes: Option<String>,
+    #[serde(default)]
+    tombstones: Vec<(String, i32)>,
+    #[serde(default)]
+    reverses: String,
+    #[serde(default)]
+    event_reference: String,
+    #[serde(default)]
+    encumbrances: Vec<(String, i32, Vec<String>)>,
+    #[serde(default)]
+    acts: Vec<Value>,
+    #[serde(default)]
+    trade: bool,
+    #[serde(default)]
+    states_waits: bool,
+    #[serde(default)]
+    lifecycle_events: Vec<String>,
+    #[serde(default)]
+    record: Option<(String, String)>,
+    #[serde(default)]
+    clearing: Vec<String>,
+    #[serde(default)]
+    pending: Vec<(String, String, String)>,
 }
 
 #[cfg(test)]

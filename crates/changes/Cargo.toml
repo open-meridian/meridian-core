@@ -15,6 +15,9 @@ prost.workspace = true
 # Integrity at rest (step 3b): each change's digest, and the scrub's report.
 sha2.workspace = true
 serde_json.workspace = true
+# A book change's entry, read whole as the book's own reader reads it
+# (records::of_book_change).
+serde.workspace = true
 # A book change's record, read from its carried entry (records::of_book_change).
 base64.workspace = true
 # The tail's pages, compressed (ruling 1062): LZ4's block format, in safe
