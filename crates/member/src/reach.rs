@@ -23,8 +23,6 @@ use std::time::Duration;
 
 use meridian_changes::tls::DatabaseTls;
 
-use crate::preflight::with_causes;
-
 /// What one attempt at a connection is given for each host its URL names,
 /// start to finish: the lookup, the connect, the server's first words and,
 /// where the attempt asks something, the answers. The client's own connect
@@ -34,7 +32,7 @@ pub(crate) const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 
 /// Why no attempt can be made at a URL, whatever its database does.
 #[derive(Debug)]
-pub(crate) enum Unusable {
+pub enum Unusable {
     Url(postgres::Error),
     Tls(std::io::Error),
 }
@@ -49,13 +47,13 @@ impl std::fmt::Display for Unusable {
 }
 
 /// One attempt at the database a URL names.
-pub(crate) struct Attempt {
+pub struct Attempt {
     config: tokio_postgres::Config,
     tls: DatabaseTls,
 }
 
 impl Attempt {
-    pub(crate) fn at(url: &str) -> Result<Self, Unusable> {
+    pub fn at(url: &str) -> Result<Self, Unusable> {
         let config = url.parse().map_err(Unusable::Url)?;
         Self::held(config, meridian_changes::tls::names_ssl_mode(url))
     }
@@ -179,7 +177,7 @@ impl Attempt {
     /// this: each attempt given up on holds its thread until what it waits
     /// on ends. Its callers make one attempt (the components' logins, the
     /// migration's grant) or stop at a deadline (the upgrade's preflight).
-    pub(crate) fn blocking(
+    pub fn blocking(
         &self,
         said: impl FnOnce(&postgres::Error) -> String,
     ) -> Result<postgres::Client, String> {
@@ -227,15 +225,15 @@ where
 
 /// Servers a test stands in for a database with, each on a port of this
 /// machine's own.
-#[cfg(test)]
-pub(crate) mod fakes {
+#[cfg(any(test, feature = "fakes"))]
+pub mod fakes {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc::{channel, Receiver};
 
     /// A server that accepts and never says a word. Each connection is held
     /// open, and `ended` is told when its client closes one.
-    pub(crate) fn silent() -> (u16, Receiver<()>) {
+    pub fn silent() -> (u16, Receiver<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tell, ended) = channel();
@@ -255,7 +253,7 @@ pub(crate) mod fakes {
 
     /// A server that answers a session's start as Postgres does -- any login
     /// let in, ready for a query -- and never answers anything after it.
-    pub(crate) fn starts_and_says_no_more() -> u16 {
+    pub fn starts_and_says_no_more() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -290,7 +288,7 @@ pub(crate) mod fakes {
     /// A port whose connection attempts are dropped: a listener that never
     /// accepts, its queue of one filled. Kept, with what fills it, for as
     /// long as the port is to stay that way.
-    pub(crate) fn drops_connections() -> (u16, (TcpListener, Vec<TcpStream>)) {
+    pub fn drops_connections() -> (u16, (TcpListener, Vec<TcpStream>)) {
         use std::os::fd::AsRawFd;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         // Listening again sets the queue's length: none beyond the one the
@@ -306,4 +304,22 @@ pub(crate) mod fakes {
         }
         panic!("a listener that never accepts took sixteen connections");
     }
+}
+
+/// An error and its causes. The Postgres client's own words name only the
+/// kind -- "error connecting to server" -- and keep why (refused, timed out,
+/// no such host) as its source, which is what an operator reading a blocked
+/// upgrade needs.
+pub fn with_causes(failed: &dyn std::error::Error) -> String {
+    let mut said = failed.to_string();
+    let mut cause = failed.source();
+    while let Some(next) = cause {
+        let next_said = next.to_string();
+        if !said.ends_with(&next_said) {
+            said.push_str(": ");
+            said.push_str(&next_said);
+        }
+        cause = next.source();
+    }
+    said
 }

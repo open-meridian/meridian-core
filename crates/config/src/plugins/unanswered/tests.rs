@@ -3,7 +3,7 @@
 //! runs, and `stop` or a repeated `launch` clears it with no kubectl.
 //!
 //! The stand-in launcher keeps the namespace's workloads as the real one
-//! sees them (`bin/launcher.rs`): it makes none for an instance that has
+//! sees them (`launcher-bin/src/main.rs`): it makes none for an instance that has
 //! one, the chart's own included, and removes only what carries its
 //! `meridian.dev/launched` label. An answer is lost as on the broker: the
 //! stand-in goes on past the conductor's wait ([`LAUNCHER`], short in

@@ -265,7 +265,7 @@ impl Database {
 
     /// [`Self::migrate`], its schema lock waited for at most `lock_waits`:
     /// what is left of the migration's bound when it is applied again
-    /// (meridian_runtime::migrate_once_it_answers; review c5s L3).
+    /// (meridian_member::migrate_once_it_answers; review c5s L3).
     pub fn migrate_within(
         &self,
         clock: &dyn crate::Clock,

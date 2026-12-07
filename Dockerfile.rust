@@ -132,8 +132,10 @@ RUN --mount=type=bind,from=fetched,target=/fetched \
 # Every test binary: each crate's unit tests and every integration test, in
 # one invocation with the whole workspace's features, as `test` always built
 # them. Kept, with a manifest saying whose each is, in /tests -- with the
-# workspace's binaries a test starts, and only those, linked back where it
-# finds them (the runtime's waiting tests, by CARGO_BIN_EXE_<name>) -- the only part of the target
+# workspace's binaries a test starts, and only those, from the build of every
+# binary the check stage made (fresh here, so compiled again by nothing), kept
+# beside the test binaries where a test finds them (the runtime's waiting
+# tests, by name) -- the only part of the target
 # directory this image holds; tools/run-tests.sh runs them as `cargo test`
 # would. test-store, test-broker and test-directory run this image
 # beside their services (docker-compose.yaml's `tests`), where each used to
@@ -151,6 +153,8 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=secret,id=gha-cache-v2,required=false \
     with-sccache fresh-sources cargo test --workspace --locked --no-run --lib --test '*' \
       --message-format=json-render-diagnostics >/tmp/compiled.json \
+ && with-sccache fresh-sources cargo build --workspace --locked --bins \
+      --message-format=json-render-diagnostics >>/tmp/compiled.json \
  && run-tests collect </tmp/compiled.json \
  && rm /tmp/compiled.json \
  && with-sccache cargo nextest list --workspace --locked --lib --test '*' --list-type binaries-only \

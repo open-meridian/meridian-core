@@ -27,3 +27,23 @@ mod scratch;
 mod serving;
 mod waiting;
 mod wiring;
+
+/// The workspace's binary `name`, where cargo builds it: beside the
+/// directory this test's own executable is in (target/<profile>/deps/..),
+/// as the tests image keeps them too. Each binary is a crate of its own, so
+/// cargo gives this package's tests no path to it; the workspace's build
+/// makes them all.
+fn binary(name: &str) -> String {
+    let test = std::env::current_exe().expect("this test's own path");
+    let built = test
+        .parent()
+        .and_then(|deps| deps.parent())
+        .map(|profile| profile.join(name))
+        .expect("a test runs from target/<profile>/deps");
+    assert!(
+        built.is_file(),
+        "{} is not built: build the workspace's binaries first (cargo build --workspace --bins)",
+        built.display()
+    );
+    built.to_string_lossy().into_owned()
+}

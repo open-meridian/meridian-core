@@ -14,13 +14,13 @@
 use std::sync::Arc;
 
 use meridian_instrument::{InstrumentService, PostgresStore};
-use meridian_runtime::{
+use meridian_member::{
     bus_from_env, clock, on_runtime, report_inward_forever, required, shutdown, var,
     wait_for_store, Ready, Wait,
 };
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -50,7 +50,7 @@ const READER_SERVES: &[&str] = &[
 /// An instrument reader's following: its hot layer emptied by each change.
 struct RecordsFollow(Arc<meridian_instrument::hot::HotStore>);
 
-impl meridian_runtime::member::Apply for RecordsFollow {
+impl meridian_member::member::Apply for RecordsFollow {
     fn apply(&self, _: &str, _: &[meridian_changes::Change]) {
         self.0.follow();
     }
@@ -64,7 +64,7 @@ fn run() -> Result<(), String> {
     // Every path this member needs, probed from inside its pod: what
     // `meridian status` and `doctor` read (step 3b).
     if std::env::args().nth(1).as_deref() == Some("probe") {
-        return meridian_runtime::probe::run(&meridian_runtime::probe::Paths {
+        return meridian_member::probe::run(&meridian_member::probe::Paths {
             component: "instrument",
             domain: Some("reference"),
             database: Some("MERIDIAN_DATABASE_URL"),
@@ -78,7 +78,7 @@ fn run() -> Result<(), String> {
     // One scrub at once, from inside the pod (step 3b): what it found, as JSON.
     let scrub_url = var("MERIDIAN_DATABASE_URL").unwrap_or_default();
     if std::env::args().nth(1).as_deref() == Some("scrub") {
-        let said = meridian_runtime::scrub::run_once(
+        let said = meridian_member::scrub::run_once(
             "instrument",
             || {
                 let store =
@@ -95,7 +95,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("migrate") {
-        meridian_runtime::migrate_once_it_answers(
+        meridian_member::migrate_once_it_answers(
             "the instrument store's database",
             &url,
             |url| PostgresStore::connect(url, 1).map_err(|failed| failed.to_string()),
@@ -118,7 +118,7 @@ fn run() -> Result<(), String> {
     // Waited for rather than refused: in an upgrade this starts beside the Job
     // that migrates for it.
     // Its own database login and its sessions' bounds (section 10a).
-    meridian_runtime::serve_database_as("instrument");
+    meridian_member::serve_database_as("instrument");
     let postgres = Arc::new(wait_for_store(
         "the instrument store's database",
         &url,
@@ -133,7 +133,7 @@ fn run() -> Result<(), String> {
     // epoch, adopted before it serves (step 3a; ruling 1060).
     meridian_changes::set_origin(&var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default());
     meridian_changes::set_clock(clock());
-    let member = meridian_runtime::member::Member::from_env("instrument", Some("reference"))?;
+    let member = meridian_member::member::Member::from_env("instrument", Some("reference"))?;
     // A reader's record-read replica, made before the runtime and held here,
     // as the primary is, so its blocking client closes its connections after
     // the runtime has stopped, never on its worker (contract v30, stage D;
@@ -141,7 +141,7 @@ fn run() -> Result<(), String> {
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
     let replica: Option<Arc<PostgresStore>> = if member.is_reader() {
-        meridian_runtime::read_replica(
+        meridian_member::read_replica(
             "the instrument store's read replica",
             "MERIDIAN_INSTRUMENT_READ_DATABASE_URL",
             |url| PostgresStore::connect(url, 4).map_err(|failed| failed.to_string()),
@@ -183,10 +183,10 @@ fn run() -> Result<(), String> {
     }
 
     // The store is borrowed, never moved in, so it outlives the runtime
-    // (meridian_runtime::on_runtime).
+    // (meridian_member::on_runtime).
     on_runtime(async {
         // Its working budget (stage M), less the hot layer's bound.
-        meridian_runtime::install_budget("instrument", bound as u64)?;
+        meridian_member::install_budget("instrument", bound as u64)?;
         let bus = bus_from_env(&instance_id).await?;
         // A reader member (contract v30, stage B): records by ID, what each
         // became and their history, never writing or asking the platform.
@@ -196,7 +196,7 @@ fn run() -> Result<(), String> {
             // connections close after the runtime has stopped.
             let replica = replica.clone().map(|replica| {
                 let at: Arc<dyn meridian_bus::read_after::Position> =
-                    Arc::new(meridian_runtime::member::LogHeads::of(replica.clone()));
+                    Arc::new(meridian_member::member::LogHeads::of(replica.clone()));
                 (replica as Arc<dyn meridian_instrument::Store>, at)
             });
             let reading = Arc::new(meridian_instrument::reader::ReaderStore::new(
@@ -207,17 +207,17 @@ fn run() -> Result<(), String> {
             InstrumentService::new(bus.clone(), reading, clock()).serve_reads();
             member.read(
                 &bus,
-                meridian_runtime::member::Followed::from_heads([]),
+                meridian_member::member::Followed::from_heads([]),
                 Arc::new(RecordsFollow(hot.clone())),
                 // Its primary, listing every partition its log keeps: what
                 // the reader reconciles with as its writer answers it, as
                 // the lake's and the book's readers do.
-                Arc::new(meridian_runtime::member::LogHeads::listing(
+                Arc::new(meridian_member::member::LogHeads::listing(
                     postgres.clone(),
                     &meridian_instrument::postgres::CHANGES.partitions(),
                 )),
             )?;
-            meridian_runtime::background(async move {
+            meridian_member::background(async move {
                 report_inward_forever(bus, "instrument", 0).await
             });
             tracing::info!(
@@ -270,8 +270,8 @@ fn run() -> Result<(), String> {
         });
         // The scrub, under the lease (step 3b, integrity at rest).
         let scrubbing = scrub_url.clone();
-        meridian_runtime::scrub::forever("instrument", move || {
-            meridian_runtime::scrub::run_once(
+        meridian_member::scrub::forever("instrument", move || {
+            meridian_member::scrub::run_once(
                 "instrument",
                 || {
                     let store = PostgresStore::connect(&scrubbing, 1)
@@ -305,7 +305,7 @@ fn run() -> Result<(), String> {
         // W5.20. Said on the bus for the conductor to carry outward. This
         // process holds no key, and giving it one so it could report
         // directly would put the deployment's identity back in a store.
-        meridian_runtime::background(async move {
+        meridian_member::background(async move {
             report_inward_forever(reporting_bus, "instrument", 0).await
         });
 
@@ -333,7 +333,7 @@ fn run() -> Result<(), String> {
 /// does nothing.
 fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
     match var("MERIDIAN_SERVING_DATABASE_URL") {
-        Some(serving) => meridian_runtime::grant_serving(migrating_url, &serving),
+        Some(serving) => meridian_member::grant_serving(migrating_url, &serving),
         None => Ok(()),
     }
 }

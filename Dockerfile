@@ -77,7 +77,7 @@ COPY crates/ crates/
 # only parts of deploy/ the binaries read.
 COPY deploy/contract/ deploy/contract/
 COPY deploy/claims-ledger.json deploy/
-# The release every binary reports, compiled in (meridian_runtime::VERSION):
+# The release every binary reports, compiled in (meridian_member::VERSION):
 # the publish workflow's chart version and commit. Empty, as any other build
 # leaves it, a binary says its crate version marked `-dev`. Declared here, by
 # the step that reads it, so a new version rebuilds nothing before it.
@@ -91,7 +91,11 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=secret,id=gha-results-url,required=false \
     --mount=type=secret,id=gha-cache-url,required=false \
     --mount=type=secret,id=gha-cache-v2,required=false \
-    with-sccache fresh-sources cargo build --release --locked -p meridian-runtime \
+    with-sccache fresh-sources cargo build --release --locked \
+      -p meridian-street-bin -p meridian-bor-bin -p meridian-lake-bin -p meridian-instrument-bin \
+      -p meridian-conductor-bin -p meridian-sidecar-bin -p meridian-dashboard-bin \
+      -p meridian-first-run-bin -p meridian-broker-config-bin -p meridian-launcher-bin \
+      -p meridian-analytics-bin \
  && cp target/release/meridian-street target/release/meridian-bor target/release/meridian-lake \
        target/release/meridian-instrument \
        target/release/meridian-conductor target/release/meridian-sidecar \

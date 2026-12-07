@@ -1,5 +1,12 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31a.
 # version	place	reason
+v31b	crates/bor-bin/Cargo.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	crates/broker-config-bin/Cargo.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	crates/conductor-bin/Cargo.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	crates/dashboard-bin/Cargo.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	crates/launcher-bin/Cargo.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	crates/runtime/src/lib.rs	each module moves to its component's crate, and the binary crates' edges to this one go with it.
+v31b	crates/sidecar-bin/Cargo.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
 v31b	deploy/chart/templates/_helpers.tpl	the runtime image runs as root until K2 gives it a numeric user, so its pods are not yet held to runAsNonRoot here, and those holding a volume take none of this
 v31b	deploy/chart/templates/_plugin.tpl	a plugin pod with storage keeps its securityContext as it was until K2's upgrade proof
 v31b	e2e/cluster/run.py	off until K2 gives the runtime image and each pod holding a volume a numeric user of its own, so restricted admits them; K2 turns it on and removes this marker
@@ -28,8 +35,27 @@ v31b	tools/chart_restricted.py	the runtime image runs as root until K2 gives it 
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
-v31b	tools/crate-layers.toml	one crate holds all eleven binaries and links every component, until each binary has its own crate.
+v31b	tools/check_layers.py	a binary crate may reach the runtime crate, whose component modules it still calls, by an exception whose reason starts with this; deleted when those modules have moved.
+v31b	tools/crate-boundary-allowlist.txt	the replicas check reads the instrument store's change tables, until it moves to its component's crate.
+v31b	tools/crate-boundary-allowlist.txt	the upgrade preflight lists the book's migrations and resilience reads its control records, until each moves to its component's crate. Its wiring test reads the book's topic names.
+v31b	tools/crate-boundary-allowlist.txt	the upgrade preflight lists the configuration store's migrations and reads its access records, the replicas check its change tables and the launcher its registries' listings, until each moves to its component's crate.
+v31b	tools/crate-boundary-allowlist.txt	the upgrade preflight lists the lake's migrations, the replicas check logs its findings, resilience reads its datasets, and the shards and a plugin's serving its topics, until each moves to its component's crate.
+v31b	tools/crate-boundary-allowlist.txt	the upgrade preflight lists the street store's migrations and the replicas check reads its change tables, until each moves to its component's crate.
+v31b	tools/crate-layers.toml	a plugin's serving and the shards' count, the sidecar serving's and the shards' modules"
+v31b	tools/crate-layers.toml	the book's raise of its shards, the shards' module"
+v31b	tools/crate-layers.toml	the broker's configuration and the launched plugins' users, the broker and launched modules"
 v31b	tools/crate-layers.toml	the dashboard is one crate until it is cut into its base, sign-in, admin, pages and MCP crates.
+v31b	tools/crate-layers.toml	the launcher's workloads and the launched plugins' labels, the launcher and launched modules"
+v31b	tools/crate-layers.toml	the resilience values the dashboard shows, the resilience module"
+v31b	tools/crate-layers.toml	the runtime crate holds the component modules the binaries still call, until each moves to its component's crate.
+v31b	tools/crate-layers.toml	the upgrade preflight, the replicas check, resilience, the durable write and the platform's glue"
+v31b	tools/crate-split.toml	each module moves to its component's crate, and the binary crates' edges to this one go with it.
+v31b	tools/crate-split.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	tools/crate-split.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	tools/crate-split.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	tools/crate-split.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	tools/crate-split.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+v31b	tools/crate-split.toml	the component modules this binary calls are the runtime crate's until each moves to its component's crate.
 v31b	tools/crate-split.toml	the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
 v31b	tools/crate_split.py	this script and its map are deleted by the change that ends the crate split.
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
@@ -109,7 +135,7 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's write path and this guard with it.
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
-v32	crates/runtime/src/member.rs	a heuristic for a writer-group count no record holds
+v32	crates/member/src/member.rs	a heuristic for a writer-group count no record holds
 v32	crates/runtime/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
 v32	crates/runtime/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3

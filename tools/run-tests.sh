@@ -11,11 +11,12 @@
 #
 #   run-tests.sh collect < cargo's JSON messages
 #       In the compile stage: copy each executable cargo reported -- the test
-#       binaries, and those of the workspace's own binaries a test starts by
-#       the path cargo compiled into it (CARGO_BIN_EXE_<name>) -- to
-#       $MERIDIAN_TESTS_DIR/<package>/<target> and list it in manifest.tsv.
-#       A binary no test names is left out: the runtime's eleven, every one
-#       copied, were 1.1 GB of the image, and its tests start three (ruling
+#       binaries, and those of the workspace's own binaries a test names, by
+#       the path cargo compiles into a package's own tests
+#       (CARGO_BIN_EXE_<name>) or by the name it finds beside its own
+#       executable -- to $MERIDIAN_TESTS_DIR/<package>/<target> and list it in
+#       manifest.tsv. A binary no test names is left out: the eleven, every
+#       one copied, were 1.1 GB of the image, and the tests start six (ruling
 #       354).
 #
 #   run-tests.sh link
@@ -49,12 +50,13 @@ if [ "${1:-}" = collect ]; then
   sed -n 's/.*"manifest_path":"\([^"]*\)".*"target":{"kind":\["\([a-z-]*\)".*"name":"\([^"]*\)".*"executable":"\([^"]*\)".*/\1\t\2\t\3\t\4/p' \
     | while IFS=$'\t' read -r manifest kind name exe; do
         pkg=$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$manifest" | head -1)
-        # Cargo gives a package's binaries' paths to that package's own
-        # integration tests and to nothing else, so a binary is kept when its
-        # package's sources name it, and one they do not is one no test here
-        # can start.
+        # A binary is kept when a workspace test names it: by CARGO_BIN_EXE_,
+        # the path cargo gives a package's own integration tests, or by its
+        # name in quotes, where a test finds it beside its own executable
+        # (each binary is a crate of its own). One no test names is one no
+        # test here can start. Run in the workspace's root.
         if [ "$kind" = bin ] \
-          && ! grep -rqF "CARGO_BIN_EXE_$name\"" "$(dirname "$manifest")"; then
+          && ! grep -rqF -e "CARGO_BIN_EXE_$name\"" -e "\"$name\"" crates/*/tests; then
           continue
         fi
         # Where cargo built it, under this directory's target/, so the

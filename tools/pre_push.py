@@ -240,11 +240,11 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         (root / "Cargo.toml").write_text(
-            '[workspace]\nmembers = ["crates/bus", "crates/sidecar", "crates/runtime", "crates/lone"]\n')
+            '[workspace]\nmembers = ["crates/bus", "crates/sidecar", "crates/sidecar-bin", "crates/lone"]\n')
         crates = {
             "bus": ("meridian-bus", ""),
             "sidecar": ("meridian-sidecar", 'meridian-bus = { path = "../bus" }\n'),
-            "runtime": ("meridian-runtime", "meridian-sidecar.workspace = true\n"),
+            "sidecar-bin": ("meridian-sidecar-bin", "meridian-sidecar.workspace = true\n"),
             "lone": ("meridian-lone", "[dev-dependencies]\nmeridian-bus = { path = \"../bus\" }\n"),
         }
         for d, (name, dep) in crates.items():
@@ -262,15 +262,15 @@ def self_test() -> int:
         order = ["checks", "rust", "codegen", "chart", "contract"]
         cases = [
             (["README.md"], ["checks"], []),
-            (["crates/sidecar/src/lib.rs"], ["checks", "rust"], ["meridian-runtime", "meridian-sidecar"]),
+            (["crates/sidecar/src/lib.rs"], ["checks", "rust"], ["meridian-sidecar", "meridian-sidecar-bin"]),
             (["crates/bus/src/lib.rs"], ["checks", "rust"],
-             ["meridian-bus", "meridian-lone", "meridian-runtime", "meridian-sidecar"]),
-            (["deploy/topics.tsv"], ["checks", "rust"], ["meridian-runtime", "meridian-sidecar"]),
+             ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]),
+            (["deploy/topics.tsv"], ["checks", "rust"], ["meridian-sidecar", "meridian-sidecar-bin"]),
             (["deploy/chart/values.yaml"], ["checks", "chart"], []),
             (["proto/a.proto"], ["checks", "codegen", "contract"], []),
             (["Cargo.lock"], ["checks", "rust"],
-             ["meridian-bus", "meridian-lone", "meridian-runtime", "meridian-sidecar"]),
-            (None, order, ["meridian-bus", "meridian-lone", "meridian-runtime", "meridian-sidecar"]),
+             ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]),
+            (None, order, ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]),
         ]
         for paths, want_stages, want_crates in cases:
             stages, tested, _ = plan(root, rules, ["checks"], order, paths)

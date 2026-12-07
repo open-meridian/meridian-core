@@ -1,0 +1,24 @@
+[package]
+name = "meridian-instrument-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The instrument store's process: the meridian-instrument binary"
+autobins = false
+
+[[bin]]
+name = "meridian-instrument"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-instrument = { path = "../instrument" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+postgres.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -4,285 +4,1095 @@
 # the rewrites listed here; nothing else.
 #
 # INTERIM(v31b): the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
-base = "6a2f4f53c4578d2fcee0b2dc6fae7311299bd297"
+base = "9a216e312f68b2f919e8ede6a2f9d85b3ba067ee"
 
-# ── meridian-grants: what the contract grants a plugin, and the checks its
-#    registration runs; config and the dashboard read these, not the sidecar.
+# ── meridian-member: what every component's process shares -- its bus, its
+#    key, its environment, its writer's lease, its database's probe,
+#    provisioning, reach and scrub -- out of the runtime crate.
 
 [[new]]
-path = "crates/grants/Cargo.toml"
+path = "crates/member/Cargo.toml"
 text = '''
 [package]
-name = "meridian-grants"
+name = "meridian-member"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "What the contract grants a Meridian plugin, and the checks its registration runs"
+description = "What every Meridian component's process shares: its bus, its key, its environment, its writer's lease and its database"
 
 [lib]
 doctest = false
 
+[features]
+# The servers a test stands in for a database with (reach.rs), for the tests
+# of a crate that attempts a database through this one.
+fakes = ["dep:libc"]
+
 [dependencies]
+meridian-clock.workspace = true
+meridian-budget.workspace = true
 meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-first-run = { path = "../first-run" }
 meridian-pb.workspace = true
-serde.workspace = true
-tonic.workspace = true
+meridian-domain.workspace = true
+postgres.workspace = true
+# An attempt at a database that can be stopped at its bound (reach.rs).
+tokio-postgres.workspace = true
+serde_json.workspace = true
+# A writer's lease, a Kubernetes Lease in its own namespace, over the
+# in-cluster API with the pod's service account, as first run reaches it.
+reqwest.workspace = true
+libc = { workspace = true, optional = true }
+prost.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+libc.workspace = true
+# The lease's election over a simulated network, in virtual time, with
+# links cut and held on a seeded schedule (ruling 1105).
+turmoil = "0.6"
+# turmoil's network seeded per run, so a seed is the same run every time.
+rand = { version = "0.8", features = ["small_rng"] }
+tracing-subscriber.workspace = true
+# The member's loops on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
+'''
+
+[[move]]
+from = "crates/runtime/src/member.rs"
+to = "crates/member/src/member.rs"
+
+[[move]]
+from = "crates/runtime/src/member/tests.rs"
+to = "crates/member/src/member/tests.rs"
+
+[[move]]
+from = "crates/runtime/src/lease.rs"
+to = "crates/member/src/lease.rs"
+
+[[move]]
+from = "crates/runtime/src/lease/sim.rs"
+to = "crates/member/src/lease/sim.rs"
+
+[[move]]
+from = "crates/runtime/src/lease/tests.rs"
+to = "crates/member/src/lease/tests.rs"
+
+[[move]]
+from = "crates/runtime/src/probe.rs"
+to = "crates/member/src/probe.rs"
+
+[[move]]
+from = "crates/runtime/src/provision.rs"
+to = "crates/member/src/provision.rs"
+
+[[move]]
+from = "crates/runtime/src/reach.rs"
+to = "crates/member/src/reach.rs"
+
+[[move]]
+from = "crates/runtime/src/scrub.rs"
+to = "crates/member/src/scrub.rs"
+
+# What the runtime keeps of its root: the component modules the binaries
+# still call, the platform's glue, and the member library re-exported, so the
+# modules' paths are what they were.
+[[move]]
+from = "crates/runtime/src/lib.rs"
+to = "crates/member/src/lib.rs"
+leave = '''
+//! The component modules the binaries still share, and a component's glue to
+//! the platform: its client, its reports and its configuration's upstream.
+//!
+//! INTERIM(v31b): each module moves to its component's crate, and the binary crates' edges to this one go with it.
+//! What every process shares is meridian-member's, re-exported here so the
+//! modules' paths are what they were.
+
+pub mod broker;
+pub mod durable;
+pub mod launched;
+pub mod launcher;
+pub mod preflight;
+pub mod replicas;
+pub mod resilience;
+pub mod shards;
+pub mod sidecar_serving;
+
+pub use meridian_member::*;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use meridian_bus::Bus;
+use meridian_conductor::platform::ComponentReport;
+use meridian_conductor::{DeploymentKey, Platform};
+
+#[cfg(test)]
+mod parity;
+
+'''
+
+[[take]]
+from = "crates/member/src/lib.rs"
+to = "crates/runtime/src/lib.rs"
+start = "/// The platform client, for a component that talks to the platform."
+stop_before = "/// Where a component says what it is running, inside the deployment. W5.20."
+
+[[take]]
+from = "crates/member/src/lib.rs"
+to = "crates/runtime/src/lib.rs"
+start = "/// What every other component has said about itself, newest per component."
+stop_before = "/// The conductor's read of every member's health (W6.40; contract v30)."
+
+[[take]]
+from = "crates/member/src/lib.rs"
+to = "crates/runtime/src/lib.rs"
+start = "/// Tell the platform what this component is running, now and every interval."
+stop_before = "/// The deployment's clock, as this process reads it (decisions/024)."
+
+[[take]]
+from = "crates/member/src/lib.rs"
+to = "crates/runtime/src/lib.rs"
+start = "/// The key at this path, generating and writing one if there is none."
+stop_before = "/// Stop on either signal, because compose sends one and a terminal sends the"
+
+[[take]]
+from = "crates/member/src/lib.rs"
+to = "crates/runtime/src/lib.rs"
+start = "/// The platform, as the configuration store needs it (W5.22, W5.23), over the"
+stop_before = "/// The platform's public keys the chart carries (W8.10; the spec's"
+
+# The error-and-causes helper goes down to where a database attempt is made.
+[[take]]
+from = "crates/runtime/src/preflight.rs"
+to = "crates/member/src/reach.rs"
+start = "/// An error and its causes. The Postgres client's own words name only the"
+stop_before = "/// `attempt` until it succeeds or `deadline` passes, looking again every"
+
+[[rewrite]]
+path = "crates/member/src/lib.rs"
+old = '''
+pub mod broker;
+pub mod durable;
+pub mod launched;
+pub mod launcher;
+pub mod lease;
+pub mod member;
+pub mod preflight;
+pub mod probe;
+pub mod provision;
+mod reach;
+pub mod replicas;
+pub mod resilience;
+pub mod scrub;
+pub mod shards;
+pub mod sidecar_serving;
+'''
+new = '''
+pub mod lease;
+pub mod member;
+pub mod probe;
+pub mod provision;
+pub mod reach;
+pub mod scrub;
+'''
+
+[[rewrite]]
+path = "crates/member/src/lib.rs"
+old = '''
+use meridian_conductor::platform::ComponentReport;
+use meridian_conductor::{DeploymentKey, Platform};
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/member/src/lib.rs"
+old = '''
+#[cfg(test)]
+mod parity;
+
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/member/src/lib.rs"
+old = "//! Each binary is in `src/bin`,"
+new = "//! Each binary has a crate of its own,"
+
+[[rewrite]]
+path = "crates/member/src/lib.rs"
+old = "preflight::with_causes"
+new = "reach::with_causes"
+
+# A test's wait for the stop it was told, written out where the shards' helper is out of reach.
+[[rewrite]]
+path = "crates/member/src/lib.rs"
+old = "crate::shards::told(&mut stop),"
+new = "stop.wait_for(|stop| *stop),"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = '''
+use meridian_changes::tls::DatabaseTls;
+
+use crate::preflight::with_causes;
+'''
+new = '''
+use meridian_changes::tls::DatabaseTls;
+'''
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "pub(crate) enum Unusable"
+new = "pub enum Unusable"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "pub(crate) struct Attempt"
+new = "pub struct Attempt"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "    pub(crate) fn at(url: &str)"
+new = "    pub fn at(url: &str)"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "    pub(crate) fn blocking("
+new = "    pub fn blocking("
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "    pub(crate) fn silent()"
+new = "    pub fn silent()"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "    pub(crate) fn starts_and_says_no_more()"
+new = "    pub fn starts_and_says_no_more()"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = "    pub(crate) fn drops_connections()"
+new = "    pub fn drops_connections()"
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = '''
+#[cfg(test)]
+pub(crate) mod fakes {
+'''
+new = '''
+#[cfg(any(test, feature = "fakes"))]
+pub mod fakes {
+'''
+
+[[rewrite]]
+path = "crates/member/src/reach.rs"
+old = '''
+}
+/// An error and its causes.'''
+new = '''
+}
+
+/// An error and its causes.'''
+
+[[rewrite]]
+path = "crates/runtime/src/preflight.rs"
+old = '''
+use std::time::{Duration, Instant};
+
+use prost::Message;
+'''
+new = '''
+use std::time::{Duration, Instant};
+
+use meridian_member::reach::with_causes;
+use prost::Message;
+'''
+
+[[rewrite]]
+path = "crates/runtime/src/replicas.rs"
+old = "crate::preflight::with_causes"
+new = "crate::reach::with_causes"
+
+[[rewrite]]
+path = "crates/runtime/src/parity.rs"
+old = '''
+include_str!("bin/bor.rs")'''
+new = '''
+include_str!("../../bor-bin/src/main.rs")'''
+
+[[rewrite]]
+path = "crates/runtime/src/parity.rs"
+old = '''
+include_str!("bin/lake.rs")'''
+new = '''
+include_str!("../../lake-bin/src/main.rs")'''
+
+[[rewrite]]
+path = "crates/runtime/src/parity.rs"
+old = '''
+include_str!("bin/dashboard.rs")'''
+new = '''
+include_str!("../../dashboard-bin/src/main.rs")'''
+
+[[rewrite]]
+path = "crates/runtime/src/parity.rs"
+old = "`bin/lake.rs`"
+new = "`lake-bin/src/main.rs`"
+
+[[rewrite]]
+path = "crates/runtime/src/launcher/race_tests.rs"
+old = "`bin/launcher.rs`"
+new = "`launcher-bin/src/main.rs`"
+
+[[rewrite]]
+path = "crates/runtime/src/launcher/turns.rs"
+old = "`bin/launcher.rs`"
+new = "`launcher-bin/src/main.rs`"
+
+# ── The binary crates: one per binary, the binary's name unchanged. Each
+#    calls meridian-member for what every process shares; one that still calls
+#    a component module of the runtime crate has an edge to it, marked.
+
+[[new]]
+path = "crates/street-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-street-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The street store's process: the meridian-street binary"
+autobins = false
+
+[[bin]]
+name = "meridian-street"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-street = { path = "../street" }
+meridian-changes = { path = "../changes" }
+postgres.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/street.rs"
+to = "crates/street-bin/src/main.rs"
+
+[[new]]
+path = "crates/bor-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-bor-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The book of record's process: the meridian-bor binary"
+autobins = false
+
+[[bin]]
+name = "meridian-bor"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-bor = { path = "../bor" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-clock.workspace = true
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/bor.rs"
+to = "crates/bor-bin/src/main.rs"
+
+[[new]]
+path = "crates/lake-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-lake-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The lake's process: the meridian-lake binary"
+autobins = false
+
+[[bin]]
+name = "meridian-lake"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-lake = { path = "../lake" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+postgres.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/lake.rs"
+to = "crates/lake-bin/src/main.rs"
+
+[[new]]
+path = "crates/instrument-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-instrument-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The instrument store's process: the meridian-instrument binary"
+autobins = false
+
+[[bin]]
+name = "meridian-instrument"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-instrument = { path = "../instrument" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+postgres.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/instrument.rs"
+to = "crates/instrument-bin/src/main.rs"
+
+[[new]]
+path = "crates/sidecar-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-sidecar-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A plugin's sidecar, as its own process: the meridian-sidecar binary"
+autobins = false
+
+[[bin]]
+name = "meridian-sidecar"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-sidecar = { path = "../sidecar" }
+meridian-budget.workspace = true
+meridian-changes = { path = "../changes" }
 meridian-domain.workspace = true
+meridian-pb.workspace = true
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+serde_json.workspace = true
+tokio-rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/sidecar.rs"
+to = "crates/sidecar-bin/src/main.rs"
+
+[[new]]
+path = "crates/conductor-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-conductor-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The deployment's end of the link to the platform, as its own process: the meridian-conductor binary"
+autobins = false
+
+[[bin]]
+name = "meridian-conductor"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-conductor = { path = "../conductor" }
+meridian-config = { path = "../config" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+postgres.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/conductor.rs"
+to = "crates/conductor-bin/src/main.rs"
+
+[[new]]
+path = "crates/dashboard-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's process: the meridian-dashboard binary"
+autobins = false
+
+[[bin]]
+name = "meridian-dashboard"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-dashboard = { path = "../dashboard" }
+meridian-first-run = { path = "../first-run" }
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/dashboard.rs"
+to = "crates/dashboard-bin/src/main.rs"
+
+[[new]]
+path = "crates/broker-config-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-broker-config-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The broker's configuration, written and kept, beside the broker: the meridian-broker-config binary"
+autobins = false
+
+[[bin]]
+name = "meridian-broker-config"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-grants = { path = "../grants" }
+meridian-first-run = { path = "../first-run" }
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+# To have the broker, this process's own child, reload.
+libc.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/broker_config.rs"
+to = "crates/broker-config-bin/src/main.rs"
+
+[[new]]
+path = "crates/first-run-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-first-run-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The first run's process: the meridian-first-run binary"
+autobins = false
+
+[[bin]]
+name = "meridian-first-run"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-first-run = { path = "../first-run" }
+meridian-changes = { path = "../changes" }
+meridian-dashboard = { path = "../dashboard" }
+meridian-domain.workspace = true
+postgres.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+
+[[move]]
+from = "crates/runtime/src/bin/first_run.rs"
+to = "crates/first-run-bin/src/main.rs"
+
+[[new]]
+path = "crates/launcher-bin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-launcher-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The plugin launcher's process: the meridian-launcher binary"
+autobins = false
+
+[[bin]]
+name = "meridian-launcher"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
 prost.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 '''
+
+[[move]]
+from = "crates/runtime/src/bin/launcher.rs"
+to = "crates/launcher-bin/src/main.rs"
 
 [[new]]
-path = "crates/grants/src/lib.rs"
+path = "crates/analytics-bin/Cargo.toml"
 text = '''
-//! What the contract grants a plugin, and the checks a plugin's registration
-//! runs on it: the contract's tables compiled in, the contract versions a
-//! plugin is admitted under, what a registration must hold of its uploaded
-//! version, and the kinds of raw record a declaration may name.
-//!
-//! The sidecar enforces these, and re-exports them where its callers find
-//! them; the configuration store and the dashboard check an upload and a
-//! listing against the same, with no sidecar linked.
+[package]
+name = "meridian-analytics-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The analytics component's process: the meridian-analytics binary"
+autobins = false
 
-// Generated by meridian-schema's codegen/broker_tables.py from the contract
-// bundle at the workspace's pin (make codegen); its layout is the generator's.
-#[rustfmt::skip]
-pub mod broker_tables;
-pub mod contract;
-pub mod edge;
-pub mod grants;
-pub mod held;
+[[bin]]
+name = "meridian-analytics"
+path = "src/main.rs"
+doc = false
+test = false
 
-pub use grants::{Contract, Grants};
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-analytics = { path = "../analytics" }
+meridian-analytics-engine = { path = "../analytics-engine" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 '''
 
 [[move]]
-from = "crates/sidecar/src/grants.rs"
-to = "crates/grants/src/grants.rs"
-
-[[move]]
-from = "crates/sidecar/src/broker_tables.rs"
-to = "crates/grants/src/broker_tables.rs"
-
-[[move]]
-from = "crates/sidecar/src/held.rs"
-to = "crates/grants/src/held.rs"
-
-# The path stays: meridian-design reads it at its core pin.
-[[move]]
-from = "crates/sidecar/src/contract.rs"
-to = "crates/grants/src/contract.rs"
-leave = '''
-//! Which contract versions this sidecar admits a plugin under: the grants
-//! crate's, re-exported here.
-
-pub use meridian_grants::contract::{admit, admit_within, CONTRACT_CURRENT, CONTRACT_FLOOR};
-'''
-
-[[new]]
-path = "crates/grants/src/edge.rs"
-text = '''
-//! The kinds of raw record a version's declaration names (contract v16,
-//! W4.1), checked by the sidecar at registration and by the configuration
-//! store at an upload, and the refusal's words.
-
-// The sidecar's tonic surface returns `Result<_, Status>` everywhere; boxing
-// the error here alone would buy nothing.
-#![allow(clippy::result_large_err)]
-
-use meridian_pb::bounds::{
-    Length, RAW_RECORD_KIND_LABEL_LENGTH, RAW_RECORD_KIND_NAME_LENGTH,
-    RAW_RECORD_KIND_WINDOW_DAYS_RANGE, STORAGE_DECLARATION_RECORD_KINDS_COUNT,
-};
-use meridian_pb::v1::{RawRecordKind, SettingDeclaration, SettingType};
-use tonic::Status;
-
-'''
-
-[[take]]
-from = "crates/sidecar/src/edge.rs"
-to = "crates/grants/src/edge.rs"
-start = "fn refuse(words: String) -> Status {"
-stop_before = "/// A value as reported: its shape and length, never its meaning (W4.4)."
-
-[[take]]
-from = "crates/sidecar/src/edge.rs"
-to = "crates/grants/src/edge.rs"
-start = "/// What may be done with a kind's records past its window (W6.11, contract"
-stop_before = "/// Why the model tokens a heartbeat counts cannot stand, as the field's path"
+from = "crates/runtime/src/bin/analytics.rs"
+to = "crates/analytics-bin/src/main.rs"
 
 [[rewrite]]
-path = "crates/grants/src/edge.rs"
-old = "fn refuse(words: String) -> Status {"
-new = "pub fn refuse(words: String) -> Status {"
+path = "crates/street-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
 
 [[rewrite]]
-path = "crates/grants/src/edge.rs"
-old = "fn length(field: &str, text: &str, bound: Length) -> Result<(), Status> {"
-new = "pub fn length(field: &str, text: &str, bound: Length) -> Result<(), Status> {"
+path = "crates/lake-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
 
 [[rewrite]]
-path = "crates/sidecar/src/edge.rs"
+path = "crates/instrument-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/first-run-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/analytics-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/bor-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/conductor-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/sidecar-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+[[rewrite]]
+path = "crates/launcher-bin/src/main.rs"
+old = "meridian_runtime"
+new = "meridian_member"
+
+# rustfmt's layout of a line the shorter crate name lets fit.
+[[rewrite]]
+path = "crates/first-run-bin/src/main.rs"
 old = '''
-use meridian_pb::bounds::{
-    Length, ALGORITHM_DECLARATION_DESCRIPTION_LENGTH, AS_REPORTED_CODE_LENGTH,
-    AS_REPORTED_SCHEME_LENGTH, AS_REPORTED_TEXT_LENGTH, BACKFILL_CONTRACT_VERSION_LENGTH,
-    BACKFILL_FIELD_LENGTH, HEARTBEAT_REQUEST_NOT_CARRIED_SEEN_COUNT, NOT_CARRIED_NAME_LENGTH,
-    NOT_CARRIED_ROLE_LENGTH, NOT_CARRIED_SCHEME_LENGTH, NOT_CARRIED_SEEN_NAME_LENGTH,
-    NOT_CARRIED_SEEN_SCHEME_LENGTH, PLUGIN_DECLARATION_NOT_CARRIED_COUNT,
-    PLUGIN_DECLARATION_SECRET_SETTINGS_COUNT, PROVENANCE_FIELD_LENGTH, PROVENANCE_PERSON_LENGTH,
-    PROVENANCE_RULE_LENGTH, PROVENANCE_SOURCE_LENGTH, RAW_RECORD_KIND_LABEL_LENGTH,
-    RAW_RECORD_KIND_NAME_LENGTH, RAW_RECORD_KIND_WINDOW_DAYS_RANGE, RAW_RECORD_REF_KEY_LENGTH,
-    RECORD_HOLDINGS_STATEMENT_REQUEST_PROVENANCE_COUNT, RECORD_HOLDING_REQUEST_PENDING_COUNT,
-    RECORD_HOLDING_REQUEST_PROVENANCE_COUNT, RESOLVE_IDENTIFIER_REQUEST_PROVENANCE_COUNT,
-    STORAGE_DECLARATION_RECORD_KINDS_COUNT, STORAGE_DECLARATION_RETENTION_DAYS_RANGE,
-    STORED_SPAN_RECORD_KIND_LENGTH,
-};
-use meridian_pb::v1::{
-    AsReported, Backfill, NotCarriedReason, NotCarriedSeen, PluginDeclaration, Provenance,
-    ProvenanceKind, RawRecordKind, RawRecordRef, SettingDeclaration, SettingType, StoredSpan,
+            ApiServer::in_cluster(meridian_member::clock())
+                .map_err(|failed| failed.to_string())?,
+'''
+new = '''
+            ApiServer::in_cluster(meridian_member::clock()).map_err(|failed| failed.to_string())?,
+'''
+
+[[rewrite]]
+path = "crates/bor-bin/src/main.rs"
+old = "meridian_member::shards::"
+new = "meridian_runtime::shards::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/main.rs"
+old = "meridian_member::resilience::"
+new = "meridian_runtime::resilience::"
+
+[[rewrite]]
+path = "crates/conductor-bin/src/main.rs"
+old = "meridian_member::preflight::"
+new = "meridian_runtime::preflight::"
+
+[[rewrite]]
+path = "crates/conductor-bin/src/main.rs"
+old = "meridian_member::replicas::"
+new = "meridian_runtime::replicas::"
+
+[[rewrite]]
+path = "crates/conductor-bin/src/main.rs"
+old = "meridian_member::resilience::"
+new = "meridian_runtime::resilience::"
+
+[[rewrite]]
+path = "crates/conductor-bin/src/main.rs"
+old = "meridian_member::durable::"
+new = "meridian_runtime::durable::"
+
+[[rewrite]]
+path = "crates/conductor-bin/src/main.rs"
+old = '''
+use meridian_member::{
+    bus_from_env, clock, key_at, now_ns, on_runtime, platform_from_env, report_forever, required,
+    shutdown, var, wait_for_store, PlatformRegistries, PlatformUpstream, Ready, RegistryRelease,
+    Wait,
 };
 '''
 new = '''
-use meridian_pb::bounds::{
-    ALGORITHM_DECLARATION_DESCRIPTION_LENGTH, AS_REPORTED_CODE_LENGTH, AS_REPORTED_SCHEME_LENGTH,
-    AS_REPORTED_TEXT_LENGTH, BACKFILL_CONTRACT_VERSION_LENGTH, BACKFILL_FIELD_LENGTH,
-    HEARTBEAT_REQUEST_NOT_CARRIED_SEEN_COUNT, NOT_CARRIED_NAME_LENGTH, NOT_CARRIED_ROLE_LENGTH,
-    NOT_CARRIED_SCHEME_LENGTH, NOT_CARRIED_SEEN_NAME_LENGTH, NOT_CARRIED_SEEN_SCHEME_LENGTH,
-    PLUGIN_DECLARATION_NOT_CARRIED_COUNT, PLUGIN_DECLARATION_SECRET_SETTINGS_COUNT,
-    PROVENANCE_FIELD_LENGTH, PROVENANCE_PERSON_LENGTH, PROVENANCE_RULE_LENGTH,
-    PROVENANCE_SOURCE_LENGTH, RAW_RECORD_REF_KEY_LENGTH,
-    RECORD_HOLDINGS_STATEMENT_REQUEST_PROVENANCE_COUNT, RECORD_HOLDING_REQUEST_PENDING_COUNT,
-    RECORD_HOLDING_REQUEST_PROVENANCE_COUNT, RESOLVE_IDENTIFIER_REQUEST_PROVENANCE_COUNT,
-    STORAGE_DECLARATION_RETENTION_DAYS_RANGE, STORED_SPAN_RECORD_KIND_LENGTH,
+use meridian_member::{
+    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
 };
-use meridian_pb::v1::{
-    AsReported, Backfill, NotCarriedReason, NotCarriedSeen, PluginDeclaration, Provenance,
-    ProvenanceKind, RawRecordRef, SettingDeclaration, StoredSpan,
+use meridian_runtime::{
+    key_at, platform_from_env, report_forever, PlatformRegistries, PlatformUpstream,
+    RegistryRelease,
 };
 '''
 
 [[rewrite]]
-path = "crates/sidecar/src/edge.rs"
+path = "crates/sidecar-bin/src/main.rs"
 old = '''
-use meridian_domain::EDGE_ROLES;
+use meridian_member::sidecar_serving::{serve, serve_as_shards, MakeBus, Serving};
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/sidecar-bin/src/main.rs"
+old = '''
+    bus_from_env, bus_from_env_writing_ahead, names_from, required, stopping, var,
+};
 '''
 new = '''
-use meridian_domain::EDGE_ROLES;
-
-pub use meridian_grants::edge::{kinds_refused, past_window_setting, window_setting, PAST_WINDOW};
-use meridian_grants::edge::{length, refuse};
+    bus_from_env, bus_from_env_writing_ahead, names_from, required, stopping, var,
+};
+use meridian_runtime::sidecar_serving::{serve, serve_as_shards, MakeBus, Serving};
 '''
 
 [[rewrite]]
-path = "crates/sidecar/src/edge.rs"
-old = "    use meridian_pb::v1::{NotCarried, StorageDeclaration};"
-new = "    use meridian_pb::v1::{NotCarried, RawRecordKind, SettingType, StorageDeclaration};"
+path = "crates/sidecar-bin/src/main.rs"
+old = "meridian_member::shards::"
+new = "meridian_runtime::shards::"
 
 [[rewrite]]
-path = "crates/sidecar/src/lib.rs"
+path = "crates/launcher-bin/src/main.rs"
+old = "meridian_member::launched::"
+new = "meridian_runtime::launched::"
+
+[[rewrite]]
+path = "crates/launcher-bin/src/main.rs"
+old = "meridian_member::launcher::"
+new = "meridian_runtime::launcher::"
+
+[[rewrite]]
+path = "crates/launcher-bin/src/main.rs"
 old = '''
-pub mod grants;
-pub mod held;
+use meridian_member::{bus_from_env, required, shutdown, var, Ready};
 '''
+new = ''
+
+[[rewrite]]
+path = "crates/launcher-bin/src/main.rs"
+old = '''
+use meridian_first_run::cluster::ApiServer;
+use meridian_runtime::launched::'''
 new = '''
-pub use meridian_grants::grants;
-pub use meridian_grants::held;
-'''
+use meridian_first_run::cluster::ApiServer;
+use meridian_member::{bus_from_env, required, shutdown, var, Ready};
+use meridian_runtime::launched::'''
 
+# The contract's tables, from the grants crate rather than through the sidecar.
 [[rewrite]]
-path = "crates/sidecar/src/lib.rs"
+path = "crates/broker-config-bin/src/main.rs"
 old = '''
-#[rustfmt::skip]
-pub mod broker_tables;
-'''
-new = '''
-pub use meridian_grants::broker_tables;
-'''
-
-[[rewrite]]
-path = "crates/sidecar/Cargo.toml"
-old = '''
-meridian-bus = { path = "../bus" }
-'''
-new = '''
-meridian-bus = { path = "../bus" }
-meridian-grants = { path = "../grants" }
-'''
-
-[[rewrite]]
-path = "Cargo.toml"
-old = '"crates/changes"]'
-new = '"crates/changes", "crates/grants"]'
-
-# ── Config and the dashboard: the grants crate, not the sidecar.
-
-[[rewrite]]
-path = "crates/config/Cargo.toml"
-old = 'meridian-sidecar = { path = "../sidecar" }'
-new = 'meridian-grants = { path = "../grants" }'
-
-[[rewrite]]
-path = "crates/config/src/plugins.rs"
-old = '''
-use meridian_pb::v1::PluginDeclaration;
+use meridian_runtime::broker::{rendered, users, Instance};
 use meridian_sidecar::Contract;
 '''
 new = '''
 use meridian_grants::Contract;
-use meridian_pb::v1::PluginDeclaration;
+use meridian_runtime::broker::{rendered, users, Instance};
 '''
 
 [[rewrite]]
-path = "crates/config/src/plugins.rs"
-old = "meridian_sidecar::edge::kinds_refused"
-new = "meridian_grants::edge::kinds_refused"
-
-[[rewrite]]
-path = "crates/config/src/registries.rs"
-old = "meridian_sidecar::contract::admit"
-new = "meridian_grants::contract::admit"
-
-[[rewrite]]
-path = "crates/config/src/tests.rs"
-old = "meridian_sidecar::held::difference"
-new = "meridian_grants::held::difference"
-
-[[rewrite]]
-path = "crates/dashboard/Cargo.toml"
+path = "crates/broker-config-bin/src/main.rs"
 old = '''
-meridian-sidecar = { path = "../sidecar" }
-ed25519-dalek.workspace = true
+    use meridian_first_run::cluster::ApiServer;
+    use meridian_runtime::broker::Instance;
+    use meridian_runtime::launched::{self, LAUNCHED_SELECTOR};
+    use meridian_sidecar::Contract;
 '''
 new = '''
-meridian-grants = { path = "../grants" }
-ed25519-dalek.workspace = true
+    use meridian_first_run::cluster::ApiServer;
+    use meridian_grants::Contract;
+    use meridian_runtime::broker::Instance;
+    use meridian_runtime::launched::{self, LAUNCHED_SELECTOR};
 '''
 
 [[rewrite]]
-path = "crates/dashboard/Cargo.toml"
+path = "crates/broker-config-bin/src/main.rs"
+old = "meridian_runtime::answer_version()"
+new = "meridian_member::answer_version()"
+
+[[rewrite]]
+path = "crates/broker-config-bin/src/main.rs"
+old = "meridian_runtime::clock()"
+new = "meridian_member::clock()"
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
 old = '''
-# The real sidecar's front door, so a test proves what it verifies.
+description = "A deployment's components: the street store, the book of record, the lake, the instrument store, the conductor, the analytics component and a plugin's sidecar"
 '''
 new = '''
-# The real sidecar's front door, so a test proves what it verifies.
-meridian-sidecar = { path = "../sidecar" }
+description = "The component modules the binaries still share: the upgrade preflight, the replicas check, resilience, the broker's configuration, the launcher and a plugin's serving"
 '''
 
 [[rewrite]]
-path = "crates/dashboard/src/registry.rs"
-old = "meridian_sidecar::contract::admit"
-new = "meridian_grants::contract::admit"
+path = "crates/runtime/Cargo.toml"
+old = '''
+
+[[bin]]
+name = "meridian-street"
+path = "src/bin/street.rs"
+
+[[bin]]
+name = "meridian-bor"
+path = "src/bin/bor.rs"
+
+[[bin]]
+name = "meridian-lake"
+path = "src/bin/lake.rs"
+
+[[bin]]
+name = "meridian-instrument"
+path = "src/bin/instrument.rs"
+
+[[bin]]
+name = "meridian-sidecar"
+path = "src/bin/sidecar.rs"
+
+[[bin]]
+name = "meridian-conductor"
+path = "src/bin/conductor.rs"
+
+[[bin]]
+name = "meridian-dashboard"
+path = "src/bin/dashboard.rs"
+
+[[bin]]
+name = "meridian-broker-config"
+path = "src/bin/broker_config.rs"
+
+[[bin]]
+name = "meridian-first-run"
+path = "src/bin/first_run.rs"
+
+[[bin]]
+name = "meridian-launcher"
+path = "src/bin/launcher.rs"
+
+# The analytics component (contract v26, W12): its own image's one binary.
+[[bin]]
+name = "meridian-analytics"
+path = "src/bin/analytics.rs"
+
+
+'''
+new = '''
+
+'''
 
 [[rewrite]]
-path = "crates/dashboard/src/registry/installed.rs"
-old = "meridian_sidecar::contract::"
-new = "meridian_grants::contract::"
+path = "crates/runtime/Cargo.toml"
+old = '''
+meridian-clock.workspace = true
+meridian-budget.workspace = true
+meridian-bus = { path = "../bus" }
+'''
+new = '''
+meridian-member = { path = "../member" }
+meridian-bus = { path = "../bus" }
+'''
 
 [[rewrite]]
-path = "crates/dashboard/src/documentation.rs"
-old = "meridian_sidecar::Contract::embedded()"
-new = "meridian_grants::Contract::embedded()"
+path = "crates/runtime/Cargo.toml"
+old = '''
+meridian-analytics = { path = "../analytics" }
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
+old = '''
+# An attempt at a database that can be stopped at its bound (reach.rs).
+tokio-postgres.workspace = true
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
+old = '''
+# A writer's lease, a Kubernetes Lease in its own namespace (step 3b), over
+# the in-cluster API with the pod's service account, as first run reaches it.
+reqwest.workspace = true
+'''
+new = '''
+# Patroni's REST API, as the replicas check reaches each member (replicas.rs).
+reqwest.workspace = true
+'''
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
+old = '''
+# To have the broker, this process's own child, reload.
+libc.workspace = true
+'''
+new = '''
+# The free space the upgrade preflight reads (statvfs).
+libc.workspace = true
+'''
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
+old = '''
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+'''
+new = '''
+tokio.workspace = true
+tracing.workspace = true
+'''
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
+old = '''
+[dev-dependencies]
+# The schemas and databases its tests make, dropped with them (PO 65).
+'''
+new = '''
+[dev-dependencies]
+# The servers a test stands in for a database with.
+meridian-member = { path = "../member", features = ["fakes"] }
+meridian-analytics = { path = "../analytics" }
+meridian-clock.workspace = true
+# The schemas and databases its tests make, dropped with them (PO 65).
+'''
+
+[[rewrite]]
+path = "crates/runtime/Cargo.toml"
+old = '''
+# The lease's election over a simulated network, in virtual time, with
+# links cut and held on a seeded schedule (ruling 1105).
+turmoil = "0.6"
+# turmoil's network seeded per run, so a seed is the same run every time.
+rand = { version = "0.8", features = ["small_rng"] }
+'''
+new = ''
+
+[[rewrite]]
+path = "Cargo.toml"
+old = '''
+"crates/changes", "crates/grants"]'''
+new = '''
+"crates/changes", "crates/grants", "crates/member", "crates/street-bin", "crates/bor-bin", "crates/lake-bin", "crates/instrument-bin", "crates/sidecar-bin", "crates/conductor-bin", "crates/dashboard-bin", "crates/broker-config-bin", "crates/first-run-bin", "crates/launcher-bin", "crates/analytics-bin"]'''

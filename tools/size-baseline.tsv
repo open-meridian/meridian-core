@@ -68,11 +68,11 @@ crates/lake/src/tests.rs	2982
 crates/lake/src/tests/write_ahead.rs	1695
 crates/lake/src/write_ahead.rs	2421
 crates/lake/tests/postgres.rs	15688
+crates/member/src/lib.rs	2306
+crates/member/src/member.rs	3078
+crates/member/src/member/tests.rs	4209
 crates/runtime/src/launcher.rs	1779
 crates/runtime/src/launcher/tests.rs	2581
-crates/runtime/src/lib.rs	2390
-crates/runtime/src/member.rs	3078
-crates/runtime/src/member/tests.rs	4209
 crates/runtime/src/resilience.rs	1716
 crates/runtime/src/shards.rs	2363
 crates/sidecar/src/service.rs	1635

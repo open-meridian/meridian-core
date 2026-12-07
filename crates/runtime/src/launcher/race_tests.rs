@@ -3,7 +3,7 @@
 //! land after the remove the conductor asks once its wait has passed.
 //!
 //! The launcher's two handlers take their turns through the functions
-//! `bin/launcher.rs` calls: a create through [`turns::create_in_turn`],
+//! `launcher-bin/src/main.rs` calls: a create through [`turns::create_in_turn`],
 //! which holds `launching` while the create is prepared and its Deployment
 //! made, refusing once its caller has gone; a remove through
 //! [`turns::remove_in_turn`], which takes the same lock around its look for
@@ -12,7 +12,7 @@
 //! here stand in for theirs, on a namespace in memory. What this does not
 //! prove: that `Launcher::create` passes its look, account, Leases and
 //! storage as `prepare` and its Deployment alone as `make`, which is read
-//! in `bin/launcher.rs`.
+//! in `launcher-bin/src/main.rs`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

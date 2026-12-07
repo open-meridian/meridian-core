@@ -170,7 +170,7 @@ fn connect(url: &str, address: std::net::IpAddr) -> Result<postgres::Client, Str
             .map_err(|failed| failed.to_string())?;
     config
         .connect(tls)
-        .map_err(|failed| crate::preflight::with_causes(&failed))
+        .map_err(|failed| crate::reach::with_causes(&failed))
 }
 
 fn exists(client: &mut postgres::Client, table: &str) -> Result<bool, String> {
@@ -195,7 +195,7 @@ fn ranges(client: &mut postgres::Client, log: &Log) -> Result<Option<Ranges>, St
             ),
             &[],
         )
-        .map_err(|failed| crate::preflight::with_causes(&failed))?;
+        .map_err(|failed| crate::reach::with_causes(&failed))?;
     Ok(Some(
         rows.iter()
             .map(|row| (row.get(0), (row.get(1), row.get(2))))
@@ -234,7 +234,7 @@ fn digests(
                 .map(|row| (row.get(0), (row.get(1), row.get(2))))
                 .collect(),
         ),
-        Err(failed) => Read::Unreadable(crate::preflight::with_causes(&failed)),
+        Err(failed) => Read::Unreadable(crate::reach::with_causes(&failed)),
     }
 }
 
@@ -630,7 +630,7 @@ fn keep(
         _ => meridian_changes::integrity::unlogged(tx, finding, at),
     };
     meridian_changes::integrity::record(&mut client, prefix, &scrubbed, member, now, now + 1, log)
-        .map_err(|failed| crate::preflight::with_causes(&failed))
+        .map_err(|failed| crate::reach::with_causes(&failed))
 }
 
 /// One run of the Job: compare, re-clone where told, keep what was found,

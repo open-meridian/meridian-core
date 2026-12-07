@@ -27,14 +27,16 @@ use meridian_conductor::Conductor;
 use meridian_config::store::StoreError;
 use meridian_config::PostgresStore;
 use meridian_domain::v1::{EnrolWithCodeRequest, EnrolmentState};
+use meridian_member::{
+    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
+};
 use meridian_runtime::{
-    bus_from_env, clock, key_at, now_ns, on_runtime, platform_from_env, report_forever, required,
-    shutdown, var, wait_for_store, PlatformRegistries, PlatformUpstream, Ready, RegistryRelease,
-    Wait,
+    key_at, platform_from_env, report_forever, PlatformRegistries, PlatformUpstream,
+    RegistryRelease,
 };
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -59,9 +61,9 @@ fn run() -> Result<(), String> {
     // Every path this member needs, probed from inside its pod: what
     // `meridian status` and `doctor` read (step 3b).
     if std::env::args().nth(1).as_deref() == Some("probe") {
-        return meridian_runtime::probe::run(&meridian_runtime::probe::Paths {
+        return meridian_member::probe::run(&meridian_member::probe::Paths {
             component: "conductor",
-            domain: meridian_runtime::var("MERIDIAN_CONFIG_DATABASE_URL").map(|_| "config"),
+            domain: meridian_member::var("MERIDIAN_CONFIG_DATABASE_URL").map(|_| "config"),
             database: Some("MERIDIAN_CONFIG_DATABASE_URL"),
             record: Some("config"),
         });
@@ -74,11 +76,11 @@ fn run() -> Result<(), String> {
     // stops the upgrade before anything changes.
     if command.as_deref() == Some("preflight") {
         use meridian_runtime::preflight::{overall, report_json, run, Inputs, Verdict};
-        let findings = run(&Inputs::from_env(meridian_runtime::now_ns()));
+        let findings = run(&Inputs::from_env(meridian_member::now_ns()));
         for f in &findings {
             eprintln!("{:<11} {:<22} {}", f.verdict.word(), f.check, f.why);
         }
-        println!("{}", report_json(meridian_runtime::VERSION, &findings));
+        println!("{}", report_json(meridian_member::VERSION, &findings));
         return match overall(&findings) {
             Verdict::Blocked => Err("the upgrade preflight is blocked: nothing was changed".into()),
             verdict => {
@@ -93,7 +95,7 @@ fn run() -> Result<(), String> {
     let scrub_url = var("MERIDIAN_CONFIG_DATABASE_URL").unwrap_or_default();
     // One scrub at once, from inside the pod (step 3b): what it found, as JSON.
     if command.as_deref() == Some("scrub") {
-        let said = meridian_runtime::scrub::run_once(
+        let said = meridian_member::scrub::run_once(
             "config",
             || {
                 let store =
@@ -119,7 +121,7 @@ fn run() -> Result<(), String> {
     }
     if command.as_deref() == Some("migrate") {
         let url = required("MERIDIAN_CONFIG_DATABASE_URL")?;
-        meridian_runtime::migrate_once_it_answers(
+        meridian_member::migrate_once_it_answers(
             "the configuration store's database",
             &url,
             |url| PostgresStore::connect(url, 1).map_err(|failed| failed.to_string()),
@@ -191,7 +193,7 @@ fn run() -> Result<(), String> {
     // URL and its store, for the log served and its tail (step 3a).
     let mut logged: Option<(String, Arc<PostgresStore>)> = None;
     // Its own database login and its sessions' bounds (section 10a).
-    meridian_runtime::serve_database_as("conductor");
+    meridian_member::serve_database_as("conductor");
     let store: Arc<dyn meridian_config::Store> = match var("MERIDIAN_CONFIG_DATABASE_URL") {
         Some(url) => {
             // Verified, never applied, for the reason every store gives; and
@@ -233,7 +235,7 @@ fn run() -> Result<(), String> {
     // it holds the lease (decisions/011: a standby is not a second
     // conductor). With no lease, the one conductor writes at once.
     let member =
-        meridian_runtime::member::Member::from_env("conductor", logged.as_ref().map(|_| "config"))?;
+        meridian_member::member::Member::from_env("conductor", logged.as_ref().map(|_| "config"))?;
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "conductor-1".into());
     // The book beside it, whose read of the accounts as itself is answered
@@ -245,7 +247,7 @@ fn run() -> Result<(), String> {
     let platform = platform_from_env(key)?;
 
     // The store is borrowed, never moved in, so it outlives the runtime
-    // (meridian_runtime::on_runtime).
+    // (meridian_member::on_runtime).
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
         let holding = member.wait_to_write(&bus).await?;
@@ -270,7 +272,7 @@ fn run() -> Result<(), String> {
             // (decisions/031; review-core-3b B); tried again until it is
             // done (review-core-3c N7).
             let comparing = Arc::clone(postgres);
-            meridian_runtime::background(meridian_runtime::blocking_until_it_succeeds(
+            meridian_member::background(meridian_member::blocking_until_it_succeeds(
                 "the groups could not be compared with their records",
                 move || {
                     comparing
@@ -301,8 +303,8 @@ fn run() -> Result<(), String> {
             });
             // The scrub, under the lease (step 3b, integrity at rest).
             let scrubbing = scrub_url.clone();
-            meridian_runtime::scrub::forever("config", move || {
-                meridian_runtime::scrub::run_once(
+            meridian_member::scrub::forever("config", move || {
+                meridian_member::scrub::run_once(
                     "config",
                     || {
                         let store = PostgresStore::connect(&scrubbing, 1)
@@ -407,10 +409,10 @@ fn run() -> Result<(), String> {
         // report.
         let registries = registries_from_env(&platform, &store);
         if let Some(hold) = &registries {
-            meridian_runtime::background(meridian_config::registries::usage::pull_hourly(
+            meridian_member::background(meridian_config::registries::usage::pull_hourly(
                 Arc::clone(hold),
             ));
-            meridian_runtime::background(
+            meridian_member::background(
                 Arc::new(meridian_config::registries::usage::UsageSender::new(
                     Arc::clone(hold),
                 ))
@@ -438,12 +440,12 @@ fn run() -> Result<(), String> {
             Arc::clone(&platform),
             clock(),
         );
-        meridian_runtime::background(Arc::clone(&calendars).start());
+        meridian_member::background(Arc::clone(&calendars).start());
         // Contract v24 (W3.24, W3.25, W3.27): the licence list, the template
         // catalogue and the replacement feed, pulled on start, daily and on
         // reconnecting, for the instrument store; the list is what every
         // ask sends by.
-        meridian_runtime::background(
+        meridian_member::background(
             Arc::new(meridian_conductor::reference::ReferencePuller::new(
                 Arc::clone(&bus),
                 Arc::clone(&platform),
@@ -454,7 +456,7 @@ fn run() -> Result<(), String> {
         );
         // W3.28 (contract v24): the weekly usage report, the store's counts,
         // unless the deployment admin turned it off.
-        meridian_runtime::background(
+        meridian_member::background(
             Arc::new(meridian_conductor::usage::UsageSender::new(
                 Arc::clone(&bus),
                 Arc::clone(&platform),
@@ -470,7 +472,7 @@ fn run() -> Result<(), String> {
 
         // W3.15 (contract v18): a venue a plugin reported missing, asked of
         // the platform by its public codes and kept by the instrument store.
-        meridian_runtime::background(
+        meridian_member::background(
             meridian_conductor::VenueAsker::new(Arc::clone(&bus), Arc::clone(&platform), clock())
                 .with_calendars(calendars)
                 .start(),
@@ -485,19 +487,19 @@ fn run() -> Result<(), String> {
         // Every member's health, and this conductor's own, for the
         // dashboard's judge (W6.40; stage M).
         let started_at_ns = now_ns();
-        let pods: meridian_runtime::PodRestarts = Default::default();
+        let pods: meridian_member::PodRestarts = Default::default();
         if let Ok(api) = meridian_first_run::cluster::ApiServer::in_cluster(clock()) {
-            meridian_runtime::background(meridian_runtime::pod_restarts_forever(
+            meridian_member::background(meridian_member::pod_restarts_forever(
                 api,
                 Arc::clone(&pods),
             ));
         }
-        let heard = meridian_runtime::members_heard(&bus);
-        meridian_runtime::serve_component_health(
+        let heard = meridian_member::members_heard(&bus);
+        meridian_member::serve_component_health(
             &bus,
             Arc::clone(&heard),
             Arc::clone(&pods),
-            move || meridian_runtime::member::member_report("conductor", schema, started_at_ns),
+            move || meridian_member::member::member_report("conductor", schema, started_at_ns),
         );
         // What the deployment survives (W6.39; contract v30, stage D): the
         // Resilience page's read and the resilience profile, from the
@@ -511,7 +513,7 @@ fn run() -> Result<(), String> {
                 heard,
                 restarts: pods,
                 own: Arc::new(move || {
-                    meridian_runtime::member::member_report("conductor", schema, started_at_ns)
+                    meridian_member::member::member_report("conductor", schema, started_at_ns)
                 }),
                 cluster: meridian_first_run::cluster::ApiServer::in_cluster(clock())
                     .ok()
@@ -520,7 +522,7 @@ fn run() -> Result<(), String> {
                 history: Default::default(),
             },
         );
-        meridian_runtime::background(async move {
+        meridian_member::background(async move {
             report_forever(reporting, collecting, "conductor", schema).await
         });
 
@@ -554,7 +556,7 @@ fn registries_from_env(
         tracing::info!("no platform keys or no registry: the community and verified registries are not reached");
         return None;
     };
-    let keys = meridian_runtime::platform_keys_at(&dir)
+    let keys = meridian_member::platform_keys_at(&dir)
         .and_then(|pems| meridian_config::registries::verify::PlatformKeys::from_pems(&pems));
     let keys = match keys {
         Ok(keys) if !keys.is_empty() => keys,
@@ -857,11 +859,11 @@ fn install_named_administrator(store: &dyn meridian_config::Store) {
 fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
     match var("MERIDIAN_SERVING_DATABASE_URL") {
         Some(serving) => {
-            meridian_runtime::grant_serving(migrating_url, &serving)?;
+            meridian_member::grant_serving(migrating_url, &serving)?;
             // On the database this chart brings, each component's own login
             // made or kept by its superuser (section 10a): a deployment
             // installed before them gains them at its next upgrade.
-            meridian_runtime::component_logins_on_brought(&serving)
+            meridian_member::component_logins_on_brought(&serving)
         }
         None => Ok(()),
     }

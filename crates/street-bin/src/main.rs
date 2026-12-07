@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use meridian_runtime::{
+use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
     wait_for_store, Ready, Wait,
 };
@@ -25,7 +25,7 @@ use meridian_street::store::StoreError;
 use meridian_street::PostgresStore;
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -42,7 +42,7 @@ fn run() -> Result<(), String> {
     // Every path this member needs, probed from inside its pod: what
     // `meridian status` and `doctor` read (step 3b).
     if std::env::args().nth(1).as_deref() == Some("probe") {
-        return meridian_runtime::probe::run(&meridian_runtime::probe::Paths {
+        return meridian_member::probe::run(&meridian_member::probe::Paths {
             component: "street",
             domain: Some("street"),
             database: Some("MERIDIAN_STREET_DATABASE_URL"),
@@ -54,7 +54,7 @@ fn run() -> Result<(), String> {
     // One scrub at once, from inside the pod (step 3b): what it found, as JSON.
     let scrub_url = var("MERIDIAN_STREET_DATABASE_URL").unwrap_or_default();
     if std::env::args().nth(1).as_deref() == Some("scrub") {
-        let said = meridian_runtime::scrub::run_once(
+        let said = meridian_member::scrub::run_once(
             "street",
             || {
                 let store =
@@ -71,7 +71,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("migrate") {
-        meridian_runtime::migrate_once_it_answers(
+        meridian_member::migrate_once_it_answers(
             "the street store's database",
             &url,
             |url| PostgresStore::connect(url, 1).map_err(|failed| failed.to_string()),
@@ -102,7 +102,7 @@ fn run() -> Result<(), String> {
     // migration Job has not reached yet is waited for, not applied, and one a
     // newer release made is refused.
     // Its own database login and its sessions' bounds (section 10a).
-    meridian_runtime::serve_database_as("street");
+    meridian_member::serve_database_as("street");
     let postgres = Arc::new(wait_for_store(
         "the street store's database",
         &url,
@@ -118,13 +118,13 @@ fn run() -> Result<(), String> {
     // epoch, adopted before it serves (step 3a; ruling 1060).
     meridian_changes::set_origin(&var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default());
     meridian_changes::set_clock(clock());
-    let member = meridian_runtime::member::Member::from_env("street", Some("street"))?;
+    let member = meridian_member::member::Member::from_env("street", Some("street"))?;
     let store: Arc<dyn meridian_street::Store> = postgres.clone();
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "street-1".into());
 
     // The store is borrowed, never moved in, so it outlives the runtime
-    // (meridian_runtime::on_runtime).
+    // (meridian_member::on_runtime).
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
         // A standby waits here (step 3b): following the writer's change log,
@@ -169,8 +169,8 @@ fn run() -> Result<(), String> {
         });
         // The scrub, under the lease (step 3b, integrity at rest).
         let scrubbing = scrub_url.clone();
-        meridian_runtime::scrub::forever("street", move || {
-            meridian_runtime::scrub::run_once(
+        meridian_member::scrub::forever("street", move || {
+            meridian_member::scrub::run_once(
                 "street",
                 || {
                     let store = PostgresStore::connect(&scrubbing, 1)
@@ -203,7 +203,7 @@ fn run() -> Result<(), String> {
         // instrument store did not answer for.
         // Read from the store, which blocks: off the runtime's own threads.
         tokio::task::block_in_place(|| meridian_street::cash::load(store.as_ref()));
-        meridian_runtime::background(meridian_street::cash::sweep_forever(
+        meridian_member::background(meridian_street::cash::sweep_forever(
             bus.clone(),
             Arc::clone(&store),
             meridian_street::cash::SWEEP_EVERY,
@@ -211,21 +211,21 @@ fn run() -> Result<(), String> {
 
         // W3.9. Subscribed before this returns, like the handlers above;
         // only the moving is spawned.
-        meridian_runtime::background(meridian_street::service::follow_replacements(
+        meridian_member::background(meridian_street::service::follow_replacements(
             bus.clone(),
             Arc::clone(&store),
         ));
 
         // W2.13 (contract v14): every custody plugin's sync status, kept
         // and announced. Subscribed before this returns, as above.
-        meridian_runtime::background(meridian_street::service::follow_sync_statuses(
+        meridian_member::background(meridian_street::service::follow_sync_statuses(
             bus.clone(),
             Arc::clone(&store),
         ));
 
         // And asked about, for a replacement said while this process was
         // not listening.
-        meridian_runtime::background(meridian_street::service::sweep_forever(
+        meridian_member::background(meridian_street::service::sweep_forever(
             bus.clone(),
             Arc::clone(&store),
             clock(),
@@ -238,7 +238,7 @@ fn run() -> Result<(), String> {
         // the whole deployment.
         let reporting = bus.clone();
         let schema = meridian_street::migrations::latest();
-        meridian_runtime::background(async move {
+        meridian_member::background(async move {
             report_inward_forever(reporting, "street", schema).await
         });
 
@@ -262,7 +262,7 @@ fn run() -> Result<(), String> {
 /// does nothing.
 fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
     match var("MERIDIAN_SERVING_DATABASE_URL") {
-        Some(serving) => meridian_runtime::grant_serving(migrating_url, &serving),
+        Some(serving) => meridian_member::grant_serving(migrating_url, &serving),
         None => Ok(()),
     }
 }

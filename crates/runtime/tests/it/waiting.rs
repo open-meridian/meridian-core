@@ -245,7 +245,7 @@ fn a_dashboard_started_before_its_database_waits_for_it_and_serves() {
     let listen = free_port();
 
     let mut dashboard = Running::start(
-        env!("CARGO_BIN_EXE_meridian-dashboard"),
+        &crate::binary("meridian-dashboard"),
         &[
             ("MERIDIAN_LOCAL_ACCOUNTS", "on".into()),
             ("MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL", through),
@@ -299,7 +299,7 @@ fn a_store_started_before_its_migration_waits_for_it_and_is_ready_after() {
     std::fs::write(&ready, b"serving\n").unwrap();
 
     let mut street = Running::start(
-        env!("CARGO_BIN_EXE_meridian-street"),
+        &crate::binary("meridian-street"),
         &[
             ("MERIDIAN_STREET_DATABASE_URL", url.clone()),
             ("MERIDIAN_READY_FILE", ready.display().to_string()),
@@ -355,7 +355,7 @@ fn a_store_whose_schema_is_newer_than_it_refuses_rather_than_waits() {
         .expect("could not pretend to be ahead");
 
     let mut street = Running::start(
-        env!("CARGO_BIN_EXE_meridian-street"),
+        &crate::binary("meridian-street"),
         &[("MERIDIAN_STREET_DATABASE_URL", url)],
     );
     let started = Instant::now();
@@ -391,7 +391,7 @@ fn a_migration_started_before_its_database_waits_for_it_and_applies() {
     let through = url_for(schema.name(), Some(&format!("127.0.0.1:{database}")));
 
     let mut migration = Running::start_with(
-        env!("CARGO_BIN_EXE_meridian-conductor"),
+        &crate::binary("meridian-conductor"),
         &["migrate"],
         &[("MERIDIAN_CONFIG_DATABASE_URL", through)],
     );
@@ -434,7 +434,7 @@ fn a_migration_that_fails_once_connected_fails_at_once() {
         .expect("could not break the schema");
 
     let mut migration = Running::start_with(
-        env!("CARGO_BIN_EXE_meridian-street"),
+        &crate::binary("meridian-street"),
         &["migrate"],
         &[("MERIDIAN_STREET_DATABASE_URL", url)],
     );

@@ -19,6 +19,7 @@ use meridian_domain::v1::{
     RemovePluginRequest,
 };
 use meridian_first_run::cluster::ApiServer;
+use meridian_member::{bus_from_env, required, shutdown, var, Ready};
 use meridian_runtime::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
 use meridian_runtime::launcher::turns::{create_in_turn, remove_in_turn, Removed};
 use meridian_runtime::launcher::{
@@ -28,11 +29,10 @@ use meridian_runtime::launcher::{
     with_shards, Kind, Objects, Removal, Shapes, StorageShapes, Workloads, CREATE_PLUGIN,
     REMOVE_PLUGIN,
 };
-use meridian_runtime::{bus_from_env, required, shutdown, var, Ready};
 use prost::Message;
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -192,7 +192,7 @@ impl Launcher {
                 &self.shapes,
                 &request,
                 &pods,
-                meridian_runtime::now_ns(),
+                meridian_member::now_ns(),
             ))?;
         let request = one_pod_as_shard(request, shared);
         // Several pods of the instance, where its launch asked shards or a
@@ -232,7 +232,7 @@ impl Launcher {
                     &pods,
                     made,
                     &request,
-                    meridian_runtime::now_ns(),
+                    meridian_member::now_ns(),
                 ))?
             }
             None => (made, None),
@@ -439,7 +439,7 @@ fn run() -> Result<(), String> {
     // Every path this member needs, probed from inside its pod: what
     // `meridian status` and `doctor` read (step 3b).
     if std::env::args().nth(1).as_deref() == Some("probe") {
-        return meridian_runtime::probe::run(&meridian_runtime::probe::Paths {
+        return meridian_member::probe::run(&meridian_member::probe::Paths {
             component: "launcher",
             domain: None,
             database: None,
@@ -484,8 +484,8 @@ fn run() -> Result<(), String> {
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "launcher-1".into());
     // One launcher launches (step 3b): a standby holds no lease and does
     // nothing until it takes it. With no lease, the one launcher launches.
-    let member = meridian_runtime::member::Member::from_env("launcher", None)?;
-    let api = ApiServer::in_cluster(meridian_runtime::clock()).map_err(|failed| failed.0)?;
+    let member = meridian_member::member::Member::from_env("launcher", None)?;
+    let api = ApiServer::in_cluster(meridian_member::clock()).map_err(|failed| failed.0)?;
     let launcher = Arc::new(Launcher {
         api,
         shapes: Shapes {

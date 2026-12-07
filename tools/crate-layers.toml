@@ -3,8 +3,11 @@
 # library depends only on libraries; a component crate on libraries and its
 # own component's crates; a binary crate on those, and on another component's
 # crate only through `exceptions`, each with its reason; nothing depends on a
-# binary crate. Dev edges are listed and otherwise exempt. `relinks` is the
-# binary crates that link a crate, read from the graph. A new edge changes
+# binary crate, but for a binary crate's edge to the runtime crate listed in
+# its `exceptions` with a reason marked as an interim (INTERIM_EDGE in
+# tools/check_layers.py), until the component modules it calls there move to
+# their components' crates. Dev edges are listed and otherwise exempt.
+# `relinks` is the binary crates that link a crate, read from the graph. A new edge changes
 # this file in the same change, with a `Baseline-Change:` trailer saying why.
 
 # ── Libraries ──────────────────────────────────────────────────────────────
@@ -36,7 +39,7 @@ deps = ["meridian-bus", "meridian-clock", "meridian-domain"]
 kind = "library"
 deps = ["meridian-domain"]
 
-# The library; the first-run component's binary is the runtime's.
+# The library; the first-run component's binary is meridian-first-run-bin.
 [crates.meridian-first-run]
 kind = "library"
 deps = ["meridian-access", "meridian-clock", "meridian-domain"]
@@ -51,34 +54,48 @@ kind = "library"
 deps = ["meridian-bus"]
 dev = ["meridian-domain"]
 
+# What every component's process shares: its bus, its key, its environment,
+# its writer's lease and its database's probe, provisioning, reach and scrub.
+[crates.meridian-member]
+kind = "library"
+deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
+        "meridian-first-run"]
+
 # ── Component crates ───────────────────────────────────────────────────────
 [crates.meridian-bor]
 kind = "component"
 component = "bor"
 deps = ["meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain"]
 dev = ["meridian-changes"]
-relinks = ["meridian-runtime"]
+relinks = ["meridian-bor-bin", "meridian-broker-config-bin", "meridian-conductor-bin",
+           "meridian-dashboard-bin", "meridian-launcher-bin", "meridian-runtime", "meridian-sidecar-bin"]
 
 [crates.meridian-lake]
 kind = "component"
 component = "lake"
 deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain"]
 dev = ["meridian-changes"]
-relinks = ["meridian-runtime"]
+relinks = ["meridian-bor-bin", "meridian-broker-config-bin", "meridian-conductor-bin",
+           "meridian-dashboard-bin", "meridian-lake-bin", "meridian-launcher-bin", "meridian-runtime",
+           "meridian-sidecar-bin"]
 
 [crates.meridian-street]
 kind = "component"
 component = "street"
 deps = ["meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain"]
 dev = ["meridian-changes"]
-relinks = ["meridian-runtime"]
+relinks = ["meridian-bor-bin", "meridian-broker-config-bin", "meridian-conductor-bin",
+           "meridian-dashboard-bin", "meridian-launcher-bin", "meridian-runtime", "meridian-sidecar-bin",
+           "meridian-street-bin"]
 
 [crates.meridian-instrument]
 kind = "component"
 component = "instrument"
 deps = ["meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain", "meridian-symbology"]
 dev = ["meridian-changes"]
-relinks = ["meridian-runtime"]
+relinks = ["meridian-bor-bin", "meridian-broker-config-bin", "meridian-conductor-bin",
+           "meridian-dashboard-bin", "meridian-instrument-bin", "meridian-launcher-bin", "meridian-runtime",
+           "meridian-sidecar-bin"]
 
 # The conductor's store.
 [crates.meridian-config]
@@ -87,7 +104,8 @@ component = "conductor"
 deps = ["meridian-access", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
         "meridian-first-run", "meridian-grants"]
 dev = ["meridian-changes"]
-relinks = ["meridian-runtime"]
+relinks = ["meridian-bor-bin", "meridian-broker-config-bin", "meridian-conductor-bin",
+           "meridian-dashboard-bin", "meridian-launcher-bin", "meridian-runtime", "meridian-sidecar-bin"]
 
 # The platform link; its name and public API are the CLI's.
 [crates.meridian-conductor]
@@ -113,33 +131,110 @@ component = "dashboard"
 deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock",
         "meridian-domain", "meridian-first-run", "meridian-grants"]
 dev = ["meridian-changes", "meridian-sidecar"]
-relinks = ["meridian-runtime"]
+relinks = ["meridian-bor-bin", "meridian-broker-config-bin", "meridian-conductor-bin",
+           "meridian-dashboard-bin", "meridian-first-run-bin", "meridian-launcher-bin", "meridian-runtime",
+           "meridian-sidecar-bin"]
 
 # ── Binary crates ──────────────────────────────────────────────────────────
-# INTERIM(v31b): one crate holds all eleven binaries and links every component, until each binary has its own crate.
+# INTERIM(v31b): the runtime crate holds the component modules the binaries still call, until each moves to its component's crate.
 [crates.meridian-runtime]
 kind = "binary"
-deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-bor", "meridian-budget", "meridian-bus",
-        "meridian-changes", "meridian-clock", "meridian-conductor", "meridian-config", "meridian-dashboard",
-        "meridian-domain", "meridian-first-run", "meridian-instrument", "meridian-lake", "meridian-sidecar",
-        "meridian-street"]
-dev = ["meridian-changes"]
+deps = ["meridian-analytics-engine", "meridian-bor", "meridian-bus", "meridian-changes", "meridian-conductor",
+        "meridian-config", "meridian-dashboard", "meridian-domain", "meridian-first-run", "meridian-instrument",
+        "meridian-lake", "meridian-member", "meridian-sidecar", "meridian-street"]
+dev = ["meridian-analytics", "meridian-changes", "meridian-clock", "meridian-member"]
 
 [crates.meridian-runtime.exceptions]
-meridian-analytics = "the runtime crate holds the analytics binary and the code that wires the component into a process"
-meridian-bor = "the composition root for the book of record: it opens the store and hands it to the service, and calls no store method itself but `rebuild`, the binary's own subcommand"
-meridian-conductor = "the runtime crate holds the conductor binary, which joins the configuration store to the platform through an Upstream"
-meridian-config = "the composition root for the configuration store: the conductor's binary opens the database and hands it to the service that uses it"
-meridian-dashboard = "the runtime crate holds the dashboard binary and the first-run binary, which construct the dashboard's parts and serve them"
-meridian-instrument = "the composition root for the instrument store: it opens the database and hands it to the crate that uses it"
-meridian-lake = "the composition root for the lake: it opens the store and hands it to the service"
-meridian-sidecar = "the runtime crate holds the sidecar binary and its serving, and the broker's configuration, which reads the contract's tables through the sidecar"
-meridian-street = "the composition root for the street store: it opens the store and hands it over"
+meridian-bor = "the upgrade preflight lists the book's migrations, and resilience reads its control records"
+meridian-conductor = "a component's glue to the platform: its client, its reports and the configuration store's upstream"
+meridian-config = "the upgrade preflight lists the configuration store's migrations and reads its access records, the replicas check its change tables, and the launcher its registries' listings"
+meridian-dashboard = "the upgrade preflight lists the dashboard's migrations"
+meridian-instrument = "the replicas check reads the instrument store's change tables"
+meridian-lake = "the upgrade preflight lists the lake's migrations, the replicas check logs its findings, resilience reads its datasets, and the shards and a plugin's serving its topics"
+meridian-sidecar = "a plugin's serving and its shards, and the broker's configuration, which reads the contract's tables through the sidecar"
+meridian-street = "the upgrade preflight lists the street store's migrations, and the replicas check reads its change tables"
+
+[crates.meridian-street-bin]
+kind = "binary"
+component = "street"
+deps = ["meridian-changes", "meridian-member", "meridian-street"]
+
+[crates.meridian-bor-bin]
+kind = "binary"
+component = "bor"
+deps = ["meridian-bor", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-member", "meridian-runtime"]
+
+[crates.meridian-bor-bin.exceptions]
+meridian-runtime = "INTERIM(v31b): the book's raise of its shards, the shards' module"
+
+[crates.meridian-lake-bin]
+kind = "binary"
+component = "lake"
+deps = ["meridian-bus", "meridian-changes", "meridian-lake", "meridian-member"]
+
+[crates.meridian-instrument-bin]
+kind = "binary"
+component = "instrument"
+deps = ["meridian-bus", "meridian-changes", "meridian-instrument", "meridian-member"]
+
+[crates.meridian-sidecar-bin]
+kind = "binary"
+component = "sidecar"
+deps = ["meridian-budget", "meridian-changes", "meridian-domain", "meridian-member", "meridian-runtime",
+        "meridian-sidecar"]
+
+[crates.meridian-sidecar-bin.exceptions]
+meridian-runtime = "INTERIM(v31b): a plugin's serving and the shards' count, the sidecar serving's and the shards' modules"
+
+[crates.meridian-conductor-bin]
+kind = "binary"
+component = "conductor"
+deps = ["meridian-bus", "meridian-changes", "meridian-conductor", "meridian-config", "meridian-domain",
+        "meridian-first-run", "meridian-member", "meridian-runtime"]
+
+[crates.meridian-conductor-bin.exceptions]
+meridian-runtime = "INTERIM(v31b): the upgrade preflight, the replicas check, resilience, the durable write and the platform's glue"
+
+[crates.meridian-dashboard-bin]
+kind = "binary"
+component = "dashboard"
+deps = ["meridian-dashboard", "meridian-first-run", "meridian-member", "meridian-runtime"]
+
+[crates.meridian-dashboard-bin.exceptions]
+meridian-runtime = "INTERIM(v31b): the resilience values the dashboard shows, the resilience module"
+
+# The broker's configuration: a binary, no component's.
+[crates.meridian-broker-config-bin]
+kind = "binary"
+deps = ["meridian-first-run", "meridian-grants", "meridian-member", "meridian-runtime"]
+
+[crates.meridian-broker-config-bin.exceptions]
+meridian-runtime = "INTERIM(v31b): the broker's configuration and the launched plugins' users, the broker and launched modules"
+
+[crates.meridian-first-run-bin]
+kind = "binary"
+component = "first-run"
+deps = ["meridian-changes", "meridian-dashboard", "meridian-domain", "meridian-first-run", "meridian-member"]
+
+[crates.meridian-first-run-bin.exceptions]
+meridian-dashboard = "the directory and the OIDC issuer the first run checks, the ones the dashboard signs in through"
+
+[crates.meridian-launcher-bin]
+kind = "binary"
+component = "launcher"
+deps = ["meridian-domain", "meridian-first-run", "meridian-member", "meridian-runtime"]
+
+[crates.meridian-launcher-bin.exceptions]
+meridian-runtime = "INTERIM(v31b): the launcher's workloads and the launched plugins' labels, the launcher and launched modules"
+
+[crates.meridian-analytics-bin]
+kind = "binary"
+component = "analytics"
+deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
 
 # ── Still to come ──────────────────────────────────────────────────────────
 # The target's crates, each added here as uncommented rows by the change that
 # makes it, and the rows above narrowed as they go. Libraries:
-#   meridian-member            deps: budget, bus, changes, clock, domain, first-run, grants
 #   meridian-telemetry         deps: none yet
 #   meridian-bor-migrations, meridian-lake-migrations,
 #   meridian-street-migrations, meridian-dashboard-migrations
@@ -151,14 +246,7 @@ meridian-street = "the composition root for the street store: it opens the store
 #   meridian-dashboard-admin   component dashboard; deps: dashboard-base, -sign-in
 #   meridian-dashboard-pages   component dashboard; deps: dashboard-base, -sign-in, -admin
 #   meridian-dashboard-mcp     component dashboard; deps: dashboard-base, -sign-in, -admin
-# Binary crates, one per binary, the binary's name unchanged, each [[bin]]
-# with doc = false, each on meridian-member and its own component's crates:
-#   meridian-street-bin, meridian-bor-bin, meridian-lake-bin,
-#   meridian-instrument-bin, meridian-sidecar-bin, meridian-conductor-bin,
-#   meridian-dashboard-bin, meridian-first-run-bin, meridian-launcher-bin,
-#   meridian-analytics-bin, and meridian-broker-config-bin (a binary, no
-#   component's)
-#   one exception: meridian-first-run-bin -> meridian-dashboard-sign-in, for
-#   the directory and the OIDC issuer the dashboard will sign in through
-# Each store's relinks is then its own binary crate alone: meridian-config's
-# is meridian-conductor-bin.
+# The binary crates, each on meridian-member and its own component's crates
+# alone, the runtime crate gone: first-run-bin's exception then names
+# meridian-dashboard-sign-in. Each store's relinks is then its own binary
+# crate alone: meridian-config's is meridian-conductor-bin.

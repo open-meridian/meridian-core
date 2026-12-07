@@ -1787,6 +1787,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-analytics-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-analytics",
+ "meridian-analytics-engine",
+ "meridian-member",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "meridian-analytics-engine"
 version = "0.1.0"
 dependencies = [
@@ -1816,6 +1828,36 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "meridian-bor-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bor",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-member",
+ "meridian-runtime",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "meridian-broker-config-bin"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "meridian-first-run",
+ "meridian-grants",
+ "meridian-member",
+ "meridian-runtime",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1893,6 +1935,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-conductor-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-conductor",
+ "meridian-config",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-member",
+ "meridian-runtime",
+ "postgres",
+ "prost",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "meridian-config"
 version = "0.1.0"
 dependencies = [
@@ -1962,6 +2023,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-dashboard-bin"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "meridian-dashboard",
+ "meridian-first-run",
+ "meridian-member",
+ "meridian-runtime",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "meridian-domain"
 version = "0.1.0"
 dependencies = [
@@ -1987,6 +2062,22 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "meridian-first-run-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-changes",
+ "meridian-dashboard",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-member",
+ "postgres",
+ "prost",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2025,6 +2116,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-instrument-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-instrument",
+ "meridian-member",
+ "postgres",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "meridian-lake"
 version = "0.1.0"
 dependencies = [
@@ -2049,6 +2154,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-lake-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-lake",
+ "meridian-member",
+ "postgres",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "meridian-launcher-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-member",
+ "meridian-runtime",
+ "prost",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "meridian-member"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "meridian-budget",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-pb",
+ "postgres",
+ "prost",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
+ "turmoil",
+]
+
+[[package]]
 name = "meridian-pb"
 version = "0.1.0"
 source = "git+https://github.com/open-meridian/meridian-schema.git?rev=9241fcbbb82eaecc7ed835e3d642dca3665b9ddf#9241fcbbb82eaecc7ed835e3d642dca3665b9ddf"
@@ -2069,7 +2228,6 @@ dependencies = [
  "meridian-analytics",
  "meridian-analytics-engine",
  "meridian-bor",
- "meridian-budget",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
@@ -2080,6 +2238,7 @@ dependencies = [
  "meridian-first-run",
  "meridian-instrument",
  "meridian-lake",
+ "meridian-member",
  "meridian-pb",
  "meridian-sidecar",
  "meridian-street",
@@ -2089,13 +2248,10 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
- "tokio-postgres",
  "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tracing",
- "tracing-subscriber",
- "turmoil",
 ]
 
 [[package]]
@@ -2125,6 +2281,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-sidecar-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-budget",
+ "meridian-changes",
+ "meridian-domain",
+ "meridian-member",
+ "meridian-pb",
+ "meridian-runtime",
+ "meridian-sidecar",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "meridian-street"
 version = "0.1.0"
 dependencies = [
@@ -2141,6 +2315,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "meridian-street-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-changes",
+ "meridian-member",
+ "meridian-street",
+ "postgres",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

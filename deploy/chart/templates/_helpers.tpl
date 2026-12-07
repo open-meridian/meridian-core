@@ -998,7 +998,7 @@ store, the conductor and the launcher.
 
 Each waits for what it needs -- its database, its schema, the broker --
 rather than exiting, and writes this file once it serves
-(meridian_runtime::Ready). The probe looks for it, so a rollout waits for a
+(meridian_member::Ready). The probe looks for it, so a rollout waits for a
 component that is still waiting, where before it counted the pod ready the
 moment it started and stopped the old one (task
 kernel/upgrading-a-deployment-in-place). A file rather than a port, because a
@@ -1296,7 +1296,7 @@ comparison's 1). A store whose database is its own (<store>.database.
 existingSecret) is not counted. In ha each lake member holds 2 more for the
 write-ahead stream's writer, its batch and its position (contract v30,
 stage E). Kept in step with the pools the binaries open
-(crates/runtime/src/bin). Takes the chart.
+(crates/*-bin). Takes the chart.
 */}}
 {{- define "meridian-runtime.databaseConnections" -}}
 {{- $held := 6 -}}
@@ -1393,7 +1393,7 @@ shared ones), its memory limit as databaseMemoryLimit says. Takes the chart.
 
 {{/*
 The brought database as this release runs it, for the migration
-(MERIDIAN_BROUGHT_DATABASE; meridian_runtime::migrate_once_it_answers): its
+(MERIDIAN_BROUGHT_DATABASE; meridian_member::migrate_once_it_answers): its
 Service's name and the connections this release gives it, where it runs.
 The migration waits for a server allowing that count, so it migrates on the
 server this release starts and not on one an upgrade is about to replace:

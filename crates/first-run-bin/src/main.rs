@@ -31,7 +31,7 @@ use meridian_first_run::{
     BroughtServer, DatabaseProbe, DirectoryProbe, FirstRun, Names, ProviderProbe, Provision,
     Provisioner, SealingKey,
 };
-use meridian_runtime::{bus_from_env, required, shutdown, var};
+use meridian_member::{bus_from_env, required, shutdown, var};
 use prost::Message;
 
 const SEALING_KEY: &str = "platform.config.query.read-first-run-sealing-key";
@@ -45,7 +45,7 @@ const APPLY: &str = "platform.config.command.apply-first-run-configuration";
 const ANSWER_ON_THE_WIRE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -76,8 +76,7 @@ fn run() -> Result<(), String> {
         key: SealingKey::new(instance_id.clone()),
         names,
         cluster: Box::new(
-            ApiServer::in_cluster(meridian_runtime::clock())
-                .map_err(|failed| failed.to_string())?,
+            ApiServer::in_cluster(meridian_member::clock()).map_err(|failed| failed.to_string())?,
         ),
         probe: Box::new(Postgres),
         directory_probe: Box::new(Ldap),
@@ -306,7 +305,7 @@ impl Provisioner for Postgres {
         std::thread::scope(|threads| {
             threads
                 .spawn(|| {
-                    meridian_runtime::provision::connect_and_provision(privileged, password, plan)
+                    meridian_member::provision::connect_and_provision(privileged, password, plan)
                 })
                 .join()
                 .unwrap_or_else(|_| Err("the database could not be made".into()))

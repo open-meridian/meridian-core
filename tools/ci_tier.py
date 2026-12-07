@@ -167,7 +167,7 @@ RULES: list[tuple[list[str], dict]] = [
     # The chart and the cluster harness: every cluster run.
     (["deploy/chart/*", "e2e/cluster/*", "deploy/database/*", "deploy/backup/*"], {"clusters": ALL_CLUSTERS}),
     # Failover, the stores' takeover and fencing, their migrations.
-    (["e2e/failover/*", "crates/changes/*", "crates/runtime/src/member*", "crates/*/src/postgres.rs",
+    (["e2e/failover/*", "crates/changes/*", "crates/member/src/member*", "crates/*/src/postgres.rs",
       "crates/*/migrations/*", "deploy/claims-ledger.json", "tools/claims.py"],
      {"clusters": FAILOVER + ["e2e-cluster-k3d (e2e-cluster-upgrade)", "e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["e2e/backup/*", "crates/runtime/src/backup*", "crates/runtime/src/restore*"],
@@ -190,8 +190,8 @@ RULES: list[tuple[list[str], dict]] = [
     (["crates/bor/*", "e2e/orders/*", "e2e/access-per-role/*", "e2e/plugin-area/*"], {"harness": ["orders"]}),
     (["crates/config/*", "crates/conductor/*", "crates/instrument/*", "crates/street/*", "e2e/tickets/*",
       "e2e/one-id/*", "e2e/service-account/*", "e2e/archive/*"], {"harness": ["tickets"]}),
-    (["crates/runtime/*", "crates/launcher/*"], {"stages": ["sdk first-run image"],
-                                                 "clusters": ALL_CLUSTERS[:6] + FAILOVER}),
+    (["crates/runtime/*", "crates/member/*", "crates/*-bin/*", "crates/launcher/*"],
+     {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:6] + FAILOVER}),
 ]
 
 

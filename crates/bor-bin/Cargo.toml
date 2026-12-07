@@ -1,0 +1,26 @@
+[package]
+name = "meridian-bor-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The book of record's process: the meridian-bor binary"
+autobins = false
+
+[[bin]]
+name = "meridian-bor"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-bor = { path = "../bor" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-clock.workspace = true
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
