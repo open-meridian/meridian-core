@@ -573,7 +573,7 @@ fn run() -> Result<(), String> {
         // under (step 3d): the Launch sheet and the launch tool offer
         // shards and a standby pod only where it has.
         meridian_dashboard::registry::set_lease_right(
-            meridian_runtime::resilience::values_from_env()
+            meridian_member::resilience::values_from_env()
                 .filter(|values| values.stated)
                 .map(|values| values.lease_right()),
         );

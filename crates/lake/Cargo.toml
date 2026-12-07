@@ -7,6 +7,8 @@ license.workspace = true
 description = "The lake: what sources say about entities, one shape per data type, append-only and bitemporal"
 
 [dependencies]
+# Its schema migrations, as data a binary can list without linking the store.
+meridian-lake-migrations = { path = "../lake-migrations" }
 meridian-clock.workspace = true
 meridian-budget.workspace = true
 meridian-domain.workspace = true

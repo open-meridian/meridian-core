@@ -235,11 +235,48 @@ pub fn unlogged(
 pub fn logged_in(
     spec: &crate::captured::Spec,
 ) -> impl Fn(&mut postgres::Transaction<'_>, &Finding, i64) -> Result<(), postgres::Error> + '_ {
+    logged_named(spec.component, spec.prefix, spec.head)
+}
+
+/// [`record`]'s `log` by a captured store's names alone: its component, as
+/// its records name it, and its log's ([`crate::captured::log_control_named`]).
+pub fn logged_named(
+    component: &'static str,
+    prefix: &'static str,
+    head: &'static str,
+) -> impl Fn(&mut postgres::Transaction<'_>, &Finding, i64) -> Result<(), postgres::Error> {
     move |tx, finding, found_at_ns| {
-        spec.log_control(
+        crate::captured::log_control_named(
             tx,
+            prefix,
+            head,
             &crate::records::Record::Finding(crate::records::finding(
-                spec.component,
+                component,
+                meridian_domain::v1::IntegrityCheck::RowDigest,
+                finding,
+                found_at_ns,
+            )),
+            found_at_ns,
+        )
+    }
+}
+
+/// [`record`]'s `log` for a log whose bodies are bytes, the lake's: each
+/// finding appended to its control partition as its `IntegrityFinding`
+/// ([`crate::captured::log_control_bytes`]): the scrub's, and the replica
+/// scrub Job's.
+pub fn logged_bytes(
+    component: &'static str,
+    prefix: &'static str,
+    head: &'static str,
+) -> impl Fn(&mut postgres::Transaction<'_>, &Finding, i64) -> Result<(), postgres::Error> {
+    move |tx, finding, found_at_ns| {
+        crate::captured::log_control_bytes(
+            tx,
+            prefix,
+            head,
+            &crate::records::Record::Finding(crate::records::finding(
+                component,
                 meridian_domain::v1::IntegrityCheck::RowDigest,
                 finding,
                 found_at_ns,

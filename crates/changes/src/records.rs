@@ -193,6 +193,28 @@ pub fn of_change(change: &crate::Change) -> Vec<Record> {
     }
 }
 
+/// The record a book change carries, where it is a `~control` entry with
+/// one: its kind and its protobuf. The book's journal carries each entry as
+/// JSON, its `body` the base64 of the entry's own JSON, whose `record` is the
+/// kind and the base64 of the protobuf; this reads those two fields and
+/// nothing else of the entry. What the conductor's history reads of the
+/// book's control partition; anything unreadable is none.
+pub fn of_book_change(change: &crate::Change) -> Option<(String, Vec<u8>)> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let carried: Value = serde_json::from_slice(&change.body).ok()?;
+    let body = STANDARD.decode(carried.get("body")?.as_str()?).ok()?;
+    let kept: Value = serde_json::from_slice(&body).ok()?;
+    let [kind, record] = kept.get("record")?.as_array()?.as_slice() else {
+        return None;
+    };
+    Some((
+        kind.as_str()?.to_string(),
+        STANDARD.decode(record.as_str()?).ok()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

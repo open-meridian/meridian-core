@@ -604,8 +604,8 @@ build:
 	@echo "build OK: workspace compiles"
 
 # Everything that needs nothing but a toolchain: the unit tests, and the
-# integration tests that stand up their own world in-process -- the runtime's
-# wiring module on its own run, since a filter after -- applies to every
+# integration tests that stand up their own world in-process -- the conductor
+# binary crate's wiring module on its own run, since a filter after -- applies to every
 # binary a run selects, the unit tests' too -- run from the test binaries'
 # image, which nothing compiles again (ruling 1068).
 #
@@ -616,7 +616,7 @@ test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
 	if docker run --rm -e NEXTEST_PROFILE=$(NEXTEST_PROFILE) -e MERIDIAN_JUNIT_DIR=/junit -v "$(CURDIR)/.junit:/junit" \
-	    $(TESTS_IMAGE) sh -c 'run-tests --workspace --lib && run-tests -p meridian-runtime --test it -- wiring::' >$$log 2>&1; then \
+	    $(TESTS_IMAGE) sh -c 'run-tests --workspace --lib && run-tests -p meridian-conductor-bin --test it -- wiring::' >$$log 2>&1; then \
 		rm -f $$log; echo "test OK: workspace tests pass"; \
 	else \
 		echo "test FAILED; the failing tests and their output:" >&2; \
@@ -666,11 +666,13 @@ test-store: network tests-image
 		     $(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; }
 	@# The lake's speed check's figures, on every run, passing or not.
 	@grep -h 'SPEED lake' .test-store.log || echo "test-store: the lake's speed check said nothing"
-	@# The runtime's two modules of its one integration-test binary that want
-	@# Postgres, on their own: a filter after -- applies to every binary a run
-	@# selects, and would select none of the postgres suites' tests above.
+	@# The member's Postgres suites and the upgrade preflight's, each one binary
+	@# of modules selected by name, on their own: a filter after -- applies to
+	@# every binary a run selects, and would select none of the store suites'
+	@# tests above.
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-runtime --test it -- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
+		run-tests -p meridian-member --test postgres -p meridian-conductor-bin --test postgres \
+			-- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
 		>>.test-store.log 2>&1 \
 		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		     tail -40 .test-store.log >&2; \
@@ -3738,9 +3740,9 @@ chart-check:
 	echo "$$said" | grep -q "storage is one pod's" \
 		|| { echo "chart-check FAILED: a sharded instance with storage was refused without saying why: $$said" >&2; exit 1; }; \
 	echo "$$ha" | $(PY) tools/chart_shards.py shared || exit 1; \
-	echo "$$ha" | $(PY) tools/chart_shards.py copy-fixture crates/runtime/src/launcher/tests.rs || exit 1; \
+	echo "$$ha" | $(PY) tools/chart_shards.py copy-fixture crates/launcher-bin/src/launcher/tests.rs || exit 1; \
 	echo "$$ha" | sed 's/runAsNonRoot\\":true/runAsNonRoot\\":false/' \
-		| $(PY) tools/chart_shards.py copy-fixture crates/runtime/src/launcher/tests.rs 2>/dev/null \
+		| $(PY) tools/chart_shards.py copy-fixture crates/launcher-bin/src/launcher/tests.rs 2>/dev/null \
 		&& { echo "chart-check FAILED: the copy-fixture check passed a copy pod other than the launcher tests' COPY, so it proves nothing" >&2; exit 1; }; \
 	rwx="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set pluginStorage.shared.storageClassName=files \
 		--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy 2>&1)" \
@@ -4468,16 +4470,16 @@ demo: network
 	@echo "     deployment $$(cat .demo/deployment-id)"
 	@echo "3/6  resolving, missing, pulling, applying"
 	@MERIDIAN_DEPLOYMENT_ID="$$(cat .demo/deployment-id)" \
-		$(COMPOSE) run --rm --build -T tests run-tests -p meridian-runtime --test it -- end_to_end::
+		$(COMPOSE) run --rm --build -T tests run-tests -p meridian-conductor-bin --test it -- end_to_end::
 	@echo "4/6  taking the platform away"
 	@docker compose --project-directory "$(PLATFORM)" -f "$(PLATFORM)/docker-compose.yaml" stop site >/dev/null 2>&1
 	@MERIDIAN_DEPLOYMENT_ID="$$(cat .demo/deployment-id)" \
-		$(COMPOSE) run --rm -T tests run-tests -p meridian-runtime --test it -- outage:: \
+		$(COMPOSE) run --rm -T tests run-tests -p meridian-conductor-bin --test it -- outage:: \
 		|| { docker compose --project-directory "$(PLATFORM)" -f "$(PLATFORM)/docker-compose.yaml" start site >/dev/null 2>&1; exit 1; }
 	@echo "5/6  putting it back, and changing nothing else"
 	@docker compose --project-directory "$(PLATFORM)" -f "$(PLATFORM)/docker-compose.yaml" start site >/dev/null 2>&1
 	@MERIDIAN_DEPLOYMENT_ID="$$(cat .demo/deployment-id)" \
-		$(COMPOSE) run --rm -T tests run-tests -p meridian-runtime --test it -- end_to_end::
+		$(COMPOSE) run --rm -T tests run-tests -p meridian-conductor-bin --test it -- end_to_end::
 	@echo "6/6  done"
 
 # The network the platform and a deployment's runtime meet on.

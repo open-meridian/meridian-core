@@ -548,14 +548,14 @@ fn run() -> Result<(), String> {
         meridian_member::background({
             let (bus, raise_book) = (Arc::clone(&bus), raise_book.clone());
             async move {
-                meridian_runtime::shards::raise_book_until_done(
+                meridian_member::shards::raise_book_until_done(
                     Arc::clone(&bus),
                     raise_book.clone(),
-                    meridian_runtime::shards::RECORDS_WITHIN,
+                    meridian_member::shards::RECORDS_WITHIN,
                 )
                 .await;
                 stamped.serve();
-                meridian_runtime::shards::raise_book_on_new_timelines(bus, raise_book).await;
+                meridian_member::shards::raise_book_on_new_timelines(bus, raise_book).await;
             }
         });
 

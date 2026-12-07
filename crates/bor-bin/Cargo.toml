@@ -19,8 +19,6 @@ meridian-bor = { path = "../bor" }
 meridian-bus = { path = "../bus" }
 meridian-changes = { path = "../changes" }
 meridian-clock.workspace = true
-# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
-meridian-runtime = { path = "../runtime" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

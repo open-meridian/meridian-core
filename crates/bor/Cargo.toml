@@ -7,6 +7,8 @@ license.workspace = true
 description = "The deployment's book of record: its own positions, breaks and figures, journalled per account partition"
 
 [dependencies]
+# Its schema migrations, as data a binary can list without linking the store.
+meridian-bor-migrations = { path = "../bor-migrations" }
 meridian-clock.workspace = true
 meridian-domain.workspace = true
 meridian-pb.workspace = true

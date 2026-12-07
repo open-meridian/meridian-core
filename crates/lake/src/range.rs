@@ -15,6 +15,7 @@
 
 /// The hash space's highest value: `0000` to `ffff`.
 pub use meridian_bus::constants::TOP;
+pub use meridian_changes::groups::{dataset_of, parse};
 
 /// A row's place in the hash space: the first two bytes of SHA-256 over its
 /// first subject.
@@ -31,34 +32,6 @@ pub fn id(dataset: &str, lo: u16, hi: u16) -> String {
     } else {
         format!("{dataset}/{lo:04x}-{hi:04x}")
     }
-}
-
-/// A partition ID read: its dataset and its range. An ID that does not end
-/// in a range is a dataset's full range.
-pub fn parse(partition: &str) -> (&str, u16, u16) {
-    if let Some((dataset, range)) = partition.rsplit_once('/') {
-        if let Some((lo, hi)) = range.split_once('-') {
-            let hex = |said: &str| {
-                (said.len() == 4
-                    && said
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                .then(|| u16::from_str_radix(said, 16).ok())
-                .flatten()
-            };
-            if let (Some(lo), Some(hi)) = (hex(lo), hex(hi)) {
-                if lo <= hi && !dataset.is_empty() {
-                    return (dataset, lo, hi);
-                }
-            }
-        }
-    }
-    (partition, 0, TOP)
-}
-
-/// The dataset a partition is a range of.
-pub fn dataset_of(partition: &str) -> &str {
-    parse(partition).0
 }
 
 /// Whether `partition` is one of `dataset`'s ranges, the full one among them.
