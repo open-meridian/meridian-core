@@ -1,8 +1,8 @@
 //! What the dashboard keeps of data use (contract v28), in memory for tests
 //! and a deployment with no database, and in its own tables
-//! (migrations/0011_data_use.sql): each person's answer to the professional
-//! test with each answer's own record, and who could use each dataset in
-//! each month. Records are never updated nor deleted; what stands now is
+//! (crates/dashboard-migrations/migrations/0011_data_use.sql): each person's
+//! answer to the professional test with each answer's own record, and who
+//! could use each dataset in each month. Records are never updated nor deleted; what stands now is
 //! kept beside them in one step.
 
 use std::collections::BTreeMap;

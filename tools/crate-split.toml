@@ -4,7 +4,7 @@
 # the rewrites listed here; nothing else.
 #
 # INTERIM(v31b): the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
-base = "97f1137579da89db2cba2bc0026ae4957ec24173"
+base = "0c9d0be2ec39bb6dd2a9ed6f941118809238f39c"
 
 # ── meridian-dashboard-base: the dashboard's clock, page kit, records, custody
 #    and health, its brand and its terminal's bounds: what every part reads.
