@@ -1,0 +1,47 @@
+[package]
+name = "meridian-member"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What every Meridian component's process shares: its bus, its key, its environment, its writer's lease and its database"
+
+[lib]
+doctest = false
+
+[features]
+# The servers a test stands in for a database with (reach.rs), for the tests
+# of a crate that attempts a database through this one.
+fakes = ["dep:libc"]
+
+[dependencies]
+meridian-clock.workspace = true
+meridian-budget.workspace = true
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-first-run = { path = "../first-run" }
+meridian-pb.workspace = true
+meridian-domain.workspace = true
+postgres.workspace = true
+# An attempt at a database that can be stopped at its bound (reach.rs).
+tokio-postgres.workspace = true
+serde_json.workspace = true
+# A writer's lease, a Kubernetes Lease in its own namespace, over the
+# in-cluster API with the pod's service account, as first run reaches it.
+reqwest.workspace = true
+libc = { workspace = true, optional = true }
+prost.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+libc.workspace = true
+# The lease's election over a simulated network, in virtual time, with
+# links cut and held on a seeded schedule (ruling 1105).
+turmoil = "0.6"
+# turmoil's network seeded per run, so a seed is the same run every time.
+rand = { version = "0.8", features = ["small_rng"] }
+tracing-subscriber.workspace = true
+# The member's loops on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }

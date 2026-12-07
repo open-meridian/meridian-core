@@ -761,7 +761,7 @@ pub const SCHEMA_LOCK_WAITS_AT_MOST: std::time::Duration = std::time::Duration::
 /// until it lets it go), waited for at most `wait` (review c5w3 L-c). Cut
 /// off by the network alone, a migration's server session lives on holding
 /// the lock until its keepalive ends it; the migration applied again
-/// (meridian_runtime::migrate_once_it_answers) would wait for it past its
+/// (meridian_member::migrate_once_it_answers) would wait for it past its
 /// bound. Only the lock's wait is bounded: the migration's own statements
 /// wait as they did. Refused past `wait` (SQLSTATE 55P03, lock not
 /// available).

@@ -134,7 +134,7 @@ fn rows_owner(groups: Groups, name: &str, topic: &str, zero: &str, one: &str) ->
 }
 
 /// Whether a lake member of a writer group past the first serves `topic`:
-/// what `bin/lake.rs` gives its `serve_only` (cited in the test below).
+/// what `lake-bin/src/main.rs` gives its `serve_only` (cited in the test below).
 /// Every other topic is group 0's alone.
 fn served_past_the_first(topic: &str) -> bool {
     meridian_lake::service::is_record_write(topic)
@@ -162,8 +162,8 @@ const CONTROL_NO_CLOSURE: [&str; 1] = ["RecordRestoreResumed"];
 /// serves -- both ways. Test-only: nothing routes by the table until v32.3.
 #[test]
 fn each_requests_routing_key_is_its_stores_owner_closure() {
-    let book = include_str!("bin/bor.rs");
-    let lake = include_str!("bin/lake.rs");
+    let book = include_str!("../../bor-bin/src/main.rs");
+    let lake = include_str!("../../lake-bin/src/main.rs");
     // The closures the binaries install, as the tests below call them.
     assert!(
         holds(
@@ -599,7 +599,7 @@ fn each_stamped_instance_field_is_held_by_its_store() {
 /// line of code, not a comment.
 #[test]
 fn the_dashboard_binary_serves_its_operations_not_served_yet() {
-    let dashboard = include_str!("bin/dashboard.rs");
+    let dashboard = include_str!("../../dashboard-bin/src/main.rs");
     let call = squeezed("meridian_dashboard::not_served::serve(&app.bus);");
     assert!(
         dashboard.lines().any(|line| squeezed(line) == call),

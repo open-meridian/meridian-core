@@ -6885,7 +6885,7 @@ def refused_between(s, what, windows):
 
 
 # A writer a move deposes steps down at its next look at its database's
-# timeline, one every TIMELINE_LOOK_SECONDS (crates/runtime/src/member.rs,
+# timeline, one every TIMELINE_LOOK_SECONDS (crates/member/src/member.rs,
 # TIMELINE_LOOK_EVERY), and its container starts again a second or two
 # later: neither has happened yet as a phase's last move returns (the
 # review of 9c382a7f, finding 1). The writers' restarts are read once they

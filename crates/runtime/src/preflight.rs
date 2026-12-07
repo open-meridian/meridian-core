@@ -39,6 +39,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use meridian_member::reach::with_causes;
 use prost::Message;
 use serde_json::{json, Value};
 
@@ -809,24 +810,6 @@ impl Inputs {
 /// inside the hook's five-minute deadline; a database that is truly not
 /// there still blocks, after it, saying why.
 pub const DATABASE_WAITS_AT_MOST: Duration = Duration::from_secs(180);
-
-/// An error and its causes. The Postgres client's own words name only the
-/// kind -- "error connecting to server" -- and keep why (refused, timed out,
-/// no such host) as its source, which is what an operator reading a blocked
-/// upgrade needs.
-pub fn with_causes(failed: &dyn std::error::Error) -> String {
-    let mut said = failed.to_string();
-    let mut cause = failed.source();
-    while let Some(next) = cause {
-        let next_said = next.to_string();
-        if !said.ends_with(&next_said) {
-            said.push_str(": ");
-            said.push_str(&next_said);
-        }
-        cause = next.source();
-    }
-    said
-}
 
 /// `attempt` until it succeeds or `deadline` passes, looking again every
 /// `every`; at least once, however late. The last failure, and how long it

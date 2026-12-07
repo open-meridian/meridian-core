@@ -1,0 +1,23 @@
+[package]
+name = "meridian-street-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The street store's process: the meridian-street binary"
+autobins = false
+
+[[bin]]
+name = "meridian-street"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-street = { path = "../street" }
+meridian-changes = { path = "../changes" }
+postgres.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

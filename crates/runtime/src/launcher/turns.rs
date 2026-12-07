@@ -36,7 +36,7 @@ pub fn make_if_waited_for<T>(
     make()
 }
 
-/// A create, in its turn (`Launcher::create` in `bin/launcher.rs`):
+/// A create, in its turn (`Launcher::create` in `launcher-bin/src/main.rs`):
 /// `launching` held while it is `prepare`d -- its look for a workload, its
 /// account and Leases, its storage claim and copy -- and its Deployment
 /// `make`, made last ([`make_if_waited_for`]). Refused as its turn comes

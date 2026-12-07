@@ -333,7 +333,7 @@ pub fn notices_of(records: &AccessRecords, transitions: &[Transition], now_ns: i
 
 /// Judge the monitor's whole minutes every [`JUDGE_EVERY_SECS`] from now on,
 /// keeping each episode's notices. The task is handed back, for the
-/// component to end before its runtime stops (meridian_runtime::keep).
+/// component to end before its runtime stops (meridian_member::keep).
 pub fn judge_forever(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(JUDGE_EVERY_SECS));

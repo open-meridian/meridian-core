@@ -12,11 +12,11 @@
 //! Who this serves is launch configuration and never what registers: a plugin
 //! that named its own roles would be choosing its own privileges.
 
-use meridian_runtime::lease::KubeLeases;
-use meridian_runtime::sidecar_serving::{serve, serve_as_shards, MakeBus, Serving};
-use meridian_runtime::{
+use meridian_member::lease::KubeLeases;
+use meridian_member::{
     bus_from_env, bus_from_env_writing_ahead, names_from, required, stopping, var,
 };
+use meridian_runtime::sidecar_serving::{serve, serve_as_shards, MakeBus, Serving};
 use std::sync::Arc;
 
 use meridian_sidecar::front_door::Verifier;
@@ -27,7 +27,7 @@ use meridian_sidecar::{Identity, DEFAULT_BIND};
 const DASHBOARD_KEYS: &str = "/etc/meridian/dashboard-keys";
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

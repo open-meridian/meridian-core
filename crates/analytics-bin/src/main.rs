@@ -17,13 +17,13 @@ use meridian_analytics::service::{self, Config, Coordinator};
 use meridian_analytics::standing::{self, BusPeers};
 use meridian_analytics::{engine_version, queue, worker, INSTANCE};
 use meridian_analytics_engine::graph::Cache;
-use meridian_runtime::{bus_from_env, clock, on_runtime, shutdown, var, Ready, VERSION};
+use meridian_member::{bus_from_env, clock, on_runtime, shutdown, var, Ready, VERSION};
 
 /// How many units' parts a worker keeps, losable (Q12).
 const UNITS_KEPT: usize = 4_096;
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -89,7 +89,7 @@ fn run() -> Result<(), String> {
     // This coordinator's name among the others, its pod's (question 13):
     // where none is given, one of its own, never another's.
     let member = {
-        let pod = meridian_runtime::member::member_name();
+        let pod = meridian_member::member::member_name();
         if pod.is_empty() {
             format!("coordinator-{:x}", std::process::id())
         } else {
@@ -102,7 +102,7 @@ fn run() -> Result<(), String> {
     on_runtime(async move {
         let bus = bus_from_env(&instance_id).await?;
         // Its own hop's ages, to the monitor (W4.16; ruling 606).
-        meridian_runtime::background(meridian_runtime::report_latency_forever(Arc::clone(&bus)));
+        meridian_member::background(meridian_member::report_latency_forever(Arc::clone(&bus)));
         // The units' work queue on JetStream, where the broker keeps one
         // (step 3b; broker.jetstream.replicas: 3); the queue group otherwise.
         // Never an outage of its own: where the stream cannot be made in a
@@ -138,7 +138,7 @@ fn run() -> Result<(), String> {
             if let Some(units) = &queue {
                 let units = Arc::clone(units);
                 let taking = Arc::clone(&cache);
-                meridian_runtime::background(async move {
+                meridian_member::background(async move {
                     if let Err(failed) = units.work(taking).await {
                         tracing::error!("{failed}; stopping, to be restarted");
                         std::process::exit(1);

@@ -1,0 +1,30 @@
+[package]
+name = "meridian-conductor-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The deployment's end of the link to the platform, as its own process: the meridian-conductor binary"
+autobins = false
+
+[[bin]]
+name = "meridian-conductor"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-conductor = { path = "../conductor" }
+meridian-config = { path = "../config" }
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+postgres.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use meridian_lake::store::StoreError;
 use meridian_lake::PostgresStore;
-use meridian_runtime::{
+use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
     wait_for_store, Ready, Wait,
 };
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -41,7 +41,7 @@ fn main() {
 /// A lake reader's following: each change applied to its hot layer.
 struct LakeFollows(Arc<meridian_lake::hot::HotStore>);
 
-impl meridian_runtime::member::Apply for LakeFollows {
+impl meridian_member::member::Apply for LakeFollows {
     fn apply(&self, partition: &str, changes: &[meridian_changes::Change]) {
         self.0.follow(partition, changes);
     }
@@ -55,7 +55,7 @@ fn run() -> Result<(), String> {
     // Every path this member needs, probed from inside its pod: what
     // `meridian status` and `doctor` read (step 3b).
     if std::env::args().nth(1).as_deref() == Some("probe") {
-        return meridian_runtime::probe::run(&meridian_runtime::probe::Paths {
+        return meridian_member::probe::run(&meridian_member::probe::Paths {
             component: "lake",
             domain: Some("lake"),
             database: Some("MERIDIAN_LAKE_DATABASE_URL"),
@@ -70,9 +70,9 @@ fn run() -> Result<(), String> {
             // 6.4): made, with its roles and each component's login, by its
             // superuser before its schema is applied.
             if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
-                meridian_runtime::provision::provision_brought(&serving, &url)?;
+                meridian_member::provision::provision_brought(&serving, &url)?;
             }
-            meridian_runtime::migrate_once_it_answers(
+            meridian_member::migrate_once_it_answers(
                 "the lake's database",
                 &url,
                 |url| PostgresStore::connect(url, 1).map_err(|failed| failed.to_string()),
@@ -90,14 +90,14 @@ fn run() -> Result<(), String> {
             })
             .map_err(|failed| format!("the lake's schema could not be applied: {failed}"))?;
             return match var("MERIDIAN_SERVING_DATABASE_URL") {
-                Some(serving) => meridian_runtime::grant_serving(&url, &serving),
+                Some(serving) => meridian_member::grant_serving(&url, &serving),
                 None => Ok(()),
             };
         }
         // One scrub at once, from inside the pod (step 3b): what it found,
         // as JSON.
         Some("scrub") => {
-            let said = meridian_runtime::scrub::run_once(
+            let said = meridian_member::scrub::run_once(
                 "lake",
                 || {
                     let store =
@@ -132,7 +132,7 @@ fn run() -> Result<(), String> {
         0
     };
     // Its own database login and its sessions' bounds (section 10a).
-    meridian_runtime::serve_database_as("lake");
+    meridian_member::serve_database_as("lake");
     // Its databases (step 3d; section 6.4; `lake.databases`): its group
     // writes to database `group mod count`, and reads fan out over them all.
     let databases = meridian_changes::databases::Databases::from_env("lake", &url)?;
@@ -221,7 +221,7 @@ fn run() -> Result<(), String> {
     // The deployment every change is made in, and the writer's epoch,
     // adopted before the first batch (step 3a; ruling 1060).
     meridian_changes::set_origin(&var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default());
-    let member = meridian_runtime::member::Member::from_env("lake", Some("lake"))?;
+    let member = meridian_member::member::Member::from_env("lake", Some("lake"))?;
     // A reader's record-read replica, made before the runtime and held here,
     // as the primary is, so its blocking client closes its connections after
     // the runtime has stopped, never on its worker (contract v30, stage D;
@@ -248,7 +248,7 @@ fn run() -> Result<(), String> {
     on_runtime(async {
         // Its working budget (stage M): the limit's share, less the hot
         // layer's bounds and the held answers' budget.
-        meridian_runtime::install_budget(
+        meridian_member::install_budget(
             "lake",
             (bounds.latest_bytes + bounds.listings_bytes + meridian_lake::pages::MOST_BYTES) as u64,
         )?;
@@ -258,14 +258,14 @@ fn run() -> Result<(), String> {
         // ruled 2026-11-15): what the control group's sweep waits on before
         // it moves a range home to another database.
         let revision = meridian_changes::members::revision(
-            meridian_runtime::VERSION,
+            meridian_member::VERSION,
             databases.count(),
             groups.count(),
             None,
         );
         {
             let home = Arc::clone(&every_database[0]);
-            meridian_runtime::member::keep_seen(
+            meridian_member::member::keep_seen(
                 "lake",
                 &instance_id,
                 revision.clone(),
@@ -279,7 +279,7 @@ fn run() -> Result<(), String> {
                         started,
                         now,
                         groups.mine(),
-                        &meridian_runtime::member::serving_mode(),
+                        &meridian_member::member::serving_mode(),
                     )
                     .map_err(|failed| failed.to_string())
                 },
@@ -295,7 +295,7 @@ fn run() -> Result<(), String> {
         // too (finding 3).
         let another_serves = {
             let home = Arc::clone(&every_database[0]);
-            let me = meridian_runtime::member::seen_as(&instance_id);
+            let me = meridian_member::member::seen_as(&instance_id);
             let watch = std::sync::Mutex::new(meridian_changes::members::Watch::new(
                 groups.mine(),
                 &revision,
@@ -313,7 +313,7 @@ fn run() -> Result<(), String> {
         // one lease duration.
         let member = member.deferring_to_newer({
             let home = Arc::clone(&every_database[0]);
-            let me = meridian_runtime::member::seen_as(&instance_id);
+            let me = meridian_member::member::seen_as(&instance_id);
             let newer = std::sync::Mutex::new(meridian_changes::members::Newer::new(
                 groups.mine(),
                 &revision,
@@ -337,7 +337,7 @@ fn run() -> Result<(), String> {
                     format!("the ranges' writer groups could not be read: {failed}")
                 })?;
                 let reading = Arc::clone(&record);
-                meridian_runtime::background(async move {
+                meridian_member::background(async move {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         let record = Arc::clone(&reading);
@@ -357,7 +357,7 @@ fn run() -> Result<(), String> {
             // hot layer holds anything.
             let start = tokio::task::block_in_place(|| record.heads())
                 .map_err(|failed| format!("the lake's heads could not be read: {failed}"))?;
-            let followed = meridian_runtime::member::Followed::from_heads(start);
+            let followed = meridian_member::member::Followed::from_heads(start);
             // Its replies' watermarks: what it has applied, for an answer
             // from its hot layer (spec section 5).
             let applied = Arc::clone(&followed);
@@ -380,10 +380,10 @@ fn run() -> Result<(), String> {
             )?;
             let reporting = bus.clone();
             let schema = meridian_lake::migrations::latest();
-            meridian_runtime::background(async move {
+            meridian_member::background(async move {
                 report_inward_forever(reporting, "lake", schema).await
             });
-            meridian_runtime::background(meridian_runtime::report_latency_forever(bus.clone()));
+            meridian_member::background(meridian_member::report_latency_forever(bus.clone()));
             tracing::info!(
                 instance_id,
                 answers_at_once,
@@ -400,7 +400,7 @@ fn run() -> Result<(), String> {
         // once this member holds its lease, a signal while it is still
         // starting, or waiting on the broker to say it serves, is kept and
         // answered by giving the lease up, never by ending where it stands.
-        let mut told = meridian_runtime::stopping();
+        let mut told = meridian_member::stopping();
         // A standby told to stop holds nothing and stops at once; a stop
         // that lands while it takes the lease lets the take finish, then
         // gives the lease up (ruled 2026-11-15).
@@ -496,7 +496,7 @@ fn run() -> Result<(), String> {
                 meridian_lake::service::owner_of_write(groups, topic, envelope)
             });
             let reading = Arc::clone(&record);
-            meridian_runtime::background(async move {
+            meridian_member::background(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     let record = Arc::clone(&reading);
@@ -551,8 +551,8 @@ fn run() -> Result<(), String> {
             if !groups.holds_control() {
                 break;
             }
-            meridian_runtime::scrub::forever("lake", move || {
-                meridian_runtime::scrub::run_once(
+            meridian_member::scrub::forever("lake", move || {
+                meridian_member::scrub::run_once(
                     "lake",
                     || {
                         let store = PostgresStore::connect(&scrubbing, 1)
@@ -592,13 +592,13 @@ fn run() -> Result<(), String> {
                 )
                 .waiting_for_rollout(
                     revision.clone(),
-                    meridian_runtime::member::seen_every_and_within().1,
+                    meridian_member::member::seen_every_and_within().1,
                 )
                 .logging(),
             );
             meridian_lake::partition_moves::serve(&bus, &mover);
             if groups.several() {
-                meridian_runtime::background(async move {
+                meridian_member::background(async move {
                     loop {
                         let mover = Arc::clone(&mover);
                         let moved = tokio::task::spawn_blocking(move || mover.rebalance().len())
@@ -659,12 +659,12 @@ fn run() -> Result<(), String> {
             lake.with_write_ahead(client.clone());
             let writing = Arc::clone(&lake);
             let stepping = holding.stepping_down();
-            meridian_runtime::background(async move {
+            meridian_member::background(async move {
                 if let Err(failed) =
                     meridian_lake::write_ahead::write_forever(writing, client, bounds, |why| {
                         match why {
-                            Some(why) => meridian_runtime::member::said().set_waiting(why),
-                            None => meridian_runtime::member::said().done_waiting(),
+                            Some(why) => meridian_member::member::said().set_waiting(why),
+                            None => meridian_member::member::said().done_waiting(),
                         }
                     })
                     .await
@@ -678,11 +678,11 @@ fn run() -> Result<(), String> {
         // the component's health and schema, never a row or a dataset.
         let reporting = bus.clone();
         let schema = meridian_lake::migrations::latest();
-        meridian_runtime::background(async move {
+        meridian_member::background(async move {
             report_inward_forever(reporting, "lake", schema).await
         });
         // Its own hop's ages, to the monitor (W4.16; ruling 606).
-        meridian_runtime::background(meridian_runtime::report_latency_forever(bus.clone()));
+        meridian_member::background(meridian_member::report_latency_forever(bus.clone()));
 
         tracing::info!(
             instance_id,
@@ -729,7 +729,7 @@ fn run() -> Result<(), String> {
             .serve_on_until_another_group_serves(
                 groups.mine(),
                 groups.count(),
-                meridian_runtime::now_ns(),
+                meridian_member::now_ns(),
                 another_serves,
                 &bus,
                 move || {
@@ -829,7 +829,7 @@ fn lake_replica(
             .map(|store| store.with_groups(groups).with_databases(databases.count()))
             .map_err(|failed| failed.to_string())
     };
-    let first = meridian_runtime::read_replica(
+    let first = meridian_member::read_replica(
         "the lake's read replica",
         &meridian_changes::databases::read_url_var("lake", 0),
         connect,

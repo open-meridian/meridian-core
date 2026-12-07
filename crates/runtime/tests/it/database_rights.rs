@@ -40,30 +40,12 @@ const SCHEMA: &str = "public";
 /// The migrate Job's containers, in its order (deploy/chart/templates/
 /// migrate-job.yaml): each binary, and the variable naming its database.
 const JOB: [(&str, &str); 6] = [
-    (
-        env!("CARGO_BIN_EXE_meridian-conductor"),
-        "MERIDIAN_CONFIG_DATABASE_URL",
-    ),
-    (
-        env!("CARGO_BIN_EXE_meridian-street"),
-        "MERIDIAN_STREET_DATABASE_URL",
-    ),
-    (
-        env!("CARGO_BIN_EXE_meridian-bor"),
-        "MERIDIAN_BOR_DATABASE_URL",
-    ),
-    (
-        env!("CARGO_BIN_EXE_meridian-lake"),
-        "MERIDIAN_LAKE_DATABASE_URL",
-    ),
-    (
-        env!("CARGO_BIN_EXE_meridian-dashboard"),
-        "MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL",
-    ),
-    (
-        env!("CARGO_BIN_EXE_meridian-instrument"),
-        "MERIDIAN_DATABASE_URL",
-    ),
+    ("meridian-conductor", "MERIDIAN_CONFIG_DATABASE_URL"),
+    ("meridian-street", "MERIDIAN_STREET_DATABASE_URL"),
+    ("meridian-bor", "MERIDIAN_BOR_DATABASE_URL"),
+    ("meridian-lake", "MERIDIAN_LAKE_DATABASE_URL"),
+    ("meridian-dashboard", "MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL"),
+    ("meridian-instrument", "MERIDIAN_DATABASE_URL"),
 ];
 
 /// A privilege Postgres has for a kind of object, and the table's word for it
@@ -273,11 +255,12 @@ fn deployed(tag: &str) -> Deployed {
         made_by: BTreeMap::new(),
     };
 
-    for (binary, variable) in JOB {
+    for (name, variable) in JOB {
         let before = objects(&mut deployed.admin());
-        migrate(binary, variable, &deployed.migrating, &deployed.serving);
+        let binary = crate::binary(name);
+        migrate(&binary, variable, &deployed.migrating, &deployed.serving);
         let after = objects(&mut deployed.admin());
-        let name = binary.rsplit('/').next().unwrap_or(binary).to_string();
+        let name = name.to_string();
         let new = after.into_iter().filter(|o| !before.contains(o));
         deployed
             .made_by

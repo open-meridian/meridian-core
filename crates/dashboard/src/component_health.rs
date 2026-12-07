@@ -43,7 +43,7 @@ use crate::web::App;
 pub const READ_COMPONENT_HEALTH: &str = "platform.deployment.query.read-component-health";
 
 /// How often the dashboard asks: 20 s, a member's report interval
-/// (`meridian_runtime::REPORT_INWARD_EVERY`), so a member's words are judged
+/// (`meridian_member::REPORT_INWARD_EVERY`), so a member's words are judged
 /// within 40 s of its saying them -- the refused notice within its 120 s
 /// (the consensus of 2026-11-28, part 2 (B)). No bound of the judge's but
 /// [`UNHEARD_ASKS`] is counted in asks: the others are hours by the clock.

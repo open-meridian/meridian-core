@@ -23,7 +23,9 @@ tools/pre_push.py reads them (tomllib, no cargo), and to these rules:
   - a component crate on libraries and on its own component's crates;
   - a binary crate on libraries and its own component's crates, and on
     another component's crate only through `exceptions`;
-  - nothing depends on a binary crate, a test's dev edge included;
+  - nothing depends on a binary crate, a test's dev edge included, but for
+    a binary crate's normal edge to another listed in its `exceptions` with
+    a reason that starts with INTERIM_EDGE, the marker of the interim;
   - dev edges are otherwise exempt from the layers, but listed;
   - `relinks` is the binary crates that reach a crate by its normal edges,
     and each store crate and each of the dashboard's crates has one.
@@ -55,6 +57,9 @@ TABLE = "tools/crate-layers.toml"
 GENERATED = "crates/grants/src/broker_tables.rs"
 KINDS = ("library", "component", "binary", "test")
 KEYS = {"kind", "component", "deps", "dev", "exceptions", "relinks"}
+# INTERIM(v31b): a binary crate may reach the runtime crate, whose component modules it still calls, by an exception whose reason starts with this; deleted when those modules have moved.
+INTERIM_VERSION = "v31b"
+INTERIM_EDGE = f"INTERIM({INTERIM_VERSION}):"
 # The crates that own a store (the configuration store is the conductor's):
 # each says which binaries link it again when it changes.
 STORES = ("meridian-bor", "meridian-lake", "meridian-street", "meridian-instrument", "meridian-config")
@@ -154,10 +159,13 @@ def check(root: pathlib.Path) -> list[str]:
             for dep in sorted(listed - edges[field]):
                 failures.append(f"{name} -> {dep}: listed in {field}, and Cargo.toml has no such edge")
         # The layers, over what Cargo.toml says.
+        exceptions = t.get("exceptions", {})
         for dep in sorted(edges["deps"] | edges["dev"]):
             if kind.get(dep) == "binary":
+                if t["kind"] == "binary" and dep in edges["deps"] and \
+                        str(exceptions.get(dep, "")).startswith(INTERIM_EDGE):
+                    continue
                 failures.append(f"{name} -> {dep}: nothing depends on a binary crate")
-        exceptions = t.get("exceptions", {})
         for dep in sorted(edges["deps"]):
             theirs = kind.get(dep)
             if theirs is None or theirs == "binary":
@@ -351,6 +359,24 @@ exceptions = { m-config = "planted" }
         'deps = ["m-clock"]\nrelinks = ["m-runtime"]\n[crates.m-sidecar]', 'deps = ["m-clock"]\n[crates.m-sidecar]')),
         "m-bor: a store's or the dashboard's crate with no `relinks`")
 
+    # A binary crate on another: only by an exception whose reason starts
+    # with INTERIM_EDGE; with none, or with a reason not so marked, refused.
+    c = dict(crates, **{"bor-bin": manifest("m-bor-bin", ["m-bor", "m-runtime"])})
+    marked = f'exceptions = {{ m-runtime = "{INTERIM_EDGE} the modules it calls are there" }}\n'
+    interim = table.replace('relinks = ["m-runtime"]', 'relinks = ["m-bor-bin", "m-runtime"]') + '''
+[crates.m-bor-bin]
+kind = "binary"
+component = "bor"
+deps = ["m-bor", "m-runtime"]
+''' + marked
+    expect("a binary crate's edge to another, marked", run(c, interim))
+    expect("a binary crate's edge to another with no exception",
+           run(c, interim.replace(marked, "")),
+           "m-bor-bin -> m-runtime: nothing depends on a binary crate")
+    expect("a binary crate's edge to another, its reason not marked",
+           run(c, interim.replace(f'"{INTERIM_EDGE} the modules', '"the modules')),
+           "m-bor-bin -> m-runtime: nothing depends on a binary crate")
+
     # A crate with no table, and a table with no crate.
     expect("a crate with no table", run(crates, table.replace("[crates.m-clock]", "[crates.m-gone]")),
            "m-clock: a workspace crate with no table", "m-gone: a table in")
@@ -373,7 +399,8 @@ exceptions = { m-config = "planted" }
     if failures:
         print("check-layers self-test FAILED:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
-    print("check-layers self-test OK: a component on another component, anything on a binary crate, an "
+    print("check-layers self-test OK: a component on another component, anything on a binary crate, a "
+          "binary crate on another but by an exception marked as an interim, an "
           "unlisted edge, a library on a component and an exception with no reason are refused; and the "
           "relink check refuses another binary's edge to a store, a list missing a dependent and a store "
           "with none")

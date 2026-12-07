@@ -1,0 +1,25 @@
+[package]
+name = "meridian-dashboard-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's process: the meridian-dashboard binary"
+autobins = false
+
+[[bin]]
+name = "meridian-dashboard"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-dashboard = { path = "../dashboard" }
+meridian-first-run = { path = "../first-run" }
+# INTERIM(v31b): the component modules this binary calls are the runtime crate's until each moves to its component's crate.
+meridian-runtime = { path = "../runtime" }
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

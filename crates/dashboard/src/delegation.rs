@@ -384,7 +384,7 @@ pub const REMOVALS_OWED_EVERY: std::time::Duration = std::time::Duration::from_s
 /// given their records (review-core-3b B): one ask, said where it gave any.
 /// The dashboard asks at start and every [`REMOVALS_OWED_EVERY`] after, each
 /// failed ask tried again with a growing pause
-/// (`meridian_runtime::again_every`).
+/// (`meridian_member::again_every`).
 pub async fn removals_owed(
     delegations: &Delegations,
     clock: &dyn crate::clock::Clock,

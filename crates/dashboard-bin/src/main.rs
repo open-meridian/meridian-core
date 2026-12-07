@@ -28,7 +28,7 @@ use meridian_dashboard::signing::Signer;
 use meridian_dashboard::{
     refresh, refresh_forever, router, App, RecordsCache, Sessions, WizardSession,
 };
-use meridian_runtime::{
+use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Wait,
 };
 
@@ -36,7 +36,7 @@ use meridian_runtime::{
 const SIGNING_KEY: &str = "/etc/meridian/dashboard-signing";
 
 fn main() {
-    meridian_runtime::answer_version();
+    meridian_member::answer_version();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -56,7 +56,7 @@ fn run() -> Result<(), String> {
     // every branch, and the Job cannot know which the wizard chose.
     if std::env::args().nth(1).as_deref() == Some("migrate") {
         let url = required("MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL")?;
-        meridian_runtime::migrate_once_it_answers(
+        meridian_member::migrate_once_it_answers(
             "the dashboard's database",
             &url,
             |url| Database::connect(url, 1),
@@ -66,7 +66,7 @@ fn run() -> Result<(), String> {
         tracing::info!("the dashboard's schema is applied");
         // The table belongs to the role that just made it.
         return match var("MERIDIAN_SERVING_DATABASE_URL") {
-            Some(serving) => meridian_runtime::grant_serving(&url, &serving),
+            Some(serving) => meridian_member::grant_serving(&url, &serving),
             None => Ok(()),
         };
     }
@@ -289,7 +289,7 @@ fn run() -> Result<(), String> {
     // Before the runtime starts, because this is the blocking Postgres
     // client and it makes a runtime of its own: used or dropped inside one it
     // panics, and dropping the pool's other connections while unwinding
-    // aborts (meridian_runtime::on_runtime).
+    // aborts (meridian_member::on_runtime).
     //
     // Connected and verified here rather than at App construction, so a
     // database that is not there yet is waited for, saying so, rather than
@@ -302,7 +302,7 @@ fn run() -> Result<(), String> {
     // making the database.
     let signs_people_in = provider.is_some() || directory.is_some() || accounts_url.is_some();
     // Its own database login and its sessions' bounds (section 10a).
-    meridian_runtime::serve_database_as("dashboard");
+    meridian_member::serve_database_as("dashboard");
     let database = match var("MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL") {
         Some(url) if signs_people_in => Some(wait_for_store(
             "the dashboard's database",
@@ -437,7 +437,7 @@ fn run() -> Result<(), String> {
     };
 
     // The stores are borrowed, never moved in, so they outlive the runtime
-    // (meridian_runtime::on_runtime).
+    // (meridian_member::on_runtime).
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
         let records = Arc::new(RecordsCache::default());
@@ -464,14 +464,14 @@ fn run() -> Result<(), String> {
         if let Err(failed) = refresh(&bus, &records, clock.as_ref()).await {
             tracing::warn!("the access records could not be read yet: {failed}");
         }
-        meridian_runtime::background(refresh_forever(
+        meridian_member::background(refresh_forever(
             Arc::clone(&bus),
             Arc::clone(&records),
             clock.clone(),
         ));
         // A delegation's rows recorded before access per role, rewritten once
         // to name each plugin's role, after the first records read (W6.17).
-        meridian_runtime::background(
+        meridian_member::background(
             meridian_dashboard::delegation::rewrite_once_records_are_read(
                 Arc::clone(&delegations),
                 Arc::clone(&records),
@@ -484,7 +484,7 @@ fn run() -> Result<(), String> {
         // review-core-3d F1).
         let owing = Arc::clone(&delegations);
         let owing_clock = clock.clone();
-        meridian_runtime::background(meridian_runtime::again_every(
+        meridian_member::background(meridian_member::again_every(
             "the release before's removals could not be given their records",
             meridian_dashboard::delegation::REMOVALS_OWED_EVERY,
             move || {
@@ -509,7 +509,7 @@ fn run() -> Result<(), String> {
         let sweeping_delegations = Arc::clone(&delegations);
         let sweeping_tickets = Arc::clone(&tickets);
         let sweeping_plugins = plugins.clone();
-        meridian_runtime::background(async move {
+        meridian_member::background(async move {
             let mut every = tokio::time::interval(Duration::from_secs(60));
             loop {
                 every.tick().await;
@@ -536,7 +536,7 @@ fn run() -> Result<(), String> {
                 // rotation is picked up without a restart. A sign-in that
                 // meets a key it does not know also reads them at once.
                 let refreshing = Arc::clone(&oidc);
-                meridian_runtime::background(async move {
+                meridian_member::background(async move {
                     let mut every = tokio::time::interval(Duration::from_secs(15 * 60));
                     every.tick().await;
                     loop {
@@ -616,7 +616,7 @@ fn run() -> Result<(), String> {
         meridian_dashboard::latency::serve(Arc::clone(&app));
         // Its judge: each whole minute, each episode opened or closed a
         // notice to the people it concerns (W4.16; ruling 427).
-        meridian_runtime::keep(meridian_dashboard::latency::notices::judge_forever(
+        meridian_member::keep(meridian_dashboard::latency::notices::judge_forever(
             Arc::clone(&app),
         ));
         // Each component's and plugin's health, asked of the conductor each
@@ -625,10 +625,10 @@ fn run() -> Result<(), String> {
         // to the people who look after it.
         // A gap's notice, once per gap, to every deployment admin (W10.14;
         // contract v30, stage D; `gap_found`, ruled 2026-11-11).
-        meridian_runtime::keep(meridian_dashboard::dataset_gaps::judge_forever(Arc::clone(
+        meridian_member::keep(meridian_dashboard::dataset_gaps::judge_forever(Arc::clone(
             &app,
         )));
-        meridian_runtime::keep(meridian_dashboard::component_health::judge_forever(
+        meridian_member::keep(meridian_dashboard::component_health::judge_forever(
             Arc::clone(&app),
         ));
         // The prepared change a page was opened from, and a person's own
@@ -646,7 +646,7 @@ fn run() -> Result<(), String> {
         // period, prepared through a delegation that ended, or naming an act
         // set to may not, lapses, each its own record.
         let lapsing = Arc::clone(&app);
-        meridian_runtime::background(async move {
+        meridian_member::background(async move {
             let mut every = tokio::time::interval(Duration::from_secs(60));
             loop {
                 every.tick().await;

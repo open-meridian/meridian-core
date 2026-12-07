@@ -1640,7 +1640,7 @@ interop-image:
 # asks each binary of. Given MERIDIAN_VERSION, as CI's release candidate is,
 # the runtime image is that image already. Otherwise the runtime image again,
 # built with a version: after runtime-image, whose cargo caches leave it the
-# runtime crate alone to rebuild.
+# member crate and the binaries alone to rebuild.
 version-check-image: runtime-image
 ifneq ($(MERIDIAN_VERSION),)
 	@docker tag $(RUNTIME_IMAGE) $(IMAGE_VERSION_TAG)
