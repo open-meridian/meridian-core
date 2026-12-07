@@ -8,7 +8,8 @@ The map is tools/crate-split.toml.
 The map names a base commit and what moves from there:
 
     [[move]]     a whole file, `from` -> `to`; `leave`, if given, is what
-                 stays at `from` (a re-export), else `from` goes
+                 stays at `from` (a re-export), else `from` goes; a file
+                 that is not UTF-8 text (an image) moves as its bytes
     [[take]]     the lines of `from` starting at the line `start` and ending
                  before the line `stop_before` (each found once), appended to
                  `to` in the map's order, or put before its line `before`
@@ -68,6 +69,20 @@ def git(root: pathlib.Path, *args: str, check: bool = True) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
+def shown(root: pathlib.Path, base: str, path: str) -> str | bytes:
+    """A file at the base: its text, or its bytes where it is not UTF-8
+    text (an image, which only a [[move]] carries)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    done = subprocess.run(["git", "-C", str(root), "show", f"{base}:{path}"], capture_output=True, env=env)
+    if done.returncode != 0:
+        raise SystemExit(f"crate_split: git show {base}:{path}: {done.stderr.decode(errors='replace').strip()}")
+    try:
+        # As text=True reads it, newlines universal.
+        return done.stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        return done.stdout
+
+
 def read_map(root: pathlib.Path, text: str | None = None) -> dict:
     data = tomllib.loads(text if text is not None else (root / MAP).read_text(encoding="utf-8"))
     for key in ("move", "take", "new", "rewrite"):
@@ -82,12 +97,12 @@ def crate_dir(path: str) -> str | None:
     return parts[1] if len(parts) > 2 and parts[0] == "crates" else None
 
 
-def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | None], list[str]]:
+def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | bytes | None], list[str]]:
     """What the map makes, by path (None: the path goes), from its base; and
     what is wrong with the map itself."""
     base = m["base"]
     problems: list[str] = []
-    out: dict[str, str | None] = {}
+    out: dict[str, str | bytes | None] = {}
 
     def exists_at_base(path: str) -> bool:
         return subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{base}:{path}"],
@@ -102,7 +117,7 @@ def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | None], list[str]]
         if not exists_at_base(src):
             problems.append(f"[[move]] {src}: not a file at the base {base[:12]}")
             continue
-        out[dst] = git(root, "show", f"{base}:{src}")
+        out[dst] = shown(root, base, src)
         if "leave" in entry:
             out[src] = entry["leave"]
             problems += hand_written(src, entry["leave"])
@@ -113,8 +128,11 @@ def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | None], list[str]]
         if not exists_at_base(src) and src not in out:
             problems.append(f"[[take]] {src}: not a file at the base {base[:12]}")
             continue
-        lines = (out[src] if src in out and out[src] is not None else git(root, "show", f"{base}:{src}")) \
-            .splitlines(keepends=True)
+        whole = out[src] if src in out and out[src] is not None else shown(root, base, src)
+        if isinstance(whole, bytes):
+            problems.append(f"[[take]] {src}: not text; only a [[move]] carries a file's bytes")
+            continue
+        lines = whole.splitlines(keepends=True)
         starts = [i for i, line in enumerate(lines) if line.rstrip("\n") == entry["start"]]
         stops = [i for i, line in enumerate(lines) if line.rstrip("\n") == entry["stop_before"]]
         if len(starts) != 1 or len(stops) != 1 or stops[0] <= starts[0]:
@@ -138,9 +156,12 @@ def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | None], list[str]]
         out[dst] = ((out.get(dst) or "") + "".join(taken)).rstrip("\n") + "\n"
     for entry in m["rewrite"]:
         path = entry["path"]
-        text = out[path] if path in out else (git(root, "show", f"{base}:{path}") if exists_at_base(path) else None)
+        text = out[path] if path in out else (shown(root, base, path) if exists_at_base(path) else None)
         if text is None:
             problems.append(f"[[rewrite]] {path}: no such file at the base or made by the map")
+            continue
+        if isinstance(text, bytes):
+            problems.append(f"[[rewrite]] {path}: not text; only a [[move]] carries a file's bytes")
             continue
         count = text.count(entry["old"])
         if count == 0:
@@ -178,7 +199,10 @@ def apply(root: pathlib.Path) -> int:
             target.unlink(missing_ok=True)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        if isinstance(text, bytes):
+            target.write_bytes(text)
+        else:
+            target.write_text(text, encoding="utf-8")
     print(f"crate_split apply: {len(out)} file(s) written from {MAP} at its base")
     return 0
 
@@ -226,7 +250,7 @@ def check(root: pathlib.Path, base: str) -> int:
                         failures.append(f"{path}: the map moves it away, and it is still here")
                 elif not there.is_file():
                     failures.append(f"{path}: the map makes it, and it is not here")
-                elif there.read_text(encoding="utf-8") != text:
+                elif (there.read_bytes() if isinstance(text, bytes) else there.read_text(encoding="utf-8")) != text:
                     failures.append(f"{path}: not what the map makes from its base; a move carries "
                                     "nothing else (run tools/crate_split.py apply and diff)")
                 else:
@@ -268,6 +292,8 @@ def self_test() -> int:
         write("crates/c/src/lib.rs", "pub fn c() {}\n\n#[cfg(test)]\nmod tests;\n")
         write("crates/c/src/more.rs", "pub fn more() {}\n")
         write("tools/.keep", "")
+        IMAGE = b"\x89PNG\r\n\x1a\n\x00\xff\r"
+        (root / "crates/a/icon.png").write_bytes(IMAGE)
         g("add", "-A")
         g("commit", "-qm", "base")
         base = g("rev-parse", "HEAD").strip()
@@ -281,7 +307,8 @@ def self_test() -> int:
                   'start = "fn after() {}"\nstop_before = "fn last() {}"\nbefore = "#[cfg(test)]"\n'
                   '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/c/src/more.rs"\n'
                   'start = "fn last() {}"\nstop_before = "// end"\n'
-                  '[[rewrite]]\npath = "crates/b/src/x.rs"\nold = "crate::y"\nnew = "a::y"\n')
+                  '[[rewrite]]\npath = "crates/b/src/x.rs"\nold = "crate::y"\nnew = "a::y"\n'
+                  '[[move]]\nfrom = "crates/a/icon.png"\nto = "crates/b/icon.png"\n')
         write(MAP, mapped)
         expect("apply runs", apply(root) == 0)
         expect("apply moved x.rs", (root / "crates/b/src/x.rs").read_text() == "use a::y;\npub fn x() {}\n")
@@ -293,6 +320,8 @@ def self_test() -> int:
                == "pub fn c() {}\n\nfn after() {}\n\n#[cfg(test)]\nmod tests;\n")
         expect("apply appended to a file the base has",
                (root / "crates/c/src/more.rs").read_text() == "pub fn more() {}\nfn last() {}\n")
+        expect("apply moved an image's bytes as they were", (root / "crates/b/icon.png").read_bytes() == IMAGE
+               and not (root / "crates/a/icon.png").exists())
         expect("apply left the rest", (root / "crates/a/src/lib.rs").read_text()
                == "pub mod x;\n\nfn kept() {}\n\n// end\n")
         g("add", "-A")
@@ -303,6 +332,18 @@ def self_test() -> int:
         (root / "crates/b/src/x.rs").write_text("use a::y;\npub fn x() { let _ = 1; }\n")
         g("commit", "-qam", "an edit inside the move")
         expect("an edit carried with a move is refused", check(root, base) == 1)
+        g("reset", "-q", "--hard", "HEAD~1")
+
+        # An image moved with a byte changed.
+        (root / "crates/b/icon.png").write_bytes(IMAGE + b"\x00")
+        g("commit", "-qam", "a byte added to a moved image")
+        expect("an image moved with a byte changed is refused", check(root, base) == 1)
+        g("reset", "-q", "--hard", "HEAD~1")
+
+        # A rewrite of an image.
+        write(MAP, mapped + '[[rewrite]]\npath = "crates/b/icon.png"\nold = "PNG"\nnew = "GIF"\n')
+        g("commit", "-qam", "a rewrite of an image")
+        expect("a rewrite of a file that is not text is refused", check(root, base) == 1)
         g("reset", "-q", "--hard", "HEAD~1")
 
         # Hand-written Rust in the map that is not a mod or a use.
@@ -342,7 +383,8 @@ def self_test() -> int:
         print("crate_split self-test FAILED:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
     print("crate_split self-test OK: a move as the map makes it passes, a take put before a line of a "
-          "file the base has too; an edit carried with it, a function written by hand, a `before` "
+          "file the base has and an image's bytes too; an edit carried with it, an image with a byte "
+          "changed, a rewrite of an image, a function written by hand, a `before` "
           "line not there, a rewrite finding nothing, a move with no entry and a map from "
           "another base are refused")
     return 0
