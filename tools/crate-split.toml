@@ -10,6 +10,101 @@ base = "97f1137579da89db2cba2bc0026ae4957ec24173"
 #    and health, its brand and its terminal's bounds: what every part reads.
 
 [[new]]
+path = "crates/dashboard-base/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-base"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's base: its clock, its pages' HTML, the UI kit and brand, the records, custody and health"
+
+[dependencies]
+meridian-clock.workspace = true
+meridian-bus = { path = "../bus" }
+meridian-domain.workspace = true
+meridian-pb.workspace = true
+axum.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+rand.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+'''
+
+[[new]]
+path = "crates/dashboard-sign-in/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-sign-in"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Signing a person in to the dashboard: its ways in, sessions, delegations, first run and database"
+
+[features]
+# A delegation as `meridian connect` makes one (delegation::connected_for_tests),
+# for the tests of the crates above this one.
+fakes = []
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+# The migrations its database applies, as data.
+meridian-dashboard-migrations = { path = "../dashboard-migrations" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+# Its database's TLS through the stores' one connector (ruling 1084).
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+axum.workspace = true
+http.workspace = true
+openidconnect.workspace = true
+ldap3.workspace = true
+argon2.workspace = true
+postgres.workspace = true
+r2d2.workspace = true
+r2d2_postgres.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+'''
+
+[[new]]
+path = "crates/dashboard-migrations/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-migrations"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's schema migrations, as data: each one's version, name and SQL"
+
+[lib]
+doctest = false
+'''
+
+[[new]]
 path = "crates/dashboard-base/src/lib.rs"
 text = '''
 //! The dashboard's base: its clock, the HTML its pages are drawn in, the

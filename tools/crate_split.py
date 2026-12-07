@@ -33,7 +33,9 @@ source's own text and the map's listed rewrites. Whether or not the map
 changed, a file under crates/ that went to another crate's directory on the
 branch -- renamed, or copied from a file the branch also changed -- with no
 [[move]] or [[take]] saying so is refused: a move is made by this script, so
-it can be made again on a newer base.
+it can be made again on a newer base. A [[new]] file git reads as a copy (a
+new crate's manifest is much like its source crate's) passes where the map
+changed, since the proof then holds it to the map's text.
 """
 
 from __future__ import annotations
@@ -227,13 +229,14 @@ def check(root: pathlib.Path, base: str) -> int:
         return 1
     changed = set(git(root, "diff", "--name-only", f"{base}...HEAD").split())
     have_map = (root / MAP).is_file()
-    m = read_map(root) if have_map else {"move": [], "take": []}
+    m = read_map(root) if have_map else {"move": [], "take": [], "new": []}
     failures = []
     listed = {(e["from"], e["to"]) for e in m["move"] + m["take"]}
+    proved_new = {e["path"] for e in m["new"]} if have_map and MAP in changed else set()
     for a, b in crossings(root, base):
-        if (a, b) not in listed:
-            failures.append(f"{a} -> {b} went to another crate's directory with no [[move]] or [[take]] in "
-                            f"{MAP}: make it with tools/crate_split.py apply")
+        if (a, b) not in listed and b not in proved_new:
+            failures.append(f"{a} -> {b} went to another crate's directory with no [[move]], [[take]] or "
+                            f"[[new]] in {MAP}: make it with tools/crate_split.py apply")
     proved = 0
     if have_map and MAP in changed:
         if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", m["base"], "HEAD"],
@@ -292,6 +295,8 @@ def self_test() -> int:
         write("crates/c/src/lib.rs", "pub fn c() {}\n\n#[cfg(test)]\nmod tests;\n")
         write("crates/c/src/more.rs", "pub fn more() {}\n")
         write("tools/.keep", "")
+        MANIFEST = "".join(f'[dependencies.d{i}]\npath = "../d{i}"\n' for i in range(12))
+        write("crates/a/Cargo.toml", '[package]\nname = "a"\n' + MANIFEST)
         IMAGE = b"\x89PNG\r\n\x1a\n\x00\xff\r"
         (root / "crates/a/icon.png").write_bytes(IMAGE)
         g("add", "-A")
@@ -308,7 +313,9 @@ def self_test() -> int:
                   '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/c/src/more.rs"\n'
                   'start = "fn last() {}"\nstop_before = "// end"\n'
                   '[[rewrite]]\npath = "crates/b/src/x.rs"\nold = "crate::y"\nnew = "a::y"\n'
-                  '[[move]]\nfrom = "crates/a/icon.png"\nto = "crates/b/icon.png"\n')
+                  '[[move]]\nfrom = "crates/a/icon.png"\nto = "crates/b/icon.png"\n'
+                  '[[new]]\npath = "crates/b/Cargo.toml"\n'
+                  f'text = """[package]\nname = "b"\n{MANIFEST}"""\n')
         write(MAP, mapped)
         expect("apply runs", apply(root) == 0)
         expect("apply moved x.rs", (root / "crates/b/src/x.rs").read_text() == "use a::y;\npub fn x() {}\n")
@@ -324,9 +331,18 @@ def self_test() -> int:
                and not (root / "crates/a/icon.png").exists())
         expect("apply left the rest", (root / "crates/a/src/lib.rs").read_text()
                == "pub mod x;\n\nfn kept() {}\n\n// end\n")
+        write("crates/a/Cargo.toml", '[package]\nname = "a"\n' + MANIFEST + "[features]\n")
         g("add", "-A")
         g("commit", "-qm", "the move")
-        expect("a move as the map makes it passes", check(root, base) == 0)
+        expect("a new manifest is read as a copy of one the branch changed",
+               ("crates/a/Cargo.toml", "crates/b/Cargo.toml") in crossings(root, base))
+        expect("a move as the map makes it passes, a new manifest read as a copy too", check(root, base) == 0)
+
+        # A file the map makes, copied by hand with something else in it.
+        write("crates/b/Cargo.toml", '[package]\nname = "b"\n' + MANIFEST + "[lib]\n")
+        g("commit", "-qam", "a new manifest not as the map makes it")
+        expect("a [[new]] file not as the map makes it is refused", check(root, base) == 1)
+        g("reset", "-q", "--hard", "HEAD~1")
 
         # A change carried inside a moved file.
         (root / "crates/b/src/x.rs").write_text("use a::y;\npub fn x() { let _ = 1; }\n")
@@ -383,7 +399,8 @@ def self_test() -> int:
         print("crate_split self-test FAILED:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
     print("crate_split self-test OK: a move as the map makes it passes, a take put before a line of a "
-          "file the base has and an image's bytes too; an edit carried with it, an image with a byte "
+          "file the base has, an image's bytes and a new manifest git reads as a copy too; an edit "
+          "carried with it, a new file not as the map makes it, an image with a byte "
           "changed, a rewrite of an image, a function written by hand, a `before` "
           "line not there, a rewrite finding nothing, a move with no entry and a map from "
           "another base are refused")
