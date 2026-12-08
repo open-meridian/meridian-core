@@ -7581,6 +7581,13 @@ def release_images():
     return images
 
 
+def going_pods():
+    """The pods of the namespace being deleted, each `pod (template hash)`."""
+    said = json.loads(out("get", "pods", "-o", "json"))["items"]
+    return sorted(f"{p['metadata']['name']} ({p['metadata'].get('labels', {}).get('pod-template-hash', '-')})"
+                  for p in said if p["metadata"].get("deletionTimestamp"))
+
+
 def database_claims():
     """The database members' claims, by name, with when each was made."""
     said = json.loads(out("get", "pvc", "-o", "json", check=False) or "{}").get("items", [])
@@ -7653,6 +7660,16 @@ def upgraded_from_published(s):
         not_settled(s, "the upgrade")
         raise SystemExit("the deployment did not settle after the upgrade")
     upgrade_rolled_out(s, "the upgrade")
+    # A rollout is finished by its workloads' counts while a pod it replaced
+    # is still going, and the API server judges every pod in the namespace,
+    # that one too: the published chart's, from before the upgrade (PR CI
+    # 48019998856: a conductor pod of the old template, two copies, maxSurge
+    # 0). So the pods the upgrade replaced are gone first, and named.
+    going = going_pods()
+    gone = happens(lambda: not going_pods(), 300, every=5)
+    s.check(gone, "after: every pod the upgrade replaced is gone"
+            + f" ({'; '.join(going[:6]) or 'none was still going'}"
+            + ("" if gone else f"; still going: {'; '.join(going_pods()[:6])}") + ")")
     stale = sorted(f"{at} {image}" for at, image in release_images().items() if image in published)
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
