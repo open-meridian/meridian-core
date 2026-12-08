@@ -1579,7 +1579,9 @@ RUNTIME_IMAGE = meridian-runtime:local
 # The analytics component's image, the same build's (Dockerfile's `analytics`
 # stage), named as the chart names it beside the runtime's (contract v26).
 ANALYTICS_IMAGE = $(subst meridian-runtime,meridian-analytics,$(RUNTIME_IMAGE))
-BROKER_CONFIG = $(DOCKER) run --rm -v "$(CURDIR)":/w -w /w $(RUNTIME_IMAGE) meridian-broker-config
+# As whoever runs make, never the image's own user: it writes into this
+# checkout, which is theirs, and a Linux host holds a container to that.
+BROKER_CONFIG = $(DOCKER) run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR)":/w -w /w $(RUNTIME_IMAGE) meridian-broker-config
 
 # The gate's images, each built once (ruling 1068). A target that runs one
 # names it as a prerequisite, rather than building it again in its recipe, so

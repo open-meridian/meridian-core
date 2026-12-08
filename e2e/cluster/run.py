@@ -606,6 +606,14 @@ def apply(manifest):
         raise SystemExit(f"kubectl apply failed\n{done.stdout}\n{done.stderr}")
 
 
+def every_container_ready(listing):
+    """Whether `kubectl get pods --no-headers` lists a pod, and every pod it
+    lists has all its containers ready: 1/1, or 2/2 where the database's pod
+    has its archive beside it."""
+    counts = [line.split()[1].split("/") for line in listing.splitlines() if len(line.split()) > 1]
+    return bool(counts) and all(len(count) == 2 and count[0] == count[1] for count in counts)
+
+
 def wait_for(what, ready, seconds=420):
     """Wait until `ready()` answers something true, and answer what it
     answered: a reading taken again later can differ from the one that
@@ -850,8 +858,8 @@ spec:
     if ROUTE == "brought":
         wait_for(
             "the database",
-            lambda: "1/1"
-            in kubectl("get", "pods", "-l", "meridian.dev/component=database", "--no-headers"),
+            lambda: every_container_ready(
+                kubectl("get", "pods", "-l", "meridian.dev/component=database", "--no-headers")),
             seconds=300,
         )
         s.check(True, "a Postgres that did not exist before the wizard is running")
@@ -3133,7 +3141,10 @@ volumeBindingMode: WaitForFirstConsumer
         for what, path in paths.items():
             apply(json.dumps({
                 "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": f"{namespace}-{what}"},
-                "spec": {"capacity": {"storage": "2Gi"}, "accessModes": ["ReadWriteOnce"],
+                # No less than the largest claim made on them, the database's
+                # (database.brought.size, 20Gi): a claim binds to no smaller a
+                # volume. Nothing holds a hostPath volume to its capacity.
+                "spec": {"capacity": {"storage": "20Gi"}, "accessModes": ["ReadWriteOnce"],
                          "persistentVolumeReclaimPolicy": "Retain", "storageClassName": klass,
                          "claimRef": {"namespace": namespace, "name": claims[what]},
                          "hostPath": {"path": path, "type": "DirectoryOrCreate"}}}))
@@ -3250,6 +3261,10 @@ volumeBindingMode: WaitForFirstConsumer
                 f"host paths: with podSecurityContext.runAsNonRoot false the edge plugin on {rootless} runs ({started})")
     except SystemExit as stopped:
         s.check(False, f"host paths: {str(stopped)[-300:]}")
+        # What the namespace held when it stopped, before it is deleted: the
+        # run's own log is read after, and finds nothing there.
+        for asked in (("get", "pods,pvc", "-o", "wide"), ("get", "events", "--sort-by=.lastTimestamp")):
+            print("\n".join(f"    | {line[:300]}" for line in there(*asked).stdout.splitlines()[-40:]), flush=True)
     finally:
         helm("uninstall", release, "--wait", "--timeout", "5m")
         run("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait", "--timeout=300s")

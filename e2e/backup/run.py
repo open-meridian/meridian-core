@@ -944,7 +944,8 @@ def restored_to_a_time(s, before):
     s.check("along timeline 1, the one that held it" in log, "along timeline 1, the one that held the time")
     started(running)
     took = time.time() - began
-    walked(s, "restore-to-time")
+    # The restore writes PGDATA's files again after the walk, as user 70.
+    walked(s, "restore-to-time", files="70")
     s.check(probe_rows() == held_at_the_time and len(held_at_the_time.splitlines()) == 6,
             "row for row as it stood at the time: the six before it, none after")
     s.check(held()["book"] == before["book"], "the book as it was")
@@ -1040,17 +1041,21 @@ def root_group_taken():
     return taken
 
 
-def walked(s, act):
+def walked(s, act, files=DATABASE_GROUP):
     """After an offline act on a volume root_group_taken planted, with the
     database started again: the kubelet walked it for the act's Job (the
-    root's group and PGDATA's files the database's again), and the act's
-    start path had Postgres start on it, PGDATA 0700 and owned by 70."""
+    root's group the database's again, and PGDATA's files `files`), and the
+    act's start path had Postgres start on it, PGDATA 0700 and owned by 70.
+
+    `files` is the volume's group where the act leaves the files the walk
+    reached, and the database's user's own, 70, where the act writes them
+    again after the walk, as a restore does."""
     said = kubectl("exec", f"{FULL}-database-0", "-c", "postgres", "--", "sh", "-c",
                    f'stat -c "%g" {MOUNT} "$PGDATA/PG_VERSION" && stat -c "%a %u" "$PGDATA"',
                    check=False).stdout.decode().split("\n")
-    s.check(said[:3] == [DATABASE_GROUP, DATABASE_GROUP, "700 70"],
-            f"{act}: the Job's volume walked by the kubelet, the database's group on its root and PGDATA's files, "
-            f"and Postgres started on it, PGDATA 0700 and owned by 70 ({said[:3]})")
+    s.check(said[:3] == [DATABASE_GROUP, files, "700 70"],
+            f"{act}: the Job's volume walked by the kubelet, the database's group on its root, PGDATA's files "
+            f"group {files}, and Postgres started on it, PGDATA 0700 and owned by 70 ({said[:3]})")
 
 
 def checksums_enabled(s, before):
