@@ -11,14 +11,17 @@ set -eu
 # as that user, never as root. A cluster that runs pods as its own user
 # (podSecurityContext) starts here as that user instead.
 # Internal TLS (tls.internal): the chart's certificate copied
-# where the server's user alone reads its key, as Postgres requires of one.
+# where the server's user alone reads its key, as Postgres requires of one:
+# a volume of the pod's own (emptyDir), since the image's /run is root's.
 if [ -d /etc/meridian-internal-tls-server ] && [ ! -e /run/meridian-tls/tls.key ]; then
   mkdir -p /run/meridian-tls
   cp /etc/meridian-internal-tls-server/ca.crt /etc/meridian-internal-tls-server/tls.crt \
     /etc/meridian-internal-tls-server/tls.key /run/meridian-tls/
-  chmod 0700 /run/meridian-tls
   chmod 0600 /run/meridian-tls/*
-  if [ "$(id -u)" = 0 ]; then chown -R postgres:postgres /run/meridian-tls; fi
+  if [ "$(id -u)" = 0 ]; then
+    chown -R postgres:postgres /run/meridian-tls
+    chmod 0700 /run/meridian-tls
+  fi
 fi
 if [ "$(id -u)" = 0 ]; then
   mkdir -p "$PGDATA"
@@ -31,6 +34,7 @@ fi
 # refuses to start on that.
 if [ -d "$PGDATA" ]; then chmod 0700 "$PGDATA"; fi
 umask 0077
+# chart-check: the start runs as its pod's user to here (tools/chart_starts.py)
 # Patroni's REST API on this member: over TLS by the member's own name,
 # verified against the internal CA, where the chart serves it so (internal
 # TLS); in the clear on 127.0.0.1 otherwise.

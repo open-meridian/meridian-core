@@ -216,6 +216,10 @@ spec:
                 - name: archive-tls
                   mountPath: /etc/archive-tls
                   readOnly: true
+                # Where it copies them, the database's user's alone: the
+                # image's /run is root's.
+                - name: archive-tls-copy
+                  mountPath: /run/archive
                 {{- /* Each database's past the first, by its stanza (step 3d). */}}
                 {{- range $extra := include "meridian-runtime.extraDatabases" . | fromJsonArray }}
                 - name: {{ printf "archive-tls-%s-database-%d" $extra.component (int $extra.d) }}
@@ -342,6 +346,8 @@ spec:
             - name: archive-tls
               secret:
                 secretName: {{ $full }}-database-tls
+            - name: archive-tls-copy
+              emptyDir: {}
             {{- range $extra := include "meridian-runtime.extraDatabases" . | fromJsonArray }}
             - name: {{ printf "archive-tls-%s-database-%d" $extra.component (int $extra.d) }}
               secret:

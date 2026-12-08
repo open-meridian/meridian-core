@@ -609,6 +609,10 @@ spec:
             - name: internal-tls-server
               mountPath: /etc/meridian-internal-tls-server
               readOnly: true
+            # Where its start copies them, the database's user's alone: the
+            # image's /run is root's.
+            - name: internal-tls-copy
+              mountPath: /run/meridian-tls
             {{- end }}
             {{- if $archive }}
             - name: socket
@@ -707,6 +711,10 @@ spec:
             - name: internal-tls-server
               mountPath: /etc/meridian-internal-tls-server
               readOnly: true
+            # Where its start copies them, the database's user's alone: the
+            # image's /run is root's.
+            - name: internal-tls-copy
+              mountPath: /run/meridian-tls
             {{- end }}
             - name: hba
               mountPath: /etc/meridian-hba
@@ -766,6 +774,10 @@ spec:
             - name: archive-tls
               mountPath: /etc/archive-tls
               readOnly: true
+            # Where it copies them, the database's user's alone: the image's
+            # /run is root's.
+            - name: archive-tls-copy
+              mountPath: /run/archive
             {{- include "meridian-runtime.walArchiveMounts" (dict "top" . "role" "database") | nindent 12 }}
           resources:
             requests:
@@ -783,6 +795,10 @@ spec:
             name: {{ $name }}-patroni
         {{- end }}
         {{- with (include "meridian-runtime.internalTlsServerVolume" (dict "top" . "server" "database")) }}{{ . | nindent 8 }}{{- end }}
+        {{- if $tls }}
+        - name: internal-tls-copy
+          emptyDir: {}
+        {{- end }}
         {{- if not $patroni }}
         - name: hba
           configMap:
@@ -800,6 +816,8 @@ spec:
         - name: archive-tls
           secret:
             secretName: {{ $name }}-tls
+        - name: archive-tls-copy
+          emptyDir: {}
         {{- include "meridian-runtime.walArchiveVolumes" (dict "top" . "role" "database") | nindent 8 }}
         {{- end }}
   volumeClaimTemplates:

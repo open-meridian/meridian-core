@@ -2877,6 +2877,26 @@ chart-check:
 		--show-only templates/conductor.yaml 2>&1)" || { echo "chart-check FAILED: the conductor did not render with the old user kept: $$kept" >&2; exit 1; }; \
 	echo "$$kept" | grep -q "runAsNonRoot: false" && echo "$$kept" | grep -q "runAsUser: 0" \
 		|| { echo "chart-check FAILED: podSecurityContext's runAsNonRoot: false and runAsUser: 0 did not survive into the conductor's pod, so the old user can't be kept" >&2; exit 1; }
+	@# K2: each database start the chart renders -- Patroni's, the lone server's
+	@# under internal TLS (in postgres:16-alpine, and in the Patroni image where it
+	@# archives), the WAL archive's beside either and the backup's archive step --
+	@# run in its image as its pod's user (database.runAsUser, 70), and as root (a
+	@# component's runAsUser 0 keeps the published chart's way), with its
+	@# volumes laid out as the kubelet lays them out (tools/chart_starts.py): what a
+	@# start makes is on a volume its pod mounts, never in the image's /run, which
+	@# is root's. Red with the TLS copy's volume moved away.
+	@$(PY) tools/chart_starts.py --self-test >/dev/null || { $(PY) tools/chart_starts.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set tls.internal.enabled=true"; \
+	archive="--set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true"; \
+	ha="$$archive --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false"; \
+	all="$$(for extra in "" "$$archive" "$$ha"; do $(HELM_TEMPLATE) check deploy/chart $$base $$extra || exit 1; \
+		printf -- '---\n# chart-check: a render ends\n'; done)" \
+		|| { echo "chart-check FAILED: the database starts' renders did not render" >&2; exit 1; }; \
+	echo "$$all" | $(PY) tools/chart_starts.py --expect database.sh --expect archive.sh --expect archive-backup.sh \
+		--expect entrypoint >/dev/null \
+		|| { echo "chart-check FAILED: a database start stopped before its mark as its pod's user (above)" >&2; exit 1; }; \
+	echo "$$all" | sed 's|mountPath: /run/meridian-tls$$|mountPath: /run/elsewhere|' | $(PY) tools/chart_starts.py >/dev/null 2>&1 \
+		&& { echo "chart-check FAILED: the starts ran to their marks with the TLS copy's volume moved away, so the check proves nothing" >&2; exit 1; }; true
 	@# Telemetry, off until the admin sets it (the observability spec; the PO's
 	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
 	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Each database start the chart renders, run in its image as the user its
+pod runs it as (K2: the database's pods run as database.runAsUser, 70).
+
+chart-check feeds this renders. For each container whose start is one of the
+chart's (a script from a ConfigMap the pod mounts, or a command that ends by
+exec'ing the image's entrypoint), what the start does before its work begins
+-- the script between its chart-check marks, or the command before the exec
+-- is run in the container's image, as the container's runAsUser (else the
+pod's, else the image's own) and as root (a component's runAsUser 0 keeps the
+published chart's way), in the pod's fsGroup, with each volume the
+container mounts laid out as the kubelet lays it out:
+
+  emptyDir                 root's, mode 2777 in the pod's group (0777 without one)
+  persistentVolumeClaim    root's, mode 2775 in the pod's group (a volume the
+                           kubelet has given the group)
+  configMap, secret        each key the render holds, root's, in the pod's
+                           group, at the volume's defaultMode (0644)
+
+and nothing else made for it: a directory the start makes outside what its
+pod mounts is made in the image as its user finds it (/run is root's 0755 in
+both database images). A start that stops before its mark is red, with what
+it said.
+
+Usage:  helm template ... | python3 tools/chart_starts.py [--fullname NAME] [--expect WHAT]...
+        python3 tools/chart_starts.py --self-test
+        --expect  each start that must be among those run: a script's name
+                  (database.sh) or `entrypoint`; red if any was not
+Exit:   0 every start ran to its mark, 1 one did not (said), 2 asked wrongly
+Standard library only; runs docker.
+"""
+
+from __future__ import annotations
+
+import io
+import pathlib
+import subprocess
+import sys
+import tarfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from chart_restricted import FULLNAME, RENDER_ENDS, containers, load, pods  # noqa: E402
+
+BEGINS = "# chart-check: the start runs as its pod's user from here (tools/chart_starts.py)"
+ENDS = "# chart-check: the start runs as its pod's user to here (tools/chart_starts.py)"
+ENTRYPOINT = 'exec docker-entrypoint.sh "$@"'
+RAN = "chart_starts: ran to its mark"
+
+
+def preamble(script: str) -> str | None:
+    """A script's start: from its BEGINS line (else its top) to its ENDS
+    line, or None where it has no ENDS line."""
+    lines = script.splitlines()
+    if ENDS not in lines:
+        return None
+    end = lines.index(ENDS)
+    begin = lines.index(BEGINS) + 1 if BEGINS in lines[:end] else 0
+    return "\n".join(lines[begin:end])
+
+
+def start_of(container: dict, mounts: dict, maps: dict) -> tuple[str, str, str | None] | None:
+    """(what, shell text, the script's path or None) for a container whose
+    start this runs."""
+    command = container.get("command") or []
+    if len(command) == 2 and command[0] in ("/bin/sh", "sh"):
+        path = pathlib.PurePosixPath(command[1])
+        held = mounts.get(str(path.parent))
+        if held is None or "configMap" not in held:
+            return None
+        key = path.name
+        for item in held["configMap"].get("items") or []:
+            if item.get("path") == path.name:
+                key = item.get("key")
+        text = (maps.get(held["configMap"].get("name")) or {}).get(key)
+        body = preamble(text) if isinstance(text, str) else None
+        return (path.name, body, str(path)) if body is not None else None
+    if len(command) >= 3 and command[:2] in (["/bin/sh", "-c"], ["sh", "-c"]) and ENTRYPOINT in command[2]:
+        # An && chain: a step that fails ends it, as it ends the pod's.
+        return ("entrypoint", command[2].split(ENTRYPOINT)[0] + "true || exit 1", None)
+    return None
+
+
+def entry(name: str, mode: int, gid: int, data: bytes | None = None) -> tuple[tarfile.TarInfo, bytes | None]:
+    info = tarfile.TarInfo(name.lstrip("/"))
+    info.uid, info.gid, info.mode = 0, gid, mode
+    if data is None:
+        info.type = tarfile.DIRTYPE
+    else:
+        info.size = len(data)
+    return info, data
+
+
+def laid_out(container: dict, volumes: dict, group: int | None, maps: dict, secrets: dict) -> list:
+    """Each volume the container mounts, as the kubelet lays it out."""
+    gid = group if group is not None else 0
+    out = []
+    for mount in container.get("volumeMounts") or []:
+        at, volume = mount["mountPath"], volumes.get(mount.get("name")) or {}
+        if "emptyDir" in volume:
+            out.append(entry(at, 0o2777 if group is not None else 0o777, gid))
+        elif "persistentVolumeClaim" in volume:
+            out.append(entry(at, 0o2775 if group is not None else 0o755, gid))
+        elif "configMap" in volume or "secret" in volume:
+            kind = "configMap" if "configMap" in volume else "secret"
+            source = volume[kind]
+            held = (maps if kind == "configMap" else secrets).get(source.get("name") or source.get("secretName")) or {}
+            mode = source.get("defaultMode", 0o644)
+            out.append(entry(at, 0o755, gid))
+            items = source.get("items") or [{"key": k, "path": k} for k in held]
+            for item in items:
+                value = held.get(item["key"], "")
+                out.append(entry(f"{at}/{item['path']}", item.get("mode", mode), gid,
+                                 value.encode() if isinstance(value, str) else b"x"))
+        else:
+            out.append(entry(at, 0o755, gid))
+    return out
+
+
+def run(image: str, user, group, env: dict, text: str, path: str | None, files: list) -> tuple[bool, str]:
+    """The start's text run in the image as the user, the files laid out
+    first: whether it reached its mark, and what it said. A script's start
+    is written over the script, and run by its path as the pod runs it, so
+    a start that runs its script again (as root, stepping down) runs it."""
+    body = f"set -eu\n{text}\necho '{RAN}'\n"
+    if path is not None:
+        at = path.lstrip("/")
+        files = [(i, d) for i, d in files if i.name != at]
+        files.append(entry(path, 0o644, 0, body.encode()))
+    made = io.BytesIO()
+    with tarfile.open(fileobj=made, mode="w") as tar:
+        for info, data in files:
+            tar.addfile(info, io.BytesIO(data) if data is not None else None)
+    create = ["docker", "create", "--entrypoint", "/bin/sh"]
+    if user is not None:
+        create += ["--user", str(user)]
+    if group is not None:
+        create += ["--group-add", str(group)]
+    for name, value in env.items():
+        create += ["--env", f"{name}={value}"]
+    created = subprocess.run(create + [image] + ([path] if path is not None else ["-c", body]), capture_output=True,
+                             text=True)
+    if created.returncode != 0:
+        return False, f"docker create: {created.stderr.strip()}"
+    cid = created.stdout.strip().splitlines()[-1]
+    try:
+        copied = subprocess.run(["docker", "cp", "-", f"{cid}:/"], input=made.getvalue(), capture_output=True)
+        if copied.returncode != 0:
+            return False, f"docker cp: {copied.stderr.decode(errors='replace').strip()}"
+        ran = subprocess.run(["docker", "start", "--attach", cid], capture_output=True, text=True)
+        said = (ran.stdout + ran.stderr).strip()
+        return ran.returncode == 0 and ran.stdout.strip().endswith(RAN), said
+    finally:
+        subprocess.run(["docker", "rm", "--force", cid], capture_output=True)
+
+
+def starts(text: str, fullname: str) -> list[tuple]:
+    """(where, what, image, user, group, env, shell text, path, files) for each
+    start in the renders, once each."""
+    found, seen = [], set()
+    for part in RENDER_ENDS.split(text):
+        docs = load(part)
+        maps = {(d.get("metadata") or {}).get("name"): d.get("data") or {}
+                for d in docs if isinstance(d, dict) and d.get("kind") == "ConfigMap"}
+        secrets = {(d.get("metadata") or {}).get("name"): {**(d.get("data") or {}), **(d.get("stringData") or {})}
+                   for d in docs if isinstance(d, dict) and d.get("kind") == "Secret"}
+        for name, spec in pods(docs, fullname):
+            pod = spec.get("securityContext") or {}
+            volumes = {v.get("name"): v for v in spec.get("volumes") or []}
+            for container in containers(spec):
+                mounts = {m["mountPath"]: volumes.get(m.get("name")) or {} for m in container.get("volumeMounts") or []}
+                start = start_of(container, mounts, maps)
+                if start is None:
+                    continue
+                sc = container.get("securityContext") or {}
+                user = sc.get("runAsUser", pod.get("runAsUser"))
+                group = pod.get("fsGroup")
+                env = {e["name"]: e["value"] for e in container.get("env") or [] if "value" in e}
+                files = laid_out(container, volumes, group, maps, secrets)
+                key = (container.get("image"), user, group, start[1], repr(sorted(env.items())),
+                       repr([(i.name, i.mode, i.gid) for i, _ in files]))
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append((f"{name}/{container.get('name')}", start[0], container.get("image"), user, group, env,
+                              start[1], start[2], files))
+    return found
+
+
+def self_test() -> int:
+    wrong = []
+
+    def expect(name: str, held: bool):
+        if not held:
+            wrong.append(name)
+
+    script = f"#!/bin/sh\nset -eu\nearly\n{BEGINS}\nmkdir -p /run/x\n{ENDS}\nlater\n"
+    expect("a script's start is between its marks", preamble(script) == "mkdir -p /run/x")
+    expect("a script without BEGINS starts at its top",
+           preamble(script.replace(BEGINS + "\n", "")) == "#!/bin/sh\nset -eu\nearly\nmkdir -p /run/x")
+    expect("a script without ENDS is not a start", preamble("#!/bin/sh\nmkdir /run/x\n") is None)
+    maps = {"m": {"go.sh": script}}
+    mounts = {"/etc/s": {"name": "s", "configMap": {"name": "m"}}}
+    expect("a script from a mounted ConfigMap is a start",
+           start_of({"command": ["/bin/sh", "/etc/s/go.sh"]}, mounts, maps) == ("go.sh", "mkdir -p /run/x", "/etc/s/go.sh"))
+    expect("by its item's key",
+           start_of({"command": ["sh", "/etc/s/run.sh"]},
+                    {"/etc/s": {"configMap": {"name": "m", "items": [{"key": "go.sh", "path": "run.sh"}]}}},
+                    maps) == ("run.sh", "mkdir -p /run/x", "/etc/s/run.sh"))
+    expect("a script not mounted from a ConfigMap is not", start_of({"command": ["/bin/sh", "/x/go.sh"]}, mounts, maps)
+           is None)
+    expect("a command exec'ing the entrypoint is a start, up to the exec",
+           start_of({"command": ["/bin/sh", "-c", f"mkdir -p /run/y && {ENTRYPOINT}", "--"]}, {}, {})
+           == ("entrypoint", "mkdir -p /run/y && true || exit 1", None))
+    expect("any other command is not", start_of({"command": ["postgres"]}, {}, {}) is None)
+    volumes = {"e": {"name": "e", "emptyDir": {}}, "c": {"name": "c", "persistentVolumeClaim": {"claimName": "x"}},
+               "s": {"name": "s", "secret": {"secretName": "t", "defaultMode": 0o440}},
+               "m": {"name": "m", "configMap": {"name": "m", "items": [{"key": "go.sh", "path": "go.sh"}]}}}
+    laid = laid_out({"volumeMounts": [{"name": "e", "mountPath": "/run/e"}, {"name": "c", "mountPath": "/d"},
+                                      {"name": "s", "mountPath": "/etc/t"}, {"name": "m", "mountPath": "/etc/m"}]},
+                    volumes, 10001, maps, {"t": {"tls.key": "k"}})
+    expect("each volume laid out as the kubelet does",
+           [(i.name, oct(i.mode), i.gid, i.isdir()) for i, _ in laid] == [
+               ("run/e", "0o2777", 10001, True), ("d", "0o2775", 10001, True), ("etc/t", "0o755", 10001, True),
+               ("etc/t/tls.key", "0o440", 10001, False), ("etc/m", "0o755", 10001, True),
+               ("etc/m/go.sh", "0o644", 10001, False)])
+    expect("an emptyDir without a group is 0777", oct(laid_out(
+        {"volumeMounts": [{"name": "e", "mountPath": "/run/e"}]}, volumes, None, {}, {})[0][0].mode) == "0o777")
+    pod = (f"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: m\ndata:\n  go.sh: |\n"
+           + "".join(f"    {line}\n" for line in script.splitlines())
+           + "---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: f-db\nspec:\n  securityContext:\n    runAsUser: 70\n"
+           "    fsGroup: 10001\n  containers:\n    - name: c\n      image: i\n      command: [\"/bin/sh\", \"/etc/m/go.sh\"]\n"
+           "      env:\n        - name: A\n          value: b\n      volumeMounts:\n        - name: m\n"
+           "          mountPath: /etc/m\n  volumes:\n    - name: m\n      configMap:\n        name: m\n")
+    found = starts(f"{pod}---\n# chart-check: a render ends\n{pod}", "f")
+    expect("a start read from a render, once though two renders hold it",
+           [(w, s, i, u, g, e, t, p) for w, s, i, u, g, e, t, p, _ in found]
+           == [("db/c", "go.sh", "i", 70, 10001, {"A": "b"}, "mkdir -p /run/x", "/etc/m/go.sh")])
+
+    for name in wrong:
+        print(f"chart_starts self-test FAILED: {name}", file=sys.stderr)
+    if not wrong:
+        print("chart_starts: self-test OK")
+    return 1 if wrong else 0
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--self-test"]:
+        return self_test()
+    if len(argv) % 2 or any(flag not in ("--fullname", "--expect") for flag in argv[::2]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    fullname = dict(zip(argv[::2], argv[1::2])).get("--fullname", FULLNAME)
+    expected = {value for flag, value in zip(argv[::2], argv[1::2]) if flag == "--expect"}
+    found = starts(sys.stdin.read(), fullname)
+    failures = [f"no start {what} was rendered, so this proves nothing for it"
+                for what in sorted(expected - {what for _, what, *_ in found})]
+    for where, what, image, user, group, env, text, path, files in found:
+        # As its user, and as root: a component's runAsUser 0 keeps the
+        # published chart's way, and each start takes both.
+        for who in dict.fromkeys([user, 0]):
+            ok, said = run(image, who, group, env, text, path, files)
+            as_who = f"uid {who}" if who is not None else "its image's user"
+            if ok:
+                print(f"chart_starts: {where} ({what}) in {image} as {as_who}: ran to its mark")
+            else:
+                last = said.splitlines()[-3:] if said else ["(said nothing)"]
+                failures.append(f"{where} ({what}) in {image} as {as_who}, group {group}, stopped before its mark: "
+                                + " | ".join(last))
+    for failure in failures:
+        print(f"chart_starts FAILED: {failure}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
