@@ -62,10 +62,8 @@ spec:
         {{- include "meridian-runtime.unversionedLabels" . | nindent 8 }}
         meridian.dev/component: registry
     spec:
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: registry
           image: {{ .Values.registry.image | quote }}

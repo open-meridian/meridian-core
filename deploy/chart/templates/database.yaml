@@ -469,18 +469,14 @@ spec:
     spec:
       {{- if $patroni }}
       serviceAccountName: {{ $name }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       {{- if gt (add $standbys $readReplicas) 0 }}
       {{- include "meridian-runtime.spread" (dict "top" . "component" $component) | nindent 6 }}
       {{- end }}
       {{- else }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       {{- if and .Values.zones (not .Values.affinity) }}
       # Within the zones named, as its standbys would be: its volume is made
       # on the node it first runs on, and a database turned up to standbys

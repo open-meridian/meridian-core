@@ -160,13 +160,10 @@ spec:
       {{- $podSecurity = merge (deepCopy $podSecurity) (dict "fsGroup" $top.Values.pluginStorage.fsGroup "fsGroupChangePolicy" "OnRootMismatch") }}
       {{- end }}
       {{- /*
-        Restricted (v31b item 7): a pod with no storage holds no volume of
-        its own, and takes the RuntimeDefault seccomp profile. One with
-        storage holds its claim, and is K2's: INTERIM(v31b): a plugin pod with storage keeps its securityContext as it was until K2's upgrade proof
+        Restricted (v31b item 7): the RuntimeDefault seccomp profile, with
+        storage or without; it changes nothing on the claim.
       */}}
-      {{- if not .storage }}
       {{- $podSecurity = include "meridian-runtime.restrictedPod" (dict "base" $podSecurity) | fromYaml }}
-      {{- end }}
       {{- with $podSecurity }}
       securityContext:
         {{- toYaml . | nindent 8 }}

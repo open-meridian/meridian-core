@@ -2798,7 +2798,8 @@ chart-check:
 	@# still break a check (the registry's node proxy until v33, the rest until
 	@# K2); an unlisted violation fails, so does a listed one nothing breaks,
 	@# and against the base the list only shrinks. Each check is red on a
-	@# planted violation (--self-test), and the judgement on this render.
+	@# planted violation (--self-test), and the judgement on this render, and
+	@# so is each volume pod's seccomp profile, planted Unconfined in that pod alone.
 	@$(PY) tools/chart_restricted.py --self-test >/dev/null \
 		|| { $(PY) tools/chart_restricted.py --self-test; exit 1; }
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
@@ -2826,7 +2827,16 @@ chart-check:
 		&& { echo "chart-check FAILED: the restricted-v2 check passed a render with a fixed fsGroup planted, so it proves nothing" >&2; exit 1; }; \
 	echo "$$all" | awk '/^# chart-check: a render ends$$/ { n++ } n < 4' | $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null \
 		| grep -q 'backup: .*nothing rendered breaks it' \
-		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }
+		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }; \
+	for plant in 'templates/conductor.yaml=conductor' 'templates/key-job.yaml=key' 'templates/registry.yaml=registry' \
+		'templates/backup.yaml=backup' 'templates/database-offline.yaml=database-offline' 'templates/database.yaml=database' \
+		'templates/broker.yaml=broker' 'templates/broker.yaml=broker-jetstream' \
+		'claimName: check-meridian-runtime-storage-=sidecar-edge-1' 'plugin-storage.json: =plugin-__INSTANCE__'; do \
+		echo "$$all" | awk -v m="$${plant%=*}" 'function flush() { if (index(doc, m)) gsub(/type: RuntimeDefault/, "type: Unconfined", doc); printf "%s", doc; doc = "" } \
+			/^---/ { flush() } index($$0, m) { gsub(/RuntimeDefault/, "Unconfined") } { doc = doc $$0 "\n" } END { flush() }' \
+			| $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null | grep -q "$${plant#*=}: seccompProfile_restricted" \
+			|| { echo "chart-check FAILED: the restricted check passed $${plant#*=} with an Unconfined seccomp profile planted, so it proves nothing" >&2; exit 1; }; \
+	done
 	@# Telemetry, off until the admin sets it (the observability spec; the PO's
 	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
 	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what

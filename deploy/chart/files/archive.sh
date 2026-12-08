@@ -12,22 +12,25 @@ say() { echo "archive: $*"; }
 # Its stanza (step 3d): meridian, or a database's past the first, by its
 # own name, which its pod names (PGBACKREST_STANZA).
 
+# As root, what it makes is given to the database's user, and run as that
+# user; run as that user already (podSecurityContext), it is that user's.
+if [ "$(id -u)" = 0 ]; then root=yes; else root=""; fi
+as_postgres() { if [ -n "$root" ]; then su-exec postgres "$@"; else "$@"; fi; }
+
 # The certificates, readable by the database's user alone, as pgBackRest
 # requires of a key: a Secret's volume makes them root's.
 mkdir -p /run/archive/tls /tmp/pgbackrest
 cp /etc/archive-tls/ca.crt /etc/archive-tls/tls.crt /etc/archive-tls/tls.key /run/archive/tls/
-chown -R postgres:postgres /run/archive /tmp/pgbackrest
+if [ -n "$root" ]; then chown -R postgres:postgres /run/archive /tmp/pgbackrest; fi
 chmod 0700 /run/archive/tls
 chmod 0600 /run/archive/tls/*
 
 # Beside the sealed backups: the directory made, the database's user's.
 if [ -n "${MERIDIAN_ARCHIVE_DIRECTORY:-}" ]; then
 	mkdir -p "$MERIDIAN_ARCHIVE_DIRECTORY"
-	chown postgres:postgres "$MERIDIAN_ARCHIVE_DIRECTORY"
+	if [ -n "$root" ]; then chown postgres:postgres "$MERIDIAN_ARCHIVE_DIRECTORY"; fi
 	chmod 0700 "$MERIDIAN_ARCHIVE_DIRECTORY"
 fi
-
-as_postgres() { su-exec postgres "$@"; }
 
 # The stanza, once the database answers as a primary; a standby asks every
 # ten seconds, and makes it the moment it is promoted. Until it exists the
@@ -62,7 +65,7 @@ as_postgres() { su-exec postgres "$@"; }
 # its archive's server is (a failed base backup says so instead).
 trap 'kill -TERM "$server" 2>/dev/null; exit 0' TERM INT
 while :; do
-	su-exec postgres pgbackrest server &
+	if [ -n "$root" ]; then su-exec postgres pgbackrest server & else pgbackrest server & fi
 	server=$!
 	wait "$server" && status=0 || status=$?
 	say "pgBackRest's server stopped (exit $status); started again in 10s"

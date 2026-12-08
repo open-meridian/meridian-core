@@ -1,17 +1,16 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31a.
 # version	place	reason
-v31b	deploy/chart/templates/_helpers.tpl	the runtime image runs as root until K2 gives it a numeric user, so its pods are not yet held to runAsNonRoot here, and those holding a volume take none of this
-v31b	deploy/chart/templates/_plugin.tpl	a plugin pod with storage keeps its securityContext as it was until K2's upgrade proof
+v31b	deploy/chart/templates/_helpers.tpl	the runtime image runs as root until K2 gives it a numeric user, so its pods are not yet held to runAsNonRoot here
 v31b	e2e/cluster/run.py	off until K2 gives the runtime image and each pod holding a volume a numeric user of its own, so restricted admits them; K2 turns it on and removes this marker
 v31b	tools/chart_restricted.py	NATS and the runtime's broker container run as root, holding JetStream's claim; K2's
 v31b	tools/chart_restricted.py	NATS and the runtime's broker container run as root; ha holds JetStream's claim; K2's
-v31b	tools/chart_restricted.py	a plugin's pods, its sidecar the runtime image run as root until K2; with storage they hold its claim, K2's
-v31b	tools/chart_restricted.py	a sidecars[] entry's pods, as the launcher's: the runtime image until K2; with storage, K2's
-v31b	tools/chart_restricted.py	holds a volume (the key's claim), K2's
-v31b	tools/chart_restricted.py	holds a volume (the key's claim), K2's, behind its reviewer and the upgrade proof
+v31b	tools/chart_restricted.py	a plugin's pods, its sidecar the runtime image run as root until K2
+v31b	tools/chart_restricted.py	a sidecars[] entry's pods, as the launcher's: the runtime image run as root until K2
+v31b	tools/chart_restricted.py	holds a volume (the key's claim), run as root until K2's runtime user
+v31b	tools/chart_restricted.py	holds a volume (the key's claim), run as root until K2's runtime user
 v31b	tools/chart_restricted.py	holds the backup's claim, run as root with DAC_READ_SEARCH to read the database's files, and the WAL archive's init container in the database's image switching to postgres by su-exec; K2's
-v31b	tools/chart_restricted.py	holds the database's claim (postgres, or Patroni under ha), run as root; K2's
-v31b	tools/chart_restricted.py	holds the database's claim; K2's
+v31b	tools/chart_restricted.py	holds the database's claim (postgres, or Patroni under ha), run as root switching to postgres; K2's
+v31b	tools/chart_restricted.py	holds the database's claim, run as root switching to postgres by su-exec; K2's
 v31b	tools/chart_restricted.py	holds the registry's claim, registry:2.8.3 run as root; K2's
 v31b	tools/chart_restricted.py	the runtime image runs as root until K2
 v31b	tools/chart_restricted.py	the runtime image runs as root until K2

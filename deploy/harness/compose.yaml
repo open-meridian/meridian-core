@@ -89,11 +89,15 @@ services:
           account "/secrets/people/$$person"
         done
         chmod -R a+rX /keys /secrets
+        # The broker's configuration, which broker-config writes as the runtime
+        # image's user: writable by group 0, that user's group, whatever its uid.
+        chmod 0775 /nats
     environment:
       MERIDIAN_HARNESS_PEOPLE: ${MERIDIAN_HARNESS_PEOPLE:-}
     volumes:
       - keys:/keys
       - secrets:/secrets
+      - broker:/nats
     networks: [harness]
 
   postgres:
@@ -150,6 +154,9 @@ services:
       interval: 1s
       timeout: 3s
       retries: 60
+    depends_on:
+      keys:
+        condition: service_completed_successfully
     volumes:
       - broker:/nats
 

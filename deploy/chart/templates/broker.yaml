@@ -396,10 +396,8 @@ spec:
         meridian.dev/component: broker
         meridian.dev/broker-set: {{ $set }}
     spec:
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       serviceAccountName: {{ $name }}
       {{- include "meridian-runtime.nodeTolerations" . | nindent 6 }}
       {{- if gt $servers 1 }}
