@@ -1,0 +1,195 @@
+//! The routing model's tests: the fast tier, each planted variant red on
+//! its own check, scenario 0 and the sweep.
+
+use super::hosts::run;
+use super::*;
+
+/// M5 as written: every path these name is taken in the fast tier.
+const PATHS: [&str; 18] = [
+    "answered",
+    "held answers",
+    "known gap: held answers after the raise",
+    "settled requests",
+    "not the owner",
+    "fenced",
+    "a routed token above its own",
+    "no responders",
+    "woken on a stale view",
+    "window commits",
+    "dropped on a refused commit",
+    "dropped on the Lease",
+    "dropped on the feed",
+    "dropped on a routed token above",
+    "a lower token named",
+    "map gaps",
+    "lagging map reads",
+    "sender refused",
+];
+
+#[test]
+fn fast_tier() {
+    let record = Tally::of(world::fast(), |seed| run(Design::Record, seed));
+    eprintln!("{}", record.say("routing Record"));
+    assert!(record.red.is_empty(), "{}", record.say("routing Record"));
+    for path in PATHS {
+        let n = record.counts.get(path).copied().unwrap_or(0);
+        assert!(n > 0, "{path}: 0\n{}", record.say("routing Record"));
+    }
+}
+
+/// A planted variant, seed by seed until it breaks `kind` (and `count`,
+/// where its reason needs one, is above 0); that seed run again gives the
+/// same history.
+fn planted(design: Design, kind: &str, count: Option<&str>) {
+    planted_by(design, kind, "", count);
+}
+
+/// As `planted`, the break bound to its reason: its words include `by`.
+fn planted_by(design: Design, kind: &str, by: &str, count: Option<&str>) {
+    let mut seen = 0;
+    let mut found = None;
+    for seed in world::fast() {
+        let outcome = run(design, seed);
+        seen += count
+            .and_then(|c| outcome.counts.get(c).copied())
+            .unwrap_or(0);
+        if found.is_none() {
+            let prefix = format!("{kind}:");
+            found = outcome
+                .broken
+                .iter()
+                .find(|b| b.starts_with(&prefix) && b.contains(by))
+                .map(|b| (seed, b.clone(), outcome.digest));
+        }
+        if found.is_some() && (count.is_none() || seen > 0) {
+            break;
+        }
+    }
+    let (seed, first, digest) = found.unwrap_or_else(|| panic!("{design:?}: {kind} never broke"));
+    assert!(count.is_none() || seen > 0, "{design:?}: {count:?} is 0");
+    assert_eq!(run(design, seed).digest, digest, "{design:?}, seed {seed}");
+    eprintln!("routing {design:?}: red at seed {seed}: {first}");
+}
+
+/// Bound to a deposed member: the target serving before its view has the
+/// move (the instant move's artefact) is not the planted defect.
+#[test]
+fn unchecked_own() {
+    planted_by(
+        Design::UncheckedOwn,
+        "non-owner-answered",
+        "not the record's owner there",
+        None,
+    );
+}
+
+#[test]
+fn borrowed_token() {
+    planted(Design::BorrowedToken, "token-not-answered", None);
+}
+
+#[test]
+fn no_routed_compare() {
+    planted(Design::NoRoutedCompare, "non-owner-answered", None);
+}
+
+#[test]
+fn forward() {
+    planted(Design::Forward, "passed-on", None);
+}
+
+#[test]
+fn sender_epoch() {
+    planted(
+        Design::SenderEpoch,
+        "passed-on",
+        Some("stale sender epoch refused"),
+    );
+}
+
+#[test]
+fn envelope_sender() {
+    planted(Design::EnvelopeSender, "forged-sender", None);
+}
+
+#[test]
+fn reply_sender() {
+    planted(Design::ReplySender, "forged-sender", None);
+}
+
+#[test]
+fn always_refuse() {
+    planted(Design::AlwaysRefuse, "settled-unanswered", None);
+}
+
+#[test]
+fn downward_map() {
+    planted(Design::DownwardMap, "map-downward", None);
+}
+
+#[test]
+fn inflated_facts() {
+    planted(Design::InflatedFacts, "facts-above-record", None);
+}
+
+#[test]
+fn two_reroutes() {
+    planted(Design::TwoReroutes, "rerouted-twice", None);
+}
+
+#[test]
+fn held_ahead() {
+    planted(Design::HeldAhead, "behind-read-after", None);
+}
+
+#[test]
+fn keeps_held_copy() {
+    planted_by(
+        Design::KeepsHeldCopy,
+        "held-after-drop",
+        "dropped on a refused commit",
+        None,
+    );
+}
+
+#[test]
+fn keeps_copy_on_lease() {
+    planted_by(
+        Design::KeepsCopyOnLease,
+        "held-after-drop",
+        "dropped on the Lease",
+        None,
+    );
+}
+
+#[test]
+fn keeps_copy_routed_above() {
+    planted_by(
+        Design::KeepsCopyRoutedAbove,
+        "held-after-drop",
+        "dropped on a routed token above",
+        None,
+    );
+}
+
+#[test]
+fn stale_fold() {
+    planted(Design::StaleFold, "fold-missing-commit", None);
+}
+
+#[test]
+fn the_same_seed_is_the_same_run() {
+    for seed in world::fast().step_by(4) {
+        let (one, two) = (run(Design::Record, seed), run(Design::Record, seed));
+        assert_eq!(one.digest, two.digest, "seed {seed}");
+    }
+}
+
+#[test]
+#[ignore = "the sweep: SIM_SEEDS=<n> cargo test -p meridian-sim -- --ignored"]
+fn sweep() {
+    for design in DESIGNS {
+        let tally = Tally::of(world::sweep(), |seed| run(design, seed));
+        eprintln!("{}", tally.say(&format!("routing {design:?}")));
+    }
+}
