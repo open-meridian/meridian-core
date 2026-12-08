@@ -2001,7 +2001,6 @@ dependencies = [
 name = "meridian-dashboard"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2011,13 +2010,45 @@ dependencies = [
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-pb",
+ "meridian-sidecar",
+ "postgres",
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tonic",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-dashboard-admin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "http",
+ "meridian-access",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
  "meridian-dashboard-base",
  "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
  "meridian-grants",
  "meridian-pb",
- "meridian-sidecar",
  "postgres",
  "prost 0.13.5",
  "pulldown-cmark",
@@ -2027,8 +2058,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tonic",
- "tower",
  "tracing",
  "unicode-normalization",
 ]

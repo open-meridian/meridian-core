@@ -11,7 +11,8 @@ The map names a base commit and what moves from there:
                  stays at `from` (a re-export), else `from` goes; a file
                  that is not UTF-8 text (an image) moves as its bytes
     [[take]]     the lines of `from` starting at the line `start` and ending
-                 before the line `stop_before` (each found once), appended to
+                 before the line `stop_before` (each found once), or at its
+                 end where `stop_before` is not given, appended to
                  `to` in the map's order, or put before its line `before`
                  (found once) where given; a `to` the base has starts as the
                  base has it
@@ -136,7 +137,8 @@ def made(root: pathlib.Path, m: dict) -> tuple[dict[str, str | bytes | None], li
             continue
         lines = whole.splitlines(keepends=True)
         starts = [i for i, line in enumerate(lines) if line.rstrip("\n") == entry["start"]]
-        stops = [i for i, line in enumerate(lines) if line.rstrip("\n") == entry["stop_before"]]
+        stops = ([i for i, line in enumerate(lines) if line.rstrip("\n") == entry["stop_before"]]
+                 if "stop_before" in entry else [len(lines)])
         if len(starts) != 1 or len(stops) != 1 or stops[0] <= starts[0]:
             problems.append(f"[[take]] {src}: `start` and `stop_before` must each be one line of it, "
                             f"in that order (found {len(starts)} and {len(stops)})")
@@ -290,7 +292,8 @@ def self_test() -> int:
             (root / path).write_text(text, encoding="utf-8")
 
         write("crates/a/src/lib.rs",
-              "pub mod x;\n\nfn kept() {}\n\nfn taken() {}\n\nfn after() {}\n\nfn last() {}\n// end\n")
+              "pub mod x;\n\nfn kept() {}\n\nfn taken() {}\n\nfn after() {}\n\nfn last() {}\n// end\n"
+              "// the rest\n")
         write("crates/a/src/x.rs", "use crate::y;\npub fn x() {}\n")
         write("crates/c/src/lib.rs", "pub fn c() {}\n\n#[cfg(test)]\nmod tests;\n")
         write("crates/c/src/more.rs", "pub fn more() {}\n")
@@ -312,6 +315,8 @@ def self_test() -> int:
                   'start = "fn after() {}"\nstop_before = "fn last() {}"\nbefore = "#[cfg(test)]"\n'
                   '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/c/src/more.rs"\n'
                   'start = "fn last() {}"\nstop_before = "// end"\n'
+                  '[[take]]\nfrom = "crates/a/src/lib.rs"\nto = "crates/c/src/rest.rs"\n'
+                  'start = "// the rest"\n'
                   '[[rewrite]]\npath = "crates/b/src/x.rs"\nold = "crate::y"\nnew = "a::y"\n'
                   '[[move]]\nfrom = "crates/a/icon.png"\nto = "crates/b/icon.png"\n'
                   '[[new]]\npath = "crates/b/Cargo.toml"\n'
@@ -327,6 +332,8 @@ def self_test() -> int:
                == "pub fn c() {}\n\nfn after() {}\n\n#[cfg(test)]\nmod tests;\n")
         expect("apply appended to a file the base has",
                (root / "crates/c/src/more.rs").read_text() == "pub fn more() {}\nfn last() {}\n")
+        expect("apply took the lines to the file's end where no `stop_before` is given",
+               (root / "crates/c/src/rest.rs").read_text() == "// the rest\n")
         expect("apply moved an image's bytes as they were", (root / "crates/b/icon.png").read_bytes() == IMAGE
                and not (root / "crates/a/icon.png").exists())
         expect("apply left the rest", (root / "crates/a/src/lib.rs").read_text()
@@ -399,7 +406,8 @@ def self_test() -> int:
         print("crate_split self-test FAILED:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
     print("crate_split self-test OK: a move as the map makes it passes, a take put before a line of a "
-          "file the base has, an image's bytes and a new manifest git reads as a copy too; an edit "
+          "file the base has, a take to a file's end, an image's bytes and a new manifest git reads as a "
+          "copy too; an edit "
           "carried with it, a new file not as the map makes it, an image with a byte "
           "changed, a rewrite of an image, a function written by hand, a `before` "
           "line not there, a rewrite finding nothing, a move with no entry and a map from "

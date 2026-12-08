@@ -4,66 +4,2250 @@
 # the rewrites listed here; nothing else.
 #
 # INTERIM(v31b): the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
-base = "4ab3559cdb9faf16be857e7377ae4540d70bfadd"
+base = "923834a4c3b151a9165b859ea3906b877b02e95f"
 
-# ── meridian-dashboard's admin part: core's own tools move out of the MCP
-#    protocol's module to sit with the admin acts they are a transport over.
-#    Within the crate; listed so the size baseline follows each file.
+# ── meridian-dashboard-admin: the admin part's acts and pages, the stores
+#    they keep, and core's own tools, which the MCP part lists and calls.
+
+[[new]]
+path = "crates/dashboard-admin/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-admin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's admin part: its acts, the stores they keep, and core's own tools"
+
+[features]
+# What the tests of the crate above build on: a plugin's sessions in memory,
+# a test's pinned names, the settings form and the data terms' `then`.
+fakes = []
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+# Its stores' TLS through the stores' one connector (ruling 1084).
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+# The contract range a listed version's floor is marked against (W8.10).
+meridian-grants = { path = "../grants" }
+axum.workspace = true
+http.workspace = true
+postgres.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+rand.workspace = true
+meridian-pb.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+unicode-normalization.workspace = true
+pulldown-cmark.workspace = true
+
+[dev-dependencies]
+meridian-clock.workspace = true
+async-trait.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+'''
+
+[[new]]
+path = "crates/dashboard-admin/src/lib.rs"
+text = '''
+//! The dashboard's admin part: what a person administers at its pages and
+//! through core's own tools -- plugins, the registry, tickets, prepared
+//! changes, service accounts, data use, the archive -- and the stores those
+//! keep. The router and the MCP surface are above it; sign-in and the base
+//! are below.
+
+pub mod admin;
+pub mod archive;
+pub mod area;
+pub mod catalogue;
+pub mod component_health;
+pub mod data_use;
+pub mod dataset_gaps;
+pub mod documentation;
+pub mod figures;
+pub mod latency;
+pub mod markdown;
+pub mod notice;
+pub mod plugin_status;
+pub mod plugins;
+pub mod prepared;
+pub mod registry;
+pub mod service_accounts;
+pub mod signing;
+pub mod tickets;
+pub mod tools;
+
+// The base's and sign-in's modules, by the paths they had beside these.
+use meridian_dashboard_base::{brand, clock, custody, health, html, kit, records, terminal};
+use meridian_dashboard_sign_in::{database, delegation, in_flight, session, sign_in};
+/// A version's declaration as the SDK prints it, the domain's (contract v25).
+use meridian_domain::declaration;
+'''
 
 [[move]]
-from = "crates/dashboard/src/mcp/book.rs"
-to = "crates/dashboard/src/tools/book.rs"
-
-[[rewrite]]
-path = "crates/dashboard/src/tools/book.rs"
-old = 'use crate::web::App;'
-new = 'use crate::admin::Admin;'
-
-[[rewrite]]
-path = "crates/dashboard/src/tools/book.rs"
-old = '&App'
-new = '&Admin'
+from = "crates/dashboard/src/admin.rs"
+to = "crates/dashboard-admin/src/admin.rs"
 
 [[move]]
-from = "crates/dashboard/src/mcp/instruments.rs"
-to = "crates/dashboard/src/tools/instruments.rs"
-
-[[rewrite]]
-path = "crates/dashboard/src/tools/instruments.rs"
-old = 'use crate::web::App;'
-new = 'use crate::admin::Admin;'
-
-[[rewrite]]
-path = "crates/dashboard/src/tools/instruments.rs"
-old = '&App'
-new = '&Admin'
+from = "crates/dashboard/src/admin/agents.rs"
+to = "crates/dashboard-admin/src/admin/agents.rs"
 
 [[move]]
-from = "crates/dashboard/src/mcp/plugin_area.rs"
-to = "crates/dashboard/src/tools/plugin_area.rs"
+from = "crates/dashboard/src/admin/books.rs"
+to = "crates/dashboard-admin/src/admin/books.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/calendars.rs"
+to = "crates/dashboard-admin/src/admin/calendars.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/connectivity.rs"
+to = "crates/dashboard-admin/src/admin/connectivity.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/data_sources.rs"
+to = "crates/dashboard-admin/src/admin/data_sources.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/event_groups.rs"
+to = "crates/dashboard-admin/src/admin/event_groups.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/fx_pivots.rs"
+to = "crates/dashboard-admin/src/admin/fx_pivots.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/holds.rs"
+to = "crates/dashboard-admin/src/admin/holds.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/instruments.rs"
+to = "crates/dashboard-admin/src/admin/instruments.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/model_routing.rs"
+to = "crates/dashboard-admin/src/admin/model_routing.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/overview.rs"
+to = "crates/dashboard-admin/src/admin/overview.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/people.rs"
+to = "crates/dashboard-admin/src/admin/people.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/picker.rs"
+to = "crates/dashboard-admin/src/admin/picker.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/resilience.rs"
+to = "crates/dashboard-admin/src/admin/resilience.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/series_rule.rs"
+to = "crates/dashboard-admin/src/admin/series_rule.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/setting_up.rs"
+to = "crates/dashboard-admin/src/admin/setting_up.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/settings.rs"
+to = "crates/dashboard-admin/src/admin/settings.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/sources_view.rs"
+to = "crates/dashboard-admin/src/admin/sources_view.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/stale_reference.rs"
+to = "crates/dashboard-admin/src/admin/stale_reference.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/terminal.rs"
+to = "crates/dashboard-admin/src/admin/terminal.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/terminal/tests.rs"
+to = "crates/dashboard/src/tests/admin/terminal.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/terms.rs"
+to = "crates/dashboard-admin/src/admin/terms.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/tests.rs"
+to = "crates/dashboard/src/tests/admin.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/tests/home_served.rs"
+to = "crates/dashboard/src/tests/admin/home_served.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/tests/served.rs"
+to = "crates/dashboard/src/tests/admin/served.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/time_zone.rs"
+to = "crates/dashboard-admin/src/admin/time_zone.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/trading.rs"
+to = "crates/dashboard-admin/src/admin/trading.rs"
+
+[[move]]
+from = "crates/dashboard/src/admin/view.rs"
+to = "crates/dashboard-admin/src/admin/view.rs"
+
+[[move]]
+from = "crates/dashboard/src/archive.rs"
+to = "crates/dashboard-admin/src/archive.rs"
+
+[[move]]
+from = "crates/dashboard/src/archive/tests.rs"
+to = "crates/dashboard-admin/src/archive/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/area.rs"
+to = "crates/dashboard-admin/src/area.rs"
+
+[[move]]
+from = "crates/dashboard/src/catalogue.rs"
+to = "crates/dashboard-admin/src/catalogue.rs"
+
+[[move]]
+from = "crates/dashboard/src/catalogue/tests.rs"
+to = "crates/dashboard/src/tests/catalogue.rs"
+
+[[move]]
+from = "crates/dashboard/src/component_health.rs"
+to = "crates/dashboard-admin/src/component_health.rs"
+
+[[move]]
+from = "crates/dashboard/src/data_use.rs"
+to = "crates/dashboard-admin/src/data_use.rs"
+
+[[move]]
+from = "crates/dashboard/src/data_use/pages.rs"
+to = "crates/dashboard-admin/src/data_use/pages.rs"
+
+[[move]]
+from = "crates/dashboard/src/data_use/store.rs"
+to = "crates/dashboard-admin/src/data_use/store.rs"
+
+[[move]]
+from = "crates/dashboard/src/data_use/tests.rs"
+to = "crates/dashboard/src/tests/data_use.rs"
+
+[[move]]
+from = "crates/dashboard/src/dataset_gaps.rs"
+to = "crates/dashboard-admin/src/dataset_gaps.rs"
+
+[[move]]
+from = "crates/dashboard/src/documentation.rs"
+to = "crates/dashboard-admin/src/documentation.rs"
+
+[[move]]
+from = "crates/dashboard/src/documentation/tests.rs"
+to = "crates/dashboard-admin/src/documentation/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/figures.rs"
+to = "crates/dashboard-admin/src/figures.rs"
+
+[[move]]
+from = "crates/dashboard/src/latency.rs"
+to = "crates/dashboard-admin/src/latency.rs"
+
+[[move]]
+from = "crates/dashboard/src/latency/notices.rs"
+to = "crates/dashboard-admin/src/latency/notices.rs"
+
+[[move]]
+from = "crates/dashboard/src/markdown.rs"
+to = "crates/dashboard-admin/src/markdown.rs"
+
+[[move]]
+from = "crates/dashboard/src/markdown/tests.rs"
+to = "crates/dashboard-admin/src/markdown/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/notice.rs"
+to = "crates/dashboard-admin/src/notice.rs"
+
+[[move]]
+from = "crates/dashboard/src/plugin_status.rs"
+to = "crates/dashboard-admin/src/plugin_status.rs"
+
+[[move]]
+from = "crates/dashboard/src/plugin_status/tests.rs"
+to = "crates/dashboard-admin/src/plugin_status/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/plugins.rs"
+to = "crates/dashboard-admin/src/plugins.rs"
+
+[[move]]
+from = "crates/dashboard/src/plugins/kept.rs"
+to = "crates/dashboard-admin/src/plugins/kept.rs"
+
+[[move]]
+from = "crates/dashboard/src/plugins/tests.rs"
+to = "crates/dashboard/src/tests/plugins.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared.rs"
+to = "crates/dashboard-admin/src/prepared.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared/handoff.rs"
+to = "crates/dashboard-admin/src/prepared/handoff.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared/levels.rs"
+to = "crates/dashboard-admin/src/prepared/levels.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared/own.rs"
+to = "crates/dashboard-admin/src/prepared/own.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared/pages.rs"
+to = "crates/dashboard-admin/src/prepared/pages.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared/store.rs"
+to = "crates/dashboard-admin/src/prepared/store.rs"
+
+[[move]]
+from = "crates/dashboard/src/prepared/tests.rs"
+to = "crates/dashboard/src/tests/prepared.rs"
+
+[[move]]
+from = "crates/dashboard/src/registry.rs"
+to = "crates/dashboard-admin/src/registry.rs"
+
+[[move]]
+from = "crates/dashboard/src/registry/installed.rs"
+to = "crates/dashboard-admin/src/registry/installed.rs"
+
+[[move]]
+from = "crates/dashboard/src/registry/packs.rs"
+to = "crates/dashboard-admin/src/registry/packs.rs"
+
+[[move]]
+from = "crates/dashboard/src/registry/packs/tests.rs"
+to = "crates/dashboard-admin/src/registry/packs/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/registry/tests.rs"
+to = "crates/dashboard-admin/src/registry/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/service_accounts.rs"
+to = "crates/dashboard-admin/src/service_accounts.rs"
+
+[[move]]
+from = "crates/dashboard/src/service_accounts/admission.rs"
+to = "crates/dashboard-admin/src/service_accounts/admission.rs"
+
+[[move]]
+from = "crates/dashboard/src/service_accounts/pages.rs"
+to = "crates/dashboard-admin/src/service_accounts/pages.rs"
+
+[[move]]
+from = "crates/dashboard/src/service_accounts/store.rs"
+to = "crates/dashboard-admin/src/service_accounts/store.rs"
+
+[[move]]
+from = "crates/dashboard/src/service_accounts/tests.rs"
+to = "crates/dashboard/src/tests/service_accounts.rs"
+
+[[move]]
+from = "crates/dashboard/src/signing.rs"
+to = "crates/dashboard-admin/src/signing.rs"
+
+[[move]]
+from = "crates/dashboard/src/signing/tests.rs"
+to = "crates/dashboard-admin/src/signing/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets.rs"
+to = "crates/dashboard-admin/src/tickets.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/pages.rs"
+to = "crates/dashboard-admin/src/tickets/pages.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/pages/tests.rs"
+to = "crates/dashboard/src/tests/tickets/pages.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/plugin.rs"
+to = "crates/dashboard-admin/src/tickets/plugin.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/quarantine.rs"
+to = "crates/dashboard-admin/src/tickets/quarantine.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/rules.rs"
+to = "crates/dashboard-admin/src/tickets/rules.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/screen-rules.json"
+to = "crates/dashboard-admin/src/tickets/screen-rules.json"
+
+[[move]]
+from = "crates/dashboard/src/tickets/store.rs"
+to = "crates/dashboard-admin/src/tickets/store.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/tests.rs"
+to = "crates/dashboard/src/tests/tickets.rs"
+
+[[move]]
+from = "crates/dashboard/src/tickets/visibility.rs"
+to = "crates/dashboard-admin/src/tickets/visibility.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools.rs"
+to = "crates/dashboard-admin/src/tools.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/book.rs"
+to = "crates/dashboard-admin/src/tools/book.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/book/tests.rs"
+to = "crates/dashboard-admin/src/tools/book/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/core_tools.rs"
+to = "crates/dashboard-admin/src/tools/core_tools.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/data_sources.rs"
+to = "crates/dashboard-admin/src/tools/data_sources.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/data_sources/tests.rs"
+to = "crates/dashboard-admin/src/tools/data_sources/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/data_use.rs"
+to = "crates/dashboard-admin/src/tools/data_use.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/data_use/tests.rs"
+to = "crates/dashboard/src/tests/tools/data_use.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/dictionary.rs"
+to = "crates/dashboard-admin/src/tools/dictionary.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/fields.json"
+to = "crates/dashboard-admin/src/tools/fields.json"
+
+[[move]]
+from = "crates/dashboard/src/tools/instruments.rs"
+to = "crates/dashboard-admin/src/tools/instruments.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/lake_rows.rs"
+to = "crates/dashboard-admin/src/tools/lake_rows.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/plugin_area.rs"
+to = "crates/dashboard-admin/src/tools/plugin_area.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/plugin_area/tests.rs"
+to = "crates/dashboard/src/tests/tools/plugin_area.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/prepared.rs"
+to = "crates/dashboard-admin/src/tools/prepared.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/resilience.rs"
+to = "crates/dashboard-admin/src/tools/resilience.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/service_accounts.rs"
+to = "crates/dashboard-admin/src/tools/service_accounts.rs"
+
+[[move]]
+from = "crates/dashboard/src/tools/tickets.rs"
+to = "crates/dashboard-admin/src/tools/tickets.rs"
+
+# ── The admin part's tests that reach the router or the whole App, or the
+#    helpers of one that does, stay with the router: under the dashboard's
+#    `tests`, at the path their module had, reading it by that path.
 
 [[rewrite]]
-path = "crates/dashboard/src/tools/plugin_area.rs"
+path = "crates/dashboard-admin/src/admin.rs"
 old = '''
-use crate::admin::{Fields, SettingsRefused};
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/terminal.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/catalogue.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/data_use.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/prepared.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/service_accounts.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tickets/pages.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools/data_use.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools/plugin_area.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tickets.rs"
+old = '''
+
+#[cfg(test)]
+pub(crate) mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/terminal.rs"
+old = "super::"
+new = "crate::admin::terminal::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin.rs"
+old = "super::"
+new = "crate::admin::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/catalogue.rs"
+old = "super::"
+new = "crate::catalogue::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/data_use.rs"
+old = "super::"
+new = "crate::data_use::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/plugins.rs"
+old = "super::"
+new = "crate::plugins::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/prepared.rs"
+old = "super::"
+new = "crate::prepared::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = "super::"
+new = "crate::service_accounts::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tickets.rs"
+old = "super::"
+new = "crate::tickets::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/data_use.rs"
+old = "super::"
+new = "crate::tools::data_use::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = "super::super::"
+new = "crate::tools::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = "super::"
+new = "crate::tools::plugin_area::"
+
+[[take]]
+from = "crates/dashboard-admin/src/admin/data_sources.rs"
+to = "crates/dashboard/src/tests/admin/data_sources.rs"
+start = "#[cfg(test)]"
+
+# The module's items by its path, from the router's side.
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/data_sources.rs"
+old = '''
+    use super::*;
+'''
+new = '''
+    use crate::admin::data_sources::*;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin.rs"
+old = '''
+/// The home page served for a real browser, both its views.
+mod home_served;
+'''
+new = '''
+/// The home page served for a real browser, both its views.
+mod home_served;
+
+/// The data sources' page, with the records of the tickets' tests.
+mod data_sources;
+
+/// A terminal path's credential over HTTP.
+mod terminal;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tickets.rs"
+old = '''
 use crate::web::App;
 '''
 new = '''
-use crate::admin::Admin;
-use crate::admin::{Fields, SettingsRefused};
+use crate::web::App;
+
+/// The ticket rows over HTTP and their pages.
+mod pages;
+'''
+
+[[new]]
+path = "crates/dashboard/src/tests/tools.rs"
+text = '''
+//! Core's own tools, through the whole App.
+
+/// The data terms' tools.
+mod data_use;
+
+/// The parity check.
+mod plugin_area;
 '''
 
 [[rewrite]]
-path = "crates/dashboard/src/tools/plugin_area.rs"
-old = '&App'
-new = '&Admin'
+path = "crates/dashboard/src/tests/admin/data_sources.rs"
+old = "crate::tickets::tests::"
+new = "crate::tests::tickets::"
 
 [[rewrite]]
-path = "crates/dashboard/src/tools/plugin_area.rs"
-old = "&'a App"
-new = "&'a Admin"
+path = "crates/dashboard/src/tests/data_use.rs"
+old = "crate::tickets::tests::"
+new = "crate::tests::tickets::"
 
 [[rewrite]]
-path = "crates/dashboard/src/tools/plugin_area.rs"
-old = 'crate::mcp::'
-new = 'crate::tools::'
+path = "crates/dashboard/src/tests/prepared.rs"
+old = "crate::tickets::tests::"
+new = "crate::tests::tickets::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tickets/pages.rs"
+old = "crate::tickets::tests::"
+new = "crate::tests::tickets::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/data_use.rs"
+old = "crate::tickets::tests::"
+new = "crate::tests::tickets::"
+
+[[rewrite]]
+path = "crates/dashboard/src/tests.rs"
+old = '''
+/// The first run's wizard, served by the dashboard's router.
+mod first_run;
+'''
+new = '''
+/// The first run's wizard, served by the dashboard's router.
+mod first_run;
+
+/// The admin part's acts and pages, served by the dashboard's router.
+mod admin;
+mod catalogue;
+mod data_use;
+mod plugins;
+mod prepared;
+mod service_accounts;
+mod tickets;
+mod tools;
+'''
+
+# A link to a module above this crate, as words.
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "/// [`crate::web::App`] holds it"
+new = "/// `web::App` holds it"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/terminal.rs"
+old = "([`crate::web::oauth`])"
+new = "(`web::oauth`)"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools.rs"
+old = "([`crate::mcp`])"
+new = "(`mcp`)"
+
+# ── meridian-dashboard: what stays reads the admin part's modules by the
+#    paths it had, re-exported.
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod admin;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod archive;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod area;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod catalogue;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod component_health;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod data_use;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod dataset_gaps;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod documentation;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod figures;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod latency;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod markdown;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod notice;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod plugin_status;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod plugins;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod prepared;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod registry;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod service_accounts;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod signing;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod tickets;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub mod tools;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+// The base's and sign-in's modules, by the paths they had here.
+'''
+new = '''
+// The admin part's modules, by the paths they had here.
+pub use meridian_dashboard_admin::{
+    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation, figures,
+    latency, markdown, notice, plugin_status, plugins, prepared, registry, service_accounts, signing,
+    tickets, tools,
+};
+
+// The base's and sign-in's modules, by the paths they had here.
+'''
+
+# ── What the parts above reach across the crate line, made `pub`.
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) type Fields = "
+new = "pub type Fields = "
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = '''
+
+fn lines(fields: &Fields, name: &str)'''
+new = '''
+
+pub fn lines(fields: &Fields, name: &str)'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn model_tokens_line("
+new = "pub fn model_tokens_line("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn last_changed("
+new = "pub fn last_changed("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = '''
+
+fn logins_of('''
+new = '''
+
+pub fn logins_of('''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) mod overview;"
+new = "pub mod overview;"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) mod settings;"
+new = "pub mod settings;"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) mod terminal;"
+new = "pub mod terminal;"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) mod picker;"
+new = "pub mod picker;"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = '''
+
+mod books;'''
+new = '''
+
+pub mod books;'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/overview.rs"
+old = "pub(super) const NOTE_SCRIPT"
+new = "pub const NOTE_SCRIPT"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/data_sources.rs"
+old = '''
+
+fn when(ns: i64)'''
+new = '''
+
+pub fn when(ns: i64)'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/settings.rs"
+old = '''
+#[cfg(test)]
+pub fn form('''
+new = '''
+#[cfg(any(test, feature = "fakes"))]
+pub fn form('''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/catalogue.rs"
+old = '''
+
+fn mounts_from_a_plugin('''
+new = '''
+
+pub fn mounts_from_a_plugin('''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/catalogue.rs"
+old = "pub(crate) fn sidecar_limits("
+new = "pub fn sidecar_limits("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/data_use/pages.rs"
+old = '''
+#[cfg(test)]
+pub(super) fn then_for_tests('''
+new = '''
+#[cfg(any(test, feature = "fakes"))]
+pub fn then_for_tests('''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+
+const CODE_NS: i64'''
+new = '''
+
+pub const CODE_NS: i64'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) enum Came {"
+new = "pub enum Came {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) struct Who {"
+new = "pub struct Who {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) struct Delegated {"
+new = "pub struct Delegated {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) struct Opening {"
+new = "pub struct Opening {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) fn opening("
+new = "pub fn opening("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) fn page_path("
+new = "pub fn page_path("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+    #[cfg(test)]
+    pub(crate) fn keeping('''
+new = '''
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn keeping('''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+    #[cfg(test)]
+    pub(crate) fn resolving('''
+new = '''
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn resolving('''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "    fn mint(&self, came: Came,"
+new = "    pub fn mint(&self, came: Came,"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+    #[cfg(test)]
+    fn redeem(&self,'''
+new = '''
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn redeem(&self,'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+    codes: Arc<dyn InFlightStore>,
+'''
+new = '''
+    pub codes: Arc<dyn InFlightStore>,
+'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+    entered: Mutex<HashMap<String, Entered>>,
+'''
+new = '''
+    pub entered: Mutex<HashMap<String, Entered>>,
+'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = '''
+
+mod kept;'''
+new = '''
+
+pub mod kept;'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins/kept.rs"
+old = '''
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct InMemory {
+    pub(crate) kept:'''
+new = '''
+#[cfg(any(test, feature = "fakes"))]
+#[derive(Default)]
+pub struct InMemory {
+    pub kept:'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins/kept.rs"
+old = '''
+#[cfg(test)]
+impl PluginSessionStore for InMemory {'''
+new = '''
+#[cfg(any(test, feature = "fakes"))]
+impl PluginSessionStore for InMemory {'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tickets.rs"
+old = "    async fn blocking<T: Send + 'static>("
+new = "    pub async fn blocking<T: Send + 'static>("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools/plugin_area.rs"
+old = '''
+
+fn launch_json(launch: &PluginLaunch)'''
+new = '''
+
+pub fn launch_json(launch: &PluginLaunch)'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) const SUMMARY_PART_KEYS"
+new = "pub const SUMMARY_PART_KEYS"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugin_status.rs"
+old = "pub(crate) fn on_home(&self)"
+new = "pub fn on_home(&self)"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugin_status.rs"
+old = "pub(crate) struct Status {"
+new = "pub struct Status {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugin_status.rs"
+old = "pub(crate) enum Standing {"
+new = "pub enum Standing {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugin_status.rs"
+old = "pub(crate) async fn every("
+new = "pub async fn every("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn redirect("
+new = "pub fn redirect("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn monogram("
+new = "pub fn monogram("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn parts_shown("
+new = "pub fn parts_shown("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn token_input("
+new = "pub fn token_input("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn status_page("
+new = "pub fn status_page("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn path_segment("
+new = "pub fn path_segment("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn gate("
+new = "pub fn gate("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn form_token_matches("
+new = "pub fn form_token_matches("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn admin_chrome("
+new = "pub fn admin_chrome("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn issuer("
+new = "pub fn issuer("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn groups_bound("
+new = "pub fn groups_bound("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn mode_of("
+new = "pub fn mode_of("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn summary_tab("
+new = "pub fn summary_tab("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn settings_tab("
+new = "pub fn settings_tab("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) fn table_tab("
+new = "pub fn table_tab("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin.rs"
+old = "pub(crate) struct Manage<'a> {"
+new = "pub struct Manage<'a> {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) async fn open("
+new = "pub async fn open("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) async fn on_plugin_host("
+new = "pub async fn on_plugin_host("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) async fn frame("
+new = "pub async fn frame("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) fn entrance_from("
+new = "pub fn entrance_from("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) struct Theme {"
+new = "pub struct Theme {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) fn of_mode("
+new = "pub fn of_mode("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) fn seamless("
+new = "pub fn seamless("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "pub(crate) struct Entered {"
+new = "pub struct Entered {"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins.rs"
+old = "    fn claims(self, who: &Who,"
+new = "    pub fn claims(self, who: &Who,"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/plugins/kept.rs"
+old = "pub(crate) trait PluginSessionStore"
+new = "pub trait PluginSessionStore"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/catalogue.rs"
+old = "pub(crate) async fn every_launch("
+new = "pub async fn every_launch("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/catalogue.rs"
+old = "pub(crate) async fn launches("
+new = "pub async fn launches("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/terminal.rs"
+old = "pub(crate) async fn cli_version("
+new = "pub async fn cli_version("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/terminal.rs"
+old = "pub(crate) fn bearer("
+new = "pub fn bearer("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools.rs"
+old = "    pub(crate) fn owner_name(&self)"
+new = "    pub fn owner_name(&self)"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools.rs"
+old = "    pub(crate) fn listed(&self)"
+new = "    pub fn listed(&self)"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools.rs"
+old = "    pub(crate) fn row(&self)"
+new = "    pub fn row(&self)"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools.rs"
+old = "pub(crate) fn running("
+new = "pub fn running("
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/tools.rs"
+old = "pub(crate) fn named(area: &str)"
+new = "pub fn named(area: &str)"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/figures.rs"
+old = "pub(crate) const FIGURES"
+new = "pub const FIGURES"
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/figures.rs"
+old = "pub(crate) fn section("
+new = "pub fn section("
+
+# What the module's own `use`s brought its tests, named.
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin.rs"
+old = '''
+use crate::admin::*;
+'''
+new = '''
+use crate::admin::*;
+use crate::admin::settings;
+use axum::http::StatusCode;
+use meridian_access::AccessLevel;
+use meridian_domain::v1::{
+    AccessRecords, DefineAccessGroupRequest, DefineUserGroupRequest, PluginSettingsRecord, UserGroup,
+};
+use prost::Message;
+use std::sync::Arc;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/data_sources.rs"
+old = '''
+    use crate::admin::data_sources::*;
+'''
+new = '''
+    use crate::admin::data_sources::*;
+    use meridian_domain::lake;
+    use meridian_domain::v1::{
+        AccessRecords, DatasetEntitlement, DatasetGap, DatasetRef, GapCause, GapState, ListDatasetsReply,
+        ListSourcePrioritiesReply, PriceKind, SourcePriority, SourceSwitchReason, SourceSwitched,
+    };
+    use meridian_pb::v1::DatasetLicence;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/terminal.rs"
+old = '''
+use crate::admin::terminal::*;
+'''
+new = '''
+use crate::admin::terminal::*;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/catalogue.rs"
+old = '''
+use crate::catalogue::*;
+'''
+new = '''
+use crate::catalogue::*;
+use axum::extract::Request;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::Router;
+use meridian_domain::v1::{LaunchPluginRequest, PluginLaunch, PluginLaunchState, StopPluginRequest};
+use prost::Message;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/plugins.rs"
+old = '''
+use crate::plugins::*;
+'''
+new = '''
+use crate::plugins::*;
+use crate::admin::SESSION_COOKIE;
+use crate::clock::SECOND_NS;
+use crate::plugins::kept;
+use crate::session::{token, Sessions};
+use crate::signing::Signer;
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, Method, StatusCode};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use meridian_access::AccessLevel;
+use meridian_pb::v1::CallerClaims;
+use prost::Message;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/prepared.rs"
+old = '''
+use crate::prepared::*;
+'''
+new = '''
+use crate::prepared::*;
+use crate::prepared::store::{Kept, PreparedStore, Step, StepKind};
+use meridian_pb::v1::PreparedCallState;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tickets.rs"
+old = '''
+use crate::tickets::*;
+'''
+new = '''
+use crate::tickets::*;
+use meridian_access::person_access;
+use meridian_pb::v1::TicketNoteKind;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/data_use.rs"
+old = '''
+use crate::data_use::*;
+'''
+new = '''
+use crate::data_use::*;
+use crate::data_use::pages;
+'''
+
+# The admin part's files, read from where they moved.
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../admin.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/admin.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../archive.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/archive.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../area.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/area.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../catalogue.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/catalogue.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../documentation.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/documentation.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../plugins.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/plugins.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../registry.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/registry.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../registry/packs.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/registry/packs.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../tools.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/tools.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../plugin_area.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/tools/plugin_area.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../instruments.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/tools/instruments.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../tickets.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/tools/tickets.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/prepared.rs"
+old = '''
+include_str!("pages.rs")'''
+new = '''
+include_str!("../../../dashboard-admin/src/prepared/pages.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/prepared.rs"
+old = '''
+include_str!("../admin.rs")'''
+new = '''
+include_str!("../../../dashboard-admin/src/admin.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+include_str!("pages.rs")'''
+new = '''
+include_str!("../../../dashboard-admin/src/service_accounts/pages.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/data_use.rs"
+old = '''
+include_str!("../../data_use/pages.rs")'''
+new = '''
+include_str!("../../../../dashboard-admin/src/data_use/pages.rs")'''
+
+# A file the parity check cites, where it moved.
+[[rewrite]]
+path = "crates/conductor-bin/src/parity.rs"
+old = '''
+include_str!("../../dashboard/src/latency.rs")'''
+new = '''
+include_str!("../../dashboard-admin/src/latency.rs")'''
+
+[[rewrite]]
+path = "crates/conductor-bin/src/parity.rs"
+old = '''
+"dashboard/src/latency.rs",'''
+new = '''
+"dashboard-admin/src/latency.rs",'''
+
+# ── rustfmt's layout of the lines a rename made longer, or its `use` reordered.
+
+[[rewrite]]
+path = "crates/dashboard/src/lib.rs"
+old = '''
+pub use meridian_dashboard_admin::{
+    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation, figures,
+    latency, markdown, notice, plugin_status, plugins, prepared, registry, service_accounts, signing,
+    tickets, tools,
+};
+'''
+new = '''
+pub use meridian_dashboard_admin::{
+    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation,
+    figures, latency, markdown, notice, plugin_status, plugins, prepared, registry,
+    service_accounts, signing, tickets, tools,
+};
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/data_sources.rs"
+old = '''
+    use meridian_domain::v1::{
+        AccessRecords, DatasetEntitlement, DatasetGap, DatasetRef, GapCause, GapState, ListDatasetsReply,
+        ListSourcePrioritiesReply, PriceKind, SourcePriority, SourceSwitchReason, SourceSwitched,
+    };
+'''
+new = '''
+    use meridian_domain::v1::{
+        AccessRecords, DatasetEntitlement, DatasetGap, DatasetRef, GapCause, GapState,
+        ListDatasetsReply, ListSourcePrioritiesReply, PriceKind, SourcePriority,
+        SourceSwitchReason, SourceSwitched,
+    };
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/terminal.rs"
+old = '''
+use crate::admin::terminal::*;
+use axum::http::header::AUTHORIZATION;
+'''
+new = '''
+use crate::admin::terminal::*;
+use crate::web::tests::{app_holding_ada, body_of};
+use crate::web::{router, App};
+use axum::http::header::AUTHORIZATION;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin/terminal.rs"
+old = '''
+use axum::response::IntoResponse;
+use crate::web::tests::{app_holding_ada, body_of};
+use crate::web::{router, App};
+
+'''
+new = '''
+use axum::response::IntoResponse;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin.rs"
+old = '''
+
+use crate::admin::*;
+use crate::admin::settings;
+use axum::http::StatusCode;
+use meridian_access::AccessLevel;
+use meridian_domain::v1::{
+    AccessRecords, DefineAccessGroupRequest, DefineUserGroupRequest, PluginSettingsRecord, UserGroup,
+};
+use prost::Message;
+use std::sync::Arc;
+use crate::clock::Clock;
+'''
+new = '''
+
+use crate::admin::settings;
+use crate::admin::*;
+use crate::clock::Clock;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/admin.rs"
+old = '''
+use crate::web::{router, SESSION_COOKIE};
+
+'''
+new = '''
+use crate::web::{router, SESSION_COOKIE};
+use axum::http::StatusCode;
+use meridian_access::AccessLevel;
+use meridian_domain::v1::{
+    AccessRecords, DefineAccessGroupRequest, DefineUserGroupRequest, PluginSettingsRecord,
+    UserGroup,
+};
+use prost::Message;
+use std::sync::Arc;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/catalogue.rs"
+old = '''
+use crate::catalogue::*;
+use axum::extract::Request;
+'''
+new = '''
+use crate::catalogue::*;
+use crate::records::RecordsCache;
+use crate::session::Sessions;
+use crate::web::router;
+use crate::Clock;
+use axum::extract::Request;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/catalogue.rs"
+old = '''
+use axum::Router;
+use meridian_domain::v1::{LaunchPluginRequest, PluginLaunch, PluginLaunchState, StopPluginRequest};
+use prost::Message;
+use crate::records::RecordsCache;
+use crate::session::Sessions;
+use crate::web::router;
+use crate::Clock;
+
+'''
+new = '''
+use axum::Router;
+use meridian_domain::v1::{
+    LaunchPluginRequest, PluginLaunch, PluginLaunchState, StopPluginRequest,
+};
+use prost::Message;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/data_use.rs"
+old = '''
+
+use crate::data_use::store::{DataUseStore, InMemory, Seen};
+use crate::data_use::*;
+use crate::data_use::pages;
+use crate::tests::tickets::{records as base_records, ADA, BEN, OPS};
+'''
+new = '''
+
+use crate::data_use::pages;
+use crate::data_use::store::{DataUseStore, InMemory, Seen};
+use crate::data_use::*;
+use crate::tests::tickets::{records as base_records, ADA, BEN, OPS};
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/plugins.rs"
+old = '''
+
+use crate::plugins::*;
+use crate::admin::SESSION_COOKIE;
+'''
+new = '''
+
+use crate::admin::SESSION_COOKIE;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/plugins.rs"
+old = '''
+use crate::plugins::kept;
+use crate::session::{token, Sessions};
+use crate::signing::Signer;
+use axum::http::header::SET_COOKIE;
+'''
+new = '''
+use crate::plugins::kept;
+use crate::plugins::*;
+use crate::records::RecordsCache;
+use crate::session::{token, Sessions};
+use crate::signing::Signer;
+use crate::web::router;
+use crate::Clock;
+use axum::http::header::SET_COOKIE;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/plugins.rs"
+old = '''
+use meridian_access::AccessLevel;
+use meridian_pb::v1::CallerClaims;
+use prost::Message;
+use crate::records::RecordsCache;
+use crate::web::router;
+use crate::Clock;
+use meridian_clock::SystemClock;
+
+'''
+new = '''
+use meridian_access::AccessLevel;
+use meridian_clock::SystemClock;
+use meridian_pb::v1::CallerClaims;
+use prost::Message;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/prepared.rs"
+old = '''
+
+use crate::prepared::*;
+use crate::prepared::store::{Kept, PreparedStore, Step, StepKind};
+use meridian_pb::v1::PreparedCallState;
+'''
+new = '''
+
+use crate::prepared::store::{Kept, PreparedStore, Step, StepKind};
+use crate::prepared::*;
+use meridian_pb::v1::PreparedCallState;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/prepared.rs"
+old = '''
+        .collect();
+    let mut drawn = routes(include_str!("../../../dashboard-admin/src/prepared/pages.rs"));
+    drawn.extend(
+'''
+new = '''
+        .collect();
+    let mut drawn = routes(include_str!(
+        "../../../dashboard-admin/src/prepared/pages.rs"
+    ));
+    drawn.extend(
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+
+use crate::service_accounts::store::{Setting, State};
+use crate::service_accounts::{Asked, By};
+use crate::plugins::Plugins;
+'''
+new = '''
+
+use crate::plugins::Plugins;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+use crate::records::RecordsCache;
+use crate::signing::Signer;
+'''
+new = '''
+use crate::records::RecordsCache;
+use crate::service_accounts::store::{Setting, State};
+use crate::service_accounts::{Asked, By};
+use crate::signing::Signer;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+async fn running(h: &Harness, setting: Setting, grant: AccessLevel) -> String {
+    let account = crate::service_accounts::create(&h.app, &admin(), &asked("The sweep", Some(setting)), "")
+        .await
+        .unwrap();
+    let id = account.service_account_id.clone();
+'''
+new = '''
+async fn running(h: &Harness, setting: Setting, grant: AccessLevel) -> String {
+    let account =
+        crate::service_accounts::create(&h.app, &admin(), &asked("The sweep", Some(setting)), "")
+            .await
+            .unwrap();
+    let id = account.service_account_id.clone();
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+fn an_sa_id_is_sa_and_a_ulid() {
+    assert!(crate::service_accounts::is_service_account("SA-01JAD000000000000000000001"));
+    for not in [
+'''
+new = '''
+fn an_sa_id_is_sa_and_a_ulid() {
+    assert!(crate::service_accounts::is_service_account(
+        "SA-01JAD000000000000000000001"
+    ));
+    for not in [
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    );
+    let account = crate::service_accounts::create(&h.app, &admin(), &asked("The sweep", None), "for the sweep")
+        .await
+        .unwrap();
+    let id = account.service_account_id.clone();
+'''
+new = '''
+    );
+    let account = crate::service_accounts::create(
+        &h.app,
+        &admin(),
+        &asked("The sweep", None),
+        "for the sweep",
+    )
+    .await
+    .unwrap();
+    let id = account.service_account_id.clone();
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    );
+    let (_, lapsed) = crate::service_accounts::set_state(&h.app, &person(CAT), &id, State::Disabled, "stop")
+        .await
+        .unwrap();
+    assert_eq!(lapsed, 0);
+'''
+new = '''
+    );
+    let (_, lapsed) =
+        crate::service_accounts::set_state(&h.app, &person(CAT), &id, State::Disabled, "stop")
+            .await
+            .unwrap();
+    assert_eq!(lapsed, 0);
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+        .unwrap();
+    assert!(
+        crate::service_accounts::change_parts(&h.app, &admin(), &id, &asked("Again", None), "")
+            .await
+            .is_err()
+    );
+
+'''
+new = '''
+        .unwrap();
+    assert!(crate::service_accounts::change_parts(
+        &h.app,
+        &admin(),
+        &id,
+        &asked("Again", None),
+        ""
+    )
+    .await
+    .is_err());
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    // Cleared, its record scoped to the role.
+    assert!(
+        crate::service_accounts::choose(&h.app, &admin(), true, INSTANCE, ROLE, None, "none for now")
+            .await
+            .unwrap()
+    );
+    let changes = h.app.service_accounts.changes(&id).await.unwrap();
+'''
+new = '''
+    // Cleared, its record scoped to the role.
+    assert!(crate::service_accounts::choose(
+        &h.app,
+        &admin(),
+        true,
+        INSTANCE,
+        ROLE,
+        None,
+        "none for now"
+    )
+    .await
+    .unwrap());
+    let changes = h.app.service_accounts.changes(&id).await.unwrap();
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    ] {
+        let refused = crate::service_accounts::admission::admit(&h.app, INSTANCE, call(tool, ARGUMENTS, REASON))
+            .await
+            .unwrap_err();
+        assert_eq!(
+'''
+new = '''
+    ] {
+        let refused = crate::service_accounts::admission::admit(
+            &h.app,
+            INSTANCE,
+            call(tool, ARGUMENTS, REASON),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    let id = running(&h, Setting::Act, AccessLevel::Write).await;
+    let reply = crate::service_accounts::admission::admit(&h.app, INSTANCE, call("close_books", "{}", REASON))
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, "made");
+'''
+new = '''
+    let id = running(&h, Setting::Act, AccessLevel::Write).await;
+    let reply = crate::service_accounts::admission::admit(
+        &h.app,
+        INSTANCE,
+        call("close_books", "{}", REASON),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.outcome, "made");
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    .unwrap();
+    let refused = crate::service_accounts::admission::admit(&h.app, INSTANCE, call("close_books", "{}", REASON))
+        .await
+        .unwrap_err();
+    assert_eq!(
+'''
+new = '''
+    .unwrap();
+    let refused = crate::service_accounts::admission::admit(
+        &h.app,
+        INSTANCE,
+        call("close_books", "{}", REASON),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    .prepared_call_id;
+    let (_, lapsed) = crate::service_accounts::set_state(&h.app, &admin(), &id, State::Disabled, "paused")
+        .await
+        .unwrap();
+    assert_eq!(lapsed, 1);
+'''
+new = '''
+    .prepared_call_id;
+    let (_, lapsed) =
+        crate::service_accounts::set_state(&h.app, &admin(), &id, State::Disabled, "paused")
+            .await
+            .unwrap();
+    assert_eq!(lapsed, 1);
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+    let records_now = h.app.records.current(h.app.clock.now_ns()).unwrap();
+    let part =
+        crate::service_accounts::pages::runs_as_part(&h.app, &records_now, INSTANCE, &chosen, &|_| true, "<t>");
+    assert!(part.contains("Granted read"), "{part}");
+'''
+new = '''
+    let records_now = h.app.records.current(h.app.clock.now_ns()).unwrap();
+    let part = crate::service_accounts::pages::runs_as_part(
+        &h.app,
+        &records_now,
+        INSTANCE,
+        &chosen,
+        &|_| true,
+        "<t>",
+    );
+    assert!(part.contains("Granted read"), "{part}");
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/service_accounts.rs"
+old = '''
+        .collect();
+    let drawn = routes(include_str!("../../../dashboard-admin/src/service_accounts/pages.rs"));
+    assert_eq!(drawn.len(), 5, "{drawn:?}");
+'''
+new = '''
+        .collect();
+    let drawn = routes(include_str!(
+        "../../../dashboard-admin/src/service_accounts/pages.rs"
+    ));
+    assert_eq!(drawn.len(), 5, "{drawn:?}");
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tickets.rs"
+old = '''
+
+use crate::tickets::*;
+use meridian_access::person_access;
+use meridian_pb::v1::TicketNoteKind;
+use crate::delegation::Covers;
+'''
+new = '''
+
+use crate::delegation::Covers;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tickets.rs"
+old = '''
+use crate::session::Sessions;
+use crate::web::App;
+
+'''
+new = '''
+use crate::session::Sessions;
+use crate::tickets::*;
+use crate::web::App;
+use meridian_access::person_access;
+use meridian_pb::v1::TicketNoteKind;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/data_use.rs"
+old = '''
+
+use crate::tools::data_use::{call, PARITY, SPECS};
+use crate::tests::tickets::{app, records, ADA, BEN, DEE};
+use crate::tools::Area;
+'''
+new = '''
+
+use crate::tests::tickets::{app, records, ADA, BEN, DEE};
+use crate::tools::data_use::{call, PARITY, SPECS};
+use crate::tools::Area;
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/data_use.rs"
+old = '''
+    assert!(names_tools(tab.1));
+    let paths = routes(include_str!("../../../../dashboard-admin/src/data_use/pages.rs"));
+    assert_eq!(paths.len(), 3, "{paths:?}");
+'''
+new = '''
+    assert!(names_tools(tab.1));
+    let paths = routes(include_str!(
+        "../../../../dashboard-admin/src/data_use/pages.rs"
+    ));
+    assert_eq!(paths.len(), 3, "{paths:?}");
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+        assert_eq!(spec.reads(), reads, "{name}");
+        assert_eq!(spec.area(), crate::tools::plugin_area::Area::Plugins(gate), "{name}");
+        if !reads {
+'''
+new = '''
+        assert_eq!(spec.reads(), reads, "{name}");
+        assert_eq!(
+            spec.area(),
+            crate::tools::plugin_area::Area::Plugins(gate),
+            "{name}"
+        );
+        if !reads {
+'''
+
+[[rewrite]]
+path = "crates/dashboard/src/tests/tools/plugin_area.rs"
+old = '''
+        ("mcp.rs", include_str!("../../mcp.rs")),
+        ("tools.rs", include_str!("../../../../dashboard-admin/src/tools.rs")),
+        ("tools/plugin_area.rs", include_str!("../../../../dashboard-admin/src/tools/plugin_area.rs")),
+        ("tools/instruments.rs", include_str!("../../../../dashboard-admin/src/tools/instruments.rs")),
+        ("tools/tickets.rs", include_str!("../../../../dashboard-admin/src/tools/tickets.rs")),
+        ("mcp/bounds.rs", include_str!("../../mcp/bounds.rs")),
+'''
+new = '''
+        ("mcp.rs", include_str!("../../mcp.rs")),
+        (
+            "tools.rs",
+            include_str!("../../../../dashboard-admin/src/tools.rs"),
+        ),
+        (
+            "tools/plugin_area.rs",
+            include_str!("../../../../dashboard-admin/src/tools/plugin_area.rs"),
+        ),
+        (
+            "tools/instruments.rs",
+            include_str!("../../../../dashboard-admin/src/tools/instruments.rs"),
+        ),
+        (
+            "tools/tickets.rs",
+            include_str!("../../../../dashboard-admin/src/tools/tickets.rs"),
+        ),
+        ("mcp/bounds.rs", include_str!("../../mcp/bounds.rs")),
+'''
+
+[[rewrite]]
+path = "crates/dashboard-admin/src/admin/data_sources.rs"
+old = '''
+        format!("{} ({} outside)", thousands(closed), thousands(outside))
+    }
+}
+
+'''
+new = '''
+        format!("{} ({} outside)", thousands(closed), thousands(outside))
+    }
+}
+'''

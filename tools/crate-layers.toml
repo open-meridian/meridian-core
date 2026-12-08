@@ -160,13 +160,25 @@ deps = ["meridian-access", "meridian-bus", "meridian-changes", "meridian-dashboa
         "meridian-dashboard-migrations", "meridian-domain", "meridian-first-run"]
 relinks = ["meridian-dashboard-bin", "meridian-first-run-bin"]
 
-# INTERIM(v31b): the rest of the dashboard is one crate until it is cut into its admin, pages and MCP crates.
+# What a person administers: plugins, the registry, tickets, prepared
+# changes, service accounts, data use and the archive, the stores they keep,
+# and core's own tools.
+[crates.meridian-dashboard-admin]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-bus", "meridian-changes", "meridian-dashboard-base",
+        "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run", "meridian-grants"]
+dev = ["meridian-clock"]
+relinks = ["meridian-dashboard-bin"]
+
+# INTERIM(v31b): the rest of the dashboard is one crate until it is cut into its pages and MCP crates.
 [crates.meridian-dashboard]
 kind = "component"
 component = "dashboard"
-deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-dashboard-base",
-        "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run", "meridian-grants"]
-dev = ["meridian-changes", "meridian-clock", "meridian-dashboard-sign-in", "meridian-sidecar"]
+deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-dashboard-admin", "meridian-dashboard-base",
+        "meridian-dashboard-sign-in", "meridian-domain"]
+dev = ["meridian-changes", "meridian-clock", "meridian-dashboard-admin", "meridian-dashboard-sign-in",
+       "meridian-first-run", "meridian-sidecar"]
 relinks = ["meridian-dashboard-bin"]
 
 # ── Binary crates ──────────────────────────────────────────────────────────
@@ -245,18 +257,12 @@ deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
 # where the first's part may not use the second's, how many uses there are.
 # make check-layers holds each count to the source, and check-baselines holds
 # it at or below the base's, changed only with a `Baseline-Change:` trailer.
-[modules.meridian-dashboard.parts.meridian-dashboard-admin]
-deps = []
-modules = ["admin", "archive", "area", "catalogue", "component_health", "data_use", "dataset_gaps",
-           "documentation", "figures", "latency", "markdown", "notice", "plugin_status", "plugins",
-           "prepared", "registry", "service_accounts", "signing", "tickets", "tools"]
-
 [modules.meridian-dashboard.parts.meridian-dashboard-mcp]
-deps = ["meridian-dashboard-admin"]
+deps = []
 modules = ["mcp"]
 
 [modules.meridian-dashboard.parts.meridian-dashboard-pages]
-deps = ["meridian-dashboard-admin"]
+deps = []
 modules = ["fair", "not_served", "timing", "web"]
 
 [modules.meridian-dashboard.upward]
@@ -269,6 +275,5 @@ modules = ["fair", "not_served", "timing", "web"]
 # makes it, and the rows above narrowed as they go.
 # Component crates, the dashboard's (base < sign-in < admin < {pages, MCP}),
 # each with relinks:
-#   meridian-dashboard-admin   component dashboard; deps: dashboard-base, -sign-in
 #   meridian-dashboard-pages   component dashboard; deps: dashboard-base, -sign-in, -admin
 #   meridian-dashboard-mcp     component dashboard; deps: dashboard-base, -sign-in, -admin
