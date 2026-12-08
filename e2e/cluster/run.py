@@ -1336,7 +1336,7 @@ spec:
                     print(f"      {line}", flush=True)
 
     if METRICS_PORT and DRIVER != "cli":
-        scraped(s)
+        observed(s)
     return verdict(s)
 
 
@@ -1648,13 +1648,16 @@ TARGET_INFO = ("service_name", "service_version", "telemetry_sdk_language", "tel
                "telemetry_sdk_version", "job", "instance")
 
 
-def closed_set():
-    """The closed set's attribute keys as /metrics names them, from the
-    crate that defines them."""
+def closed_keys():
+    """The closed set's attribute keys, from the crate that defines them."""
     import re
     source = open("crates/telemetry/src/attributes.rs").read()
-    keys = re.findall(r'pub const [A-Z_]+: &str = "(meridian\.[a-z.]+)";', source)
-    return {key.replace(".", "_") for key in keys}
+    return set(re.findall(r'pub const [A-Z_]+: &str = "(meridian\.[a-z.]+)";', source))
+
+
+def closed_set():
+    """The closed set's attribute keys as /metrics names them."""
+    return {key.replace(".", "_") for key in closed_keys()}
 
 
 def series_faults(text, admitted):
@@ -1692,16 +1695,12 @@ def forwarded(pod, port):
 
 
 def scraped(s):
-    """The observability spec's /metrics, in the base run (v31b item 7):
-    the port set by an upgrade, every long-running component serving GET
-    /metrics on it and nothing else, and every series it gives held to the
-    closed set and the five outcomes; the judgement red on a sixth outcome
-    and on an attribute outside the set, planted."""
+    """The observability spec's /metrics, in the base run (v31b item 7),
+    once `observed` has set its port: every long-running component serving
+    GET /metrics on it and nothing else, and every series it gives held to
+    the closed set and the five outcomes; the judgement red on a sixth
+    outcome and on an attribute outside the set, planted."""
     print(f"M: /metrics on port {METRICS_PORT}, every series held to the closed set", flush=True)
-    run("helm", "upgrade", RELEASE, CHART, "--namespace", NAMESPACE,
-        "--reuse-values", "--set", f"observability.prometheus.port={METRICS_PORT}")
-    if not rolled_out(s, "/metrics turned on"):
-        return
     admitted = closed_set() | set(ADMITTED)
     s.check(len(admitted) == 7 + len(ADMITTED), f"the closed set read from the crate: {sorted(admitted)}")
     pods = json.loads(kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
@@ -1756,6 +1755,363 @@ def scraped(s):
                 "the judgement is red on a sixth outcome value, planted")
         s.check(any("account" in f for f in series_faults(outside, admitted)),
                 "the judgement is red on an attribute outside the set, planted")
+
+
+# The OTLP half (the PO's U-1, 2026-12-07): a receiver of the test's own,
+# run beside the release in the base run and given as
+# observability.otlp.endpoint, which keeps every body it is sent and hands
+# them back on GET. Test-only: no chart value and no product code names it.
+OTLP_RECEIVER = "e2e-otlp"
+OTLP_PORT = 4318
+OTLP_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
+RECEIVER = r'''
+import base64, http.server, json, threading
+got, lock = [], threading.Lock()
+class Receiver(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with lock:
+            got.append({"path": self.path, "from": self.client_address[0],
+                        "encoding": self.headers.get("Content-Encoding") or "",
+                        "body": base64.b64encode(body).decode()})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-protobuf")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_GET(self):
+        with lock:
+            said = json.dumps(got).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("", 4318), Receiver).serve_forever()
+'''
+# The eleven binaries that start meridian-telemetry, each pushing as its own
+# service.name.
+TELEMETRY_BINARIES = tuple(f"meridian-{b}" for b in (
+    "street", "bor", "lake", "instrument", "sidecar", "conductor", "dashboard", "broker-config",
+    "first-run", "launcher", "analytics"))
+# A pushed resource's attributes: the service and the SDK, as /metrics's
+# target_info carries them.
+RESOURCE = ("service.name", "service.version", "telemetry.sdk.language", "telemetry.sdk.name",
+            "telemetry.sdk.version")
+# Where each kind of metric keeps its points (field numbers of
+# opentelemetry-proto's metrics/v1 Metric: gauge, sum, histogram,
+# exponential histogram, summary), and where each such point keeps its
+# attributes.
+POINT_ATTRIBUTES = {5: 7, 7: 7, 9: 9, 10: 1, 11: 7}
+
+
+def varint(data, i):
+    shift = value = 0
+    while True:
+        if i >= len(data):
+            raise ValueError("a varint runs past the end")
+        byte = data[i]
+        i += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, i
+        shift += 7
+
+
+def proto_fields(data):
+    """A protobuf message's fields in order, (number, value), a
+    length-delimited value as its bytes; refused where it is not one."""
+    i, fields = 0, []
+    while i < len(data):
+        key, i = varint(data, i)
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            value, i = varint(data, i)
+        elif wire == 1:
+            value, i = data[i:i + 8], i + 8
+        elif wire == 2:
+            length, i = varint(data, i)
+            value, i = data[i:i + length], i + length
+        elif wire == 5:
+            value, i = data[i:i + 4], i + 4
+        else:
+            raise ValueError(f"wire type {wire}")
+        if i > len(data) or number == 0:
+            raise ValueError("a field runs past the end")
+        fields.append((number, value))
+    return fields
+
+
+def proto_attributes(message, number):
+    """The KeyValues at `number` of `message`, as (key, value) pairs, a
+    value other than a string shown as its kind."""
+    pairs = []
+    for field, kv in proto_fields(message):
+        if field != number:
+            continue
+        key, value = "", ""
+        for f, v in proto_fields(kv):
+            if f == 1:
+                key = v.decode()
+            elif f == 2:
+                value = next((x.decode() if k == 1 else f"<field {k}>" for k, x in proto_fields(v)), "")
+        pairs.append((key, value))
+    return pairs
+
+
+def otlp_metrics(body):
+    """An OTLP ExportMetricsServiceRequest, as each resource's attributes and
+    its metrics' points: [(resource, [(metric, point attributes)])]."""
+    resources = []
+    for field, resource_metrics in proto_fields(body):
+        if field != 1:
+            continue
+        resource, points = [], []
+        for f, v in proto_fields(resource_metrics):
+            if f == 1:
+                resource = proto_attributes(v, 1)
+            elif f == 2:
+                for g, metric in proto_fields(v):
+                    if g != 2:
+                        continue
+                    fields = proto_fields(metric)
+                    name = next((x.decode() for k, x in fields if k == 1), "")
+                    for kind, data in fields:
+                        if kind in POINT_ATTRIBUTES:
+                            points += [(name, proto_attributes(point, POINT_ATTRIBUTES[kind]))
+                                       for p, point in proto_fields(data) if p == 1]
+        resources.append((resource, points))
+    return resources
+
+
+def pushed_faults(body, closed):
+    """Each attribute of an OTLP metrics body outside the closed set (the
+    resource's outside RESOURCE), and each `meridian.outcome` not one of the
+    five: none where the body keeps to them."""
+    try:
+        resources = otlp_metrics(body)
+    except (ValueError, UnicodeDecodeError) as unread:
+        return [f"not an OTLP metrics body: {unread}"]
+    faults = []
+    for resource, points in resources:
+        faults += [f"the resource carries {key}" for key, _ in resource if key not in RESOURCE]
+        for name, attributes in points:
+            for key, value in attributes:
+                if key not in closed:
+                    faults.append(f"{name} carries {key}")
+                if key == "meridian.outcome" and value not in OUTCOMES:
+                    faults.append(f"{name} carries meridian.outcome={value}")
+    return faults
+
+
+def planted_metrics(service, key, value):
+    """An OTLP ResourceMetrics of one point carrying `key`=`value`, as the
+    bytes that add it to a body: what the judgement is shown red on."""
+    def message(number, value):
+        value = value.encode() if isinstance(value, str) else value
+        length, size = b"", len(value)
+        while True:
+            length += bytes([(size & 0x7F) | (0x80 if size > 0x7F else 0)])
+            size >>= 7
+            if not size:
+                break
+        return bytes([number << 3 | 2]) + length + value
+
+    def kv(k, v):
+        return message(1, k) + message(2, message(1, v))
+    point = message(7, kv(key, value))
+    metric = message(1, "meridian.request.refusals") + message(7, message(1, point))
+    return message(1, message(1, message(1, kv("service.name", service))) + message(2, message(2, metric)))
+
+
+def watched(text):
+    """The pods a `kubectl get pods --watch -o json` has said so far, each
+    as its last state and the address it was given, by uid."""
+    decoder, pods, i = json.JSONDecoder(), {}, 0
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            return pods
+        try:
+            pod, i = decoder.raw_decode(text, i)
+        except ValueError:
+            return pods  # the next object, still being written
+        uid = pod["metadata"]["uid"]
+        address = pod.get("status", {}).get("podIP") or pods.get(uid, {}).get("address")
+        pods[uid] = {"pod": pod, "address": address}
+
+
+def told(pods, endpoint):
+    """Each pod a binary of which was told `endpoint`: its name, address,
+    component, whether it is a job's, whether it is still serving, and the
+    binaries told."""
+    found = []
+    for seen in pods.values():
+        pod = seen["pod"]
+        spec, meta = pod.get("spec", {}), pod["metadata"]
+        binaries = sorted({(c.get("args") or c.get("command") or [""])[0]
+                           for c in spec.get("initContainers", []) + spec.get("containers", [])
+                           if any(e.get("name") == OTLP_ENV and e.get("value") == endpoint
+                                  for e in c.get("env", []))})
+        if not binaries:
+            continue
+        found.append({
+            "name": meta["name"], "address": seen["address"],
+            "component": meta.get("labels", {}).get("meridian.dev/component", ""),
+            "job": next((o["name"] for o in meta.get("ownerReferences", []) if o.get("kind") == "Job"), ""),
+            "serving": pod.get("status", {}).get("phase") == "Running" and not meta.get("deletionTimestamp"),
+            "done": pod.get("status", {}).get("phase") in ("Succeeded", "Failed"),
+            "binaries": binaries,
+        })
+    return found
+
+
+def receiving(s):
+    """The test's OTLP receiver, running: its address, and a local port
+    forwarded to it with the process holding that."""
+    print(f"O: an OTLP receiver of the test's own, {OTLP_RECEIVER}", flush=True)
+    apply(json.dumps({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": OTLP_RECEIVER, "labels": {"app.kubernetes.io/name": OTLP_RECEIVER}},
+        "spec": {
+            "restartPolicy": "Never",
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{
+                "name": "receiver", "image": "python:3.12-alpine",
+                "command": ["python3", "-u", "-c", RECEIVER],
+                "ports": [{"name": "otlp-http", "containerPort": OTLP_PORT}],
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]}},
+            }],
+        },
+    }))
+    address = wait_for(
+        "the OTLP receiver running",
+        lambda: kubectl("get", "pod", OTLP_RECEIVER, "-o", "jsonpath={.status.phase} {.status.podIP}")
+        .partition("Running ")[2],
+        seconds=300,
+    )
+    local, held = forwarded(OTLP_RECEIVER, OTLP_PORT)
+    wait_for("the OTLP receiver answering",
+             lambda: json.loads(urllib.request.urlopen(f"http://127.0.0.1:{local}/", timeout=10).read()) == [],
+             seconds=60)
+    return address, local, held
+
+
+def received(local):
+    """Every body the receiver was sent, its bytes decoded."""
+    import base64
+    said = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{local}/", timeout=30).read())
+    for body in said:
+        body["body"] = base64.b64decode(body["body"])
+    return said
+
+
+def observed(s):
+    """The observability spec in the base run (v31b item 7; U-1): the test's
+    OTLP receiver started, then one upgrade setting the /metrics port and the
+    receiver as the OTLP endpoint while every pod is watched, so the jobs it
+    runs are seen however briefly they live; then /metrics scraped
+    (`scraped`) and what was pushed judged (`pushed`)."""
+    import tempfile
+    address, local, receiver = receiving(s)
+    endpoint = f"http://{address}:{OTLP_PORT}"
+    log = tempfile.TemporaryFile("w+")
+    watching = subprocess.Popen(["kubectl", "--namespace", NAMESPACE, "get", "pods", "--watch", "-o", "json"],
+                                stdout=log, stderr=subprocess.DEVNULL, text=True)
+    try:
+        run("helm", "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reuse-values",
+            "--set", f"observability.prometheus.port={METRICS_PORT}",
+            "--set", f"observability.otlp.endpoint={endpoint}")
+        if not rolled_out(s, "/metrics and OTLP turned on"):
+            return
+        scraped(s)
+
+        def seen():
+            log.flush()
+            log.seek(0)
+            return watched(log.read())
+        pushed(s, endpoint, local, seen)
+    finally:
+        watching.kill()
+        receiver.kill()
+        log.close()
+
+
+def pushed(s, endpoint, local, seen):
+    """The OTLP half (U-1): every pod told the endpoint -- each long-running
+    component still serving and each exiting job the upgrade ran -- pushed
+    metrics from its own address as each binary it was told in, and every
+    metric pushed holds to the closed set and the five outcomes; the
+    judgement red on a sixth outcome and on an attribute outside the set,
+    planted."""
+    print(f"O: OTLP pushed to {endpoint}, every metric held to the closed set", flush=True)
+    closed = closed_keys()
+
+    def left():
+        pods = told(seen(), endpoint)
+        bodies = received(local)
+        services = set()
+        for body in bodies:
+            if body["path"] != "/v1/metrics":
+                continue
+            try:
+                services |= {(body["from"], value) for resource, _ in otlp_metrics(body["body"])
+                             for key, value in resource if key == "service.name"}
+            except (ValueError, UnicodeDecodeError):
+                pass
+        due = [p for p in pods if p["serving"] or p["job"]]
+        missing = [(p["name"], b) for p in due for b in p["binaries"]
+                   if b in TELEMETRY_BINARIES and (p["address"], b) not in services]
+        running = [p["name"] for p in pods if p["job"] and not p["done"]]
+        return pods, bodies, missing, running
+
+    # A component pushes every minute (the SDK's default interval) and a job
+    # as it exits, so a little over two intervals, and the jobs finished.
+    deadline = time.time() + 180
+    while True:
+        pods, bodies, missing, running = left()
+        if (not missing and not running) or time.time() > deadline:
+            break
+        time.sleep(10)
+    serving = sorted({p["component"] for p in pods if p["serving"] and not p["job"]})
+    jobs = sorted({p["job"] for p in pods if p["job"]})
+    s.check(all(c in serving for c in SCRAPED),
+            f"every long-running component told the endpoint: {serving}"
+            + (f"; not: {[c for c in SCRAPED if c not in serving]}" if not all(c in serving for c in SCRAPED) else ""))
+    s.check(any("-migrate-" in j for j in jobs) and not running,
+            f"the exiting jobs the upgrade ran told it, and finished: {jobs}"
+            + (f"; still running: {running}" if running else ""))
+    for pod in sorted((p for p in pods if p["serving"] or p["job"]), key=lambda p: p["name"]):
+        ours = [b for b in pod["binaries"] if b in TELEMETRY_BINARIES]
+        gone = [b for b in ours if (pod["name"], b) in missing]
+        s.check(ours and not gone,
+                f"{pod['name']} ({'job ' + pod['job'] if pod['job'] else 'serving'}, {pod['address']}) pushed as {ours}"
+                + (f"; not as: {gone}" if gone else ""))
+        others = [b for b in pod["binaries"] if b not in TELEMETRY_BINARIES]
+        if others:
+            s.note(f"{pod['name']}: also told it, not a binary that starts telemetry: {others}")
+    metrics = [b for b in bodies if b["path"] == "/v1/metrics"]
+    faults = [f"{b['from']}: {fault}" for b in metrics for fault in pushed_faults(b["body"], closed)]
+    faults += [f"{b['from']}: {b['path']} sent as {b['encoding'] or 'plain'}" for b in bodies
+               if b["path"] not in ("/v1/metrics", "/v1/logs") or b["encoding"]]
+    s.check(metrics and not faults,
+            f"{len(metrics)} metrics bodies pushed, every attribute in the closed set and every outcome one of the five"
+            + (f"; not: {'; '.join(faults[:5])}" if faults else ""))
+    outcomes = sorted({value for b in metrics for _, points in otlp_metrics(b["body"]) for _, attributes in points
+                       for key, value in attributes if key == "meridian.outcome"} if not faults else set())
+    s.note(f"outcomes pushed: {outcomes or 'none yet'}; log bodies pushed: "
+           f"{sum(1 for b in bodies if b['path'] == '/v1/logs')}")
+    if metrics:
+        base = metrics[0]["body"]
+        sixth = base + planted_metrics("meridian-conductor", "meridian.outcome", "answered")
+        outside = base + planted_metrics("meridian-conductor", "account", "ACC-7")
+        s.check(not pushed_faults(base, closed) and any("answered" in f for f in pushed_faults(sixth, closed)),
+                "the OTLP judgement is red on a sixth outcome value, planted")
+        s.check(any("carries account" in f for f in pushed_faults(outside, closed)),
+                "the OTLP judgement is red on an attribute outside the set, planted")
 
 
 def verdict(s):

@@ -49,16 +49,18 @@ ping_max: 2
 
 pub fn main() {
     meridian_member::answer_version();
-    let (failed, telemetry) = if std::env::args().nth(1).as_deref() == Some("serve") {
-        let telemetry = meridian_member::start_telemetry("meridian-broker-config");
+    // Serve mode lasts as long as the broker's pod, so it serves `/metrics`
+    // where a port is set; the one-shot mode exits once the file is written,
+    // so it only pushes, where an endpoint is set. It writes no log line, so
+    // the configuration it prints stays the whole of its output.
+    let telemetry = meridian_member::start_telemetry("meridian-broker-config");
+    let failed = if std::env::args().nth(1).as_deref() == Some("serve") {
         meridian_member::serve_metrics();
-        (serve::run().err(), Some(telemetry))
+        serve::run().err()
     } else {
-        (run().err(), None)
+        run().err()
     };
-    if let Some(telemetry) = telemetry {
-        telemetry.stop();
-    }
+    telemetry.stop();
     if let Some(failed) = failed {
         eprintln!("broker-config: {failed}");
         std::process::exit(1);
