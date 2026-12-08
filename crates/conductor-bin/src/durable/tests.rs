@@ -180,6 +180,50 @@ fn a_key_that_may_not_be_read_is_an_error_and_stays_the_same_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The enrolment marker read beside the key: none where there is none, its
+/// fingerprint where there is one, and an error naming it where it is there
+/// and may not be read -- never "not enrolled", which would enrol a
+/// registered key again and be refused (a marker root wrote while
+/// rolled back, read after the upgrade by the conductor's own user). Skipped
+/// where the read is allowed anyway (root).
+#[cfg(unix)]
+#[test]
+fn an_enrolment_marker_that_may_not_be_read_is_an_error_not_unenrolled() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = folder("marker");
+    let key = dir.join("key.pem");
+    let key_text = key.to_str().unwrap();
+    let marker = dir.join("key.enrolled");
+    assert_eq!(
+        crate::enrolled_marker(key_text),
+        Ok(None),
+        "no marker: not enrolled"
+    );
+
+    std::fs::write(&marker, b"SHA256:check\n").unwrap();
+    assert_eq!(
+        crate::enrolled_marker(key_text),
+        Ok(Some("SHA256:check".to_string())),
+        "a marker: enrolled, under its fingerprint"
+    );
+
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&marker).is_ok() {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    let said = crate::enrolled_marker(key_text);
+    let Err(said) = said else {
+        panic!("a marker that could not be read was read as {said:?}");
+    };
+    assert!(
+        said.contains(marker.to_str().unwrap()),
+        "the error names the marker: {said}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A panic part-way leaves nothing of this call's beside the target: the
 /// temporary file of a key is a whole private key.
 #[test]

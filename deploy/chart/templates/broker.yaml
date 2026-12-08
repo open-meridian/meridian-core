@@ -397,7 +397,7 @@ spec:
         meridian.dev/broker-set: {{ $set }}
     spec:
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.broker.runAsUser "fsGroup" .Values.broker.fsGroup "fsGroupChangePolicy" "Always") | nindent 8 }}
       serviceAccountName: {{ $name }}
       {{- include "meridian-runtime.nodeTolerations" . | nindent 6 }}
       {{- if gt $servers 1 }}

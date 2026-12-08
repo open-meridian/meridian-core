@@ -31,6 +31,7 @@ if [ -n "${MERIDIAN_ARCHIVE_DIRECTORY:-}" ]; then
 	if [ -n "$root" ]; then chown postgres:postgres "$MERIDIAN_ARCHIVE_DIRECTORY"; fi
 	chmod 0700 "$MERIDIAN_ARCHIVE_DIRECTORY"
 fi
+# chart-check: the start runs as its pod's user to here (tools/chart_starts.py)
 
 # The stanza, once the database answers as a primary; a standby asks every
 # ten seconds, and makes it the moment it is promoted. Until it exists the

@@ -51,9 +51,13 @@ say() { echo "database-offline: $*"; }
 fail() { echo "database-offline: FAILED: $*" >&2; exit 1; }
 # As root, run as the database's user, and what it makes given to that user;
 # run as that user already, it is that user's.
+# chart-check: the start runs as its pod's user from here (tools/chart_starts.py)
 if [ "$(id -u)" = 0 ]; then root=yes; else root=""; fi
 export MERIDIAN_AS_ROOT=$root
 as_postgres() { if [ -n "$root" ]; then su-exec postgres "$@"; else "$@"; fi; }
+mkdir -p /tmp/pgbackrest /var/run/postgresql
+if [ -n "$root" ]; then chown postgres:postgres /tmp/pgbackrest /var/run/postgresql; fi
+# chart-check: the start runs as its pod's user to here (tools/chart_starts.py)
 
 act=${MERIDIAN_DATABASE_ACT:-}
 PGDATA=${PGDATA:-/var/lib/postgresql/data/pgdata}
@@ -67,8 +71,6 @@ chmod 0700 "$PGDATA"
 
 archive=""
 [ -f /etc/pgbackrest/pgbackrest.conf ] && archive=yes
-mkdir -p /tmp/pgbackrest /var/run/postgresql
-if [ -n "$root" ]; then chown postgres:postgres /tmp/pgbackrest /var/run/postgresql; fi
 
 # The database as it starts here: on its socket alone, and archiving as it
 # does in its pod where the archive is on, so no segment it completes is

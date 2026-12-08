@@ -16,6 +16,7 @@
 #   database/counts.tsv  every table's row count, in the dump's own snapshot
 #   storage/<claim>.tar  each edge plugin's storage (decisions/028), as its claim
 #                        holds it, where `meridian backup` mounted the claims
+#                        (read by the pod's storage container)
 #   storage/claims.json  what restore makes each claim again from: its labels
 #                        and size, as `meridian backup` read them
 #
@@ -39,7 +40,7 @@ work=/work/backup
 rm -rf "$work"
 mkdir -p "$work"
 # Plain text, keys included, lives here until it is sealed: removed on any exit.
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" /work/storage-read' EXIT
 taken=$(date -u +%Y%m%dT%H%M%SZ)
 name="$release-$taken.meridian-backup"
 # What an earlier run left half-written; one run at a time (concurrencyPolicy).
@@ -84,29 +85,22 @@ if [ "$key" = generated ]; then
 	say "the deployment's key, from its volume"
 fi
 
-# Each edge plugin's storage (decisions/028). The claims are made
-# by the launcher as plugins are launched, which this Job, holding no RBAC,
-# cannot list: `meridian backup` lists them and mounts each, read-only, at
-# /in/storage/<claim>, naming them in MERIDIAN_BACKUP_STORAGE and describing
-# them in MERIDIAN_BACKUP_STORAGE_CLAIMS. A run the schedule starts has none.
+# Each edge plugin's storage (decisions/028), read by the pod's storage
+# container as its plugins' user (files/backup-storage.sh) into
+# /work/storage-read, where `meridian backup` mounted the claims on it. This
+# container holds no mount of it: meridian 0.1.66 and earlier mount the claims
+# here, and are stopped by name rather than read as this user can't.
+[ -z "${MERIDIAN_BACKUP_STORAGE:-}" ] \
+	|| fail "plugin storage is mounted on the backup's own container, as meridian 0.1.66 and earlier mount it; this chart reads it in the pod's storage container. Take the backup with meridian 0.1.67 or later"
 held_storage=""
-for claim in ${MERIDIAN_BACKUP_STORAGE:-}; do
-	from="/in/storage/$claim"
-	[ -d "$from" ] || fail "the plugin storage $claim is not mounted at $from"
+read_dir=/work/storage-read
+for claim in $(cat "$read_dir/names" 2>/dev/null); do
 	mkdir -p "$work/storage"
-	# Read while its plugin runs: a file written meanwhile is taken as it
-	# stood (tar's exit 1), which is said; anything worse stops the backup.
-	if tar -C "$from" --numeric-owner -cf "$work/storage/$claim.tar" .; then
-		:
-	else
-		read_status=$?
-		[ "$read_status" -eq 1 ] || fail "the plugin storage $claim could not be read"
-		say "the plugin storage $claim changed while it was read; each file is as it stood when read"
-	fi
+	mv "$read_dir/$claim.tar" "$work/storage/$claim.tar"
 	held_storage="$held_storage $claim"
 done
 if [ -n "$held_storage" ]; then
-	printf '%s\n' "${MERIDIAN_BACKUP_STORAGE_CLAIMS:-[]}" >"$work/storage/claims.json"
+	mv "$read_dir/claims.json" "$work/storage/claims.json"
 	say "plugin storage:$held_storage"
 fi
 

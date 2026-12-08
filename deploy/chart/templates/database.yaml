@@ -353,9 +353,9 @@ data:
         # Internal TLS: the chart's certificate, copied by
         # database.sh where the server's user alone reads its key.
         ssl: "on"
-        ssl_cert_file: /run/meridian-tls/tls.crt
-        ssl_key_file: /run/meridian-tls/tls.key
-        ssl_ca_file: /run/meridian-tls/ca.crt
+        ssl_cert_file: /run/meridian-tls/server/tls.crt
+        ssl_key_file: /run/meridian-tls/server/tls.key
+        ssl_ca_file: /run/meridian-tls/server/ca.crt
         {{- end }}
       {{- end }}
       authentication:
@@ -369,13 +369,13 @@ data:
           # members reach each other by their pods' addresses, which no
           # certificate names.
           sslmode: verify-ca
-          sslrootcert: /run/meridian-tls/ca.crt
+          sslrootcert: /run/meridian-tls/server/ca.crt
           {{- end }}
         rewind:
           username: postgres
           {{- if $tls }}
           sslmode: verify-ca
-          sslrootcert: /run/meridian-tls/ca.crt
+          sslrootcert: /run/meridian-tls/server/ca.crt
           {{- end }}
       # Who may connect (database.brought.pgHba, or the chart's own): the
       # members' own pods first, then the value's lines in order. Patroni
@@ -470,13 +470,13 @@ spec:
       {{- if $patroni }}
       serviceAccountName: {{ $name }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup "root" (include "meridian-runtime.archiveOnNodePath" .)) | nindent 8 }}
       {{- if gt (add $standbys $readReplicas) 0 }}
       {{- include "meridian-runtime.spread" (dict "top" . "component" $component) | nindent 6 }}
       {{- end }}
       {{- else }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup "root" (include "meridian-runtime.archiveOnNodePath" .)) | nindent 8 }}
       {{- if and .Values.zones (not .Values.affinity) }}
       # Within the zones named, as its standbys would be: its volume is made
       # on the node it first runs on, and a database turned up to standbys
@@ -498,6 +498,31 @@ spec:
                  so a database archiving its WAL runs from it, alone or not. */}}
           image: {{ if or $patroni $archive }}{{ .Values.database.brought.patroniImage | quote }}{{ else }}{{ .Values.database.brought.image | quote }}{{ end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # As the pod's user, the database's own: it
+          # steps down from nothing. With the WAL archive on backup.path the
+          # pod names no user, the archive beside it running as root (below),
+          # so this container names its own. As root, asked for by a user of
+          # 0, it steps down to postgres as the published chart did, keeping
+          # what that takes.
+          {{- $user := include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser) }}
+          {{- if ne $user "0" }}
+          securityContext:
+            {{- if include "meridian-runtime.archiveOnNodePath" . }}
+            {{- $pod := .Values.podSecurityContext | default dict }}
+            {{- if and (not (hasKey $pod "runAsUser")) (ne $user "") }}
+            runAsUser: {{ $user }}
+            {{- end }}
+            {{- if not (hasKey $pod "runAsNonRoot") }}
+            runAsNonRoot: true
+            {{- end }}
+            {{- end }}
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          {{- else if include "meridian-runtime.archiveOnNodePath" . }}
+          securityContext:
+            runAsUser: 0
+          {{- end }}
           {{- if $patroni }}
           command: ["/bin/sh", "/etc/patroni/database.sh"]
           env:
@@ -531,11 +556,11 @@ spec:
             - name: PATRONI_RESTAPI_CONNECT_ADDRESS
               value: "$(POD_NAME).{{ .Release.Namespace }}.svc.cluster.local:8008"
             - name: PATRONI_RESTAPI_CERTFILE
-              value: /run/meridian-tls/tls.crt
+              value: /run/meridian-tls/server/tls.crt
             - name: PATRONI_RESTAPI_KEYFILE
-              value: /run/meridian-tls/tls.key
+              value: /run/meridian-tls/server/tls.key
             - name: PATRONI_CTL_CACERT
-              value: /run/meridian-tls/ca.crt
+              value: /run/meridian-tls/server/ca.crt
             {{- else }}
             - name: PATRONI_RESTAPI_CONNECT_ADDRESS
               value: "$(POD_IP):8008"
@@ -603,6 +628,10 @@ spec:
             - name: internal-tls-server
               mountPath: /etc/meridian-internal-tls-server
               readOnly: true
+            # Where its start copies them, the database's user's alone: the
+            # image's /run is root's.
+            - name: internal-tls-copy
+              mountPath: /run/meridian-tls
             {{- end }}
             {{- if $archive }}
             - name: socket
@@ -620,10 +649,11 @@ spec:
             - /bin/sh
             - -c
             - >-
-              mkdir -p /run/meridian-tls &&
-              cp /etc/meridian-internal-tls-server/ca.crt /etc/meridian-internal-tls-server/tls.crt /etc/meridian-internal-tls-server/tls.key /run/meridian-tls/ &&
-              chmod 0600 /run/meridian-tls/tls.key &&
-              { [ "$(id -u)" != 0 ] || chown -R postgres:postgres /run/meridian-tls; } &&
+              mkdir -p /run/meridian-tls/server &&
+              chmod 0700 /run/meridian-tls/server &&
+              cp /etc/meridian-internal-tls-server/ca.crt /etc/meridian-internal-tls-server/tls.crt /etc/meridian-internal-tls-server/tls.key /run/meridian-tls/server/ &&
+              chmod 0600 /run/meridian-tls/server/tls.key &&
+              { [ "$(id -u)" != 0 ] || chown -R postgres:postgres /run/meridian-tls/server; } &&
               exec docker-entrypoint.sh "$@"
             - --
           {{- end }}
@@ -647,11 +677,11 @@ spec:
             - -c
             - ssl=on
             - -c
-            - ssl_cert_file=/run/meridian-tls/tls.crt
+            - ssl_cert_file=/run/meridian-tls/server/tls.crt
             - -c
-            - ssl_key_file=/run/meridian-tls/tls.key
+            - ssl_key_file=/run/meridian-tls/server/tls.key
             - -c
-            - ssl_ca_file=/run/meridian-tls/ca.crt
+            - ssl_ca_file=/run/meridian-tls/server/ca.crt
             {{- end }}
             # Who may connect, from the ConfigMap beside it.
             - -c
@@ -701,6 +731,10 @@ spec:
             - name: internal-tls-server
               mountPath: /etc/meridian-internal-tls-server
               readOnly: true
+            # Where its start copies them, the database's user's alone: the
+            # image's /run is root's.
+            - name: internal-tls-copy
+              mountPath: /run/meridian-tls
             {{- end }}
             - name: hba
               mountPath: /etc/meridian-hba
@@ -723,6 +757,19 @@ spec:
           image: {{ .Values.database.brought.patroniImage | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "/etc/archive/archive.sh"]
+          {{- if include "meridian-runtime.archiveOnNodePath" . }}
+          {{- /* INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
+          # As root: the WAL archive is kept on backup.path, a directory on the node,
+          # which takes no group.
+          {{- else if eq (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser)) "0" }}
+          # As root, asked for by the database's user of 0: it steps down to
+          # postgres as the published chart did.
+          {{- else }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          {{- end }}
           env:
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
@@ -749,6 +796,10 @@ spec:
             - name: archive-tls
               mountPath: /etc/archive-tls
               readOnly: true
+            # Where it copies them, the database's user's alone: the image's
+            # /run is root's.
+            - name: archive-tls-copy
+              mountPath: /run/archive
             {{- include "meridian-runtime.walArchiveMounts" (dict "top" . "role" "database") | nindent 12 }}
           resources:
             requests:
@@ -766,6 +817,10 @@ spec:
             name: {{ $name }}-patroni
         {{- end }}
         {{- with (include "meridian-runtime.internalTlsServerVolume" (dict "top" . "server" "database")) }}{{ . | nindent 8 }}{{- end }}
+        {{- if $tls }}
+        - name: internal-tls-copy
+          emptyDir: {}
+        {{- end }}
         {{- if not $patroni }}
         - name: hba
           configMap:
@@ -783,6 +838,8 @@ spec:
         - name: archive-tls
           secret:
             secretName: {{ $name }}-tls
+        - name: archive-tls-copy
+          emptyDir: {}
         {{- include "meridian-runtime.walArchiveVolumes" (dict "top" . "role" "database") | nindent 8 }}
         {{- end }}
   volumeClaimTemplates:
