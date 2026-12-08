@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use crate::web::App;
+use crate::admin::App;
 use axum::body::{to_bytes, Body};
 use axum::http::header::COOKIE;
 use axum::http::Request;
@@ -19,8 +19,9 @@ use crate::admin::settings;
 use crate::admin::*;
 use crate::clock::Clock;
 use crate::records::RecordsCache;
+use crate::router::router;
 use crate::session::Sessions;
-use crate::web::{router, SESSION_COOKIE};
+use crate::web::SESSION_COOKIE;
 use axum::http::StatusCode;
 use meridian_access::AccessLevel;
 use meridian_domain::v1::{

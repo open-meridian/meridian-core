@@ -23,13 +23,14 @@ use prost::Message;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use crate::admin::App;
 use crate::delegation::{check_asked, Consent, Covers, Registration, Resource};
 use crate::plugins::Plugins;
 use crate::records::RecordsCache;
+use crate::router::router;
 use crate::session::Sessions;
 use crate::signing::Signer;
 use crate::terminal::Person;
-use crate::web::{router, App};
 use crate::Clock;
 use meridian_access::{level_name, AccessLevel};
 use meridian_clock::SystemClock;
@@ -854,7 +855,7 @@ fn a_call_opens_at_write_before_read_before_admin() {
 async fn a_delegation_past_its_burst_is_told_when_to_try_again_as_a_tool_error() {
     let h = harness(false).await;
     let token = token(&h.app, covering(&["write"], false), Resource::Mcp).await;
-    for _ in 0..crate::mcp::bounds::BURST as usize {
+    for _ in 0..crate::tools::bounds::BURST as usize {
         let (_, said, _) = rpc(&h.app, Some(&token), &[], call("nowhere__x", json!({}))).await;
         assert_eq!(said["result"]["structuredContent"]["reason"], "not_listed");
     }

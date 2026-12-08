@@ -24,10 +24,11 @@ thread_local! {
     static OPENED: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<u8>>>>> =
         const { std::cell::RefCell::new(None) };
 }
+use crate::admin::App;
 use crate::clock::Clock;
 use crate::records::RecordsCache;
+use crate::router::router;
 use crate::session::Sessions;
-use crate::web::{router, App};
 
 const T0: i64 = 1_790_380_800_000_000_000;
 const FINGERPRINT: &str = "SHA256:3b6f0c9d2a41e8f7c5d1a09b4e62f38c7d15a9e0b2c46f81d3e7a95c0b28f614";

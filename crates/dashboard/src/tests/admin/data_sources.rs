@@ -39,7 +39,7 @@ mod tests {
             }],
             entitlements: vec![DatasetEntitlement {
                 dataset: "coinbase-1:daily".into(),
-                instance_id: crate::tests::tickets::OPS.into(),
+                instance_id: crate::tickets::tests::OPS.into(),
                 allowed: true,
                 updated_by: "ada@example.com".into(),
                 updated_at_ns: 1_791_417_600_000_000_000,
@@ -51,7 +51,7 @@ mod tests {
     /// Two people holding read on the entitled plugin (Ada writes, Ben
     /// reads, on ops-1), and one administering it alone.
     fn two_readers() -> AccessRecords {
-        crate::tests::tickets::records()
+        crate::tickets::tests::records()
     }
 
     #[test]
@@ -284,8 +284,8 @@ mod tests {
         assert_eq!(
             rows_one[0].one_person_readers,
             vec![
-                crate::tests::tickets::ADA.to_string(),
-                crate::tests::tickets::BEN.to_string()
+                crate::tickets::tests::ADA.to_string(),
+                crate::tickets::tests::BEN.to_string()
             ]
         );
         assert!(rows_one[0].warning(&records).unwrap().contains("2 people"));

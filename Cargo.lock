@@ -2040,6 +2040,7 @@ dependencies = [
  "ed25519-dalek",
  "http",
  "meridian-access",
+ "meridian-budget",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",

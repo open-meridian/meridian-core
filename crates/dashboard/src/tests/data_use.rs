@@ -12,7 +12,7 @@ use meridian_pb::v1::{
 use crate::data_use::pages;
 use crate::data_use::store::{DataUseStore, InMemory, Seen};
 use crate::data_use::*;
-use crate::tests::tickets::{records as base_records, ADA, BEN, OPS};
+use crate::tickets::tests::{records as base_records, ADA, BEN, OPS};
 
 const SA: &str = "SA-01JBX000000000000000000AB";
 const EMS: &str = "ems-1";

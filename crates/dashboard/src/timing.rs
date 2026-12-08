@@ -20,7 +20,7 @@ use axum::http::header::HOST;
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::web::App;
+use crate::admin::App;
 
 /// The route a request was answered by, as its router matched it.
 #[derive(Debug, Clone)]

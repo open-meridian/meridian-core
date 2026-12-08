@@ -121,7 +121,7 @@ fn a_store_settles_once_and_keeps_each_step() {
 /// skew allowance (five minutes), which the database refuses.
 #[tokio::test]
 async fn a_settle_is_dated_when_it_settles_not_when_its_act_began() {
-    let app = crate::tests::tickets::app();
+    let app = crate::tickets::tests::app();
     let kept = Kept {
         prepared_call_id: "PC-01JAC2Q4M7K000000000000001".into(),
         tool_name: "dashboard__set_hold".into(),
@@ -251,7 +251,7 @@ async fn a_service_account_sent_with_no_kind_reads_no_prepared_change() {
     use meridian_bus::Stamp;
     use prost::Message as _;
     let sidecar =
-        crate::tests::tickets::app_as(crate::tests::tickets::OPS, std::sync::Arc::default());
+        crate::tickets::tests::app_as(crate::tickets::tests::OPS, std::sync::Arc::default());
     serve(std::sync::Arc::clone(&sidecar.admin));
     let asked = sidecar
         .bus
@@ -266,7 +266,7 @@ async fn a_service_account_sent_with_no_kind_reads_no_prepared_change() {
             None,
             &Stamp {
                 acting_for_subject: "SA-01JX0000000000000000000000".into(),
-                owner_subject: crate::tests::tickets::ADA.into(),
+                owner_subject: crate::tickets::tests::ADA.into(),
                 ..Stamp::default()
             },
         )

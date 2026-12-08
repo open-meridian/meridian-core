@@ -1,7 +1,7 @@
 //! A person reaching a plugin's page: through this router, to the real
 //! sidecar's front door, to a stand-in plugin that records what reached it.
 
-use crate::web::App;
+use crate::admin::App;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
@@ -28,9 +28,9 @@ use crate::clock::SECOND_NS;
 use crate::plugins::kept;
 use crate::plugins::*;
 use crate::records::RecordsCache;
+use crate::router::router;
 use crate::session::{token, Sessions};
 use crate::signing::Signer;
-use crate::web::router;
 use crate::Clock;
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, Method, StatusCode};

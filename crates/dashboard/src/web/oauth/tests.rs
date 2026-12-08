@@ -17,8 +17,9 @@ use tower::ServiceExt;
 use super::*;
 use crate::accounts::Accounts as _;
 use crate::clock::{Clock, MINUTE_NS};
+use crate::router::router;
 use crate::web::tests::{app_with, body_of, T0};
-use crate::web::{caller_of, router, SESSION_COOKIE};
+use crate::web::{caller_of, SESSION_COOKIE};
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";

@@ -47,10 +47,11 @@ use meridian_pb::v1::{
 };
 use prost::Message;
 
+use crate::admin::App;
 use crate::clock::Clock;
 use crate::records::{RecordsCache, ACCESS_RECORDS};
+use crate::router::router;
 use crate::session::Sessions;
-use crate::web::{router, App};
 
 const INSTANCE: &str = "snaptrade-1";
 const ADMIN: &str = "https://directory.example.org|admin";

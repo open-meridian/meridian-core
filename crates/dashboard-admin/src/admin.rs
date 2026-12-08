@@ -50,8 +50,7 @@ use crate::sign_in::SignIn;
 
 /// The dashboard's state that its admin acts and pages, and core's MCP
 /// tools, run on: its sign-in below, and the stores and links above it.
-/// `web::App` holds it with what only the router and the MCP
-/// surface use.
+/// [`App`] holds it with what only the router and the MCP surface use.
 pub struct Admin {
     /// Its state below the admin pages, the MCP surface and the router.
     pub sign_in: Arc<SignIn>,
@@ -81,6 +80,27 @@ impl std::ops::Deref for Admin {
 
     fn deref(&self) -> &SignIn {
         &self.sign_in
+    }
+}
+
+pub struct App {
+    /// Its state below this router and the MCP surface.
+    pub admin: Arc<Admin>,
+    /// The deployment's MCP surface's bounds, per delegation and per plugin
+    /// instance (W6.20, Q7), held for every request this process serves.
+    pub bounds: Arc<crate::tools::bounds::Bounds>,
+    /// The dashboard's turns (the resilience spec's section 10a): each
+    /// request in its person's, terminal's or delegation's turn.
+    pub turns: Arc<crate::fair::Turns>,
+}
+
+/// Only so `App`'s fields that moved down are reached as they were; a later
+/// change may reach them through `admin` instead.
+impl std::ops::Deref for App {
+    type Target = Admin;
+
+    fn deref(&self) -> &Admin {
+        &self.admin
     }
 }
 
