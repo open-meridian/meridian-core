@@ -7687,22 +7687,23 @@ def enforced_ha_install(s):
     run("kubectl", "--namespace", namespace, "create", "secret", "generic", "failover-key",
         f"--from-file=key.pem={key}", quiet=True)
     os.remove(key)
-    # The archive's claim on the directory every node mounts, which takes no
-    # group (a host path, as NFS is to the kubelet): made its group's first,
-    # as the administrator of such storage gives it the deployment's group.
+    # The archive's claim on the directory every node mounts, as a `local`
+    # volume each node may hold, which the kubelet gives the pod's group as
+    # it mounts it: made by root and left as made, no group set by hand.
     if not SHARED_PATH:
         raise SystemExit("the archive in ha needs a directory every node mounts (E2E_SHARED_PATH)")
     directory, volume, claim = f"{SHARED_PATH}/{namespace}", f"{namespace}-{UPGRADE_CLAIM}", UPGRADE_CLAIM
-    group = "10001"
-    run("docker", "exec", server_node(), "sh", "-c",
-        f"rm -rf {directory} && mkdir -p {directory} && chgrp {group} {directory} && chmod 2770 {directory}")
+    run("docker", "exec", server_node(), "sh", "-c", f"rm -rf {directory} && mkdir -p {directory}")
+    made_as = run("docker", "exec", server_node(), "stat", "-c", "%u %g %a", directory).stdout.decode().strip()
     run("kubectl", "delete", "pv", volume, "--ignore-not-found", "--wait")
     for made in (
         {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
          "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
                   "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
                   "claimRef": {"namespace": namespace, "name": claim},
-                  "hostPath": {"path": directory, "type": "Directory"}}},
+                  "local": {"path": directory},
+                  "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                      {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}},
         {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": claim, "namespace": namespace},
          "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
                   "resources": {"requests": {"storage": "1Gi"}}}},
@@ -7762,6 +7763,10 @@ def enforced_ha_install(s):
         held = leader and happens(lambda: STANZA_HELD in there(
             "logs", leader, "-c", "archive", "--tail=-1", check=False).stdout.decode(errors="replace"), 300)
         s.check(bool(held), f"restricted: the primary's archive ({leader or 'no primary'}) made its stanza on the claim")
+        given = run("docker", "exec", server_node(), "stat", "-c", "%u %g %a", directory).stdout.decode().strip()
+        s.check(made_as.split()[1:2] == ["0"] and given.split()[1:2] == ["10001"],
+                f"restricted: the archive's directory, made by root ({made_as}), given the database's group "
+                f"by the kubelet ({given})")
         users = {p["metadata"]["name"]: there("exec", p["metadata"]["name"], "-c", container, "--", "id", "-u",
                                               check=False).stdout.decode().strip()
                  for name, (container, _) in VOLUME_USERS.items() for p in component(name)}

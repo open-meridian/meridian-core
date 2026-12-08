@@ -16,10 +16,12 @@ issued by management commands rather than by somebody clicking.
 Run by `make e2e-cluster`.
 """
 
+import datetime
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -182,11 +184,13 @@ HELM_3 = os.environ.get("E2E_HELM_3", "")
 # install where the run upgrades from the published one.
 PUBLISHED = []
 
-# The upgrade's backups (proof item 4, K2): kept on a directory on the node
-# (backup.path), the newest alone, with the WAL archive beside them, from
-# the published chart's install. Sealed to a recipient whose identity no
-# one keeps: nothing sealed here is opened.
-UPGRADE_BACKUP_PATH = "/var/lib/meridian-upgrade-e2e"
+# The upgrade's backups (proof item 4, K2): kept on a claim made for them
+# (backup.existingClaim), a `local` volume that takes the pod's group, the
+# newest alone, with the WAL archive beside them, from the published chart's
+# install: written by root before the upgrade, by the conductor's user after,
+# which removes root's in its rotation. Sealed to a recipient whose identity
+# no one keeps: nothing sealed here is opened.
+UPGRADE_BACKUP_CLAIM = "e2e-backups"
 UPGRADE_RECIPIENT = "age1l3rzqkwdt4puv2atznv6sstkjfxlc9c9cu0wdglnemhzwfkun4gq760k7v"
 UPGRADE_BACKUPS = bool(UPGRADE_FROM) and ROUTE == "brought"
 # An edge plugin's storage (proof item 7): a sidecars[] instance holding
@@ -719,7 +723,16 @@ def main():
             values += [arg for n, rule in enumerate(ACCESS_RULES)
                        for arg in ("--set", f"database.brought.pgHba[{n}]={rule}")]
         if UPGRADE_BACKUPS:
-            values += ["--set", f"backup.recipient={UPGRADE_RECIPIENT}", "--set", f"backup.path={UPGRADE_BACKUP_PATH}",
+            apply(f"""
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {{name: {UPGRADE_BACKUP_CLAIM}}}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {{requests: {{storage: 1Gi}}}}
+""")
+            values += ["--set", f"backup.recipient={UPGRADE_RECIPIENT}",
+                       "--set", f"backup.existingClaim={UPGRADE_BACKUP_CLAIM}",
                        "--set", "backup.keep=1", "--set", "backup.walArchive.enabled=true"]
         if UPGRADE_FROM and IMAGE:
             values += ["--set", f"sidecars[0].instanceId={STORE_INSTANCE}", "--set", "sidecars[0].roles={custody}",
@@ -951,6 +964,8 @@ def main():
             backed_up_after(s, backed)
         if stored is not None:
             stored_after(s, stored)
+            if backed is not None:
+                backed_up_with_storage(s)
         registry_after_the_upgrade(s)
         # Held once every pod is this checkout's chart's: the published
         # chart's were rendered before the restricted defaults.
@@ -976,6 +991,8 @@ def main():
         rolled_back(s)
         not_walked_again(s)
         rolled_back_to_published(s, settled, owned)
+        if ROUTE == "brought" and IMAGE:
+            on_host_paths(s)
         return verdict(s)
 
     if WAY_IN["by"] == "password":
@@ -2534,9 +2551,34 @@ def owned_after_the_upgrade(s, before):
     if ROUTE == "brought":
         s.check(after["database"] == "70", f"after the upgrade the database runs as 70 ({after['database']})")
         s.check(after["pgdata"] == "700 70", f"and its PGDATA is 0700, owned by 70 ({after['pgdata']})")
+        # Its first start as 70, on a volume the kubelet gave its group:
+        # what the next start, with nothing to give, is compared with.
+        STARTS.append(database_start())
+        s.note(f"the database's start after the upgrade: {STARTS[-1]}")
+
+
+STARTS = []
+
+
+def database_start():
+    """How long the database's pod took from being made to Ready, in
+    seconds, and its readiness probe's period: a walk of its volume by the
+    kubelet comes before its container starts, inside this."""
+    pod = json.loads(kubectl("get", "pod", f"{FULL}-database-0", "-o", "json"))
+    ready = next((c["lastTransitionTime"] for c in pod["status"].get("conditions", [])
+                  if c["type"] == "Ready" and c["status"] == "True"), "")
+    if not ready:
+        return None
+    def at(stamp):
+        return datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").timestamp()
+    period = next((c.get("readinessProbe", {}).get("periodSeconds", 10) for c in pod["spec"]["containers"]
+                   if c["name"] == "postgres"), 10)
+    return {"seconds": int(at(ready) - at(pod["metadata"]["creationTimestamp"])), "period": period}
 
 
 FULL = f"{RELEASE}-meridian-runtime"
+# The enrolment marker's digest, read where "$m" names it.
+MARKER_READ = 'sha256sum < "$m" | cut -c1-64'
 
 
 def said_in(target, script, *container):
@@ -2590,9 +2632,13 @@ def job_ran(name, *create):
 
 
 def node_backups(node):
-    """The sealed backups in backup.path on `node`, by name, with their owner."""
+    """The sealed backups on the backups' claim, read on `node` where its
+    volume is, by name, with their owner."""
+    volume = kubectl("get", "pvc", UPGRADE_BACKUP_CLAIM, "-o", "jsonpath={.spec.volumeName}")
+    spec = json.loads(run("kubectl", "get", "pv", volume, "-o", "json"))["spec"]
+    path = (spec.get("local") or spec.get("hostPath") or {}).get("path", "")
     done = subprocess.run(["docker", "exec", node, "sh", "-c",
-                           f"cd {UPGRADE_BACKUP_PATH} 2>/dev/null && stat -c '%n %u' *.meridian-backup 2>/dev/null"],
+                           f"cd '{path}' 2>/dev/null && stat -c '%n %u' *.meridian-backup 2>/dev/null"],
                           capture_output=True, text=True, errors="replace")
     return dict(line.rsplit(" ", 1) for line in done.stdout.split("\n") if line.strip())
 
@@ -2617,26 +2663,27 @@ def base_backups():
 
 def backed_up_before(s):
     """Proof item 4, before: under the published chart, its root pods, a
-    backup made from the CronJob into backup.path, a directory on the node,
-    taking a base backup into the WAL archive beside it."""
-    print("U: backed up on the node, the WAL archive beside it, by the published chart", flush=True)
+    backup made from the CronJob onto its claim, taking a base backup into
+    the WAL archive beside it."""
+    print("U: backed up on a claim, the WAL archive beside it, by the published chart", flush=True)
     wait_for("the archive's stanza", lambda: "the stanza holds this database" in subprocess.run(
         ["kubectl", "--namespace", NAMESPACE, "logs", f"{FULL}-database-0", "-c", "archive", "--tail=-1"],
         capture_output=True, text=True, errors="replace").stdout, seconds=300)
     ok, node = job_ran("e2e-backup-before", "job", "e2e-backup-before", f"--from=cronjob/{FULL}-backup")
     files = node_backups(node)
     s.check(ok and len(files) == 1 and set(files.values()) == {"0"},
-            f"before: a backup written to backup.path by root, a base backup into the archive beside it ({files})")
+            f"before: a backup written to its claim by root, a base backup into the archive beside it ({files})")
     return {"node": node, "files": files, "sets": base_backups()}
 
 
 def backed_up_after(s, before):
-    """Proof item 4, after: backup.path keeps its root pods until v33,
-    beside a database now running as 70. The archive serves from what the
-    published chart's wrote; a backup made after writes a new sealed file
-    and rotates root's (backup.keep 1); the archive lists the base backup
-    taken before beside the one taken now, and finds a segment archived."""
-    print("U: backed up on the node after the upgrade", flush=True)
+    """Proof item 4, after: the backup runs as the conductor's user (10001)
+    and the database as 70, both in the claim's group. The archive serves
+    from what the published chart's wrote; a backup made after writes a new
+    sealed file as 10001 and removes root's in its rotation (backup.keep 1);
+    the archive lists the base backup taken before beside the one taken now,
+    and finds a segment archived."""
+    print("U: backed up on the claim after the upgrade", flush=True)
     s.check(bool(wait_for("the archive's stanza after the upgrade", lambda: "the stanza holds this database" in
                           subprocess.run(["kubectl", "--namespace", NAMESPACE, "logs", f"{FULL}-database-0", "-c",
                                           "archive", "--tail=-1"], capture_output=True, text=True,
@@ -2644,8 +2691,9 @@ def backed_up_after(s, before):
             "after: the archive found its stanza in the archive the published chart's wrote")
     ok, node = job_ran("e2e-backup-after", "job", "e2e-backup-after", f"--from=cronjob/{FULL}-backup")
     files = node_backups(node)
-    s.check(ok and len(files) == 1 and not set(files) & set(before["files"]),
-            f"after: a backup written to backup.path, rotating the one root wrote before ({before['files']} then {files})")
+    s.check(ok and len(files) == 1 and set(files.values()) == {"10001"} and not set(files) & set(before["files"]),
+            f"after: a backup written to its claim by 10001, its rotation removing the one root wrote before "
+            f"({before['files']} then {files})")
     sets = base_backups()
     s.check(bool(before["sets"]) and set(before["sets"]) < set(sets),
             f"after: the archive lists the base backup taken before beside the one taken now ({before['sets']} then {sets})")
@@ -2683,6 +2731,28 @@ def stored_after(s, before):
     s.check(profile == "RuntimeDefault" and said.split("\n") == ["before", before["owner"], "written"],
             f"after: the edge plugin, seccomp {profile or 'unset'}, read what it wrote before, its owner "
             f"{before['owner']}, and wrote again ({said!r})")
+
+
+def backed_up_with_storage(s):
+    """Proof item 4 with item 7's storage: `meridian backup` after the
+    upgrade, as an administrator takes one, onto the claim, the edge
+    plugin's storage read in the backup's pod as the plugins' user and group
+    and sealed with the rest."""
+    print("U: `meridian backup` after the upgrade, the edge plugin's storage in it", flush=True)
+    workdir = tempfile.mkdtemp(prefix="meridian-upgrade-e2e-", dir=os.environ.get("E2E_WORKDIR"))
+    os.chmod(workdir, 0o777)
+    kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
+    done = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
+                           "-e", "KUBECONFIG=/kube/config", "-v", f"{workdir}:/work", "-w", "/work", CLI_IMAGE,
+                           "backup", "--release", RELEASE, "-n", NAMESPACE, "--to", "/work"],
+                          capture_output=True, text=True, errors="replace")
+    for line in (done.stdout + done.stderr).splitlines():
+        print(f"    | {line[:300]}", flush=True)
+    claim = f"{FULL}-storage-{STORE_INSTANCE}"
+    sealed = [f for f in os.listdir(workdir) if f.endswith(".meridian-backup")]
+    s.check(done.returncode == 0 and f"plugin storage: {claim}" in done.stdout and len(sealed) == 1,
+            f"after: meridian backup, sealed, the edge plugin's storage in it: exit {done.returncode}, {sealed}")
+    subprocess.run(["rm", "-rf", workdir], capture_output=True)
 
 
 REGISTRY = f"{RELEASE}-meridian-runtime-registry"
@@ -2760,30 +2830,42 @@ def registry_after_the_upgrade(s):
 
 def not_walked_again(s):
     """Proof item 13: a second start under this checkout's chart, as the
-    next chart's upgrade makes, walks nothing: each volume's root already
-    holds the pod's group (fsGroupChangePolicy: OnRootMismatch), so the
-    key's and a database file's change times are what they were, and the
-    database's PGDATA is still 0700, owned by 70."""
-    print("U: started again under this chart: no volume walked again", flush=True)
-    conductor = f"deploy/{FULL}-conductor"
-    script = {"key": (conductor, 'stat -c "%Z %g %a" "$MERIDIAN_KEY_PATH"', ())}
-    if ROUTE == "brought":
-        script["pgdata"] = (f"{FULL}-database-0", 'stat -c "%Z %g %a" "$PGDATA/PG_VERSION"', ("-c", "postgres"))
+    next chart's upgrade makes, walks nothing on the database's volume: its
+    root already holds the pod's group (fsGroupChangePolicy:
+    OnRootMismatch), so every file Postgres did not write across the restart
+    keeps its change time (a walk's chgrp and chmod move it, the content's
+    time not), its PGDATA is still 0700, owned by 70, and the start is no
+    longer than the first one after the upgrade, which the walk was part
+    of, within one readiness probe's period. The key's and the registry's
+    volumes are walked at every start by design (Always). Can't fail first
+    against the chart before it: that one gave no volume a group."""
+    if ROUTE != "brought":
+        return
+    print("U: started again under this chart: the database's volume not walked again", flush=True)
+    database = f"{FULL}-database-0"
+    # Every file's content time and change time, by path, on the volume.
+    listing = ('cd "$(dirname "$PGDATA")" && find . -xdev -type f -exec stat -c "%Y %Z %n" {} + 2>/dev/null')
 
     def read():
-        return {what: said_in(target, line, *container) for what, (target, line, container) in script.items()}
+        said = said_in(database, listing, "-c", "postgres")
+        return {} if said.startswith("unread") else {
+            line.split(" ", 2)[2]: tuple(line.split(" ", 2)[:2]) for line in said.splitlines() if line.count(" ") >= 2}
     before = read()
-    kubectl("rollout", "restart", f"deployment/{FULL}-conductor")
-    if ROUTE == "brought":
-        kubectl("rollout", "restart", f"statefulset/{FULL}-database")
+    kubectl("rollout", "restart", f"statefulset/{FULL}-database")
     time.sleep(5)
     rolled_out(s, "started again")
     after = read()
-    s.check(all(not v.startswith("unread") for v in before.values()) and after == before,
-            f"started again: no volume walked, each file's change time as it was ({before} then {after})")
-    if ROUTE == "brought":
-        pgdata = said_in(f"{FULL}-database-0", 'stat -c "%a %u" "$PGDATA"', "-c", "postgres")
-        s.check(pgdata == "700 70", f"started again: PGDATA is 0700, owned by 70 ({pgdata})")
+    unwritten = [path for path in before if path in after and after[path][0] == before[path][0]]
+    moved = [path for path in unwritten if after[path][1] != before[path][1]]
+    s.check(len(unwritten) >= 100 and not moved,
+            f"started again: of the database volume's {len(before)} files, the {len(unwritten)} Postgres did not "
+            f"write kept their change time" + (f"; moved: {moved[:5]}" if moved else ""))
+    pgdata = said_in(database, 'stat -c "%a %u" "$PGDATA"', "-c", "postgres")
+    s.check(pgdata == "700 70", f"started again: PGDATA is 0700, owned by 70 ({pgdata})")
+    first, second = (STARTS or [None])[0], database_start()
+    s.check(bool(first and second) and second["seconds"] <= first["seconds"] + second["period"] + 1,
+            f"started again: the database's start, {second and second['seconds']}s, no longer than its first after "
+            f"the upgrade, {first and first['seconds']}s, within one readiness period ({second and second['period']}s)")
 
 
 def rolled_back_to_published(s, settled, before):
@@ -2815,7 +2897,14 @@ def rolled_back_to_published(s, settled, before):
     s.check(pushed, "rolled back: e2e/busybox:2, pushed by 10001, read by root, and e2e/busybox:root pushed as root")
     if UPGRADE_BACKUPS:
         ok, node = job_ran("e2e-backup-root", "job", "e2e-backup-root", f"--from=cronjob/{FULL}-backup")
-        s.check(ok, f"rolled back: a backup written by the published chart's ({node_backups(node)})")
+        rooted = node_backups(node)
+        s.check(ok and list(rooted.values()) == ["0"], f"rolled back: a backup written by root, alone after its rotation ({rooted})")
+    # The enrolment marker beside the key, written again by root as a new
+    # file readable by root alone, as a conductor enrolling while rolled
+    # back writes it.
+    marker = said_in(f"deploy/{FULL}-conductor", f'm="${{MERIDIAN_KEY_PATH%.pem}}.enrolled"; {MARKER_READ} '
+                     '&& cp "$m" "$m.new" && chmod 0600 "$m.new" && mv "$m.new" "$m" && stat -c "%u %a" "$m"')
+    s.check(marker.split("\n")[-1:] == ["0 600"], f"rolled back: the enrolment marker written again by root, 0600 ({marker})")
 
     repository, _, tag = IMAGE.rpartition(":")
     again = subprocess.run([HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
@@ -2831,6 +2920,15 @@ def rolled_back_to_published(s, settled, before):
     if ROUTE == "brought":
         s.check(owned.get("database") == "70" and owned.get("pgdata") == "700 70",
                 f"upgraded again: the database runs as 70, its PGDATA 0700 and owned by 70 ({owned})")
+    # The marker root wrote, read by the conductor's user: the key's volume
+    # takes the conductor's group at every mount (fsGroupChangePolicy:
+    # Always), and the conductor started on it, enrolled, without a restart.
+    read = said_in(f"deploy/{FULL}-conductor", f'm="${{MERIDIAN_KEY_PATH%.pem}}.enrolled"; {MARKER_READ}')
+    restarts = kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=conductor",
+                       "-o", "jsonpath={.items[*].status.containerStatuses[*].restartCount}").split()
+    s.check(read == marker.split("\n")[0] and len(read) == 64 and set(restarts) <= {"0"},
+            f"upgraded again: the conductor, as 10001, reads the marker root wrote, the same one, and started once "
+            f"({read[:12] or 'unread'}; restarts {restarts})")
     wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
     user, unwritable = registry_said()
     s.check(user == "10001" and not unwritable,
@@ -2841,8 +2939,146 @@ def rolled_back_to_published(s, settled, before):
     s.check(pulled("e2e-pulled-again", 3), f"upgraded again: the node pulled localhost:{REGISTRY_PORT}/e2e/busybox:3")
     if UPGRADE_BACKUPS:
         ok, node = job_ran("e2e-backup-again", "job", "e2e-backup-again", f"--from=cronjob/{FULL}-backup")
-        s.check(ok and len(node_backups(node)) == 1,
-                f"upgraded again: a backup written, rotating root's ({node_backups(node)})")
+        again = node_backups(node)
+        s.check(ok and list(again.values()) == ["10001"] and not set(again) & set(rooted),
+                f"upgraded again: a backup written by 10001, its rotation removing root's ({rooted} then {again})")
+
+
+def on_host_paths(s):
+    """Proof item 11: storage where the kubelet gives a volume no group. A
+    deployment of the published chart of its own, its key and its
+    database's data on hostPath volumes (as local-path's `volumeType:
+    hostPath` makes them), written by its root pods; upgraded to this
+    checkout's chart, whose conductor (10001) can't read the key root wrote
+    and stops naming it, so the upgrade's rollout never completes; rolled
+    back as an administrator does, by `meridian rollback-deployment`, its
+    key and rows as they were; then upgraded with the conductor and the
+    database kept as root (conductor.runAsUser and database.runAsUser 0),
+    which starts and reads both. No platform: nothing here enrols."""
+    namespace, release = f"{NAMESPACE}-hostpath", f"{RELEASE}-hostpath"
+    full, klass = f"{release}-meridian-runtime", f"{NAMESPACE}-hostpath"
+    print(f"H0: storage that takes no group: a deployment of its own in {namespace}, on hostPath volumes", flush=True)
+
+    def there(*args):
+        return subprocess.run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
+                              errors="replace")
+
+    def inside(target, script, *container):
+        done = there("exec", target, *container, "--", "sh", "-c", script)
+        return done.stdout.strip() if done.returncode == 0 else f"unread: {done.stderr.strip()[-160:]}"
+
+    def helm(*args):
+        return subprocess.run([HELM, *args, "--namespace", namespace], capture_output=True, text=True,
+                              errors="replace")
+
+    def settled(seconds=420):
+        for what in (f"deployment/{full}-conductor", f"statefulset/{full}-database"):
+            there("rollout", "status", what, f"--timeout={seconds}s")
+
+    def held():
+        key = inside(f"deploy/{full}-conductor", 'id -u; sha256sum < "$MERIDIAN_KEY_PATH" | cut -c1-64')
+        rows = inside(f"{full}-database-0", "psql -U postgres -tAc 'select v from e2e_hostpath'", "-c", "postgres")
+        return key, rows
+
+    node = run("kubectl", "get", "nodes", "-o", "jsonpath={.items[0].metadata.name}")
+    paths = {"key": f"/var/lib/meridian-e2e-hostpath/{namespace}/key",
+             "data": f"/var/lib/meridian-e2e-hostpath/{namespace}/data"}
+    claims = {"key": f"{full}-key", "data": f"data-{full}-database-0"}
+    repository, _, tag = IMAGE.rpartition(":")
+    ours = ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
+    try:
+        run("kubectl", "create", "namespace", namespace)
+        apply(f"""
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {{name: {klass}}}
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+""")
+        for what, path in paths.items():
+            apply(json.dumps({
+                "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": f"{namespace}-{what}"},
+                "spec": {"capacity": {"storage": "2Gi"}, "accessModes": ["ReadWriteOnce"],
+                         "persistentVolumeReclaimPolicy": "Retain", "storageClassName": klass,
+                         "claimRef": {"namespace": namespace, "name": claims[what]},
+                         "hostPath": {"path": path, "type": "DirectoryOrCreate"}}}))
+        wait_for(f"the default service account in {namespace}",
+                 lambda: there("get", "serviceaccount", "default").returncode == 0, seconds=120)
+        values = ["--set", "deployment.id=DEP-e2e-hostpath", "--set", "platform.address=http://127.0.0.1:9",
+                  "--set", "registry.enabled=false", "--set", f"key.storage.className={klass}",
+                  "--set", f"database.brought.storageClassName={klass}"]
+        installed = helm("install", release, *PUBLISHED, *values)
+        s.check(installed.returncode == 0, "host paths: the published chart installed, its key and data on hostPath"
+                + ("" if installed.returncode == 0 else f": {installed.stderr.strip()[-300:]}"))
+        if installed.returncode != 0:
+            return
+        wait_for("the database's StatefulSet", lambda: there("get", "statefulset", f"{full}-database").returncode == 0)
+        there("scale", "statefulset", f"{full}-database", "--replicas=1")
+        wait_for("the database", lambda: inside(f"{full}-database-0", "pg_isready -h 127.0.0.1 -U postgres",
+                                                "-c", "postgres").endswith("accepting connections"), seconds=300)
+        inside(f"{full}-database-0", "psql -U postgres -c 'create table e2e_hostpath (v text)' "
+               "-c \"insert into e2e_hostpath values ('written as root')\"", "-c", "postgres")
+        # Rendered again once the database has its member, as a deployment's
+        # revisions after first run are: the revision a rollback returns to.
+        again = helm("upgrade", release, *PUBLISHED, "--reset-then-reuse-values", "--timeout", "10m",
+                     *helm_conflicts())
+        s.check(again.returncode == 0, "host paths: the published chart rendered again with the database's member"
+                + ("" if again.returncode == 0 else f": {again.stderr.strip()[-300:]}"))
+        settled()
+        before = wait_for("the conductor's key", lambda: (h := held())[0].startswith("0\n") and h, seconds=300)
+        s.check(before[1] == "written as root", f"host paths: root wrote the key and the rows ({before})")
+
+        print("H1: upgraded to this chart: the conductor can't read the key root wrote, and says so", flush=True)
+        up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m", *helm_conflicts(), *ours)
+        s.check(up.returncode == 0, "host paths: this chart applied"
+                + ("" if up.returncode == 0 else f": {up.stderr.strip()[-300:]}"))
+
+        def stopped():
+            said = there("logs", "-l", f"app.kubernetes.io/instance={release},meridian.dev/component=conductor",
+                         "--tail=-1", "--all-containers", "--prefix").stdout
+            return next((line for line in said.splitlines() if "the key at" in line and "could not be read" in line), "")
+        named = wait_for("the conductor's stop, naming the key", stopped, seconds=300)
+        s.check("Permission denied" in named or "permission denied" in named,
+                f"host paths: the conductor, as 10001, stops naming the key root wrote ({named[-200:]})")
+        ready = there("rollout", "status", f"deployment/{full}-conductor", "--timeout=5s")
+        s.check(ready.returncode != 0, "host paths: and the upgrade's rollout does not complete")
+
+        print("H2: rolled back by `meridian rollback-deployment`", flush=True)
+        kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
+        back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
+                               "-e", "KUBECONFIG=/kube/config", CLI_IMAGE, "rollback-deployment",
+                               "--release", release, "-n", namespace, "--timeout", "10m", "--yes"],
+                              capture_output=True, text=True, errors="replace")
+        for line in (back.stdout + back.stderr).splitlines():
+            print(f"    | {line[:300]}", flush=True)
+        s.check(back.returncode == 0, f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
+        settled()
+        after = wait_for("the conductor as root", lambda: (h := held())[0].startswith("0\n") and h, seconds=300)
+        s.check(after == before, f"host paths: rolled back, root reads the same key and rows ({after})")
+
+        print("H3: upgraded with the conductor and the database kept as root", flush=True)
+        kept = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m", *helm_conflicts(),
+                    *ours, "--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0")
+        s.check(kept.returncode == 0, "host paths: this chart applied with conductor.runAsUser and database.runAsUser 0"
+                + ("" if kept.returncode == 0 else f": {kept.stderr.strip()[-300:]}"))
+        settled()
+        last = wait_for("the conductor on this chart's image",
+                        lambda: IMAGE in there("get", "deployment", f"{full}-conductor", "-o",
+                                               "jsonpath={.spec.template.spec.containers[*].image}").stdout
+                        and (h := held())[0].startswith("0\n") and h, seconds=300)
+        s.check(last == before, f"host paths: kept as root, this chart's conductor reads the same key and its "
+                f"database the same rows ({last})")
+    except SystemExit as stopped:
+        s.check(False, f"host paths: {str(stopped)[-300:]}")
+    finally:
+        helm("uninstall", release, "--wait", "--timeout", "5m")
+        run("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait", "--timeout=300s")
+        for what in paths:
+            subprocess.run(["kubectl", "delete", "pv", f"{namespace}-{what}", "--ignore-not-found", "--wait"],
+                           capture_output=True)
+        subprocess.run(["kubectl", "delete", "storageclass", klass, "--ignore-not-found"], capture_output=True)
+        subprocess.run(["docker", "exec", node, "rm", "-rf", f"/var/lib/meridian-e2e-hostpath/{namespace}"],
+                       capture_output=True)
 
 
 def rolled_back(s):
@@ -2996,7 +3232,7 @@ def upgraded(s):
     conflicts = ["--force-conflicts"] if run(HELM, "version", "--short").startswith("v4") else []
     started = time.time()
     # The conductor holds the generated key's volume, which takes the pod's
-    # group only at a mount no other pod on its node holds (K2b, F4): its new
+    # group only at a mount no other pod on its node holds: its new
     # pod is made once the old one is gone (Recreate), never beside it.
     with AtOnce("conductor") as conductors:
         done = subprocess.run(
