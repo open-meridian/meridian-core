@@ -1072,6 +1072,19 @@ resources:
 
 logLevel: info
 
+# Telemetry by open standards, each part off until it is set: nothing is
+# sent and no port is opened by default.
+observability:
+  otlp:
+    # Where every component and job pushes its metrics and logs by OTLP over
+    # HTTP, as a base URL (http://collector:4318); empty pushes nothing.
+    endpoint: ""
+  prometheus:
+    # A port of its own on each long-running component, serving GET /metrics
+    # alone; empty opens none. No Service or Ingress carries it, and it may
+    # not be a port the component's pod already uses.
+    port: ""
+
 # Each component's working memory (stage M; the resilience spec's section
 # 10a): a component's budget is its container's memory
 # limit times budgetPercent, less its hot layer's and held answers' bounds,

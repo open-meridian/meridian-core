@@ -79,6 +79,7 @@ spec:
                       key: patroni
                 - name: RUST_LOG
                   value: {{ .Values.logLevel | quote }}
+                {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 16 }}{{- end }}
                 {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 16 }}{{- end }}
               {{- if .Values.tls.internal.enabled }}
               volumeMounts:

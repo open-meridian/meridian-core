@@ -1001,14 +1001,67 @@ rather than exiting, and writes this file once it serves
 (meridian_member::Ready). The probe looks for it, so a rollout waits for a
 component that is still waiting, where before it counted the pod ready the
 moment it started and stopped the old one (task
-kernel/upgrading-a-deployment-in-place). A file rather than a port, because a
-port would be a way into a component that nothing outside its pod needs to
-reach. Four pieces, because a container's env, probe and mounts and its pod's
-volumes are four places.
+kernel/upgrading-a-deployment-in-place). A file rather than a port, because
+readiness is read from inside the pod alone, and a port for it would be a way
+into the component that nothing outside the pod needs. The one port such a
+component may open is the admin's choice: `/metrics`, where
+observability.prometheus.port is set (telemetryEnv, below). Four pieces,
+because a container's env, probe and mounts and its pod's volumes are four
+places.
 */}}
 {{- define "meridian-runtime.readyEnv" -}}
 - name: MERIDIAN_READY_FILE
   value: /run/meridian-ready/serving
+{{- end -}}
+
+{{/*
+A component's telemetry, each part off unless the deployment's admin sets it
+(the observability spec). observability.otlp.endpoint pushes metrics and
+logs by OTLP over HTTP; every component and job takes it (otlpEnv).
+observability.prometheus.port serves GET /metrics, and nothing else, on a
+port of its own, on the long-running components alone (telemetryEnv and
+metricsPort): a job that exits can't be scraped. Unset, no socket is opened
+and no port is rendered. It is never the dashboard's `http` port, the
+sidecar's front door or its plugin address, nor a port the broker's pod
+already listens on, and no Service or Ingress names it.
+*/}}
+{{- define "meridian-runtime.otlpEnv" -}}
+{{- with (((.Values.observability | default dict).otlp | default dict).endpoint) }}
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "meridian-runtime.metricsPortNumber" -}}
+{{- $port := ((.Values.observability | default dict).prometheus | default dict).port -}}
+{{- if $port -}}
+{{- $n := int64 $port -}}
+{{- if or (lt $n 1) (gt $n 65535) (ne (toString $n) (toString $port)) -}}
+{{- fail (printf "observability.prometheus.port is %v: give a port from 1 to 65535, or leave it unset" $port) -}}
+{{- end -}}
+{{- $sidecarAddress := (splitList ":" ((.Values.sidecar | default dict).address | default "127.0.0.1:9191")) | last | int64 -}}
+{{- $taken := dict "8080" "the dashboard's http port" (toString (int64 ((.Values.sidecar | default dict).frontDoorPort | default 9292))) "the sidecar's front door" (toString $sidecarAddress) "the sidecar's plugin address" "4222" "the broker's client port" "6222" "the broker's route port" "8222" "the broker's monitoring" -}}
+{{- with (get $taken (toString $n)) -}}
+{{- fail (printf "observability.prometheus.port is %v, which is %s: give /metrics a port of its own" $n .) -}}
+{{- end -}}
+{{- $n -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "meridian-runtime.telemetryEnv" -}}
+{{- include "meridian-runtime.otlpEnv" . }}
+{{- with (include "meridian-runtime.metricsPortNumber" .) }}
+- name: MERIDIAN_METRICS_PORT
+  value: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "meridian-runtime.metricsPort" -}}
+{{- with (include "meridian-runtime.metricsPortNumber" .) }}
+- name: metrics
+  containerPort: {{ . }}
+  protocol: TCP
+{{- end }}
 {{- end -}}
 
 {{- define "meridian-runtime.readyProbe" -}}

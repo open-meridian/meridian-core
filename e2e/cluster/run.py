@@ -1335,6 +1335,8 @@ spec:
                 for line in said.splitlines():
                     print(f"      {line}", flush=True)
 
+    if METRICS_PORT and DRIVER != "cli":
+        scraped(s)
     return verdict(s)
 
 
@@ -1623,6 +1625,137 @@ def footprint(s):
         ": its disk alone, the memory peak not having been read" if disk is not None
         else ": nothing judged here, the memory peak not having been read")
     s.check(done.returncode == 0, "the default profile's footprint is within v29's baseline (ruling 1058)" + unread)
+
+
+# The port each component serves /metrics on in the base run (the Makefile's
+# E2E_CLUSTER_METRICS_PORT), set by an upgrade once the run's other checks,
+# the footprint's among them, are done with everything off; empty in the
+# other runs, which scrape nothing.
+METRICS_PORT = os.environ.get("E2E_METRICS_PORT", "")
+# The long-running components, by their pods' meridian.dev/component, each
+# scraped: the sidecars a plugin's launch made are scraped where they serve
+# one, never required to.
+SCRAPED = ("analytics-coordinator", "analytics-worker", "bor", "broker", "conductor", "dashboard",
+           "instrument", "lake", "launcher", "street")
+# The five `meridian.outcome` values (ruled 2026-12-08), kept here apart from
+# the crate's own list, so a sixth the crate grew would fail.
+OUTCOMES = ("ok", "already_recorded", "refused", "not_known", "error")
+# Beyond the closed set, read from the crate (crates/telemetry/src/
+# attributes.rs): a histogram's bucket, the instrumentation scope, and the
+# job and instance a scraper adds; target_info carries the resource alone.
+ADMITTED = ("le", "job", "instance")
+TARGET_INFO = ("service_name", "service_version", "telemetry_sdk_language", "telemetry_sdk_name",
+               "telemetry_sdk_version", "job", "instance")
+
+
+def closed_set():
+    """The closed set's attribute keys as /metrics names them, from the
+    crate that defines them."""
+    import re
+    source = open("crates/telemetry/src/attributes.rs").read()
+    keys = re.findall(r'pub const [A-Z_]+: &str = "(meridian\.[a-z.]+)";', source)
+    return {key.replace(".", "_") for key in keys}
+
+
+def series_faults(text, admitted):
+    """Each series in an OpenMetrics text that carries an attribute outside
+    the closed set and the few admitted beside it, or a `meridian_outcome`
+    that is not one of the five: none where every series keeps to them."""
+    import re
+    faults = []
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        sample = re.match(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s", line)
+        if not sample:
+            faults.append(f"not a sample: {line[:120]}")
+            continue
+        name, labels = sample.group(1), sample.group(2) or ""
+        allowed = set(TARGET_INFO) if name == "target_info" else admitted
+        for key, value in re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"', labels):
+            if key not in allowed and not key.startswith("otel_scope_"):
+                faults.append(f"{name} carries {key}")
+            if key == "meridian_outcome" and value not in OUTCOMES:
+                faults.append(f"{name} carries meridian_outcome={value}")
+    return faults
+
+
+def forwarded(pod, port):
+    """A local port forwarded to the pod's, and the process holding it."""
+    held = subprocess.Popen(["kubectl", "--namespace", NAMESPACE, "port-forward", f"pod/{pod}", f":{port}"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    line = held.stdout.readline()  # "Forwarding from 127.0.0.1:NNNNN -> PORT"
+    if "Forwarding from" not in line:
+        held.kill()
+        raise SystemExit(f"no port forwarded to {pod}: {line.strip() or 'nothing said'}")
+    return int(line.split("->")[0].rsplit(":", 1)[1]), held
+
+
+def scraped(s):
+    """The observability spec's /metrics, in the base run (v31b item 7):
+    the port set by an upgrade, every long-running component serving GET
+    /metrics on it and nothing else, and every series it gives held to the
+    closed set and the five outcomes; the judgement red on a sixth outcome
+    and on an attribute outside the set, planted."""
+    print(f"M: /metrics on port {METRICS_PORT}, every series held to the closed set", flush=True)
+    run("helm", "upgrade", RELEASE, CHART, "--namespace", NAMESPACE,
+        "--reuse-values", "--set", f"observability.prometheus.port={METRICS_PORT}")
+    if not rolled_out(s, "/metrics turned on"):
+        return
+    admitted = closed_set() | set(ADMITTED)
+    s.check(len(admitted) == 7 + len(ADMITTED), f"the closed set read from the crate: {sorted(admitted)}")
+    pods = json.loads(kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
+    seen, texts = set(), []
+    for pod in pods:
+        component = pod["metadata"].get("labels", {}).get("meridian.dev/component", "")
+        if pod.get("status", {}).get("phase") != "Running" or pod["metadata"].get("deletionTimestamp"):
+            continue
+        ports = [p["containerPort"] for c in pod["spec"]["containers"] for p in c.get("ports", [])
+                 if p.get("name") == "metrics"]
+        if component in SCRAPED:
+            s.check(ports == [int(METRICS_PORT)], f"{component} renders its metrics port ({ports})")
+        if not ports:
+            continue
+        name = pod["metadata"]["name"]
+        try:
+            local, held = forwarded(name, ports[0])
+        except SystemExit as failed:
+            s.check(False, str(failed))
+            continue
+        try:
+            url = f"http://127.0.0.1:{local}"
+            text = wait_for(f"{name}'s /metrics", lambda: opened(f"{url}/metrics").read().decode(), seconds=30)
+            post = urllib.request.Request(f"{url}/metrics", data=b"", method="POST")
+            try:
+                posted = urllib.request.urlopen(post, timeout=10).status
+            except urllib.error.HTTPError as refused:
+                posted = refused.code
+            try:
+                elsewhere = urllib.request.urlopen(f"{url}/", timeout=10).status
+            except urllib.error.HTTPError as refused:
+                elsewhere = refused.code
+        finally:
+            held.kill()
+        seen.add(component)
+        texts.append(text)
+        faults = series_faults(text, admitted)
+        s.check(text.rstrip().endswith("# EOF") and "target_info{" in text and not faults,
+                f"{name}: /metrics answers OpenMetrics, every series in the closed set"
+                + (f"; not: {'; '.join(faults[:5])}" if faults else ""))
+        s.check(posted != 200 and elsewhere != 200,
+                f"{name}: GET /metrics alone is answered (POST {posted}, GET / {elsewhere})")
+    missing = [c for c in SCRAPED if c not in seen]
+    s.check(not missing, "every long-running component scraped" + (f"; not: {missing}" if missing else ""))
+    outcomes = sorted({v for text in texts for v in OUTCOMES if f'meridian_outcome="{v}"' in text})
+    s.note(f"outcomes seen across the scrapes: {outcomes or 'none yet'}")
+    if texts:
+        base = texts[0].replace("# EOF", "").rstrip("\n")
+        sixth = base + '\nmeridian_request_duration_seconds_count{meridian_outcome="answered"} 1\n# EOF\n'
+        outside = base + '\nmeridian_request_duration_seconds_count{account="ACC-7"} 1\n# EOF\n'
+        s.check(any("answered" in f for f in series_faults(sixth, admitted)),
+                "the judgement is red on a sixth outcome value, planted")
+        s.check(any("account" in f for f in series_faults(outside, admitted)),
+                "the judgement is red on an attribute outside the set, planted")
 
 
 def verdict(s):

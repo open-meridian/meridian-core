@@ -64,7 +64,7 @@ fn samples(text: &str) -> Vec<(String, BTreeSet<String>)> {
 #[test]
 fn every_adopted_instrument_renders_under_its_openmetrics_name() {
     let telemetry = started(Settings::default());
-    telemetry.request_answered("platform.book.query.read-positions", "answered", 0.02);
+    telemetry.request_answered("platform.book.query.read-positions", Outcome::Ok, 0.02);
     telemetry.request_refused("REFUSAL_REASON_OVERLOADED");
     telemetry.request_shed();
     telemetry.observe_memory(a_full_reading);
@@ -91,7 +91,7 @@ fn every_adopted_instrument_renders_under_its_openmetrics_name() {
         assert!(text.lines().any(|line| line == expected), "no line {expected:?} in\n{text}");
     }
     let point = format!(
-        "meridian_outcome=\"answered\",meridian_topic=\"platform.book.query.read-positions\",{scope}"
+        "meridian_outcome=\"ok\",meridian_topic=\"platform.book.query.read-positions\",{scope}"
     );
     for le in [
         "0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.25", "0.5", "0.75", "1.0", "2.5",
@@ -113,11 +113,18 @@ fn every_adopted_instrument_renders_under_its_openmetrics_name() {
 #[test]
 fn a_scrape_carries_the_closed_set_and_nothing_else() {
     let telemetry = started(Settings::default());
-    telemetry.request_answered(
-        "platform.custody.snaptrade-1.event.sync-status-reported",
-        "ACC-7",
-        0.3,
-    );
+    telemetry
+        .record(
+            Measure::RequestDuration { seconds: 0.3 },
+            &[
+                (
+                    TOPIC,
+                    "platform.custody.snaptrade-1.event.sync-status-reported",
+                ),
+                (OUTCOME, "ACC-7"),
+            ],
+        )
+        .unwrap();
     telemetry.request_refused("REFUSAL_REASON_OVERLOADED");
     for planted in [
         ("account", "ACC-7"),
@@ -390,7 +397,7 @@ fn otlp_pushes_metrics_holding_the_closed_set() {
     });
     telemetry.request_answered(
         "platform.custody.snaptrade-1.event.sync-status-reported",
-        "answered",
+        Outcome::Ok,
         0.2,
     );
     telemetry.request_refused("REFUSAL_REASON_OVERLOADED");

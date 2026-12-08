@@ -123,5 +123,6 @@ spec:
               value: {{ $binding | quote }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

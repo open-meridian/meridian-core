@@ -49,17 +49,16 @@ ping_max: 2
 
 pub fn main() {
     meridian_member::answer_version();
-    let failed = if std::env::args().nth(1).as_deref() == Some("serve") {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
-            )
-            .init();
-        serve::run().err()
+    let (failed, telemetry) = if std::env::args().nth(1).as_deref() == Some("serve") {
+        let telemetry = meridian_member::start_telemetry("meridian-broker-config");
+        meridian_member::serve_metrics();
+        (serve::run().err(), Some(telemetry))
     } else {
-        run().err()
+        (run().err(), None)
     };
+    if let Some(telemetry) = telemetry {
+        telemetry.stop();
+    }
     if let Some(failed) = failed {
         eprintln!("broker-config: {failed}");
         std::process::exit(1);

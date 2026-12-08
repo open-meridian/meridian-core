@@ -30,7 +30,6 @@ meridian-first-run = { path = "../first-run" }
 axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 meridian-access.workspace = true

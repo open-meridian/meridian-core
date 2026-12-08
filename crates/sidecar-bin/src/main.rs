@@ -28,16 +28,14 @@ const DASHBOARD_KEYS: &str = "/etc/meridian/dashboard-keys";
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-sidecar");
 
     if let Err(failed) = run() {
         tracing::error!("{failed}");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 /// The SDK's declaration JSON in `path`, read as an upload's is.
@@ -177,6 +175,7 @@ fn run() -> Result<(), String> {
         bus,
     });
 
+    meridian_member::serve_metrics();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

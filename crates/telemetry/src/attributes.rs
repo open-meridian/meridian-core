@@ -41,6 +41,45 @@ pub const CLOSED_SET: [&str; 7] = [
     SEVERITY,
 ];
 
+/// How a request ended: `meridian.outcome`'s closed set, read from the
+/// answer as it was sent, in this order (the first that holds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Outcome {
+    /// The answer carries the refusal that says the outcome is not known
+    /// (`REFUSAL_REASON_OUTCOME_NOT_KNOWN`): the caller sends it again.
+    NotKnown,
+    /// The answer carries a refusal for any other reason, or none.
+    Refused,
+    /// The answer is the reply, and it states the act was recorded before.
+    AlreadyRecorded,
+    /// The answer is the reply: an act recorded, or a read answered.
+    Ok,
+    /// The handler failed and answered none of the above.
+    Error,
+}
+
+impl Outcome {
+    /// Every value, in the order the answer is read.
+    pub const ALL: [Outcome; 5] = [
+        Outcome::NotKnown,
+        Outcome::Refused,
+        Outcome::AlreadyRecorded,
+        Outcome::Ok,
+        Outcome::Error,
+    ];
+
+    /// Its value, as `meridian.outcome` carries it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::NotKnown => "not_known",
+            Outcome::Refused => "refused",
+            Outcome::AlreadyRecorded => "already_recorded",
+            Outcome::Ok => "ok",
+            Outcome::Error => "error",
+        }
+    }
+}
+
 /// What replaces a value that is not its key's shape, or text shaped like a
 /// secret.
 pub const MASK: &str = "[masked]";
@@ -89,6 +128,7 @@ pub(crate) fn admitted_value<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
     let shaped = match key {
         TOPIC => is_topic(value),
         SEVERITY => is_severity(value),
+        OUTCOME => is_outcome(value),
         REASON => is_token(value, 64, true, false),
         DATASET => is_token(value, 128, false, true),
         _ => is_token(value, 64, false, false),
@@ -149,6 +189,11 @@ fn is_word(segment: &str) -> bool {
 
 fn is_severity(value: &str) -> bool {
     matches!(value, "SEV1" | "SEV2" | "SEV3" | "SEV4")
+}
+
+/// One of [`Outcome`]'s five values, and nothing else.
+fn is_outcome(value: &str) -> bool {
+    Outcome::ALL.iter().any(|outcome| outcome.as_str() == value)
 }
 
 /// A short identifier: a letter, then letters, digits, `-` and `_` (and `.`
@@ -448,6 +493,23 @@ mod tests {
             (DATASET, "x".repeat(129).as_str()),
         ] {
             assert_eq!(admitted_value(key, value), MASK, "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn an_outcome_is_one_of_the_five_and_any_other_is_masked() {
+        let values: Vec<&str> = Outcome::ALL.iter().map(|o| o.as_str()).collect();
+        assert_eq!(
+            values,
+            ["not_known", "refused", "already_recorded", "ok", "error"]
+        );
+        for value in values {
+            assert_eq!(admitted_value(OUTCOME, value), value);
+        }
+        // Shaped as a token, as any value once was admitted, but not one of
+        // the five: a sixth value never reaches a series.
+        for planted in ["acc_7", "answered", "unknown", "timeout", "OK", ""] {
+            assert_eq!(admitted_value(OUTCOME, planted), MASK, "{planted}");
         }
     }
 

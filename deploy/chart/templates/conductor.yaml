@@ -248,12 +248,17 @@ spec:
               value: /run/meridian/settings-key
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
             # Its working memory (stage M; the resilience spec's section 10a),
             # and glibc's arenas and mmap threshold, as every component's.
             {{- include "meridian-runtime.memoryEnv" (dict "top" $ "container" "conductor" "values" .Values.conductor "resources" .Values.resources "heldMiB" 0 "name" "conductor") | nindent 12 }}
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" .) }}{{ . | nindent 12 }}{{- end }}
+          {{- with (include "meridian-runtime.metricsPort" .) }}
+          ports:
+            {{- . | nindent 12 }}
+          {{- end }}
           {{- include "meridian-runtime.readyProbe" . | nindent 10 }}
           # No port and no Service. It speaks outward over HTTPS and inward over
           # the broker; nothing needs to reach it.

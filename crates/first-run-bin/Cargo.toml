@@ -23,4 +23,3 @@ postgres.workspace = true
 prost.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true

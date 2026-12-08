@@ -57,6 +57,123 @@ pub fn answer_version() {
     }
 }
 
+/// A process's telemetry, as [`start_telemetry`] started it: stopped as the
+/// process ends ([`Observed::stop`]), so what is pending is pushed.
+pub struct Observed(Option<&'static meridian_telemetry::Telemetry>);
+
+/// This process's log lines and telemetry
+/// (spec/a-deployment-is-observable-by-open-standards), started first in its
+/// binary's `main` in place of the plain log subscriber. `binary` is its
+/// `service.name`.
+///
+/// With nothing set -- no `MERIDIAN_METRICS_PORT`, no
+/// `OTEL_EXPORTER_OTLP_ENDPOINT`, no `MERIDIAN_LOG_FORMAT=json` -- its log
+/// lines are the text they were, and nothing else starts: no instrument, no
+/// socket, no exporter. Where the deployment's admin set any, its metrics --
+/// the requests it answers, by the bus ([`meridian_bus`]), and its memory as
+/// its budget accounts for it -- are kept, pushed by OTLP where an endpoint
+/// is set, and served on `/metrics` once it serves ([`serve_metrics`]); and
+/// its log lines pass the redaction step, as JSON where asked. A setting
+/// that is malformed stops the process, saying which.
+pub fn start_telemetry(binary: &str) -> Observed {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let filter =
+        || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let plain = || tracing_subscriber::fmt().with_env_filter(filter()).init();
+    let settings = match meridian_telemetry::Settings::from_env() {
+        Ok(settings) => settings,
+        Err(why) => {
+            plain();
+            tracing::error!("{why}");
+            std::process::exit(1);
+        }
+    };
+    if settings == meridian_telemetry::Settings::default() {
+        plain();
+        return Observed(None);
+    }
+    let started = match meridian_telemetry::Telemetry::start(settings, binary, VERSION) {
+        Ok(started) => started,
+        Err(why) => {
+            plain();
+            tracing::error!("{why}");
+            std::process::exit(1);
+        }
+    };
+    let telemetry = meridian_telemetry::install(started)
+        .unwrap_or_else(|_| unreachable!("installed once, here, first in main"));
+    telemetry.observe_memory(|| {
+        let held = meridian_budget::process().accounting();
+        meridian_telemetry::Memory {
+            usage: held.resident,
+            limit: held.limit,
+            peak: held.resident.map(|_| held.peak_resident),
+            budget_limit: held.working,
+            budget_usage: Some(held.reserved),
+            budget_peak: Some(held.peak_reserved),
+            budget_reservations: Some(held.granted),
+        }
+    });
+    tracing_subscriber::registry()
+        .with(filter())
+        .with(telemetry.log_layer(clock()))
+        .init();
+    Observed(Some(telemetry))
+}
+
+impl Observed {
+    /// Push what is pending and stop, as the process ends.
+    pub fn stop(&self) {
+        if let Some(telemetry) = self.0 {
+            if let Err(failed) = telemetry.shutdown() {
+                tracing::warn!("{failed}");
+            }
+        }
+    }
+}
+
+/// Serve `/metrics` on the port the deployment's admin set
+/// (`MERIDIAN_METRICS_PORT`), from where a long-running component starts to
+/// serve; nothing, and no socket, where none is set. Its own thread and
+/// runtime, so it neither waits on the component's work nor holds it up. A
+/// port it cannot take is said, and the component serves on without it.
+pub fn serve_metrics() {
+    let Some(telemetry) = meridian_telemetry::installed() else {
+        return;
+    };
+    let Some(port) = telemetry.settings().metrics_port else {
+        return;
+    };
+    let serving = std::thread::Builder::new()
+        .name("metrics".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(failed) => {
+                    tracing::error!(port, "/metrics is not served: {failed}");
+                    return;
+                }
+            };
+            runtime.block_on(async {
+                match meridian_telemetry::listen(telemetry).await {
+                    Ok(Some(listening)) => {
+                        tracing::info!(address = %listening.address, "serving /metrics");
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(None) => {}
+                    Err(failed) => tracing::error!(port, "/metrics is not served: {failed}"),
+                }
+            });
+        });
+    if let Err(failed) = serving {
+        tracing::error!(port, "/metrics is not served: {failed}");
+    }
+}
+
 /// How long a component waits on the platform before giving up on one attempt.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 

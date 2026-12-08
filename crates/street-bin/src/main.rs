@@ -26,16 +26,14 @@ use meridian_street::PostgresStore;
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-street");
 
     if let Err(failed) = run() {
         tracing::error!("{failed}");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 fn run() -> Result<(), String> {
@@ -125,6 +123,7 @@ fn run() -> Result<(), String> {
 
     // The store is borrowed, never moved in, so it outlives the runtime
     // (meridian_member::on_runtime).
+    meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
         // A standby waits here (step 3b): following the writer's change log,

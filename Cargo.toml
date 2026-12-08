@@ -24,6 +24,9 @@ meridian-clock = { path = "crates/clock" }
 # A component's working memory (stage M; the resilience spec's section 10a):
 # its budget, each request's reservation, fair shares, the shed line.
 meridian-budget = { path = "crates/budget" }
+# A component's metrics and logs by open standards: what the bus records
+# each request it answers through, and each binary starts.
+meridian-telemetry = { path = "crates/telemetry" }
 meridian-access = { path = "crates/access" }
 meridian-config = { path = "crates/config" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

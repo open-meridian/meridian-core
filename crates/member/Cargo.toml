@@ -40,6 +40,10 @@ bcrypt.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 tracing.workspace = true
+# Its telemetry and its log lines, started first in every binary
+# (start_telemetry), the plain text lines where nothing is set.
+meridian-telemetry.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
@@ -59,6 +63,5 @@ libc.workspace = true
 turmoil = "0.6"
 # turmoil's network seeded per run, so a seed is the same run every time.
 rand = { version = "0.8", features = ["small_rng"] }
-tracing-subscriber.workspace = true
 # The member's loops on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }

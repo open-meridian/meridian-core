@@ -1053,6 +1053,8 @@ impl NatsBackend {
                 let topic = subject.clone();
                 let delivered = delivered.clone();
                 let route = route.clone();
+                // How long it took is counted from here, its turn included.
+                let asked_at = std::time::Instant::now();
 
                 // Each request on its own task, so one slow handler does not
                 // hold up the next, and on a blocking pool, because a handler
@@ -1128,8 +1130,10 @@ impl NatsBackend {
                             .unwrap_or_default()
                             .to_string(),
                     );
-                    let answered =
-                        crate::router::admitted(&topic, asked, handler, deadline, asker).await;
+                    let (answered, shed) = crate::router::admitted(
+                        &topic, asked, handler, deadline, asker,
+                    )
+                    .await;
 
                     let (payload_type, payload, refusal) = match answered {
                         Ok(Ok((payload_type, payload))) => (payload_type, payload, None),
@@ -1147,6 +1151,11 @@ impl NatsBackend {
                         payload,
                     };
                     let encoded = reply.encode_to_vec();
+                    let Envelope {
+                        payload_type: reply_type,
+                        payload: reply_payload,
+                        ..
+                    } = reply;
 
                     // An answer past what the broker carries is refused here,
                     // naming the topic and the size: sent, the broker drops
@@ -1172,6 +1181,16 @@ impl NatsBackend {
                         },
                         refused => (encoded, refused),
                     };
+                    // Recorded from the answer as it is sent (the
+                    // observability spec's section 1), where telemetry is on.
+                    crate::backend::record_answer(
+                        &topic,
+                        asked_at,
+                        shed,
+                        refusal.as_deref(),
+                        &reply_type,
+                        &reply_payload,
+                    );
 
                     let sent = match refusal {
                         None => client.publish(reply_to, encoded.into()).await,
@@ -1293,6 +1312,7 @@ mod bounded_tests {
                     None,
                 )
                 .await
+                .0
                 .unwrap()
                 .unwrap()
                 .0

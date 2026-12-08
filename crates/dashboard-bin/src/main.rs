@@ -37,16 +37,14 @@ const SIGNING_KEY: &str = "/etc/meridian/dashboard-signing";
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-dashboard");
 
     if let Err(failed) = run() {
         tracing::error!("{failed}");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 fn run() -> Result<(), String> {
@@ -439,6 +437,7 @@ fn run() -> Result<(), String> {
 
     // The stores are borrowed, never moved in, so they outlive the runtime
     // (meridian_member::on_runtime).
+    meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
         let records = Arc::new(RecordsCache::default());

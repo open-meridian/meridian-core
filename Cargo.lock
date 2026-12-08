@@ -1786,7 +1786,6 @@ dependencies = [
  "meridian-member",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1833,7 +1832,6 @@ dependencies = [
  "meridian-member",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1851,7 +1849,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1873,6 +1870,7 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",
+ "meridian-telemetry",
  "prost 0.13.5",
  "serde_json",
  "thiserror 2.0.21",
@@ -1966,7 +1964,6 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2084,7 +2081,6 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2196,7 +2192,6 @@ dependencies = [
  "prost 0.13.5",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2245,7 +2240,6 @@ dependencies = [
  "postgres",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2284,7 +2278,6 @@ dependencies = [
  "postgres",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2305,7 +2298,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2328,6 +2320,7 @@ dependencies = [
  "meridian-lake",
  "meridian-pb",
  "meridian-street",
+ "meridian-telemetry",
  "postgres",
  "prost 0.13.5",
  "rand 0.8.8",
@@ -2396,7 +2389,6 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2429,7 +2421,6 @@ dependencies = [
  "postgres",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

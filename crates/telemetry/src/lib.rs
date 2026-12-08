@@ -36,7 +36,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use meridian_clock::Clock;
@@ -57,8 +57,8 @@ use tracing_subscriber::layer::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
 pub use attributes::{
-    mask_secrets, Refused, CLOSED_SET, COMPONENT, DATASET, MASK, OUTCOME, PLUGIN_INSTANCE, REASON,
-    SEVERITY, TOPIC,
+    mask_secrets, Outcome, Refused, CLOSED_SET, COMPONENT, DATASET, MASK, OUTCOME, PLUGIN_INSTANCE,
+    REASON, SEVERITY, TOPIC,
 };
 pub use listener::{listen, serve, Listening};
 pub use logs::Redacting;
@@ -277,11 +277,11 @@ impl Telemetry {
 
     /// A request on the contract's `topic` answered with `outcome`, after
     /// `seconds`.
-    pub fn request_answered(&self, topic: &str, outcome: &str, seconds: f64) {
+    pub fn request_answered(&self, topic: &str, outcome: Outcome, seconds: f64) {
         // The keys are the instrument's own, so it is never refused.
         let _ = self.record(
             Measure::RequestDuration { seconds },
-            &[(TOPIC, topic), (OUTCOME, outcome)],
+            &[(TOPIC, topic), (OUTCOME, outcome.as_str())],
         );
     }
 
@@ -365,6 +365,22 @@ impl Telemetry {
         }
         Ok(())
     }
+}
+
+static INSTALLED: OnceLock<Telemetry> = OnceLock::new();
+
+/// Make `telemetry` this process's own, once, first thing in its binary:
+/// what the requests it answers are recorded through ([`installed`]).
+/// Refused, handing it back, where one is installed already.
+pub fn install(telemetry: Telemetry) -> Result<&'static Telemetry, Telemetry> {
+    INSTALLED.set(telemetry)?;
+    Ok(INSTALLED.get().expect("set above"))
+}
+
+/// This process's telemetry, where its binary installed one; none where
+/// nothing was set, and then nothing is recorded at all.
+pub fn installed() -> Option<&'static Telemetry> {
+    INSTALLED.get()
 }
 
 /// The instrumentation scope: this crate, which records every measurement.
