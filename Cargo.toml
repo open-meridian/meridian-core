@@ -187,5 +187,19 @@ debug = false
 [profile.test.package."*"]
 debug = false
 
+# The simulation harness optimised in the test builds: a model's world is
+# three or four turmoil hosts, each a tokio runtime stepped once a virtual
+# millisecond, so a fast tier is millions of runtime steps and nearly all of
+# its time is these two crates' code, not the model's. Unoptimised,
+# meridian-sim's noreplay fast tier (10 designs x 32 seeds) took 83 s alone
+# and passed its two minutes beside the other models in PR CI (run
+# 48041304578); with these it takes 10 s, the same seeds and the same
+# histories. The level alone: debug assertions and overflow checks stay on.
+[profile.test.package.tokio]
+opt-level = 3
+
+[profile.test.package.turmoil]
+opt-level = 3
+
 [profile.release]
 debug = false
