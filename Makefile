@@ -2903,6 +2903,20 @@ chart-check:
 		said="$$(policy $${pod%=*})"; [ "$$said" = "$${pod#*=}" ] \
 			|| { echo "chart-check FAILED: $${pod%=*}'s pod changes its volumes' group '$$said', not $${pod#*=}" >&2; exit 1; }; \
 	done
+	@# K2b (F3): plugin storage is read for a backup as its plugins write it, by
+	@# the pod's storage container as user and group pluginStorage.fsGroup
+	@# (65532), ahead of the backup's own container, which mounts none of it and
+	@# stops by name where a CLI mounts it there (files/backup.sh). As root, as
+	@# the backup, on backup.path.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set backup.recipient=age1check"; \
+	reader() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" --show-only templates/backup.yaml 2>&1 \
+		| awk '/^            - name: storage$$/ { f = 1 } f && /^          containers:$$/ { exit } f && /^ +(runAs[A-Za-z]*|add):/ { gsub(/^ +/, ""); printf "%s ", $$0 }'; }; \
+	said="$$(reader --set backup.existingClaim=c)"; [ "$$said" = "runAsUser: 65532 runAsGroup: 65532 runAsNonRoot: true " ] \
+		|| { echo "chart-check FAILED: the backup's pod reads no plugin storage as user and group 65532 ('$$said')" >&2; exit 1; }; \
+	said="$$(reader --set backup.path=/b)"; [ "$$said" = "add: [DAC_READ_SEARCH] " ] \
+		|| { echo "chart-check FAILED: on backup.path the storage container does not read as root, as the backup does ('$$said')" >&2; exit 1; }; \
+	grep -q 'Take the backup with meridian 0.1.67 or later' deploy/chart/files/backup.sh \
+		|| { echo "chart-check FAILED: backup.sh does not stop, naming the CLI version needed, where storage is mounted on its container" >&2; exit 1; }
 	@# K2: the backup image names no user (meridian restore builds its own pod on
 	@# it and runs it as root); the chart gives the backup's pod its user,
 	@# backup.runAsUser (the conductor's), and on backup.path none at all, root

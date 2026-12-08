@@ -186,12 +186,12 @@ spec:
                       app.kubernetes.io/instance: {{ .Release.Name }}
                       meridian.dev/component: conductor
           {{- end }}
-          {{- if $archive }}
-          # The WAL archive's full base backup (backup.walArchive), taken
-          # first through the primary's pgBackRest server over TLS, in the
-          # database's own image, as the database's user (files/archive-
-          # backup.sh); a failure fails the run before anything is sealed.
           initContainers:
+          {{- if $archive }}
+            # The WAL archive's full base backup (backup.walArchive), taken
+            # first through the primary's pgBackRest server over TLS, in the
+            # database's own image, as the database's user (files/archive-
+            # backup.sh); a failure fails the run before anything is sealed.
             - name: archive
               image: {{ .Values.database.brought.patroniImage | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -254,6 +254,48 @@ spec:
                 limits:
                   memory: 512Mi
           {{- end }}
+            # Each edge plugin's storage, read as its plugins write it (K2b):
+            # as user and group pluginStorage.fsGroup, into the work volume,
+            # where the backup's own container, which mounts none of it,
+            # takes it (files/backup-storage.sh). `meridian backup` mounts the
+            # claims here, by this container's name; a scheduled run has none.
+            {{- $reader := include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.pluginStorage.fsGroup) }}
+            - name: storage
+              image: {{ $b.image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["sh", "-c", {{ .Files.Get "files/backup-storage.sh" | quote }}]
+              securityContext:
+                {{- if and (not $b.path) (ne $reader "0") }}
+                {{- if not (hasKey (.Values.podSecurityContext | default dict) "runAsUser") }}
+                {{- with .Values.pluginStorage.fsGroup }}
+                runAsUser: {{ . }}
+                {{- end }}
+                {{- end }}
+                {{- if not (hasKey (.Values.podSecurityContext | default dict) "fsGroup") }}
+                {{- with .Values.pluginStorage.fsGroup }}
+                runAsGroup: {{ . }}
+                {{- end }}
+                {{- end }}
+                runAsNonRoot: true
+                {{- end }}
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  {{- if or $b.path (eq $reader "0") }}
+                  # As root, as the backup on backup.path (the interim above)
+                  # or where the deployment runs as root: reading every file.
+                  add: [DAC_READ_SEARCH]
+                  {{- end }}
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 512Mi
           containers:
             - name: backup
               image: {{ $b.image | quote }}
