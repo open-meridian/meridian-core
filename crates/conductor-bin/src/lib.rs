@@ -173,6 +173,27 @@ pub fn key_at(path: &str) -> Result<DeploymentKey, String> {
     Ok(key)
 }
 
+/// The fingerprint the enrolment marker beside the key holds (`key.enrolled`
+/// beside `key.pem`), written once the platform registered the key; `None`
+/// where there is no marker, a deployment not yet enrolled.
+///
+/// "None" is only a file that is not there, as for the key. A marker that is
+/// there and cannot be read -- not this user's to read, as one root wrote
+/// while the deployment ran an earlier chart -- is an error naming it: read
+/// as "not enrolled", the conductor would enrol a registered key again and
+/// the platform refuse it.
+pub fn enrolled_marker(key_path: &str) -> Result<Option<String>, String> {
+    let marker = std::path::Path::new(key_path).with_extension("enrolled");
+    match std::fs::read_to_string(&marker) {
+        Ok(fingerprint) => Ok(Some(fingerprint.trim().to_string())),
+        Err(none) if none.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(failed) => Err(format!(
+            "the enrolment marker at {} could not be read: {failed}",
+            marker.display()
+        )),
+    }
+}
+
 /// The key these bytes are, or an error that names the path and never them.
 fn key_from(path: &str, pem: &[u8]) -> Result<DeploymentKey, String> {
     let unreadable =

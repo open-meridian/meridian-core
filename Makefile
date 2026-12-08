@@ -2893,6 +2893,16 @@ chart-check:
 		|| { echo "chart-check FAILED: with key.existingSecret the conductor's rollout is '$$said', not the rolling update with no surge it had" >&2; exit 1; }; \
 	said="$$(rollout $$secret --set resilience.profile=ha)"; [ "$$said" = "type: RollingUpdate rollingUpdate: maxSurge: 1 maxUnavailable: 0 " ] \
 		|| { echo "chart-check FAILED: in ha the conductor's rollout is '$$said', not the rolling update with one surge its standby takes" >&2; exit 1; }
+	@# K2b (F8): the key volume, a few files, takes the pod's group at every mount
+	@# (Always) on the conductor and the key Job, so a marker root wrote while
+	@# rolled back is the conductor's group's again; the backup's pod, whose
+	@# policy covers the large backup claim too, stays OnRootMismatch.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set backup.recipient=age1check --set backup.existingClaim=c"; \
+	policy() { $(HELM_TEMPLATE) check deploy/chart $$base --show-only templates/$$1 2>&1 | grep -m1 'fsGroupChangePolicy:' | awk '{ print $$2 }'; }; \
+	for pod in conductor.yaml=Always key-job.yaml=Always backup.yaml=OnRootMismatch; do \
+		said="$$(policy $${pod%=*})"; [ "$$said" = "$${pod#*=}" ] \
+			|| { echo "chart-check FAILED: $${pod%=*}'s pod changes its volumes' group '$$said', not $${pod#*=}" >&2; exit 1; }; \
+	done
 	@# K2: the backup image names no user (meridian restore builds its own pod on
 	@# it and runs it as root); the chart gives the backup's pod its user,
 	@# backup.runAsUser (the conductor's), and on backup.path none at all, root

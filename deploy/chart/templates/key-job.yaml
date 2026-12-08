@@ -54,7 +54,7 @@ spec:
     spec:
       restartPolicy: Never
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.conductor.runAsUser "fsGroup" .Values.conductor.fsGroup) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.conductor.runAsUser "fsGroup" .Values.conductor.fsGroup "fsGroupChangePolicy" "Always") | nindent 8 }}
       containers:
         - name: key
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"

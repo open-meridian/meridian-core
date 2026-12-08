@@ -179,6 +179,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    // The enrolment marker beside the key, as the key: one there and
+    // unreadable stops the start naming it (K2b), so a rollout onto a user
+    // that can't read what an earlier one wrote fails and is rolled back,
+    // and a registered key is never enrolled again.
+    meridian_conductor_bin::enrolled_marker(&key_path)?;
+
     // Not ready until it serves, whatever this pod said before.
     let ready = Ready::from_env();
 
@@ -689,9 +695,10 @@ async fn enrol(
         enrolment_state(public_key_pem, enrolled, fingerprint, refusal_reason)
     };
 
-    let marker = std::path::Path::new(key_path).with_extension("enrolled");
-    if let Ok(fingerprint) = std::fs::read_to_string(&marker) {
-        return held(true, fingerprint.trim().to_string(), String::new());
+    match meridian_conductor_bin::enrolled_marker(key_path) {
+        Ok(Some(fingerprint)) => return held(true, fingerprint, String::new()),
+        Ok(None) => {}
+        Err(unreadable) => return held(false, String::new(), unreadable),
     }
 
     let Some(code) = var("MERIDIAN_ENROLMENT_CODE") else {
@@ -737,9 +744,12 @@ async fn enrol_with_code(
 
     // A deployment that already holds a registered key does not enrol again,
     // and the platform refuses it anyway. Saying so here is the difference
-    // between an answer and a round trip that ends in "already used".
-    if let Ok(fingerprint) = std::fs::read_to_string(&marker) {
-        return state(true, fingerprint.trim().to_string(), String::new());
+    // between an answer and a round trip that ends in "already used". A
+    // marker there and unreadable is not "none": no code is spent on it.
+    match meridian_conductor_bin::enrolled_marker(key_path) {
+        Ok(Some(fingerprint)) => return state(true, fingerprint, String::new()),
+        Ok(None) => {}
+        Err(unreadable) => return state(false, String::new(), unreadable),
     }
 
     match platform.enrol_key(code, public_key_pem, now_ns()).await {
