@@ -1,8 +1,9 @@
 //! A fake of M2's ownership record and of a store database's high-water
 //! marks, for the three wire models (`token`, `noreplay`, `routing`).
 //!
-//! Read from meridian-design `contract-31`, `spec/ownership-is-one-record.md`
-//! (M2): 2.2 (the rows), 2.3 (one sequence mints every epoch; every change
+//! Read from meridian-design main at f8ac642a (design#97),
+//! `spec/ownership-is-one-record.md` (M2): 2.2 (the rows), 2.3 (one
+//! sequence mints every epoch; every change
 //! of owner is one compare-and-set; an item's token is computed in one
 //! statement), 3.1 (the token: `generation` then `epoch`, compared in that
 //! order, 0 absent), 3.3 (a store compares: lower refused, equal passes,

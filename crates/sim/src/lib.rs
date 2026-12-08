@@ -17,9 +17,9 @@
 //! - [`timeline`]: scenario 6, a database timeline change during a shard's
 //!   takeover: the epoch fence and the write-ahead replay.
 //!
-//! The wire models, of the design contract 31 publishes (M2 and M5 at
-//! meridian-design `contract-31`), each green with its planted variants red,
-//! on a fake of M2's record ([`record`]):
+//! The wire models, of the design contract 31 publishes (M2 and M5 on
+//! meridian-design main; each model names the commit it read), each green
+//! with its planted variants red, on a fake of M2's record ([`record`]):
 //!
 //! - [`token`]: the ownership token -- a stale holder's write is refused
 //!   once a newer generation or epoch exists.
