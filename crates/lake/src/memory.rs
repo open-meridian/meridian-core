@@ -76,6 +76,10 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     counts_read: Mutex<Option<std::sync::Arc<dyn Fn(&'static str) -> Result<()> + Send + Sync>>>,
+    /// What a test does as a read of rows begins.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    rows_read: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl MemoryStore {
@@ -128,6 +132,13 @@ impl MemoryStore {
     fn counts_read(&self, which: &'static str) -> Result<()> {
         let read = self.counts_read.lock().unwrap().clone();
         read.map_or(Ok(()), |read| read(which))
+    }
+
+    /// Do `read` as each read of rows begins, before it reads: what a test
+    /// does to commit a batch while a read is under way.
+    #[cfg(test)]
+    pub(crate) fn on_rows_read(&self, read: impl Fn() + Send + Sync + 'static) {
+        *self.rows_read.lock().unwrap() = Some(std::sync::Arc::new(read));
     }
 
     /// Hold this store's writer at `epoch`, as a deposed writer holds the
@@ -789,6 +800,10 @@ impl Store for MemoryStore {
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
+        #[cfg(test)]
+        if let Some(read) = self.rows_read.lock().unwrap().clone() {
+            read();
+        }
         let held = self.lock();
         let rows = held
             .rows
