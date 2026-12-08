@@ -119,6 +119,14 @@ PROFILE = os.environ.get("PROFILE", "tolerant")
 # The shape the install is in now: the profile's, except while
 # e2e-cluster-reconfigure moves a live install from one to the other.
 SHAPE = {"reconfigure": "tolerant"}.get(PROFILE, PROFILE)
+# The ha upgrade in place (e2e-cluster-upgrade with PROFILE=ha; v31b item
+# 7, the volume pods' upgrade proof): the chart published last, installed in
+# the ha profile with the images it was published beside, written to, then
+# upgraded to this checkout's chart and images and held to what it kept.
+# Empty is an install of this checkout's chart, as every other run is. The
+# version is the latest published unless E2E_UPGRADE_VERSION names one.
+UPGRADE_FROM = os.environ.get("E2E_UPGRADE_FROM", "")
+UPGRADE_VERSION = os.environ.get("E2E_UPGRADE_VERSION", "")
 CLAIMS = os.environ.get("E2E_FAILOVER_CLAIMS", ".e2e-failover-claims.jsonl")
 # Every figure of a run, kept beside it and never printed: core is public,
 # and so are its CI logs and artifacts. Not a log and not the claims file,
@@ -307,7 +315,7 @@ HISTORY = os.environ.get("E2E_FAILOVER_HISTORY", ".e2e-failover-history.edn")
 # pods' own scratch (MERIDIAN_MOVE_LAG_FILE, MERIDIAN_MOVE_DIGEST_FILE,
 # which the chart never sets), and moves.holdSeconds as the chart sets it
 # by default.
-REBALANCED = DRIVEN and PROFILE in ("tolerant", "ha")
+REBALANCED = DRIVEN and PROFILE in ("tolerant", "ha") and not UPGRADE_FROM
 MOVE_LAG_FILE = "/run/meridian-ready/move-lag"
 MOVE_DIGEST_FILE = "/run/meridian-ready/move-digest"
 HOLD_SECONDS = 5
@@ -577,11 +585,17 @@ def install(s):
     values = [
         "--set", "deployment.id=DEP-failover-e2e",
         "--set", "platform.address=http://127.0.0.1:9",
-        "--set", f"image.repository={repository}", "--set", f"image.tag={tag}",
         # The registry stays on: the launcher, a member set of its own,
         # renders only beside it.
         "--set", "pluginStorage.enabled=false",
     ]
+    chart = [CHART]
+    if UPGRADE_FROM:
+        # The published chart, with the images it was published beside:
+        # what a deployment made before this checkout is running.
+        chart = published_chart(s)
+    else:
+        values += ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
     if PROFILE == "tolerant":
         # A reader beside the lake's one writer (contract v30, stage C): the
         # db-primary class holds it to what the record holds after the
@@ -623,7 +637,13 @@ def install(s):
                                  f"every node at E2E_BROKER_DISK ('{BROKER_DISK}'): failover-repeat's step "
                                  "\"The broker's bounded disk\", and E2E_K3D_BROKER_DISK to e2e-cluster-k3d")
             values += ["--set", f"broker.jetstream.storageClassName={BROKER_DISK_CLASS}"]
-        values += ["--set", f"database.brought.patroniImage={POSTGRES_IMAGE}"]
+        if UPGRADE_FROM:
+            # The WAL archive on, with its sealed backups' claim, from the
+            # install: what the archive container and the members write
+            # under the published chart is read and written again after.
+            values += upgrade_archive()
+        else:
+            values += ["--set", f"database.brought.patroniImage={POSTGRES_IMAGE}"]
     public = None
     if DRIVEN:
         public = driver_signer()
@@ -658,9 +678,9 @@ def install(s):
         values += ["-f", sharded, "--set", f"bor.partitions={SCALE_PARTITIONS}"]
         for at in range(len(sidecars)):
             values += ["--set-file", f"sidecars[{at}].plugin.env.MERIDIAN_DRIVER={DRIVER_SCRIPT}"]
-    run("helm", "install", RELEASE, CHART, "--namespace", NAMESPACE, "--create-namespace", *values)
-    s.check(True, f"helm install, profile {PROFILE}")
-    if PROFILE == "ha":
+    run("helm", "install", RELEASE, *chart, "--namespace", NAMESPACE, "--create-namespace", *values)
+    s.check(True, f"helm install, profile {PROFILE}" + (f", {' '.join(chart)}" if UPGRADE_FROM else ""))
+    if PROFILE == "ha" and not UPGRADE_FROM:
         # The book's reader may be held behind on purpose (reader_held).
         kubectl("set", "env", f"deployment/{FULL}-bor-reader", f"MERIDIAN_READER_HOLD_FILE={HOLD_FILE}")
     if REBALANCED:
@@ -4075,20 +4095,28 @@ def jetstream_servers():
         return []
 
 
-def write_ahead_last():
-    """The furthest the lake's write-ahead stream has reached, as any
-    JetStream server says it (/jsz): 0 where none says. Never raises."""
-    last = 0
+def write_ahead_last_each():
+    """The furthest the lake's write-ahead stream has reached on each
+    JetStream server, as that server says it (/jsz): 0 where it says none.
+    Never raises."""
+    each = {}
     for server in jetstream_servers():
+        each[server] = 0
         _, said = monitored(server, ("/jsz?accounts=true&streams=true",))["/jsz?accounts=true&streams=true"]
         try:
             for account in json.loads(said).get("account_details") or []:
                 for stream in account.get("stream_detail") or []:
                     if stream.get("name") == WRITE_AHEAD_STREAM:
-                        last = max(last, int((stream.get("state") or {}).get("last_seq") or 0))
+                        each[server] = max(each[server], int((stream.get("state") or {}).get("last_seq") or 0))
         except (ValueError, AttributeError, TypeError):
             continue
-    return last
+    return each
+
+
+def write_ahead_last():
+    """The furthest the lake's write-ahead stream has reached, as any
+    JetStream server says it (/jsz): 0 where none says. Never raises."""
+    return max(write_ahead_last_each().values(), default=0)
 
 
 # What the lake's writer says where the stream's identity changed under it
@@ -4830,6 +4858,29 @@ def offline_act(act, database=None, **env):
     return bool(status.get("succeeded")), log
 
 
+def shared_claim(claim):
+    """`claim`, on the directory every node mounts (SHARED_PATH): a volume
+    made for it, kept, for an archive every member of the database writes,
+    as NFS or a cloud's file store would hold it."""
+    if not SHARED_PATH:
+        raise SystemExit("the archive in ha needs a directory every node mounts: make e2e-cluster-k3d makes one "
+                         "for E2E_CLUSTER_TARGET=e2e-cluster-reconfigure and for e2e-cluster-upgrade with PROFILE=ha")
+    volume = f"{NAMESPACE}-{claim}"
+    kubectl("delete", "pv", volume, "--ignore-not-found", "--wait")
+    for made in (
+        {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
+         "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
+                  "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
+                  "claimRef": {"namespace": NAMESPACE, "name": claim},
+                  "hostPath": {"path": f"{SHARED_PATH}/{NAMESPACE}", "type": "DirectoryOrCreate"}}},
+        {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+         "metadata": {"name": claim, "namespace": NAMESPACE},
+         "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
+                  "resources": {"requests": {"storage": "1Gi"}}}},
+    ):
+        kubectl("apply", "-f", "-", input=json.dumps(made).encode())
+
+
 def archived_in_tolerant(s):
     """In tolerant, before the first move: backups turned on by an upgrade,
     its preflight passing on the backup volume the same upgrade makes (step
@@ -4851,23 +4902,7 @@ def archived_in_tolerant(s):
         raise SystemExit("backups could not be turned on")
     migrated(s, "backups on")
     member = f"{FULL}-database-0"
-    if not SHARED_PATH:
-        raise SystemExit("the archive in ha needs a directory every node mounts: "
-                         "make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-reconfigure makes one")
-    volume = f"{NAMESPACE}-{RESTORE_CLAIM}"
-    kubectl("delete", "pv", volume, "--ignore-not-found", "--wait")
-    for made in (
-        {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
-         "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
-                  "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
-                  "claimRef": {"namespace": NAMESPACE, "name": RESTORE_CLAIM},
-                  "hostPath": {"path": f"{SHARED_PATH}/{NAMESPACE}", "type": "DirectoryOrCreate"}}},
-        {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-         "metadata": {"name": RESTORE_CLAIM, "namespace": NAMESPACE},
-         "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
-                  "resources": {"requests": {"storage": "1Gi"}}}},
-    ):
-        kubectl("apply", "-f", "-", input=json.dumps(made).encode())
+    shared_claim(RESTORE_CLAIM)
     upgraded = upgrade("backup.path=", f"backup.existingClaim={RESTORE_CLAIM}", "backup.walArchive.enabled=true")
     s.check(upgraded.returncode == 0, "restore: the WAL archive turned on by an upgrade, on a claim every member mounts"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
@@ -7477,6 +7512,223 @@ FAILURES = {
 }
 
 
+# ── The ha upgrade in place (e2e-cluster-upgrade, PROFILE=ha) ──────────────
+#
+# v31b item 7, the volume pods' upgrade proof: the chart published last,
+# installed in the ha profile with the images it was published beside, and
+# written to on every volume an upgrade must keep -- the database's three
+# members under Patroni, the WAL archive on a claim every member mounts, and
+# the broker's three JetStream servers, through the lake's write-ahead
+# stream -- then upgraded in place to this checkout's chart and images, as
+# `meridian upgrade-deployment` runs Helm (upgrade), and held to what each
+# kept and to writing on it again.
+
+UPGRADE_CLAIM = "upgrade-archive"
+STANZA_HELD = "the stanza holds this database"
+# The driver's kinds the stores keep (KEPT_SQL).
+KEPT = ("order", "placement", "price")
+
+
+def published_chart(s):
+    """The published chart and its version, as `helm install` takes them:
+    E2E_UPGRADE_VERSION's, or the latest."""
+    version = UPGRADE_VERSION or next(
+        line.split(":", 1)[1].strip().strip('"')
+        for line in run("helm", "show", "chart", UPGRADE_FROM).stdout.decode().splitlines()
+        if line.startswith("version:"))
+    s.note(f"from {UPGRADE_FROM} {version}")
+    return [UPGRADE_FROM, "--version", version]
+
+
+def upgrade_archive():
+    """The WAL archive's values for the install: backups on, kept on a claim
+    every member mounts (shared_claim), as ha needs, and the archive beside
+    them. No backup is sealed in this run, so the recipient is never used."""
+    shared_claim(UPGRADE_CLAIM)
+    return ["--set", f"backup.recipient={RESTORE_RECIPIENT}", "--set", f"backup.existingClaim={UPGRADE_CLAIM}",
+            "--set", "backup.walArchive.enabled=true"]
+
+
+def pgbackrest(pod, *args):
+    """pgBackRest in a member's archive container, as the database's user."""
+    return kubectl("exec", pod, "-c", "archive", "--", "su-exec", "postgres", "pgbackrest", "--stanza=meridian",
+                   *args, check=False)
+
+
+def archive_said(pod, words):
+    return words in kubectl("logs", pod, "-c", "archive", "--tail=-1", check=False).stdout.decode(errors="replace")
+
+
+def backup_sets(pod):
+    """The archive's backups by label, as pgBackRest's info says them: an
+    empty list where it says none or cannot be read."""
+    said = pgbackrest(pod, "info", "--output=json")
+    try:
+        return [b["label"] for stanza in json.loads(said.stdout or b"[]") for b in stanza.get("backup", [])]
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def release_images():
+    """Each running container of the release's pods, `pod/container`, and
+    its image."""
+    images = {}
+    for pod in json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]:
+        if pod["status"].get("phase") != "Running" or pod["metadata"].get("deletionTimestamp"):
+            continue
+        for c in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]:
+            images[f"{pod['metadata']['name']}/{c['name']}"] = c["image"]
+    return images
+
+
+def database_claims():
+    """The database members' claims, by name, with when each was made."""
+    said = json.loads(out("get", "pvc", "-o", "json", check=False) or "{}").get("items", [])
+    return {c["metadata"]["name"]: c["metadata"]["creationTimestamp"] for c in said
+            if c["metadata"]["name"].startswith(f"data-{FULL}-database-")}
+
+
+def marks_on(pod):
+    """How many marks a member holds: -1 where it cannot be read."""
+    try:
+        return int(psql("select count(*) from failover_e2e.marks", pod=pod) or 0)
+    except (SystemExit, ValueError):
+        return -1
+
+
+def upgraded_from_published(s):
+    """The published chart's ha deployment written to, upgraded in place to
+    this checkout's chart and images, and held to what it kept: the same
+    members on the same claims under Patroni, a quorum of synchronous
+    standbys, every mark committed before on every member and each member
+    serving in turn; the archive's stanza and its base backup read and
+    backed up onto; the write-ahead stream the one made before on every
+    server, reached again on all three; and every order, placement and price
+    the stores acknowledged before kept, the driver acknowledged again."""
+    print("U: the published chart's ha deployment, written to on every volume", flush=True)
+    for component in ("bor", "lake"):
+        wait_for(f"{component} settled", lambda c=component: members_settled(c), seconds=300)
+    marks_table()
+    psql("insert into failover_e2e.marks (at) select clock_timestamp() from generate_series(1, 100)")
+    marks = marks_on(primary())
+    members = sorted(p["metadata"]["name"] for p in pods("database"))
+    claims = database_claims()
+    s.check(under_patroni() and len(members) == 3 and len(claims) == 3,
+            f"before: the database's three members under Patroni, each on its claim ({len(members)}, {len(claims)})")
+    leader = primary()
+    wait_for("the archive's stanza", lambda: archive_said(leader, STANZA_HELD), seconds=300)
+    full = pgbackrest(leader, "backup", "--type=full")
+    sets = backup_sets(leader)
+    s.check(full.returncode == 0 and len(sets) == 1,
+            f"before: a full base backup taken into the WAL archive ({sets or 'none listed'})"
+            + ("" if full.returncode == 0 else f": {full.stdout.decode(errors='replace')[-300:]}"))
+    servers = len(jetstream_servers())
+    made = write_ahead_made()
+    s.check(servers == 3 and len(made) == servers,
+            f"before: the lake's write-ahead stream on each of the three JetStream servers ({len(made)} of {servers})")
+    acked = {kind: set(ids) for kind, ids in driver_acked().items() if kind in KEPT}
+    last = write_ahead_last()
+    s.check(bool(acked.get("order")) and bool(acked.get("price")) and last > 0,
+            f"before: the driver's orders and prices acknowledged, the stream at {last} "
+            f"({', '.join(f'{k} {len(v)}' for k, v in sorted(acked.items())) or 'nothing'})")
+    published = {image for image in release_images().values() if "/open-meridian/meridian-" in image}
+
+    print("U: upgraded in place to this checkout's chart and images", flush=True)
+    began = time.time()
+    repository, _, tag = IMAGE.rpartition(":")
+    with HookLog("preflight") as preflight:
+        upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
+                           f"database.brought.patroniImage={POSTGRES_IMAGE}")
+    print(f"U: the preflight said:\n{preflight.said or '(nothing read)'}", flush=True)
+    s.check(upgraded.returncode == 0, "the upgrade applied, its preflight passed first"
+            + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
+    if upgraded.returncode != 0:
+        database_said(s, "the upgrade")
+        raise SystemExit("the upgrade did not apply")
+    migrated(s, "the upgrade")
+    settled = happens(settled_everywhere, 900, every=5)
+    s.check(settled, "after: every member ready")
+    figure("the ha upgrade: every member ready", took_s=round(time.time() - began))
+    if not settled:
+        not_settled(s, "the upgrade")
+        raise SystemExit("the deployment did not settle after the upgrade")
+    upgrade_rolled_out(s, "the upgrade")
+    stale = sorted(f"{at} {image}" for at, image in release_images().items() if image in published)
+    s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
+    s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
+            "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
+
+    print("U: the database after the upgrade", flush=True)
+    now = sorted(p["metadata"]["name"] for p in pods("database"))
+    s.check(under_patroni() and now == members and database_claims() == claims,
+            f"after: the same three members under Patroni, each on the claim it had ({', '.join(now)})")
+    quorum = happens(lambda: psql("select count(*) from pg_stat_replication where sync_state = 'quorum'",
+                                  database="postgres") == "2", 180, every=3)
+    s.check(quorum, "after: both standbys streaming in the quorum of synchronous standbys")
+    held = happens(lambda: all(marks_on(m) >= marks for m in members), 180, every=3)
+    s.check(held, f"after: every member holds the {marks} marks committed before "
+            f"({', '.join(f'{m}: {marks_on(m)}' for m in members)})")
+    served = {primary()}
+    for candidate in members:
+        if candidate in served:
+            continue
+        leader = primary()
+        body = json.dumps({"leader": leader, "candidate": candidate})
+        asked = kubectl("exec", leader, "-c", "postgres", "--", "sh", "-c",
+                        patroni_api("switchover", member=leader, method="POST", body=body), check=False)
+        moved = happens(lambda c=candidate: primary() == c and database_writes(), 180, every=2)
+        s.check(asked.returncode == 0 and moved, f"after: switched over from {leader} to {candidate}, which "
+                f"takes a commit" + ("" if asked.returncode == 0 else
+                                     f" ({asked.stderr.decode(errors='replace')[-300:]})"))
+        served.add(candidate)
+    marks = marks_on(primary())
+    held = happens(lambda: all(marks_on(m) >= marks for m in members), 180, every=3)
+    s.check(held and len(served) == 3, f"after: each member served as primary, and every member holds the "
+            f"{marks} marks committed ({', '.join(f'{m}: {marks_on(m)}' for m in members)})")
+
+    print("U: the WAL archive after the upgrade", flush=True)
+    leader = primary()
+    s.check(happens(lambda: archive_said(leader, STANZA_HELD), 300),
+            f"after: {leader}'s archive found its stanza in the archive written before")
+    s.check(happens(lambda: set(sets) <= set(backup_sets(leader)), 60),
+            f"after: the base backup taken before is listed ({backup_sets(leader) or 'none'})")
+    incremental = pgbackrest(leader, "backup", "--type=incr")
+    s.check(incremental.returncode == 0 and len(backup_sets(leader)) == len(sets) + 1,
+            "after: an incremental backup taken onto the one before, into the same archive"
+            + ("" if incremental.returncode == 0 else f": {incremental.stdout.decode(errors='replace')[-300:]}"))
+    checked = pgbackrest(leader, "check")
+    s.check(checked.returncode == 0, "after: a segment archived and found there (pgBackRest's check)"
+            + ("" if checked.returncode == 0 else f": {checked.stdout.decode(errors='replace')[-300:]}"))
+
+    print("U: the broker's JetStream and the stores after the upgrade", flush=True)
+    happens(lambda: len(write_ahead_made()) == servers, 180)
+    after = write_ahead_made()
+    identities = {created for created, _ in list(made.values()) + list(after.values())}
+    s.check(len(after) == servers and len(identities) == 1 and None not in identities,
+            f"after: the lake's write-ahead stream is the one made before, on every server ({len(after)} of "
+            f"{servers}; created {sorted(str(m) for m in identities)})")
+    made_again_since(s, began, "the upgrade")
+    again = int(time.time() * 1000)
+    s.check(acks_again(again, seconds=180), "after: the write driver acknowledged by the book and the lake again")
+    reached = write_ahead_last()
+    each = {}
+
+    def on_every_server():
+        each.update(write_ahead_last_each())
+        return len(each) == servers and all(seq >= reached for seq in each.values())
+    s.check(reached > last and happens(on_every_server, 120, every=3),
+            f"after: the stream reached past {last}, to {reached}, on every server "
+            f"({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
+
+    def lost():
+        kept = driver_kept()
+        return {kind: sorted(i for i in ids if i not in kept.get(kind, set())) for kind, ids in acked.items()}
+    happens(lambda: not any(lost().values()), 180, every=5)
+    gone = lost()
+    s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
+            "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
+
+
 def verdict(s):
     print(flush=True)
     if s.failures:
@@ -7866,7 +8118,11 @@ def writer_groups(s):
 def main():
     s = Scorecard()
     asked = [f for f in os.environ.get("FAILURE", "").split(",") if f]
-    failures = asked or DEFAULT_FAILURES[PROFILE]
+    if UPGRADE_FROM and PROFILE != "ha":
+        raise SystemExit(f"the upgrade from the published chart runs in the ha profile, not {PROFILE}: "
+                         "make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-upgrade PROFILE=ha ...")
+    # The ha upgrade injects no class: what it holds is the upgrade.
+    failures = asked or ([] if UPGRADE_FROM else DEFAULT_FAILURES[PROFILE])
     # Rebalance (step 3d) runs after the two writer groups, last: asked for
     # alone, the writer groups first.
     rebalancing = "rebalance" in failures or (not asked and REBALANCED)
@@ -7882,14 +8138,29 @@ def main():
     print(f"A: installed in the {PROFILE} profile", flush=True)
     install(s)
     first_run(s)
-    s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
-            "every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
+    if not UPGRADE_FROM:
+        # The published chart's pods were rendered against its own
+        # exceptions list: held once they are this checkout's (below).
+        s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
+                "every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
     if DRIVEN:
         driver_fixtures(s)
         try:
-            page_entitled(s)
+            if not UPGRADE_FROM:
+                page_entitled(s)
         except SystemExit as stopped:
             s.check(False, f"the page's entitlement: {stopped}")
+    if UPGRADE_FROM:
+        try:
+            upgraded_from_published(s)
+        except SystemExit as stopped:
+            s.check(False, f"the upgrade from the published chart: {stopped}")
+        if DRIVEN:
+            try:
+                driver_rpo_held(s, "the whole run")
+            except SystemExit as stopped:
+                s.check(False, f"the write driver's record could not be read: {stopped}")
+        return verdict(s)
     if PROFILE == "scaled":
         # The instruments every driver names, and the shards' subjects, and
         # the shard reader entitled to the shards' dataset: written before
