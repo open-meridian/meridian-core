@@ -26,6 +26,10 @@ if [ "$(id -u)" = 0 ]; then
   chmod 0700 "$PGDATA"
   exec su-exec postgres /bin/sh "$0"
 fi
+# The data directory the database's user's alone at every start, whatever the
+# user: a volume given a group (fsGroup) opens it to the group, and Postgres
+# refuses to start on that.
+if [ -d "$PGDATA" ]; then chmod 0700 "$PGDATA"; fi
 umask 0077
 # Patroni's REST API on this member: over TLS by the member's own name,
 # verified against the internal CA, where the chart serves it so (internal

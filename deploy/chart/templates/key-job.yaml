@@ -53,10 +53,8 @@ spec:
         {{- include "meridian-runtime.labels" . | nindent 8 }}
     spec:
       restartPolicy: Never
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: key
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"

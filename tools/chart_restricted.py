@@ -99,26 +99,26 @@ EXCEPTIONS = {
     "preflight": ("runAsNonRoot",),
     # INTERIM(v31b): the runtime image runs as root until K2
     "database-replicas": ("runAsNonRoot",),
-    # INTERIM(v31b): holds a volume (the key's claim), K2's, behind its reviewer and the upgrade proof
-    "conductor": ("runAsNonRoot", "seccompProfile_restricted"),
-    # INTERIM(v31b): holds a volume (the key's claim), K2's
-    "key": ("runAsNonRoot", "seccompProfile_restricted"),
+    # INTERIM(v31b): holds a volume (the key's claim), run as root until K2's runtime user
+    "conductor": ("runAsNonRoot",),
+    # INTERIM(v31b): holds a volume (the key's claim), run as root until K2's runtime user
+    "key": ("runAsNonRoot",),
     # INTERIM(v31b): NATS and the runtime's broker container run as root; ha holds JetStream's claim; K2's
-    "broker": ("runAsNonRoot", "seccompProfile_restricted"),
+    "broker": ("runAsNonRoot",),
     # INTERIM(v31b): NATS and the runtime's broker container run as root, holding JetStream's claim; K2's
-    "broker-jetstream": ("runAsNonRoot", "seccompProfile_restricted"),
-    # INTERIM(v31b): holds the database's claim (postgres, or Patroni under ha), run as root; K2's
-    "database": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "seccompProfile_restricted"),
-    # INTERIM(v31b): holds the database's claim; K2's
-    "database-offline": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "seccompProfile_restricted"),
+    "broker-jetstream": ("runAsNonRoot",),
+    # INTERIM(v31b): holds the database's claim (postgres, or Patroni under ha), run as root switching to postgres; K2's
+    "database": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
+    # INTERIM(v31b): holds the database's claim, run as root switching to postgres by su-exec; K2's
+    "database-offline": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
     # INTERIM(v31b): holds the registry's claim, registry:2.8.3 run as root; K2's
-    "registry": ("runAsNonRoot", "seccompProfile_restricted"),
+    "registry": ("runAsNonRoot",),
     # INTERIM(v31b): holds the backup's claim, run as root with DAC_READ_SEARCH to read the database's files, and the WAL archive's init container in the database's image switching to postgres by su-exec; K2's
-    "backup": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "seccompProfile_restricted"),
-    # INTERIM(v31b): a plugin's pods, its sidecar the runtime image run as root until K2; with storage they hold its claim, K2's
-    "plugin-*": ("runAsNonRoot", "seccompProfile_restricted"),
-    # INTERIM(v31b): a sidecars[] entry's pods, as the launcher's: the runtime image until K2; with storage, K2's
-    "sidecar-*": ("runAsNonRoot", "seccompProfile_restricted"),
+    "backup": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
+    # INTERIM(v31b): a plugin's pods, its sidecar the runtime image run as root until K2
+    "plugin-*": ("runAsNonRoot",),
+    # INTERIM(v31b): a sidecars[] entry's pods, as the launcher's: the runtime image run as root until K2
+    "sidecar-*": ("runAsNonRoot",),
 }
 
 WORKLOADS = ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "Pod")

@@ -1061,11 +1061,24 @@ e2e-cluster-oidc:
 # E2E_UPGRADE_VERSION names one, and its image from the registry it names: the
 # cluster pulls both. Made with the helm on the path, which CI makes Helm 4:
 # its --wait is the one that failed.
+#
+# With PROFILE=ha, the same upgrade of the HA configuration (v31b item 7, the
+# volume pods' upgrade proof), in the failover runs' harness and on their
+# cluster, three agents in zones: the published chart installed in the ha
+# profile with the images it was published beside, the database's members
+# under Patroni, the WAL archive on a claim every member mounts and the
+# broker's JetStream servers written to, then upgraded to this checkout's
+# chart and images and held to what each kept (e2e/failover/run.py,
+# upgraded_from_published):
+#
+#   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-upgrade PROFILE=ha \
+#     E2E_K3D_AGENTS=3 E2E_K3D_ZONES="zone-a zone-b zone-c"
 E2E_UPGRADE_FROM ?=
 E2E_UPGRADE_VERSION ?=
 E2E_PUBLISHED_CHART ?= oci://ghcr.io/open-meridian/charts/meridian-runtime
+E2E_UPGRADE_HA = $(and $(filter e2e-cluster-upgrade,$(E2E_CLUSTER_TARGET)),$(filter ha,$(PROFILE)))
 e2e-cluster-upgrade:
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)
+	@$(if $(filter ha,$(PROFILE)),$(MAKE) --no-print-directory e2e-cluster-failover FAILURE= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART),$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART))
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.
@@ -1152,19 +1165,19 @@ E2E_K3D_HTTP ?= $(E2E_CLUSTER_HTTP_PORT)
 # .e2e-cluster.log when it fails: the backup run's own for that run. CI run
 # 38188494317's backup failure logged no pod at all, read from meridian-e2e,
 # which that run never makes.
-E2E_K3D_NAMESPACE = $(if $(filter e2e-cluster-backup,$(E2E_CLUSTER_TARGET)),$(E2E_BACKUP_NAMESPACE),$(if $(filter e2e-cluster-failover e2e-cluster-scaled e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(E2E_FAILOVER_NAMESPACE),$(E2E_CLUSTER_NAMESPACE)))
+E2E_K3D_NAMESPACE = $(if $(filter e2e-cluster-backup,$(E2E_CLUSTER_TARGET)),$(E2E_BACKUP_NAMESPACE),$(if $(or $(filter e2e-cluster-failover e2e-cluster-scaled e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(E2E_UPGRADE_HA)),$(E2E_FAILOVER_NAMESPACE),$(E2E_CLUSTER_NAMESPACE)))
 # Agents beside the server, and the zones they are labelled into, one each
 # in order (step 3b): the HA configuration's runs make three, in three
 # zones. None by default: one node, as a desktop runs.
 E2E_K3D_AGENTS ?= 0
 E2E_K3D_ZONES ?=
-# A directory every node mounts, for the reconfigure run (step 3b part 7):
-# the WAL archive a restore to a time in ha reads is on storage every member
+# A directory every node mounts, for the reconfigure run (step 3b part 7)
+# and the ha upgrade: the WAL archive in ha is on storage every member
 # mounts (a node's own directory is refused with standbys), as NFS or a
 # cloud's file store would be. A Docker volume of the cluster's own, made
 # with it and removed with it, mounted on every node at this path, which
 # e2e/failover/run.py's archive is a hostPath volume under.
-E2E_K3D_SHARED = $(if $(or $(filter e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(filter reconfigure,$(PROFILE))),$(E2E_K3D_CLUSTER)-shared)
+E2E_K3D_SHARED = $(if $(or $(filter e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(filter reconfigure,$(PROFILE)),$(E2E_UPGRADE_HA)),$(E2E_K3D_CLUSTER)-shared)
 E2E_K3D_SHARED_PATH = /var/lib/meridian-e2e-shared
 # The broker's disk full (fault 1; FAILURE=broker-disk-full, ha only): a
 # bounded filesystem this machine already mounts at this path, which
@@ -1494,6 +1507,7 @@ e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-imag
 	 E2E_POSTGRES_IMAGE=$(E2E_POSTGRES_IMAGE) PROFILE=$(PROFILE) FAILURE=$(FAILURE) E2E_K3D_CLUSTER=$(E2E_K3D_CLUSTER) E2E_K3D_SUBNET=$(E2E_K3D_SUBNET) \
 	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) \
 	 E2E_SHARED_PATH=$(if $(E2E_K3D_SHARED),$(E2E_K3D_SHARED_PATH)) E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK) \
+	 E2E_UPGRADE_FROM=$(E2E_UPGRADE_FROM) E2E_UPGRADE_VERSION=$(E2E_UPGRADE_VERSION) \
 		$(PY) e2e/failover/run.py; \
 	  held=$$?; \
 	  if [ $$held -ne 0 ] || [ -n "$(E2E_CLUSTER_KEEP)" ]; then \
@@ -2784,7 +2798,8 @@ chart-check:
 	@# still break a check (the registry's node proxy until v33, the rest until
 	@# K2); an unlisted violation fails, so does a listed one nothing breaks,
 	@# and against the base the list only shrinks. Each check is red on a
-	@# planted violation (--self-test), and the judgement on this render.
+	@# planted violation (--self-test), and the judgement on this render, and
+	@# so is each volume pod's seccomp profile, planted Unconfined in that pod alone.
 	@$(PY) tools/chart_restricted.py --self-test >/dev/null \
 		|| { $(PY) tools/chart_restricted.py --self-test; exit 1; }
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
@@ -2812,7 +2827,16 @@ chart-check:
 		&& { echo "chart-check FAILED: the restricted-v2 check passed a render with a fixed fsGroup planted, so it proves nothing" >&2; exit 1; }; \
 	echo "$$all" | awk '/^# chart-check: a render ends$$/ { n++ } n < 4' | $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null \
 		| grep -q 'backup: .*nothing rendered breaks it' \
-		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }
+		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }; \
+	for plant in 'templates/conductor.yaml=conductor' 'templates/key-job.yaml=key' 'templates/registry.yaml=registry' \
+		'templates/backup.yaml=backup' 'templates/database-offline.yaml=database-offline' 'templates/database.yaml=database' \
+		'templates/broker.yaml=broker' 'templates/broker.yaml=broker-jetstream' \
+		'claimName: check-meridian-runtime-storage-=sidecar-edge-1' 'plugin-storage.json: =plugin-__INSTANCE__'; do \
+		echo "$$all" | awk -v m="$${plant%=*}" 'function flush() { if (index(doc, m)) gsub(/type: RuntimeDefault/, "type: Unconfined", doc); printf "%s", doc; doc = "" } \
+			/^---/ { flush() } index($$0, m) { gsub(/RuntimeDefault/, "Unconfined") } { doc = doc $$0 "\n" } END { flush() }' \
+			| $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null | grep -q "$${plant#*=}: seccompProfile_restricted" \
+			|| { echo "chart-check FAILED: the restricted check passed $${plant#*=} with an Unconfined seccomp profile planted, so it proves nothing" >&2; exit 1; }; \
+	done
 	@# Telemetry, off until the admin sets it (the observability spec; the PO's
 	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
 	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what

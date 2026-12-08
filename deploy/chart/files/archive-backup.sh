@@ -24,10 +24,15 @@ for held in /etc/archive-tls-*; do
 	mkdir -p "/run/archive/tls-$stanza"
 	cp "$held/ca.crt" "$held/client.crt" "$held/client.key" "/run/archive/tls-$stanza/"
 done
-chown -R postgres:postgres /run/archive /tmp/pgbackrest
+# As root, what it makes is given to the database's user, and run as that
+# user; run as that user already, it is that user's.
+if [ "$(id -u)" = 0 ]; then
+	chown -R postgres:postgres /run/archive /tmp/pgbackrest
+	as_postgres() { su-exec postgres "$@"; }
+else
+	as_postgres() { "$@"; }
+fi
 chmod -R go-rwx /run/archive
-
-as_postgres() { su-exec postgres "$@"; }
 # Every stanza the archive holds: meridian, and each database's past the
 # first, as the Job's configuration names them.
 stanzas=$(sed -n 's/^\[\(.*\)\]$/\1/p' /etc/pgbackrest/pgbackrest.conf | grep -v '^global$')

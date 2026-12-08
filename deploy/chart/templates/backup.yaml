@@ -167,10 +167,8 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          {{- with .Values.podSecurityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 12 }}
           {{- if $generated }}
           # The deployment's key is on a claim the conductor mounts, which may
           # be ReadWriteOnce: read beside it, on its node.

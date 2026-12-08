@@ -49,18 +49,26 @@
 set -eu
 say() { echo "database-offline: $*"; }
 fail() { echo "database-offline: FAILED: $*" >&2; exit 1; }
-as_postgres() { su-exec postgres "$@"; }
+# As root, run as the database's user, and what it makes given to that user;
+# run as that user already, it is that user's.
+if [ "$(id -u)" = 0 ]; then root=yes; else root=""; fi
+export MERIDIAN_AS_ROOT=$root
+as_postgres() { if [ -n "$root" ]; then su-exec postgres "$@"; else "$@"; fi; }
 
 act=${MERIDIAN_DATABASE_ACT:-}
 PGDATA=${PGDATA:-/var/lib/postgresql/data/pgdata}
 export PGDATA
 [ -n "$act" ] || fail "no act named: MERIDIAN_DATABASE_ACT is restore-to-time, restore-to-archive-end or enable-checksums, which meridian restore --to-time, meridian restore --to-archive-end and meridian upgrade-deployment --enable-checksums set"
 [ -f "$PGDATA/PG_VERSION" ] || fail "$PGDATA holds no database"
+# The data directory the database's user's alone, whatever the user: a
+# volume given a group (fsGroup) opens it to the group, and Postgres refuses
+# to start on that.
+chmod 0700 "$PGDATA"
 
 archive=""
 [ -f /etc/pgbackrest/pgbackrest.conf ] && archive=yes
 mkdir -p /tmp/pgbackrest /var/run/postgresql
-chown postgres:postgres /tmp/pgbackrest /var/run/postgresql
+if [ -n "$root" ]; then chown postgres:postgres /tmp/pgbackrest /var/run/postgresql; fi
 
 # The database as it starts here: on its socket alone, and archiving as it
 # does in its pod where the archive is on, so no segment it completes is
@@ -124,7 +132,8 @@ to_named = sys.argv[1]
 # user's, as pgBackRest writes as it.
 WAL = "/tmp/pgbackrest/wal"
 os.makedirs(WAL, exist_ok=True)
-shutil.chown(WAL, "postgres", "postgres")
+if os.environ.get("MERIDIAN_AS_ROOT"):
+    shutil.chown(WAL, "postgres", "postgres")
 # Segments read back from the newest for the last commit: an archive whose
 # newest this many hold none is said to have no last commit found.
 MOST_SEGMENTS = 64
@@ -147,7 +156,8 @@ STANZA = os.environ.get("PGBACKREST_STANZA") or "meridian"
 
 
 def as_postgres(*command):
-    return subprocess.run(["su-exec", "postgres", *command], capture_output=True, text=True,
+    command = ["su-exec", "postgres", *command] if os.environ.get("MERIDIAN_AS_ROOT") else list(command)
+    return subprocess.run(command, capture_output=True, text=True,
                           env={**os.environ, "TZ": "UTC"})
 
 

@@ -137,6 +137,11 @@ CLUSTERS = [
     {"target": "e2e-cluster-reconfigure", "agents": 3, "timeout": 35},
     {"target": "e2e-cluster-failover", "profile": "tolerant", "timeout": 30},
     {"target": "e2e-cluster-failover", "profile": "ha", "agents": 3, "timeout": 50},
+    # The ha upgrade in place from the chart published last (v31b item 7,
+    # the volume pods' upgrade proof), on the failover runs' cluster: its
+    # limit a first one, between the reconfigure run's and the failover ha
+    # run's, until it has green runs of its own to be set from.
+    {"target": "e2e-cluster-upgrade", "profile": "ha", "agents": 3, "timeout": 45},
 ]
 
 
@@ -156,7 +161,8 @@ FAST = {
     "clusters": ["e2e-cluster-k3d (e2e-cluster)"],
 }
 FAILOVER = ["e2e-cluster-k3d (e2e-cluster-failover, tolerant)", "e2e-cluster-k3d (e2e-cluster-failover, ha)",
-            "e2e-cluster-k3d (e2e-cluster-scaled)", "e2e-cluster-k3d (e2e-cluster-reconfigure)"]
+            "e2e-cluster-k3d (e2e-cluster-scaled)", "e2e-cluster-k3d (e2e-cluster-reconfigure)",
+            "e2e-cluster-k3d (e2e-cluster-upgrade, ha)"]
 ALL_CLUSTERS = [cluster_name(run) for run in CLUSTERS]
 # What else a path the pull request touches selects, after the pre-push
 # gate's map where it fits (the Makefile's PRE_PUSH_MAP). "full" is every job.

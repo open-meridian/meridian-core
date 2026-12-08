@@ -168,7 +168,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # The private key lives here, on a volume, and never leaves the container.
-RUN mkdir -p /var/lib/meridian
+# Its directory is user 10001's and group 0's, as the analytics image's user
+# is, so a new volume made from it is theirs too; the image's user is not
+# changed here.
+RUN mkdir -p /var/lib/meridian \
+ && chown 10001:0 /var/lib/meridian \
+ && chmod 0770 /var/lib/meridian
 VOLUME /var/lib/meridian
 
 # Where plugins dial.

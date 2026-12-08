@@ -118,10 +118,8 @@ spec:
     spec:
       serviceAccountName: {{ $account }}
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "conductor" "values" $.Values.conductor "account" true) | nindent 6 }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: conductor
           image: "{{ .Values.image.repository }}:{{ .Values.conductor.image.tag | default .Values.image.tag }}"

@@ -36,10 +36,8 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          {{- with .Values.podSecurityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 12 }}
           containers:
             - name: offline
               image: {{ .Values.database.brought.patroniImage | quote }}
