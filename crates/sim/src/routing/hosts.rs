@@ -16,6 +16,7 @@ async fn member(world: Shared, name: &'static str) -> turmoil::Result {
         // seed draws: the inbox first acts on its old view.
         let woke = std::mem::take(&mut w.member(name).thawing);
         if woke {
+            w.member(name).unread = true;
             match w.draw.below(3) {
                 0 => {}
                 1 => w.renew(name),
@@ -282,6 +283,7 @@ fn world(design: Design, seed: u64) -> (Shared, Faults) {
                 cut,
                 lease_cut,
                 thawing: false,
+                unread: false,
                 poll_every: draw.ms(1, 5),
                 next_poll: Duration::ZERO,
                 refresh_every: draw.ms(20, 200),

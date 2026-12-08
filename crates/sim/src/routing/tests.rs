@@ -8,7 +8,7 @@ use super::*;
 const PATHS: [&str; 18] = [
     "answered",
     "held answers",
-    "known gap: held answers after the raise",
+    "held answers after the raise, no rule-5 signal yet: cut off",
     "settled requests",
     "not the owner",
     "fenced",
@@ -35,6 +35,23 @@ fn fast_tier() {
         let n = record.counts.get(path).copied().unwrap_or(0);
         assert!(n > 0, "{path}: 0\n{}", record.say("routing Record"));
     }
+}
+
+/// The known gap's woken route (DL 2026-12-08): a member woken from a
+/// freeze answering from its held copy before its first Lease or feed
+/// read. None of the fast tier's 32 seeds takes it (43 of the first 500
+/// do), so one directed seed holds it: seed 32, the first that does (9
+/// answers). A change to the freeze or the waking order that loses the
+/// route turns this red.
+const WOKEN_SEED: u64 = 32;
+
+#[test]
+fn woken_route() {
+    let path = "held answers after the raise, no rule-5 signal yet: woken";
+    let outcome = run(Design::Record, WOKEN_SEED);
+    assert!(outcome.broken.is_empty(), "{:?}", outcome.broken);
+    let n = outcome.counts.get(path).copied().unwrap_or(0);
+    assert!(n > 0, "{path}: 0 at seed {WOKEN_SEED}");
 }
 
 /// A planted variant, seed by seed until it breaks `kind` (and `count`,

@@ -68,9 +68,17 @@
 //! token above the member's), "no responders", a woken member acting on a
 //! stale view, the deposed writer's window commits, each of the four drop
 //! signals, the lower-token row of 5.4, map gaps and lagging map reads, the
-//! hostile asker's refusals, and the known gap's answers: a deposed writer,
-//! cut off and not yet written to, answering from its held copy after the
-//! raise to a session not ahead of it (M2 6.3). Those are counted, not red.
+//! hostile asker's refusals, and the known gap's answers by its cut-off
+//! route (its woken route on one directed seed, which none of the 32
+//! takes). A deposed writer that none of rule 5's signals has reached
+//! answers latest reads from memory, stamped with its old token, to callers
+//! whose `read_after` is not ahead of it, until a write, the feed, the Lease
+//! or a routed token tells it. It gets there idle at its database and cut
+//! off from the record and the Lease, or woken from a freeze and answering
+//! what was delivered to it before its first Lease or feed read (M2 6.3 and
+//! M5 5.5 as amended by the decision of 2026-12-08, the design text to
+//! follow). Its answers after the raise are counted by route (cut off,
+//! woken, other: a cut-off just ended, before its next feed read), not red.
 //!
 //! Planted variants, each red on its own check:
 //! - `UncheckedOwn` (M5 8's first: skips the member's check, presents only
@@ -118,7 +126,8 @@
 //!   number in the facts, no stale-shape row); readers, so 5.4's
 //!   equal-token row is unreachable (a token names its group).
 //! - A frozen member answers, on waking, what it held; those answers reach
-//!   their askers only if the deadline has not passed (5.5). "No
+//!   their askers only if the deadline has not passed (M5 5.5 A12 as
+//!   amended by the decision of 2026-12-08, the design text to follow). "No
 //!   responders" is re-asked at a fixed interval, not also on a map change.
 //! - The held copy's bound by the store's head (DL 2026-12-08, C): open for
 //!   v32; here the known gap stays open, and is counted.
@@ -326,6 +335,8 @@ struct Member {
     cut: (Duration, Duration),
     lease_cut: (Duration, Duration),
     thawing: bool,
+    /// Woken from a freeze, its Lease and its feed not read since.
+    unread: bool,
     poll_every: Duration,
     next_poll: Duration,
     refresh_every: Duration,
@@ -646,6 +657,7 @@ impl World {
         }
         let (view, position) = (self.record.clone(), self.position);
         let member = self.member(name);
+        member.unread = false;
         member.view = view;
         member.position = position;
         if let Some(group) = member.group {
@@ -661,6 +673,7 @@ impl World {
         if Member::within(self.members[name].lease_cut, now()) {
             return;
         }
+        self.member(name).unread = false;
         if let Some(group) = self.members[name].group {
             if self.record.seats[group].holder != Some(name) {
                 self.step_down(name, "dropped on the Lease");

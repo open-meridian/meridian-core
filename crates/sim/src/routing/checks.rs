@@ -73,7 +73,15 @@ impl World {
                         wrong = Some(format!("from memory at {}", mark.0));
                     }
                     if self.store.heads[&item] > mark.0 {
-                        self.count("known gap: held answers after the raise");
+                        // M2 6.3's known gap, by route (DL 2026-12-08).
+                        let member = &self.members[name];
+                        self.count(if Member::within(member.cut, now()) {
+                            "held answers after the raise, no rule-5 signal yet: cut off"
+                        } else if member.unread {
+                            "held answers after the raise, no rule-5 signal yet: woken"
+                        } else {
+                            "held answers after the raise, no rule-5 signal yet: other"
+                        });
                     }
                     if let Some((since, signal)) = self.dropped.get(&(name, item)) {
                         self.broken.push(format!(
