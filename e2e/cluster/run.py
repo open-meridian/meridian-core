@@ -1684,13 +1684,15 @@ def series_faults(text, admitted):
 
 
 def forwarded(pod, port):
-    """A local port forwarded to the pod's, and the process holding it."""
+    """A local port forwarded to the pod's, and the process holding it.
+    kubectl ends the forward for good at the first connection the pod
+    refuses, so forward only to a port already listening."""
     held = subprocess.Popen(["kubectl", "--namespace", NAMESPACE, "port-forward", f"pod/{pod}", f":{port}"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     line = held.stdout.readline()  # "Forwarding from 127.0.0.1:NNNNN -> PORT"
     if "Forwarding from" not in line:
         held.kill()
-        raise SystemExit(f"no port forwarded to {pod}: {line.strip() or 'nothing said'}")
+        raise SystemExit(f"no port forwarded to {pod}: {line.strip() or held.stderr.read().strip() or 'nothing said'}")
     return int(line.split("->")[0].rsplit(":", 1)[1]), held
 
 
@@ -1982,21 +1984,34 @@ def receiving(s):
                 "name": "receiver", "image": "python:3.12-alpine",
                 "command": ["python3", "-u", "-c", RECEIVER],
                 "ports": [{"name": "otlp-http", "containerPort": OTLP_PORT}],
+                "readinessProbe": {"httpGet": {"path": "/", "port": "otlp-http"}, "periodSeconds": 1},
                 "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                     "capabilities": {"drop": ["ALL"]}},
             }],
         },
     }))
+    # Ready, not only Running: a container is Running before its process
+    # listens, and a forward opened in that gap is ended by its first
+    # connection (`forwarded`), so every later try is refused locally.
     address = wait_for(
-        "the OTLP receiver running",
-        lambda: kubectl("get", "pod", OTLP_RECEIVER, "-o", "jsonpath={.status.phase} {.status.podIP}")
-        .partition("Running ")[2],
+        "the OTLP receiver ready",
+        lambda: kubectl("get", "pod", OTLP_RECEIVER, "-o",
+                        r'jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.podIP}')
+        .partition("True ")[2],
         seconds=300,
     )
     local, held = forwarded(OTLP_RECEIVER, OTLP_PORT)
-    wait_for("the OTLP receiver answering",
-             lambda: json.loads(urllib.request.urlopen(f"http://127.0.0.1:{local}/", timeout=10).read()) == [],
-             seconds=60)
+
+    def answering():
+        if held.poll() is not None:
+            said = held.stderr.read().strip()
+            raise SystemExit(f"the port-forward to {OTLP_RECEIVER} ended: {said or 'nothing said'}")
+        return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{local}/", timeout=10).read()) == []
+    try:
+        wait_for("the OTLP receiver answering", answering, seconds=60)
+    except SystemExit:
+        held.kill()
+        raise
     return address, local, held
 
 
