@@ -166,6 +166,341 @@ pub fn refusal_fields(detail: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// How a request ended, read from its answer as it is sent, in the order
+/// the observability spec's `meridian.outcome` is ruled to be read: the
+/// refusal that says the outcome is not known; any other refusal, with or
+/// without a reason code; a reply that states the act was recorded before;
+/// any other reply; and, last, a failure that is none of these. With a
+/// refusal, the reason `meridian.request.refusals` counts it by: the
+/// contract's name for its code, or the unspecified reason where it carries
+/// a status and no code.
+pub fn outcome_of(
+    refusal: Option<&str>,
+    payload_type: &str,
+    payload: &[u8],
+) -> (meridian_telemetry::Outcome, Option<&'static str>) {
+    use meridian_pb::v1::RefusalReason;
+    use meridian_telemetry::Outcome;
+    let Some(detail) = refusal else {
+        return if states_already_recorded(payload_type, payload) {
+            (Outcome::AlreadyRecorded, None)
+        } else {
+            (Outcome::Ok, None)
+        };
+    };
+    if let Some((code, _)) = read_refusal(detail) {
+        let reason = RefusalReason::try_from(code).unwrap_or(RefusalReason::Unspecified);
+        return match reason {
+            RefusalReason::OutcomeNotKnown => (Outcome::NotKnown, None),
+            reason => (Outcome::Refused, Some(reason.as_str_name())),
+        };
+    }
+    if read_refusal_status(detail).is_some() {
+        return (
+            Outcome::Refused,
+            Some(RefusalReason::Unspecified.as_str_name()),
+        );
+    }
+    (Outcome::Error, None)
+}
+
+/// The replies of the contract that state whether the act they answer was
+/// recorded before, by their payload type: each carries `already_recorded`,
+/// and [`states_already_recorded`] reads each. The tests hold the contract to
+/// this list.
+#[cfg(test)]
+const ALREADY_RECORDED_REPLIES: [&str; 6] = [
+    "meridian.v1.RecordActivityReply",
+    "meridian.v1.ReResolveActivityReply",
+    "meridian.v1.RecordHoldingsStatementReply",
+    "meridian.v1.RecordLivenessReply",
+    "meridian.v1.RecordObservationsReply",
+    "meridian.v1.RecordQualityAssessmentsReply",
+];
+
+/// Whether a reply states, as it is sent, that the act it answers was
+/// recorded before. Any other reply states nothing of it.
+fn states_already_recorded(payload_type: &str, payload: &[u8]) -> bool {
+    use meridian_domain::v1;
+    fn said<M: prost::Message + Default>(payload: &[u8], already: fn(&M) -> bool) -> bool {
+        M::decode(payload).is_ok_and(|reply| already(&reply))
+    }
+    match payload_type {
+        "meridian.v1.RecordActivityReply" => {
+            said::<v1::RecordActivityReply>(payload, |r| r.already_recorded)
+        }
+        "meridian.v1.ReResolveActivityReply" => {
+            said::<v1::ReResolveActivityReply>(payload, |r| r.already_recorded)
+        }
+        "meridian.v1.RecordHoldingsStatementReply" => {
+            said::<v1::RecordHoldingsStatementReply>(payload, |r| r.already_recorded)
+        }
+        "meridian.v1.RecordLivenessReply" => {
+            said::<v1::RecordLivenessReply>(payload, |r| r.already_recorded)
+        }
+        "meridian.v1.RecordObservationsReply" => {
+            said::<v1::RecordObservationsReply>(payload, |r| r.already_recorded)
+        }
+        "meridian.v1.RecordQualityAssessmentsReply" => {
+            said::<v1::RecordQualityAssessmentsReply>(payload, |r| r.already_recorded)
+        }
+        _ => false,
+    }
+}
+
+/// A request this process answered, recorded where its binary installed
+/// telemetry: its duration by topic and [`outcome_of`] its answer as sent,
+/// and a refusal by its reason. One the shed line cancelled while it ran is
+/// counted as shed, and carries no outcome and no duration.
+pub(crate) fn record_answer(
+    topic: &str,
+    asked_at: std::time::Instant,
+    shed: bool,
+    refusal: Option<&str>,
+    payload_type: &str,
+    payload: &[u8],
+) {
+    let Some(telemetry) = meridian_telemetry::installed() else {
+        return;
+    };
+    if shed {
+        telemetry.request_shed();
+        return;
+    }
+    let (outcome, reason) = outcome_of(refusal, payload_type, payload);
+    telemetry.request_answered(topic, outcome, asked_at.elapsed().as_secs_f64());
+    if let Some(reason) = reason {
+        telemetry.request_refused(reason);
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use meridian_pb::v1::RefusalReason;
+    use meridian_telemetry::Outcome;
+
+    /// What an answered request leaves in the process's telemetry: its
+    /// duration by topic and outcome, a refusal by its reason; and a request
+    /// the shed line cancelled, the shed count alone, with no outcome and no
+    /// duration.
+    #[test]
+    fn a_shed_request_records_no_outcome_and_no_duration() {
+        let telemetry =
+            meridian_telemetry::Telemetry::start(Default::default(), "meridian-bus", "0.0.0")
+                .unwrap();
+        let installed = meridian_telemetry::install(telemetry)
+            .unwrap_or_else(|_| panic!("telemetry is installed once"));
+        let asked_at = std::time::Instant::now();
+        record_answer("platform.book.query.read", asked_at, true, None, "", &[]);
+        let text = installed.render().unwrap();
+        assert!(text.contains("meridian_request_sheds_total{"), "{text}");
+        assert!(
+            !text.contains("meridian_request_duration_seconds_count"),
+            "{text}"
+        );
+        assert!(!text.contains("meridian_outcome"), "{text}");
+        let over = refusal_retrying(RefusalReason::Overloaded as i32, 3, "full");
+        record_answer(
+            "platform.book.query.read",
+            asked_at,
+            false,
+            Some(&over),
+            "",
+            &[],
+        );
+        let text = installed.render().unwrap();
+        assert!(
+            text.contains("meridian_reason=\"REFUSAL_REASON_OVERLOADED\""),
+            "{text}"
+        );
+        assert!(text.contains("meridian_outcome=\"refused\""), "{text}");
+        assert!(
+            text.contains("meridian_topic=\"platform.book.query.read\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn each_answer_reads_as_its_outcome_in_the_ruled_order() {
+        let not_known = refusal(RefusalReason::OutcomeNotKnown as i32, "not known");
+        assert_eq!(
+            outcome_of(Some(&not_known), "", &[]),
+            (Outcome::NotKnown, None)
+        );
+        let over = refusal_retrying(RefusalReason::Overloaded as i32, 3, "full");
+        assert_eq!(
+            outcome_of(Some(&over), "", &[]),
+            (Outcome::Refused, Some("REFUSAL_REASON_OVERLOADED"))
+        );
+        let left_out = refusal_naming(
+            RefusalReason::Incomplete as i32,
+            &["positions[0].lots".to_string()],
+            "left out",
+        );
+        assert_eq!(
+            outcome_of(Some(&left_out), "", &[]),
+            (Outcome::Refused, Some("REFUSAL_REASON_INCOMPLETE"))
+        );
+        for status in [
+            refusal_with_status(RefusalStatus::InvalidArgument, &["quantity".into()], "bad"),
+            refusal_status_retrying(RefusalStatus::Unavailable, 5, "not yet"),
+            not_served("ReadX"),
+        ] {
+            assert_eq!(
+                outcome_of(Some(&status), "", &[]),
+                (Outcome::Refused, Some("REFUSAL_REASON_UNSPECIFIED")),
+                "{status}"
+            );
+        }
+        // A handler that failed with no refusal: its words alone, or a panic.
+        for failed in [
+            "the store could not be reached",
+            "handler panicked: boom",
+            "",
+        ] {
+            assert_eq!(outcome_of(Some(failed), "", &[]), (Outcome::Error, None));
+        }
+        assert_eq!(
+            outcome_of(None, "meridian.v1.ListX", &[]),
+            (Outcome::Ok, None)
+        );
+    }
+
+    #[test]
+    fn a_reply_that_states_it_was_recorded_before_is_already_recorded() {
+        use meridian_domain::v1;
+        fn reply<M: prost::Message>(m: M) -> Vec<u8> {
+            m.encode_to_vec()
+        }
+        let again: [(&str, Vec<u8>); 6] = [
+            (
+                ALREADY_RECORDED_REPLIES[0],
+                reply(v1::RecordActivityReply {
+                    already_recorded: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ALREADY_RECORDED_REPLIES[1],
+                reply(v1::ReResolveActivityReply {
+                    already_recorded: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ALREADY_RECORDED_REPLIES[2],
+                reply(v1::RecordHoldingsStatementReply {
+                    already_recorded: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ALREADY_RECORDED_REPLIES[3],
+                reply(v1::RecordLivenessReply {
+                    already_recorded: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ALREADY_RECORDED_REPLIES[4],
+                reply(v1::RecordObservationsReply {
+                    already_recorded: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ALREADY_RECORDED_REPLIES[5],
+                reply(v1::RecordQualityAssessmentsReply {
+                    already_recorded: true,
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (payload_type, payload) in &again {
+            assert_eq!(
+                outcome_of(None, payload_type, payload),
+                (Outcome::AlreadyRecorded, None),
+                "{payload_type}"
+            );
+            // The same bytes under another type, or a first recording, are ok.
+            assert_eq!(
+                outcome_of(None, "meridian.v1.ListX", payload).0,
+                Outcome::Ok
+            );
+            assert_eq!(outcome_of(None, payload_type, &[]).0, Outcome::Ok);
+        }
+    }
+
+    /// Every reply of the contract that carries `already_recorded` is read
+    /// for it: a reply that gains the field is listed, or this fails.
+    #[test]
+    fn every_reply_carrying_already_recorded_is_read() {
+        // The contract's own descriptors, vendored with the chart: each
+        // message, the name of each of its fields and the field's type.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct Files {
+            #[prost(message, repeated, tag = "1")]
+            file: Vec<File>,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct File {
+            #[prost(string, tag = "2")]
+            package: String,
+            #[prost(message, repeated, tag = "4")]
+            message_type: Vec<Message>,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct Message {
+            #[prost(string, tag = "1")]
+            name: String,
+            #[prost(message, repeated, tag = "2")]
+            field: Vec<Field>,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct Field {
+            #[prost(string, tag = "1")]
+            name: String,
+            #[prost(int32, tag = "5")]
+            kind: i32,
+        }
+        const BOOL: i32 = 8;
+        let descriptors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/contract/descriptors.binpb");
+        let files =
+            <Files as prost::Message>::decode(&*std::fs::read(descriptors).unwrap()).unwrap();
+        let mut carrying: Vec<String> = files
+            .file
+            .iter()
+            // The components' contract; a plugin's own results are its
+            // sidecar's answers, never a reply this bus sends.
+            .filter(|file| file.package == "meridian.v1")
+            .flat_map(|file| {
+                file.message_type
+                    .iter()
+                    .filter(|message| {
+                        message
+                            .field
+                            .iter()
+                            .any(|field| field.name == "already_recorded" && field.kind == BOOL)
+                    })
+                    .map(move |message| format!("{}.{}", file.package, message.name))
+            })
+            .collect();
+        assert!(
+            !carrying.is_empty(),
+            "the descriptors name no reply that states it"
+        );
+        carrying.sort();
+        let mut listed: Vec<String> = ALREADY_RECORDED_REPLIES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        listed.sort();
+        assert_eq!(carrying, listed);
+    }
+}
+
 /// A component's refusal that carries no reason code but a status of its own
 /// (contract v22): a command a component reads as malformed, naming each
 /// field (`INVALID_ARGUMENT`), or one whose record's account is outside the

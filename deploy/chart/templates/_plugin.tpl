@@ -239,6 +239,7 @@ spec:
               value: {{ .roles | quote }}
             - name: RUST_LOG
               value: {{ $top.Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" $top) }}{{ . | nindent 12 }}{{- end }}
             {{- if $several }}
             {{- /* Its instance's shard count, this pod's name and the
                    leases' timing (step 3d): it serves
@@ -311,10 +312,16 @@ spec:
             - name: MERIDIAN_DEVELOPMENT
               value: "true"
             {{- end }}
-          {{- if $top.Values.dashboard.enabled }}
+          {{- $metrics := include "meridian-runtime.metricsPort" $top }}
+          {{- if or $top.Values.dashboard.enabled $metrics }}
           ports:
+            {{- if $top.Values.dashboard.enabled }}
             - name: front-door
               containerPort: {{ $top.Values.sidecar.frontDoorPort }}
+            {{- end }}
+            {{- with $metrics }}{{ . | nindent 12 }}{{- end }}
+          {{- end }}
+          {{- if $top.Values.dashboard.enabled }}
           {{- if $several }}
           {{- /* A standby's front door is closed until it holds a shard:
                  not ready, so the sidecars' Service never names it. */}}

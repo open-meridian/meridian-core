@@ -33,15 +33,13 @@ use prost::Message;
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-launcher");
     if let Err(failed) = run() {
         tracing::error!("{failed}");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 /// The API server, as far as an instance's own account and its Leases
@@ -503,6 +501,7 @@ fn run() -> Result<(), String> {
         launching: tokio::sync::Mutex::new(()),
     });
 
+    meridian_member::serve_metrics();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

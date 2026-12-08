@@ -24,9 +24,17 @@ deps = []
 kind = "library"
 deps = ["meridian-domain"]
 
+# A component's metrics and logs by open standards: OpenTelemetry, OTLP,
+# `/metrics` and JSON logs through the redaction step. The bus records each
+# request it answers through it, and the member crate starts it for every
+# binary.
+[crates.meridian-telemetry]
+kind = "library"
+deps = ["meridian-clock"]
+
 [crates.meridian-bus]
 kind = "library"
-deps = ["meridian-budget", "meridian-clock", "meridian-domain"]
+deps = ["meridian-budget", "meridian-clock", "meridian-domain", "meridian-telemetry"]
 
 [crates.meridian-changes]
 kind = "library"
@@ -69,13 +77,6 @@ kind = "library"
 deps = ["meridian-bus"]
 dev = ["meridian-domain"]
 
-# A component's metrics and logs by open standards: OpenTelemetry, OTLP,
-# `/metrics` and JSON logs through the redaction step. The member crate and
-# the binary crates take it as they are wired to it; no crate does yet.
-[crates.meridian-telemetry]
-kind = "library"
-deps = ["meridian-clock"]
-
 # What every component's process shares: its bus, its key, its environment,
 # its writer's lease and its database's probe, provisioning, reach and scrub;
 # and what more than one binary calls: the shards, resilience, the broker's
@@ -83,7 +84,7 @@ deps = ["meridian-clock"]
 [crates.meridian-member]
 kind = "library"
 deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
-        "meridian-first-run", "meridian-grants"]
+        "meridian-first-run", "meridian-grants", "meridian-telemetry"]
 dev = ["meridian-analytics", "meridian-changes", "meridian-config", "meridian-dashboard-sign-in",
        "meridian-lake", "meridian-street"]
 

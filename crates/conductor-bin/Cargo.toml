@@ -40,7 +40,6 @@ postgres.workspace = true
 prost.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # The servers a test stands in for a database with (the upgrade preflight's).

@@ -28,16 +28,14 @@ use meridian_member::{
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-bor");
 
     if let Err(failed) = run() {
         tracing::error!("{failed}");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 /// A book reader's following: each entry's account's book forgotten.
@@ -245,6 +243,7 @@ fn run() -> Result<(), String> {
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "bor-1".into());
 
+    meridian_member::serve_metrics();
     on_runtime(async {
         // Its working budget (stage M), less the hot layer's bound.
         meridian_member::install_budget("bor", books_bound as u64)?;

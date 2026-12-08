@@ -884,6 +884,11 @@ E2E_LDAP_PORT ?= 15389
 E2E_IDP_CONTAINER ?= meridian-e2e-idp
 E2E_IDP_PORT ?= 18100
 E2E_PLATFORM_FROM_POD ?= http://host.docker.internal:9290
+# The port every long-running component serves /metrics on in this run, set
+# by an upgrade after the footprint is read with everything off, each
+# series then held to the closed set (e2e/cluster/run.py's scraped). The
+# base run's alone: the runs below that reuse this target set it empty.
+E2E_CLUSTER_METRICS_PORT ?= 9464
 e2e-cluster: network runtime-image analytics-image
 	@command -v kubectl >/dev/null && kubectl cluster-info >/dev/null 2>&1 \
 		|| { echo "e2e-cluster needs a cluster; point KUBECONFIG at one" >&2; exit 1; }
@@ -931,6 +936,7 @@ e2e-cluster: network runtime-image analytics-image
 	 E2E_EXTERNAL_CONTAINER=$(E2E_EXTERNAL_CONTAINER) E2E_EXTERNAL_PORT=$(E2E_EXTERNAL_PORT) \
 	 E2E_EXTERNAL_PASSWORD=$(E2E_EXTERNAL_PASSWORD) E2E_CLUSTER_HTTP_PORT=$(E2E_CLUSTER_HTTP_PORT) \
 	 E2E_EXTERNAL_HOST=$(E2E_EXTERNAL_HOST) E2E_EXTERNAL_CA=$(E2E_EXTERNAL_CA) \
+ E2E_METRICS_PORT=$(E2E_CLUSTER_METRICS_PORT) \
 		$(PY) e2e/cluster/run.py; \
 	  held=$$?; \
 	  if [ $$held -ne 0 ] || [ -n "$(E2E_CLUSTER_KEEP)" ]; then \
@@ -983,7 +989,7 @@ e2e-cluster-external:
 		-c "grant usage on schema public to meridian_app, meridian_migrate" \
 		-c "grant create on schema public to meridian_migrate" \
 		-c "revoke create on schema public from meridian_app, public" >/dev/null
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_ROUTE=external \
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_CLUSTER_ROUTE=external \
 		E2E_EXTERNAL_CA="$(CURDIR)/.e2e-external-tls/ca.crt"; \
 	  held=$$?; \
 	  docker rm -f $(E2E_EXTERNAL_CONTAINER) >/dev/null 2>&1 || true; \
@@ -1015,7 +1021,7 @@ e2e-cluster-ldap:
 		|| { echo "e2e-cluster-ldap: the directory did not come up" >&2; docker rm -f $(E2E_LDAP_CONTAINER) >/dev/null; exit 1; }
 	@docker exec -i $(E2E_LDAP_CONTAINER) ldapmodify -Q -Y EXTERNAL -H ldapi:/// <e2e/dashboard/ldap/01-memberof.ldif >/dev/null
 	@docker exec -i $(E2E_LDAP_CONTAINER) ldapadd $(LDAP_DIR) <e2e/dashboard/ldap/02-tree.ldif >/dev/null
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_SIGN_IN=ldap; \
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_CLUSTER_SIGN_IN=ldap; \
 	  held=$$?; \
 	  docker rm -f $(E2E_LDAP_CONTAINER) >/dev/null 2>&1 || true; \
 	  exit $$held
@@ -1036,7 +1042,7 @@ e2e-cluster-oidc:
 		-p $(E2E_IDP_PORT):8100 python:3.12-alpine python -u /e2e/fake_idp.py >/dev/null
 	@for i in $$(seq 1 30); do curl -sf http://127.0.0.1:$(E2E_IDP_PORT)/.well-known/openid-configuration >/dev/null && exit 0; sleep 1; done; \
 		echo "e2e-cluster-oidc: the provider did not come up" >&2; docker rm -f $(E2E_IDP_CONTAINER) >/dev/null; exit 1
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_SIGN_IN=oidc; \
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_CLUSTER_SIGN_IN=oidc; \
 	  held=$$?; \
 	  docker rm -f $(E2E_IDP_CONTAINER) >/dev/null 2>&1 || true; \
 	  exit $$held
@@ -1059,7 +1065,7 @@ E2E_UPGRADE_FROM ?=
 E2E_UPGRADE_VERSION ?=
 E2E_PUBLISHED_CHART ?= oci://ghcr.io/open-meridian/charts/meridian-runtime
 e2e-cluster-upgrade:
-	@$(MAKE) --no-print-directory e2e-cluster E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.
@@ -2807,6 +2813,61 @@ chart-check:
 	echo "$$all" | awk '/^# chart-check: a render ends$$/ { n++ } n < 4' | $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null \
 		| grep -q 'backup: .*nothing rendered breaks it' \
 		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }
+	@# Telemetry, off until the admin sets it (the observability spec; the PO's
+	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
+	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what
+	@# the desktop runs. With both set every long-running component renders a
+	@# `metrics` port and is told it, the sidecars too, and every job is told
+	@# the endpoint and never a port (a job that exits can't be scraped). No
+	@# Service or Ingress names the port in either; a port the dashboard's
+	@# `http`, the sidecar's front door or plugin address, or the broker's pod
+	@# already uses refuses to render. Each judgement is red on a render with
+	@# its fault planted.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check \
+		--set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		--set ingress.enabled=true --set ingress.host=meridian.check --set ingress.plainHttp=true"; \
+	on="--set observability.prometheus.port=9464 --set observability.otlp.endpoint=http://collector:4318"; \
+	off="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
+		|| { echo "chart-check FAILED: the telemetry check's render with nothing set did not render: $$off" >&2; exit 1; }; \
+	set="$$($(HELM_TEMPLATE) check deploy/chart $$base $$on 2>&1)" \
+		|| { echo "chart-check FAILED: the telemetry check's render with a port and an endpoint did not render: $$set" >&2; exit 1; }; \
+	unset_judge='^[[:space:]]+- name: (metrics|MERIDIAN_METRICS_PORT|OTEL_EXPORTER_OTLP_ENDPOINT)$$'; \
+	wired_judge='function judge() { \
+			if (k !~ /^(Deployment|StatefulSet|Job|CronJob)$$/ || !ours) return; \
+			if (k ~ /Job$$/ && (port || env)) { print "  " k " " n ": a job, rendering a /metrics port"; bad = 1 } \
+			if (k !~ /Job$$/ && !(port && env)) { print "  " k " " n ": a long-running component with no /metrics port"; bad = 1 } \
+			if (!otlp) { print "  " k " " n ": not told the OTLP endpoint"; bad = 1 } } \
+		/^---/ { judge(); k = ""; n = ""; ours = port = env = otlp = 0 } \
+		/^kind: / { k = $$2 } \
+		/^  name: / && n == "" { n = $$2 } \
+		/- name: RUST_LOG$$/ { ours = 1 } \
+		/- name: metrics$$/ { port = 1 } \
+		/- name: MERIDIAN_METRICS_PORT$$/ { env = 1 } \
+		/- name: OTEL_EXPORTER_OTLP_ENDPOINT$$/ { otlp = 1 } \
+		END { judge(); exit bad }'; \
+	routed_judge='/^---/ { k = "" } /^kind: / { k = $$2 } \
+		(k == "Service" || k == "Ingress") && /metrics|9464/ { print "  " k ": " $$0; bad = 1 } END { exit bad }'; \
+	found="$$(echo "$$off" | grep -nE "$$unset_judge")"; \
+	[ -z "$$found" ] || { echo "chart-check FAILED: with nothing set, the chart still renders telemetry:" >&2; echo "$$found" >&2; exit 1; }; \
+	echo "$$set" | awk "$$wired_judge" >&2 \
+		|| { echo "chart-check FAILED: with a port and an endpoint set, the chart wires them wrongly (above)" >&2; exit 1; }; \
+	echo "$$set" | grep -q "^kind: Ingress$$" \
+		|| { echo "chart-check FAILED: the telemetry check rendered no Ingress, so its Ingress judgement proves nothing" >&2; exit 1; }; \
+	echo "$$set" | awk "$$routed_judge" >&2 \
+		|| { echo "chart-check FAILED: a Service or Ingress names the /metrics port (above)" >&2; exit 1; }; \
+	echo "$$off" | awk '1; /- name: RUST_LOG$$/ && !p { print "            - name: MERIDIAN_METRICS_PORT"; p = 1 }' | grep -qE "$$unset_judge" \
+		|| { echo "chart-check FAILED: the unset judgement passed a render with a port planted, so it proves nothing" >&2; exit 1; }; \
+	echo "$$set" | awk '/- name: metrics$$/ && !p { p = 1; getline; next } 1' | awk "$$wired_judge" >/dev/null \
+		&& { echo "chart-check FAILED: the wiring judgement passed a render with a component's port taken out, so it proves nothing" >&2; exit 1; }; \
+	echo "$$set" | awk '/^kind: Job$$/ { j = 1 } /^---/ { j = 0 } 1; j && /- name: RUST_LOG$$/ { print "            - name: MERIDIAN_METRICS_PORT" }' \
+		| awk "$$wired_judge" >/dev/null \
+		&& { echo "chart-check FAILED: the wiring judgement passed a job with a /metrics port planted, so it proves nothing" >&2; exit 1; }; \
+	printf '%s\n---\nkind: Service\nspec:\n  ports:\n    - name: metrics\n      port: 9464\n' "$$set" | awk "$$routed_judge" >/dev/null 2>&1 \
+		&& { echo "chart-check FAILED: the Service judgement passed a Service naming the port, so it proves nothing" >&2; exit 1; }; \
+	for taken in 8080 9292 9191 4222; do \
+		$(HELM_TEMPLATE) check deploy/chart $$base --set observability.prometheus.port=$$taken >/dev/null 2>&1 \
+			&& { echo "chart-check FAILED: /metrics on port $$taken, which a component's pod already uses, rendered" >&2; exit 1; }; \
+	done; true
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check \
 		--set key.generate=true --set database.existingSecret=d --set broker.existingSecret=b 2>/dev/null \
 		| grep -q "PersistentVolumeClaim" \
@@ -4174,7 +4235,7 @@ chart-check:
 		echo "$$said" | grep -q "backup.walArchive" \
 			|| { echo "chart-check FAILED: backup.walArchive was refused without saying why ($$refused): $$said" >&2; exit 1; }; \
 	done; true
-	@echo "chart-check OK: one writer per store (ruling 1060), a warm standby by value with its lease, budget and spread, none by default, 30 s node tolerations; resilience.profile tolerant by default and ha in one value, each count overridable, refused without the key in a Secret (1074), the database under Patroni and the broker at three only there; the lake's whole answers at once, 2 by default and 1 to 8 alone, and its mmap threshold, 128 KiB by default and whole bytes alone; the platform's keys on the conductor alone, as files, only where the chart carries some, its current key by default; four components, the dashboard and the three ways it signs people in, the key and the settings key on the conductor alone, both key paths, refusals, migrations, no pinned uid, a plugin held to its side of the pod, its front door open to the dashboard alone, an Ingress only when asked for and HTTPS alone unless plain HTTP is, development only when asked for, the live shape there alone, a backup only when sealed and placed, its WAL archive only when asked for and refused where it cannot stand, the offline CronJob suspended, and nothing an upgrade leaves behind"
+	@echo "chart-check OK: one writer per store (ruling 1060), a warm standby by value with its lease, budget and spread, none by default, 30 s node tolerations; resilience.profile tolerant by default and ha in one value, each count overridable, refused without the key in a Secret (1074), the database under Patroni and the broker at three only there; the lake's whole answers at once, 2 by default and 1 to 8 alone, and its mmap threshold, 128 KiB by default and whole bytes alone; the platform's keys on the conductor alone, as files, only where the chart carries some, its current key by default; four components, the dashboard and the three ways it signs people in, the key and the settings key on the conductor alone, both key paths, refusals, migrations, no pinned uid, a plugin held to its side of the pod, its front door open to the dashboard alone, an Ingress only when asked for and HTTPS alone unless plain HTTP is, development only when asked for, the live shape there alone, a backup only when sealed and placed, its WAL archive only when asked for and refused where it cannot stand, the offline CronJob suspended, telemetry off until set and /metrics on a port of its own that no Service or Ingress names, and nothing an upgrade leaves behind"
 
 lint:
 	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target lint $(VERDICT) . >/dev/null 2>&1 \

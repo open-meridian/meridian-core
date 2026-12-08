@@ -123,6 +123,7 @@ spec:
             {{- end }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.broughtDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}
@@ -160,6 +161,7 @@ spec:
                   optional: true
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.broughtDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}
@@ -196,6 +198,7 @@ spec:
                   optional: true
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.broughtDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}
@@ -229,6 +232,7 @@ spec:
                   optional: true
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.broughtDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}
@@ -284,6 +288,7 @@ spec:
                   key: {{ $serving | quote }}
             - name: RUST_LOG
               value: {{ $.Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- if $brings }}
             - name: MERIDIAN_FIRST_RUN_BROUGHT_HOST
               value: {{ printf "%s.%s.svc.cluster.local" $secret $.Release.Namespace | quote }}
@@ -339,6 +344,7 @@ spec:
                   optional: true
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.broughtDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}
@@ -384,6 +390,7 @@ spec:
                   optional: true
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.broughtDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}

@@ -182,13 +182,19 @@ fn expired(topic: &str, caller: &str) -> String {
 ///
 /// `asker` is the credential whose inbox it is answered on, where it came
 /// by the broker (INTERIM(v32): [`crate::inbox::asked_by`]).
+///
+/// Its answer, and whether the shed line cancelled it while it ran (section
+/// 10a's last line).
 pub(crate) async fn admitted(
     topic: &str,
     envelope: Envelope,
     handler: Handler,
     deadline: Option<std::time::Instant>,
     asker: Option<String>,
-) -> std::result::Result<HandlerReply, tokio::task::JoinError> {
+) -> (
+    std::result::Result<HandlerReply, tokio::task::JoinError>,
+    bool,
+) {
     let class = meridian_budget::Class::of_topic(topic);
     let caller = caller_of(envelope.meta.as_ref());
     let bytes = envelope.payload.len() as u64;
@@ -203,13 +209,13 @@ pub(crate) async fn admitted(
     let admitted = match deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline.into(), admit).await {
             Ok(admitted) => admitted,
-            Err(_) => return Ok(Err(expired(topic, &caller))),
+            Err(_) => return (Ok(Err(expired(topic, &caller))), false),
         },
         None => admit.await,
     };
     match admitted {
         Ok(_) if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) => {
-            Ok(Err(expired(topic, &caller)))
+            (Ok(Err(expired(topic, &caller))), false)
         }
         Err(over) => {
             tracing::info!(
@@ -219,9 +225,10 @@ pub(crate) async fn admitted(
                 "{}",
                 over.words
             );
-            Ok(Err(crate::backend::overloaded(&over)))
+            (Ok(Err(crate::backend::overloaded(&over))), false)
         }
         Ok(admitted) => {
+            let reservation = meridian_budget::Handle::clone(&admitted.reservation);
             let answered = tokio::task::spawn_blocking(move || {
                 admitted.within(|| {
                     crate::inbox::within_asker(asker, || {
@@ -230,7 +237,10 @@ pub(crate) async fn admitted(
                 })
             })
             .await;
-            Ok(cancelled_for_load(topic, answered?))
+            (
+                answered.map(|answered| cancelled_for_load(topic, answered)),
+                reservation.cancelled(),
+            )
         }
     }
 }
@@ -1336,6 +1346,7 @@ mod expired_tests {
             None,
         )
         .await
+        .0
         .unwrap();
         assert!(answered.unwrap_err().contains("dropped"));
         assert!(!ran.load(Ordering::SeqCst), "never run");

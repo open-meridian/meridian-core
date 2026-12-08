@@ -89,6 +89,7 @@ spec:
               value: {{ include "meridian-runtime.fullname" . }}-analytics
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
             # Its working memory (stage M), less the hot layer's bounds and
             # the held answers' 64 MiB; glibc's arenas, and its mmap
             # threshold, as every component's.
@@ -117,6 +118,10 @@ spec:
             {{- with (include "meridian-runtime.writeAheadBoundsEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" .) }}{{ . | nindent 12 }}{{- end }}
+          {{- with (include "meridian-runtime.metricsPort" .) }}
+          ports:
+            {{- . | nindent 12 }}
+          {{- end }}
           {{- include "meridian-runtime.readyProbe" . | nindent 10 }}
           volumeMounts:
             {{- include "meridian-runtime.readyMount" . | nindent 12 }}

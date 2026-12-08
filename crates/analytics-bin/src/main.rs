@@ -24,16 +24,14 @@ const UNITS_KEPT: usize = 4_096;
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-analytics");
 
     if let Err(failed) = run() {
         tracing::error!("{failed}");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 fn millis(name: &str, default: u64) -> Result<Duration, String> {
@@ -99,6 +97,7 @@ fn run() -> Result<(), String> {
     let unit_timeout = millis("MERIDIAN_ANALYTICS_UNIT_TIMEOUT_MS", 10_000)?;
     let ready = Ready::from_env();
 
+    meridian_member::serve_metrics();
     on_runtime(async move {
         let bus = bus_from_env(&instance_id).await?;
         // Its own hop's ages, to the monitor (W4.16; ruling 606).

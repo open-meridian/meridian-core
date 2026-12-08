@@ -77,6 +77,7 @@ spec:
               value: {{ $full }}-analytics
             - name: RUST_LOG
               value: {{ $.Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" $) }}{{ . | nindent 12 }}{{- end }}
             # Its working memory (stage M; the resilience spec's section 10a),
             # and glibc's arenas and mmap threshold, as every component's.
             {{- include "meridian-runtime.memoryEnv" (dict "top" $ "container" (printf "analytics-%s" $part) "values" $values "resources" $values.resources "heldMiB" 0 "name" "analytics") | nindent 12 }}
@@ -110,6 +111,10 @@ spec:
             {{- end }}
             {{- include "meridian-runtime.readyEnv" $ | nindent 12 }}
             {{- with (include "meridian-runtime.internalTlsEnv" $) }}{{ . | nindent 12 }}{{- end }}
+          {{- with (include "meridian-runtime.metricsPort" $) }}
+          ports:
+            {{- . | nindent 12 }}
+          {{- end }}
           {{- include "meridian-runtime.readyProbe" $ | nindent 10 }}
           volumeMounts:
             {{- include "meridian-runtime.readyMount" $ | nindent 12 }}

@@ -46,16 +46,14 @@ const ANSWER_ON_THE_WIRE: std::time::Duration = std::time::Duration::from_secs(3
 
 fn main() {
     meridian_member::answer_version();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let telemetry = meridian_member::start_telemetry("meridian-first-run");
 
     if let Err(failed) = run() {
         tracing::error!(%failed, "the first-run job stopped");
+        telemetry.stop();
         std::process::exit(1);
     }
+    telemetry.stop();
 }
 
 fn run() -> Result<(), String> {
