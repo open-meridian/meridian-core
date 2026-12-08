@@ -61,7 +61,9 @@ fn made(url: &str, statement: &str) {
     postgres::Client::connect(url, postgres::NoTls)
         .expect("could not reach the test database")
         .batch_execute(statement)
-        .unwrap_or_else(|failed| panic!("{statement}: {failed}"));
+        // The whole error: its Display is only "db error", never the
+        // database's own words.
+        .unwrap_or_else(|failed| panic!("{statement}: {failed:?}"));
 }
 
 impl std::ops::Deref for Scratch {

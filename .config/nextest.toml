@@ -26,16 +26,11 @@ fail-fast = true
 filter = 'kind(lib)'
 slow-timeout = { period = "60s", terminate-after = 2 }
 
-# The book's snapshot tests share one process's lock under libtest
-# (crates/bor/tests/postgres.rs, REBUILDS): under nextest each test is its
-# own process, so its binary's tests run one at a time instead.
+# The book's suite runs its tests at once: a rebuild and the snapshot
+# tests take a lock every test process shares (crates/bor/tests/postgres.rs,
+# `rebuilding`), not a mutex of one process.
 [test-groups]
-book-rebuilds = { max-threads = 1 }
 lake-speed = { max-threads = 1 }
-
-[[profile.default.overrides]]
-filter = 'package(meridian-bor) & binary(postgres)'
-test-group = 'book-rebuilds'
 
 # The lake's speed check (crates/lake/tests/postgres.rs,
 # a_chains_latest_loads_one_row_per_series) runs alone: in its own group, and
