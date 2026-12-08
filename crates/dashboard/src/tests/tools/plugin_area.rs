@@ -314,7 +314,10 @@ fn no_tool_in_any_catalogue_sends_what_changes_who_holds_access() {
             "tools/tickets.rs",
             include_str!("../../../../dashboard-admin/src/tools/tickets.rs"),
         ),
-        ("mcp/bounds.rs", include_str!("../../mcp/bounds.rs")),
+        (
+            "tools/bounds.rs",
+            include_str!("../../../../dashboard-admin/src/tools/bounds.rs"),
+        ),
     ] {
         for named in ACCESS_CHANGES {
             assert!(!source.contains(named), "{file} names {named}");

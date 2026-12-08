@@ -57,6 +57,10 @@ pub mod plugin;
 pub mod quarantine;
 pub mod rules;
 pub mod store;
+// The tickets' test records and a dashboard holding them, for the tests of
+// the crates above too.
+#[cfg(any(test, feature = "fakes"))]
+pub mod tests;
 pub mod visibility;
 
 pub use store::{InMemory, InPostgres, TicketStore};

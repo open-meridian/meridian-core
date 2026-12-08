@@ -17,15 +17,15 @@
 //! than configuration, because a bound somebody can widen in a values file is
 //! not a bound.
 
-pub mod fair;
 pub mod mcp;
 pub mod not_served;
+pub mod router;
 pub mod timing;
 pub mod web;
 
 // The admin part's modules, by the paths they had here.
 pub use meridian_dashboard_admin::{
-    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation,
+    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation, fair,
     figures, latency, markdown, notice, plugin_status, plugins, prepared, registry,
     service_accounts, signing, tickets, tools,
 };
@@ -42,8 +42,9 @@ mod tests;
 /// A version's declaration as the SDK prints it, the domain's (contract v25).
 pub use meridian_domain::{declaration, protojson};
 
+pub use admin::App;
 pub use clock::Clock;
 pub use first_run::WizardSession;
 pub use records::{refresh, refresh_forever, RecordsCache, Stale};
+pub use router::router;
 pub use session::{Session, Sessions};
-pub use web::{router, App};

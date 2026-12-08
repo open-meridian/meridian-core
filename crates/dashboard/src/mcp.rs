@@ -33,7 +33,7 @@
 //! one matrix row on the bus, stamped with the person, the delegation and
 //! the client (W4.9's stamp, for the dashboard's own calls).
 //!
-//! **Bounds** ([`bounds`]) and **the record**: every call recorded with
+//! **Bounds** ([`crate::tools::bounds`]) and **the record**: every call recorded with
 //! the person, the delegation and client, the tool and its owner, the level,
 //! the outcome and its reason and how long it took -- never an argument or
 //! an answer -- kept 90 days, and shown in Connected clients.
@@ -53,6 +53,7 @@ use meridian_access::{level_name, AccessLevel};
 use meridian_pb::v1::ToolDeclaration;
 use serde_json::{json, Value};
 
+use crate::admin::App;
 use crate::delegation::{Refusal, Resource, ACCESS_PREFIX};
 use crate::terminal::Unavailable;
 use crate::tools::{
@@ -60,9 +61,6 @@ use crate::tools::{
     prepared, refused, resilience, running, service_accounts, tickets, tool_answer, within_levels,
     Area, Caller, Owner, DASHBOARD,
 };
-use crate::web::App;
-
-pub mod bounds;
 
 /// Where the surface is.
 pub const PATH: &str = "/mcp";

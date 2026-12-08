@@ -7,7 +7,7 @@ use meridian_domain::v1::{AccessRecords, Permission, UserGroup};
 use tower::ServiceExt;
 
 use super::*;
-use crate::web::router;
+use crate::router::router;
 use crate::web::tests::{app_holding_ada, app_with, T0};
 
 /// Ada's local login holding deployment admin, which a reset reaches.

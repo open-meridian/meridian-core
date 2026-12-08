@@ -28,13 +28,13 @@ use meridian_sidecar::front_door::{self, FrontDoor, Verifier};
 use meridian_sidecar::{Contract, Identity, Sidecar};
 use prost::Message;
 
+use crate::admin::App;
 use crate::plugins::Plugins;
 use crate::prepared::levels::Level;
 use crate::records::RecordsCache;
 use crate::service_accounts::store::{Setting, State};
 use crate::service_accounts::{Asked, By};
 use crate::signing::Signer;
-use crate::web::App;
 use crate::Clock;
 
 const INSTANCE: &str = "ops-1";

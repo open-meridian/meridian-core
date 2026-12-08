@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use crate::tests::tickets::{app, records, ADA, BEN, DEE};
+use crate::tickets::tests::{app, records, ADA, BEN, DEE};
 use crate::tools::data_use::{call, PARITY, SPECS};
 use crate::tools::Area;
 use meridian_domain::v1::{DatasetEntitlement, DatasetRef, ListDatasetsReply};
@@ -107,7 +107,7 @@ fn split_listing() -> ListDatasetsReply {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: "feed-1:daily".into(),
-            instance_id: crate::tests::tickets::OPS.into(),
+            instance_id: crate::tickets::tests::OPS.into(),
             allowed: true,
             ..Default::default()
         }],
@@ -126,7 +126,7 @@ async fn a_person_answers_once_and_an_admin_changes_it_with_a_note() {
     let spec = &SPECS[2];
     // Ben reads ops-1: he owes the standard test, and answers it.
     assert_eq!(
-        crate::data_use::owed(&records, BEN, &[], crate::tests::tickets::OPS).await,
+        crate::data_use::owed(&records, BEN, &[], crate::tickets::tests::OPS).await,
         vec!["standard".to_string()]
     );
     let refused = call(&app, &ben, spec, json!({"answer": "non_professional"})).await;
@@ -146,7 +146,7 @@ async fn a_person_answers_once_and_an_admin_changes_it_with_a_note() {
     assert_eq!(made["data"]["record"]["kind"], "professional_status_set");
     assert_eq!(made["data"]["record"]["to"], "non_professional");
     assert!(
-        crate::data_use::owed(&records, BEN, &[], crate::tests::tickets::OPS)
+        crate::data_use::owed(&records, BEN, &[], crate::tickets::tests::OPS)
             .await
             .is_empty()
     );

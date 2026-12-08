@@ -8,14 +8,12 @@ description = "The deployment's one address: sign-in, access, and the pages that
 
 [dependencies]
 # Its base, sign-in and admin part, cut out of it; what is left is its MCP
-# surface and router.
+# surface, pages and router.
 meridian-dashboard-base = { path = "../dashboard-base" }
 meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
 meridian-dashboard-admin = { path = "../dashboard-admin" }
 meridian-access.workspace = true
 meridian-bus = { path = "../bus" }
-# Fair shares per person, terminal and delegation (section 10a).
-meridian-budget.workspace = true
 meridian-domain.workspace = true
 axum.workspace = true
 http.workspace = true
@@ -28,6 +26,8 @@ tracing.workspace = true
 tokio = { workspace = true }
 
 [dev-dependencies]
+# A refusal for load, as a component answers one.
+meridian-budget.workspace = true
 meridian-clock.workspace = true
 # What the admin part's tests, kept with the router, build on.
 meridian-first-run = { path = "../first-run" }

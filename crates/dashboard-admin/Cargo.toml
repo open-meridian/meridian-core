@@ -8,14 +8,19 @@ description = "The dashboard's admin part: its acts, the stores they keep, and c
 
 [features]
 # What the tests of the crate above build on: a plugin's sessions in memory,
-# a test's pinned names, the settings form and the data terms' `then`.
-fakes = []
+# a test's pinned names, the settings form, the data terms' `then`, and the
+# tickets' test records and a dashboard holding them.
+fakes = ["dep:meridian-clock"]
 
 [dependencies]
 meridian-dashboard-base = { path = "../dashboard-base" }
 meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
 meridian-access.workspace = true
 meridian-bus = { path = "../bus" }
+# Fair shares per person, terminal and delegation (section 10a).
+meridian-budget.workspace = true
+# The clock of the tickets' test records, under `fakes` only.
+meridian-clock = { workspace = true, optional = true }
 # Its stores' TLS through the stores' one connector (ruling 1084).
 meridian-changes = { path = "../changes" }
 meridian-domain.workspace = true

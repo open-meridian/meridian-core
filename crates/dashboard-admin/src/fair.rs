@@ -11,7 +11,7 @@
 //!   carry; a terminal's by its token, which is one person's; those that
 //!   carry neither (a sign-in, the first-run wizard) wait together.
 //! - **A delegation's calls on `/mcp` are keyed by the delegation**, taken
-//!   in turn after the MCP bounds admit them ([`crate::mcp::bounds`]): the
+//!   in turn after the MCP bounds admit them ([`crate::tools::bounds`]): the
 //!   bounds stay their caps and no second rate is added -- a delegation
 //!   with at most four calls at once never meets this gate's own share.
 //!
@@ -31,7 +31,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use meridian_budget::{Class, Gate, Overloaded, Turn};
 
-use crate::web::App;
+use crate::admin::App;
 
 /// Requests the dashboard answers at once; the rest wait their turn among
 /// their callers'. Each mostly waits on the bus for the components it asks,
@@ -79,10 +79,10 @@ impl Turns {
 /// Whose turn a request waits in: the person whose session it carries, the
 /// terminal token it presents, or nobody's.
 pub fn caller_of(app: &App, headers: &HeaderMap) -> String {
-    if let Some(session) = crate::web::session_of(app, headers) {
+    if let Some(session) = crate::admin::session_of(app, headers) {
         return format!("p:{}", session.subject);
     }
-    match crate::web::bearer_token(headers) {
+    match crate::admin::terminal::bearer(headers) {
         Some(token) => format!("t:{}", crate::terminal::hashed(&token)),
         None => "anonymous".into(),
     }
@@ -92,7 +92,7 @@ pub fn caller_of(app: &App, headers: &HeaderMap) -> String {
 /// whose calls take theirs by delegation once the bounds admit them.
 fn untimed(path: &str) -> bool {
     path == "/healthz"
-        || path == crate::mcp::PATH
+        || path == crate::delegation::Resource::Mcp.path()
         || path == crate::html::ACTS_PATH
         || path.starts_with("/.meridian/ui/")
         || crate::brand::is_icon(path)

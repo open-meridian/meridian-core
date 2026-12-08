@@ -11,8 +11,10 @@ use meridian_pb::v1::{FileTicketRequest, TicketKind, TicketSubject};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::tests::tickets::{app, at_page, ADA, BEN, DEE, OPS};
-use crate::web::{router, App, SESSION_COOKIE};
+use crate::admin::App;
+use crate::router::router;
+use crate::tickets::tests::{app, at_page, ADA, BEN, DEE, OPS};
+use crate::web::SESSION_COOKIE;
 
 /// A session for `subject`, as signing in starts one: its cookie and its
 /// form token.

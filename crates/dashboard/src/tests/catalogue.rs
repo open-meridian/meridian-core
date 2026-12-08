@@ -1,7 +1,7 @@
 //! Plugins from a terminal: against a registry that records what reached it
 //! and a conductor stood in for on the bus.
 
-use crate::web::App;
+use crate::admin::App;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
@@ -16,8 +16,8 @@ use tower::ServiceExt;
 
 use crate::catalogue::*;
 use crate::records::RecordsCache;
+use crate::router::router;
 use crate::session::Sessions;
-use crate::web::router;
 use crate::Clock;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};

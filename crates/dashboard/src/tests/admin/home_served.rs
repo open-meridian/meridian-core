@@ -28,10 +28,11 @@ use meridian_domain::v1::{
 use meridian_pb::v1::{AccessLevel, DatasetLicence};
 use prost::Message;
 
+use crate::admin::App;
 use crate::clock::Clock;
 use crate::records::{RecordsCache, ACCESS_RECORDS};
+use crate::router::router;
 use crate::session::Sessions;
-use crate::web::{router, App};
 
 const ADMIN: &str = "https://directory.example.org|admin";
 const MEMBER: &str = "https://directory.example.org|member";

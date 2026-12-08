@@ -24,6 +24,7 @@ use meridian_domain::v1::SignInRecord;
 use prost::Message;
 
 use crate::accounts;
+use crate::admin::App;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
 use crate::session::ABSOLUTE_NS;
@@ -31,7 +32,6 @@ use crate::session::ABSOLUTE_NS;
 mod delegations;
 pub(crate) mod oauth;
 mod reset;
-pub(crate) use crate::admin::terminal::bearer as bearer_token;
 pub use crate::admin::terminal::{caller_of, Caller, Through};
 pub(crate) use crate::admin::{monogram, redirect};
 pub use crate::admin::{refused, session_of, SESSION_COOKIE};
@@ -42,28 +42,8 @@ pub(crate) use crate::session::{cookie, set_cookie};
 pub const SIGN_IN_COOKIE: &str = "meridian_signin";
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
 
-pub struct App {
-    /// Its state below this router and the MCP surface.
-    pub admin: Arc<crate::admin::Admin>,
-    /// The deployment's MCP surface's bounds, per delegation and per plugin
-    /// instance (W6.20, Q7), held for every request this process serves.
-    pub bounds: Arc<crate::mcp::bounds::Bounds>,
-    /// The dashboard's turns (the resilience spec's section 10a): each
-    /// request in its person's, terminal's or delegation's turn.
-    pub turns: Arc<crate::fair::Turns>,
-}
-
-/// Only so `App`'s fields that moved down are reached as they were; a later
-/// change may reach them through `admin` instead.
-impl std::ops::Deref for App {
-    type Target = crate::admin::Admin;
-
-    fn deref(&self) -> &crate::admin::Admin {
-        &self.admin
-    }
-}
-
-pub fn router(app: Arc<App>) -> Router {
+/// The pages' routes, for the router to compose with the MCP surface's.
+pub fn routes(app: &App) -> Router<Arc<App>> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(home))
@@ -78,7 +58,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/favicon-32.png", get(icon))
         .route("/apple-touch-icon.png", get(icon))
         .merge(oauth::routes())
-        .merge(crate::mcp::routes())
         .merge(crate::tickets::pages::routes().with_state(Arc::clone(&app.admin)))
         .merge(crate::prepared::pages::routes().with_state(Arc::clone(&app.admin)))
         .merge(crate::service_accounts::pages::routes().with_state(Arc::clone(&app.admin)))
@@ -110,47 +89,6 @@ pub fn router(app: Arc<App>) -> Router {
             "/plugins/{instance}/enter",
             get(crate::plugins::open).with_state(Arc::clone(&app.admin)),
         )
-        .with_state(Arc::clone(&app))
-        // The route each request matched, for its timing line (ruling 798).
-        .route_layer(axum::middleware::from_fn(crate::timing::named))
-        // Each request in its caller's turn (section 10a's fair shares).
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&app),
-            crate::fair::in_turn,
-        ))
-        // The dashboard's pages are framed by nobody but itself: a plugin's
-        // page, on a host below this one, could otherwise frame the admin
-        // portal under something of its own and have a click land on it.
-        .layer(axum::middleware::map_response(framed_only_here))
-        // A CLI this does not serve is told so before any terminal path
-        // reads what it sent (W6.13).
-        .layer(axum::middleware::from_fn(
-            crate::admin::terminal::cli_version,
-        ))
-        // Outermost, so a request for a plugin's host meets none of the
-        // dashboard's pages, whatever its path.
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&app.admin),
-            crate::plugins::on_plugin_host,
-        ))
-        // Outermost of all: each request's timing line (ruling 798), a
-        // plugin's host's included.
-        .layer(axum::middleware::from_fn_with_state(
-            app,
-            crate::timing::timed,
-        ))
-}
-
-async fn framed_only_here(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(
-        axum::http::header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("SAMEORIGIN"),
-    );
-    headers
-        .entry(axum::http::header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static("frame-ancestors 'self'"));
-    response
 }
 
 /// The Open Meridian icon, on the dashboard's own host ([`crate::brand`]).

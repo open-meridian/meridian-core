@@ -11,8 +11,9 @@ use axum::Router;
 use tower::ServiceExt;
 
 use crate::admin::terminal::*;
+use crate::admin::App;
+use crate::router::router;
 use crate::web::tests::{app_holding_ada, body_of};
-use crate::web::{router, App};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
