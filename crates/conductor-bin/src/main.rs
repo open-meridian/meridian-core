@@ -180,7 +180,7 @@ fn run() -> Result<(), String> {
     }
 
     // The enrolment marker beside the key, as the key: one there and
-    // unreadable stops the start naming it (K2b), so a rollout onto a user
+    // unreadable stops the start naming it, so a rollout onto a user
     // that can't read what an earlier one wrote fails and is rolled back,
     // and a registered key is never enrolled again.
     meridian_conductor_bin::enrolled_marker(&key_path)?;

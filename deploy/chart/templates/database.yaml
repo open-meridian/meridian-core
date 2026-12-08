@@ -757,7 +757,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "/etc/archive/archive.sh"]
           {{- if include "meridian-runtime.archiveOnNodePath" . }}
-          # INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10)
+          {{- /* INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
+          # As root: the WAL archive is kept on backup.path, a directory on the node,
+          # which takes no group.
           {{- else if eq (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser)) "0" }}
           # As root, asked for by the database's user of 0: it steps down to
           # postgres as the published chart did.

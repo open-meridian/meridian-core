@@ -116,7 +116,7 @@ the operator the same thing far less clearly.
 {{- if and (eq (include "meridian-runtime.profile" .) "ha") (not .Values.key.existingSecret) -}}
 {{- fail "resilience.profile is ha and the deployment's key is generated into a volume, which one node mounts at a time, so the conductor's standby on another node could not start. Put the key in a Kubernetes Secret and name it in key.existingSecret (from Vault or cert-manager where you keep keys there), then set resilience.profile: ha." -}}
 {{- end -}}
-{{- /* One group on each volume (K2): a pod gives every volume it mounts
+{{- /* One group on each volume: a pod gives every volume it mounts
        its one fsGroup, so two pods sharing a volume with different groups
        would each change the other's files at every start. The key's volume
        is the conductor's, the key Job's and the backup's; the backup's

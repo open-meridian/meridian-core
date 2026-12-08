@@ -45,7 +45,7 @@ for claim in ${MERIDIAN_BACKUP_STORAGE:-}; do
 		:
 	else
 		read_status=$?
-		[ "$read_status" -eq 1 ] || fail "the plugin storage $claim could not be read as user $(id -u), group $(id -g): $(unreadable "$from")"
+		[ "$read_status" -eq 1 ] || fail "the plugin storage $claim could not be read as user $(id -u), group $(id -g): $(unreadable "$from" | grep . || echo "see tar's message above")"
 		say "the plugin storage $claim changed while it was read; each file is as it stood when read"
 	fi
 	held="$held $claim"

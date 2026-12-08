@@ -167,7 +167,8 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          {{- /* INTERIM(v33): with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10). Otherwise as backup.runAsUser, the conductor's user, in the group of the volumes it shares. */}}
+          {{- /* INTERIM(v33): with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
+          {{- /* Otherwise as backup.runAsUser, the conductor's user, in the group of the volumes it shares. */}}
           securityContext:
             {{- if $b.path }}
             {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "root" true) | nindent 12 }}
@@ -254,7 +255,7 @@ spec:
                 limits:
                   memory: 512Mi
           {{- end }}
-            # Each edge plugin's storage, read as its plugins write it (K2b):
+            # Each edge plugin's storage, read as its plugins write it:
             # as user and group pluginStorage.fsGroup, into the work volume,
             # where the backup's own container, which mounts none of it,
             # takes it (files/backup-storage.sh). `meridian backup` mounts the

@@ -211,17 +211,19 @@ key:
 # fixed uid is refused by OpenShift, which assigns each namespace its own
 # range, so a chart that pins one does not install there at all. The runtime
 # and analytics images run as a non-root user of their own (uid 10001, group
-# 0). Every pod is held to runAsNonRoot and the RuntimeDefault seccomp profile
-# beneath what is set here, unless its user is 0; the database, backup,
-# broker and registry run as their runAsUser, and pods holding a volume take
-# their component's fsGroup. What is set here wins, field by field,
-# runAsNonRoot: false included. A cluster with its own policy applies it here
-# without this chart arguing. A runAsUser set here is every pod's, the
-# database's included, and that user must own each pod's data.
+# 0). Beneath what is set here, each pod but the registry's node proxy takes
+# the RuntimeDefault seccomp profile and is held to runAsNonRoot. A pod
+# whose user is 0 is not held to runAsNonRoot, nor are the backup and the
+# database's WAL archive with backup.path set. The database, backup, broker
+# and registry run as their runAsUser, and pods holding a volume take their
+# component's fsGroup. What is set here wins, field by field, runAsNonRoot:
+# false included. A cluster with its own policy applies it here without this
+# chart arguing. A runAsUser set here is every pod's, the database's
+# included, and that user must own each pod's data.
 #
 # Plugin pods are held to runAsNonRoot too: a plugin image with no numeric
-# non-root user does not start, and its pod's status says the container
-# would run as root. runAsNonRoot: false here lets such an image start. It
+# non-root user does not start, and its pod's status says why.
+# runAsNonRoot: false here lets such an image start. It
 # applies to every pod, and a namespace that enforces Pod Security's
 # restricted level refuses it.
 podSecurityContext: {}

@@ -206,10 +206,10 @@ COPY --from=ui /ui/LICENSE /ui/NOTICE /usr/share/doc/meridian-ui/
 # something when nobody said which is an image that starts the wrong thing.
 ENTRYPOINT []
 # A numeric user that is not root, as the analytics image's, so Pod
-# Security's `restricted` admits it with runAsNonRoot and no uid named (v31b
-# item 7, K2); group 0, for a cluster that assigns its own uid. Published
-# only under this commit's tag and `latest`: a published chart names the tag
-# of its own commit, so none made before this line runs it.
+# Security's `restricted` admits it with runAsNonRoot and no uid named; group
+# 0, for a cluster that assigns its own uid. Published only under this
+# commit's tag and `latest`: a published chart names the tag of its own
+# commit, so none made before this line runs it.
 USER 10001:0
 # The release its binaries report, said on the image too (ruling 1071).
 ARG MERIDIAN_VERSION=

@@ -99,7 +99,7 @@ spec:
   # With a key in key.existingSecret, a rolling update with no surge and one
   # unavailable does it for a single conductor.
   #
-  # With a generated key it is Recreate (K2b): the new pod is made only once
+  # With a generated key it is Recreate: the new pod is made only once
   # the old one is gone, so it is the key volume's only mount on its node and
   # the kubelet gives the volume the pod's group. A rolling update makes the
   # new pod as soon as the old one is told to stop, while it still holds the

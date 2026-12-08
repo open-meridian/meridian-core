@@ -183,7 +183,7 @@ fn a_key_that_may_not_be_read_is_an_error_and_stays_the_same_file() {
 /// The enrolment marker read beside the key: none where there is none, its
 /// fingerprint where there is one, and an error naming it where it is there
 /// and may not be read -- never "not enrolled", which would enrol a
-/// registered key again and be refused (K2b, F8: a marker root wrote while
+/// registered key again and be refused (a marker root wrote while
 /// rolled back, read after the upgrade by the conductor's own user). Skipped
 /// where the read is allowed anyway (root).
 #[cfg(unix)]
