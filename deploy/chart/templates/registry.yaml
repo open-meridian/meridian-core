@@ -63,7 +63,7 @@ spec:
         meridian.dev/component: registry
     spec:
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.registry.runAsUser "fsGroup" .Values.registry.fsGroup "fsGroupChangePolicy" "Always") | nindent 8 }}
       containers:
         - name: registry
           image: {{ .Values.registry.image | quote }}

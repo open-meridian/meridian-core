@@ -470,13 +470,13 @@ spec:
       {{- if $patroni }}
       serviceAccountName: {{ $name }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup) | nindent 8 }}
       {{- if gt (add $standbys $readReplicas) 0 }}
       {{- include "meridian-runtime.spread" (dict "top" . "component" $component) | nindent 6 }}
       {{- end }}
       {{- else }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup) | nindent 8 }}
       {{- if and .Values.zones (not .Values.affinity) }}
       # Within the zones named, as its standbys would be: its volume is made
       # on the node it first runs on, and a database turned up to standbys
@@ -498,6 +498,12 @@ spec:
                  so a database archiving its WAL runs from it, alone or not. */}}
           image: {{ if or $patroni $archive }}{{ .Values.database.brought.patroniImage | quote }}{{ else }}{{ .Values.database.brought.image | quote }}{{ end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # As the pod's user, the database's own: it
+          # steps down from nothing.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           {{- if $patroni }}
           command: ["/bin/sh", "/etc/patroni/database.sh"]
           env:
@@ -723,6 +729,17 @@ spec:
           image: {{ .Values.database.brought.patroniImage | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "/etc/archive/archive.sh"]
+          {{- if include "meridian-runtime.archiveOnNodePath" . }}
+          # INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, switching to the database's user; gone with backup.path's survivor (items 9, 10)
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+          {{- else }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          {{- end }}
           env:
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata

@@ -37,11 +37,15 @@ spec:
           restartPolicy: Never
           automountServiceAccountToken: false
           securityContext:
-            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 12 }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup) | nindent 12 }}
           containers:
             - name: offline
               image: {{ .Values.database.brought.patroniImage | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
               command: ["/bin/sh", "/etc/database-offline/database-offline.sh"]
               env:
                 # Named by the CLI on the Job it makes: restore-to-time,

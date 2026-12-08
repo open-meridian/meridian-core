@@ -12,19 +12,51 @@
 
 {{/*
   A pod's securityContext under Pod Security's `restricted` level (v31b
-  item 7, its first part): the RuntimeDefault seccomp profile, and
-  runAsNonRoot where the pod's image runs as a numeric user of its own
-  (nonRoot), beneath what podSecurityContext names, which wins. No uid,
-  gid or fsGroup: OpenShift assigns them from the namespace's range.
-  INTERIM(v31b): the runtime image runs as root until K2 gives it a numeric user, so its pods are not yet held to runAsNonRoot here
-  Takes (dict "base" .Values.podSecurityContext "nonRoot" bool).
+  item 7): the RuntimeDefault seccomp profile and runAsNonRoot; the
+  component's numeric user where its image has none of its own (runAsUser),
+  and the group its volume is made writable by (fsGroup, with
+  fsGroupChangePolicy: OnRootMismatch unless the pod's writer can change
+  between upgrades). Each is left out where its value is empty, as on
+  OpenShift, which assigns them from the namespace's range. What
+  podSecurityContext names wins, field by field, a false or 0 included:
+  set field by field rather than by sprig's `merge`, which takes a false as
+  unset. `root` keeps the pod's user root (the backup.path interim, in
+  backup.yaml).
+  Takes (dict "base" .Values.podSecurityContext "runAsUser" v "fsGroup" v
+  "fsGroupChangePolicy" "Always" "root" bool), every key but base optional.
 */}}
 {{- define "meridian-runtime.restrictedPod" -}}
-{{- $held := merge (deepCopy (.base | default dict)) (dict "seccompProfile" (dict "type" "RuntimeDefault")) -}}
-{{- if .nonRoot -}}
-{{- $held = merge $held (dict "runAsNonRoot" true) -}}
+{{- $held := dict "seccompProfile" (dict "type" "RuntimeDefault") -}}
+{{- if .root -}}
+{{- $_ := set $held "runAsUser" 0 -}}
+{{- else -}}
+{{- $_ := set $held "runAsNonRoot" true -}}
+{{- if ne (toString (.runAsUser | default "")) "" -}}
+{{- $_ := set $held "runAsUser" (int64 .runAsUser) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (toString (.fsGroup | default "")) "" -}}
+{{- $_ := set $held "fsGroup" (int64 .fsGroup) -}}
+{{- $_ := set $held "fsGroupChangePolicy" (.fsGroupChangePolicy | default "OnRootMismatch") -}}
+{{- end -}}
+{{- range $field, $value := (.base | default dict) -}}
+{{- $_ := set $held $field $value -}}
 {{- end -}}
 {{- toYaml $held -}}
+{{- end -}}
+
+{{/*
+  The group a component's pods write their volumes as: podSecurityContext's
+  fsGroup where it names one, else the component's own value. Empty where
+  neither does. Takes (dict "top" . "component" "conductor").
+*/}}
+{{- define "meridian-runtime.fsGroup" -}}
+{{- $pod := .top.Values.podSecurityContext | default dict -}}
+{{- if hasKey $pod "fsGroup" -}}
+{{- toString ($pod.fsGroup | default "") -}}
+{{- else -}}
+{{- toString ((index .top.Values .component).fsGroup | default "") -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "meridian-runtime.labels" -}}
@@ -66,6 +98,22 @@ the operator the same thing far less clearly.
        conductor generated into a volume is mounted on one node at a time. */ -}}
 {{- if and (eq (include "meridian-runtime.profile" .) "ha") (not .Values.key.existingSecret) -}}
 {{- fail "resilience.profile is ha and the deployment's key is generated into a volume, which one node mounts at a time, so the conductor's standby on another node could not start. Put the key in a Kubernetes Secret and name it in key.existingSecret (from Vault or cert-manager where you keep keys there), then set resilience.profile: ha." -}}
+{{- end -}}
+{{- /* One group on each volume (K2): a pod gives every volume it mounts
+       its one fsGroup, so two pods sharing a volume with different groups
+       would each change the other's files at every start. The key's volume
+       is the conductor's, the key Job's and the backup's; the backup's
+       volume is the database's too when the WAL archive is kept on it. */ -}}
+{{- $b := .Values.backup | default dict -}}
+{{- $backup := and $b.recipient (or $b.path $b.existingClaim) -}}
+{{- $conductor := include "meridian-runtime.fsGroup" (dict "top" . "component" "conductor") -}}
+{{- $backupGroup := include "meridian-runtime.fsGroup" (dict "top" . "component" "backup") -}}
+{{- $databaseGroup := include "meridian-runtime.fsGroup" (dict "top" . "component" "database") -}}
+{{- if and $backup (include "meridian-runtime.generatedKey" .) (ne $conductor $backupGroup) -}}
+{{- fail (printf "conductor.fsGroup is %q and backup.fsGroup is %q, and both pods mount the deployment's key volume, which takes one group. Set both to one number (or both empty where the cluster assigns the group)." $conductor $backupGroup) -}}
+{{- end -}}
+{{- if and $backup .Values.database.brought.enabled $b.walArchive.enabled (eq ($b.walArchive.store | default "volume") "volume") (ne $databaseGroup $backupGroup) -}}
+{{- fail (printf "database.fsGroup is %q and backup.fsGroup is %q, and the WAL archive is kept on the backup's volume, which both mount and which takes one group. Set both to one number (or both empty where the cluster assigns the group)." $databaseGroup $backupGroup) -}}
 {{- end -}}
 
 {{- end -}}
@@ -1698,6 +1746,17 @@ the volume beside the sealed backups where it is kept there, and a gcs
 service account's key. Mounts under a container's volumeMounts, volumes
 under the pod's. Each takes a dict: top, role.
 */}}
+{{/*
+  Whether the WAL archive is kept on backup.path, a directory on the node
+  (backup.yaml's PersistentVolume), which takes no group. Takes the chart.
+*/}}
+{{- define "meridian-runtime.archiveOnNodePath" -}}
+{{- $b := .Values.backup | default dict -}}
+{{- if and $b.path $b.walArchive.enabled (eq ($b.walArchive.store | default "volume") "volume") (include "meridian-runtime.walArchive" .) -}}
+yes
+{{- end -}}
+{{- end -}}
+
 {{- define "meridian-runtime.walArchiveMounts" -}}
 {{- $w := .top.Values.backup.walArchive -}}
 - name: archive-config

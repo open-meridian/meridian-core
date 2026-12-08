@@ -69,56 +69,18 @@ V2_CHECKS = ("runAsUser_fixed", "fsGroup_fixed", "supplementalGroups_fixed")
 EXCEPTIONS = {
     # INTERIM(v33): the registry's node proxy holds a host port on 127.0.0.1 (registry spec, decision 1), refused at baseline; its placement is re-ruled before v33's plan (items 9, 10)
     "registry-node": ("hostPorts", "runAsNonRoot", "seccompProfile_restricted"),
-    # INTERIM(v31b): the runtime image runs as root until K2 gives it a numeric user; K2 moves each of these pods to it
-    "bor": ("runAsNonRoot",),
-    # INTERIM(v31b): the store's reader members, its image and pod; until K2
-    "bor-reader": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "street": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "lake": ("runAsNonRoot",),
-    # INTERIM(v31b): the store's reader members, its image and pod; until K2
-    "lake-reader": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "instrument": ("runAsNonRoot",),
-    # INTERIM(v31b): the store's reader members, its image and pod; until K2
-    "instrument-reader": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "dashboard": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "launcher": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "dashboard-key-*": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "first-run-*": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "migrate-*": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "settings-key-*": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "preflight": ("runAsNonRoot",),
-    # INTERIM(v31b): the runtime image runs as root until K2
-    "database-replicas": ("runAsNonRoot",),
-    # INTERIM(v31b): holds a volume (the key's claim), run as root until K2's runtime user
-    "conductor": ("runAsNonRoot",),
-    # INTERIM(v31b): holds a volume (the key's claim), run as root until K2's runtime user
-    "key": ("runAsNonRoot",),
-    # INTERIM(v31b): NATS and the runtime's broker container run as root; ha holds JetStream's claim; K2's
-    "broker": ("runAsNonRoot",),
-    # INTERIM(v31b): NATS and the runtime's broker container run as root, holding JetStream's claim; K2's
-    "broker-jetstream": ("runAsNonRoot",),
-    # INTERIM(v31b): holds the database's claim (postgres, or Patroni under ha), run as root switching to postgres; K2's
-    "database": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
-    # INTERIM(v31b): holds the database's claim, run as root switching to postgres by su-exec; K2's
-    "database-offline": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
-    # INTERIM(v31b): holds the registry's claim, registry:2.8.3 run as root; K2's
-    "registry": ("runAsNonRoot",),
-    # INTERIM(v31b): holds the backup's claim, run as root with DAC_READ_SEARCH to read the database's files, and the WAL archive's init container in the database's image switching to postgres by su-exec; K2's
-    "backup": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
-    # INTERIM(v31b): a plugin's pods, its sidecar the runtime image run as root until K2
-    "plugin-*": ("runAsNonRoot",),
-    # INTERIM(v31b): a sidecars[] entry's pods, as the launcher's: the runtime image run as root until K2
-    "sidecar-*": ("runAsNonRoot",),
+}
+
+# Admitted only in a render, or a namespace, whose backups are kept on
+# backup.path: a directory on the node, which takes no group (the kubelet
+# gives a hostPath volume none), so what writes there runs as root. In any
+# other render each is red. The same ratchet as EXCEPTIONS, from the first
+# list.
+NODE_PATH_EXCEPTIONS = {
+    # INTERIM(v33): backup.path's survivor (K2, DL 2026-12-07): the backup and its archive init container run as root on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
+    "backup": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "runAsUser", "runAsUser_fixed"),
+    # INTERIM(v33): backup.path's survivor (K2, DL 2026-12-07): the database's archive container keeps the WAL archive on that directory as root, switching to the database's user; gone by v33 items 9 and 10
+    "database": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "runAsUser", "runAsUser_fixed"),
 }
 
 WORKLOADS = ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "Pod")
@@ -479,39 +441,73 @@ def listed(name: str, exceptions: dict) -> set[str]:
     return {check for pattern, checks in exceptions.items() if fnmatch.fnmatchcase(name, pattern) for check in checks}
 
 
-def judge(found: list[tuple[str, dict]], v2: bool, exceptions: dict, stale_for: tuple) -> list[str]:
+def judge(found: list[tuple], v2: bool, exceptions: dict, stale_for: tuple, scoped: dict | None = None) -> list[str]:
     """Unlisted violations, and listed checks nothing breaks (of the checks
-    in stale_for: each mode answers for the checks its renders show)."""
-    failures, used = [], set()
-    for name, spec in found:
-        allowed = listed(name, exceptions)
+    in stale_for: each mode answers for the checks its renders show). A pod
+    found as (name, spec, True) is in a render where `scoped` applies too
+    (NODE_PATH_EXCEPTIONS); one found as (name, spec) is held to
+    `exceptions` alone."""
+    scoped = scoped or {}
+    failures, used, used_scoped = [], set(), set()
+    for name, spec, *where in found:
+        on_path = bool(where and where[0])
+        allowed = listed(name, exceptions) | (listed(name, scoped) if on_path else set())
         for check, what in sorted(broken(spec, v2).items()):
             if check in allowed:
                 used.update((p, check) for p in exceptions if fnmatch.fnmatchcase(name, p))
+                if on_path:
+                    used_scoped.update((p, check) for p in scoped if fnmatch.fnmatchcase(name, p))
             else:
                 failures.append(f"{name}: {check}: {'; '.join(what)}")
-    for pattern, checks in exceptions.items():
-        for check in checks:
-            if check in stale_for and (pattern, check) not in used:
-                failures.append(f"EXCEPTIONS lists {pattern}: {check}, and nothing rendered breaks it: remove it "
-                                "(the list only shrinks)")
+    for listing, checked, said in ((exceptions, used, "EXCEPTIONS"), (scoped, used_scoped, "NODE_PATH_EXCEPTIONS")):
+        for pattern, checks in listing.items():
+            for check in checks:
+                if check in stale_for and (pattern, check) not in checked:
+                    failures.append(f"{said} lists {pattern}: {check}, and nothing rendered breaks it: remove it "
+                                    "(the list only shrinks)")
     return failures
 
 
-def exceptions_at(text: str) -> dict:
+RENDER_ENDS = re.compile(r"^# chart-check: a render ends$", re.M)
+
+
+def on_node_path(docs: list) -> bool:
+    """Whether a render keeps its backups on backup.path: it holds the
+    backup's PersistentVolume, a hostPath."""
+    return any(isinstance(d, dict) and d.get("kind") == "PersistentVolume"
+               and ((d.get("metadata") or {}).get("labels") or {}).get("meridian.dev/component") == "backup"
+               and "hostPath" in (d.get("spec") or {}) for d in docs)
+
+
+def rendered(text: str, fullname: str) -> list[tuple[str, dict, bool]]:
+    """Each pod of each render chart-check joined (split where it says a
+    render ends), with whether its render keeps backups on backup.path."""
+    found = []
+    for part in RENDER_ENDS.split(text):
+        docs = load(part)
+        path = on_node_path(docs)
+        found += [(name, spec, path) for name, spec in pods(docs, fullname)]
+    return found
+
+
+def exceptions_at(text: str, named: str = "EXCEPTIONS") -> dict | None:
     tree = ast.parse(text)
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "EXCEPTIONS" for t in node.targets):
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == named for t in node.targets):
             return ast.literal_eval(node.value)
-    return {}
+    return None
 
 
-def grown(base_text: str | None, now: dict) -> list[str]:
-    """What the base did not list: the list only shrinks."""
+def grown(base_text: str | None, now: dict, named: str = "EXCEPTIONS") -> list[str]:
+    """What the base did not list: the list only shrinks. A base with no
+    list of that name is where the list starts."""
     if base_text is None:
         return []
-    before = exceptions_at(base_text)
-    return [f"EXCEPTIONS lists {pattern}: {check}, which the base did not: the list only shrinks"
+    before = exceptions_at(base_text, named)
+    if before is None:
+        return [] if named != "EXCEPTIONS" else [f"{named} lists {p}: {c}, which the base did not: the list only "
+                                                 "shrinks" for p, cs in now.items() for c in cs]
+    return [f"{named} lists {pattern}: {check}, which the base did not: the list only shrinks"
             for pattern, checks in now.items() for check in checks
             if check not in before.get(pattern, ())]
 
@@ -549,7 +545,9 @@ def owner_name(pod: dict) -> str:
 
 def in_cluster(items: list[dict], warnings: str, fullname: str, exceptions: dict) -> tuple[list[str], list[str]]:
     """(failures, notes) for a namespace's pods and the server's warnings
-    for `enforce=restricted`."""
+    for `enforce=restricted`. `exceptions` is EXCEPTIONS, with
+    NODE_PATH_EXCEPTIONS joined where the namespace keeps backups on
+    backup.path."""
     failures, notes = [], []
     violators = {}
     for pod in items:
@@ -615,7 +613,15 @@ def cluster(namespace: str, fullname: str) -> int:
     else:
         print(f"chart_restricted cluster: the pods in {namespace} kept changing while asked", file=sys.stderr)
         return 1
-    failures, notes = in_cluster(items, asked.stderr, fullname, EXCEPTIONS)
+    # Backups kept on backup.path: the chart's PersistentVolume for them, a
+    # hostPath, named for the namespace and the claim (backup.yaml).
+    volume = kubectl("get", "pv", f"{namespace}-{fullname}-backup", "-o", "json")
+    path = volume.returncode == 0 and "hostPath" in (json.loads(volume.stdout).get("spec") or {})
+    exceptions = dict(EXCEPTIONS)
+    if path:
+        for pattern, checks in NODE_PATH_EXCEPTIONS.items():
+            exceptions[pattern] = tuple(exceptions.get(pattern, ())) + checks
+    failures, notes = in_cluster(items, asked.stderr, fullname, exceptions)
     for note in notes:
         print(f"chart_restricted: {note}")
     for failure in failures:
@@ -701,6 +707,27 @@ def self_test() -> int:
     expect("a new pod may not be listed", grown(base, {"z": ("runAsNonRoot",)}) != [])
     expect("a base with no list is the start", grown(None, {"z": ("runAsNonRoot",)}) == [])
     expect("this file's list reads back", exceptions_at(pathlib.Path(__file__).read_text()) == EXCEPTIONS)
+    expect("so does its node-path list", exceptions_at(pathlib.Path(__file__).read_text(), "NODE_PATH_EXCEPTIONS")
+           == NODE_PATH_EXCEPTIONS)
+    expect("a node-path list may start", grown(base, {"z": ("runAsUser",)}, "NODE_PATH_EXCEPTIONS") == [])
+    expect("a node-path list may not grow", grown(base + 'NODE_PATH_EXCEPTIONS = {"a": ("runAsUser",)}\n',
+                                                  {"a": ("runAsUser", "hostPorts")}, "NODE_PATH_EXCEPTIONS") != [])
+
+    # backup.path's survivor: admitted on a render keeping backups there,
+    # red on any other, and red unused.
+    scoped = {"a": ("runAsNonRoot",)}
+    expect("a node-path exception holds on a node-path render",
+           judge([("a", root, True)], False, {}, CHECKS, scoped) == [])
+    expect("a node-path exception is red on another render",
+           any(f.startswith("a: runAsNonRoot") for f in judge([("a", root, False), ("a", good, True)], False, {},
+                                                              CHECKS, scoped)))
+    expect("an unused node-path exception is red",
+           any("NODE_PATH_EXCEPTIONS lists a" in f for f in judge([("a", good, True)], False, {}, CHECKS, scoped)))
+    pv = '# Source: x\napiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: n\n  labels:\n' \
+         '    meridian.dev/component: backup\nspec:\n  hostPath:\n    path: /b\n'
+    pod = '# Source: y\napiVersion: v1\nkind: Pod\nmetadata:\n  name: f-a\nspec:\n  containers:\n    - name: c\n'
+    split = rendered(f"{pod}---\n{pv}---\n# chart-check: a render ends\n{pod}---\n# chart-check: a render ends\n", "f")
+    expect("each render is judged by its own backup.path", [w for _, _, w in split] == [True, False])
 
     # A cluster: the server's warnings read, counted and held to the list.
     def live(name, owner_kind, owner, spec):
@@ -761,14 +788,15 @@ def main(argv: list[str]) -> int:
             print(__doc__, file=sys.stderr)
             return 2
         return cluster(options["--namespace"], fullname)
-    found = pods(load(sys.stdin.read()), fullname)
+    found = rendered(sys.stdin.read(), fullname)
     if not found:
         print("chart_restricted FAILED: the render holds no pod, so this proves nothing", file=sys.stderr)
         return 1
     v2 = mode == "restricted-v2"
-    failures = judge(found, v2, EXCEPTIONS, V2_CHECKS if v2 else CHECKS)
+    failures = judge(found, v2, EXCEPTIONS, V2_CHECKS if v2 else CHECKS, NODE_PATH_EXCEPTIONS)
     if "--base" in options:
-        failures += grown(at_base(options["--base"]), EXCEPTIONS)
+        base = at_base(options["--base"])
+        failures += grown(base, EXCEPTIONS) + grown(base, NODE_PATH_EXCEPTIONS, "NODE_PATH_EXCEPTIONS")
     for failure in failures:
         print(f"chart_restricted FAILED ({mode}): {failure}", file=sys.stderr)
     return 1 if failures else 0

@@ -4926,8 +4926,8 @@ def archived_in_tolerant(s):
     # The base backup the backup Job's archive step takes through the
     # primary's pgBackRest server, taken here in the archive's own container
     # beside it, into the same archive: this run loads no backup image.
-    done = kubectl("exec", member, "-c", "archive", "--", "su-exec", "postgres",
-                   "pgbackrest", "--stanza=meridian", "backup", "--type=full", check=False)
+    done = kubectl("exec", member, "-c", "archive", "--",
+                   *as_postgres("pgbackrest", "--stanza=meridian", "backup", "--type=full"), check=False)
     s.check(done.returncode == 0, "restore: a full base backup taken into the archive, in tolerant"
             + ("" if done.returncode == 0 else f": {done.stdout.decode(errors='replace')[-300:]}"))
     if done.returncode != 0:
@@ -4959,8 +4959,8 @@ def restored_to_a_time(s):
         member = database_pod(component, d)
         wait_for(f"{name}'s stanza of the archive", lambda m=member: "the stanza holds this database" in kubectl(
             "logs", m, "-c", "archive", "--tail=-1", check=False).stdout.decode(errors="replace"), seconds=180)
-        done = kubectl("exec", member, "-c", "archive", "--", "su-exec", "postgres",
-                       "pgbackrest", f"--stanza={stanza}", "backup", "--type=full", check=False)
+        done = kubectl("exec", member, "-c", "archive", "--",
+                       *as_postgres("pgbackrest", f"--stanza={stanza}", "backup", "--type=full"), check=False)
         s.check(done.returncode == 0, f"restore: a full base backup of {name} taken into its stanza, {stanza}"
                 + ("" if done.returncode == 0 else f": {done.stdout.decode(errors='replace')[-300:]}"))
         if done.returncode != 0:
@@ -7549,10 +7549,19 @@ def upgrade_archive():
             "--set", "backup.walArchive.enabled=true"]
 
 
+def as_postgres(*command):
+    """A command run in a database image's container as the database's
+    user: switching to it by su-exec where the container runs as root (a
+    chart before K2, or the backup.path interim), as itself where it already
+    runs as that user."""
+    return ["sh", "-c", 'if [ "$(id -u)" = 0 ]; then exec su-exec postgres "$@"; else exec "$@"; fi', "sh",
+            *command]
+
+
 def pgbackrest(pod, *args):
     """pgBackRest in a member's archive container, as the database's user."""
-    return kubectl("exec", pod, "-c", "archive", "--", "su-exec", "postgres", "pgbackrest", "--stanza=meridian",
-                   *args, check=False)
+    return kubectl("exec", pod, "-c", "archive", "--", *as_postgres("pgbackrest", "--stanza=meridian", *args),
+                   check=False)
 
 
 def archive_said(pod, words):
