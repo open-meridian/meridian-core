@@ -3465,6 +3465,9 @@ fn no_settings(instance: &str) -> Value {
 pub const PARITY: &[(&str, &str)] = &[
     // The home's plugin entries, and the admin portal's Plugins tab.
     ("home plugins", "list_plugins"),
+    // The bar page's widget catalogue: the home's entries, searched and paged
+    // (spec/a-plugin-declares-widgets-and-windows-link, requirement 26).
+    ("/bar", "list_plugins"),
     // Each instance's status, reason, needs, trading and place on the home
     // page, judged once for the home, Settings › Plugins and the tool.
     ("plugin status", "list_plugins"),

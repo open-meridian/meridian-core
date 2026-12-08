@@ -130,12 +130,19 @@ async fn mcp_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> Respon
     resource_metadata(&app, &headers, Resource::Mcp)
 }
 
+/// A resource's address, as its metadata's `resource` says it: the bar
+/// page's and Connected clients' "Connect an agent" show the MCP surface's
+/// from here, so the two never differ.
+pub fn resource_address(app: &App, headers: &HeaderMap, resource: Resource) -> String {
+    format!("{}{}", issuer(app, headers), resource.path())
+}
+
 fn resource_metadata(app: &App, headers: &HeaderMap, resource: Resource) -> Response {
     let issuer = issuer(app, headers);
     json(
         StatusCode::OK,
         serde_json::json!({
-            "resource": format!("{issuer}{}", resource.path()),
+            "resource": resource_address(app, headers, resource),
             "authorization_servers": [issuer],
             "bearer_methods_supported": ["header"],
         }),

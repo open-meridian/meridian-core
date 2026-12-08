@@ -29,6 +29,7 @@ use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
 use crate::session::ABSOLUTE_NS;
 
+pub mod bar;
 pub mod delegations;
 pub mod oauth;
 pub mod reset;
@@ -64,6 +65,7 @@ pub fn routes(app: &App) -> Router<Arc<App>> {
         // Contract v28 (W10.1, W10.13): the professional test, a status
         // changed, the counts exported.
         .merge(crate::data_use::pages::routes().with_state(Arc::clone(&app.admin)))
+        .merge(bar::routes())
         .merge(delegations::routes())
         .merge(reset::routes())
         .merge(crate::catalogue::routes().with_state(Arc::clone(&app.admin)))
@@ -196,37 +198,6 @@ async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
     let access =
         meridian_access::person_access(&records, &session.subject, &session.directory_groups);
-    // W6.9: the instances the person holds any level on, `admin` included;
-    // through All plugins (admin), every one running -- launched from the
-    // catalogue, or reporting.
-    let every_launch = crate::catalogue::every_launch(&app).await;
-    let launches: Vec<&meridian_domain::v1::PluginLaunch> = every_launch
-        .iter()
-        .filter(|launch| launch.state == meridian_domain::v1::PluginLaunchState::Launched as i32)
-        .collect();
-    // An instance's latest launch, live or ended: for its name, and its
-    // status badge's Stopped.
-    let latest = |instance: &str| {
-        every_launch
-            .iter()
-            .filter(|launch| launch.instance_id == instance)
-            .max_by_key(|launch| launch.launched_at_ns)
-    };
-    let mut listed: std::collections::BTreeSet<String> = access
-        .plugins
-        .iter()
-        .filter(|(_, held)| held.holds_any())
-        .map(|(instance, _)| instance.clone())
-        .collect();
-    if access.all_plugins_admin {
-        listed.extend(launches.iter().map(|launch| launch.instance_id.clone()));
-        listed.extend(app.health.view().into_keys());
-    }
-    let name_of = |instance: &str| {
-        latest(instance)
-            .map(|launch| launch.name.clone())
-            .filter(|name| !name.is_empty())
-    };
     // The page's head: the heading, Manage plugins for an admin on a wide
     // screen (the header's gear does it on a phone), and the view switch.
     let manage = if access.deployment_admin {
@@ -306,38 +277,7 @@ async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             }
         }
     }
-    // The instances the person may open, set up and not stopped (the
-    // 2026-11-23 consensus): one Open each, at the highest data level held.
-    // Their status is judged as Settings › Plugins and list_plugins judge it.
-    let listed: Vec<String> = listed.into_iter().collect();
-    let statuses = crate::plugin_status::every(
-        &app,
-        &records,
-        &session.subject,
-        access.deployment_admin,
-        &listed,
-    )
-    .await;
-    let mut items: Vec<Item> = listed
-        .iter()
-        .filter(|instance| statuses.get(*instance).is_some_and(|s| s.on_home()))
-        .filter(|instance| app.plugins.is_some() && crate::plugins::is_instance(instance))
-        .filter_map(|instance| {
-            let level = open_level(&access.plugin(instance).union().levels())?;
-            let full = name_of(instance).unwrap_or_else(|| instance.clone());
-            Some(Item {
-                instance: instance.clone(),
-                href: crate::area::href(instance, level, None),
-                name: full.rsplit('/').next().unwrap_or(&full).to_string(),
-                publisher: full
-                    .rsplit_once('/')
-                    .map(|(publisher, _)| publisher.to_string())
-                    .unwrap_or_default(),
-                full,
-            })
-        })
-        .collect();
-    items.sort_by_key(|item| (item.name.to_lowercase(), item.instance.clone()));
+    let items = openable(&app, &records, &session.subject, &access).await;
     if items.is_empty() {
         let line = if access.deployment_admin {
             "A plugin appears here once it is set up. See where each one stands in \
@@ -375,15 +315,84 @@ async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
-/// One thing to open on the home page.
-struct Item {
-    instance: String,
+/// One thing to open on the home page and on the bar page.
+pub(crate) struct Item {
+    pub instance: String,
+    /// The level it opens at: the first of write, read and admin held.
+    pub level: meridian_access::AccessLevel,
     href: String,
     /// The plugin's short name ("alpaca"), its whole ("open-meridian/alpaca")
     /// and its publisher; an instance not from the catalogue is its id.
-    name: String,
-    full: String,
+    pub name: String,
+    pub full: String,
     publisher: String,
+}
+
+/// W6.9: what a person may open, as the home page lists it and the bar
+/// page does. The instances they hold any level on, `admin` included;
+/// through All plugins (admin), every one running -- launched from the
+/// catalogue, or reporting. Of those, the ones set up and not stopped (the
+/// 2026-11-23 consensus), their status judged as Settings › Plugins and
+/// list_plugins judge it; each at the first of write, read and admin held,
+/// sorted by name.
+pub(crate) async fn openable(
+    app: &App,
+    records: &meridian_domain::v1::AccessRecords,
+    subject: &str,
+    access: &meridian_access::Access,
+) -> Vec<Item> {
+    let every_launch = crate::catalogue::every_launch(app).await;
+    // An instance's latest launch, live or ended: for its name.
+    let name_of = |instance: &str| {
+        every_launch
+            .iter()
+            .filter(|launch| launch.instance_id == instance)
+            .max_by_key(|launch| launch.launched_at_ns)
+            .map(|launch| launch.name.clone())
+            .filter(|name| !name.is_empty())
+    };
+    let mut listed: std::collections::BTreeSet<String> = access
+        .plugins
+        .iter()
+        .filter(|(_, held)| held.holds_any())
+        .map(|(instance, _)| instance.clone())
+        .collect();
+    if access.all_plugins_admin {
+        listed.extend(
+            every_launch
+                .iter()
+                .filter(|launch| {
+                    launch.state == meridian_domain::v1::PluginLaunchState::Launched as i32
+                })
+                .map(|launch| launch.instance_id.clone()),
+        );
+        listed.extend(app.health.view().into_keys());
+    }
+    let listed: Vec<String> = listed.into_iter().collect();
+    let statuses =
+        crate::plugin_status::every(app, records, subject, access.deployment_admin, &listed).await;
+    let mut items: Vec<Item> = listed
+        .iter()
+        .filter(|instance| statuses.get(*instance).is_some_and(|s| s.on_home()))
+        .filter(|instance| app.plugins.is_some() && crate::plugins::is_instance(instance))
+        .filter_map(|instance| {
+            let level = open_level(&access.plugin(instance).union().levels())?;
+            let full = name_of(instance).unwrap_or_else(|| instance.clone());
+            Some(Item {
+                instance: instance.clone(),
+                level,
+                href: crate::area::href(instance, level, None),
+                name: full.rsplit('/').next().unwrap_or(&full).to_string(),
+                publisher: full
+                    .rsplit_once('/')
+                    .map(|(publisher, _)| publisher.to_string())
+                    .unwrap_or_default(),
+                full,
+            })
+        })
+        .collect();
+    items.sort_by_key(|item| (item.name.to_lowercase(), item.instance.clone()));
+    items
 }
 
 /// The level a tile opens: the highest data level held (write, else read),

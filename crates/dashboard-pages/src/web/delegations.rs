@@ -337,7 +337,11 @@ async fn own(
          computer you connected, and anything else you allowed. What each does is recorded as \
          yours, through it.</p><p class=\"hint\">To change what one covers, or renew it, \
          connect it again from that client: the page you allow it on offers the same choices, \
-         starting from what it covers now.</p></div></div>{notice}{parts}",
+         starting from what it covers now.</p></div></div>{notice}{agent}{parts}\
+         <script>{select_whole}</script>",
+        // Connect an agent, as the bar page shows it (requirement 23).
+        agent = super::bar::connect_an_agent(&app, &headers),
+        select_whole = super::bar::SELECT_WHOLE,
         // Its clients, what they prepared and their calls, a part each, so
         // each fits the screen (contract v20).
         parts = crate::admin::parts_shown(
