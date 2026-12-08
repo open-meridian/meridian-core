@@ -11,9 +11,12 @@
 //! accounts of its own and reads its numbers relative to the head.
 //!
 //! One test a process: `make test-store` runs these under cargo-nextest
-//! (tools/run-tests.sh), this binary's tests one at a time
-//! (.config/nextest.toml). Two things hold only that way (roadmap v31a item
-//! 11; both shown on 2026-11-27, neither ended here):
+//! (tools/run-tests.sh), this binary's tests at once. What two tests
+//! cannot share, they do not: a rebuild takes a lock every test process
+//! shares (`rebuilding`), and a takeover's test a database of its own
+//! (`isolated`), since a takeover ends its database's sessions holding the
+//! partitions' locks. A process a test, because two things hold only that
+//! way (roadmap v31a item 11; both shown on 2026-11-27, neither ended here):
 //!
 //! - In one libtest process the suite runs out of the database's
 //!   connections. `serve` gives each handler the bus it is served on, so a
@@ -52,11 +55,43 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// again for its 12 entries -- the test then found none (`RowCount`, or 0
 /// kept). In a deployment one bor rebuilds, at one interval. The snapshot
 /// test holds this for its whole run, and every other rebuild takes it.
-static REBUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+///
+/// A lock on a file, not a mutex: nextest runs each test in a process of
+/// its own, and this binary's tests at once, so a mutex in one process holds
+/// back no other. The file is named for the test database, which is the
+/// book a rebuild clears; the lock goes with its holder's process, a failed
+/// one's too.
+struct Rebuilding {
+    _held: std::fs::File,
+}
+
+fn rebuilding() -> Rebuilding {
+    let url = url();
+    let database: String = url
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = std::env::temp_dir().join(format!("meridian-bor-rebuilds-{database}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
+    file.lock()
+        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
+    Rebuilding { _held: file }
+}
 
 /// A rebuild made while no snapshot test is running.
 async fn rebuild(store: &Arc<PostgresStore>) -> usize {
-    let _alone = REBUILDS.lock().await;
+    let _alone = blocking(rebuilding);
     blocking(|| store.rebuild()).unwrap()
 }
 
@@ -1198,7 +1233,7 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
     // No other test's rebuild while this one counts its snapshots.
-    let _alone = REBUILDS.lock().await;
+    let _alone = blocking(rebuilding);
     let store = blocking(|| {
         let store = PostgresStore::connect(&url(), 8)
             .expect("could not reach the test database")
@@ -1314,7 +1349,7 @@ async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
 /// one too, replacing an older format's as at the same entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_or_upgraded_account_is_snapshotted_at_start_and_by_a_read() {
-    let _alone = REBUILDS.lock().await;
+    let _alone = blocking(rebuilding);
     let store = blocking(|| {
         let store = PostgresStore::connect(&url(), 8)
             .expect("could not reach the test database")
@@ -1421,10 +1456,13 @@ fn small() -> Arc<PostgresStore> {
     Arc::new(store)
 }
 
-/// A store over a schema of its own, so a takeover raises no other test's
-/// epoch. The schema is dropped with the last clone of its URL (PO 65).
+/// A store over a database of its own, so a takeover raises no other test's
+/// epoch and ends no other test's session: a takeover ends the sessions of
+/// its database holding its partitions' advisory locks, which are the
+/// database's, not a schema's, and the suite's tests run at once. The
+/// database is dropped with the last clone of its URL (PO 65).
 fn isolated() -> (Scratch, Arc<PostgresStore>) {
-    let url = Scratch::schema(&url(), &unique("bor_fence").replace('-', "_"));
+    let url = Scratch::database(&url(), &unique("bor_fence").replace('-', "_"));
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
     store
         .migrate(&meridian_clock::SystemClock)
@@ -1684,7 +1722,7 @@ fn a_store_of_one_connection_adopts_its_epoch_and_rebuilds() {
     migrated.migrate(&meridian_clock::SystemClock).unwrap();
     drop(migrated);
     let alone = PostgresStore::connect(&url(), 1).unwrap();
-    let _held = REBUILDS.blocking_lock();
+    let _held = rebuilding();
     alone.rebuild().unwrap();
     assert!(alone.epoch() >= 1);
 }

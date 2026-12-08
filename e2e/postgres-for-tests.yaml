@@ -5,11 +5,16 @@
 # harness's compose by core's harness suites (the shipped harness is
 # unchanged: a plugin's own e2e keeps Postgres as it comes).
 #
+# Its connections are the book's tests' at once, each with pools of its own
+# and many on a database of their own, which met the default 100 ("too many
+# clients already").
+#
 # Never for a test of durability, a backup, a restore or a failover: those
 # keep real storage, synced, by not naming this file. e2e-dashboard-accounts
 # restarts its database and holds the sign-in that outlives it, so it is one.
 services:
   postgres:
-    command: [postgres, -c, fsync=off, -c, synchronous_commit=off, -c, full_page_writes=off]
+    command: [postgres, -c, fsync=off, -c, synchronous_commit=off, -c, full_page_writes=off,
+              -c, max_connections=500]
     tmpfs:
       - /var/lib/postgresql/data
