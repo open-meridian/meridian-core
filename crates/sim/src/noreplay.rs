@@ -19,10 +19,11 @@
 //!
 //! The world: one instance `x` whose sidecar pod `p1` freezes at a drawn
 //! time and whose second pod `p2` starts at another and takes the shard (a
-//! rollout, the old pod frozen or still writing). On a third of the
-//! seeds one pod restarts in place and takes again; on a quarter `p1` is a
-//! sidecar of the last version, which takes nothing and stamps no
-//! incarnation. Two lake writers, `w0` and `w1`, one per writer group, in
+//! rollout, the old pod frozen or still writing). Two thirds of the seeds
+//! draw a restart in place of one pod, which takes again (`p1`'s only if it
+//! is still running: 584 of the first 1,000 seeds restart); on a quarter
+//! `p1` is a sidecar of the last version, which takes nothing and stamps
+//! no incarnation. Two lake writers, `w0` and `w1`, one per writer group, in
 //! one database; group 0's seat is taken again from time to time; the
 //! instance's range moves from group 0 to group 1 at a drawn time, so the
 //! pods' maps go stale. The broker delays some writes past later ones and
@@ -355,7 +356,10 @@ impl World {
 
     /// The write's transaction, its first half: the shard row read and,
     /// as M2 3.3 has it, held `FOR SHARE` to the transaction's end. A read
-    /// waits behind a raise that is waiting for the row.
+    /// waits behind a raise that is waiting for the row: assumed, not
+    /// verified, that Postgres queues a new `FOR SHARE` behind a waiting
+    /// `UPDATE` (if not, writes could starve the take until M2 4.4 point 5
+    /// fails it closed: liveness only, R7 holds either way).
     fn read(&mut self, by: &'static str, write: Write, msg: Msg) {
         let (chain, held) = match (self.design, write.shard) {
             (Design::NoToken | Design::TokenlessAdmitted, None) => (Token::default(), false),
@@ -680,7 +684,7 @@ enum Step {
 }
 
 /// The seed's faults: `p1` frozen; `p2` started; the range moved; group
-/// 0's seat taken again; on a third of the seeds a pod restarted in place.
+/// 0's seat taken again; on two thirds of the seeds a pod restart drawn.
 async fn schedule(world: Shared, faults: Faults) -> turmoil::Result {
     let (plan, freeze) = {
         let mut w = world.borrow_mut();

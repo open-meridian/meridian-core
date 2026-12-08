@@ -1,9 +1,10 @@
 //! The ownership token (M2; contract 31 row 3: generation and epoch): a
 //! stale holder's write is refused once a newer generation or epoch exists.
 //!
-//! Read from meridian-design `contract-31`, `spec/ownership-is-one-record.md`:
-//! 2.3 (an item's token is the record's answer, computed in one statement;
-//! a member never combines parts it cached at different times), 3.1, 3.3
+//! Read from meridian-design main at f8ac642a (design#97),
+//! `spec/ownership-is-one-record.md` (M2): 2.3 (an item's token is the
+//! record's answer, computed in one statement; a member never combines
+//! parts it cached at different times), 3.1, 3.3
 //! (the store's compare; "higher raises" is sound only because a member
 //! presents no token above the record's), 4.7 steps 2-4 (a restore raises
 //! the generation above every one ever issued, by the floor kept outside
