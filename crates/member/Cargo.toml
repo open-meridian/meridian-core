@@ -60,8 +60,8 @@ meridian-analytics = { path = "../analytics" }
 libc.workspace = true
 # The lease's election over a simulated network, in virtual time, with
 # links cut and held on a seeded schedule (ruling 1105).
-turmoil = "0.6"
-# turmoil's network seeded per run, so a seed is the same run every time.
-rand = { version = "0.8", features = ["small_rng"] }
+# 0.7 seeds the network and the hosts' order from one seed (`rng_seed`);
+# tokio's own random number generator only under `--cfg tokio_unstable`.
+turmoil = "0.7.2"
 # The member's loops on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
