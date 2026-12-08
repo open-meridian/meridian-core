@@ -501,12 +501,16 @@ spec:
           # As the pod's user, the database's own: it
           # steps down from nothing. With the WAL archive on backup.path the
           # pod names no user, the archive beside it running as root (below),
-          # so this container names its own.
+          # so this container names its own. As root, asked for by a user of
+          # 0, it steps down to postgres as the published chart did, keeping
+          # what that takes.
+          {{- $user := include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser) }}
+          {{- if ne $user "0" }}
           securityContext:
             {{- if include "meridian-runtime.archiveOnNodePath" . }}
             {{- $pod := .Values.podSecurityContext | default dict }}
-            {{- if and (not (hasKey $pod "runAsUser")) (ne (toString (.Values.database.runAsUser | default "")) "") }}
-            runAsUser: {{ .Values.database.runAsUser | int64 }}
+            {{- if and (not (hasKey $pod "runAsUser")) (ne $user "") }}
+            runAsUser: {{ $user }}
             {{- end }}
             {{- if not (hasKey $pod "runAsNonRoot") }}
             runAsNonRoot: true
@@ -515,6 +519,10 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
+          {{- else if include "meridian-runtime.archiveOnNodePath" . }}
+          securityContext:
+            runAsUser: 0
+          {{- end }}
           {{- if $patroni }}
           command: ["/bin/sh", "/etc/patroni/database.sh"]
           env:
@@ -750,6 +758,9 @@ spec:
           command: ["/bin/sh", "/etc/archive/archive.sh"]
           {{- if include "meridian-runtime.archiveOnNodePath" . }}
           # INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10)
+          {{- else if eq (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser)) "0" }}
+          # As root, asked for by the database's user of 0: it steps down to
+          # postgres as the published chart did.
           {{- else }}
           securityContext:
             allowPrivilegeEscalation: false

@@ -2901,23 +2901,36 @@ chart-check:
 	@# K2: each database start the chart renders -- Patroni's, the lone server's
 	@# under internal TLS (in postgres:16-alpine, and in the Patroni image where it
 	@# archives), the WAL archive's beside either and the backup's archive step --
-	@# run in its image as its pod's user (database.runAsUser, 70), and as root (a
-	@# component's runAsUser 0 keeps the published chart's way), with its
-	@# volumes laid out as the kubelet lays them out (tools/chart_starts.py): what a
-	@# start makes is on a volume its pod mounts, never in the image's /run, which
-	@# is root's. Red with the TLS copy's volume moved away.
+	@# run in its image as its pod's user (database.runAsUser, 70) with its
+	@# container's capabilities, its volumes laid out as the kubelet lays them out
+	@# (tools/chart_starts.py): what a start makes is on a volume its pod mounts,
+	@# never in the image's /run, which is root's. Red with the TLS copy's volume
+	@# moved away. And root kept where asked (K2, F5): with a component's
+	@# runAsUser 0, or podSecurityContext's, each of its pods runs as root as the
+	@# published chart ran it, and its starts step down as root.
 	@$(PY) tools/chart_starts.py --self-test >/dev/null || { $(PY) tools/chart_starts.py --self-test; exit 1; }
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set tls.internal.enabled=true"; \
 	archive="--set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true"; \
 	ha="$$archive --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false"; \
-	all="$$(for extra in "" "$$archive" "$$ha"; do $(HELM_TEMPLATE) check deploy/chart $$base $$extra || exit 1; \
-		printf -- '---\n# chart-check: a render ends\n'; done)" \
+	renders() { for extra in "$$@"; do $(HELM_TEMPLATE) check deploy/chart $$base $$extra || return 1; \
+		printf -- '---\n# chart-check: a render ends\n'; done; }; \
+	all="$$(renders "" "$$archive" "$$ha" "--set database.runAsUser=0" "$$archive --set database.runAsUser=0" \
+		"$$ha --set database.runAsUser=0" "$$ha --set podSecurityContext.runAsUser=0")" \
 		|| { echo "chart-check FAILED: the database starts' renders did not render" >&2; exit 1; }; \
 	echo "$$all" | $(PY) tools/chart_starts.py --expect database.sh --expect archive.sh --expect archive-backup.sh \
 		--expect entrypoint >/dev/null \
 		|| { echo "chart-check FAILED: a database start stopped before its mark as its pod's user (above)" >&2; exit 1; }; \
 	echo "$$all" | sed 's|mountPath: /run/meridian-tls$$|mountPath: /run/elsewhere|' | $(PY) tools/chart_starts.py >/dev/null 2>&1 \
-		&& { echo "chart-check FAILED: the starts ran to their marks with the TLS copy's volume moved away, so the check proves nothing" >&2; exit 1; }; true
+		&& { echo "chart-check FAILED: the starts ran to their marks with the TLS copy's volume moved away, so the check proves nothing" >&2; exit 1; }; \
+	for kept in "database.runAsUser=database database-offline" "backup.runAsUser=backup" "conductor.runAsUser=conductor key" \
+		"broker.runAsUser=broker" "registry.runAsUser=registry" \
+		"podSecurityContext.runAsUser=database database-offline backup conductor key broker registry"; do \
+		pods=""; for pod in $${kept#*=}; do pods="$$pods --root-kept $$pod"; done; \
+		renders "$$archive --set $${kept%%=*}=0" | $(PY) tools/chart_starts.py $$pods >/dev/null \
+			|| { echo "chart-check FAILED: with $${kept%%=*} 0 a pod did not run as root as the published chart ran it (above)" >&2; exit 1; }; \
+	done; \
+	renders "$$ha --set podSecurityContext.runAsUser=0" | $(PY) tools/chart_starts.py --root-kept broker-jetstream >/dev/null \
+		|| { echo "chart-check FAILED: with podSecurityContext.runAsUser 0 the ha broker did not run as root as the published chart ran it (above)" >&2; exit 1; }
 	@# Telemetry, off until the admin sets it (the observability spec; the PO's
 	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
 	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what

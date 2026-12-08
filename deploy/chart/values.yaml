@@ -61,11 +61,12 @@ database:
   # The user the database's pods run as, under Patroni or alone: 70, the
   # postgres user of its images, which owns the database's files.
   # Emptying it needs the cluster to assign the user, as OpenShift does, or
-  # podSecurityContext.runAsUser, which wins.
+  # podSecurityContext.runAsUser, which wins. 0 runs them as root, stepping
+  # down to postgres, for storage that takes no group.
   runAsUser: 70
-  # The group the database's volume is made writable by. The conductor, the
-  # key Job and the backup mount the same volumes, so they share it: the
-  # chart refuses two groups on one volume.
+  # The group the database's volume is made writable by. The backup mounts
+  # the WAL archive's volume with the database, so they share it: the chart
+  # refuses two groups on one volume.
   # Empty where the cluster assigns its own, as OpenShift does;
   # podSecurityContext.fsGroup, when set, wins.
   fsGroup: 10001
@@ -211,16 +212,12 @@ key:
 # range, so a chart that pins one does not install there at all. The runtime
 # and analytics images run as a non-root user of their own (uid 10001, group
 # 0). Every pod is held to runAsNonRoot and the RuntimeDefault seccomp profile
-# beneath what is set here; the database, broker and registry run as their
-# runAsUser, and pods holding a volume take their component's fsGroup. What is
-# set here wins, field by field, runAsNonRoot: false included. A cluster with
-# its own policy applies it here without this chart arguing.
-#
-# Set it if your cluster expects you to:
-#   podSecurityContext:
-#     runAsNonRoot: true
-#     runAsUser: 10001
-#     fsGroup: 10001
+# beneath what is set here, unless its user is 0; the database, backup,
+# broker and registry run as their runAsUser, and pods holding a volume take
+# their component's fsGroup. What is set here wins, field by field,
+# runAsNonRoot: false included. A cluster with its own policy applies it here
+# without this chart arguing. A runAsUser set here is every pod's, the
+# database's included, and that user must own each pod's data.
 podSecurityContext: {}
 
 # The upgrade preflight (H1): before an upgrade changes anything, the release
@@ -365,9 +362,13 @@ conductor:
   database:
     existingSecret: ""
     key: ""
+  # The user the conductor and the key Job run as. Empty, the image's own
+  # (uid 10001); 0 runs them as root, for a key volume that takes no group.
+  # podSecurityContext.runAsUser, when set, wins.
+  runAsUser: ""
   # The group the deployment's key volume is made writable by, for the
-  # conductor and the key Job, shared with the backup and the database: the
-  # chart refuses two groups on one volume.
+  # conductor and the key Job, shared with the backup: the chart refuses two
+  # groups on one volume.
   # Empty where the cluster assigns its own, as OpenShift does;
   # podSecurityContext.fsGroup, when set, wins.
   fsGroup: 10001

@@ -197,13 +197,20 @@ spec:
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               command: ["/bin/sh", "/etc/archive/archive-backup.sh"]
               {{- if not $b.path }}
+              {{- $user := include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser) }}
               securityContext:
-                {{- with .Values.database.runAsUser }}
-                runAsUser: {{ . | int64 }}
+                {{- if eq $user "0" }}
+                {{- /* As root, asked for by the database's user of 0: it steps down to postgres as the published chart did. */}}
+                runAsUser: 0
+                runAsNonRoot: false
+                {{- else }}
+                {{- if and (ne $user "") (not (hasKey (.Values.podSecurityContext | default dict) "runAsUser")) }}
+                runAsUser: {{ $user }}
                 {{- end }}
                 allowPrivilegeEscalation: false
                 capabilities:
                   drop: [ALL]
+                {{- end }}
               {{- end }}
               env:
                 - name: MERIDIAN_ARCHIVE_URL_KEY
@@ -257,9 +264,9 @@ spec:
                 readOnlyRootFilesystem: true
                 capabilities:
                   drop: [ALL]
-                  {{- if $b.path }}
+                  {{- if or $b.path (eq (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.backup.runAsUser)) "0") }}
                   # As root, to read the key the conductor wrote as its own
-                  # user (the interim above).
+                  # user (the interim above, or a backup.runAsUser of 0).
                   add: [DAC_READ_SEARCH]
                   {{- end }}
               env:

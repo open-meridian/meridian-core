@@ -7,9 +7,10 @@ chart's (a script from a ConfigMap the pod mounts, or a command that ends by
 exec'ing the image's entrypoint), what the start does before its work begins
 -- the script between its chart-check marks, or the command before the exec
 -- is run in the container's image, as the container's runAsUser (else the
-pod's, else the image's own) and as root (a component's runAsUser 0 keeps the
-published chart's way), in the pod's fsGroup, with each volume the
-container mounts laid out as the kubelet lays it out:
+pod's, else the image's own), in the pod's fsGroup, with the container's
+capabilities (drop, add) and escalation (no-new-privileges where
+allowPrivilegeEscalation is false), and each volume the container mounts laid
+out as the kubelet lays it out:
 
   emptyDir                 root's, mode 2777 in the pod's group (0777 without one)
   persistentVolumeClaim    root's, mode 2775 in the pod's group (a volume the
@@ -20,9 +21,15 @@ container mounts laid out as the kubelet lays it out:
 and nothing else made for it: a directory the start makes outside what its
 pod mounts is made in the image as its user finds it (/run is root's 0755 in
 both database images). A start that stops before its mark is red, with what
-it said.
+it said. Fed a render where a component's runAsUser is 0, it runs that
+component's starts as root, as the published chart ran them.
 
-Usage:  helm template ... | python3 tools/chart_starts.py [--fullname NAME] [--expect WHAT]...
+With --root-kept, each pod named (by its name after the fullname, a glob)
+must be in the renders and run as root as the published chart ran it: its
+pod's runAsUser 0, and runAsNonRoot true on neither the pod nor a container
+that names no user of its own.
+
+Usage:  helm template ... | python3 tools/chart_starts.py [--fullname NAME] [--expect WHAT]... [--root-kept POD]...
         python3 tools/chart_starts.py --self-test
         --expect  each start that must be among those run: a script's name
                   (database.sh) or `entrypoint`; red if any was not
@@ -32,6 +39,7 @@ Standard library only; runs docker.
 
 from __future__ import annotations
 
+import fnmatch
 import io
 import pathlib
 import subprocess
@@ -116,7 +124,17 @@ def laid_out(container: dict, volumes: dict, group: int | None, maps: dict, secr
     return out
 
 
-def run(image: str, user, group, env: dict, text: str, path: str | None, files: list) -> tuple[bool, str]:
+def hardening(sc: dict) -> list[str]:
+    """docker's flags for a container's capabilities and escalation."""
+    caps = sc.get("capabilities") or {}
+    flags = [f"--cap-drop={c}" for c in caps.get("drop") or []] + [f"--cap-add={c}" for c in caps.get("add") or []]
+    if sc.get("allowPrivilegeEscalation") is False:
+        flags.append("--security-opt=no-new-privileges")
+    return flags
+
+
+def run(image: str, user, group, env: dict, text: str, path: str | None, files: list,
+        flags: list | None = None) -> tuple[bool, str]:
     """The start's text run in the image as the user, the files laid out
     first: whether it reached its mark, and what it said. A script's start
     is written over the script, and run by its path as the pod runs it, so
@@ -130,7 +148,7 @@ def run(image: str, user, group, env: dict, text: str, path: str | None, files: 
     with tarfile.open(fileobj=made, mode="w") as tar:
         for info, data in files:
             tar.addfile(info, io.BytesIO(data) if data is not None else None)
-    create = ["docker", "create", "--entrypoint", "/bin/sh"]
+    create = ["docker", "create", "--entrypoint", "/bin/sh", *(flags or [])]
     if user is not None:
         create += ["--user", str(user)]
     if group is not None:
@@ -176,14 +194,36 @@ def starts(text: str, fullname: str) -> list[tuple]:
                 group = pod.get("fsGroup")
                 env = {e["name"]: e["value"] for e in container.get("env") or [] if "value" in e}
                 files = laid_out(container, volumes, group, maps, secrets)
-                key = (container.get("image"), user, group, start[1], repr(sorted(env.items())),
+                key = (container.get("image"), user, group, start[1], repr(sorted(env.items())), repr(hardening(sc)),
                        repr([(i.name, i.mode, i.gid) for i, _ in files]))
                 if key in seen:
                     continue
                 seen.add(key)
                 found.append((f"{name}/{container.get('name')}", start[0], container.get("image"), user, group, env,
-                              start[1], start[2], files))
+                              start[1], start[2], files, hardening(sc)))
     return found
+
+
+def root_kept(text: str, fullname: str, named: list[str]) -> list[str]:
+    """Each pod named that does not run as root as the published chart ran
+    it (the module's --root-kept)."""
+    out = []
+    for pattern in named:
+        matched = [(n, s) for part in RENDER_ENDS.split(text) for n, s in pods(load(part), fullname)
+                   if fnmatch.fnmatchcase(n, pattern)]
+        if not matched:
+            out.append(f"no pod {pattern} was rendered, so this proves nothing for it")
+        for name, spec in matched:
+            pod = spec.get("securityContext") or {}
+            if pod.get("runAsUser") != 0:
+                out.append(f"{name}: the pod's runAsUser is {pod.get('runAsUser')}, not 0")
+            if pod.get("runAsNonRoot") is True:
+                out.append(f"{name}: the pod is held to runAsNonRoot")
+            for c in containers(spec):
+                sc = c.get("securityContext") or {}
+                if "runAsUser" not in sc and sc.get("runAsNonRoot") is True:
+                    out.append(f"{name}: container {c.get('name')} is held to runAsNonRoot")
+    return out
 
 
 def self_test() -> int:
@@ -232,8 +272,16 @@ def self_test() -> int:
            "      env:\n        - name: A\n          value: b\n      volumeMounts:\n        - name: m\n"
            "          mountPath: /etc/m\n  volumes:\n    - name: m\n      configMap:\n        name: m\n")
     found = starts(f"{pod}---\n# chart-check: a render ends\n{pod}", "f")
+    expect("a container's hardening is docker's", hardening({"allowPrivilegeEscalation": False, "capabilities": {
+        "drop": ["ALL"], "add": ["CHOWN"]}}) == ["--cap-drop=ALL", "--cap-add=CHOWN", "--security-opt=no-new-privileges"])
+    expect("a non-root pod is not root kept", any("db" in f for f in root_kept(pod, "f", ["db"])))
+    rooted = pod.replace("runAsUser: 70", "runAsUser: 0")
+    expect("a root pod is", root_kept(rooted, "f", ["db"]) == [])
+    expect("not with runAsNonRoot on a container naming no user", root_kept(rooted.replace(
+        "      image: i\n", "      image: i\n      securityContext:\n        runAsNonRoot: true\n"), "f", ["db"]) != [])
+    expect("a pod named and not rendered is red", root_kept(rooted, "f", ["nothing"]) != [])
     expect("a start read from a render, once though two renders hold it",
-           [(w, s, i, u, g, e, t, p) for w, s, i, u, g, e, t, p, _ in found]
+           [(w, s, i, u, g, e, t, p) for w, s, i, u, g, e, t, p, _, _ in found]
            == [("db/c", "go.sh", "i", 70, 10001, {"A": "b"}, "mkdir -p /run/x", "/etc/m/go.sh")])
 
     for name in wrong:
@@ -246,26 +294,28 @@ def self_test() -> int:
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
-    if len(argv) % 2 or any(flag not in ("--fullname", "--expect") for flag in argv[::2]):
+    if len(argv) % 2 or any(flag not in ("--fullname", "--expect", "--root-kept") for flag in argv[::2]):
         print(__doc__, file=sys.stderr)
         return 2
     fullname = dict(zip(argv[::2], argv[1::2])).get("--fullname", FULLNAME)
     expected = {value for flag, value in zip(argv[::2], argv[1::2]) if flag == "--expect"}
-    found = starts(sys.stdin.read(), fullname)
+    kept = [value for flag, value in zip(argv[::2], argv[1::2]) if flag == "--root-kept"]
+    text_in = sys.stdin.read()
+    # Asked for pods kept root, it judges those alone: the starts are run
+    # where it is fed renders without --root-kept.
+    found = [] if kept else starts(text_in, fullname)
     failures = [f"no start {what} was rendered, so this proves nothing for it"
                 for what in sorted(expected - {what for _, what, *_ in found})]
-    for where, what, image, user, group, env, text, path, files in found:
-        # As its user, and as root: a component's runAsUser 0 keeps the
-        # published chart's way, and each start takes both.
-        for who in dict.fromkeys([user, 0]):
-            ok, said = run(image, who, group, env, text, path, files)
-            as_who = f"uid {who}" if who is not None else "its image's user"
-            if ok:
-                print(f"chart_starts: {where} ({what}) in {image} as {as_who}: ran to its mark")
-            else:
-                last = said.splitlines()[-3:] if said else ["(said nothing)"]
-                failures.append(f"{where} ({what}) in {image} as {as_who}, group {group}, stopped before its mark: "
-                                + " | ".join(last))
+    for where, what, image, user, group, env, text, path, files, flags in found:
+        ok, said = run(image, user, group, env, text, path, files, flags)
+        as_who = f"uid {user}" if user is not None else "its image's user"
+        if ok:
+            print(f"chart_starts: {where} ({what}) in {image} as {as_who}: ran to its mark")
+        else:
+            last = said.splitlines()[-3:] if said else ["(said nothing)"]
+            failures.append(f"{where} ({what}) in {image} as {as_who}, group {group}, stopped before its mark: "
+                            + " | ".join(last))
+    failures += [f"root kept: {f}" for f in root_kept(text_in, fullname, kept)]
     for failure in failures:
         print(f"chart_starts FAILED: {failure}", file=sys.stderr)
     return 1 if failures else 0

@@ -20,7 +20,8 @@
   OpenShift, which assigns them from the namespace's range. What
   podSecurityContext names wins, field by field, a false or 0 included:
   set field by field rather than by sprig's `merge`, which takes a false as
-  unset. `root` sets the pod no user and no runAsNonRoot, so its containers
+  unset. A user of 0 is root, asked for: the pod is not held to
+  runAsNonRoot (meridian-runtime.userOf). `root` sets the pod no user and no runAsNonRoot, so its containers
   run as their images' own (root) unless a container names its user (the
   backup.path interim, in backup.yaml and database.yaml).
   Takes (dict "base" .Values.podSecurityContext "runAsUser" v "fsGroup" v
@@ -29,9 +30,11 @@
 {{- define "meridian-runtime.restrictedPod" -}}
 {{- $held := dict "seccompProfile" (dict "type" "RuntimeDefault") -}}
 {{- if not .root -}}
-{{- $_ := set $held "runAsNonRoot" true -}}
-{{- if ne (toString (.runAsUser | default "")) "" -}}
+{{- if and (not (kindIs "invalid" .runAsUser)) (ne (toString .runAsUser) "") -}}
 {{- $_ := set $held "runAsUser" (int64 .runAsUser) -}}
+{{- end -}}
+{{- if ne (include "meridian-runtime.userOf" .) "0" -}}
+{{- $_ := set $held "runAsNonRoot" true -}}
 {{- end -}}
 {{- end -}}
 {{- if ne (toString (.fsGroup | default "")) "" -}}
@@ -42,6 +45,21 @@
 {{- $_ := set $held $field $value -}}
 {{- end -}}
 {{- toYaml $held -}}
+{{- end -}}
+
+{{/*
+  The user a component's pods run as, as a string: podSecurityContext's
+  runAsUser where it names one, else the component's own; empty where
+  neither does, the image's or the cluster's then. "0" is root, which a
+  component's or the deployment's value may ask for: its pods are then not
+  held to runAsNonRoot, and its containers that change owners keep the
+  capabilities that takes. Takes (dict "base" .Values.podSecurityContext
+  "runAsUser" v).
+*/}}
+{{- define "meridian-runtime.userOf" -}}
+{{- $user := .runAsUser -}}
+{{- if hasKey (.base | default dict) "runAsUser" }}{{ $user = .base.runAsUser }}{{ end -}}
+{{- if kindIs "string" $user }}{{ $user }}{{ else if not (kindIs "invalid" $user) }}{{ int64 $user }}{{ end -}}
 {{- end -}}
 
 {{/*

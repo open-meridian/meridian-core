@@ -42,10 +42,13 @@ spec:
             - name: offline
               image: {{ .Values.database.brought.patroniImage | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
+              {{- /* As root, asked for by the database's user of 0, it steps down to postgres as the published chart did. */}}
+              {{- if ne (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser)) "0" }}
               securityContext:
                 allowPrivilegeEscalation: false
                 capabilities:
                   drop: [ALL]
+              {{- end }}
               command: ["/bin/sh", "/etc/database-offline/database-offline.sh"]
               env:
                 # Named by the CLI on the Job it makes: restore-to-time,
