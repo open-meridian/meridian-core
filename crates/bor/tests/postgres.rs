@@ -3575,6 +3575,7 @@ async fn m11_a_write_held_by_a_switch_is_answered_before_its_callers_deadline() 
     let partition = blocking(|| Store::partition_of(store.as_ref(), &account))
         .unwrap_or_else(|| "P0".to_string());
     // The partition's lock held, as a switch holds it, for three seconds.
+    let (taken, seen) = tokio::sync::oneshot::channel();
     let holding = {
         let key = meridian_bor::postgres::partition_lock_key(&partition);
         std::thread::spawn(move || {
@@ -3582,11 +3583,14 @@ async fn m11_a_write_held_by_a_switch_is_answered_before_its_callers_deadline() 
             let mut tx = held.transaction().unwrap();
             tx.execute("SELECT pg_advisory_xact_lock($1)", &[&key])
                 .unwrap();
+            let _ = taken.send(());
             std::thread::sleep(std::time::Duration::from_secs(3));
             tx.commit().unwrap();
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Until the lock is seen held: a fixed 300 ms raced the thread's
+    // connecting, and a thread late to take it let the write be answered.
+    seen.await.expect("the partition's lock taken");
     // A caller that waits a second and a half.
     let began = std::time::Instant::now();
     let said = bus
@@ -6022,6 +6026,7 @@ async fn a_book_partition_move_aborts_for_lag_timeout_and_digest_and_the_source_
     causes.push(blocking(|| mover(short.clone()).run("P4", 0, &asked)).unwrap());
     std::fs::remove_file(&lag_file).unwrap();
     // Timeout: the source's batch in flight holds the lock past the bound.
+    let (held, seen) = tokio::sync::oneshot::channel();
     let in_flight = std::thread::spawn({
         // Its text: a thread a failed test leaves running never holds the
         // Scratch past the test (review c5p L2).
@@ -6032,13 +6037,17 @@ async fn a_book_partition_move_aborts_for_lag_timeout_and_digest_and_the_source_
             batch
                 .execute("SELECT pg_advisory_lock($1)", &[&key])
                 .unwrap();
+            let _ = held.send(());
             std::thread::sleep(std::time::Duration::from_secs(3));
             batch
                 .execute("SELECT pg_advisory_unlock($1)", &[&key])
                 .unwrap();
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Until the lock is seen held: a fixed 300 ms raced the thread's
+    // connecting, and a thread late to take it let the move switch: Moved,
+    // not a timeout.
+    seen.await.expect("the batch in flight took the lock");
     causes.push(blocking(|| mover(short.clone()).run("P4", 0, &asked)).unwrap());
     in_flight.join().unwrap();
     // Digest: the target's digest at N differs.
