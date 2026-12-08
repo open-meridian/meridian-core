@@ -1054,8 +1054,17 @@ e2e-cluster-oidc:
 # to what an upgrade must leave: every pod on the new image, no container
 # restarted, at most three old ReplicaSets a Deployment and no finished Job
 # from an earlier revision. Its own target, so a failure says it was the
-# upgrade; no browser, terminal or plugin, which the install runs already
-# prove and which an upgrade does not change.
+# upgrade; no browser or terminal, which the install runs already prove and
+# which an upgrade does not change.
+#
+# K2's proof of the volume pods' new owners (v31b item 7; DL 2026-12-07)
+# runs in both: the key, the database, backups on the node beside the WAL
+# archive, the registry and an edge plugin's storage in the tolerant run;
+# Patroni, JetStream and the archive on a claim in the ha run, after a fresh
+# ha install where restricted is enforced; and in each a rollback to the
+# published chart, written to as root, and a second upgrade. The base is the
+# latest published chart: every chart before K2 wrote these volumes as root,
+# so it stands for the chart dev runs.
 #
 # The chart comes from where `publish` pushes it, the latest version unless
 # E2E_UPGRADE_VERSION names one, and its image from the registry it names: the

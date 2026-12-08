@@ -181,6 +181,18 @@ HELM_3 = os.environ.get("E2E_HELM_3", "")
 # install where the run upgrades from the published one.
 PUBLISHED = []
 
+# The upgrade's backups (proof item 4, K2): kept on a directory on the node
+# (backup.path), the newest alone, with the WAL archive beside them, from
+# the published chart's install. Sealed to a recipient whose identity no
+# one keeps: nothing sealed here is opened.
+UPGRADE_BACKUP_PATH = "/var/lib/meridian-upgrade-e2e"
+UPGRADE_RECIPIENT = "age1l3rzqkwdt4puv2atznv6sstkjfxlc9c9cu0wdglnemhzwfkun4gq760k7v"
+UPGRADE_BACKUPS = bool(UPGRADE_FROM) and ROUTE == "brought"
+# An edge plugin's storage (proof item 7): a sidecars[] instance holding
+# custody, its plugin this checkout's runtime image doing nothing, as a
+# numeric user of its own, while its storage is written and read.
+STORE_INSTANCE = "e2e-store"
+
 def free_registry_port():
     """The chart's registry.hostPort for this run: the first from 5000 that no
     pod in the cluster holds as a host port.
@@ -705,6 +717,13 @@ def main():
         if ACCESS_RULES_HERE:
             values += [arg for n, rule in enumerate(ACCESS_RULES)
                        for arg in ("--set", f"database.brought.pgHba[{n}]={rule}")]
+        if UPGRADE_BACKUPS:
+            values += ["--set", f"backup.recipient={UPGRADE_RECIPIENT}", "--set", f"backup.path={UPGRADE_BACKUP_PATH}",
+                       "--set", "backup.keep=1", "--set", "backup.walArchive.enabled=true"]
+        if UPGRADE_FROM and IMAGE:
+            values += ["--set", f"sidecars[0].instanceId={STORE_INSTANCE}", "--set", "sidecars[0].roles={custody}",
+                       "--set", f"sidecars[0].plugin.image={IMAGE}", "--set", "sidecars[0].plugin.pullPolicy=IfNotPresent",
+                       "--set", "sidecars[0].plugin.args={sh,-c,exec sleep infinity}"]
         run(HELM, "upgrade", "--install", RELEASE, *chart, "--namespace", NAMESPACE, *values)
 
         wait_for(
@@ -916,14 +935,22 @@ def main():
     if UPGRADE_FROM:
         # A plugin as the launcher leaves one, made before the upgrade so the
         # upgrade's revision is rendered while the broker holds its credential.
+        settled = published_again(s)
         launched_stand_in(s)
         held = co_owned(s)
         told_by_helms_own_entry(s)
         owned = volume_owners()
         s.note(f"before the upgrade: {owned}")
+        backed = backed_up_before(s) if UPGRADE_BACKUPS else None
+        stored = stored_before(s) if IMAGE else None
         upgraded(s)
         kept_by_the_first_upgrade(s, held)
         owned_after_the_upgrade(s, owned)
+        if backed is not None:
+            backed_up_after(s, backed)
+        if stored is not None:
+            stored_after(s, stored)
+        registry_after_the_upgrade(s)
         # Held once every pod is this checkout's chart's: the published
         # chart's were rendered before the restricted defaults.
         restricted(s)
@@ -946,6 +973,8 @@ def main():
             f"after the upgrade {who} signs in, and is still a deployment admin: {status}",
         )
         rolled_back(s)
+        not_walked_again(s)
+        rolled_back_to_published(s, settled, owned)
         return verdict(s)
 
     if WAY_IN["by"] == "password":
@@ -2504,6 +2533,315 @@ def owned_after_the_upgrade(s, before):
     if ROUTE == "brought":
         s.check(after["database"] == "70", f"after the upgrade the database runs as 70 ({after['database']})")
         s.check(after["pgdata"] == "700 70", f"and its PGDATA is 0700, owned by 70 ({after['pgdata']})")
+
+
+FULL = f"{RELEASE}-meridian-runtime"
+
+
+def said_in(target, script, *container):
+    """What a shell script printed in a pod, or "unread: <why>"."""
+    done = subprocess.run(["kubectl", "--namespace", NAMESPACE, "exec", target, *container, "--", "sh", "-c", script],
+                          capture_output=True, text=True, errors="replace")
+    return done.stdout.strip() if done.returncode == 0 else f"unread: {done.stderr.strip()[-160:]}"
+
+
+def helm_conflicts():
+    """Under Helm 4, the chart's own fields taken back, as `meridian
+    upgrade-deployment` takes them."""
+    return ["--force-conflicts"] if run(HELM, "version", "--short").startswith("v4") else []
+
+
+def helm_revision():
+    return int(json.loads(run(HELM, "status", RELEASE, "--namespace", NAMESPACE, "-o", "json"))["version"])
+
+
+def published_again(s):
+    """The published chart rendered again over the deployment first run set
+    up, nothing changed: the revision a rollback to the published chart
+    returns to (rolled_back_to_published), as a deployment's revisions after
+    its first run are. The install's own was rendered before first run
+    started the database, at no members, which a rollback to it would apply."""
+    done = subprocess.run([HELM, "upgrade", RELEASE, *PUBLISHED, "--namespace", NAMESPACE,
+                           "--reset-then-reuse-values", "--timeout", "10m", *helm_conflicts()],
+                          capture_output=True, text=True, errors="replace")
+    s.check(done.returncode == 0, "the published chart rendered again after first run, nothing changed"
+            + ("" if done.returncode == 0 else f": {done.stderr.strip()[-300:]}"))
+    rolled_out(s, "the published chart rendered again")
+    return helm_revision()
+
+
+def job_end(name):
+    """"ok" or "failed" once the Job has ended, by its conditions; "" before."""
+    said = json.loads(kubectl("get", "job", name, "-o", "json"))["status"].get("conditions", [])
+    ended = {c["type"] for c in said if c.get("status") == "True"}
+    return "ok" if "Complete" in ended else ("failed" if "Failed" in ended else "")
+
+
+def job_ran(name, *create):
+    """A Job made by `kubectl create job ...` run to its end: whether it
+    succeeded, and its node."""
+    subprocess.run(["kubectl", "--namespace", NAMESPACE, "delete", "job", name, "--ignore-not-found", "--wait"],
+                   capture_output=True)
+    kubectl("create", *create)
+    done = wait_for(f"the Job {name}", lambda: job_end(name), seconds=600)
+    node = kubectl("get", "pods", "-l", f"job-name={name}", "-o", "jsonpath={.items[0].spec.nodeName}")
+    return done == "ok", node
+
+
+def node_backups(node):
+    """The sealed backups in backup.path on `node`, by name, with their owner."""
+    done = subprocess.run(["docker", "exec", node, "sh", "-c",
+                           f"cd {UPGRADE_BACKUP_PATH} 2>/dev/null && stat -c '%n %u' *.meridian-backup 2>/dev/null"],
+                          capture_output=True, text=True, errors="replace")
+    return dict(line.rsplit(" ", 1) for line in done.stdout.split("\n") if line.strip())
+
+
+def archived(*args):
+    """pgBackRest in the database's archive container, as the database's
+    user: switching to it where the container runs as root."""
+    script = ('if [ "$(id -u)" = 0 ]; then exec su-exec postgres pgbackrest --stanza=meridian "$@"; '
+              'else exec pgbackrest --stanza=meridian "$@"; fi')
+    return subprocess.run(["kubectl", "--namespace", NAMESPACE, "exec", f"{FULL}-database-0", "-c", "archive", "--",
+                           "sh", "-c", script, "sh", *args], capture_output=True, text=True, errors="replace")
+
+
+def base_backups():
+    """The archive's base backups by label: none where it cannot be read."""
+    said = archived("info", "--output=json")
+    try:
+        return [b["label"] for stanza in json.loads(said.stdout or "[]") for b in stanza.get("backup", [])]
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def backed_up_before(s):
+    """Proof item 4, before: under the published chart, its root pods, a
+    backup made from the CronJob into backup.path, a directory on the node,
+    taking a base backup into the WAL archive beside it."""
+    print("U: backed up on the node, the WAL archive beside it, by the published chart", flush=True)
+    wait_for("the archive's stanza", lambda: "the stanza holds this database" in subprocess.run(
+        ["kubectl", "--namespace", NAMESPACE, "logs", f"{FULL}-database-0", "-c", "archive", "--tail=-1"],
+        capture_output=True, text=True, errors="replace").stdout, seconds=300)
+    ok, node = job_ran("e2e-backup-before", "job", "e2e-backup-before", f"--from=cronjob/{FULL}-backup")
+    files = node_backups(node)
+    s.check(ok and len(files) == 1 and set(files.values()) == {"0"},
+            f"before: a backup written to backup.path by root, a base backup into the archive beside it ({files})")
+    return {"node": node, "files": files, "sets": base_backups()}
+
+
+def backed_up_after(s, before):
+    """Proof item 4, after: backup.path keeps its root pods (INTERIM(v33)),
+    beside a database now running as 70. The archive serves from what the
+    published chart's wrote; a backup made after writes a new sealed file
+    and rotates root's (backup.keep 1); the archive lists the base backup
+    taken before beside the one taken now, and finds a segment archived."""
+    print("U: backed up on the node after the upgrade", flush=True)
+    s.check(bool(wait_for("the archive's stanza after the upgrade", lambda: "the stanza holds this database" in
+                          subprocess.run(["kubectl", "--namespace", NAMESPACE, "logs", f"{FULL}-database-0", "-c",
+                                          "archive", "--tail=-1"], capture_output=True, text=True,
+                                         errors="replace").stdout, seconds=300)),
+            "after: the archive found its stanza in the archive the published chart's wrote")
+    ok, node = job_ran("e2e-backup-after", "job", "e2e-backup-after", f"--from=cronjob/{FULL}-backup")
+    files = node_backups(node)
+    s.check(ok and len(files) == 1 and not set(files) & set(before["files"]),
+            f"after: a backup written to backup.path, rotating the one root wrote before ({before['files']} then {files})")
+    sets = base_backups()
+    s.check(bool(before["sets"]) and set(before["sets"]) < set(sets),
+            f"after: the archive lists the base backup taken before beside the one taken now ({before['sets']} then {sets})")
+    checked = archived("check")
+    s.check(checked.returncode == 0, "after: a segment archived and found there (pgBackRest's check)"
+            + ("" if checked.returncode == 0 else f": {(checked.stdout + checked.stderr)[-300:]}"))
+
+
+def store_pod():
+    return kubectl("get", "pods", "-l", f"meridian.dev/instance={STORE_INSTANCE}", "--field-selector=status.phase=Running",
+                   "-o", "jsonpath={.items[0].metadata.name}")
+
+
+def stored_before(s):
+    """Proof item 7, before: an edge plugin's storage written under the
+    published chart, by the plugin's own user, its file's owner read."""
+    print("U: an edge plugin's storage written before the upgrade", flush=True)
+    pod = wait_for("the edge plugin's pod", store_pod, seconds=300)
+    said = said_in(pod, 'echo before > "$MERIDIAN_STORAGE_DIR/e2e-before" && stat -c "%u %g %a" '
+                        '"$MERIDIAN_STORAGE_DIR/e2e-before"', "-c", "plugin")
+    s.check(not said.startswith("unread") and not said.startswith("0 "),
+            f"before: the edge plugin wrote its storage as its own user, not root ({said})")
+    return {"pod": pod, "owner": said}
+
+
+def stored_after(s, before):
+    """Proof item 7, after: the plugin's pod made again by this checkout's
+    chart, its seccomp profile RuntimeDefault, reads what it wrote before
+    and writes again; the plugin's user and the storage's group unchanged."""
+    print("U: the edge plugin's storage after the upgrade", flush=True)
+    pod = wait_for("the edge plugin's pod made again", lambda: (p := store_pod()) != before["pod"] and p, seconds=300)
+    profile = kubectl("get", "pod", pod, "-o", "jsonpath={.spec.securityContext.seccompProfile.type}")
+    said = said_in(pod, 'cat "$MERIDIAN_STORAGE_DIR/e2e-before" && stat -c "%u %g %a" "$MERIDIAN_STORAGE_DIR/e2e-before" '
+                        '&& echo after > "$MERIDIAN_STORAGE_DIR/e2e-after" && echo written', "-c", "plugin")
+    s.check(profile == "RuntimeDefault" and said.split("\n") == ["before", before["owner"], "written"],
+            f"after: the edge plugin, seccomp {profile or 'unset'}, read what it wrote before, its owner "
+            f"{before['owner']}, and wrote again ({said!r})")
+
+
+REGISTRY = f"{RELEASE}-meridian-runtime-registry"
+
+
+def crane(name, *args):
+    """crane run in the cluster against the registry, as the release's pod
+    the registry admits (the R step's upload): whether it succeeded."""
+    command = json.dumps(list(args))
+    apply(f"""
+apiVersion: batch/v1
+kind: Job
+metadata: {{name: {name}}}
+spec:
+  backoffLimit: 4
+  template:
+    metadata: {{labels: {{app.kubernetes.io/instance: {RELEASE}}}}}
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: until-reachable
+          image: curlimages/curl:8.10.1
+          command: [sh, -c, "for i in $(seq 1 60); do curl -sf -o /dev/null http://{REGISTRY}:5000/v2/ && exit 0; sleep 1; done; exit 1"]
+      containers:
+        - name: crane
+          image: gcr.io/go-containerregistry/crane:v0.22.1
+          args: {command}
+""")
+    return wait_for(f"the Job {name}", lambda: job_end(name), seconds=300) == "ok"
+
+
+def pulled(name, tag):
+    """Whether the node pulled e2e/busybox:`tag` from the registry, through
+    its node proxy, a tag no pod on it pulled before."""
+    apply(f"""
+apiVersion: v1
+kind: Pod
+metadata: {{name: {name}}}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: pulled
+      image: localhost:{REGISTRY_PORT}/e2e/busybox:{tag}
+      imagePullPolicy: Always
+      command: [echo, pulled]
+""")
+    wait_for(f"the pull of {tag}", lambda: kubectl("get", "pod", name, "-o", "jsonpath={.status.phase}")
+             in ("Succeeded", "Failed"), seconds=180)
+    return kubectl("get", "pod", name, "-o", "jsonpath={.status.phase}") == "Succeeded"
+
+
+def registry_said():
+    """The registry's user, and the first few files or directories under its
+    store its group cannot write."""
+    return (said_in(f"{REGISTRY}-0", "id -u", "-c", "registry"),
+            said_in(f"{REGISTRY}-0", "find /var/lib/registry ! -perm -020 2>/dev/null | head -3", "-c", "registry"))
+
+
+def registry_after_the_upgrade(s):
+    """Proof item 6: the image pushed before the upgrade, which the published
+    chart's registry wrote as root, read after it by the registry running as
+    10001, every file its group's to write (fsGroupChangePolicy: Always); a
+    new image pushed from it under the directories root made, and pulled by
+    the node."""
+    print("U: the registry after the upgrade", flush=True)
+    wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
+    user, unwritable = registry_said()
+    s.check(user == "10001" and not unwritable,
+            f"after: the registry runs as 10001 ({user}), every file under its store its group's to write ({unwritable or 'none not'})")
+    pushed = crane("e2e-push-after", "mutate", "--insecure", "--label", "e2e=after",
+                   f"{REGISTRY}:5000/e2e/busybox:1", "-t", f"{REGISTRY}:5000/e2e/busybox:2")
+    s.check(pushed, "after: e2e/busybox:1, pushed before the upgrade, read, and e2e/busybox:2 pushed from it")
+    s.check(pulled("e2e-pulled-after", 2), f"after: the node pulled localhost:{REGISTRY_PORT}/e2e/busybox:2")
+
+
+def not_walked_again(s):
+    """Proof item 13: a second start under this checkout's chart, as the
+    next chart's upgrade makes, walks nothing: each volume's root already
+    holds the pod's group (fsGroupChangePolicy: OnRootMismatch), so the
+    key's and a database file's change times are what they were, and the
+    database's PGDATA is still 0700, owned by 70."""
+    print("U: started again under this chart: no volume walked again", flush=True)
+    conductor = f"deploy/{FULL}-conductor"
+    script = {"key": (conductor, 'stat -c "%Z %g %a" "$MERIDIAN_KEY_PATH"', ())}
+    if ROUTE == "brought":
+        script["pgdata"] = (f"{FULL}-database-0", 'stat -c "%Z %g %a" "$PGDATA/PG_VERSION"', ("-c", "postgres"))
+
+    def read():
+        return {what: said_in(target, line, *container) for what, (target, line, container) in script.items()}
+    before = read()
+    kubectl("rollout", "restart", f"deployment/{FULL}-conductor")
+    if ROUTE == "brought":
+        kubectl("rollout", "restart", f"statefulset/{FULL}-database")
+    time.sleep(5)
+    rolled_out(s, "started again")
+    after = read()
+    s.check(all(not v.startswith("unread") for v in before.values()) and after == before,
+            f"started again: no volume walked, each file's change time as it was ({before} then {after})")
+    if ROUTE == "brought":
+        pgdata = said_in(f"{FULL}-database-0", 'stat -c "%a %u" "$PGDATA"', "-c", "postgres")
+        s.check(pgdata == "700 70", f"started again: PGDATA is 0700, owned by 70 ({pgdata})")
+
+
+def rolled_back_to_published(s, settled, before):
+    """Proof items 8 and 10 (decision 23: the migration two-way). Rolled
+    back over this checkout's chart to the published chart's revision, as
+    `meridian rollback-deployment` runs it: its pods root again, reading the
+    key, the database and the registry the upgrade's users wrote, and the
+    registry and a backup written as root; then upgraded again, where the
+    registry, Always, takes back what root wrote, and each reads it."""
+    print("U: rolled back to the published chart, written to as root, and upgraded again", flush=True)
+    back = subprocess.run([HELM, "rollback", RELEASE, str(settled), "--namespace", NAMESPACE, "--timeout", "10m"],
+                          capture_output=True, text=True, errors="replace")
+    s.check(back.returncode == 0, f"rolled back to the published chart's revision {settled}"
+            + ("" if back.returncode == 0 else f": {back.stderr.strip()[-300:]}"))
+    if back.returncode != 0:
+        return
+    rolled_out(s, "rolled back to the published chart")
+    owned = wait_for("the conductor and the database as root", lambda: (o := volume_owners())["conductor"] == "0" and o)
+    s.check(owned["key"] == before["key"], f"rolled back: the conductor runs as root and reads the same key ({owned})")
+    if ROUTE == "brought":
+        s.check(owned.get("database") == "0" and owned.get("pgdata") == "700 70",
+                f"rolled back: the database's container runs as root, its PGDATA 0700 and owned by 70 ({owned})")
+        s.check(bool(wait_for("the database's rows", lambda: psql("select count(*) from config_user_group"), 300)),
+                "rolled back: the database's rows read")
+    user, _ = registry_said()
+    s.check(user == "0", f"rolled back: the registry runs as root ({user})")
+    pushed = crane("e2e-push-root", "mutate", "--insecure", "--label", "e2e=root",
+                   f"{REGISTRY}:5000/e2e/busybox:2", "-t", f"{REGISTRY}:5000/e2e/busybox:root")
+    s.check(pushed, "rolled back: e2e/busybox:2, pushed by 10001, read by root, and e2e/busybox:root pushed as root")
+    if UPGRADE_BACKUPS:
+        ok, node = job_ran("e2e-backup-root", "job", "e2e-backup-root", f"--from=cronjob/{FULL}-backup")
+        s.check(ok, f"rolled back: a backup written by the published chart's ({node_backups(node)})")
+
+    repository, _, tag = IMAGE.rpartition(":")
+    again = subprocess.run([HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
+                            "--timeout", "10m", *helm_conflicts(), "--set", f"image.repository={repository}",
+                            "--set", f"image.tag={tag}"], capture_output=True, text=True, errors="replace")
+    s.check(again.returncode == 0, "upgraded again over what root wrote"
+            + ("" if again.returncode == 0 else f": {again.stderr.strip()[-300:]}"))
+    if again.returncode != 0:
+        return
+    rolled_out(s, "upgraded again")
+    owned = wait_for("the conductor as 10001", lambda: (o := volume_owners())["conductor"] == "10001" and o)
+    s.check(owned["key"] == before["key"], f"upgraded again: the conductor runs as 10001 and reads the same key ({owned})")
+    if ROUTE == "brought":
+        s.check(owned.get("database") == "70" and owned.get("pgdata") == "700 70",
+                f"upgraded again: the database runs as 70, its PGDATA 0700 and owned by 70 ({owned})")
+    wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
+    user, unwritable = registry_said()
+    s.check(user == "10001" and not unwritable,
+            f"upgraded again: the registry runs as 10001 ({user}), what root wrote its group's to write ({unwritable or 'none not'})")
+    pushed = crane("e2e-push-again", "mutate", "--insecure", "--label", "e2e=again",
+                   f"{REGISTRY}:5000/e2e/busybox:root", "-t", f"{REGISTRY}:5000/e2e/busybox:3")
+    s.check(pushed, "upgraded again: e2e/busybox:root, pushed as root, read, and e2e/busybox:3 pushed under what root made")
+    s.check(pulled("e2e-pulled-again", 3), f"upgraded again: the node pulled localhost:{REGISTRY_PORT}/e2e/busybox:3")
+    if UPGRADE_BACKUPS:
+        ok, node = job_ran("e2e-backup-again", "job", "e2e-backup-again", f"--from=cronjob/{FULL}-backup")
+        s.check(ok and len(node_backups(node)) == 1,
+                f"upgraded again: a backup written, rotating root's ({node_backups(node)})")
 
 
 def rolled_back(s):

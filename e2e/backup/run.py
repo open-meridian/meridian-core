@@ -879,12 +879,17 @@ def restored_to_a_time(s, before):
     running = deployments()
     began = time.time()
     stopped(running)
+    # On the stopped volume, and left out of the time the restore takes.
+    planting = time.time()
+    s.check(root_group_taken(), "the volume's root given another group, as a chart before K2 left it")
+    began += time.time() - planting
     ok, log = offline("restore-to-time", MERIDIAN_RESTORE_TO_TIME=to)
     s.check(ok, f"the offline Job restored the database to {to}")
     s.check("promoted at" in log and "on timeline" in log, "and said where it was promoted")
     s.check("along timeline 1, the one that held it" in log, "along timeline 1, the one that held the time")
     started(running)
     took = time.time() - began
+    walked(s, "restore-to-time")
     s.check(probe_rows() == held_at_the_time and len(held_at_the_time.splitlines()) == 6,
             "row for row as it stood at the time: the six before it, none after")
     s.check(held()["book"] == before["book"], "the book as it was")
@@ -948,6 +953,51 @@ def restored_to_a_time(s, before):
              seconds=60)
 
 
+# The database's group (database.fsGroup, K2), which the kubelet gives its
+# volume where the volume's root does not hold it.
+DATABASE_GROUP = "10001"
+MOUNT = "/var/lib/postgresql/data"
+
+
+def root_group_taken():
+    """Proof item 12's plant, on the stopped volume: its root given another
+    group, as a chart before K2 left it, so the next pod mounting it with
+    the database's group has the kubelet walk it (OnRootMismatch) -- every
+    file given the group, and PGDATA left at 2770 -- before the offline
+    Job's start path reads it."""
+    pod = {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "e2e-group-taken", "namespace": NAMESPACE},
+        "spec": {
+            "restartPolicy": "Never",
+            "containers": [{"name": "taken", "image": POSTGRES_IMAGE, "imagePullPolicy": "IfNotPresent",
+                            "command": ["chgrp", "0", MOUNT],
+                            "volumeMounts": [{"name": "data", "mountPath": MOUNT}]}],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": f"data-{FULL}-database-0"}}],
+        },
+    }
+    kubectl("delete", "pod", "e2e-group-taken", "--ignore-not-found", "--wait")
+    kubectl("create", "-f", "-", input=json.dumps(pod).encode())
+    wait_for("the volume's group taken", lambda: out(
+        "get", "pod", "e2e-group-taken", "-o", "jsonpath={.status.phase}") in ("Succeeded", "Failed"), seconds=180)
+    taken = out("get", "pod", "e2e-group-taken", "-o", "jsonpath={.status.phase}") == "Succeeded"
+    kubectl("delete", "pod", "e2e-group-taken", "--wait")
+    return taken
+
+
+def walked(s, act):
+    """After an offline act on a volume root_group_taken planted, with the
+    database started again: the kubelet walked it for the act's Job (the
+    root's group and PGDATA's files the database's again), and the act's
+    start path had Postgres start on it, PGDATA 0700 and owned by 70."""
+    said = kubectl("exec", f"{FULL}-database-0", "-c", "postgres", "--", "sh", "-c",
+                   f'stat -c "%g" {MOUNT} "$PGDATA/PG_VERSION" && stat -c "%a %u" "$PGDATA"',
+                   check=False).stdout.decode().split("\n")
+    s.check(said[:3] == [DATABASE_GROUP, DATABASE_GROUP, "700 70"],
+            f"{act}: the Job's volume walked by the kubelet, the database's group on its root and PGDATA's files, "
+            f"and Postgres started on it, PGDATA 0700 and owned by 70 ({said[:3]})")
+
+
 def checksums_enabled(s, before):
     print("K: page checksums turned on in a database made without them", flush=True)
     s.check(psql("show data_checksums") == "on", "a database this chart makes has page checksums")
@@ -974,6 +1024,7 @@ def checksums_enabled(s, before):
     s.check(out("get", "pod", "e2e-checksums-off", "-o", "jsonpath={.status.phase}") == "Succeeded",
             "page checksums turned off on the stopped volume, as a database made before 3b has none")
     kubectl("delete", "pod", "e2e-checksums-off", "--wait")
+    s.check(root_group_taken(), "the volume's root given another group, as a chart before K2 left it")
     began = time.time()
     ok, log = offline("enable-checksums")
     took = time.time() - began
@@ -983,6 +1034,7 @@ def checksums_enabled(s, before):
     again, log = offline("enable-checksums")
     s.check(again and "on already" in log, "and a second run finds them on and changes nothing")
     started(running)
+    walked(s, "enable-checksums")
     s.check(psql("show data_checksums") == "on", "the database reports page checksums on")
     s.check(probe_rows() == rows and held()["book"] == before["book"], "every row as it was")
 
