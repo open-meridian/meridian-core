@@ -372,14 +372,14 @@ async fn authorize(
 /// What a person may name a delegation to: the plugin levels they hold, the
 /// account groups their permissions name, and whether they hold the
 /// deployment admin's capabilities.
-struct Holdable {
+pub struct Holdable {
     /// Each plugin instance and role, and the levels held on it, Manage
     /// first: a row of consent per role from v15 (W6.17), the role empty for
     /// a plugin holding none.
-    plugins: BTreeMap<(String, String), Vec<AccessLevel>>,
+    pub plugins: BTreeMap<(String, String), Vec<AccessLevel>>,
     /// Each account group, its name and how many accounts it holds.
-    account_groups: BTreeMap<String, (String, usize)>,
-    deployment_admin: bool,
+    pub account_groups: BTreeMap<String, (String, usize)>,
+    pub deployment_admin: bool,
 }
 
 impl Holdable {
@@ -395,7 +395,7 @@ impl Holdable {
     /// held below it; the account groups and the deployment admin's
     /// capabilities only where held. A starting point, never a grant: what
     /// is allowed is what the form sends, read by [`consent_of`].
-    fn picked(&self, covers: &Covers) -> Covers {
+    pub fn picked(&self, covers: &Covers) -> Covers {
         let mut picked = Covers {
             everything: covers.everything,
             deployment_admin: covers.deployment_admin && self.deployment_admin,
@@ -589,19 +589,19 @@ async fn consent_shown(
 
 /// One tool a row of access grants, as the consent page names it: its name
 /// on the surface, its title, and whether it only reads.
-struct Granted {
-    name: String,
-    title: String,
-    reads: bool,
+pub struct Granted {
+    pub name: String,
+    pub title: String,
+    pub reads: bool,
     /// It changes something and was added since the standing delegation's
     /// consent: named as new, and reached only once allowed again
     /// (contract v18).
-    new: bool,
+    pub new: bool,
     /// For an act, the admins' level for agents on it and its second pair of
     /// eyes (W6.29, contract v20): shown beside it, read from the levels the
     /// surface is cut to. An act at "may not" is shown, never listed.
-    level: Option<crate::prepared::levels::Level>,
-    eyes: bool,
+    pub level: Option<crate::prepared::levels::Level>,
+    pub eyes: bool,
 }
 
 /// The tools each row of access grants, for a client asking for `/mcp`
@@ -774,7 +774,7 @@ fn consented_acting(
 /// A row's tools on the page: its line, `data-reach` naming the row as the
 /// form posts it and `data-tools` the names `tools/list` answers, so a check
 /// can hold the page to the surface; the titles, reads and acts apart.
-fn tools_said(reach: &str, lead: &str, tools: &[Granted]) -> String {
+pub fn tools_said(reach: &str, lead: &str, tools: &[Granted]) -> String {
     use crate::prepared::levels::Level;
     let said =
         |reads: bool| {
@@ -954,7 +954,7 @@ fn reached(instance: &str, role: &str, held: &[AccessLevel], tools: &ToolRows) -
 /// What a narrowed choice lets the client do, in a short paragraph, from
 /// what is picked. The page's script says the same from the form as it
 /// changes ([`CONSENT_SCRIPT`]); keep the two alike.
-fn may_do(picked: &Covers, names: &BTreeMap<String, String>) -> String {
+pub fn may_do(picked: &Covers, names: &BTreeMap<String, String>) -> String {
     let mut clauses: Vec<String> = picked
         .by_level()
         .into_iter()
@@ -1771,6 +1771,3 @@ pub(crate) fn lapses(delegation: &Delegation, now: i64) -> String {
         )
     }
 }
-
-#[cfg(test)]
-pub(in crate::web) mod tests;

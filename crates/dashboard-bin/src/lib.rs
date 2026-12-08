@@ -17,11 +17,11 @@
 //! than configuration, because a bound somebody can widen in a values file is
 //! not a bound.
 
-pub mod mcp;
-pub mod not_served;
 pub mod router;
-pub mod timing;
-pub mod web;
+
+// The pages and the MCP surface, by the paths they had here.
+pub use meridian_dashboard_mcp::mcp;
+pub use meridian_dashboard_pages::{not_served, timing, web};
 
 // The admin part's modules, by the paths they had here.
 pub use meridian_dashboard_admin::{

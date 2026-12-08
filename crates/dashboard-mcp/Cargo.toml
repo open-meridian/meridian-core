@@ -1,0 +1,22 @@
+[package]
+name = "meridian-dashboard-mcp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's MCP surface: /mcp, the tools a delegation may call"
+
+# Its tests reach the router, so they are the binary crate's.
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-dashboard-admin = { path = "../dashboard-admin" }
+meridian-access.workspace = true
+meridian-pb.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

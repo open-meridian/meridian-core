@@ -660,7 +660,7 @@ test-store: network tests-image
 	@$(COMPOSE_TEST) run --rm -T tests \
 		run-tests -p meridian-instrument --test postgres -p meridian-street --test postgres \
 			-p meridian-bor --test postgres -p meridian-lake --test postgres \
-			-p meridian-config --test postgres -p meridian-dashboard --test postgres \
+			-p meridian-config --test postgres -p meridian-dashboard-bin --test postgres \
 		>.test-store.log 2>&1 \
 		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		     tail -40 .test-store.log >&2; grep -h 'SPEED lake' .test-store.log >&2; \
@@ -2115,7 +2115,7 @@ e2e-plugin-page: network runtime-image interop-image
 # of SnapTrade's: "why does this screen force scrolling again and do we assume
 # only 4 plan-code links will be needed?"). The dashboard's own pages for a
 # SnapTrade-shaped instance, served by its ignored test server
-# (crates/dashboard/src/tests/admin/served.rs) on the runtime image, with the kit
+# (crates/dashboard-bin/src/tests/admin/served.rs) on the runtime image, with the kit
 # that image carries and a stand-in conductor checking and stamping each
 # table as the real one does; headless Chromium (e2e/settings-page/browser.py)
 # proves the kit's entry grid upgrades on a table's tab, adds rows past four
@@ -2542,7 +2542,7 @@ test-directory: network tests-image
 	@for i in $$(seq 1 60); do $(COMPOSE_TEST) logs ldap-tls 2>&1 | grep -q "slapd starting" && exit 0; sleep 1; done; \
 		echo "test-directory FAILED: the ldaps:// directory did not come up" >&2; exit 1
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-dashboard --test directory \
+		run-tests -p meridian-dashboard-bin --test directory \
 		>.test-directory.log 2>&1 \
 		|| { echo "test-directory FAILED. The last 40 lines, and the whole of it in .test-directory.log:" >&2; \
 		     tail -40 .test-directory.log >&2; exit 1; }

@@ -176,8 +176,9 @@ RULES: list[tuple[list[str], dict]] = [
      {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:6]}),
     # The dashboard and the crates it is built from: its settings pages, its
     # ways in, the harness's suites.
-    (["crates/dashboard/*", "crates/dashboard-base/*", "crates/dashboard-sign-in/*", "crates/dashboard-admin/*",
-      "crates/dashboard-migrations/*", "e2e/settings-page/*", "e2e/dashboard/*", "e2e/plugin-page/*"],
+    (["crates/dashboard-base/*", "crates/dashboard-sign-in/*", "crates/dashboard-admin/*", "crates/dashboard-pages/*",
+      "crates/dashboard-mcp/*", "crates/dashboard-bin/*", "crates/dashboard-migrations/*", "e2e/settings-page/*",
+      "e2e/dashboard/*", "e2e/plugin-page/*"],
      {"stages": ["settings-page"], "harness": ["lake", "orders", "tickets"],
       "clusters": ["e2e-cluster-k3d (e2e-cluster-oidc)", "e2e-cluster-k3d (e2e-cluster-ldap)",
                    "e2e-cluster-k3d (e2e-cluster-external)"]}),
@@ -1116,7 +1117,9 @@ def self_test() -> int:
         assert suite in select([path]).get("harness", []), path
     # The crates the dashboard is built from select what the dashboard does.
     for path in ["crates/dashboard-base/src/html.rs", "crates/dashboard-sign-in/src/session.rs",
-                 "crates/dashboard-admin/src/plugins.rs", "crates/dashboard-migrations/migrations/0099_x.sql"]:
+                 "crates/dashboard-admin/src/plugins.rs", "crates/dashboard-pages/src/web.rs",
+                 "crates/dashboard-mcp/src/mcp.rs", "crates/dashboard-bin/src/router.rs",
+                 "crates/dashboard-migrations/migrations/0099_x.sql"]:
         assert "settings-page" in select([path]).get("stages", []), path
         assert "e2e-cluster-k3d (e2e-cluster-oidc)" in select([path]).get("clusters", []), path
     assert plan("pull_request", [".github/workflows/ci.yaml"])["full"] == "true"

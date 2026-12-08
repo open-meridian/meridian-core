@@ -5,24 +5,40 @@ use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{AccessRecords, Permission, UserGroup};
 use tower::ServiceExt;
 
-use super::*;
 use crate::accounts::Accounts;
+use crate::admin::App;
 use crate::clock::Clock;
 use crate::records::{RecordsCache, CEILING_NS};
 use crate::router::router;
+use crate::session::{cookie, set_cookie};
 use crate::session::{named, Sessions};
+use crate::web::*;
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use prost::Message;
+use std::sync::Arc;
 
-pub(in crate::web) struct At(pub i64);
+/// The delegations' pages, the OAuth endpoints and the password reset.
+mod delegations;
+mod oauth;
+mod reset;
+
+pub(in crate::tests::web) struct At(pub i64);
 impl Clock for At {
     fn now_ns(&self) -> i64 {
         self.0
     }
 }
 
-pub(in crate::web) const T0: i64 = 1_790_380_800_000_000_000;
-pub(in crate::web) const ADA: &str = "https://directory.example.org|8812";
+pub(in crate::tests::web) const T0: i64 = 1_790_380_800_000_000_000;
+pub(in crate::tests::web) const ADA: &str = "https://directory.example.org|8812";
 
-pub(in crate::web) fn app_with(records: Option<AccessRecords>, read_at: i64, now: i64) -> Arc<App> {
+pub(in crate::tests::web) fn app_with(
+    records: Option<AccessRecords>,
+    read_at: i64,
+    now: i64,
+) -> Arc<App> {
     let cache = Arc::new(RecordsCache::default());
     if let Some(records) = records {
         cache.store(records, read_at);
@@ -62,7 +78,7 @@ pub(in crate::web) fn app_with(records: Option<AccessRecords>, read_at: i64, now
     })
 }
 
-pub(in crate::web) fn admins() -> AccessRecords {
+pub(in crate::tests::web) fn admins() -> AccessRecords {
     AccessRecords {
         user_groups: vec![UserGroup {
             user_group_id: "UG-1".into(),

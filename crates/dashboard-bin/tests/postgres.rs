@@ -10,12 +10,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use meridian_changes::scratch::Scratch;
-use meridian_dashboard::accounts::{self, Accounts as _, LocalAccount};
-use meridian_dashboard::database::{Database, Unverified};
-use meridian_dashboard::delegation::{
+use meridian_dashboard_bin::accounts::{self, Accounts as _, LocalAccount};
+use meridian_dashboard_bin::database::{Database, Unverified};
+use meridian_dashboard_bin::delegation::{
     self, Client, Covers, DelegationStore, Delegations, Grant, Kind, Token,
 };
-use meridian_dashboard::tickets;
+use meridian_dashboard_bin::tickets;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -171,7 +171,7 @@ fn the_terminal_sessions_from_before_delegations_leave_no_table() {
 
 #[test]
 fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
-    use meridian_dashboard::session::{self, Sessions, IDLE_NS, RECHECK_NS};
+    use meridian_dashboard_bin::session::{self, Sessions, IDLE_NS, RECHECK_NS};
     use std::sync::Arc;
     let (url, database) = migrated("browser_sessions");
     let replica = || Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
@@ -215,7 +215,7 @@ fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
 #[test]
 fn a_restart_more_than_30_minutes_after_the_last_use_keeps_a_browser_signed_in() {
     // Ruling 854: the dashboard's time away is nobody's idleness.
-    use meridian_dashboard::session::{self, Sessions, IDLE_NS};
+    use meridian_dashboard_bin::session::{self, Sessions, IDLE_NS};
     use std::sync::Arc;
     let (url, database) = migrated("browser_sessions_away");
     let at = |now: i64| Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), now);
@@ -242,12 +242,12 @@ fn a_plugin_pages_session_is_kept_by_hash_and_ends_with_the_browsers() {
     // Ruling 855, migration 13: bound to the browser session it came from,
     // or to a delegation, never both and never neither; gone with the
     // browser's row.
-    use meridian_dashboard::session::{self, Sessions};
+    use meridian_dashboard_bin::session::{self, Sessions};
     use std::sync::Arc;
     let (url, database) = migrated("plugin_sessions");
     let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
     let key = sessions.start("ada", "Ada", vec![], T0);
-    let browser = meridian_dashboard::terminal::hashed(&key);
+    let browser = meridian_dashboard_bin::terminal::hashed(&key);
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let insert = "INSERT INTO dashboard_plugin_session
                       (plugin_session_hash, browser_session_hash, delegation_id,
@@ -823,7 +823,7 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
              version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
     )
     .unwrap();
-    for (version, name, sql) in meridian_dashboard::database::migrations() {
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations() {
         if version > 14 {
             continue;
         }
@@ -908,7 +908,7 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
 
 #[test]
 fn service_accounts_are_kept_each_change_its_own_record_as_the_memory_store_does_it() {
-    use meridian_dashboard::service_accounts::store::{
+    use meridian_dashboard_bin::service_accounts::store::{
         Change, InPostgres, Notice, RunsAs, ServiceAccount, ServiceAccountStore as _, Setting,
         State,
     };
@@ -1023,7 +1023,7 @@ fn service_accounts_are_kept_each_change_its_own_record_as_the_memory_store_does
 
 #[test]
 fn a_thing_in_flight_put_on_one_copy_is_spent_once_on_another() {
-    use meridian_dashboard::in_flight::{kind, InFlightStore, InPostgres, Marked};
+    use meridian_dashboard_bin::in_flight::{kind, InFlightStore, InPostgres, Marked};
     use serde_json::json;
     let (url, database) = migrated("in_flight");
     let one = InPostgres::on(database.clone());
@@ -1421,7 +1421,7 @@ fn delegations_standing_before_their_records_began_keep_the_facts_their_rows_hol
              version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
     )
     .unwrap();
-    for (version, name, sql) in meridian_dashboard::database::migrations()
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations()
         .into_iter()
         .filter(|(version, _, _)| *version <= 15)
     {
@@ -1762,7 +1762,7 @@ fn every_dashboard_change_record_is_kept_as_written() {
     );
     // The boundary, by the deployment's time named on the connection: at
     // exactly 90 days after it settled, kept; a nanosecond past, removable.
-    let kept = meridian_dashboard::prepared::KEPT_AFTER_SETTLING_NS;
+    let kept = meridian_dashboard_bin::prepared::KEPT_AFTER_SETTLING_NS;
     refused(
         &mut raw,
         &format!(
@@ -1773,8 +1773,8 @@ fn every_dashboard_change_record_is_kept_as_written() {
         ),
     );
     raw.batch_execute("ROLLBACK").unwrap();
-    use meridian_dashboard::prepared::store::PreparedStore as _;
-    let prepared = meridian_dashboard::prepared::store::InPostgres::on(database);
+    use meridian_dashboard_bin::prepared::store::PreparedStore as _;
+    let prepared = meridian_dashboard_bin::prepared::store::InPostgres::on(database);
     assert_eq!(prepared.sweep(3).unwrap(), 1, "the settled one swept");
     assert_eq!(count(&url, "dashboard_prepared_call_change"), 3);
     raw.batch_execute(&format!(
@@ -2235,7 +2235,7 @@ fn migration_17_and_a_settle_of_the_release_before_never_deadlock() {
              version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
     )
     .unwrap();
-    for (version, name, sql) in meridian_dashboard::database::migrations() {
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations() {
         if version > 16 {
             continue;
         }
@@ -2662,10 +2662,10 @@ fn database_now_ns(raw: &mut postgres::Client) -> i64 {
 /// sweep; the older is swept.
 #[test]
 fn the_prepared_sweep_takes_only_what_the_database_lets_go() {
-    use meridian_dashboard::prepared::store::PreparedStore as _;
+    use meridian_dashboard_bin::prepared::store::PreparedStore as _;
     let (url, database) = migrated("sweep_clock_ahead");
     let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let kept = meridian_dashboard::prepared::KEPT_AFTER_SETTLING_NS;
+    let kept = meridian_dashboard_bin::prepared::KEPT_AFTER_SETTLING_NS;
     let now = database_now_ns(&mut raw);
     let old = now - kept - DAY_NS;
     let edge = now - kept + 30_000_000_000;
@@ -2681,7 +2681,7 @@ fn the_prepared_sweep_takes_only_what_the_database_lets_go() {
              VALUES ('PC-OLD', 4, {old}), ('PC-EDGE', 4, {edge});"
         ),
     );
-    let prepared = meridian_dashboard::prepared::store::InPostgres::on(database);
+    let prepared = meridian_dashboard_bin::prepared::store::InPostgres::on(database);
     // The deployment's clock a minute ahead of the database's.
     assert_eq!(
         prepared
@@ -2717,7 +2717,7 @@ fn migration_16s_records_meeting_the_release_before_are_tried_again() {
              version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
     )
     .unwrap();
-    for (version, name, sql) in meridian_dashboard::database::migrations() {
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations() {
         if version > 15 {
             continue;
         }

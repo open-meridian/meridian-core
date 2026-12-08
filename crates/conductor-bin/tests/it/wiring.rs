@@ -419,7 +419,8 @@ fn the_conductor_holds_a_deployment_admin_as_the_dashboard_does() {
         ("local|grace", true),
         ("local|someone", false),
     ] {
-        let dashboard = meridian_dashboard::prepared::access_of(&records, subject).deployment_admin;
+        let dashboard =
+            meridian_dashboard_admin::prepared::access_of(&records, subject).deployment_admin;
         assert_eq!(dashboard, admin, "{subject} at the dashboard");
         assert_eq!(
             meridian_config::deployment_admin_as_signed_in(&records, subject),

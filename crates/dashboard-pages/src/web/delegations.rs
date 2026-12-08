@@ -589,6 +589,3 @@ pub(crate) async fn notices(app: &App, subject: &str) -> String {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

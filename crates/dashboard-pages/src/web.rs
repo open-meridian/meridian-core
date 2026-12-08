@@ -29,9 +29,9 @@ use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
 use crate::session::ABSOLUTE_NS;
 
-mod delegations;
-pub(crate) mod oauth;
-mod reset;
+pub mod delegations;
+pub mod oauth;
+pub mod reset;
 pub use crate::admin::terminal::{caller_of, Caller, Through};
 pub(crate) use crate::admin::{monogram, redirect};
 pub use crate::admin::{refused, session_of, SESSION_COOKIE};
@@ -868,6 +868,3 @@ fn bad_request(sentence: &str) -> Response {
     )
         .into_response()
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

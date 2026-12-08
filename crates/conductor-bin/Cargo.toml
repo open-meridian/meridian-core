@@ -55,7 +55,8 @@ meridian-instrument = { path = "../instrument" }
 meridian-sidecar = { path = "../sidecar" }
 # The dashboard's database the preflight's suite opens, and its access the
 # wiring test reads.
-meridian-dashboard = { path = "../dashboard" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-dashboard-admin = { path = "../dashboard-admin" }
 meridian-clock.workspace = true
 meridian-pb.workspace = true
 # The schemas and databases its tests make, dropped with them (PO 65).

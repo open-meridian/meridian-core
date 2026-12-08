@@ -14,12 +14,22 @@ use meridian_domain::v1::{
 };
 use tower::ServiceExt;
 
-use super::*;
 use crate::accounts::Accounts as _;
+use crate::admin::App;
 use crate::clock::{Clock, MINUTE_NS};
+use crate::delegation::Covers;
 use crate::router::router;
-use crate::web::tests::{app_with, body_of, T0};
+use crate::tests::web::{app_with, body_of, T0};
+use crate::web::oauth::*;
 use crate::web::{caller_of, SESSION_COOKIE};
+use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use meridian_access::AccessLevel;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -27,14 +37,14 @@ const BACK: &str = "http://127.0.0.1:53682/callback";
 const HOST_NAME: &str = "dash.firm.example";
 
 /// A clock a test moves.
-pub(in crate::web) struct Moving(pub AtomicI64);
+pub(in crate::tests::web) struct Moving(pub AtomicI64);
 impl Clock for Moving {
     fn now_ns(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
 }
 
-pub(in crate::web) fn records() -> AccessRecords {
+pub(in crate::tests::web) fn records() -> AccessRecords {
     AccessRecords {
         accounts: vec![AccountRecord {
             account_id: "ACC-1".into(),
@@ -85,7 +95,7 @@ pub(in crate::web) fn records() -> AccessRecords {
 /// Ada's account held here, the records making her a deployment admin
 /// writing on oms-1, a dashboard at https://dash.firm.example, and a clock
 /// the test moves (the records read at every moment it moves to).
-pub(in crate::web) fn app() -> (Arc<App>, Arc<Moving>) {
+pub(in crate::tests::web) fn app() -> (Arc<App>, Arc<Moving>) {
     let accounts = crate::accounts::InMemory::default();
     accounts
         .put(&crate::accounts::LocalAccount {
@@ -113,7 +123,7 @@ pub(in crate::web) fn app() -> (Arc<App>, Arc<Moving>) {
 
 /// Moved, and the records read again then, as the dashboard reads them
 /// every 30 seconds.
-pub(in crate::web) fn at(app: &App, clock: &Moving, now: i64) {
+pub(in crate::tests::web) fn at(app: &App, clock: &Moving, now: i64) {
     clock.0.store(now, Ordering::SeqCst);
     app.records.store(records(), now);
 }
@@ -137,7 +147,7 @@ fn routes(app: Arc<App>) -> Router {
     )
 }
 
-pub(in crate::web) async fn send(app: &Arc<App>, request: Request<Body>) -> Response {
+pub(in crate::tests::web) async fn send(app: &Arc<App>, request: Request<Body>) -> Response {
     routes(Arc::clone(app))
         .oneshot(request)
         .await
@@ -213,7 +223,7 @@ fn encoded(value: &str) -> String {
         .collect()
 }
 
-pub(in crate::web) async fn register_cli(app: &Arc<App>) -> String {
+pub(in crate::tests::web) async fn register_cli(app: &Arc<App>) -> String {
     let response = post_json(
         app,
         "/oauth/register",
@@ -315,7 +325,10 @@ async fn exchanged(app: &Arc<App>, client_id: &str, code: &str) -> Response {
 }
 
 /// All the way through, as `meridian connect` goes: the token answer.
-pub(in crate::web) async fn connected(app: &Arc<App>, answer: &str) -> (String, serde_json::Value) {
+pub(in crate::tests::web) async fn connected(
+    app: &Arc<App>,
+    answer: &str,
+) -> (String, serde_json::Value) {
     let client_id = register_cli(app).await;
     let code = coded(app, &client_id, answer).await;
     let response = exchanged(app, &client_id, &code).await;

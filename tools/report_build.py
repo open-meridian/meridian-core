@@ -66,7 +66,7 @@ STORE_SUITES = [
     ("bor", ["-p", "meridian-bor", "--test", "postgres"]),
     ("lake", ["-p", "meridian-lake", "--test", "postgres"]),
     ("config", ["-p", "meridian-config", "--test", "postgres"]),
-    ("dashboard", ["-p", "meridian-dashboard", "--test", "postgres"]),
+    ("dashboard", ["-p", "meridian-dashboard-bin", "--test", "postgres"]),
     ("member", ["-p", "meridian-member", "--test", "postgres", "-p", "meridian-conductor-bin", "--test", "postgres",
                 "--", "grants::", "waiting::", "preflight::", "probe::", "serving::", "scratch::",
                 "database_rights::"]),
