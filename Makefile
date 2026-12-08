@@ -2877,6 +2877,22 @@ chart-check:
 		--show-only templates/conductor.yaml 2>&1)" || { echo "chart-check FAILED: the conductor did not render with the old user kept: $$kept" >&2; exit 1; }; \
 	echo "$$kept" | grep -q "runAsNonRoot: false" && echo "$$kept" | grep -q "runAsUser: 0" \
 		|| { echo "chart-check FAILED: podSecurityContext's runAsNonRoot: false and runAsUser: 0 did not survive into the conductor's pod, so the old user can't be kept" >&2; exit 1; }
+	@# K2b (F4): with a generated key the conductor is Recreate, so its new pod
+	@# mounts the key volume only once the old pod is gone, the volume's one mount
+	@# on its node, and the kubelet gives it the pod's group. With the key in
+	@# key.existingSecret no claim is mounted and its rollout is as before: no
+	@# surge alone, one surge with a standby. (A standby, or ha, with a generated
+	@# key is refused, so the Recreate conductor is always one.)
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	secret="--set key.generate=false --set key.existingSecret=k"; \
+	rollout() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" --show-only templates/conductor.yaml 2>&1 \
+		| awk '/^  strategy:$$/ { f = 1; next } f && !/^    / { exit } f { gsub(/^ +/, ""); printf "%s ", $$0 }'; }; \
+	said="$$(rollout)"; [ "$$said" = "type: Recreate " ] \
+		|| { echo "chart-check FAILED: with a generated key the conductor's rollout is '$$said', not Recreate: its new pod mounts the key volume while the old one holds it, and the kubelet sets no group" >&2; exit 1; }; \
+	said="$$(rollout $$secret)"; [ "$$said" = "type: RollingUpdate rollingUpdate: maxSurge: 0 maxUnavailable: 1 " ] \
+		|| { echo "chart-check FAILED: with key.existingSecret the conductor's rollout is '$$said', not the rolling update with no surge it had" >&2; exit 1; }; \
+	said="$$(rollout $$secret --set resilience.profile=ha)"; [ "$$said" = "type: RollingUpdate rollingUpdate: maxSurge: 1 maxUnavailable: 0 " ] \
+		|| { echo "chart-check FAILED: in ha the conductor's rollout is '$$said', not the rolling update with one surge its standby takes" >&2; exit 1; }
 	@# K2: the backup image names no user (meridian restore builds its own pod on
 	@# it and runs it as root); the chart gives the backup's pod its user,
 	@# backup.runAsUser (the conductor's), and on backup.path none at all, root
@@ -3306,10 +3322,12 @@ chart-check:
 	@# dashboard read the access records from the old one's first-run store,
 	@# which holds nobody, and the administrator the wizard named signed in to
 	@# a home page saying nobody administers it (task
-	@# kernel/upgrading-a-deployment-in-place). No surge, not Recreate: Helm 4's
-	@# server-side apply cannot change an existing Deployment to Recreate.
+	@# kernel/upgrading-a-deployment-in-place). Recreate with a generated key
+	@# (K2b, the rollouts checked above), else no surge. Server-side apply (Helm
+	@# 4) refuses Recreate only over a rolling update Kubernetes filled in; every
+	@# chart since 2026-09-29 states its own, which Recreate replaces.
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null \
-		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-conductor"{c=1} c&&/^      maxSurge: 0$$/{f=1} END{exit !f}' \
+		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-conductor"{c=1} c&&/^(      maxSurge: 0|    type: Recreate)$$/{f=1} END{exit !f}' \
 		|| { echo "chart-check FAILED: the conductor's Deployment surges, so an old conductor answers beside the new one while it waits for its schema" >&2; exit 1; }
 	@# One writer per partition of the book (W9.8): its rollout does not surge
 	@# either, so an old book never journals beside the new one.

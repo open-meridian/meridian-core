@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -2935,6 +2936,47 @@ def rolled_back(s):
     stand_in(False, HELM_ALONE)
 
 
+class AtOnce:
+    """The most pods of a component whose containers may run at any one
+    moment while watched, a pod being stopped counted until its phase is
+    over (Succeeded or Failed) or it is gone: how a rollout replaced them.
+    Recreate makes no new pod before then. Read from the watch's events,
+    not by polling, so a moment with two is never missed between looks."""
+
+    def __init__(self, component):
+        self.most, self.held, self.seen = 0, set(), 0
+        self.watch = subprocess.Popen(
+            ["kubectl", "--namespace", NAMESPACE, "get", "pods", "--watch", "--output-watch-events", "-o", "json",
+             "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component={component}"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+        self.reading = threading.Thread(target=self.read, daemon=True)
+        self.reading.start()
+
+    def read(self):
+        decoder, text = json.JSONDecoder(), ""
+        for line in self.watch.stdout:
+            text += line
+            while text.strip():
+                try:
+                    event, end = decoder.raw_decode(text.lstrip())
+                except ValueError:
+                    break
+                text = text.lstrip()[end:]
+                pod = event.get("object", {})
+                over = event.get("type") == "DELETED" or pod.get("status", {}).get("phase") in ("Succeeded", "Failed")
+                (self.held.discard if over else self.held.add)(pod.get("metadata", {}).get("name"))
+                self.seen += 1
+                self.most = max(self.most, len(self.held))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        time.sleep(2)
+        self.watch.terminate()
+        self.reading.join(timeout=10)
+
+
 def upgraded(s):
     """This checkout's chart and image over the published one, set up and serving.
 
@@ -2953,12 +2995,16 @@ def upgraded(s):
     # the chart takes back its own, as `meridian upgrade-deployment` does.
     conflicts = ["--force-conflicts"] if run(HELM, "version", "--short").startswith("v4") else []
     started = time.time()
-    done = subprocess.run(
-        [HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE,
-         "--reset-then-reuse-values", "--wait", "--timeout", "10m", *conflicts,
-         "--set", f"image.repository={repository}", "--set", f"image.tag={tag}"],
-        capture_output=True, text=True,
-    errors="replace", )
+    # The conductor holds the generated key's volume, which takes the pod's
+    # group only at a mount no other pod on its node holds (K2b, F4): its new
+    # pod is made once the old one is gone (Recreate), never beside it.
+    with AtOnce("conductor") as conductors:
+        done = subprocess.run(
+            [HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE,
+             "--reset-then-reuse-values", "--wait", "--timeout", "10m", *conflicts,
+             "--set", f"image.repository={repository}", "--set", f"image.tag={tag}"],
+            capture_output=True, text=True,
+        errors="replace", )
     for line in (done.stdout + done.stderr).splitlines():
         print(f"    | {line}", flush=True)
     s.check(
@@ -2968,6 +3014,9 @@ def upgraded(s):
     )
     revision = int(json.loads(run(HELM, "status", RELEASE, "--namespace", NAMESPACE, "-o", "json"))["version"])
     rolled_out(s, "upgraded in place")
+    s.check(conductors.seen >= 3 and conductors.most == 1,
+            f"the conductor's old pod had stopped before its new one was made, the key volume's one mount "
+            f"(at most {conductors.most} at once, {conductors.seen} pod events watched)")
 
     def pods():
         return json.loads(kubectl("get", "pods", "-o", "json"))["items"]
