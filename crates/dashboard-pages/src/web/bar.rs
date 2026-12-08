@@ -88,12 +88,9 @@ async fn bar(
         } else {
             "A plugin appears here once a deployment admin sets it up and gives you access."
         };
-        format!("<p class=\"empty\" data-entries=\"0\">{line}</p>")
+        format!("<p class=\"empty\">{line}</p>")
     } else {
-        format!(
-            "<ul class=\"bar-entries panel\" aria-label=\"Widget catalogue\" data-entries=\"{}\">{rows}</ul>",
-            shown.len()
-        )
+        format!("<ul class=\"bar-entries panel\" aria-label=\"Widget catalogue\">{rows}</ul>")
     };
     let paging = paging(first, last_first, shown.len(), &search, &instance);
     let instance_kept = if instance.is_empty() {
@@ -156,7 +153,7 @@ fn page_of(cursor: Option<&String>, rows: usize) -> (usize, usize) {
 /// in a new window or tab (requirement 19).
 fn row(item: &Item) -> String {
     format!(
-        "<li class=\"list-row one-line\" data-instance=\"{id}\"><span class=\"grow\">\
+        "<li class=\"list-row one-line\"><span class=\"grow\">\
          <a class=\"title\" href=\"/plugins/{id}/enter?level={level}\" target=\"_blank\" \
          title=\"{full}\">{name}</a><span class=\"meta\">{id}</span></span>\
          <a class=\"button small\" href=\"/plugins/{id}\" target=\"_blank\" \

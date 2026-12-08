@@ -205,11 +205,15 @@ async fn bar(app: &Arc<App>, path: &str, cookie: &str) -> String {
     body
 }
 
-/// The instances a page's rows name, in order.
+/// The instances a page's rows open, in order, read from each row's first
+/// link: the page carries no data attribute for them.
 fn rows(page: &str) -> Vec<String> {
-    page.split("<li class=\"list-row one-line\" data-instance=\"")
+    page.split("<li class=\"list-row one-line\">")
         .skip(1)
-        .map(|rest| rest.split('"').next().unwrap().to_string())
+        .map(|row| {
+            let link = row.split("href=\"/plugins/").nth(1).unwrap();
+            link.split('/').next().unwrap().to_string()
+        })
         .collect()
 }
 
@@ -258,7 +262,7 @@ async fn a_reader_sees_what_they_may_open_at_their_level_and_nothing_else() {
         let page = bar(&app, path, &cookie).await;
         assert!(rows(&page).is_empty(), "{path}: {page}");
         assert!(page.contains("Nothing you may open matches."), "{page}");
-        assert!(!page.contains("data-instance=\"hidden-1\""), "{page}");
+        assert!(!page.contains("/plugins/hidden-1"), "{page}");
     }
     for path in [
         "/bar?search=ALP",
@@ -298,6 +302,9 @@ async fn the_page_offers_connected_clients_and_sign_out_and_no_desktop_control()
     for absent in ["favourite", "quit", "desktop layout", "layouts"] {
         assert!(!lower.contains(absent), "{absent}: {page}");
     }
+    // Requirement 29's markup comes whole with contract 32; until then the
+    // desktop finds none of it and fails closed.
+    assert!(!page.contains("data-om-bar"), "{page}");
     assert!(
         page.contains("<a href=\"/delegations\" target=\"_blank\">Connected clients</a>"),
         "{page}"
