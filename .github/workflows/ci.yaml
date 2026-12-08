@@ -1072,8 +1072,11 @@ jobs:
           artifacts: images cluster-images
           # The failover, reconfigure and scaled runs' write driver runs in
           # the SDK's interop image (e2e/failover/driver.py).
-          # So does the ha upgrade's, which runs in their harness.
-          names: ${{ matrix.target == 'e2e-cluster-backup' && 'runtime analytics backup-cli' || ((matrix.target == 'e2e-cluster-failover' || matrix.target == 'e2e-cluster-reconfigure' || matrix.target == 'e2e-cluster-scaled' || (matrix.target == 'e2e-cluster-upgrade' && matrix.profile == 'ha')) && 'runtime analytics interop' || 'runtime analytics') }}
+          # So does the ha upgrade's, which runs in their harness. The CLI's
+          # for the backup run, and for the enforced install's `meridian
+          # status` and the tolerant upgrade's `meridian backup` and
+          # `meridian rollback-deployment` (e2e/cluster/run.py).
+          names: ${{ (matrix.target == 'e2e-cluster-backup' || matrix.enforced || (matrix.target == 'e2e-cluster-upgrade' && matrix.profile != 'ha')) && 'runtime analytics backup-cli' || ((matrix.target == 'e2e-cluster-failover' || matrix.target == 'e2e-cluster-reconfigure' || matrix.target == 'e2e-cluster-scaled' || (matrix.target == 'e2e-cluster-upgrade' && matrix.profile == 'ha')) && 'runtime analytics interop' || 'runtime analytics') }}
 
       # Pinned, and checked against the release's own checksum, rather than
       # piping an install script from a branch into a shell; from GitHub's
@@ -1143,13 +1146,16 @@ jobs:
           AGENTS: ${{ matrix.agents || 0 }}
           # The chart the upgrade run starts from, as the tier job read it.
           CHART: ${{ needs.tier.outputs.chart }}
+          # The install where restricted is enforced, ahead of the plain
+          # base install's own (tools/ci_tier.py CLUSTERS, "enforced").
+          ENFORCED: ${{ matrix.enforced && '1' || '' }}
         # Teed to a file the steps after it keep, its exit status unchanged.
         run: |
           set -o pipefail
           zones=""
           if [ "$AGENTS" != 0 ]; then zones="zone-a zone-b zone-c"; fi
           make e2e-cluster-k3d E2E_CLUSTER_TARGET="$TARGET" IMAGES=pulled ${K3S:+E2E_K3S_IMAGE="rancher/k3s:$K3S"} \
-            ${CHART:+E2E_UPGRADE_VERSION="$CHART"} \
+            ${CHART:+E2E_UPGRADE_VERSION="$CHART"} ${ENFORCED:+E2E_CLUSTER_ENFORCED="$ENFORCED"} \
             PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
 
       # k3s's, k3d's and the node's images were all loaded above, so making

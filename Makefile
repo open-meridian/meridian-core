@@ -889,6 +889,10 @@ E2E_PLATFORM_FROM_POD ?= http://host.docker.internal:9290
 # series then held to the closed set (e2e/cluster/run.py's scraped). The
 # base run's alone: the runs below that reuse this target set it empty.
 E2E_CLUSTER_METRICS_PORT ?= 9464
+# 1: the chart installed first where Pod Security's restricted level is
+# enforced (e2e/cluster/run.py, enforced_install). CI's plain base install
+# alone sets it (tools/ci_tier.py CLUSTERS); empty, the run is as before.
+E2E_CLUSTER_ENFORCED ?=
 e2e-cluster: network runtime-image analytics-image
 	@command -v kubectl >/dev/null && kubectl cluster-info >/dev/null 2>&1 \
 		|| { echo "e2e-cluster needs a cluster; point KUBECONFIG at one" >&2; exit 1; }
@@ -936,7 +940,7 @@ e2e-cluster: network runtime-image analytics-image
 	 E2E_EXTERNAL_CONTAINER=$(E2E_EXTERNAL_CONTAINER) E2E_EXTERNAL_PORT=$(E2E_EXTERNAL_PORT) \
 	 E2E_EXTERNAL_PASSWORD=$(E2E_EXTERNAL_PASSWORD) E2E_CLUSTER_HTTP_PORT=$(E2E_CLUSTER_HTTP_PORT) \
 	 E2E_EXTERNAL_HOST=$(E2E_EXTERNAL_HOST) E2E_EXTERNAL_CA=$(E2E_EXTERNAL_CA) \
- E2E_METRICS_PORT=$(E2E_CLUSTER_METRICS_PORT) \
+ E2E_METRICS_PORT=$(E2E_CLUSTER_METRICS_PORT) E2E_ENFORCED_INSTALL=$(E2E_CLUSTER_ENFORCED) \
 		$(PY) e2e/cluster/run.py; \
 	  held=$$?; \
 	  if [ $$held -ne 0 ] || [ -n "$(E2E_CLUSTER_KEEP)" ]; then \
@@ -1058,8 +1062,9 @@ e2e-cluster-oidc:
 # which an upgrade does not change.
 #
 # K2's proof of the volume pods' new owners (v31b item 7; DL 2026-12-07)
-# runs in both: the key, the database, backups on the node beside the WAL
-# archive, the registry and an edge plugin's storage in the tolerant run;
+# runs in both: the key, the database, backups on a claim beside the WAL
+# archive, the registry, an edge plugin's storage, and a deployment of its
+# own on hostPath volumes, which take no group, in the tolerant run;
 # Patroni, JetStream and the archive on a claim in the ha run, after a fresh
 # ha install where restricted is enforced; and in each a rollback to the
 # published chart, written to as root, and a second upgrade. The base is the

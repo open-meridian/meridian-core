@@ -1485,8 +1485,11 @@ def access_rules(s):
 
 # The chart installed where Pod Security's restricted level is enforced (v31b
 # item 7), ahead of this run's own install: each pod holding a volume runs
-# as a numeric user of its own, its fresh claim given the pod's group.
-ENFORCED_INSTALL = True
+# as a numeric user of its own, its fresh claim given the pod's group. A
+# pre-step of one cluster job, the plain base install's (tools/ci_tier.py
+# CLUSTERS, "enforced"), which sets E2E_ENFORCED_INSTALL; the other runs of
+# this harness do what they did before it.
+ENFORCED_INSTALL = os.environ.get("E2E_ENFORCED_INSTALL", "") == "1"
 
 
 def enforced_install(s):

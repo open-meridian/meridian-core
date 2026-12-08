@@ -116,18 +116,29 @@ HARNESS_GROUPS = [
 ]
 # The cluster runs (ruling 1066; the k3s window, ruling 935; step 3b).
 CLUSTERS = [
-    {"target": "e2e-cluster"},
+    # The plain base install, with the chart installed first where Pod
+    # Security's restricted level is enforced (v31b item 7; O-9: a pre-step of
+    # one existing cluster job, this one; e2e/cluster/run.py enforced_install).
+    # A first limit, from its steps: the base install's 20 (the rule below),
+    # and the enforced install's own waits ahead of it, its pods Ready within
+    # 600 s and its namespace gone within 300 s, 15 minutes between them.
+    # Re-set by the rule below, down as well as up, once it has green runs.
+    # The other base installs (external, ldap, oidc, each k3s) run without it.
+    {"target": "e2e-cluster", "enforced": True, "timeout": 35},
     {"target": "e2e-cluster-external"},
     {"target": "e2e-cluster-ldap"},
     {"target": "e2e-cluster-oidc"},
     # The tolerant upgrade from the chart published last, with K2's proof
-    # (the volumes' owners, backups on the node, the registry, an edge
-    # plugin's storage, a rollback to the published chart and back). A first
-    # limit, from the steps K2 adds to the base install's 20: an install
-    # where restricted is enforced, the published chart rendered again, two
-    # more Helm applies, and four backup Jobs and four crane Jobs, each
-    # waiting up to 300-600 s. Re-set by the rule below, down as well as up,
-    # once it has green runs.
+    # (the volumes' owners, backups on a claim, the registry, an edge
+    # plugin's storage and `meridian backup` of it, a rollback to the
+    # published chart and back, and a deployment of its own on hostPath
+    # volumes). A first limit, from the steps K2 adds to the base install's
+    # 20: the published chart rendered again, two more Helm applies, four
+    # backup Jobs and four crane Jobs, each waiting up to 300-600 s; and the
+    # hostPath deployment's install, three Helm applies and a rollback, each
+    # waiting up to 300-420 s. No install where restricted is enforced: the
+    # plain base install alone runs that. Re-set by the rule below, down as
+    # well as up, once it has green runs.
     {"target": "e2e-cluster-upgrade", "timeout": 30},
     {"target": "e2e-cluster-backup"},
     {"target": "e2e-cluster", "k3s": "v1.33.13-k3s2"},
