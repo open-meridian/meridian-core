@@ -2630,7 +2630,7 @@ def backed_up_before(s):
 
 
 def backed_up_after(s, before):
-    """Proof item 4, after: backup.path keeps its root pods (INTERIM(v33)),
+    """Proof item 4, after: backup.path keeps its root pods until v33,
     beside a database now running as 70. The archive serves from what the
     published chart's wrote; a backup made after writes a new sealed file
     and rotates root's (backup.keep 1); the archive lists the base backup
