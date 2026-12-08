@@ -405,8 +405,9 @@ def store_pod(name, command, read_only):
 
 def fill_store():
     """The claim as the launcher makes one for an edge plugin, and records in
-    it as a plugin keeps them: a file of its own, one owned by another user
-    and readable by its group alone, and a directory."""
+    it as a plugin keeps them: a file of its own, a directory, and two files
+    as the SDK writes them, as the plugins' user and group (65532): one
+    readable by its owner alone (0600), one by its group too (0640)."""
     claim = {
         "apiVersion": "v1", "kind": "PersistentVolumeClaim",
         "metadata": {"name": STORE_CLAIM, "namespace": NAMESPACE, "labels": {
@@ -421,13 +422,17 @@ def fill_store():
               "head -c 300000 /dev/urandom >/store/session/messages.log; "
               "echo 'seq 4127' >/store/session/sequence; "
               "head -c 5000 /dev/urandom >/store/statements/2026-10-29.xml; "
-              "chown 65532:65532 /store/statements/2026-10-29.xml; chmod 0640 /store/statements/2026-10-29.xml",
+              "chown 65532:65532 /store/statements/2026-10-29.xml; chmod 0640 /store/statements/2026-10-29.xml; "
+              "head -c 2000 /dev/urandom >/store/session/token; "
+              "chown 65532:65532 /store/session/token; chmod 0600 /store/session/token",
               read_only=False)
 
 
-def store_held():
-    """Every file in the store: its hash, owner, group and mode."""
+def store_held(itself=False):
+    """Every file in the store: its hash, owner, group and mode; and with
+    `itself`, first the store's own directory's owner, group and mode."""
     return store_pod("e2e-store-read",
+                     ("echo \"$(stat -c '%u:%g %a' /store) .\"; " if itself else "") +
                      "cd /store && find . -type f | LC_ALL=C sort | while read -r f; do "
                      "echo \"$(sha256sum \"$f\" | cut -d' ' -f1) $(stat -c '%u:%g %a' \"$f\") $f\"; done",
                      read_only=True)
@@ -601,7 +606,7 @@ def main():
     before = held()
     store_before = store_held() if stores else ""
     if stores:
-        s.check(len(store_before.splitlines()) == 3, f"the store holds three files: {store_before.splitlines()}")
+        s.check(len(store_before.splitlines()) == 4, f"the store holds four files: {store_before.splitlines()}")
     done = cli(workdir, "backup", "--release", RELEASE, "-n", NAMESPACE, "--to", "/work")
     s.check(done.returncode == 0, f"meridian backup --to: exit {done.returncode}")
     if stores:
@@ -702,7 +707,57 @@ def main():
             "the archive moved to the restored database, a new one to it, keeping the one before as history")
     s.check(happens(lambda: "a full base backup taken" in newest_base_backup_log(), 180),
             "and a backup took a base backup of it into the archive")
+    if stores:
+        on_a_claim(s, workdir)
     return verdict(s)
+
+
+BACKUP_CLAIM = "e2e-backups"
+
+
+def on_a_claim(s, workdir):
+    """L: the deployment's backups moved to a claim (backup.existingClaim),
+    where the backup runs as the conductor's user, not as root as on
+    backup.path: the plugin's storage, its files the plugins' user's at 0600
+    and 0640, read by the pod's storage container as that user and group,
+    whole in the sealed file, the claim's own owners and modes as they were.
+    The WAL archive is left off here, so it stays where it was."""
+    print("L: backed up on a claim, the plugin's storage read as its plugins write it", flush=True)
+    claim = {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+             "metadata": {"name": BACKUP_CLAIM, "namespace": NAMESPACE},
+             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "256Mi"}}}}
+    kubectl("create", "-f", "-", input=json.dumps(claim).encode())
+    conflicts = ["--force-conflicts"] if run("helm", "version", "--short").stdout.decode().startswith("v4") else []
+    moved = run("helm", "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
+                "--timeout", "10m", *conflicts, "--set", "backup.path=", "--set", f"backup.existingClaim={BACKUP_CLAIM}",
+                "--set", "backup.walArchive.enabled=false", check=False)
+    s.check(moved.returncode == 0, "the backups moved to a claim (backup.existingClaim)"
+            + ("" if moved.returncode == 0 else f": {moved.stderr.decode(errors='replace')[-300:]}"))
+    if moved.returncode != 0:
+        return
+    wait_for("every component ready", all_ready, seconds=600)
+    before = store_held(itself=True)
+    s.check(len(before.splitlines()) == 5, f"the store holds its four files: {before.splitlines()}")
+    for name in [f for f in os.listdir(workdir) if f.endswith(".meridian-backup")]:
+        os.unlink(os.path.join(workdir, name))
+    done = cli(workdir, "backup", "--release", RELEASE, "-n", NAMESPACE, "--to", "/work")
+    s.check(done.returncode == 0 and f"plugin storage: {STORE_CLAIM}" in done.stdout,
+            f"meridian backup on the claim, the plugin's storage in it: exit {done.returncode}")
+    files = [f for f in os.listdir(workdir) if f.endswith(".meridian-backup")]
+    if done.returncode != 0 or len(files) != 1:
+        return
+    # Opened with the identity, as restore opens it: the storage's tar, as
+    # read, every file with its owner and mode.
+    listed = run("docker", "run", "--rm", "-v", f"{workdir}:/work:ro", "--entrypoint", "sh", BACKUP_IMAGE, "-c",
+                 f"age -d -i /work/identity.txt '/work/{files[0]}' | tar -xOf - ./storage/{STORE_CLAIM}.tar "
+                 "| tar --numeric-owner -tvf -", check=False).stdout.decode(errors="replace")
+    def line_of(name):
+        return next((" ".join(line.split()[:2]) for line in listed.splitlines() if line.endswith(name)), "")
+    s.check(line_of("session/token") == "-rw------- 65532/65532"
+            and line_of("statements/2026-10-29.xml") == "-rw-r----- 65532/65532",
+            f"the sealed file holds the 0600 and the 0640 file, as their owner left them "
+            f"({line_of('session/token') or 'no token'}; {line_of('statements/2026-10-29.xml') or 'no statement'})")
+    s.check(store_held(itself=True) == before, "the claim's files, and its own directory, at the owners and modes they had")
 
 
 # ── J and K: what the core side of `meridian restore --to-time`, of
@@ -879,12 +934,17 @@ def restored_to_a_time(s, before):
     running = deployments()
     began = time.time()
     stopped(running)
+    # On the stopped volume, and left out of the time the restore takes.
+    planting = time.time()
+    s.check(root_group_taken(), "the volume's root given another group, as an older chart left it")
+    began += time.time() - planting
     ok, log = offline("restore-to-time", MERIDIAN_RESTORE_TO_TIME=to)
     s.check(ok, f"the offline Job restored the database to {to}")
     s.check("promoted at" in log and "on timeline" in log, "and said where it was promoted")
     s.check("along timeline 1, the one that held it" in log, "along timeline 1, the one that held the time")
     started(running)
     took = time.time() - began
+    walked(s, "restore-to-time")
     s.check(probe_rows() == held_at_the_time and len(held_at_the_time.splitlines()) == 6,
             "row for row as it stood at the time: the six before it, none after")
     s.check(held()["book"] == before["book"], "the book as it was")
@@ -948,6 +1008,51 @@ def restored_to_a_time(s, before):
              seconds=60)
 
 
+# The database's group (database.fsGroup), which the kubelet gives its
+# volume where the volume's root does not hold it.
+DATABASE_GROUP = "10001"
+MOUNT = "/var/lib/postgresql/data"
+
+
+def root_group_taken():
+    """The root-group plant, on the stopped volume: its root given another
+    group, as an older chart left it, so the next pod mounting it with
+    the database's group has the kubelet walk it (OnRootMismatch) -- every
+    file given the group, and PGDATA left at 2770 -- before the offline
+    Job's start path reads it."""
+    pod = {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "e2e-group-taken", "namespace": NAMESPACE},
+        "spec": {
+            "restartPolicy": "Never",
+            "containers": [{"name": "taken", "image": POSTGRES_IMAGE, "imagePullPolicy": "IfNotPresent",
+                            "command": ["chgrp", "0", MOUNT],
+                            "volumeMounts": [{"name": "data", "mountPath": MOUNT}]}],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": f"data-{FULL}-database-0"}}],
+        },
+    }
+    kubectl("delete", "pod", "e2e-group-taken", "--ignore-not-found", "--wait")
+    kubectl("create", "-f", "-", input=json.dumps(pod).encode())
+    wait_for("the volume's group taken", lambda: out(
+        "get", "pod", "e2e-group-taken", "-o", "jsonpath={.status.phase}") in ("Succeeded", "Failed"), seconds=180)
+    taken = out("get", "pod", "e2e-group-taken", "-o", "jsonpath={.status.phase}") == "Succeeded"
+    kubectl("delete", "pod", "e2e-group-taken", "--wait")
+    return taken
+
+
+def walked(s, act):
+    """After an offline act on a volume root_group_taken planted, with the
+    database started again: the kubelet walked it for the act's Job (the
+    root's group and PGDATA's files the database's again), and the act's
+    start path had Postgres start on it, PGDATA 0700 and owned by 70."""
+    said = kubectl("exec", f"{FULL}-database-0", "-c", "postgres", "--", "sh", "-c",
+                   f'stat -c "%g" {MOUNT} "$PGDATA/PG_VERSION" && stat -c "%a %u" "$PGDATA"',
+                   check=False).stdout.decode().split("\n")
+    s.check(said[:3] == [DATABASE_GROUP, DATABASE_GROUP, "700 70"],
+            f"{act}: the Job's volume walked by the kubelet, the database's group on its root and PGDATA's files, "
+            f"and Postgres started on it, PGDATA 0700 and owned by 70 ({said[:3]})")
+
+
 def checksums_enabled(s, before):
     print("K: page checksums turned on in a database made without them", flush=True)
     s.check(psql("show data_checksums") == "on", "a database this chart makes has page checksums")
@@ -974,6 +1079,7 @@ def checksums_enabled(s, before):
     s.check(out("get", "pod", "e2e-checksums-off", "-o", "jsonpath={.status.phase}") == "Succeeded",
             "page checksums turned off on the stopped volume, as a database made before 3b has none")
     kubectl("delete", "pod", "e2e-checksums-off", "--wait")
+    s.check(root_group_taken(), "the volume's root given another group, as an older chart left it")
     began = time.time()
     ok, log = offline("enable-checksums")
     took = time.time() - began
@@ -983,6 +1089,7 @@ def checksums_enabled(s, before):
     again, log = offline("enable-checksums")
     s.check(again and "on already" in log, "and a second run finds them on and changes nothing")
     started(running)
+    walked(s, "enable-checksums")
     s.check(psql("show data_checksums") == "on", "the database reports page checksums on")
     s.check(probe_rows() == rows and held()["book"] == before["book"], "every row as it was")
 

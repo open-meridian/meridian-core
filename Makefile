@@ -889,6 +889,10 @@ E2E_PLATFORM_FROM_POD ?= http://host.docker.internal:9290
 # series then held to the closed set (e2e/cluster/run.py's scraped). The
 # base run's alone: the runs below that reuse this target set it empty.
 E2E_CLUSTER_METRICS_PORT ?= 9464
+# 1: the chart installed first where Pod Security's restricted level is
+# enforced (e2e/cluster/run.py, enforced_install). CI's plain base install
+# alone sets it (tools/ci_tier.py CLUSTERS); empty, the run is as before.
+E2E_CLUSTER_ENFORCED ?=
 e2e-cluster: network runtime-image analytics-image
 	@command -v kubectl >/dev/null && kubectl cluster-info >/dev/null 2>&1 \
 		|| { echo "e2e-cluster needs a cluster; point KUBECONFIG at one" >&2; exit 1; }
@@ -932,11 +936,11 @@ e2e-cluster: network runtime-image analytics-image
 	 E2E_IDP_ISSUER=http://host.docker.internal:$(E2E_IDP_PORT) \
 	 E2E_BROWSER_IMAGE=$(E2E_BROWSER_IMAGE) \
 	 E2E_DRIVER=$(E2E_DRIVER) E2E_CLI_IMAGE=$(E2E_CLI_IMAGE) \
-	 E2E_UPGRADE_FROM=$(E2E_UPGRADE_FROM) E2E_UPGRADE_VERSION=$(E2E_UPGRADE_VERSION) \
+	 E2E_UPGRADE_FROM=$(E2E_UPGRADE_FROM) E2E_UPGRADE_VERSION=$(E2E_UPGRADE_VERSION) E2E_HOST_PATHS=$(E2E_HOST_PATHS) \
 	 E2E_EXTERNAL_CONTAINER=$(E2E_EXTERNAL_CONTAINER) E2E_EXTERNAL_PORT=$(E2E_EXTERNAL_PORT) \
 	 E2E_EXTERNAL_PASSWORD=$(E2E_EXTERNAL_PASSWORD) E2E_CLUSTER_HTTP_PORT=$(E2E_CLUSTER_HTTP_PORT) \
 	 E2E_EXTERNAL_HOST=$(E2E_EXTERNAL_HOST) E2E_EXTERNAL_CA=$(E2E_EXTERNAL_CA) \
- E2E_METRICS_PORT=$(E2E_CLUSTER_METRICS_PORT) \
+ E2E_METRICS_PORT=$(E2E_CLUSTER_METRICS_PORT) E2E_ENFORCED_INSTALL=$(E2E_CLUSTER_ENFORCED) \
 		$(PY) e2e/cluster/run.py; \
 	  held=$$?; \
 	  if [ $$held -ne 0 ] || [ -n "$(E2E_CLUSTER_KEEP)" ]; then \
@@ -1054,8 +1058,18 @@ e2e-cluster-oidc:
 # to what an upgrade must leave: every pod on the new image, no container
 # restarted, at most three old ReplicaSets a Deployment and no finished Job
 # from an earlier revision. Its own target, so a failure says it was the
-# upgrade; no browser, terminal or plugin, which the install runs already
-# prove and which an upgrade does not change.
+# upgrade; no browser or terminal, which the install runs already prove and
+# which an upgrade does not change.
+#
+# The proof of the volume pods' new owners (v31b item 7)
+# runs in both: the key, the database, backups on a claim beside the WAL
+# archive, the registry and an edge plugin's storage in the tolerant run
+# (hostPath volumes, which take no group, in a run of their own, below);
+# Patroni, JetStream and the archive on a claim in the ha run, after a fresh
+# ha install where restricted is enforced; and in each a rollback to the
+# published chart, written to as root, and a second upgrade. The base is the
+# latest published chart: every chart published before this one wrote these volumes as root,
+# so it stands for the chart dev runs.
 #
 # The chart comes from where `publish` pushes it, the latest version unless
 # E2E_UPGRADE_VERSION names one, and its image from the registry it names: the
@@ -1075,10 +1089,25 @@ e2e-cluster-oidc:
 #     E2E_K3D_AGENTS=3 E2E_K3D_ZONES="zone-a zone-b zone-c"
 E2E_UPGRADE_FROM ?=
 E2E_UPGRADE_VERSION ?=
+E2E_HOST_PATHS ?=
 E2E_PUBLISHED_CHART ?= oci://ghcr.io/open-meridian/charts/meridian-runtime
 E2E_UPGRADE_HA = $(and $(filter e2e-cluster-upgrade,$(E2E_CLUSTER_TARGET)),$(filter ha,$(PROFILE)))
 e2e-cluster-upgrade:
 	@$(if $(filter ha,$(PROFILE)),$(MAKE) --no-print-directory e2e-cluster-failover FAILURE= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART),$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART))
+
+# Storage that takes no group, a run of its own (e2e/cluster/run.py,
+# on_host_paths): a deployment of the published chart with its key, its
+# database's data and its backups (backup.path, the WAL archive beside
+# them) on hostPath volumes, and an edge plugin on an image that names no
+# user, upgraded to this checkout's chart; rolled back by `meridian
+# rollback-deployment` (E2E_CLI_IMAGE, meridian-cli's `e2e` image), and
+# upgraded again with root kept. Nothing enrols, but it runs in
+# e2e-cluster's harness, the platform beside it.
+#
+#   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
+.PHONY: e2e-cluster-upgrade e2e-cluster-host-paths
+e2e-cluster-host-paths:
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) E2E_HOST_PATHS=1
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.
@@ -1165,7 +1194,7 @@ E2E_K3D_HTTP ?= $(E2E_CLUSTER_HTTP_PORT)
 # .e2e-cluster.log when it fails: the backup run's own for that run. CI run
 # 38188494317's backup failure logged no pod at all, read from meridian-e2e,
 # which that run never makes.
-E2E_K3D_NAMESPACE = $(if $(filter e2e-cluster-backup,$(E2E_CLUSTER_TARGET)),$(E2E_BACKUP_NAMESPACE),$(if $(or $(filter e2e-cluster-failover e2e-cluster-scaled e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(E2E_UPGRADE_HA)),$(E2E_FAILOVER_NAMESPACE),$(E2E_CLUSTER_NAMESPACE)))
+E2E_K3D_NAMESPACE = $(if $(filter e2e-cluster-backup,$(E2E_CLUSTER_TARGET)),$(E2E_BACKUP_NAMESPACE),$(if $(or $(filter e2e-cluster-failover e2e-cluster-scaled e2e-cluster-reconfigure,$(E2E_CLUSTER_TARGET)),$(E2E_UPGRADE_HA)),$(E2E_FAILOVER_NAMESPACE),$(if $(filter e2e-cluster-host-paths,$(E2E_CLUSTER_TARGET)),$(E2E_CLUSTER_NAMESPACE)-hostpath,$(E2E_CLUSTER_NAMESPACE))))
 # Agents beside the server, and the zones they are labelled into, one each
 # in order (step 3b): the HA configuration's runs make three, in three
 # zones. None by default: one node, as a desktop runs.
@@ -1493,17 +1522,22 @@ e2e-cluster-reconfigure:
 
 # The write driver runs in the SDK's interop image (e2e/failover/driver.py),
 # loaded into the cluster beside the runtime's: in every profile, the scaled
-# run's too from stage T (its write-scale step's load).
+# run's too from stage T (its write-scale step's load). As a numeric user
+# that is not root, as the chart holds every plugin pod to runAsNonRoot
+# and the interop image names no user of its own: a layer on it says one.
 E2E_FAILOVER_DRIVEN = yes
+E2E_DRIVER_IMAGE := meridian-e2e-driver:local
 e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-image) $(if $(E2E_FAILOVER_DRIVEN),interop-image)
 	@ctx="$$(kubectl config current-context 2>/dev/null)"; \
 	case "$$ctx" in k3d-*|kind-*) ;; \
 	*) echo "e2e-cluster-failover: the kube context is '$$ctx', which is not a k3d or kind cluster's. It stops, pauses and cuts nodes: run it on a cluster made for it, make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-failover" >&2; exit 1;; esac
 	@$(if $(filter tolerant,$(PROFILE)),:,echo "e2e-cluster-failover: building the database's image under Patroni" && $(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null)
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_CHART_IMAGES) $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(INTEROP_IMAGE)),:)
+	@$(if $(E2E_FAILOVER_DRIVEN),printf 'FROM %s\nUSER 10001:0\n' "$(INTEROP_IMAGE)" | $(DOCKER) build -q -t $(E2E_DRIVER_IMAGE) - >/dev/null \
+		|| { echo "e2e-cluster-failover: the write driver's image did not build on $(INTEROP_IMAGE)" >&2; exit 1; },:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_CHART_IMAGES) $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(E2E_DRIVER_IMAGE)),:)
 	@kubectl delete namespace $(E2E_FAILOVER_NAMESPACE) --ignore-not-found --wait >/dev/null 2>&1
 	@rm -f .e2e-failover-claims.jsonl .e2e-failover-figures.jsonl .e2e-failover-history.edn .e2e-failover-book.log .e2e-elle-*.log .e2e-said-*.log .e2e-shards-*.log
-	@E2E_NAMESPACE=$(E2E_FAILOVER_NAMESPACE) E2E_INTEROP_IMAGE=$(INTEROP_IMAGE) E2E_IMAGE=$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) \
+	@E2E_NAMESPACE=$(E2E_FAILOVER_NAMESPACE) E2E_INTEROP_IMAGE=$(E2E_DRIVER_IMAGE) E2E_IMAGE=$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) \
 	 E2E_POSTGRES_IMAGE=$(E2E_POSTGRES_IMAGE) PROFILE=$(PROFILE) FAILURE=$(FAILURE) E2E_K3D_CLUSTER=$(E2E_K3D_CLUSTER) E2E_K3D_SUBNET=$(E2E_K3D_SUBNET) \
 	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) \
 	 E2E_SHARED_PATH=$(if $(E2E_K3D_SHARED),$(E2E_K3D_SHARED_PATH)) E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK) \
@@ -2784,9 +2818,11 @@ chart-check:
 			|| { echo "chart-check FAILED: the chart renders no migration for $$store" >&2; \
 			     echo "  each store verifies its schema and refuses to serve without one" >&2; exit 1; }; \
 	done
-	@$(HELM_TEMPLATE) check deploy/chart $(CHART_VALUES) 2>/dev/null \
+	@# A uid the chart names is a value's, each emptied for a cluster that
+	@# assigns its own (database, broker, registry and backup runAsUser).
+	@$(HELM_TEMPLATE) check deploy/chart $(CHART_VALUES) --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser= 2>/dev/null \
 		| grep -q "runAsUser" \
-		&& { echo "chart-check FAILED: the chart pins a uid by default" >&2; \
+		&& { echo "chart-check FAILED: the chart pins a uid that no value empties" >&2; \
 		     echo "  OpenShift assigns each namespace its own range and refuses a pod asking outside it" >&2; exit 1; } \
 		|| true
 	@# v31b item 7, the restricted chart's first part. Every pod and container
@@ -2794,9 +2830,11 @@ chart-check:
 	@# `restricted` level: on the default render and on those bringing what it
 	@# does not (ha with the stores' readers, a sidecars[] entry with storage and
 	@# one without, shards, a backup with its WAL archive); and to OpenShift's restricted-v2 on the same with the chart's
-	@# fixed fsGroup unset. tools/chart_restricted.py lists the pods that may
+	@# fixed users and groups unset, backup.path's there without the WAL
+	@# archive, which the chart refuses with no database user (its archive
+	@# runs as root, which restricted-v2 refuses anyway). tools/chart_restricted.py lists the pods that may
 	@# still break a check (the registry's node proxy until v33, the rest until
-	@# K2); an unlisted violation fails, so does a listed one nothing breaks,
+	@# this chart); an unlisted violation fails, so does a listed one nothing breaks,
 	@# and against the base the list only shrinks. Each check is red on a
 	@# planted violation (--self-test), and the judgement on this render, and
 	@# so is each volume pod's seccomp profile, planted Unconfined in that pod alone.
@@ -2810,13 +2848,16 @@ chart-check:
 	sharded="--set sidecars[0].instanceId=feed-1 --set sidecars[0].roles={data} --set sidecars[0].plugin.image=example/plugin:1 \
 		--set sidecars[0].shards=2 --set sidecars[0].standby=true --set pluginStorage.enabled=false"; \
 	backup="--set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true"; \
-	renders() { for extra in "" "$$ha" "$$plugins" "$$sharded" "$$backup"; do \
+	claimed="--set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true"; \
+	renders() { for extra in "" "$$ha" "$$plugins" "$$sharded" "$${onpath:-$$backup}" "$$claimed"; do \
 		made="$$($(HELM_TEMPLATE) check deploy/chart $$base $$extra "$$@" 2>&1)" \
 			|| { echo "chart-check FAILED: the restricted check's render ($$extra $$*) did not render: $$made" >&2; return 1; }; \
 		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; done; }; \
 	all="$$(renders)" || exit 1; \
 	echo "$$all" | $(PY) tools/chart_restricted.py restricted --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))" || exit 1; \
-	unset="$$(renders --set pluginStorage.fsGroup=)" || exit 1; \
+	unset="$$(onpath="--set backup.recipient=age1check --set backup.path=/b"; renders --set pluginStorage.fsGroup= --set conductor.fsGroup= --set database.fsGroup= --set backup.fsGroup= \
+		--set broker.fsGroup= --set registry.fsGroup= --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser=)" \
+		|| exit 1; \
 	echo "$$unset" | $(PY) tools/chart_restricted.py restricted-v2 || exit 1; \
 	for plant in '{ sub(/runAsNonRoot: true$$/, "runAsNonRoot: false") } 1' '{ sub(/type: RuntimeDefault$$/, "type: Unconfined") } 1' \
 		'/^      securityContext:$$/ { print "      hostNetwork: true" } 1'; do \
@@ -2836,7 +2877,138 @@ chart-check:
 			/^---/ { flush() } index($$0, m) { gsub(/RuntimeDefault/, "Unconfined") } { doc = doc $$0 "\n" } END { flush() }' \
 			| $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null | grep -q "$${plant#*=}: seccompProfile_restricted" \
 			|| { echo "chart-check FAILED: the restricted check passed $${plant#*=} with an Unconfined seccomp profile planted, so it proves nothing" >&2; exit 1; }; \
+	done; \
+	echo "$$all" | awk '/^# chart-check: a render ends$$/ { n++ } n == 5' \
+		| awk 'function flush() { if (index(doc, "templates/backup.yaml")) sub(/runAsNonRoot: true/, "runAsNonRoot: false", doc); printf "%s", doc; doc = "" } \
+			/^---/ { flush() } { doc = doc $$0 "\n" } END { flush() }' \
+		| $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null | grep -q "^chart_restricted FAILED (restricted): backup: runAsNonRoot" \
+		|| { echo "chart-check FAILED: the restricted check passed the backup as root on a render with backup.path unset: backup.path's interim (NODE_PATH_EXCEPTIONS) must hold only where it is set" >&2; exit 1; }
+	@# One group on each volume (conductor, key Job, backup and database
+	@# share theirs), refused by name where two pods sharing one differ; two
+	@# shapes that can't start refused by name too: a backup with no group
+	@# reading plugin storage written in pluginStorage.fsGroup's, and the
+	@# database with no user where its WAL archive is on backup.path; and
+	@# what podSecurityContext names wins, runAsNonRoot: false included, so an
+	@# administrator keeps the old user on storage that takes no group.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	for planted in "--set backup.recipient=a --set backup.existingClaim=c --set backup.fsGroup=2000=key volume" \
+		"--set backup.recipient=a --set backup.existingClaim=c --set backup.walArchive.enabled=true --set key.generate=false --set key.existingSecret=k --set database.fsGroup=2000=WAL archive"; do \
+		said="$$($(HELM_TEMPLATE) check deploy/chart $$base $${planted%=*} 2>&1)" \
+			&& { echo "chart-check FAILED: the chart rendered two groups on one volume ($${planted%=*})" >&2; exit 1; }; \
+		echo "$$said" | grep -q "$${planted##*=}" \
+			|| { echo "chart-check FAILED: two groups on one volume ($${planted%=*}) were refused without naming the $${planted##*=}: $$said" >&2; exit 1; }; \
+	done; \
+	for planted in "--set backup.recipient=a --set backup.existingClaim=c --set backup.fsGroup= --set conductor.fsGroup==backup.fsGroup is empty and pluginStorage.fsGroup" \
+		"--set backup.recipient=a --set backup.path=/b --set backup.walArchive.enabled=true --set database.runAsUser==database.runAsUser is empty and the WAL archive is kept on backup.path"; do \
+		said="$$($(HELM_TEMPLATE) check deploy/chart $$base $${planted%=*} 2>&1)" \
+			&& { echo "chart-check FAILED: the chart rendered a shape that can't start ($${planted%=*})" >&2; exit 1; }; \
+		echo "$$said" | grep -q "$${planted##*=}" \
+			|| { echo "chart-check FAILED: $${planted%=*} was refused without saying '$${planted##*=}': $$said" >&2; exit 1; }; \
+	done; \
+	kept="$$($(HELM_TEMPLATE) check deploy/chart $$base --set podSecurityContext.runAsNonRoot=false --set podSecurityContext.runAsUser=0 \
+		--show-only templates/conductor.yaml 2>&1)" || { echo "chart-check FAILED: the conductor did not render with the old user kept: $$kept" >&2; exit 1; }; \
+	echo "$$kept" | grep -q "runAsNonRoot: false" && echo "$$kept" | grep -q "runAsUser: 0" \
+		|| { echo "chart-check FAILED: podSecurityContext's runAsNonRoot: false and runAsUser: 0 did not survive into the conductor's pod, so the old user can't be kept" >&2; exit 1; }
+	@# With a generated key the conductor is Recreate, so its new pod
+	@# mounts the key volume only once the old pod is gone, the volume's one mount
+	@# on its node, and the kubelet gives it the pod's group. With the key in
+	@# key.existingSecret no claim is mounted and its rollout is as before: no
+	@# surge alone, one surge with a standby. (A standby, or ha, with a generated
+	@# key is refused, so the Recreate conductor is always one.)
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	secret="--set key.generate=false --set key.existingSecret=k"; \
+	rollout() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" --show-only templates/conductor.yaml 2>&1 \
+		| awk '/^  strategy:$$/ { f = 1; next } f && !/^    / { exit } f { gsub(/^ +/, ""); printf "%s ", $$0 }'; }; \
+	said="$$(rollout)"; [ "$$said" = "type: Recreate " ] \
+		|| { echo "chart-check FAILED: with a generated key the conductor's rollout is '$$said', not Recreate: its new pod mounts the key volume while the old one holds it, and the kubelet sets no group" >&2; exit 1; }; \
+	said="$$(rollout $$secret)"; [ "$$said" = "type: RollingUpdate rollingUpdate: maxSurge: 0 maxUnavailable: 1 " ] \
+		|| { echo "chart-check FAILED: with key.existingSecret the conductor's rollout is '$$said', not the rolling update with no surge it had" >&2; exit 1; }; \
+	said="$$(rollout $$secret --set resilience.profile=ha)"; [ "$$said" = "type: RollingUpdate rollingUpdate: maxSurge: 1 maxUnavailable: 0 " ] \
+		|| { echo "chart-check FAILED: in ha the conductor's rollout is '$$said', not the rolling update with one surge its standby takes" >&2; exit 1; }
+	@# The key volume, a few files, takes the pod's group at every mount
+	@# (Always) on the conductor and the key Job, so a marker root wrote while
+	@# rolled back is the conductor's group's again; the backup's pod, whose
+	@# policy covers the large backup claim too, stays OnRootMismatch.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set backup.recipient=age1check --set backup.existingClaim=c"; \
+	policy() { $(HELM_TEMPLATE) check deploy/chart $$base --show-only templates/$$1 2>&1 | grep -m1 'fsGroupChangePolicy:' | awk '{ print $$2 }'; }; \
+	for pod in conductor.yaml=Always key-job.yaml=Always backup.yaml=OnRootMismatch; do \
+		said="$$(policy $${pod%=*})"; [ "$$said" = "$${pod#*=}" ] \
+			|| { echo "chart-check FAILED: $${pod%=*}'s pod changes its volumes' group '$$said', not $${pod#*=}" >&2; exit 1; }; \
 	done
+	@# Plugin storage is read for a backup as its plugins write it, by
+	@# the pod's storage container as user and group pluginStorage.fsGroup
+	@# (65532), ahead of the backup's own container, which mounts none of it and
+	@# stops by name where a CLI mounts it there (files/backup.sh). As root, as
+	@# the backup, on backup.path, and where backup.runAsUser is 0, as the
+	@# backup is.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set backup.recipient=age1check"; \
+	reader() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" --show-only templates/backup.yaml 2>&1 \
+		| awk '/^            - name: storage$$/ { f = 1 } f && /^          containers:$$/ { exit } f && /^ +(runAs[A-Za-z]*|add):/ { gsub(/^ +/, ""); printf "%s ", $$0 }'; }; \
+	said="$$(reader --set backup.existingClaim=c)"; [ "$$said" = "runAsUser: 65532 runAsGroup: 65532 runAsNonRoot: true " ] \
+		|| { echo "chart-check FAILED: the backup's pod reads no plugin storage as user and group 65532 ('$$said')" >&2; exit 1; }; \
+	said="$$(reader --set backup.path=/b)"; [ "$$said" = "add: [DAC_READ_SEARCH] " ] \
+		|| { echo "chart-check FAILED: on backup.path the storage container does not read as root, as the backup does ('$$said')" >&2; exit 1; }; \
+	said="$$(reader --set backup.existingClaim=c --set backup.runAsUser=0)"; [ "$$said" = "add: [DAC_READ_SEARCH] " ] \
+		|| { echo "chart-check FAILED: with backup.runAsUser 0 the storage container does not read as root, as the backup does ('$$said')" >&2; exit 1; }; \
+	grep -q 'Take the backup with meridian 0.1.67 or later' deploy/chart/files/backup.sh \
+		|| { echo "chart-check FAILED: backup.sh does not stop, naming the CLI version needed, where storage is mounted on its container" >&2; exit 1; }
+	@# The backup image names no user (meridian restore builds its own pod on
+	@# it and runs it as root); the chart gives the backup's pod its user,
+	@# backup.runAsUser (the conductor's), and on backup.path none at all, root
+	@# by the image as before, with no pin the restricted lists would hold.
+	@! grep -q '^USER' deploy/backup/Dockerfile \
+		|| { echo "chart-check FAILED: the backup image names a USER, and meridian restore's pod, built on it, runs as root" >&2; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set backup.recipient=age1check"; \
+	pod() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" --show-only templates/backup.yaml 2>&1 \
+		| awk '/^          securityContext:$$/ { f = 1; next } f && !/^            / { exit } f'; }; \
+	claimed="$$(pod --set backup.existingClaim=c)"; \
+	echo "$$claimed" | grep -qx '            runAsUser: 10001' \
+		|| { echo "chart-check FAILED: off backup.path the backup's pod does not run as backup.runAsUser (10001): $$claimed" >&2; exit 1; }; \
+	onpath="$$(pod --set backup.path=/b --set backup.walArchive.enabled=true)"; \
+	[ -n "$$onpath" ] && ! echo "$$onpath" | grep -qE 'runAsUser|runAsNonRoot' \
+		|| { echo "chart-check FAILED: on backup.path the backup's pod names a user, where it runs as root by its image: $$onpath" >&2; exit 1; }; \
+	archived="$$($(HELM_TEMPLATE) check deploy/chart $$base --set backup.path=/b --set backup.walArchive.enabled=true \
+		--show-only templates/database.yaml 2>&1)"; \
+	echo "$$archived" | awk '/^      securityContext:$$/ { f = 1; next } f && !/^        / { exit } f' | grep -qE 'runAsUser|runAsNonRoot' \
+		&& { echo "chart-check FAILED: with the WAL archive on backup.path the database's pod names a user, where its archive runs as root by its image" >&2; exit 1; }; \
+	echo "$$archived" | grep -qx '            runAsUser: 70' \
+		|| { echo "chart-check FAILED: with the WAL archive on backup.path the database's container does not name its own user (70)" >&2; exit 1; }
+	@# Each database start the chart renders -- Patroni's, the lone server's
+	@# under internal TLS (in postgres:16-alpine, and in the Patroni image where it
+	@# archives), the WAL archive's beside either and the backup's archive step --
+	@# run in its image as its pod's user (database.runAsUser, 70) with its
+	@# container's capabilities, its volumes laid out as the kubelet lays them out
+	@# (tools/chart_starts.py): what a start makes is on a volume its pod mounts,
+	@# never in the image's /run, which is root's; and each key it copies there
+	@# is in a directory of its own that no group or other user opens, never on
+	@# the volume's own root, its group's (--private-keys). Red with the TLS
+	@# copy's volume moved away. And root kept where asked: with a component's
+	@# runAsUser 0, or podSecurityContext's, each of its pods runs as root as the
+	@# published chart ran it, and its starts step down as root.
+	@$(PY) tools/chart_starts.py --self-test >/dev/null || { $(PY) tools/chart_starts.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set tls.internal.enabled=true"; \
+	archive="--set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true"; \
+	ha="$$archive --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false"; \
+	path="--set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true"; \
+	renders() { for extra in "$$@"; do $(HELM_TEMPLATE) check deploy/chart $$base $$extra || return 1; \
+		printf -- '---\n# chart-check: a render ends\n'; done; }; \
+	all="$$(renders "" "$$archive" "$$ha" "--set database.runAsUser=0" "$$archive --set database.runAsUser=0" \
+		"$$ha --set database.runAsUser=0" "$$ha --set podSecurityContext.runAsUser=0" "$$path")" \
+		|| { echo "chart-check FAILED: the database starts' renders did not render" >&2; exit 1; }; \
+	echo "$$all" | $(PY) tools/chart_starts.py --expect database.sh --expect archive.sh --expect archive-backup.sh \
+		--expect database-offline.sh --expect entrypoint --private-keys >/dev/null \
+		|| { echo "chart-check FAILED: a database start stopped before its mark as its pod's user (above)" >&2; exit 1; }; \
+	echo "$$all" | sed 's|mountPath: /run/meridian-tls$$|mountPath: /run/elsewhere|' | $(PY) tools/chart_starts.py >/dev/null 2>&1 \
+		&& { echo "chart-check FAILED: the starts ran to their marks with the TLS copy's volume moved away, so the check proves nothing" >&2; exit 1; }; \
+	for kept in "database.runAsUser=database database-offline" "backup.runAsUser=backup" "conductor.runAsUser=conductor key" \
+		"broker.runAsUser=broker" "registry.runAsUser=registry" \
+		"podSecurityContext.runAsUser=database database-offline backup conductor key broker registry"; do \
+		pods=""; for pod in $${kept#*=}; do pods="$$pods --root-kept $$pod"; done; \
+		renders "$$archive --set $${kept%%=*}=0" | $(PY) tools/chart_starts.py $$pods >/dev/null \
+			|| { echo "chart-check FAILED: with $${kept%%=*} 0 a pod did not run as root as the published chart ran it (above)" >&2; exit 1; }; \
+	done; \
+	renders "$$ha --set podSecurityContext.runAsUser=0" | $(PY) tools/chart_starts.py --root-kept broker-jetstream >/dev/null \
+		|| { echo "chart-check FAILED: with podSecurityContext.runAsUser 0 the ha broker did not run as root as the published chart ran it (above)" >&2; exit 1; }
 	@# Telemetry, off until the admin sets it (the observability spec; the PO's
 	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
 	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what
@@ -3212,10 +3384,12 @@ chart-check:
 	@# dashboard read the access records from the old one's first-run store,
 	@# which holds nobody, and the administrator the wizard named signed in to
 	@# a home page saying nobody administers it (task
-	@# kernel/upgrading-a-deployment-in-place). No surge, not Recreate: Helm 4's
-	@# server-side apply cannot change an existing Deployment to Recreate.
+	@# kernel/upgrading-a-deployment-in-place). Recreate with a generated key
+	@# (the rollouts checked above), else no surge. Server-side apply (Helm
+	@# 4) refuses Recreate only over a rolling update Kubernetes filled in; every
+	@# chart since 2026-09-29 states its own, which Recreate replaces.
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null \
-		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-conductor"{c=1} c&&/^      maxSurge: 0$$/{f=1} END{exit !f}' \
+		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-conductor"{c=1} c&&/^(      maxSurge: 0|    type: Recreate)$$/{f=1} END{exit !f}' \
 		|| { echo "chart-check FAILED: the conductor's Deployment surges, so an old conductor answers beside the new one while it waits for its schema" >&2; exit 1; }
 	@# One writer per partition of the book (W9.8): its rollout does not surge
 	@# either, so an old book never journals beside the new one.
@@ -3912,8 +4086,8 @@ chart-check:
 		|| { echo "chart-check FAILED: the compose files' broker is not pinned exactly to nats:2.10.29-alpine, as the chart's is (item 191's review, finding 9): $$composed" >&2; exit 1; }; \
 	[ "$$(echo "$$ha" | grep -c 'kind: PodDisruptionBudget')" = 11 ] \
 		|| { echo "chart-check FAILED: the ha profile renders $$(echo "$$ha" | grep -c 'kind: PodDisruptionBudget') disruption budgets, not 11 (six stores, the database, the broker, the dashboard, two analytics sets)" >&2; exit 1; }; \
-	echo "$$ha" | grep -q "runAsUser" \
-		&& { echo "chart-check FAILED: the ha profile pins a uid" >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser= 2>/dev/null | grep -q "runAsUser" \
+		&& { echo "chart-check FAILED: the ha profile pins a uid that no value empties" >&2; exit 1; }; \
 	over="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set lake.standby=0 \
 		--set broker.replicas=1 --set broker.jetstream.replicas=0 --set database.brought.standbys=0 --set dashboard.replicaCount=1 2>/dev/null)" \
 		|| { echo "chart-check FAILED: the ha profile did not render with its counts overridden" >&2; exit 1; }; \

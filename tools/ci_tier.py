@@ -116,12 +116,47 @@ HARNESS_GROUPS = [
 ]
 # The cluster runs (ruling 1066; the k3s window, ruling 935; step 3b).
 CLUSTERS = [
-    {"target": "e2e-cluster"},
+    # The plain base install, with the chart installed first where Pod
+    # Security's restricted level is enforced (v31b item 7; a pre-step of one
+    # existing cluster job, this one; e2e/cluster/run.py enforced_install).
+    # A first limit, the sum of its parts: the base install's 20 (the rule
+    # below) and the enforced install's longest waits ahead of it, its pods
+    # Ready within 600 s and its namespace gone within 300 s, 15 minutes.
+    # Re-set by the rule below, down as well as up, once it has green runs.
+    # The other base installs (external, ldap, oidc, each k3s) run without it.
+    {"target": "e2e-cluster", "enforced": True, "timeout": 35},
     {"target": "e2e-cluster-external"},
     {"target": "e2e-cluster-ldap"},
     {"target": "e2e-cluster-oidc"},
-    {"target": "e2e-cluster-upgrade"},
+    # The tolerant upgrade from the chart published last, with the proof
+    # (the volumes' owners, backups on a claim, the registry, an edge
+    # plugin's storage and `meridian backup` of it, a rollback to the
+    # published chart and back). A first limit, from typical durations,
+    # not the waits' bounds: the job's whole run on main before these
+    # steps, 10.0 minutes (merge-queue run 48090195120), and the steps'
+    # typical times, estimated from that run's Helm applies and Jobs, 12
+    # minutes (the published chart rendered again 1, two Helm applies 2,
+    # four backup and four crane Jobs 4, `meridian backup` 1, the rollback
+    # and the second upgrade with their checks 2, the database started again
+    # 2): 22, under 30. No install where restricted is enforced: the plain
+    # base install alone runs that. Re-set by the rule below, down as well
+    # as up, once it has green runs.
+    {"target": "e2e-cluster-upgrade", "timeout": 30},
     {"target": "e2e-cluster-backup"},
+    # Storage that takes no group: a deployment of the published chart of
+    # its own on hostPath volumes, its backups on backup.path with the WAL
+    # archive, and an edge plugin on an image that names no user, upgraded,
+    # rolled back and upgraded again (e2e/cluster/run.py, on_host_paths).
+    # A first limit, from typical durations, not the waits' bounds: the
+    # cluster, the images and the platform before the run starts, 4.6
+    # minutes (that same run's, to its first step); the deployment's
+    # install, three Helm applies, a rollback and its teardown, 7 minutes,
+    # estimated from that run's applies; its four backups' steps, the
+    # archive's stanza twice, two backup Jobs and the database's rollout,
+    # 3 minutes; the plugin's three states, 1 minute: 15.6, rounded up to
+    # five. Re-set by the rule below, down as well as up, once it has green
+    # runs.
+    {"target": "e2e-cluster-host-paths", "timeout": 20},
     {"target": "e2e-cluster", "k3s": "v1.33.13-k3s2"},
     {"target": "e2e-cluster", "k3s": "v1.34.12-k3s1"},
     {"target": "e2e-cluster", "k3s": "v1.35.9-k3s1"},
@@ -138,10 +173,17 @@ CLUSTERS = [
     {"target": "e2e-cluster-failover", "profile": "tolerant", "timeout": 30},
     {"target": "e2e-cluster-failover", "profile": "ha", "agents": 3, "timeout": 50},
     # The ha upgrade in place from the chart published last (v31b item 7,
-    # the volume pods' upgrade proof), on the failover runs' cluster: its
-    # limit a first one, between the reconfigure run's and the failover ha
-    # run's, until it has green runs of its own to be set from.
-    {"target": "e2e-cluster-upgrade", "profile": "ha", "agents": 3, "timeout": 45},
+    # the volume pods' upgrade proof), on the failover runs' cluster, now
+    # with a fresh ha install where restricted is enforced before it, and a
+    # rollback to the published chart and a second upgrade after it. A first
+    # limit, the sum of its parts: the job's slowest green run on main
+    # before these steps, 11.7 minutes (merge-queue runs of 2026-12-08), and
+    # the added steps' longest waits, 55 minutes (the enforced install's
+    # settle up to 900 s, its stanza up to 300 s and its uninstall up to
+    # 300 s; the rollback and the second upgrade up to 900 s each): 66.7,
+    # rounded up to five. Re-set by the rule above, down as well as up, once
+    # it has green runs.
+    {"target": "e2e-cluster-upgrade", "profile": "ha", "agents": 3, "timeout": 70},
 ]
 
 
@@ -179,7 +221,7 @@ RULES: list[tuple[list[str], dict]] = [
     (["e2e/backup/*"],
      {"clusters": ["e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["crates/first-run/*", "e2e/first-run/*"],
-     {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:6]}),
+     {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:7]}),
     # The dashboard and the crates it is built from: its settings pages, its
     # ways in, the harness's suites.
     (["crates/dashboard-base/*", "crates/dashboard-sign-in/*", "crates/dashboard-admin/*", "crates/dashboard-pages/*",
@@ -202,7 +244,7 @@ RULES: list[tuple[list[str], dict]] = [
       "crates/street-migrations/*", "e2e/tickets/*", "e2e/one-id/*", "e2e/service-account/*", "e2e/archive/*"],
      {"harness": ["tickets"]}),
     (["crates/member/*", "crates/*-bin/*", "crates/launcher/*"],
-     {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:6] + FAILOVER}),
+     {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:7] + FAILOVER}),
 ]
 
 
