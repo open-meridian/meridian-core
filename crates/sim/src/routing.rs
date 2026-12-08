@@ -91,7 +91,13 @@
 //! - `TwoReroutes` (the re-route published twice): R6 at the broker;
 //! - `HeldAhead` (a held copy answers a read whose `read_after` is ahead of
 //!   it): `behind-read-after`; `KeepsHeldCopy` (keeps its seat and copy
-//!   after a refused commit): `held-after-drop`;
+//!   after a refused commit), `KeepsCopyOnLease` (the same after the Lease
+//!   shows another holder) and `KeepsCopyRoutedAbove` (keeps its copy after
+//!   a request routed above its token): `held-after-drop`, each by its own
+//!   signal. The fourth signal, the feed showing the seat taken, has no
+//!   variant: the feed replaces the member's view, so its view no longer
+//!   gives it the seat's token and no held copy can answer; that signal's
+//!   cut-off is implied by the view, and cannot fail in this model;
 //! - `StaleFold` (the new owner's copy is the one its compare-and-set saw,
 //!   with no read at the raise and no held-state check):
 //!   `fold-missing-commit`.
@@ -155,11 +161,15 @@ pub enum Design {
     HeldAhead,
     /// Planted: a refused commit leaves the seat and its held copies.
     KeepsHeldCopy,
+    /// Planted: the Lease showing another holder leaves them too.
+    KeepsCopyOnLease,
+    /// Planted: a request routed above its token leaves its held copy.
+    KeepsCopyRoutedAbove,
     /// Planted: the new owner folds from its compare-and-set, not its raise.
     StaleFold,
 }
 
-const DESIGNS: [Design; 15] = [
+const DESIGNS: [Design; 17] = [
     Design::Record,
     Design::UncheckedOwn,
     Design::BorrowedToken,
@@ -174,6 +184,8 @@ const DESIGNS: [Design; 15] = [
     Design::TwoReroutes,
     Design::HeldAhead,
     Design::KeepsHeldCopy,
+    Design::KeepsCopyOnLease,
+    Design::KeepsCopyRoutedAbove,
     Design::StaleFold,
 ];
 
@@ -361,8 +373,9 @@ struct World {
     flight: Vec<(Duration, Flight)>,
     log: BTreeMap<(&'static str, u64), Vec<Logged>>,
     lost: BTreeSet<(&'static str, u64)>,
-    /// Since when a drop signal cut each member's held copy of an item.
-    dropped: BTreeMap<(&'static str, usize), Duration>,
+    /// Since when, and by which signal, a drop signal cut each member's
+    /// held copy of an item.
+    dropped: BTreeMap<(&'static str, usize), (Duration, &'static str)>,
     /// Requests sent to a settled owner: (owner, group, first publish).
     settled: BTreeMap<(&'static str, u64), (&'static str, usize, Duration)>,
     broken: Vec<String>,
@@ -596,18 +609,29 @@ impl World {
         }
     }
 
+    /// Whether the planted variant keeps its held copies (and its seat)
+    /// when `signal` reaches it.
+    fn keeps(&self, signal: &str) -> bool {
+        match self.design {
+            Design::KeepsHeldCopy => signal == "dropped on a refused commit",
+            Design::KeepsCopyOnLease => signal == "dropped on the Lease",
+            Design::KeepsCopyRoutedAbove => signal == "dropped on a routed token above",
+            _ => false,
+        }
+    }
+
     /// A drop signal reached `name` for `items`: their held copies are cut
     /// off from then (M2 5 rule 5).
     fn drop_held(&mut self, name: &'static str, items: &[usize], signal: &'static str) {
         let mut had = false;
         for &item in items {
-            self.dropped.insert((name, item), now());
+            self.dropped.insert((name, item), (now(), signal));
             had |= self.members[name].held.contains_key(&item);
         }
         if had {
             self.count(signal);
         }
-        if self.design == Design::KeepsHeldCopy && signal == "dropped on a refused commit" {
+        if self.keeps(signal) {
             return;
         }
         for item in items {
@@ -627,7 +651,7 @@ impl World {
             .filter(|i| view.assignments[*i].group == group)
             .collect();
         self.drop_held(name, &items, signal);
-        if self.design == Design::KeepsHeldCopy && signal == "dropped on a refused commit" {
+        if self.keeps(signal) {
             return;
         }
         self.member(name).group = None;
@@ -904,8 +928,18 @@ impl World {
                     let held = access.own == Some(access.head)
                         && self.named.contains(&(item, access.head, name));
                     if !access.admitted || !held {
+                        // The record's own owner at the head's token, its
+                        // view behind the switch, is the instant move's
+                        // artefact; any other member is deposed.
+                        let owner = self.record.owner(item) == Some(name)
+                            && self.record.token(item) == access.head;
+                        let deposed = if owner {
+                            ""
+                        } else {
+                            ", not the record's owner there"
+                        };
                         wrong = Some(format!(
-                            "holding {:?}, the head at {}",
+                            "holding {:?}, the head at {}{deposed}",
                             access.own, access.head
                         ));
                     }
@@ -923,9 +957,9 @@ impl World {
                     if self.store.heads[&item] > mark.0 {
                         self.count("known gap: held answers after the raise");
                     }
-                    if let Some(since) = self.dropped.get(&(name, item)) {
+                    if let Some((since, signal)) = self.dropped.get(&(name, item)) {
                         self.broken.push(format!(
-                            "held-after-drop: {name} answered {}'s read {} of item {item} from its held copy at {}, cut off at {since:?}",
+                            "held-after-drop: {name} answered {}'s read {} of item {item} from its held copy at {}, cut off at {since:?}, {signal}",
                             ask.asker, ask.id, mark.0
                         ));
                     }
@@ -1565,6 +1599,11 @@ fn fast_tier() {
 /// where its reason needs one, is above 0); that seed run again gives the
 /// same history.
 fn planted(design: Design, kind: &str, count: Option<&str>) {
+    planted_by(design, kind, "", count);
+}
+
+/// As `planted`, the break bound to its reason: its words include `by`.
+fn planted_by(design: Design, kind: &str, by: &str, count: Option<&str>) {
     let mut seen = 0;
     let mut found = None;
     for seed in world::fast() {
@@ -1577,7 +1616,7 @@ fn planted(design: Design, kind: &str, count: Option<&str>) {
             found = outcome
                 .broken
                 .iter()
-                .find(|b| b.starts_with(&prefix))
+                .find(|b| b.starts_with(&prefix) && b.contains(by))
                 .map(|b| (seed, b.clone(), outcome.digest));
         }
         if found.is_some() && (count.is_none() || seen > 0) {
@@ -1590,9 +1629,16 @@ fn planted(design: Design, kind: &str, count: Option<&str>) {
     eprintln!("routing {design:?}: red at seed {seed}: {first}");
 }
 
+/// Bound to a deposed member: the target serving before its view has the
+/// move (the instant move's artefact) is not the planted defect.
 #[test]
 fn unchecked_own() {
-    planted(Design::UncheckedOwn, "non-owner-answered", None);
+    planted_by(
+        Design::UncheckedOwn,
+        "non-owner-answered",
+        "not the record's owner there",
+        None,
+    );
 }
 
 #[test]
@@ -1656,7 +1702,32 @@ fn held_ahead() {
 
 #[test]
 fn keeps_held_copy() {
-    planted(Design::KeepsHeldCopy, "held-after-drop", None);
+    planted_by(
+        Design::KeepsHeldCopy,
+        "held-after-drop",
+        "dropped on a refused commit",
+        None,
+    );
+}
+
+#[test]
+fn keeps_copy_on_lease() {
+    planted_by(
+        Design::KeepsCopyOnLease,
+        "held-after-drop",
+        "dropped on the Lease",
+        None,
+    );
+}
+
+#[test]
+fn keeps_copy_routed_above() {
+    planted_by(
+        Design::KeepsCopyRoutedAbove,
+        "held-after-drop",
+        "dropped on a routed token above",
+        None,
+    );
 }
 
 #[test]
