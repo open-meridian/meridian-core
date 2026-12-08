@@ -122,8 +122,12 @@ CLUSTERS = [
     {"target": "e2e-cluster-oidc"},
     # The tolerant upgrade from the chart published last, with K2's proof
     # (the volumes' owners, backups on the node, the registry, an edge
-    # plugin's storage, a rollback to the published chart and back): a first
-    # limit, half again the base installs' slowest, until it has green runs.
+    # plugin's storage, a rollback to the published chart and back). A first
+    # limit, from the steps K2 adds to the base install's 20: an install
+    # where restricted is enforced, the published chart rendered again, two
+    # more Helm applies, and four backup Jobs and four crane Jobs, each
+    # waiting up to 300-600 s. Re-set by the rule below, down as well as up,
+    # once it has green runs.
     {"target": "e2e-cluster-upgrade", "timeout": 30},
     {"target": "e2e-cluster-backup"},
     {"target": "e2e-cluster", "k3s": "v1.33.13-k3s2"},
@@ -145,7 +149,11 @@ CLUSTERS = [
     # the volume pods' upgrade proof), on the failover runs' cluster: its
     # limit a first one, until it has green runs of its own to be set from.
     # K2b adds a fresh ha install where restricted is enforced before it, and
-    # a rollback to the published chart and a second upgrade after it.
+    # a rollback to the published chart and a second upgrade after it: 75
+    # is the 45 before K2b and those steps' own waits (the enforced install's
+    # settle up to 900 s, its stanza up to 300 s and its uninstall up to five
+    # minutes; the rollback and the second upgrade up to 900 s each).
+    # Re-set by the rule above, down as well as up, once it has green runs.
     {"target": "e2e-cluster-upgrade", "profile": "ha", "agents": 3, "timeout": 75},
 ]
 
