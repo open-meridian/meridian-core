@@ -1,0 +1,29 @@
+[package]
+name = "meridian-dashboard-pages"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's pages: signing in, delegations, its OAuth endpoints and the password reset"
+
+[lib]
+doctest = false
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-dashboard-admin = { path = "../dashboard-admin" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+meridian-domain.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+prost.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+meridian-clock.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

@@ -10,7 +10,7 @@
 //! They fail loudly when it is missing rather than skipping: a test that
 //! quietly does not run is how a gate reports success without doing its job.
 
-use meridian_dashboard::directory::{Directory, Failure};
+use meridian_dashboard_bin::directory::{Directory, Failure};
 
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const ALICE: &str = "uid=alice,ou=people,dc=example,dc=org";

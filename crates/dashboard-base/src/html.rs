@@ -2303,7 +2303,7 @@ mod tests {
 
     /// A page with a plugin's twelve tabs, written where
     /// `MERIDIAN_TABS_OUT` says, for a browser to check the row fits
-    /// (ruling 729): `cargo test -p meridian-dashboard -- --ignored
+    /// (ruling 729): `cargo test -p meridian-dashboard-base -- --ignored
     /// a_page_with_a_long_tab_row`.
     #[test]
     #[ignore]

@@ -114,7 +114,7 @@ fn routes(source: &str) -> Vec<String> {
 #[test]
 fn every_route_of_a_plugins_area_its_holds_and_its_lifecycle_names_its_tool_or_its_exception() {
     let sources = [
-        include_str!("../../web.rs"),
+        include_str!("../../../../dashboard-pages/src/web.rs"),
         include_str!("../../../../dashboard-admin/src/admin.rs"),
         include_str!("../../../../dashboard-admin/src/catalogue.rs"),
         include_str!("../../../../dashboard-admin/src/archive.rs"),
@@ -297,7 +297,10 @@ fn no_tool_in_any_catalogue_sends_what_changes_who_holds_access() {
     // Every module /mcp calls through: core's tools, and the transport to a
     // plugin's.
     for (file, source) in [
-        ("mcp.rs", include_str!("../../mcp.rs")),
+        (
+            "mcp.rs",
+            include_str!("../../../../dashboard-mcp/src/mcp.rs"),
+        ),
         (
             "tools.rs",
             include_str!("../../../../dashboard-admin/src/tools.rs"),

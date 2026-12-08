@@ -1944,8 +1944,9 @@ dependencies = [
  "meridian-clock",
  "meridian-conductor",
  "meridian-config",
- "meridian-dashboard",
+ "meridian-dashboard-admin",
  "meridian-dashboard-migrations",
+ "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
  "meridian-instrument",
@@ -1994,39 +1995,6 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "meridian-dashboard"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "ed25519-dalek",
- "http",
- "meridian-access",
- "meridian-budget",
- "meridian-bus",
- "meridian-changes",
- "meridian-clock",
- "meridian-dashboard-admin",
- "meridian-dashboard-base",
- "meridian-dashboard-sign-in",
- "meridian-domain",
- "meridian-first-run",
- "meridian-pb",
- "meridian-sidecar",
- "postgres",
- "prost 0.13.5",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tonic",
- "tower",
  "tracing",
 ]
 
@@ -2089,17 +2057,73 @@ name = "meridian-dashboard-bin"
 version = "0.1.0"
 dependencies = [
  "axum",
- "meridian-dashboard",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "meridian-access",
+ "meridian-budget",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-mcp",
+ "meridian-dashboard-pages",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
  "meridian-first-run",
  "meridian-member",
+ "meridian-pb",
+ "meridian-sidecar",
+ "postgres",
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "tonic",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
+name = "meridian-dashboard-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "meridian-access",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
+ "meridian-pb",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "meridian-dashboard-migrations"
 version = "0.1.0"
+
+[[package]]
+name = "meridian-dashboard-pages"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "meridian-access",
+ "meridian-bus",
+ "meridian-clock",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
+ "prost 0.13.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "meridian-dashboard-sign-in"

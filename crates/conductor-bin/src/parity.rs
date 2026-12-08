@@ -600,9 +600,9 @@ fn each_stamped_instance_field_is_held_by_its_store() {
 #[test]
 fn the_dashboard_binary_serves_its_operations_not_served_yet() {
     let dashboard = include_str!("../../dashboard-bin/src/main.rs");
-    let call = squeezed("meridian_dashboard::not_served::serve(&app.bus);");
+    let call = squeezed("meridian_dashboard_bin::not_served::serve(&app.bus);");
     assert!(
         dashboard.lines().any(|line| squeezed(line) == call),
-        "the dashboard binary serves meridian_dashboard::not_served's stubs"
+        "the dashboard binary serves meridian_dashboard_bin::not_served's stubs"
     );
 }

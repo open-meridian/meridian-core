@@ -6,9 +6,13 @@ use axum::http::Request;
 use meridian_domain::v1::{AccessRecords, Permission, UserGroup};
 use tower::ServiceExt;
 
-use super::*;
+use crate::admin::App;
+use crate::first_run::REDEEM_CLAIM_CODE;
 use crate::router::router;
-use crate::web::tests::{app_holding_ada, app_with, T0};
+use crate::tests::web::{app_holding_ada, app_with, T0};
+use axum::http::StatusCode;
+use meridian_domain::v1::{ClaimCodePurpose, RedeemClaimCodeReply, RedeemClaimCodeRequest};
+use prost::Message;
 
 /// Ada's local login holding deployment admin, which a reset reaches.
 fn local_admins() -> AccessRecords {

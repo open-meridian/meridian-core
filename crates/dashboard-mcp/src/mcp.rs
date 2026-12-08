@@ -682,6 +682,3 @@ async fn plugin_call(
 ) -> Value {
     plugin_call_as(app, caller, instance, declared, level, arguments, "").await
 }
-
-#[cfg(test)]
-mod tests;

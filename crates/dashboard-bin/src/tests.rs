@@ -12,3 +12,9 @@ mod prepared;
 mod service_accounts;
 mod tickets;
 mod tools;
+
+/// The MCP surface, served by the dashboard's router.
+mod mcp;
+
+/// The pages' ways in, served by the dashboard's router.
+mod web;

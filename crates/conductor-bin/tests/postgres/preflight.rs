@@ -49,7 +49,7 @@ fn migrated(tag: &str) -> Scratch {
         .unwrap()
         .migrate(&SystemClock)
         .unwrap();
-    meridian_dashboard::database::Database::connect(&url, 1)
+    meridian_dashboard_sign_in::database::Database::connect(&url, 1)
         .unwrap()
         .migrate(&SystemClock)
         .unwrap();

@@ -17,15 +17,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use meridian_dashboard::accounts::{Accounts as _, InPostgres};
-use meridian_dashboard::custody::Custody;
-use meridian_dashboard::database::{Database, Unverified};
-use meridian_dashboard::delegation::{self, DelegationStore, Delegations};
-use meridian_dashboard::directory::Directory;
-use meridian_dashboard::oidc::{Oidc, OidcConfig};
-use meridian_dashboard::plugins::Plugins;
-use meridian_dashboard::signing::Signer;
-use meridian_dashboard::{
+use meridian_dashboard_bin::accounts::{Accounts as _, InPostgres};
+use meridian_dashboard_bin::custody::Custody;
+use meridian_dashboard_bin::database::{Database, Unverified};
+use meridian_dashboard_bin::delegation::{self, DelegationStore, Delegations};
+use meridian_dashboard_bin::directory::Directory;
+use meridian_dashboard_bin::oidc::{Oidc, OidcConfig};
+use meridian_dashboard_bin::plugins::Plugins;
+use meridian_dashboard_bin::signing::Signer;
+use meridian_dashboard_bin::{
     refresh, refresh_forever, router, App, RecordsCache, Sessions, WizardSession,
 };
 use meridian_member::{
@@ -74,7 +74,7 @@ fn run() -> Result<(), String> {
     // The dashboard's signing key, made once by the chart's Job: the public
     // half into the ConfigMap every sidecar mounts, the private half into the
     // Secret only the dashboard mounts, and the Job's rights given up
-    // (meridian_dashboard::signing).
+    // (meridian_dashboard_bin::signing).
     if std::env::args().nth(1).as_deref() == Some("signing-key") {
         let secret = required("MERIDIAN_DASHBOARD_SIGNING_SECRET")?;
         let config_map = required("MERIDIAN_DASHBOARD_KEYS_CONFIG_MAP")?;
@@ -85,7 +85,7 @@ fn run() -> Result<(), String> {
             .enable_all()
             .build()
             .map_err(|failed| failed.to_string())?
-            .block_on(meridian_dashboard::signing::provision(
+            .block_on(meridian_dashboard_bin::signing::provision(
                 &cluster,
                 &secret,
                 &config_map,
@@ -93,10 +93,10 @@ fn run() -> Result<(), String> {
                 now_ns(),
             ))?;
         match done {
-            meridian_dashboard::signing::Provisioned::Made(key_id) => {
+            meridian_dashboard_bin::signing::Provisioned::Made(key_id) => {
                 tracing::info!(key_id, "the dashboard's signing key is made")
             }
-            meridian_dashboard::signing::Provisioned::Kept => {
+            meridian_dashboard_bin::signing::Provisioned::Kept => {
                 tracing::info!("the dashboard already has a signing key; nothing was changed")
             }
         }
@@ -137,7 +137,7 @@ fn run() -> Result<(), String> {
     // Installed for development (spec/live-plugin-development, ruling 2):
     // every page says so from the first.
     if var("MERIDIAN_DEVELOPMENT").as_deref() == Some("true") {
-        meridian_dashboard::html::mark_development();
+        meridian_dashboard_bin::html::mark_development();
         tracing::info!("a development deployment: every page says so");
     }
     // Plugins' pages, each on a host of its own below this dashboard's
@@ -145,29 +145,30 @@ fn run() -> Result<(), String> {
     // listens are needed; the second names `{instance}`. Without either, the
     // dashboard serves no plugin pages and says so when one is opened.
     let plugins = match (public_url.is_empty(), var("MERIDIAN_PLUGIN_FRONT_DOOR")) {
-        (false, Some(front_door)) => match meridian_dashboard::plugins::pages_possible(&public_url)
-        {
-            // Said and carried on: everything else a dashboard does works at
-            // an IP address, and refusing to start would take it all away.
-            Err(reason) => {
-                tracing::warn!("no plugin pages: {reason}");
-                None
-            }
-            Ok(()) => {
-                let key =
-                    var("MERIDIAN_DASHBOARD_SIGNING_KEY_DIR").unwrap_or_else(|| SIGNING_KEY.into());
-                let plugins = Plugins::new(&public_url, &front_door, Signer::at(key))?;
-                if !plugins.frames() {
-                    tracing::warn!(
-                        %public_url,
-                        "this dashboard's host has no domain, so a browser keeps no framed \
-                         plugin page's session: plugins open in a window of their own. A name \
-                         like meridian.localhost frames them"
-                    );
+        (false, Some(front_door)) => {
+            match meridian_dashboard_bin::plugins::pages_possible(&public_url) {
+                // Said and carried on: everything else a dashboard does works at
+                // an IP address, and refusing to start would take it all away.
+                Err(reason) => {
+                    tracing::warn!("no plugin pages: {reason}");
+                    None
                 }
-                Some(plugins)
+                Ok(()) => {
+                    let key = var("MERIDIAN_DASHBOARD_SIGNING_KEY_DIR")
+                        .unwrap_or_else(|| SIGNING_KEY.into());
+                    let plugins = Plugins::new(&public_url, &front_door, Signer::at(key))?;
+                    if !plugins.frames() {
+                        tracing::warn!(
+                            %public_url,
+                            "this dashboard's host has no domain, so a browser keeps no framed \
+                             plugin page's session: plugins open in a window of their own. A name \
+                             like meridian.localhost frames them"
+                        );
+                    }
+                    Some(plugins)
+                }
             }
-        },
+        }
         _ => {
             tracing::info!(
                 "no plugin pages: they need MERIDIAN_DASHBOARD_URL and MERIDIAN_PLUGIN_FRONT_DOOR"
@@ -179,12 +180,12 @@ fn run() -> Result<(), String> {
     // one-kit.md, Q2): served on every plugin host and on this one, whose
     // own pages take their tokens from it. A build outside the image has
     // none, and says so; its pages are unstyled, and nothing else changes.
-    let kit = match meridian_dashboard::kit::Kit::at(
-        var("MERIDIAN_UI_DIR").unwrap_or_else(|| meridian_dashboard::kit::IN_IMAGE.into()),
+    let kit = match meridian_dashboard_bin::kit::Kit::at(
+        var("MERIDIAN_UI_DIR").unwrap_or_else(|| meridian_dashboard_bin::kit::IN_IMAGE.into()),
     ) {
         Ok(kit) => {
             tracing::info!(version = kit.version(), "serving the plugin UI kit");
-            meridian_dashboard::html::use_kit(kit.base());
+            meridian_dashboard_bin::html::use_kit(kit.base());
             Some(Arc::new(kit))
         }
         Err(reason) => {
@@ -195,7 +196,7 @@ fn run() -> Result<(), String> {
     // The deployment's own registry, which a plugin's image is pushed to
     // through this dashboard (W8.1).
     let registry = match var("MERIDIAN_REGISTRY_UPSTREAM") {
-        Some(base) => Some(Arc::new(meridian_dashboard::catalogue::Registry::new(
+        Some(base) => Some(Arc::new(meridian_dashboard_bin::catalogue::Registry::new(
             base,
         )?)),
         None => None,
@@ -331,7 +332,7 @@ fn run() -> Result<(), String> {
     // idleness (ruling 854); in memory without one.
     let sessions = match &database {
         Some(database) => Sessions::keeping(
-            Arc::new(meridian_dashboard::session::InPostgres::on(
+            Arc::new(meridian_dashboard_bin::session::InPostgres::on(
                 database.clone(),
             )),
             now_ns(),
@@ -342,11 +343,11 @@ fn run() -> Result<(), String> {
     // plugin page's one-time code, an agent's authorisation -- beside them
     // (step 3b), so any copy of the dashboard answers a step another began;
     // in memory without one.
-    let in_flight: Arc<dyn meridian_dashboard::in_flight::InFlightStore> = match &database {
-        Some(database) => Arc::new(meridian_dashboard::in_flight::InPostgres::on(
+    let in_flight: Arc<dyn meridian_dashboard_bin::in_flight::InFlightStore> = match &database {
+        Some(database) => Arc::new(meridian_dashboard_bin::in_flight::InPostgres::on(
             database.clone(),
         )),
-        None => Arc::new(meridian_dashboard::in_flight::InMemory::default()),
+        None => Arc::new(meridian_dashboard_bin::in_flight::InMemory::default()),
     };
     // Plugin pages' sessions beside them (ruling 855), each ending with the
     // session it came from, so a page left open works on after a restart.
@@ -359,42 +360,42 @@ fn run() -> Result<(), String> {
     });
     // Tickets beside them (contract v13), so a ticket, its notes and a
     // person's notices outlive a restart; in memory without one.
-    let ticket_store: Arc<dyn meridian_dashboard::tickets::TicketStore> = match &database {
-        Some(database) => Arc::new(meridian_dashboard::tickets::InPostgres::on(
+    let ticket_store: Arc<dyn meridian_dashboard_bin::tickets::TicketStore> = match &database {
+        Some(database) => Arc::new(meridian_dashboard_bin::tickets::InPostgres::on(
             database.clone(),
         )),
-        None => Arc::new(meridian_dashboard::tickets::InMemory::default()),
+        None => Arc::new(meridian_dashboard_bin::tickets::InMemory::default()),
     };
     // Prepared changes, the admins' levels and each person's own settings
     // beside them (contract v20); in memory without one.
-    let prepared_store: Arc<dyn meridian_dashboard::prepared::store::PreparedStore> =
+    let prepared_store: Arc<dyn meridian_dashboard_bin::prepared::store::PreparedStore> =
         match &database {
-            Some(database) => Arc::new(meridian_dashboard::prepared::store::InPostgres::on(
+            Some(database) => Arc::new(meridian_dashboard_bin::prepared::store::InPostgres::on(
                 database.clone(),
             )),
-            None => Arc::new(meridian_dashboard::prepared::store::InMemory::default()),
+            None => Arc::new(meridian_dashboard_bin::prepared::store::InMemory::default()),
         };
     // Service accounts and each role's "runs as" beside them (contract
     // v21); in memory without one.
     // A latency or backlog episode's notices beside them (contract v28;
     // W4.16, ruling 427); in memory without one.
     if let Some(database) = &database {
-        meridian_dashboard::latency::notices::keep_in(Arc::new(
-            meridian_dashboard::latency::notices::InPostgres::on(database.clone()),
+        meridian_dashboard_bin::latency::notices::keep_in(Arc::new(
+            meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone()),
         ));
         // The professional test's answers and who could use each dataset
         // each month (contract v28; W10.1, W10.13); in memory without one.
-        meridian_dashboard::data_use::keep_in(Arc::new(
-            meridian_dashboard::data_use::store::InPostgres::on(database.clone()),
+        meridian_dashboard_bin::data_use::keep_in(Arc::new(
+            meridian_dashboard_bin::data_use::store::InPostgres::on(database.clone()),
         ));
     }
     let service_account_store: Arc<
-        dyn meridian_dashboard::service_accounts::store::ServiceAccountStore,
+        dyn meridian_dashboard_bin::service_accounts::store::ServiceAccountStore,
     > = match &database {
-        Some(database) => Arc::new(meridian_dashboard::service_accounts::store::InPostgres::on(
-            database.clone(),
-        )),
-        None => Arc::new(meridian_dashboard::service_accounts::store::InMemory::default()),
+        Some(database) => Arc::new(
+            meridian_dashboard_bin::service_accounts::store::InPostgres::on(database.clone()),
+        ),
+        None => Arc::new(meridian_dashboard_bin::service_accounts::store::InMemory::default()),
     };
     let accounts = match (&accounts_url, &database) {
         (Some(_), Some(database)) => {
@@ -416,7 +417,7 @@ fn run() -> Result<(), String> {
                     .map_err(|failed| format!("the dashboard's database: {failed}"))?;
                 if existing.is_none() {
                     store
-                        .put(&meridian_dashboard::accounts::LocalAccount {
+                        .put(&meridian_dashboard_bin::accounts::LocalAccount {
                             name: name.clone(),
                             display_name: var("MERIDIAN_LOCAL_ACCOUNT_DISPLAY_NAME")
                                 .unwrap_or_else(|| name.clone()),
@@ -429,7 +430,7 @@ fn run() -> Result<(), String> {
                     tracing::info!(name, "made the first administrator's account");
                 }
             }
-            Some(Arc::new(store) as Arc<dyn meridian_dashboard::accounts::Accounts>)
+            Some(Arc::new(store) as Arc<dyn meridian_dashboard_bin::accounts::Accounts>)
         }
         // Refused above: the branch needs the address, and has it.
         (Some(_), None) => unreachable!("accounts are on and no database was connected"),
@@ -445,14 +446,14 @@ fn run() -> Result<(), String> {
         let delegations = Arc::new(
             Delegations::keeping(delegation_store.clone()).in_flight(Arc::clone(&in_flight)),
         );
-        let tickets = Arc::new(meridian_dashboard::tickets::Tickets::keeping(
+        let tickets = Arc::new(meridian_dashboard_bin::tickets::Tickets::keeping(
             ticket_store.clone(),
         ));
-        let prepared = Arc::new(meridian_dashboard::prepared::Prepared::keeping(
+        let prepared = Arc::new(meridian_dashboard_bin::prepared::Prepared::keeping(
             prepared_store.clone(),
         ));
         let service_accounts = Arc::new(
-            meridian_dashboard::service_accounts::ServiceAccounts::keeping(
+            meridian_dashboard_bin::service_accounts::ServiceAccounts::keeping(
                 service_account_store.clone(),
             ),
         );
@@ -472,7 +473,7 @@ fn run() -> Result<(), String> {
         // A delegation's rows recorded before access per role, rewritten once
         // to name each plugin's role, after the first records read (W6.17).
         meridian_member::background(
-            meridian_dashboard::delegation::rewrite_once_records_are_read(
+            meridian_dashboard_bin::delegation::rewrite_once_records_are_read(
                 Arc::clone(&delegations),
                 Arc::clone(&records),
                 clock.clone(),
@@ -486,12 +487,12 @@ fn run() -> Result<(), String> {
         let owing_clock = clock.clone();
         meridian_member::background(meridian_member::again_every(
             "the release before's removals could not be given their records",
-            meridian_dashboard::delegation::REMOVALS_OWED_EVERY,
+            meridian_dashboard_bin::delegation::REMOVALS_OWED_EVERY,
             move || {
                 let owing = Arc::clone(&owing);
                 let clock = owing_clock.clone();
                 async move {
-                    meridian_dashboard::delegation::removals_owed(&owing, clock.as_ref()).await
+                    meridian_dashboard_bin::delegation::removals_owed(&owing, clock.as_ref()).await
                 }
             },
         ));
@@ -500,10 +501,10 @@ fn run() -> Result<(), String> {
         // heard from now on (W2.1, W2.8, W4.8). Subscribed before anything
         // else is started, since what is said before then is not heard.
         let custody = Arc::new(Custody::default());
-        meridian_dashboard::custody::listen(&bus, Arc::clone(&custody));
+        meridian_dashboard_bin::custody::listen(&bus, Arc::clone(&custody));
         // And what each plugin's sidecar says of it (W4.8, W6.10).
-        let health = Arc::new(meridian_dashboard::health::Health::default());
-        meridian_dashboard::health::listen(&bus, Arc::clone(&health));
+        let health = Arc::new(meridian_dashboard_bin::health::Health::default());
+        meridian_dashboard_bin::health::listen(&bus, Arc::clone(&health));
 
         let sweeping = Arc::clone(&sessions);
         let sweeping_delegations = Arc::clone(&delegations);
@@ -572,14 +573,14 @@ fn run() -> Result<(), String> {
         // Whether an instance of several pods has a lease right to run
         // under (step 3d): the Launch sheet and the launch tool offer
         // shards and a standby pod only where it has.
-        meridian_dashboard::registry::set_lease_right(
+        meridian_dashboard_bin::registry::set_lease_right(
             meridian_member::resilience::values_from_env()
                 .filter(|values| values.stated)
                 .map(|values| values.lease_right()),
         );
         let app = Arc::new(App {
-            admin: Arc::new(meridian_dashboard::admin::Admin {
-                sign_in: Arc::new(meridian_dashboard::sign_in::SignIn {
+            admin: Arc::new(meridian_dashboard_bin::admin::Admin {
+                sign_in: Arc::new(meridian_dashboard_bin::sign_in::SignIn {
                     first_run,
                     wizard: Arc::new(WizardSession::suggesting(
                         var("MERIDIAN_DASHBOARD_SUGGESTED_URL").unwrap_or_default(),
@@ -611,16 +612,16 @@ fn run() -> Result<(), String> {
         // A plugin's filing and its read-back, answered on the bus for the
         // instance its sidecar names (W4.12): the first topics the
         // dashboard answers.
-        meridian_dashboard::tickets::plugin::serve(Arc::clone(&app.admin));
+        meridian_dashboard_bin::tickets::plugin::serve(Arc::clone(&app.admin));
         // Contract 31's operations the dashboard answers whose build is
         // v32's (F-P6), each UNIMPLEMENTED by a stub of its own.
-        meridian_dashboard::not_served::serve(&app.bus);
+        meridian_dashboard_bin::not_served::serve(&app.bus);
         // Core's latency monitor (contract v28; W4.16): every plugin's
         // ReportLatency, merged for the Age tab and dashboard__read_data_age.
-        meridian_dashboard::latency::serve(Arc::clone(&app.admin));
+        meridian_dashboard_bin::latency::serve(Arc::clone(&app.admin));
         // Its judge: each whole minute, each episode opened or closed a
         // notice to the people it concerns (W4.16; ruling 427).
-        meridian_member::keep(meridian_dashboard::latency::notices::judge_forever(
+        meridian_member::keep(meridian_dashboard_bin::latency::notices::judge_forever(
             Arc::clone(&app.admin),
         ));
         // Each component's and plugin's health, asked of the conductor each
@@ -629,18 +630,18 @@ fn run() -> Result<(), String> {
         // to the people who look after it.
         // A gap's notice, once per gap, to every deployment admin (W10.14;
         // contract v30, stage D; `gap_found`, ruled 2026-11-11).
-        meridian_member::keep(meridian_dashboard::dataset_gaps::judge_forever(Arc::clone(
-            &app.admin,
-        )));
-        meridian_member::keep(meridian_dashboard::component_health::judge_forever(
+        meridian_member::keep(meridian_dashboard_bin::dataset_gaps::judge_forever(
+            Arc::clone(&app.admin),
+        ));
+        meridian_member::keep(meridian_dashboard_bin::component_health::judge_forever(
             Arc::clone(&app.admin),
         ));
         // The prepared change a page was opened from, and a person's own
         // settings (W4.14, W6.31, contract v20).
-        meridian_dashboard::prepared::serve(Arc::clone(&app.admin));
+        meridian_dashboard_bin::prepared::serve(Arc::clone(&app.admin));
         // A plugin's act called as its role's service account (W4.15,
         // contract v21): made, prepared or refused naming the field.
-        meridian_dashboard::service_accounts::admission::serve(Arc::clone(&app.admin));
+        meridian_dashboard_bin::service_accounts::admission::serve(Arc::clone(&app.admin));
         // The service accounts read once, so whom their prepared changes are
         // shown to is known from the start.
         if let Err(failed) = app.service_accounts.accounts().await {
@@ -657,10 +658,10 @@ fn run() -> Result<(), String> {
                 lapsing.prepared.sweep(&lapsing, now_ns()).await;
                 // And what a service account no longer active left pending
                 // (contract v21).
-                meridian_dashboard::service_accounts::sweep(&lapsing, now_ns()).await;
+                meridian_dashboard_bin::service_accounts::sweep(&lapsing, now_ns()).await;
                 // Who could use each dataset now, kept for the month
                 // (contract v28; W10.13).
-                meridian_dashboard::data_use::sweep(&lapsing, now_ns()).await;
+                meridian_dashboard_bin::data_use::sweep(&lapsing, now_ns()).await;
             }
         });
         let app = router(app);

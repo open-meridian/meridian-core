@@ -172,14 +172,21 @@ deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes"
 dev = ["meridian-clock"]
 relinks = ["meridian-dashboard-bin"]
 
-# INTERIM(v31b): the rest of the dashboard is one crate until it is cut into its pages and MCP crates.
-[crates.meridian-dashboard]
+# The pages: signing in, delegations, the OAuth endpoints and the password
+# reset, each request's timing line, and the operations not served yet.
+[crates.meridian-dashboard-pages]
 kind = "component"
 component = "dashboard"
 deps = ["meridian-access", "meridian-bus", "meridian-dashboard-admin", "meridian-dashboard-base",
         "meridian-dashboard-sign-in", "meridian-domain"]
-dev = ["meridian-budget", "meridian-changes", "meridian-clock", "meridian-dashboard-admin",
-       "meridian-dashboard-sign-in", "meridian-first-run", "meridian-sidecar"]
+dev = ["meridian-clock"]
+relinks = ["meridian-dashboard-bin"]
+
+# The MCP surface, a sibling of the pages.
+[crates.meridian-dashboard-mcp]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-dashboard-admin", "meridian-dashboard-base", "meridian-dashboard-sign-in"]
 relinks = ["meridian-dashboard-bin"]
 
 # ── Binary crates ──────────────────────────────────────────────────────────
@@ -216,13 +223,20 @@ component = "conductor"
 deps = ["meridian-analytics-engine", "meridian-bor-migrations", "meridian-bus", "meridian-changes",
         "meridian-conductor", "meridian-config", "meridian-dashboard-migrations", "meridian-domain",
         "meridian-first-run", "meridian-lake-migrations", "meridian-member", "meridian-street-migrations"]
-dev = ["meridian-bor", "meridian-changes", "meridian-clock", "meridian-dashboard", "meridian-instrument",
+dev = ["meridian-bor", "meridian-changes", "meridian-clock", "meridian-dashboard-admin",
+       "meridian-dashboard-sign-in", "meridian-instrument",
        "meridian-lake", "meridian-member", "meridian-sidecar", "meridian-street"]
 
+# The router, which composes the pages and the MCP surface, and the tests
+# that reach it, in its library.
 [crates.meridian-dashboard-bin]
 kind = "binary"
 component = "dashboard"
-deps = ["meridian-dashboard", "meridian-first-run", "meridian-member"]
+deps = ["meridian-dashboard-admin", "meridian-dashboard-base", "meridian-dashboard-mcp",
+        "meridian-dashboard-pages", "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run",
+        "meridian-member"]
+dev = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock",
+       "meridian-dashboard-admin", "meridian-dashboard-sign-in", "meridian-sidecar"]
 
 # The broker's configuration: a binary, no component's.
 [crates.meridian-broker-config-bin]
@@ -248,34 +262,3 @@ dev = ["meridian-config"]
 kind = "binary"
 component = "analytics"
 deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
-
-# ── The dashboard's modules, by the crate each is to be cut into ──────────
-# INTERIM(v31b): this table goes when the dashboard is cut into these crates.
-# Each part's `deps` are the parts it may use. A use is a path in a module's
-# code outside #[cfg(test)] that starts `crate::` (or a `super::` reaching the
-# crate root) and names another top-level module, a braced list counting once
-# for each module it names; `upward` lists, for each pair of top-level modules
-# where the first's part may not use the second's, how many uses there are.
-# make check-layers holds each count to the source, and check-baselines holds
-# it at or below the base's, changed only with a `Baseline-Change:` trailer.
-[modules.meridian-dashboard.parts.meridian-dashboard-bin]
-deps = ["meridian-dashboard-mcp", "meridian-dashboard-pages"]
-modules = ["router"]
-
-[modules.meridian-dashboard.parts.meridian-dashboard-mcp]
-deps = []
-modules = ["mcp"]
-
-[modules.meridian-dashboard.parts.meridian-dashboard-pages]
-deps = []
-modules = ["not_served", "timing", "web"]
-
-[modules.meridian-dashboard.upward]
-
-# ── Still to come ──────────────────────────────────────────────────────────
-# The target's crates, each added here as uncommented rows by the change that
-# makes it, and the rows above narrowed as they go.
-# Component crates, the dashboard's (base < sign-in < admin < {pages, MCP}),
-# each with relinks:
-#   meridian-dashboard-pages   component dashboard; deps: dashboard-base, -sign-in, -admin
-#   meridian-dashboard-mcp     component dashboard; deps: dashboard-base, -sign-in, -admin

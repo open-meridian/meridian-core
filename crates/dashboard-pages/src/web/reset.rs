@@ -280,6 +280,3 @@ async fn reset(
     );
     redirect("/sign-in?reset=done")
 }
-
-#[cfg(test)]
-mod tests;

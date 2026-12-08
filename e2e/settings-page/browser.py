@@ -1,7 +1,7 @@
 """A plugin's Settings pages in a real browser (make e2e-settings-page).
 
 Run against the dashboard's own pages for a SnapTrade-shaped instance, served
-by crates/dashboard/src/tests/admin/served.rs with the kit the image carries. The
+by crates/dashboard-bin/src/tests/admin/served.rs with the kit the image carries. The
 product owner, 2026-10-05, of SnapTrade 0.11.0's Settings: "why does this
 screen force scrolling again and do we assume only 4 plan-code links will be
 needed?" So, in headless Chromium:
