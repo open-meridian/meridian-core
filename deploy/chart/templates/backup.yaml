@@ -167,12 +167,12 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          {{- /* INTERIM(v33): with backup.path, a directory on the node that takes no group, the backup and its archive run as root, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10). Otherwise as the conductor's user, its image's, in the group of the volumes it shares. */}}
+          {{- /* INTERIM(v33): with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10). Otherwise as backup.runAsUser, the conductor's user, in the group of the volumes it shares. */}}
           securityContext:
             {{- if $b.path }}
             {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "root" true) | nindent 12 }}
             {{- else }}
-            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "fsGroup" .Values.backup.fsGroup) | nindent 12 }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.backup.runAsUser "fsGroup" .Values.backup.fsGroup) | nindent 12 }}
             {{- end }}
           {{- if $generated }}
           # The deployment's key is on a claim the conductor mounts, which may

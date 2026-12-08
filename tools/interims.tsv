@@ -101,11 +101,11 @@ v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does no
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
-v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10). Otherwise as the conductor's user, its image's, in the group of the volumes it shares. */}}
-v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, switching to the database's user; gone with backup.path's survivor (items 9, 10)
+v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10). Otherwise as backup.runAsUser, the conductor's user, in the group of the volumes it shares. */}}
+v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10)
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
-v33	tools/chart_restricted.py	backup.path's survivor (K2, DL 2026-12-07): the backup and its archive init container run as root on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
-v33	tools/chart_restricted.py	backup.path's survivor (K2, DL 2026-12-07): the database's archive container keeps the WAL archive on that directory as root, switching to the database's user; gone by v33 items 9 and 10
+v33	tools/chart_restricted.py	backup.path's survivor (K2, DL 2026-12-07): the backup and its archive init container run as root, their images' user, on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
+v33	tools/chart_restricted.py	backup.path's survivor (K2, DL 2026-12-07): the database's archive container keeps the WAL archive on that directory as root, its image's user, switching to the database's; gone by v33 items 9 and 10
 v33	tools/chart_restricted.py	the registry's node proxy holds a host port on 127.0.0.1 (registry spec, decision 1), refused at baseline; its placement is re-ruled before v33's plan (items 9, 10)
 v35	crates/dashboard-admin/src/admin/data_sources.rs	reads `display` until each kept licence has a change stating both fields.
 v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",

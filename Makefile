@@ -2799,8 +2799,8 @@ chart-check:
 			     echo "  each store verifies its schema and refuses to serve without one" >&2; exit 1; }; \
 	done
 	@# A uid the chart names is a value's, each emptied for a cluster that
-	@# assigns its own (K2: database, broker and registry runAsUser).
-	@$(HELM_TEMPLATE) check deploy/chart $(CHART_VALUES) --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= 2>/dev/null \
+	@# assigns its own (K2: database, broker, registry and backup runAsUser).
+	@$(HELM_TEMPLATE) check deploy/chart $(CHART_VALUES) --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser= 2>/dev/null \
 		| grep -q "runAsUser" \
 		&& { echo "chart-check FAILED: the chart pins a uid that no value empties" >&2; \
 		     echo "  OpenShift assigns each namespace its own range and refuses a pod asking outside it" >&2; exit 1; } \
@@ -2834,7 +2834,7 @@ chart-check:
 	all="$$(renders)" || exit 1; \
 	echo "$$all" | $(PY) tools/chart_restricted.py restricted --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))" || exit 1; \
 	unset="$$(renders --set pluginStorage.fsGroup= --set conductor.fsGroup= --set database.fsGroup= --set backup.fsGroup= \
-		--set broker.fsGroup= --set registry.fsGroup= --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser=)" \
+		--set broker.fsGroup= --set registry.fsGroup= --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser=)" \
 		|| exit 1; \
 	echo "$$unset" | $(PY) tools/chart_restricted.py restricted-v2 || exit 1; \
 	for plant in '{ sub(/runAsNonRoot: true$$/, "runAsNonRoot: false") } 1' '{ sub(/type: RuntimeDefault$$/, "type: Unconfined") } 1' \
@@ -2877,6 +2877,27 @@ chart-check:
 		--show-only templates/conductor.yaml 2>&1)" || { echo "chart-check FAILED: the conductor did not render with the old user kept: $$kept" >&2; exit 1; }; \
 	echo "$$kept" | grep -q "runAsNonRoot: false" && echo "$$kept" | grep -q "runAsUser: 0" \
 		|| { echo "chart-check FAILED: podSecurityContext's runAsNonRoot: false and runAsUser: 0 did not survive into the conductor's pod, so the old user can't be kept" >&2; exit 1; }
+	@# K2: the backup image names no user (meridian restore builds its own pod on
+	@# it and runs it as root); the chart gives the backup's pod its user,
+	@# backup.runAsUser (the conductor's), and on backup.path none at all, root
+	@# by the image as before K2, with no pin the restricted lists would hold.
+	@! grep -q '^USER' deploy/backup/Dockerfile \
+		|| { echo "chart-check FAILED: the backup image names a USER, and meridian restore's pod, built on it, runs as root" >&2; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check --set backup.recipient=age1check"; \
+	pod() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" --show-only templates/backup.yaml 2>&1 \
+		| awk '/^          securityContext:$$/ { f = 1; next } f && !/^            / { exit } f'; }; \
+	claimed="$$(pod --set backup.existingClaim=c)"; \
+	echo "$$claimed" | grep -qx '            runAsUser: 10001' \
+		|| { echo "chart-check FAILED: off backup.path the backup's pod does not run as backup.runAsUser (10001): $$claimed" >&2; exit 1; }; \
+	onpath="$$(pod --set backup.path=/b --set backup.walArchive.enabled=true)"; \
+	[ -n "$$onpath" ] && ! echo "$$onpath" | grep -qE 'runAsUser|runAsNonRoot' \
+		|| { echo "chart-check FAILED: on backup.path the backup's pod names a user, where it runs as root by its image: $$onpath" >&2; exit 1; }; \
+	archived="$$($(HELM_TEMPLATE) check deploy/chart $$base --set backup.path=/b --set backup.walArchive.enabled=true \
+		--show-only templates/database.yaml 2>&1)"; \
+	echo "$$archived" | awk '/^      securityContext:$$/ { f = 1; next } f && !/^        / { exit } f' | grep -qE 'runAsUser|runAsNonRoot' \
+		&& { echo "chart-check FAILED: with the WAL archive on backup.path the database's pod names a user, where its archive runs as root by its image" >&2; exit 1; }; \
+	echo "$$archived" | grep -qx '            runAsUser: 70' \
+		|| { echo "chart-check FAILED: with the WAL archive on backup.path the database's container does not name its own user (70)" >&2; exit 1; }
 	@# K2: each database start the chart renders -- Patroni's, the lone server's
 	@# under internal TLS (in postgres:16-alpine, and in the Patroni image where it
 	@# archives), the WAL archive's beside either and the backup's archive step --
@@ -3972,7 +3993,7 @@ chart-check:
 		|| { echo "chart-check FAILED: the compose files' broker is not pinned exactly to nats:2.10.29-alpine, as the chart's is (item 191's review, finding 9): $$composed" >&2; exit 1; }; \
 	[ "$$(echo "$$ha" | grep -c 'kind: PodDisruptionBudget')" = 11 ] \
 		|| { echo "chart-check FAILED: the ha profile renders $$(echo "$$ha" | grep -c 'kind: PodDisruptionBudget') disruption budgets, not 11 (six stores, the database, the broker, the dashboard, two analytics sets)" >&2; exit 1; }; \
-	$(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= 2>/dev/null | grep -q "runAsUser" \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser= 2>/dev/null | grep -q "runAsUser" \
 		&& { echo "chart-check FAILED: the ha profile pins a uid that no value empties" >&2; exit 1; }; \
 	over="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set lake.standby=0 \
 		--set broker.replicas=1 --set broker.jetstream.replicas=0 --set database.brought.standbys=0 --set dashboard.replicaCount=1 2>/dev/null)" \

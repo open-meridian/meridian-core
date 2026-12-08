@@ -20,16 +20,15 @@
   OpenShift, which assigns them from the namespace's range. What
   podSecurityContext names wins, field by field, a false or 0 included:
   set field by field rather than by sprig's `merge`, which takes a false as
-  unset. `root` keeps the pod's user root (the backup.path interim, in
-  backup.yaml).
+  unset. `root` sets the pod no user and no runAsNonRoot, so its containers
+  run as their images' own (root) unless a container names its user (the
+  backup.path interim, in backup.yaml and database.yaml).
   Takes (dict "base" .Values.podSecurityContext "runAsUser" v "fsGroup" v
   "fsGroupChangePolicy" "Always" "root" bool), every key but base optional.
 */}}
 {{- define "meridian-runtime.restrictedPod" -}}
 {{- $held := dict "seccompProfile" (dict "type" "RuntimeDefault") -}}
-{{- if .root -}}
-{{- $_ := set $held "runAsUser" 0 -}}
-{{- else -}}
+{{- if not .root -}}
 {{- $_ := set $held "runAsNonRoot" true -}}
 {{- if ne (toString (.runAsUser | default "")) "" -}}
 {{- $_ := set $held "runAsUser" (int64 .runAsUser) -}}

@@ -14,7 +14,7 @@ FROM alpine:3.20
 LABEL org.opencontainers.image.source=https://github.com/open-meridian/meridian-core \
       org.opencontainers.image.description="A Meridian deployment's backup: pg_dump and age, nothing else"
 RUN apk add --no-cache postgresql16-client age tar coreutils
-# The conductor's user (the runtime image's), so the backup reads the key the
-# conductor wrote, 0600, as its owner (K2). With backup.path set the chart runs
-# it as root instead (backup.yaml).
-USER 10001:0
+# No USER: the chart gives the backup's pod its user (backup.runAsUser, the
+# conductor's, so it reads the key the conductor wrote, 0600, as its owner),
+# and none with backup.path set, where it runs as root, this image's. The CLI's
+# restore builds its own pod on this image and runs it as root.

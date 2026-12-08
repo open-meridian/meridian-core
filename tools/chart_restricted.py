@@ -77,10 +77,10 @@ EXCEPTIONS = {
 # other render each is red. The same ratchet as EXCEPTIONS, from the first
 # list.
 NODE_PATH_EXCEPTIONS = {
-    # INTERIM(v33): backup.path's survivor (K2, DL 2026-12-07): the backup and its archive init container run as root on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
-    "backup": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "runAsUser", "runAsUser_fixed"),
-    # INTERIM(v33): backup.path's survivor (K2, DL 2026-12-07): the database's archive container keeps the WAL archive on that directory as root, switching to the database's user; gone by v33 items 9 and 10
-    "database": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "runAsUser", "runAsUser_fixed"),
+    # INTERIM(v33): backup.path's survivor (K2, DL 2026-12-07): the backup and its archive init container run as root, their images' user, on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
+    "backup": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
+    # INTERIM(v33): backup.path's survivor (K2, DL 2026-12-07): the database's archive container keeps the WAL archive on that directory as root, its image's user, switching to the database's; gone by v33 items 9 and 10
+    "database": ("allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot"),
 }
 
 WORKLOADS = ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "Pod")
@@ -499,14 +499,21 @@ def exceptions_at(text: str, named: str = "EXCEPTIONS") -> dict | None:
 
 
 def grown(base_text: str | None, now: dict, named: str = "EXCEPTIONS") -> list[str]:
-    """What the base did not list: the list only shrinks. A base with no
-    list of that name is where the list starts."""
+    """What the base did not list: the list only shrinks. A list the base
+    has not got yet starts from the base's EXCEPTIONS: it may hold, for each
+    pod, only checks EXCEPTIONS held for that pod there, so a list
+    introduced is never the ratchet growing under another name."""
     if base_text is None:
         return []
     before = exceptions_at(base_text, named)
+    if before is None and named != "EXCEPTIONS":
+        held = exceptions_at(base_text) or {}
+        return [f"{named} lists {pattern}: {check}, which the base's EXCEPTIONS did not hold for it: a list "
+                "introduced starts from what EXCEPTIONS held, and only shrinks"
+                for pattern, checks in now.items() for check in checks if check not in held.get(pattern, ())]
     if before is None:
-        return [] if named != "EXCEPTIONS" else [f"{named} lists {p}: {c}, which the base did not: the list only "
-                                                 "shrinks" for p, cs in now.items() for c in cs]
+        return [f"{named} lists {p}: {c}, which the base did not: the list only shrinks"
+                for p, cs in now.items() for c in cs]
     return [f"{named} lists {pattern}: {check}, which the base did not: the list only shrinks"
             for pattern, checks in now.items() for check in checks
             if check not in before.get(pattern, ())]
@@ -709,7 +716,12 @@ def self_test() -> int:
     expect("this file's list reads back", exceptions_at(pathlib.Path(__file__).read_text()) == EXCEPTIONS)
     expect("so does its node-path list", exceptions_at(pathlib.Path(__file__).read_text(), "NODE_PATH_EXCEPTIONS")
            == NODE_PATH_EXCEPTIONS)
-    expect("a node-path list may start", grown(base, {"z": ("runAsUser",)}, "NODE_PATH_EXCEPTIONS") == [])
+    expect("a node-path list may start with what the base EXCEPTIONS held",
+           grown(base, {"a": ("runAsNonRoot",)}, "NODE_PATH_EXCEPTIONS") == [])
+    expect("a node-path list may not start with a check the base EXCEPTIONS did not hold for its pod",
+           grown(base, {"a": ("runAsNonRoot", "runAsUser")}, "NODE_PATH_EXCEPTIONS") != [])
+    expect("nor with a pod the base EXCEPTIONS did not list", grown(base, {"z": ("runAsNonRoot",)},
+                                                                     "NODE_PATH_EXCEPTIONS") != [])
     expect("a node-path list may not grow", grown(base + 'NODE_PATH_EXCEPTIONS = {"a": ("runAsUser",)}\n',
                                                   {"a": ("runAsUser", "hostPorts")}, "NODE_PATH_EXCEPTIONS") != [])
 

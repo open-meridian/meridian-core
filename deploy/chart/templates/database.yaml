@@ -470,13 +470,13 @@ spec:
       {{- if $patroni }}
       serviceAccountName: {{ $name }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup "root" (include "meridian-runtime.archiveOnNodePath" .)) | nindent 8 }}
       {{- if gt (add $standbys $readReplicas) 0 }}
       {{- include "meridian-runtime.spread" (dict "top" . "component" $component) | nindent 6 }}
       {{- end }}
       {{- else }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser "fsGroup" .Values.database.fsGroup "root" (include "meridian-runtime.archiveOnNodePath" .)) | nindent 8 }}
       {{- if and .Values.zones (not .Values.affinity) }}
       # Within the zones named, as its standbys would be: its volume is made
       # on the node it first runs on, and a database turned up to standbys
@@ -499,8 +499,19 @@ spec:
           image: {{ if or $patroni $archive }}{{ .Values.database.brought.patroniImage | quote }}{{ else }}{{ .Values.database.brought.image | quote }}{{ end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # As the pod's user, the database's own: it
-          # steps down from nothing.
+          # steps down from nothing. With the WAL archive on backup.path the
+          # pod names no user, the archive beside it running as root (below),
+          # so this container names its own.
           securityContext:
+            {{- if include "meridian-runtime.archiveOnNodePath" . }}
+            {{- $pod := .Values.podSecurityContext | default dict }}
+            {{- if and (not (hasKey $pod "runAsUser")) (ne (toString (.Values.database.runAsUser | default "")) "") }}
+            runAsUser: {{ .Values.database.runAsUser | int64 }}
+            {{- end }}
+            {{- if not (hasKey $pod "runAsNonRoot") }}
+            runAsNonRoot: true
+            {{- end }}
+            {{- end }}
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
@@ -738,10 +749,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "/etc/archive/archive.sh"]
           {{- if include "meridian-runtime.archiveOnNodePath" . }}
-          # INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, switching to the database's user; gone with backup.path's survivor (items 9, 10)
-          securityContext:
-            runAsUser: 0
-            runAsNonRoot: false
+          # INTERIM(v33): the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10)
           {{- else }}
           securityContext:
             allowPrivilegeEscalation: false

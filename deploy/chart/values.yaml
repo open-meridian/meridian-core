@@ -1040,11 +1040,16 @@ backup:
   recipient: ""
   path: ""
   existingClaim: ""
+  # The user the backup runs as: the conductor's (10001, the runtime image's
+  # user), since it reads the deployment's key, which only its owner reads.
+  # Not used with `path` set: a directory on the node takes no group, so the
+  # backup and the archive writing there run as root.
+  # Emptying it needs the cluster to assign the user, as OpenShift does, or
+  # podSecurityContext.runAsUser, which wins.
+  runAsUser: 10001
   # The group the backup's volume is made writable by, shared with the
   # conductor and the database, whose volumes the backup mounts: the chart
-  # refuses two groups on one volume. The backup runs as the conductor's
-  # user, except with `path` set: a directory on the node takes no group,
-  # so the backup and the archive writing there run as root.
+  # refuses two groups on one volume.
   # Empty where the cluster assigns its own, as OpenShift does;
   # podSecurityContext.fsGroup, when set, wins.
   fsGroup: 10001
