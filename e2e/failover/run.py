@@ -7684,6 +7684,23 @@ def upgraded_from_published(s):
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
 
+    # The published chart ran these as root and wrote their volumes as root:
+    # this checkout's run each as its own user, the kubelet giving the
+    # volume the pod's group, and Patroni's start leaving PGDATA at 0700.
+    def said(pod, container, *command):
+        done = kubectl("exec", pod, "-c", container, "--", *command, check=False)
+        return done.stdout.decode(errors="replace").strip() if done.returncode == 0 else "unread"
+    wanted = {"conductor": ("conductor", "10001"), "database": ("postgres", "70"), "broker": ("broker", "10001")}
+    users = {p["metadata"]["name"]: (said(p["metadata"]["name"], container, "id", "-u"), user)
+             for component, (container, user) in wanted.items() for p in pods(component)}
+    s.check(bool(users) and all(got == user for got, user in users.values()),
+            "after: the conductor and broker run as 10001, the database as 70 ("
+            + ", ".join(f"{pod}: {got}" for pod, (got, _) in sorted(users.items())) + ")")
+    pgdata = {p["metadata"]["name"]: said(p["metadata"]["name"], "postgres", "sh", "-c", 'stat -c "%a %u" "$PGDATA"')
+              for p in pods("database")}
+    s.check(len(pgdata) == 3 and set(pgdata.values()) == {"700 70"},
+            f"after: each member's PGDATA is 0700, owned by 70 ({pgdata})")
+
     print("U: the database after the upgrade", flush=True)
     now = sorted(p["metadata"]["name"] for p in pods("database"))
     s.check(under_patroni() and now == members and database_claims() == claims,

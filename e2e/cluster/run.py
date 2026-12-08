@@ -919,8 +919,11 @@ def main():
         launched_stand_in(s)
         held = co_owned(s)
         told_by_helms_own_entry(s)
+        owned = volume_owners()
+        s.note(f"before the upgrade: {owned}")
         upgraded(s)
         kept_by_the_first_upgrade(s, held)
+        owned_after_the_upgrade(s, owned)
         # Held once every pod is this checkout's chart's: the published
         # chart's were rendered before the restricted defaults.
         restricted(s)
@@ -1434,9 +1437,9 @@ def access_rules(s):
 
 
 # The chart installed where Pod Security's restricted level is enforced (v31b
-# item 7), ahead of this run's own install.
-# INTERIM(v31b): off until K2 gives the runtime image and each pod holding a volume a numeric user of its own, so restricted admits them; K2 turns it on and removes this marker
-ENFORCED_INSTALL = False
+# item 7), ahead of this run's own install: each pod holding a volume runs
+# as a numeric user of its own, its fresh claim given the pod's group.
+ENFORCED_INSTALL = True
 
 
 def enforced_install(s):
@@ -2467,6 +2470,40 @@ def kept_by_the_first_upgrade(s, held):
     time.sleep(10)
     s.check(credential(HELM_ALONE) == held[HELM_ALONE] and bool(applied(HELM_ALONE)),
             f"{HELM_ALONE}'s, which was Helm's alone, is unchanged, the chart still stating it: {owners(HELM_ALONE)}")
+
+
+def volume_owners():
+    """Who holds the key's and the database's volumes, read inside their
+    pods: the conductor's user and its key's digest, the database's user and
+    its PGDATA's mode and owner."""
+    def said(target, script, *container):
+        done = subprocess.run(["kubectl", "--namespace", NAMESPACE, "exec", target, *container, "--",
+                               "sh", "-c", script], capture_output=True, text=True, errors="replace")
+        return done.stdout.strip() if done.returncode == 0 else f"unread: {done.stderr.strip()[-160:]}"
+    conductor = f"deploy/{RELEASE}-meridian-runtime-conductor"
+    owned = {"conductor": said(conductor, "id -u"),
+             "key": said(conductor, 'sha256sum < "$MERIDIAN_KEY_PATH" | cut -c1-64')}
+    if ROUTE == "brought":
+        database = f"{RELEASE}-meridian-runtime-database-0"
+        owned["database"] = said(database, "id -u", "-c", "postgres")
+        owned["pgdata"] = said(database, 'stat -c "%a %u" "$PGDATA"', "-c", "postgres")
+    return owned
+
+
+def owned_after_the_upgrade(s, before):
+    """The published chart's pods ran as root; this checkout's run the
+    conductor as 10001 and the database as 70, the kubelet giving their
+    volumes the pod's group, and each reads what root wrote: the same key,
+    and a PGDATA its start left at 0700, owned by 70."""
+    print("U: the volumes root wrote, held by the users that run now", flush=True)
+    after = volume_owners()
+    s.note(f"after the upgrade: {after}")
+    s.check(after["conductor"] == "10001", f"after the upgrade the conductor runs as 10001 ({after['conductor']})")
+    s.check(len(before["key"]) == 64 and after["key"] == before["key"],
+            f"and reads the key root wrote, the same key ({before['key'][:12]} then {after['key'][:12]})")
+    if ROUTE == "brought":
+        s.check(after["database"] == "70", f"after the upgrade the database runs as 70 ({after['database']})")
+        s.check(after["pgdata"] == "700 70", f"and its PGDATA is 0700, owned by 70 ({after['pgdata']})")
 
 
 def rolled_back(s):
