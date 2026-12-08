@@ -51,13 +51,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 GENERATED = {
     "crates/domain/src/v1.rs": "v1.rs",
     "crates/bor/src/transitions.rs": "transitions.rs",
-    "crates/dashboard/src/tools/fields.json": "fields.json",
+    "crates/dashboard-admin/src/tools/fields.json": "fields.json",
     "crates/sidecar/src/operations.rs": "operations.rs",
     "crates/grants/src/broker_tables.rs": "broker_tables.rs",
     "crates/sidecar/src/refusals.rs": "refusals.rs",
     "crates/bus/src/bus_tables.rs": "bus_tables.rs",
     "crates/bus/src/constants.rs": "constants.rs",
-    "crates/dashboard/src/tools/core_tools.rs": "core_tools.rs",
+    "crates/dashboard-admin/src/tools/core_tools.rs": "core_tools.rs",
     "deploy/chart/files/database-logins.json": "database-logins.json",
     "deploy/chart/files/kubernetes-roles.json": "kubernetes-roles.json",
 }
@@ -386,7 +386,7 @@ def self_test() -> int:
     refusals_rs = "crates/sidecar/src/refusals.rs"
     bus_tables_rs = "crates/bus/src/bus_tables.rs"
     constants_rs = "crates/bus/src/constants.rs"
-    core_tools_rs = "crates/dashboard/src/tools/core_tools.rs"
+    core_tools_rs = "crates/dashboard-admin/src/tools/core_tools.rs"
     database_logins = "deploy/chart/files/database-logins.json"
     kubernetes_roles = "deploy/chart/files/kubernetes-roles.json"
     cases = [

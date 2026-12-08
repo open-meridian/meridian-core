@@ -251,7 +251,7 @@ PRE_PUSH_MAP := \
 	tools/generate_transitions.py=codegen \
 	crates/domain/src/v1.rs=codegen \
 	crates/bor/src/transitions.rs=codegen \
-	crates/dashboard/src/tools/fields.json=codegen \
+	crates/dashboard-admin/src/tools/fields.json=codegen \
 	crates/sidecar/src/operations.rs=codegen \
 	crates/grants/src/broker_tables.rs=codegen \
 	crates/sidecar/src/refusals.rs=codegen \
@@ -259,7 +259,7 @@ PRE_PUSH_MAP := \
 	crates/grants/src/contract.rs=codegen \
 	crates/bus/src/constants.rs=codegen \
 	crates/bus/src/bus_tables.rs=codegen \
-	crates/dashboard/src/tools/core_tools.rs=codegen \
+	crates/dashboard-admin/src/tools/core_tools.rs=codegen \
 	deploy/chart/files/database-logins.json=codegen \
 	deploy/chart/files/kubernetes-roles.json=codegen \
 	deploy/contract/*=codegen \
@@ -504,7 +504,7 @@ DOMAIN_RS := crates/domain/src/v1.rs
 TRANSITIONS_RS := crates/bor/src/transitions.rs
 # The data dictionary core carries (contract v26): meridian-schema's
 # boundaries/fields.json, whole.
-FIELDS_JSON := crates/dashboard/src/tools/fields.json
+FIELDS_JSON := crates/dashboard-admin/src/tools/fields.json
 SCRATCH   := .codegen-scratch
 # The meridian-schema revision the workspace links, whose protos a domain
 # proto may import (bus.proto takes MessageMeta from there), and whose
@@ -2115,7 +2115,7 @@ e2e-plugin-page: network runtime-image interop-image
 # of SnapTrade's: "why does this screen force scrolling again and do we assume
 # only 4 plan-code links will be needed?"). The dashboard's own pages for a
 # SnapTrade-shaped instance, served by its ignored test server
-# (crates/dashboard/src/admin/tests/served.rs) on the runtime image, with the kit
+# (crates/dashboard/src/tests/admin/served.rs) on the runtime image, with the kit
 # that image carries and a stand-in conductor checking and stamping each
 # table as the real one does; headless Chromium (e2e/settings-page/browser.py)
 # proves the kit's entry grid upgrades on a table's tab, adds rows past four
@@ -4356,7 +4356,7 @@ DESIGN ?= ../meridian-design
 PROMPT_ATTACKS := deploy/prompt-attacks.json
 # The screen rules, one canonical table (ruling 294): read by the dashboard
 # at build in place of hand-ported rules.
-SCREEN_RULES := crates/dashboard/src/tickets/screen-rules.json
+SCREEN_RULES := crates/dashboard-admin/src/tickets/screen-rules.json
 
 prompt-attacks:
 	@test -d "$(DESIGN)/evals/prompt-attacks" \

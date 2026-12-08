@@ -28,7 +28,7 @@ v31b	tools/chart_restricted.py	the runtime image runs as root until K2 gives it 
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
 v31b	tools/chart_restricted.py	the store's reader members, its image and pod; until K2
-v31b	tools/crate-layers.toml	the rest of the dashboard is one crate until it is cut into its admin, pages and MCP crates.
+v31b	tools/crate-layers.toml	the rest of the dashboard is one crate until it is cut into its pages and MCP crates.
 v31b	tools/crate-layers.toml	this table goes when the dashboard is cut into these crates.
 v31b	tools/crate-split.toml	the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
 v31b	tools/crate_split.py	this script and its map are deleted by the change that ends the crate split.
@@ -71,13 +71,13 @@ v32	crates/config/src/service.rs	replaced by v32.8's conductor check, with
 v32	crates/config/src/service.rs	the sender a request names is its sidecar's to set, and
 v32	crates/config/src/service.rs	v32.8's conductor check, with delegation, replaces it.
 v32	crates/config/src/tests.rs	deleted with the reply-inbox check.
-v32	crates/dashboard/src/component_health.rs	
-v32	crates/dashboard/src/component_health.rs	
-v32	crates/dashboard/src/component_health.rs	
-v32	crates/dashboard/src/component_health.rs	
-v32	crates/dashboard/src/component_health.rs	
-v32	crates/dashboard/src/component_health.rs	
-v32	crates/dashboard/src/component_health.rs	both notices go when v32 takes the stream off the lake's write path.
+v32	crates/dashboard-admin/src/component_health.rs	
+v32	crates/dashboard-admin/src/component_health.rs	
+v32	crates/dashboard-admin/src/component_health.rs	
+v32	crates/dashboard-admin/src/component_health.rs	
+v32	crates/dashboard-admin/src/component_health.rs	
+v32	crates/dashboard-admin/src/component_health.rs	
+v32	crates/dashboard-admin/src/component_health.rs	both notices go when v32 takes the stream off the lake's write path.
 v32	crates/domain/src/declaration.rs	an upload's agent is not read, so its version is kept
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
@@ -131,50 +131,50 @@ v33	crates/conductor-bin/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
 v33	tools/chart_restricted.py	the registry's node proxy holds a host port on 127.0.0.1 (registry spec, decision 1), refused at baseline; its placement is re-ruled before v33's plan (items 9, 10)
-v35	crates/dashboard/src/admin/data_sources.rs	reads `display` until each kept licence has a change stating both fields.
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
-v35	crates/dashboard/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/admin/data_sources.rs	reads `display` until each kept licence has a change stating both fields.
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
 v35	crates/domain/src/lake.rs	reads `derived_use` until each kept licence has a change stating both fields.
 v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
 v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.

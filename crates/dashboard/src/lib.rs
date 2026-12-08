@@ -17,31 +17,18 @@
 //! than configuration, because a bound somebody can widen in a values file is
 //! not a bound.
 
-pub mod admin;
-pub mod archive;
-pub mod area;
-pub mod catalogue;
-pub mod component_health;
-pub mod data_use;
-pub mod dataset_gaps;
-pub mod documentation;
 pub mod fair;
-pub mod figures;
-pub mod latency;
-pub mod markdown;
 pub mod mcp;
 pub mod not_served;
-pub mod notice;
-pub mod plugin_status;
-pub mod plugins;
-pub mod prepared;
-pub mod registry;
-pub mod service_accounts;
-pub mod signing;
-pub mod tickets;
 pub mod timing;
-pub mod tools;
 pub mod web;
+
+// The admin part's modules, by the paths they had here.
+pub use meridian_dashboard_admin::{
+    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation,
+    figures, latency, markdown, notice, plugin_status, plugins, prepared, registry,
+    service_accounts, signing, tickets, tools,
+};
 
 // The base's and sign-in's modules, by the paths they had here.
 pub use meridian_dashboard_base::{brand, clock, custody, health, html, kit, records, terminal};

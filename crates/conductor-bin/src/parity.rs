@@ -364,7 +364,7 @@ const LAKE_QUERY: &str = include_str!("../../lake/src/query.rs");
 const CONFIG_SERVICE: &str = include_str!("../../config/src/service.rs");
 const CONFIG_CONNECTIVITY: &str = include_str!("../../config/src/connectivity.rs");
 const BOOK_ORDERS: &str = include_str!("../../bor/src/order_decide.rs");
-const LATENCY: &str = include_str!("../../dashboard/src/latency.rs");
+const LATENCY: &str = include_str!("../../dashboard-admin/src/latency.rs");
 const ANALYTICS: &str = include_str!("../../analytics/src/service.rs");
 const EVENT_GROUPS: &str = include_str!("../../instrument/src/event_groups.rs");
 
@@ -393,7 +393,7 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
         "instance_id",
         Held::SenderTaken,
         LATENCY,
-        "dashboard/src/latency.rs",
+        "dashboard-admin/src/latency.rs",
         "Key { instance: publisher.to_string(), scope, },",
     ),
     (
