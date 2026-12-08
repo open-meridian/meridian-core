@@ -23,8 +23,9 @@
 //!
 //! - [`token`]: the ownership token -- a stale holder's write is refused
 //!   once a newer generation or epoch exists.
-//! - [`noreplay`]: the publisher incarnation and its sequence -- no write
-//!   recorded twice, out of order, or by an older incarnation after a newer.
+//! - [`noreplay`]: the publisher incarnation and its sequence -- within
+//!   one incarnation no act recorded twice or out of order, and no write of
+//!   an older incarnation recorded after a newer one's take.
 //! - [`routing`]: "not the owner" -- a request is served only by its
 //!   item's owner, with one re-route.
 //!
