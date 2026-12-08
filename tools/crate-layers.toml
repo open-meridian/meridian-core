@@ -263,3 +263,10 @@ dev = ["meridian-config"]
 kind = "binary"
 component = "analytics"
 deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
+
+# ── Tests ──────────────────────────────────────────────────────────────────
+# The simulation models of the failover protocols (item 102, layer A):
+# compiled for their own tests only, with no edge to a workspace crate.
+[crates.meridian-sim]
+kind = "test"
+deps = []
