@@ -670,8 +670,15 @@ fn run() -> Result<(), String> {
     never_syncs_always(&configuration)?;
     match out.as_str() {
         "" => print!("{configuration}"),
-        path => std::fs::write(path, configuration)
-            .map_err(|failed| format!("{path} could not be written: {failed}"))?,
+        path => {
+            // Removed first: a file another user left there (root, before
+            // the checkout's configuration was written as whoever runs
+            // make) can be removed from a directory that is ours, and
+            // can't be written over.
+            let _ = std::fs::remove_file(path);
+            std::fs::write(path, configuration)
+                .map_err(|failed| format!("{path} could not be written: {failed}"))?
+        }
     }
     Ok(())
 }
