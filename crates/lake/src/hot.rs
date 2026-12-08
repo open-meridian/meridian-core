@@ -1019,6 +1019,8 @@ impl HotStore {
     }
 
     /// The latest now, from memory where every key asked is held.
+    ///
+    /// INTERIM(v32): a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
     fn latest_from_memory(&self, query: &Query) -> Option<Vec<Observation>> {
         let code = query.data_type.code();
         let mut layer = self.layer();
