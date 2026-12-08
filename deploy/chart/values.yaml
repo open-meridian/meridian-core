@@ -218,6 +218,12 @@ key:
 # runAsNonRoot: false included. A cluster with its own policy applies it here
 # without this chart arguing. A runAsUser set here is every pod's, the
 # database's included, and that user must own each pod's data.
+#
+# Plugin pods are held to runAsNonRoot too: a plugin image with no numeric
+# non-root user does not start, and its pod's status says the container
+# would run as root. runAsNonRoot: false here lets such an image start. It
+# applies to every pod, and a namespace that enforces Pod Security's
+# restricted level refuses it.
 podSecurityContext: {}
 
 # The upgrade preflight (H1): before an upgrade changes anything, the release
