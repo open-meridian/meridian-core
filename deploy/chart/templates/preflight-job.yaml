@@ -161,10 +161,8 @@ spec:
       # Beside the database, whose volume it reads (see above).
       nodeName: {{ $dataNode | quote }}
       {{- end }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: preflight
           image: "{{ .Values.image.repository }}:{{ .Values.conductor.image.tag | default .Values.image.tag }}"
@@ -253,6 +251,7 @@ spec:
             {{- end }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.internalTlsClientEnv" $tls) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" $) }}{{ . | nindent 12 }}{{- end }}
           {{- if or (and $backups $b.path) $tls.on .Values.database.caSecret $data }}

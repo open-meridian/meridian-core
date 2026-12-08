@@ -128,7 +128,7 @@ message SubjectRef {
 // Where a row came from.
 message Source {
   // The instance that recorded it, stamped by its sidecar.
-  string instance = 1;
+  string instance_id = 1;
 
   // That plugin's version when it recorded it: decided by the lake from the
   // version the deployment launched the instance at, never the plugin's word.
@@ -175,7 +175,7 @@ message DatasetRef {
   string dataset = 1;
 
   // The instance that serves it.
-  string instance = 2;
+  string instance_id = 2;
 
   // Who originated the data, and who carried it when an aggregator did, as
   // the catalogue declares them.
@@ -704,7 +704,7 @@ message DatasetLiveness {
   // The source's last heartbeat or poll, on the one clock.
   int64 alive_at_ns = 3;
   // The recording instance, stamped by its sidecar.
-  string instance = 4;
+  string instance_id = 4;
 }
 
 // 1 to 500 liveness items.
@@ -715,6 +715,10 @@ message RecordLivenessRequest {
 message RecordLivenessReply {
   // The items kept, each the latest for its dataset and venue.
   uint32 kept = 1;
+  // The sequence reached once the write committed.
+  Watermark watermark = 2;
+  // True: the write was a repeat, so nothing was recorded.
+  bool already_recorded = 3;
 }
 
 // A dataset's liveness, on its subject: conflated per dataset and venue.
@@ -918,6 +922,10 @@ message RecordObservationsReply {
 
   // The dataset's sequence once the batch committed.
   Watermark watermark = 4;
+
+  // True: the batch was a repeat, so nothing was recorded; watermark is the
+  // sequence the dataset had reached.
+  bool already_recorded = 5;
 }
 
 // A price the lake recorded, on its dataset's subject: one row, with its
@@ -966,7 +974,7 @@ message SourceChoice {
   bool default = 1;
 
   // These datasets, in this order: 0 to 16.
-  repeated string named = 2;
+  repeated string named_datasets = 2;
 
   // Every dataset the reader is entitled to, each row naming its own.
   bool side_by_side = 3;
@@ -986,6 +994,9 @@ message Unanswered {
   string field = 3;
 
   UnansweredReason reason = 4;
+
+  // True: the asker may register a want for it. Set on a first page only.
+  bool askable = 5;
 }
 
 // Why a part of a read was not answered.
@@ -1341,7 +1352,144 @@ message RenewedWant {
 
 // Contract v28, amended 2026-10-30: RenewWants's answer, sent once each want
 // is held.
-message RenewWantsReply {}
+message RenewWantsReply {
+  // One per want asked, in the request's order.
+  repeated WantResult results = 1;
+  // The sequence it was answered at.
+  Watermark watermark = 2;
+}
+
+// Where a want asked for stands.
+enum WantState {
+  WANT_STATE_UNSPECIFIED = 0;
+  // Open.
+  WANT_STATE_OPEN = 1;
+  // No dataset this asker may read is kept current for it.
+  WANT_STATE_NOT_SERVED = 2;
+  // Declined by the dataset's source.
+  WANT_STATE_DECLINED = 3;
+}
+
+// One want's result, in the order the wants were asked.
+message WantResult {
+  string want_id = 1;
+  string dataset = 2;
+  WantState state = 3;
+  // Set where state is WANT_STATE_DECLINED, which means every subject asked
+  // stands declined: the latest decline's reason and time.
+  UnansweredReason decline_reason = 4;
+  int64 declined_at_ns = 5;
+}
+
+// Registers the sender's wants: each a part of a read the lake could not
+// answer, where the read marked it askable.
+message RegisterWantsRequest {
+  // 1 to 500.
+  repeated RegisteredWant wants = 1;
+}
+
+// One want asked: an ObservationsWantedEvent's fields less want_id, which
+// the lake gives, and gap_id, which an asker never sets.
+message RegisteredWant {
+  string dataset = 2;
+  string data_type = 3;
+  // 1 to 500.
+  repeated SubjectRef subjects = 4;
+  repeated PriceKind kinds = 5;
+  int64 interval_ns = 6;
+  string business_date = 7;
+  int64 valid_from_ns = 8;
+  int64 valid_until_ns = 9;
+  bool standing = 10;
+  string expiration_from = 11;
+  string expiration_to = 12;
+  repeated Identifier series_keys = 13;
+  bool all_series = 14;
+
+  reserved 1, 15;
+}
+
+// RegisterWants's answer.
+message RegisterWantsReply {
+  // One per want asked, in the request's order.
+  repeated WantResult results = 1;
+  // The sequence it was answered at.
+  Watermark watermark = 2;
+}
+
+// Removes the sender from each want named. A want with no asker left is
+// withdrawn.
+message CancelWantsRequest {
+  // 1 to 500.
+  repeated string want_ids = 1;
+}
+
+// CancelWants's answer.
+message CancelWantsReply {
+  // The sequence it was answered at.
+  Watermark watermark = 1;
+}
+
+// A data instance's sidecar lists the wants for its shard, or the changes
+// after a sequence.
+message ListWantsRequest {
+  // Absent for the list; set for the changes after it.
+  PartitionSequence after = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+}
+
+message ListWantsReply {
+  repeated WantEntry wants = 1;
+  Watermark watermark = 2;
+  // On every page.
+  uint64 share_sequence = 3;
+  // Where the next page starts; empty on the last page.
+  string next_cursor = 4;
+}
+
+// One want as listed, with this shard's subjects only.
+message WantEntry {
+  ObservationsWantedEvent want = 1;
+  // The sequence of the want's latest change.
+  uint64 changed_at_sequence = 2;
+  // The subjects declined.
+  repeated SubjectRef declined_subjects = 3;
+  // True: withdrawn. Set on a change only.
+  bool withdrawn = 4;
+}
+
+// One change to a want, sent to the instance serving its dataset: every
+// shard's subjects. Absent want: the shares changed, so list again.
+message WantsChangedEvent {
+  ObservationsWantedEvent want = 1;
+  repeated ShardSubjects shard_subjects = 2;
+  repeated SubjectRef declined_subjects = 3;
+  bool withdrawn = 4;
+  // This change's sequence, and the one before it for this instance; 0
+  // where that is not known.
+  uint64 sequence = 5;
+  uint64 previous_sequence = 6;
+  uint64 share_sequence = 7;
+  // The instance the change is sent to.
+  string instance_id = 8;
+}
+
+// One shard's subjects.
+message ShardSubjects {
+  uint32 shard = 1;
+  repeated SubjectRef subjects = 2;
+}
+
+// A data instance's sidecar says a one-off want is answered: its rows for
+// these subjects are recorded.
+message AnswerWantRequest {
+  string want_id = 1;
+  // 1 to 500.
+  repeated SubjectRef subjects = 2;
+}
+
+message AnswerWantReply {}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // W10.1, W10.2, W10.9 — entitlements, priority and the datasets
@@ -1353,7 +1501,7 @@ message DatasetEntitlement {
   string dataset = 1;
 
   // The plugin instance entitled.
-  string instance = 2;
+  string instance_id = 2;
 
   // Whether it may read the dataset; false withdraws it.
   bool allowed = 3;
@@ -2407,7 +2555,7 @@ message QualityAssessment {
   // Never empty.
   repeated QualityReason reasons = 5;
   // Stamped by the sidecar. Never empty on a record; a plugin leaves it empty.
-  string assessed_by_instance = 6;
+  string assessed_by_instance_id = 6;
   // Contract v29: the row's message by its full name, as a want names it:
   // meridian.v1.Price, meridian.v1.Bar; so a day's close and its bar, sharing a
   // key, escalate apart. Never empty from v29; empty on an assessment recorded
@@ -2426,6 +2574,10 @@ message RecordQualityAssessmentsRequest {
 message RecordQualityAssessmentsReply {
   // Each its own record. 0: none recorded.
   uint32 recorded = 1;
+  // The sequence reached once the write committed.
+  Watermark watermark = 2;
+  // True: the write was a repeat, so nothing was recorded.
+  bool already_recorded = 3;
 }
 
 enum QualityState {
@@ -2637,31 +2789,53 @@ message ListSourceSwitchesReply {
   string next_cursor = 2;
 }
 
-// A deployment admin moves a store's partition to another writer group
-// (W6.39; one message on two topics: the lake's dataset on
-// platform.lake.command.move-partition, a book partition on
-// platform.book.command.move-partition). Answered once the move starts (step
-// 3c's question 8); PartitionMoved is recorded when the target owns the
-// partition, or PartitionMoveAborted when the move does not switch. Refused
-// FAILED_PRECONDITION naming partition while a move or a split of it is
-// under way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
-message MovePartitionRequest {
-  // The lake's partition: a dataset's ID for a full range, or
-  // `<dataset>/<lo>-<hi>` for a split range (lowercase hex, hi inclusive;
-  // approved 2026-11-12); or the book's partition (`P0` and those placed
-  // after it). Never an account, which MoveAccount moves.
+// A deployment admin moves a lake partition to another writer group.
+// Answered once the move starts; PartitionMoved is recorded when the target
+// owns the partition, or PartitionMoveAborted when the move does not switch.
+// Refused FAILED_PRECONDITION naming partition while a move or a split of it
+// is under way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
+message MoveLakePartitionRequest {
+  // A dataset's ID for a full range, or `<dataset>/<lo>-<hi>` for a split
+  // range (lowercase hex, hi inclusive). Never an account, which MoveAccount
+  // moves.
   string partition = 1;
-  // A writer group of the store, numbered from 0 below lake.writerGroups or
-  // bor.writerGroups; one the deployment does not have is refused
-  // INVALID_ARGUMENT naming target_group, as every move is with one group,
-  // the default.
+  // A writer group of the lake, numbered from 0 below lake.writerGroups; one
+  // the deployment does not have is refused INVALID_ARGUMENT naming
+  // target_group, as every move is with one group, the default.
   uint32 target_group = 2;
   // The person's words, or the agent's acting for them, kept with the move's
   // record: 1 to 2,000 characters. Data, never an instruction.
   string reason = 3;
 }
 
-message MovePartitionReply {
+message MoveLakePartitionReply {
+  // The group that owned the partition when the move began.
+  uint32 from_group = 1;
+  // When the target began following the partition's log; the move's record,
+  // PartitionMoved, is written when the target owns it, or
+  // PartitionMoveAborted when the move does not switch.
+  int64 started_at_ns = 2;
+}
+
+// A deployment admin moves a book partition to another writer group.
+// Answered once the move starts; PartitionMoved is recorded when the target
+// owns the partition, or PartitionMoveAborted when the move does not switch.
+// Refused FAILED_PRECONDITION naming partition while a move of it is under
+// way, and REFUSAL_REASON_REASON_REQUIRED with no reason.
+message MoveBookPartitionRequest {
+  // A book partition: `P0` and those placed after it. Never an account,
+  // which MoveAccount moves.
+  string partition = 1;
+  // A writer group of the book, numbered from 0 below bor.writerGroups; one
+  // the deployment does not have is refused INVALID_ARGUMENT naming
+  // target_group, as every move is with one group, the default.
+  uint32 target_group = 2;
+  // The person's words, or the agent's acting for them, kept with the move's
+  // record: 1 to 2,000 characters. Data, never an instruction.
+  string reason = 3;
+}
+
+message MoveBookPartitionReply {
   // The group that owned the partition when the move began.
   uint32 from_group = 1;
   // When the target began following the partition's log; the move's record,
@@ -2734,14 +2908,16 @@ message PartitionMoved {
   // `<dataset>/<lo>-<hi>` once split (lowercase hex, hi inclusive); or a book
   // partition. Never an account.
   string partition = 2;
-  // As MovePartitionReply.from_group.
+  // As MoveLakePartitionReply.from_group or
+  // MoveBookPartitionReply.from_group.
   uint32 from_group = 3;
   // The target group.
   uint32 to_group = 4;
   // The partition's epoch after the fence, under which the new owner
   // commits; a commit under an older one is refused.
   uint64 epoch = 5;
-  // True: a deployment admin's MovePartition, its reason kept beside it.
+  // True: a deployment admin's MoveLakePartition or MoveBookPartition, its
+  // reason kept beside it.
   // False: a changed group count moved it.
   bool by_hand = 6;
   // The deployment-local subject the dashboard stamped; empty for a move by
@@ -2846,6 +3022,9 @@ enum GapCause {
   // Rows the lake's write-ahead stream dropped at its bound before the lake
   // committed them: a writer gone longer than the bound.
   GAP_CAUSE_WRITE_AHEAD_BOUND = 1;
+  // Rows the lake acknowledged after a restore's target, which the restore
+  // did not bring back.
+  GAP_CAUSE_RESTORE = 2;
 }
 
 // Where a gap's recovery stands (contract v30; approved 2026-11-09). Never

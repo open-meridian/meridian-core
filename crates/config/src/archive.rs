@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use meridian_domain::v1::{
-    Hold, MoveRecord, PluginArchive, ReadMovesReply, ReadMovesRequest, SetHoldRequest,
+    Hold, ListMovesReply, ListMovesRequest, MoveRecord, PluginArchive, SetHoldRequest,
     SetPluginSettingsRequest,
 };
 use meridian_domain::{thousands, EDGE_ROLES};
@@ -38,7 +38,7 @@ use crate::store::{in_the_archive, note_refused, Author, Snapshot, Store};
 
 pub const SET_HOLD: &str = "platform.config.command.set-hold";
 pub const RECORD_MOVE: &str = "platform.config.command.record-move";
-pub const READ_MOVES: &str = "platform.config.query.moves";
+pub const READ_MOVES: &str = "platform.config.query.list-moves";
 pub const ALLOW_ARCHIVE: &str = "platform.config.command.allow-archive";
 pub const WITHDRAW_ARCHIVE: &str = "platform.config.command.withdraw-archive";
 
@@ -374,8 +374,8 @@ pub fn record_move(
 pub fn read_moves(
     store: &dyn Store,
     snapshot: &Snapshot,
-    request: &ReadMovesRequest,
-) -> Result<ReadMovesReply, String> {
+    request: &ListMovesRequest,
+) -> Result<ListMovesReply, String> {
     let instance = request.plugin_instance_id.as_str();
     let before = if request.cursor.is_empty() {
         0
@@ -396,7 +396,7 @@ pub fn read_moves(
         (true, Some(last)) => format!("before-{}", last.move_id),
         _ => String::new(),
     };
-    Ok(ReadMovesReply {
+    Ok(ListMovesReply {
         moves: page.into_iter().map(|held| held.record).collect(),
         next_cursor,
         archived: store

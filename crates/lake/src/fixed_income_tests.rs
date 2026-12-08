@@ -113,7 +113,7 @@ pub(crate) fn dataset(
     (
         DatasetRef {
             dataset: id.into(),
-            instance: instance.into(),
+            instance_id: instance.into(),
             vendor: "FINRA".into(),
             declaration: Some(DatasetDeclaration {
                 key: key.into(),
@@ -127,7 +127,7 @@ pub(crate) fn dataset(
         },
         DatasetEntitlement {
             dataset: id.into(),
-            instance: reader.into(),
+            instance_id: reader.into(),
             allowed: true,
             fields: fields.iter().map(|f| f.to_string()).collect(),
             ..Default::default()
@@ -213,7 +213,7 @@ fn meta(dataset: &str, row_key: &str, subject: &str, venue: &str, at: i64) -> Ob
             ..Default::default()
         }],
         source: Some(Source {
-            instance: "finra-1".into(),
+            instance_id: "finra-1".into(),
             dataset: dataset.into(),
             venue_id: venue.into(),
             ..Default::default()
@@ -598,7 +598,7 @@ fn factor(subject: &str, month: &str, value: &str, payment: &str) -> meridian_do
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "gse-disclosures-1".into(),
+                instance_id: "gse-disclosures-1".into(),
                 dataset: FANNIE.into(),
                 ..Default::default()
             }),
@@ -758,6 +758,8 @@ async fn a_pools_factor_is_recorded_heard_every_version_and_read_by_payment_date
                 partitions: vec![PartitionSequence {
                     partition: FANNIE.into(),
                     sequence: 0,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
             ..Default::default()

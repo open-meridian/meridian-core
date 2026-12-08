@@ -9,7 +9,7 @@ ARG RUST_VERSION=1.90
 ARG NODE_VERSION=22.23.3
 # The plugin UI kit, meridian-ui, at a pinned commit of its public repository.
 # Moving the kit is moving this.
-ARG MERIDIAN_UI_REV=37f72e2b590e3082785b3e309b49c26b9bbac12f
+ARG MERIDIAN_UI_REV=5e30795c6c3d64580607fb60c3495cbba0e23580
 
 # The kit the dashboard serves at /.meridian/ui/<version>/ on every plugin host
 # and its own (spec/plugin-pages-share-one-kit.md, Q2), built from its source
@@ -77,7 +77,7 @@ COPY crates/ crates/
 # only parts of deploy/ the binaries read.
 COPY deploy/contract/ deploy/contract/
 COPY deploy/claims-ledger.json deploy/
-# The release every binary reports, compiled in (meridian_runtime::VERSION):
+# The release every binary reports, compiled in (meridian_member::VERSION):
 # the publish workflow's chart version and commit. Empty, as any other build
 # leaves it, a binary says its crate version marked `-dev`. Declared here, by
 # the step that reads it, so a new version rebuilds nothing before it.
@@ -91,7 +91,11 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=secret,id=gha-results-url,required=false \
     --mount=type=secret,id=gha-cache-url,required=false \
     --mount=type=secret,id=gha-cache-v2,required=false \
-    with-sccache fresh-sources cargo build --release --locked -p meridian-runtime \
+    with-sccache fresh-sources cargo build --release --locked \
+      -p meridian-street-bin -p meridian-bor-bin -p meridian-lake-bin -p meridian-instrument-bin \
+      -p meridian-conductor-bin -p meridian-sidecar-bin -p meridian-dashboard-bin \
+      -p meridian-first-run-bin -p meridian-broker-config-bin -p meridian-launcher-bin \
+      -p meridian-analytics-bin \
  && cp target/release/meridian-street target/release/meridian-bor target/release/meridian-lake \
        target/release/meridian-instrument \
        target/release/meridian-conductor target/release/meridian-sidecar \
@@ -145,6 +149,10 @@ COPY --from=build /usr/local/bin/meridian-analytics /usr/local/bin/meridian-anal
 COPY LICENSE NOTICE /usr/share/doc/meridian/
 # A command is chosen -- coordinator or worker -- never inherited.
 ENTRYPOINT []
+# A numeric user that is not root, so Pod Security's `restricted` admits it
+# with runAsNonRoot and no uid named (v31b item 7); group 0, as OpenShift's
+# arbitrary-uid convention has it, for a cluster that assigns its own uid.
+USER 10001:0
 # The release its binary reports, said on the image too: publish reads it to
 # package the chart at the version the image was built and tested as
 # (ruling 1071). Last, so a version changes no layer.

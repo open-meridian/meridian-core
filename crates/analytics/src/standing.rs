@@ -41,7 +41,7 @@
 //! 25), which core holds by a property test.
 //!
 //! **Results.** Each recomputed figure that changed is published on
-//! `platform.analytics.event.derived-series-updated`, one event per holding
+//! `platform.analytics.event.derived-series-changed`, one event per holding
 //! instance, each numbered densely in that holder's own sequence (ruled
 //! 2026-11-09), never over 512 KiB or 4,096 entries a list, split where it
 //! would be. A figure keyed by a chain's series alone, at the base scenario,
@@ -67,7 +67,7 @@ use meridian_analytics_engine::canonical;
 use meridian_bus::{refusal_with_status, RefusalStatus};
 use meridian_domain::exact::Exact;
 use meridian_domain::v1::{
-    AnswerProvenance, DerivedInput, DerivedSeries, DerivedSeriesUpdatedEvent, Figure, Job,
+    AnswerProvenance, DerivedInput, DerivedSeries, DerivedSeriesChangedEvent, Figure, Job,
     JobAnswer, MeasureRef, Money, NotEvaluated, ObservationMeta, Refresh, ScenarioKind, SubjectRef,
     UnitValue, ValueUnit,
 };
@@ -83,7 +83,7 @@ pub const LEASE: Duration = Duration::from_secs(30);
 /// naming `standing` (616).
 pub const MOST: usize = 256;
 
-/// The most entries one list of a `DerivedSeriesUpdatedEvent` carries
+/// The most entries one list of a `DerivedSeriesChangedEvent` carries
 /// (the dictionary's bounds on `values`, `figures` and `not_evaluated`).
 pub const MOST_ENTRIES: usize = 4_096;
 
@@ -922,7 +922,7 @@ pub(crate) fn events(
     client: &str,
     sequence: &mut i64,
     changes: &[Entry],
-) -> Vec<DerivedSeriesUpdatedEvent> {
+) -> Vec<DerivedSeriesChangedEvent> {
     events_within(job_id, client, sequence, changes, EVENT_BUDGET)
 }
 
@@ -932,10 +932,10 @@ pub(crate) fn events_within(
     sequence: &mut i64,
     changes: &[Entry],
     budget: usize,
-) -> Vec<DerivedSeriesUpdatedEvent> {
+) -> Vec<DerivedSeriesChangedEvent> {
     let fresh = |sequence: &mut i64| {
         *sequence += 1;
-        DerivedSeriesUpdatedEvent {
+        DerivedSeriesChangedEvent {
             job_id: job_id.to_string(),
             client_instance_id: client.to_string(),
             sequence: *sequence,

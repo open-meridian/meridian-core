@@ -217,6 +217,9 @@ pub fn tool_from(value: &Value, at: &str) -> Result<ToolDeclaration, String> {
         checked_by: held.checked_by,
         accounts: held.accounts,
         made_on: held.made_on,
+        // Not read from an upload yet.
+        sends: Vec::new(),
+        records: Vec::new(),
     })
 }
 

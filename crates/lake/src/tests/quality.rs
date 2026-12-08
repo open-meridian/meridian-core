@@ -28,7 +28,7 @@ fn judged(mut price: Price, state: QualityState, reasons: &[QualityReason]) -> P
 
 fn named(dataset: &str, include_quarantined: bool) -> SourceChoice {
     SourceChoice {
-        named: vec![dataset.into()],
+        named_datasets: vec![dataset.into()],
         include_quarantined,
         ..Default::default()
     }
@@ -97,7 +97,7 @@ fn assessment(row_key: &str, version: u64, state: QualityState) -> QualityAssess
         version,
         state: state as i32,
         reasons: vec![QualityReason::PriceOutlier as i32],
-        assessed_by_instance: SIGNAL.into(),
+        assessed_by_instance_id: SIGNAL.into(),
         ..Default::default()
     }
 }
@@ -108,7 +108,7 @@ fn with_signal() -> Harness {
     let mut config = configuration(true, &[]);
     config.entitlements.push(DatasetEntitlement {
         dataset: "coinbase-1:daily".into(),
-        instance: SIGNAL.into(),
+        instance_id: SIGNAL.into(),
         allowed: true,
         ..Default::default()
     });

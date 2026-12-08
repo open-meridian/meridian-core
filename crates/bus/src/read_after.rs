@@ -242,6 +242,9 @@ pub fn watermark_of(at: &HashMap<String, u64>) -> Watermark {
         .map(|(partition, sequence)| PartitionSequence {
             partition: partition.clone(),
             sequence: *sequence,
+            // No owner's token is known here.
+            generation: 0,
+            epoch: 0,
         })
         .collect();
     partitions.sort_by(|a, b| a.partition.cmp(&b.partition));
@@ -595,6 +598,8 @@ mod tests {
             partitions: vec![PartitionSequence {
                 partition: partition.into(),
                 sequence,
+                epoch: 0,
+                generation: 0,
             }],
         }
     }
@@ -625,11 +630,15 @@ mod tests {
                 partitions: vec![
                     PartitionSequence {
                         partition: "P0".into(),
-                        sequence: 7
+                        sequence: 7,
+                        epoch: 0,
+                        generation: 0,
                     },
                     PartitionSequence {
                         partition: "P1".into(),
-                        sequence: 2
+                        sequence: 2,
+                        epoch: 0,
+                        generation: 0,
                     },
                 ]
             }

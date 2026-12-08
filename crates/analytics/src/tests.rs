@@ -187,10 +187,12 @@ pub(crate) fn stores() -> Stores {
                     position(YES, "100", vec![lot("100", "42.00", "")]),
                 ],
                 next_cursor: String::new(),
-                as_of: Some(Watermark {
+                watermark: Some(Watermark {
                     partitions: vec![PartitionSequence {
                         partition: request.account_id,
                         sequence: 81234,
+                        epoch: 0,
+                        generation: 0,
                     }],
                 }),
             }
@@ -322,7 +324,7 @@ pub(crate) fn stores() -> Stores {
             if *quarantined.lock().unwrap() && wanted.contains(&AAPL) {
                 let sources = request.sources.clone().unwrap_or_default();
                 let named = sources.include_quarantined
-                    && sources.named == vec!["alpaca-1:daily".to_string()];
+                    && sources.named_datasets == vec!["alpaca-1:daily".to_string()];
                 for p in reply.prices.iter_mut() {
                     let meta = p.meta.as_mut().unwrap();
                     if meta.subjects[0].entity_id == AAPL && p.kind == PriceKind::Close as i32 {
@@ -415,7 +417,7 @@ pub(crate) fn job(measures: &[(&str, &[&str], &str)]) -> RunJobRequest {
             account_ids: vec!["ACC-1".into()],
             inputs: None,
             business_date: String::new(),
-            reporting_currency: String::new(),
+            reporting_currency_instrument_id: String::new(),
             chains: Vec::new(),
             scenario_set: None,
             scenario_ref: None,
@@ -1122,7 +1124,7 @@ async fn a_routed_model_is_priced_by_its_plugin_once_per_batch_or_not_evaluated(
                     }
                 })
                 .collect();
-            let reply = PriceBatchReply {
+            let reply = AnswerPriceBatchRequest {
                 batch_id: batch.batch_id.clone(),
                 values,
                 sensitivities: Vec::new(),
@@ -1130,7 +1132,7 @@ async fn a_routed_model_is_priced_by_its_plugin_once_per_batch_or_not_evaluated(
             };
             bus.call(
                 topics::ANSWER_PRICE_BATCH,
-                "meridian.v1.PriceBatchReply",
+                "meridian.v1.AnswerPriceBatchRequest",
                 reply.encode_to_vec(),
                 None,
                 None,
@@ -1388,17 +1390,17 @@ async fn an_execution_cost_job_reads_the_order_path_and_records_its_rows() {
     serve_store(
         &stores,
         topics::ORDER_HISTORY,
-        "meridian.v1.OrderHistoryReply",
-        |_request: OrderHistoryRequest| OrderHistoryReply {
+        "meridian.v1.ReadOrderHistoryReply",
+        |_request: ReadOrderHistoryRequest| ReadOrderHistoryReply {
             entries: vec![
                 EntryMeta {
                     kind: "order-proposed".into(),
-                    event_time_ns: NOW - 1_000,
+                    published_at_ns: NOW - 1_000,
                     ..Default::default()
                 },
                 EntryMeta {
                     kind: "order-released".into(),
-                    event_time_ns: NOW - 5,
+                    published_at_ns: NOW - 5,
                     ..Default::default()
                 },
             ],
@@ -1684,7 +1686,10 @@ fn chain_stores_paying(
             if *quarantined.lock().unwrap() {
                 let sources = request.sources.clone().unwrap_or_default();
                 if sources.include_quarantined {
-                    assert_eq!(sources.named, vec!["tradier-1:options".to_string()]);
+                    assert_eq!(
+                        sources.named_datasets,
+                        vec!["tradier-1:options".to_string()]
+                    );
                     let deep = reply.quotes[2].meta.as_mut().unwrap();
                     deep.quality = QualityState::Invalid as i32;
                     deep.quality_reasons = vec![QualityReason::CrossedQuote as i32];
@@ -1732,7 +1737,7 @@ fn chain_stores_paying(
             meridian_domain::v1::ListDatasetsReply {
                 datasets: vec![meridian_domain::v1::DatasetRef {
                     dataset: "tradier-1:options".into(),
-                    instance: "tradier-1".into(),
+                    instance_id: "tradier-1".into(),
                     declaration: Some(meridian_pb::v1::DatasetDeclaration {
                         key: "options".into(),
                         day_time_zone: "America/New_York".into(),
@@ -2596,10 +2601,12 @@ fn wide_stores(n: usize, delay: Duration) -> (Stores, Arc<std::sync::atomic::Ato
                 }])
                 .collect(),
             next_cursor: String::new(),
-            as_of: Some(Watermark {
+            watermark: Some(Watermark {
                 partitions: vec![PartitionSequence {
                     partition: request.account_id,
                     sequence: 1,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
         },

@@ -75,6 +75,7 @@ spec:
           env:
             - name: MERIDIAN_KEY_PATH
               value: /var/lib/meridian/key.pem
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
           volumeMounts:
             - name: key
               mountPath: /var/lib/meridian

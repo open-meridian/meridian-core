@@ -7,7 +7,7 @@
   The database's members compared (step 3b part 4; values.yaml's
   database.brought.replicaScrub): `meridian-conductor replicas`, once a
   schedule, reads each store's log on every member by its own name and
-  compares their digests (crates/runtime/src/replicas.rs). A standby whose
+  compares their digests (crates/conductor-bin/src/replicas.rs). A standby whose
   copy differs, or fails a page, is kept as an IntegrityFinding in the
   store whose log it is, and with `reclone` re-cloned from the primary
   through Patroni's REST API (`POST /reinitialize`) and compared again.
@@ -42,10 +42,8 @@ spec:
             meridian.dev/component: database-scrub
         spec:
           restartPolicy: Never
-          {{- with .Values.podSecurityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 12 }}
           containers:
             - name: replicas
               image: "{{ .Values.image.repository }}:{{ .Values.conductor.image.tag | default .Values.image.tag }}"
@@ -81,6 +79,7 @@ spec:
                       key: patroni
                 - name: RUST_LOG
                   value: {{ .Values.logLevel | quote }}
+                {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 16 }}{{- end }}
                 {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 16 }}{{- end }}
               {{- if .Values.tls.internal.enabled }}
               volumeMounts:

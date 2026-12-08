@@ -1,0 +1,21 @@
+[package]
+name = "meridian-analytics-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The analytics component's process: the meridian-analytics binary"
+autobins = false
+
+[[bin]]
+name = "meridian-analytics"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-analytics = { path = "../analytics" }
+meridian-analytics-engine = { path = "../analytics-engine" }
+tokio.workspace = true
+tracing.workspace = true

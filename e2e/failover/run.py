@@ -131,6 +131,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
 import shard_accounts  # noqa: E402
+import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
 # cluster harness's, shared. Appended: e2e/cluster holds a run.py of its own.
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cluster"))
@@ -6884,7 +6885,7 @@ def refused_between(s, what, windows):
 
 
 # A writer a move deposes steps down at its next look at its database's
-# timeline, one every TIMELINE_LOOK_SECONDS (crates/runtime/src/member.rs,
+# timeline, one every TIMELINE_LOOK_SECONDS (crates/member/src/member.rs,
 # TIMELINE_LOOK_EVERY), and its container starts again a second or two
 # later: neither has happened yet as a phase's last move returns (the
 # review of 9c382a7f, finding 1). The writers' restarts are read once they
@@ -7881,6 +7882,8 @@ def main():
     print(f"A: installed in the {PROFILE} profile", flush=True)
     install(s)
     first_run(s)
+    s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
+            "every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
     if DRIVEN:
         driver_fixtures(s)
         try:

@@ -9,7 +9,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-interims check-pins check-licences check-size check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -24,7 +24,8 @@ help:
 	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
-	@echo "  make check-structure  the code-structure rules: S3, S4, S5, S10, and S2 as a warning"
+	@echo "  make check-structure  the code-structure rules: S1, S3, S4, S5, S10, and S2 as a warning"
+	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
 	@echo "  make test-store     run the Postgres store's tests against Postgres"
@@ -250,14 +251,15 @@ PRE_PUSH_MAP := \
 	tools/generate_transitions.py=codegen \
 	crates/domain/src/v1.rs=codegen \
 	crates/bor/src/transitions.rs=codegen \
-	crates/dashboard/src/mcp/fields.json=codegen \
+	crates/dashboard-admin/src/tools/fields.json=codegen \
 	crates/sidecar/src/operations.rs=codegen \
-	crates/sidecar/src/broker_tables.rs=codegen \
+	crates/grants/src/broker_tables.rs=codegen \
 	crates/sidecar/src/refusals.rs=codegen \
 	crates/sidecar/src/contract.rs=codegen \
+	crates/grants/src/contract.rs=codegen \
 	crates/bus/src/constants.rs=codegen \
 	crates/bus/src/bus_tables.rs=codegen \
-	crates/dashboard/src/mcp/core_tools.rs=codegen \
+	crates/dashboard-admin/src/tools/core_tools.rs=codegen \
 	deploy/chart/files/database-logins.json=codegen \
 	deploy/chart/files/kubernetes-roles.json=codegen \
 	deploy/contract/*=codegen \
@@ -290,6 +292,25 @@ pre-push:
 		|| { echo "pre-push: FAILED after $$(( $$(date +%s) - began ))s" >&2; exit 1; }; \
 	took=$$(( $$(date +%s) - began )); \
 	echo; echo "pre-push: GREEN in $$((took / 60))m$$(printf %02d $$((took % 60)))s; CI runs everything else"
+
+# What a change rebuilds and what it costs (S8): a warm-up build, then for
+# each crate in REPORT_BUILD_TOUCH a one-line change to its src/lib.rs, built
+# REPORT_BUILD_RUNS times in the gate's profile over the gate's cargo caches,
+# and the binaries linked again, the time compiling and the time linking, and
+# the peak disk, as medians (tools/report_build.py, which also reads what a
+# proto file's change would rebuild: `report_build.py protos`). Its figures
+# are private: run it with nothing else building, and keep them out of CI's
+# output; they are written under .gate/report-build/.
+REPORT_BUILD_LABEL ?= report
+REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config dashboard sidecar
+REPORT_BUILD_RUNS ?= 3
+report-build:
+	@$(PY) tools/report_build.py --self-test >/dev/null
+	@$(PY) tools/report_build.py build --label $(REPORT_BUILD_LABEL) --runs 1
+	@for crate in $(REPORT_BUILD_TOUCH); do \
+		$(PY) tools/report_build.py build --label $(REPORT_BUILD_LABEL) --touch $$crate --runs $(REPORT_BUILD_RUNS) || exit 1; \
+	done
+	@$(PY) tools/report_build.py summary --label $(REPORT_BUILD_LABEL)
 
 pre-push-run: GATE_BUDGETS = $(PRE_PUSH_BUDGETS)
 pre-push-run: GATE_BUDGETS_COLD = $(PRE_PUSH_BUDGETS_COLD)
@@ -392,10 +413,11 @@ licence-check-test:
 # CI's checks job gives the pull request's or merge group's base as
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
 # tools/code_structure.py is the same in every repository that runs it.
-check-structure: check-structure-selftest check-interims check-pins check-licences check-size check-baselines
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
+	@$(PY) tools/report_build.py --self-test
 
 check-interims:
 	@$(PY) tools/code_structure.py interims
@@ -411,6 +433,16 @@ check-size:
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+	@$(PY) tools/crate_split.py --self-test
+	@$(PY) tools/crate_split.py check --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+	@$(PY) tools/check_layers.py --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+
+# S1: each crate's edges are the ones tools/crate-layers.toml lists, in its
+# layer, nothing depends on a binary crate, and the binaries that link a store
+# or a dashboard part are the ones its row names. The tree's state only.
+check-layers:
+	@$(PY) tools/check_layers.py --self-test
+	@$(PY) tools/check_layers.py --repo-root .
 
 # Storage separation without API separation is decorative: two stores fuse into
 # one the moment a second component links against either, because from then on
@@ -472,7 +504,7 @@ DOMAIN_RS := crates/domain/src/v1.rs
 TRANSITIONS_RS := crates/bor/src/transitions.rs
 # The data dictionary core carries (contract v26): meridian-schema's
 # boundaries/fields.json, whole.
-FIELDS_JSON := crates/dashboard/src/mcp/fields.json
+FIELDS_JSON := crates/dashboard-admin/src/tools/fields.json
 SCRATCH   := .codegen-scratch
 # The meridian-schema revision the workspace links, whose protos a domain
 # proto may import (bus.proto takes MessageMeta from there), and whose
@@ -573,8 +605,8 @@ build:
 	@echo "build OK: workspace compiles"
 
 # Everything that needs nothing but a toolchain: the unit tests, and the
-# integration tests that stand up their own world in-process -- the runtime's
-# wiring module on its own run, since a filter after -- applies to every
+# integration tests that stand up their own world in-process -- the conductor
+# binary crate's wiring module on its own run, since a filter after -- applies to every
 # binary a run selects, the unit tests' too -- run from the test binaries'
 # image, which nothing compiles again (ruling 1068).
 #
@@ -585,7 +617,7 @@ test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
 	if docker run --rm -e NEXTEST_PROFILE=$(NEXTEST_PROFILE) -e MERIDIAN_JUNIT_DIR=/junit -v "$(CURDIR)/.junit:/junit" \
-	    $(TESTS_IMAGE) sh -c 'run-tests --workspace --lib && run-tests -p meridian-runtime --test it -- wiring::' >$$log 2>&1; then \
+	    $(TESTS_IMAGE) sh -c 'run-tests --workspace --lib && run-tests -p meridian-conductor-bin --test it -- wiring::' >$$log 2>&1; then \
 		rm -f $$log; echo "test OK: workspace tests pass"; \
 	else \
 		echo "test FAILED; the failing tests and their output:" >&2; \
@@ -603,7 +635,24 @@ test: tests-image
 # an earlier run -- one killed, whose drops never ran -- is named as that and
 # never blamed on this one; and a failed run is checked for leftovers too, a
 # failed test's being what PO 65 is about (review c5p M2, L5).
+#
+# It starts from a fresh test database: one an earlier run left up holds that
+# run's rows, and a suite run over them is slower for it. The compose project
+# is named for the checkout's directory, so another checkout's run can share
+# it; the database is taken down only when nothing else of the project is
+# running, and the run refuses otherwise rather than pull it from under one.
 test-store: network tests-image
+	@mkdir -p .junit
+	@project="$$($(COMPOSE_TEST) config --format json | $(PY) -c 'import json, sys; print(json.load(sys.stdin)["name"])')" \
+		|| { echo "test-store FAILED: compose could not name its project" >&2; exit 1; }; \
+	running="$$(docker ps --filter "label=com.docker.compose.project=$$project" \
+		--format '{{.Label "com.docker.compose.service"}}{{if eq (.Label "com.docker.compose.oneoff") "True"}} (a run){{end}}' \
+		| grep -vx postgres | sort -u | paste -sd, -)"; \
+	if [ -n "$$running" ]; then \
+		echo "test-store FAILED: compose project $$project has a run in flight ($$running); it starts from a fresh test database, so run it when that has ended" >&2; exit 1; \
+	fi; \
+	$(COMPOSE_TEST) down >/dev/null 2>&1 \
+		|| { echo "test-store FAILED: the test database left by an earlier run could not be taken down" >&2; exit 1; }
 	@$(COMPOSE_TEST) up -d --wait postgres >/dev/null 2>&1 \
 		&& $(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -Atc "$(STORE_LEFTOVERS)" \
 			>.test-store-before \
@@ -611,18 +660,20 @@ test-store: network tests-image
 	@$(COMPOSE_TEST) run --rm -T tests \
 		run-tests -p meridian-instrument --test postgres -p meridian-street --test postgres \
 			-p meridian-bor --test postgres -p meridian-lake --test postgres \
-			-p meridian-config --test postgres -p meridian-dashboard --test postgres \
+			-p meridian-config --test postgres -p meridian-dashboard-bin --test postgres \
 		>.test-store.log 2>&1 \
 		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		     tail -40 .test-store.log >&2; grep -h 'SPEED lake' .test-store.log >&2; \
 		     $(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; }
 	@# The lake's speed check's figures, on every run, passing or not.
 	@grep -h 'SPEED lake' .test-store.log || echo "test-store: the lake's speed check said nothing"
-	@# The runtime's two modules of its one integration-test binary that want
-	@# Postgres, on their own: a filter after -- applies to every binary a run
-	@# selects, and would select none of the postgres suites' tests above.
+	@# The member's Postgres suites and the upgrade preflight's, each one binary
+	@# of modules selected by name, on their own: a filter after -- applies to
+	@# every binary a run selects, and would select none of the store suites'
+	@# tests above.
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-runtime --test it -- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
+		run-tests -p meridian-member --test postgres -p meridian-conductor-bin --test postgres \
+			-- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
 		>>.test-store.log 2>&1 \
 		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		     tail -40 .test-store.log >&2; \
@@ -833,6 +884,11 @@ E2E_LDAP_PORT ?= 15389
 E2E_IDP_CONTAINER ?= meridian-e2e-idp
 E2E_IDP_PORT ?= 18100
 E2E_PLATFORM_FROM_POD ?= http://host.docker.internal:9290
+# The port every long-running component serves /metrics on in this run, set
+# by an upgrade after the footprint is read with everything off, each
+# series then held to the closed set (e2e/cluster/run.py's scraped). The
+# base run's alone: the runs below that reuse this target set it empty.
+E2E_CLUSTER_METRICS_PORT ?= 9464
 e2e-cluster: network runtime-image analytics-image
 	@command -v kubectl >/dev/null && kubectl cluster-info >/dev/null 2>&1 \
 		|| { echo "e2e-cluster needs a cluster; point KUBECONFIG at one" >&2; exit 1; }
@@ -880,6 +936,7 @@ e2e-cluster: network runtime-image analytics-image
 	 E2E_EXTERNAL_CONTAINER=$(E2E_EXTERNAL_CONTAINER) E2E_EXTERNAL_PORT=$(E2E_EXTERNAL_PORT) \
 	 E2E_EXTERNAL_PASSWORD=$(E2E_EXTERNAL_PASSWORD) E2E_CLUSTER_HTTP_PORT=$(E2E_CLUSTER_HTTP_PORT) \
 	 E2E_EXTERNAL_HOST=$(E2E_EXTERNAL_HOST) E2E_EXTERNAL_CA=$(E2E_EXTERNAL_CA) \
+ E2E_METRICS_PORT=$(E2E_CLUSTER_METRICS_PORT) \
 		$(PY) e2e/cluster/run.py; \
 	  held=$$?; \
 	  if [ $$held -ne 0 ] || [ -n "$(E2E_CLUSTER_KEEP)" ]; then \
@@ -932,7 +989,7 @@ e2e-cluster-external:
 		-c "grant usage on schema public to meridian_app, meridian_migrate" \
 		-c "grant create on schema public to meridian_migrate" \
 		-c "revoke create on schema public from meridian_app, public" >/dev/null
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_ROUTE=external \
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_CLUSTER_ROUTE=external \
 		E2E_EXTERNAL_CA="$(CURDIR)/.e2e-external-tls/ca.crt"; \
 	  held=$$?; \
 	  docker rm -f $(E2E_EXTERNAL_CONTAINER) >/dev/null 2>&1 || true; \
@@ -964,7 +1021,7 @@ e2e-cluster-ldap:
 		|| { echo "e2e-cluster-ldap: the directory did not come up" >&2; docker rm -f $(E2E_LDAP_CONTAINER) >/dev/null; exit 1; }
 	@docker exec -i $(E2E_LDAP_CONTAINER) ldapmodify -Q -Y EXTERNAL -H ldapi:/// <e2e/dashboard/ldap/01-memberof.ldif >/dev/null
 	@docker exec -i $(E2E_LDAP_CONTAINER) ldapadd $(LDAP_DIR) <e2e/dashboard/ldap/02-tree.ldif >/dev/null
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_SIGN_IN=ldap; \
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_CLUSTER_SIGN_IN=ldap; \
 	  held=$$?; \
 	  docker rm -f $(E2E_LDAP_CONTAINER) >/dev/null 2>&1 || true; \
 	  exit $$held
@@ -985,7 +1042,7 @@ e2e-cluster-oidc:
 		-p $(E2E_IDP_PORT):8100 python:3.12-alpine python -u /e2e/fake_idp.py >/dev/null
 	@for i in $$(seq 1 30); do curl -sf http://127.0.0.1:$(E2E_IDP_PORT)/.well-known/openid-configuration >/dev/null && exit 0; sleep 1; done; \
 		echo "e2e-cluster-oidc: the provider did not come up" >&2; docker rm -f $(E2E_IDP_CONTAINER) >/dev/null; exit 1
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_SIGN_IN=oidc; \
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_CLUSTER_SIGN_IN=oidc; \
 	  held=$$?; \
 	  docker rm -f $(E2E_IDP_CONTAINER) >/dev/null 2>&1 || true; \
 	  exit $$held
@@ -1008,7 +1065,7 @@ E2E_UPGRADE_FROM ?=
 E2E_UPGRADE_VERSION ?=
 E2E_PUBLISHED_CHART ?= oci://ghcr.io/open-meridian/charts/meridian-runtime
 e2e-cluster-upgrade:
-	@$(MAKE) --no-print-directory e2e-cluster E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.
@@ -1592,7 +1649,7 @@ interop-image:
 # asks each binary of. Given MERIDIAN_VERSION, as CI's release candidate is,
 # the runtime image is that image already. Otherwise the runtime image again,
 # built with a version: after runtime-image, whose cargo caches leave it the
-# runtime crate alone to rebuild.
+# member crate and the binaries alone to rebuild.
 version-check-image: runtime-image
 ifneq ($(MERIDIAN_VERSION),)
 	@docker tag $(RUNTIME_IMAGE) $(IMAGE_VERSION_TAG)
@@ -1989,6 +2046,12 @@ e2e-dashboard-accounts: network runtime-image
 # and the configuration store's table, here. Not the broker's log: the
 # development broker traces every payload (-DV), the configuration reply that
 # carries a secret to its sidecar included, which a deployment's does not.
+#
+# The plugin and its sidecar start before the conductor: its sidecar cannot
+# yet read the declaration its version was uploaded with, refuses the
+# registration saying to register again, and the stand-in does, admitted once
+# the conductor serves; the conductor starts only once that refusal is in the
+# stand-in's log. Started together, which came first was the machine's.
 E2E_SETTING_SECRET := sk-test-not-a-real-key-e2e-5c1d
 E2E_PLUGIN_PAGE := MERIDIAN_PLUGIN_FRONT_DOOR='http://sidecar-{instance}:9292' \
 	MERIDIAN_FRONT_DOOR_ADDRESS=0.0.0.0:9292 \
@@ -2011,7 +2074,14 @@ e2e-plugin-page: network runtime-image interop-image
 	$(E2E_PLUGIN_PAGE) run --rm -T dashboard meridian-dashboard migrate >>.e2e-plugin-page.log 2>&1; \
 	printf '%s\n' "INSERT INTO dashboard_local_account (name, display_name, password_hash, created_at_ns) VALUES ('bea', 'Bea Stone', :'hash', 0);" \
 		| $(E2E_PLUGIN_PAGE) exec -T postgres psql -v ON_ERROR_STOP=1 -v 'hash=$(E2E_ACCOUNT_HASH)' -U meridian -d meridian >>.e2e-plugin-page.log 2>&1; \
-	$(E2E_PLUGIN_PAGE) up -d conductor street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) up -d street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
+	tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "register again"; do \
+		tries=$$((tries + 1)); \
+		if [ $$tries -ge 60 ]; then $(E2E_PLUGIN_PAGE) logs sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
+			echo "e2e-plugin-page FAILED: with no conductor serving, the stand-in was not told to register again in 60s; see .e2e-plugin-page.log" >&2; \
+			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
+		sleep 1; done; \
+	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
 	status=0; $(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; \
 	if [ $$status -eq 0 ]; then \
 		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner kept-before || status=$$?; fi; \
@@ -2051,7 +2121,7 @@ e2e-plugin-page: network runtime-image interop-image
 # of SnapTrade's: "why does this screen force scrolling again and do we assume
 # only 4 plan-code links will be needed?"). The dashboard's own pages for a
 # SnapTrade-shaped instance, served by its ignored test server
-# (crates/dashboard/src/admin/tests/served.rs) on the runtime image, with the kit
+# (crates/dashboard-bin/src/tests/admin/served.rs) on the runtime image, with the kit
 # that image carries and a stand-in conductor checking and stamping each
 # table as the real one does; headless Chromium (e2e/settings-page/browser.py)
 # proves the kit's entry grid upgrades on a table's tab, adds rows past four
@@ -2478,7 +2548,7 @@ test-directory: network tests-image
 	@for i in $$(seq 1 60); do $(COMPOSE_TEST) logs ldap-tls 2>&1 | grep -q "slapd starting" && exit 0; sleep 1; done; \
 		echo "test-directory FAILED: the ldaps:// directory did not come up" >&2; exit 1
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-dashboard --test directory \
+		run-tests -p meridian-dashboard-bin --test directory \
 		>.test-directory.log 2>&1 \
 		|| { echo "test-directory FAILED. The last 40 lines, and the whole of it in .test-directory.log:" >&2; \
 		     tail -40 .test-directory.log >&2; exit 1; }
@@ -2705,6 +2775,99 @@ chart-check:
 		&& { echo "chart-check FAILED: the chart pins a uid by default" >&2; \
 		     echo "  OpenShift assigns each namespace its own range and refuses a pod asking outside it" >&2; exit 1; } \
 		|| true
+	@# v31b item 7, the restricted chart's first part. Every pod and container
+	@# the chart renders, the launcher's templates too, held to Pod Security's
+	@# `restricted` level: on the default render and on those bringing what it
+	@# does not (ha with the stores' readers, a sidecars[] entry with storage and
+	@# one without, shards, a backup with its WAL archive); and to OpenShift's restricted-v2 on the same with the chart's
+	@# fixed fsGroup unset. tools/chart_restricted.py lists the pods that may
+	@# still break a check (the registry's node proxy until v33, the rest until
+	@# K2); an unlisted violation fails, so does a listed one nothing breaks,
+	@# and against the base the list only shrinks. Each check is red on a
+	@# planted violation (--self-test), and the judgement on this render.
+	@$(PY) tools/chart_restricted.py --self-test >/dev/null \
+		|| { $(PY) tools/chart_restricted.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	ha="--set resilience.profile=ha --set key.existingSecret=k --set key.generate=false \
+		--set lake.readers=1 --set bor.readers=1 --set instrument.readers=1"; \
+	plugins="--set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		--set sidecars[1].instanceId=inner-1 --set sidecars[1].roles={operations} --set sidecars[1].plugin.image=x/inner:1"; \
+	sharded="--set sidecars[0].instanceId=feed-1 --set sidecars[0].roles={data} --set sidecars[0].plugin.image=example/plugin:1 \
+		--set sidecars[0].shards=2 --set sidecars[0].standby=true --set pluginStorage.enabled=false"; \
+	backup="--set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true"; \
+	renders() { for extra in "" "$$ha" "$$plugins" "$$sharded" "$$backup"; do \
+		made="$$($(HELM_TEMPLATE) check deploy/chart $$base $$extra "$$@" 2>&1)" \
+			|| { echo "chart-check FAILED: the restricted check's render ($$extra $$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; done; }; \
+	all="$$(renders)" || exit 1; \
+	echo "$$all" | $(PY) tools/chart_restricted.py restricted --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))" || exit 1; \
+	unset="$$(renders --set pluginStorage.fsGroup=)" || exit 1; \
+	echo "$$unset" | $(PY) tools/chart_restricted.py restricted-v2 || exit 1; \
+	for plant in '{ sub(/runAsNonRoot: true$$/, "runAsNonRoot: false") } 1' '{ sub(/type: RuntimeDefault$$/, "type: Unconfined") } 1' \
+		'/^      securityContext:$$/ { print "      hostNetwork: true" } 1'; do \
+		echo "$$all" | awk "$$plant" | $(PY) tools/chart_restricted.py restricted 2>/dev/null \
+			&& { echo "chart-check FAILED: the restricted check passed a render with a violation planted ($$plant), so it proves nothing" >&2; exit 1; }; \
+	done; \
+	echo "$$unset" | awk '1; /^      securityContext:$$/ { print "        fsGroup: 2000" }' | $(PY) tools/chart_restricted.py restricted-v2 2>/dev/null \
+		&& { echo "chart-check FAILED: the restricted-v2 check passed a render with a fixed fsGroup planted, so it proves nothing" >&2; exit 1; }; \
+	echo "$$all" | awk '/^# chart-check: a render ends$$/ { n++ } n < 4' | $(PY) tools/chart_restricted.py restricted 2>&1 >/dev/null \
+		| grep -q 'backup: .*nothing rendered breaks it' \
+		|| { echo "chart-check FAILED: the restricted check did not fail an exception nothing rendered breaks (the backup's, without its render), so it proves nothing" >&2; exit 1; }
+	@# Telemetry, off until the admin sets it (the observability spec; the PO's
+	@# U-1 line, 2026-12-07). With nothing set no component or job is told an
+	@# OTLP endpoint or a /metrics port and no `metrics` port is rendered: what
+	@# the desktop runs. With both set every long-running component renders a
+	@# `metrics` port and is told it, the sidecars too, and every job is told
+	@# the endpoint and never a port (a job that exits can't be scraped). No
+	@# Service or Ingress names the port in either; a port the dashboard's
+	@# `http`, the sidecar's front door or plugin address, or the broker's pod
+	@# already uses refuses to render. Each judgement is red on a render with
+	@# its fault planted.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check \
+		--set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		--set ingress.enabled=true --set ingress.host=meridian.check --set ingress.plainHttp=true"; \
+	on="--set observability.prometheus.port=9464 --set observability.otlp.endpoint=http://collector:4318"; \
+	off="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
+		|| { echo "chart-check FAILED: the telemetry check's render with nothing set did not render: $$off" >&2; exit 1; }; \
+	set="$$($(HELM_TEMPLATE) check deploy/chart $$base $$on 2>&1)" \
+		|| { echo "chart-check FAILED: the telemetry check's render with a port and an endpoint did not render: $$set" >&2; exit 1; }; \
+	unset_judge='^[[:space:]]+- name: (metrics|MERIDIAN_METRICS_PORT|OTEL_EXPORTER_OTLP_ENDPOINT)$$'; \
+	wired_judge='function judge() { \
+			if (k !~ /^(Deployment|StatefulSet|Job|CronJob)$$/ || !ours) return; \
+			if (k ~ /Job$$/ && (port || env)) { print "  " k " " n ": a job, rendering a /metrics port"; bad = 1 } \
+			if (k !~ /Job$$/ && !(port && env)) { print "  " k " " n ": a long-running component with no /metrics port"; bad = 1 } \
+			if (!otlp) { print "  " k " " n ": not told the OTLP endpoint"; bad = 1 } } \
+		/^---/ { judge(); k = ""; n = ""; ours = port = env = otlp = 0 } \
+		/^kind: / { k = $$2 } \
+		/^  name: / && n == "" { n = $$2 } \
+		/- name: RUST_LOG$$/ { ours = 1 } \
+		/- name: metrics$$/ { port = 1 } \
+		/- name: MERIDIAN_METRICS_PORT$$/ { env = 1 } \
+		/- name: OTEL_EXPORTER_OTLP_ENDPOINT$$/ { otlp = 1 } \
+		END { judge(); exit bad }'; \
+	routed_judge='/^---/ { k = "" } /^kind: / { k = $$2 } \
+		(k == "Service" || k == "Ingress") && /metrics|9464/ { print "  " k ": " $$0; bad = 1 } END { exit bad }'; \
+	found="$$(echo "$$off" | grep -nE "$$unset_judge")"; \
+	[ -z "$$found" ] || { echo "chart-check FAILED: with nothing set, the chart still renders telemetry:" >&2; echo "$$found" >&2; exit 1; }; \
+	echo "$$set" | awk "$$wired_judge" >&2 \
+		|| { echo "chart-check FAILED: with a port and an endpoint set, the chart wires them wrongly (above)" >&2; exit 1; }; \
+	echo "$$set" | grep -q "^kind: Ingress$$" \
+		|| { echo "chart-check FAILED: the telemetry check rendered no Ingress, so its Ingress judgement proves nothing" >&2; exit 1; }; \
+	echo "$$set" | awk "$$routed_judge" >&2 \
+		|| { echo "chart-check FAILED: a Service or Ingress names the /metrics port (above)" >&2; exit 1; }; \
+	echo "$$off" | awk '1; /- name: RUST_LOG$$/ && !p { print "            - name: MERIDIAN_METRICS_PORT"; p = 1 }' | grep -qE "$$unset_judge" \
+		|| { echo "chart-check FAILED: the unset judgement passed a render with a port planted, so it proves nothing" >&2; exit 1; }; \
+	echo "$$set" | awk '/- name: metrics$$/ && !p { p = 1; getline; next } 1' | awk "$$wired_judge" >/dev/null \
+		&& { echo "chart-check FAILED: the wiring judgement passed a render with a component's port taken out, so it proves nothing" >&2; exit 1; }; \
+	echo "$$set" | awk '/^kind: Job$$/ { j = 1 } /^---/ { j = 0 } 1; j && /- name: RUST_LOG$$/ { print "            - name: MERIDIAN_METRICS_PORT" }' \
+		| awk "$$wired_judge" >/dev/null \
+		&& { echo "chart-check FAILED: the wiring judgement passed a job with a /metrics port planted, so it proves nothing" >&2; exit 1; }; \
+	printf '%s\n---\nkind: Service\nspec:\n  ports:\n    - name: metrics\n      port: 9464\n' "$$set" | awk "$$routed_judge" >/dev/null 2>&1 \
+		&& { echo "chart-check FAILED: the Service judgement passed a Service naming the port, so it proves nothing" >&2; exit 1; }; \
+	for taken in 8080 9292 9191 4222; do \
+		$(HELM_TEMPLATE) check deploy/chart $$base --set observability.prometheus.port=$$taken >/dev/null 2>&1 \
+			&& { echo "chart-check FAILED: /metrics on port $$taken, which a component's pod already uses, rendered" >&2; exit 1; }; \
+	done; true
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check \
 		--set key.generate=true --set database.existingSecret=d --set broker.existingSecret=b 2>/dev/null \
 		| grep -q "PersistentVolumeClaim" \
@@ -3639,9 +3802,9 @@ chart-check:
 	echo "$$said" | grep -q "storage is one pod's" \
 		|| { echo "chart-check FAILED: a sharded instance with storage was refused without saying why: $$said" >&2; exit 1; }; \
 	echo "$$ha" | $(PY) tools/chart_shards.py shared || exit 1; \
-	echo "$$ha" | $(PY) tools/chart_shards.py copy-fixture crates/runtime/src/launcher/tests.rs || exit 1; \
+	echo "$$ha" | $(PY) tools/chart_shards.py copy-fixture crates/launcher-bin/src/launcher/tests.rs || exit 1; \
 	echo "$$ha" | sed 's/runAsNonRoot\\":true/runAsNonRoot\\":false/' \
-		| $(PY) tools/chart_shards.py copy-fixture crates/runtime/src/launcher/tests.rs 2>/dev/null \
+		| $(PY) tools/chart_shards.py copy-fixture crates/launcher-bin/src/launcher/tests.rs 2>/dev/null \
 		&& { echo "chart-check FAILED: the copy-fixture check passed a copy pod other than the launcher tests' COPY, so it proves nothing" >&2; exit 1; }; \
 	rwx="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set pluginStorage.shared.storageClassName=files \
 		--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy 2>&1)" \
@@ -4072,12 +4235,16 @@ chart-check:
 		echo "$$said" | grep -q "backup.walArchive" \
 			|| { echo "chart-check FAILED: backup.walArchive was refused without saying why ($$refused): $$said" >&2; exit 1; }; \
 	done; true
-	@echo "chart-check OK: one writer per store (ruling 1060), a warm standby by value with its lease, budget and spread, none by default, 30 s node tolerations; resilience.profile tolerant by default and ha in one value, each count overridable, refused without the key in a Secret (1074), the database under Patroni and the broker at three only there; the lake's whole answers at once, 2 by default and 1 to 8 alone, and its mmap threshold, 128 KiB by default and whole bytes alone; the platform's keys on the conductor alone, as files, only where the chart carries some, its current key by default; four components, the dashboard and the three ways it signs people in, the key and the settings key on the conductor alone, both key paths, refusals, migrations, no pinned uid, a plugin held to its side of the pod, its front door open to the dashboard alone, an Ingress only when asked for and HTTPS alone unless plain HTTP is, development only when asked for, the live shape there alone, a backup only when sealed and placed, its WAL archive only when asked for and refused where it cannot stand, the offline CronJob suspended, and nothing an upgrade leaves behind"
+	@echo "chart-check OK: one writer per store (ruling 1060), a warm standby by value with its lease, budget and spread, none by default, 30 s node tolerations; resilience.profile tolerant by default and ha in one value, each count overridable, refused without the key in a Secret (1074), the database under Patroni and the broker at three only there; the lake's whole answers at once, 2 by default and 1 to 8 alone, and its mmap threshold, 128 KiB by default and whole bytes alone; the platform's keys on the conductor alone, as files, only where the chart carries some, its current key by default; four components, the dashboard and the three ways it signs people in, the key and the settings key on the conductor alone, both key paths, refusals, migrations, no pinned uid, a plugin held to its side of the pod, its front door open to the dashboard alone, an Ingress only when asked for and HTTPS alone unless plain HTTP is, development only when asked for, the live shape there alone, a backup only when sealed and placed, its WAL archive only when asked for and refused where it cannot stand, the offline CronJob suspended, telemetry off until set and /metrics on a port of its own that no Service or Ingress names, and nothing an upgrade leaves behind"
 
 lint:
 	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target lint $(VERDICT) . >/dev/null 2>&1 \
 		|| { echo "lint FAILED; see it with:" >&2; \
 		     echo "  DOCKER_BUILDKIT=1 docker build -f Dockerfile.rust --target lint --progress=plain ." >&2; exit 1; }
+	@# check-layers reads the manifests on the host; cargo's own reading of them
+	@# must agree, or a manifest form the host's parse misses would pass unseen.
+	@$(DOCKER) run --rm --network none -v "$(CURDIR)":/w:ro -w /w -e CARGO_HOME=/tmp/cargo rust:$(RUST_VERSION)-slim-bookworm \
+		cargo metadata --no-deps --format-version 1 --offline | $(PY) tools/check_layers.py --metadata -
 	@echo "lint OK: formatting and clippy clean"
 
 # Formatting is applied in a container and written back, because the host has no
@@ -4250,7 +4417,7 @@ DESIGN ?= ../meridian-design
 PROMPT_ATTACKS := deploy/prompt-attacks.json
 # The screen rules, one canonical table (ruling 294): read by the dashboard
 # at build in place of hand-ported rules.
-SCREEN_RULES := crates/dashboard/src/tickets/screen-rules.json
+SCREEN_RULES := crates/dashboard-admin/src/tickets/screen-rules.json
 
 prompt-attacks:
 	@test -d "$(DESIGN)/evals/prompt-attacks" \
@@ -4365,16 +4532,16 @@ demo: network
 	@echo "     deployment $$(cat .demo/deployment-id)"
 	@echo "3/6  resolving, missing, pulling, applying"
 	@MERIDIAN_DEPLOYMENT_ID="$$(cat .demo/deployment-id)" \
-		$(COMPOSE) run --rm --build -T tests run-tests -p meridian-runtime --test it -- end_to_end::
+		$(COMPOSE) run --rm --build -T tests run-tests -p meridian-conductor-bin --test it -- end_to_end::
 	@echo "4/6  taking the platform away"
 	@docker compose --project-directory "$(PLATFORM)" -f "$(PLATFORM)/docker-compose.yaml" stop site >/dev/null 2>&1
 	@MERIDIAN_DEPLOYMENT_ID="$$(cat .demo/deployment-id)" \
-		$(COMPOSE) run --rm -T tests run-tests -p meridian-runtime --test it -- outage:: \
+		$(COMPOSE) run --rm -T tests run-tests -p meridian-conductor-bin --test it -- outage:: \
 		|| { docker compose --project-directory "$(PLATFORM)" -f "$(PLATFORM)/docker-compose.yaml" start site >/dev/null 2>&1; exit 1; }
 	@echo "5/6  putting it back, and changing nothing else"
 	@docker compose --project-directory "$(PLATFORM)" -f "$(PLATFORM)/docker-compose.yaml" start site >/dev/null 2>&1
 	@MERIDIAN_DEPLOYMENT_ID="$$(cat .demo/deployment-id)" \
-		$(COMPOSE) run --rm -T tests run-tests -p meridian-runtime --test it -- end_to_end::
+		$(COMPOSE) run --rm -T tests run-tests -p meridian-conductor-bin --test it -- end_to_end::
 	@echo "6/6  done"
 
 # The network the platform and a deployment's runtime meet on.

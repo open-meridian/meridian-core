@@ -5,8 +5,6 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, MemoryBackend, Subscription};
 use meridian_domain::v1::PluginReport;
-use meridian_pb::plugin::v1::plugin_operations_server::PluginOperations;
-use meridian_pb::plugin::v1::RecordHoldingsStatementParams;
 use meridian_pb::v1::plugin_figure::Value;
 use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
@@ -21,9 +19,10 @@ use crate::grants::Contract;
 use crate::service::Identity;
 
 fn sidecar(bus: Arc<Bus>) -> Arc<Sidecar> {
+    crate::configuration::answer_unlaunched(&bus);
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
-         platform.deployment.event.plugin-report\tevent\tsidecar\tconductor\n",
+         platform.deployment.event.plugin-reported\tevent\tsidecar\tconductor\n",
         "name\tkind\ncustody\trole\nsidecar\tcomponent\n",
     )
     .unwrap();
@@ -46,7 +45,7 @@ fn memory() -> Arc<Bus> {
 async fn register(sidecar: &Sidecar) {
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v2".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -76,15 +75,21 @@ async fn what_the_plugin_said_and_what_it_was_refused_are_reported() {
         }))
         .await
         .unwrap();
-    // Custody holds no row in this contract, so each is refused its grant.
+    // Custody holds no row in this contract, so each is refused its grant;
+    // sent by the generic path, a statement's external account unlinked.
     for _ in 0..2 {
-        let statement = RecordHoldingsStatementParams {
-            source: "snaptrade".into(),
-            expected_rows: 1,
-            ..Default::default()
-        };
         assert!(sidecar
-            .record_holdings_statement(Request::new(statement))
+            .command_typed::<_, meridian_domain::v1::RecordHoldingsStatementReply>(
+                "platform.street.command.record-holdings-statement",
+                "meridian.v1.RecordHoldingsStatementRequest",
+                meridian_domain::v1::RecordHoldingsStatementRequest {
+                    source: "snaptrade".into(),
+                    expected_rows: 1,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
             .await
             .is_err());
     }
@@ -94,11 +99,11 @@ async fn what_the_plugin_said_and_what_it_was_refused_are_reported() {
     assert!(!report.healthy);
     assert_eq!(report.health_detail, "required setting api_key is not set");
     assert!(report.last_heartbeat_at_ns > 0);
-    assert_eq!(report.contract_version, "v2");
+    assert_eq!(report.contract_version, "v31");
     assert_eq!(report.refused_grants, 2);
     assert_eq!(
         report.last_refusal_reason,
-        "no grant for platform.street.command.record-statement: this plugin holds custody"
+        "no grant for platform.street.command.record-holdings-statement: this plugin holds custody"
     );
 
     sidecar
@@ -135,7 +140,7 @@ async fn what_the_plugin_declared_is_reported_and_nothing_once_it_leaves() {
     assert!(sidecar.report(1).declared_settings.is_empty());
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v2".into(),
+            schema_version: "v31".into(),
             settings: declared.clone(),
             ..Default::default()
         }))

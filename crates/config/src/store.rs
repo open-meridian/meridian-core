@@ -983,6 +983,17 @@ pub trait Store: Send + Sync {
     /// none was live; a stop's note kept with it.
     fn end_launch(&self, instance_id: &str, ending: &Ending) -> Result<Option<PluginLaunch>>;
 
+    /// End an instance's live launch only where it is the one begun at
+    /// `launched_at_ns`: a handler ends only the launch it began, never a
+    /// newer one begun meanwhile (G8 item 41). None where that launch is not
+    /// live.
+    fn end_launch_begun_at(
+        &self,
+        instance_id: &str,
+        launched_at_ns: i64,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>>;
+
     /// Each launch's and stop's note of one instance, and the gap records of
     /// those made before v17, in the order recorded (contract v17).
     fn launch_notes(&self, instance_id: &str) -> Result<Vec<LaunchNote>>;
@@ -1090,7 +1101,32 @@ pub trait Store: Send + Sync {
         link: &ConnectivityLink,
         author: &Author,
         at_ns: i64,
-    ) -> Result<ConnectivityLink>;
+    ) -> Result<ConnectivityLink> {
+        let to = link.clone();
+        self.change_connectivity_link(
+            &link.connectivity_instance_id,
+            &|_| Ok(to.clone()),
+            author,
+            at_ns,
+        )?
+        .map(|(_, now)| now)
+        .map_err(StoreError::Unavailable)
+    }
+
+    /// As [`Store::set_connectivity_link`], the link `change` makes of the
+    /// one standing, read in the same step as the write, so a change made
+    /// meanwhile is never written over (review-f6-writes): `change`'s
+    /// refusal is answered, and nothing is written or recorded. Returns the
+    /// link standing before the change and the link as it now stands, so
+    /// the plugins a stored change moves are told whatever a snapshot read
+    /// before it shows (review-p31b-5b F1).
+    fn change_connectivity_link(
+        &self,
+        instance_id: &str,
+        change: &dyn Fn(ConnectivityLink) -> std::result::Result<ConnectivityLink, String>,
+        author: &Author,
+        at_ns: i64,
+    ) -> Result<std::result::Result<(ConnectivityLink, ConnectivityLink), String>>;
 
     /// Every change of one connectivity plugin's link, the upgrade's
     /// included, in the order recorded.

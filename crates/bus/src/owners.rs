@@ -20,6 +20,7 @@ use std::time::Duration;
 
 /// The target writer group's number on a hand-off (approved 2026-11-12),
 /// beside `Meridian-Timeout-Ms`.
+/// INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 pub const WRITER_GROUP_HEADER: &str = "Meridian-Writer-Group";
 
 thread_local! {
@@ -136,3 +137,29 @@ pub fn handed_on() -> (u64, Duration, Duration) {
         Duration::from_nanos(HANDED_MOST_NS.load(Ordering::Relaxed)),
     )
 }
+
+/// Contract v27 (W10.4, W10.5; ruling 418): a dataset's liveness.
+pub const RECORD_LIVENESS: &str = "platform.lake.command.record-liveness";
+/// Contract v28 (W10.12; ruling 423): a signal plugin's escalations.
+pub const RECORD_QUALITY_ASSESSMENTS: &str = "platform.lake.command.record-quality-assessments";
+
+/// Whether `topic` is a lake write of datasets' rows, which a member hands
+/// to the writer group owning each dataset: every `record-` command but a
+/// dataset's liveness and an assessment, which are group 0's own.
+pub fn is_record_write(topic: &str) -> bool {
+    (topic
+        .strip_prefix("platform.lake.")
+        .is_some_and(|rest| rest.starts_with("command.record-"))
+        && topic != RECORD_LIVENESS
+        && topic != RECORD_QUALITY_ASSESSMENTS)
+        // A range's split is its writer's one transaction (step 3d).
+        || topic == SPLIT_PARTITION
+}
+
+/// A deployment admin halves a lake range (step 3d; section 6.1, approved
+/// 2026-11-12): answered by the range's writer once the split commits.
+pub const SPLIT_PARTITION: &str = "platform.lake.command.split-partition";
+/// A sidecar that took a shard's Lease has the lake raise the shard's epoch
+/// (step 3d, checkpoint 5, item 32; approved 2026-11-16): answered by the
+/// control writer once every lake and book writer group has raised it.
+pub const TAKE_SHARD: &str = "platform.lake.command.take-shard";

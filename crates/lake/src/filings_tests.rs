@@ -124,7 +124,7 @@ fn configuration() -> EntitlementsChangedEvent {
         let (instance, key) = id.split_once(':').unwrap();
         DatasetRef {
             dataset: id.into(),
-            instance: instance.into(),
+            instance_id: instance.into(),
             vendor: vendor.into(),
             declaration: Some(DatasetDeclaration {
                 key: key.into(),
@@ -151,7 +151,7 @@ fn configuration() -> EntitlementsChangedEvent {
             .iter()
             .map(|d| DatasetEntitlement {
                 dataset: d.dataset.clone(),
-                instance: "signal-1".into(),
+                instance_id: "signal-1".into(),
                 allowed: true,
                 ..Default::default()
             })
@@ -216,7 +216,7 @@ fn meta(
         row_key: row_key.into(),
         subjects,
         source: Some(Source {
-            instance: dataset.split_once(':').unwrap().0.into(),
+            instance_id: dataset.split_once(':').unwrap().0.into(),
             dataset: dataset.into(),
             ..Default::default()
         }),
@@ -341,7 +341,7 @@ fn holding(report_row_key: &str, held: &str, shares: &str, published: i64) -> Ho
 }
 
 fn record(h: &Harness, field: &str, rows: Vec<Observation>) -> Result<(u32, u32, u32), String> {
-    let instance = rows[0].meta().source.clone().unwrap().instance;
+    let instance = rows[0].meta().source.clone().unwrap().instance_id;
     tokio::task::block_in_place(|| h.lake.record(field, rows, "", &envelope(&instance)))
         .map(|reply| (reply.recorded, reply.restated, reply.unchanged))
 }
@@ -444,6 +444,8 @@ async fn a_filing_is_heard_every_version_and_read_by_its_filer_kind_and_filed_da
             partitions: vec![PartitionSequence {
                 partition: FILINGS.into(),
                 sequence: 0,
+                epoch: 0,
+                generation: 0,
             }],
         }),
         ..Default::default()

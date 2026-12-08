@@ -38,12 +38,12 @@ fn contract() -> Contract {
          platform.lake.{dataset}.event.series-recorded\tevent\tlake\tsignal\n\
          platform.lake.query.list-series\tquery\tsignal\tlake\n\
          platform.lake.command.renew-wants\tcommand\tsidecar\tlake\n\
-         platform.street.event.custodial-position-updated\tevent\tstreet\toperations\n\
+         platform.street.event.custodial-position-changed\tevent\tstreet\toperations\n\
          platform.config.event.entitlements-changed\tevent\tconductor\tlake,sidecar\n\
-         platform.config.query.plugin-configuration\tquery\tsidecar\tconductor\n\
+         platform.config.query.read-plugin-configuration\tquery\tsidecar\tconductor\n\
          platform.analytics.query.run-job\tquery\tsignal\tanalytics\n\
          platform.analytics.command.renew-jobs\tcommand\tsidecar\tanalytics\n\
-         platform.analytics.event.derived-series-updated\tevent\tanalytics\tsignal\n",
+         platform.analytics.event.derived-series-changed\tevent\tanalytics\tsignal\n",
         "name\tkind\nsignal\trole\noperations\trole\nlake\tcomponent\nstreet\tcomponent\n\
          sidecar\tcomponent\nconductor\tcomponent\nanalytics\tcomponent\n",
     )
@@ -95,7 +95,7 @@ fn entitled(fields: &[&str]) -> Vec<u8> {
         }],
         entitlements: vec![DatasetEntitlement {
             dataset: DATASET.into(),
-            instance: "signal-1".into(),
+            instance_id: "signal-1".into(),
             allowed: true,
             fields: fields.iter().map(|f| f.to_string()).collect(),
             ..Default::default()
@@ -143,7 +143,11 @@ async fn world() -> World {
             .push(RenewWantsRequest::decode(&envelope.payload[..]).unwrap());
         Ok((
             "meridian.v1.RenewWantsReply".into(),
-            RenewWantsReply {}.encode_to_vec(),
+            RenewWantsReply {
+                results: Vec::new(),
+                watermark: None,
+            }
+            .encode_to_vec(),
         ))
     });
     let sidecar = Sidecar::under(
@@ -154,7 +158,7 @@ async fn world() -> World {
     );
     sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v28".into(),
+            schema_version: "v31".into(),
             ..Default::default()
         }))
         .await
@@ -388,7 +392,7 @@ async fn the_same_id_again_is_the_first_and_another_selector_under_it_is_refused
         (
             "a row its roles do not hear",
             plugin::SubscribeRequest {
-                row: "CustodialPositionUpdated".into(),
+                row: "CustodialPositionChanged".into(),
                 ..chain("view-2")
             },
             Code::PermissionDenied,
@@ -641,7 +645,7 @@ fn analytics(bus: &Bus) -> Analytics {
 fn figures_of(id: &str, jobs: &[&str]) -> plugin::SubscribeRequest {
     plugin::SubscribeRequest {
         subscription_id: id.into(),
-        row: super::DERIVED_SERIES_UPDATED.into(),
+        row: super::DERIVED_SERIES_CHANGED.into(),
         job_ids: jobs.iter().map(|j| j.to_string()).collect(),
         ..Default::default()
     }
@@ -668,9 +672,9 @@ async fn register_standing(sidecar: &Sidecar) -> String {
 
 fn publish_figures(bus: &Bus, job: &str, holder: &str, sequence: i64) {
     bus.publish(
-        "platform.analytics.event.derived-series-updated",
-        "meridian.v1.DerivedSeriesUpdatedEvent",
-        meridian_domain::v1::DerivedSeriesUpdatedEvent {
+        "platform.analytics.event.derived-series-changed",
+        "meridian.v1.DerivedSeriesChangedEvent",
+        meridian_domain::v1::DerivedSeriesChangedEvent {
             job_id: job.into(),
             client_instance_id: holder.into(),
             sequence,
@@ -709,7 +713,7 @@ async fn a_standing_jobs_figures_reach_the_subscription_naming_it_and_it_is_rene
         delivery.meta.as_ref().unwrap().subscription_ids,
         vec!["surface"]
     );
-    let Some(plugin::delivery::Item::DerivedSeriesUpdated(heard)) = delivery.item else {
+    let Some(plugin::delivery::Item::DerivedSeriesChanged(heard)) = delivery.item else {
         panic!("{delivery:?}");
     };
     assert_eq!((heard.job_id.as_str(), heard.sequence), ("JOB-1", 7));
@@ -772,7 +776,7 @@ async fn a_job_the_component_no_longer_holds_is_told_as_a_loss_of_its_row() {
     let Some(plugin::delivery::Item::Lost(lost)) = delivery.item else {
         panic!("{delivery:?}");
     };
-    assert_eq!(lost.rows, vec![super::DERIVED_SERIES_UPDATED.to_string()]);
+    assert_eq!(lost.rows, vec![super::DERIVED_SERIES_CHANGED.to_string()]);
     // As each renewal of the lease would say it.
     assert_eq!(
         super::renew_jobs(&w.bus, vec![job.clone()]).await.unwrap(),
@@ -781,11 +785,8 @@ async fn a_job_the_component_no_longer_holds_is_told_as_a_loss_of_its_row() {
 }
 
 /// A sidecar renews its wants on the lease the lake withdraws them by: the
-/// contract's `WANT_LEASE_NS` (ruling 885).
+/// contract's `WANT_LEASE_SECONDS` (ruling 885).
 #[test]
 fn the_want_lease_is_the_contracts() {
-    assert_eq!(
-        super::LEASE.as_nanos(),
-        meridian_bus::constants::WANT_LEASE_NS as u128
-    );
+    assert_eq!(super::LEASE, meridian_bus::constants::WANT_LEASE_SECONDS);
 }

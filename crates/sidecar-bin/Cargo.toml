@@ -1,0 +1,44 @@
+[package]
+name = "meridian-sidecar-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A plugin's sidecar, as its own process: the meridian-sidecar binary"
+autobins = false
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "meridian-sidecar"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-bus = { path = "../bus" }
+meridian-clock.workspace = true
+meridian-sidecar = { path = "../sidecar" }
+meridian-budget.workspace = true
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-pb.workspace = true
+serde_json.workspace = true
+# A plugin's front door over TLS where internal TLS is on (ruling 1084):
+# the connections axum's own server takes, behind a TLS handshake.
+axum.workspace = true
+tokio-rustls.workspace = true
+hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "service", "http1", "http2"] }
+tonic.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The shards' Lease double, and the lake a plugin's serving's tests take a
+# shard through.
+meridian-member = { path = "../member", features = ["fakes"] }
+meridian-lake = { path = "../lake" }
+prost.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

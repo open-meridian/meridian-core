@@ -8,16 +8,16 @@ use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
     AcknowledgePullRequest, CreatePluginReply, CreatePluginRequest, InstallPluginRequest,
     LaunchPluginRequest, ListPluginUsageReportsReply, ListPluginUsageReportsRequest,
-    ListRegistryPluginsReply, ListRegistryPluginsRequest, PluginCatalogue, PluginCatalogueRequest,
-    PluginLaunch, PluginLaunchState, PluginMetadata, PluginVersion, PullAcknowledgement,
-    RecordPluginUploadRequest, RemovePluginReply, ReportsPluginUsageSetting,
-    SetReportsPluginUsageRequest, UpdatePluginRequest,
+    ListRegistryPluginsReply, ListRegistryPluginsRequest, PluginCatalogue, PluginLaunch,
+    PluginLaunchState, PluginMetadata, PluginVersion, PullAcknowledgement,
+    ReadPluginCatalogueRequest, RecordPluginUploadRequest, RemovePluginReply,
+    ReportsPluginUsageSetting, SetReportsPluginUsageRequest, UpdatePluginRequest,
 };
 use prost::Message;
 use serde_json::json;
 
 use super::*;
-use crate::plugins::{LAUNCH_PLUGIN, PLUGIN_CATALOGUE, RECORD_PLUGIN_UPLOAD};
+use crate::plugins::{CREATE_PLUGIN, LAUNCH_PLUGIN, PLUGIN_CATALOGUE, RECORD_PLUGIN_UPLOAD};
 use crate::registries::tests::{digest, metadata, Platform, FINGERPRINT, LISTING};
 use crate::registries::verify::{LISTING_PREDICATE, METADATA_PREDICATE, PROVENANCE_PREDICATE};
 use crate::registries::{Hold, Registries};
@@ -166,8 +166,8 @@ pub(crate) async fn catalogue(h: &Harness) -> PluginCatalogue {
     ask(
         h,
         PLUGIN_CATALOGUE,
-        "meridian.v1.PluginCatalogueRequest",
-        PluginCatalogueRequest::default(),
+        "meridian.v1.ReadPluginCatalogueRequest",
+        ReadPluginCatalogueRequest::default(),
     )
     .await
     .unwrap()
@@ -179,7 +179,7 @@ pub(crate) fn list_version_1_5(h: &Harness, roles: &[&str]) {
     let signer = &h.platform.signer;
     let statement = signer.statement(LISTING_PREDICATE, &image, json!({
         "listing": LISTING, "version": "1.5.0", "registry": "community",
-        "listed_at": "2026-10-16T13:00:00Z", "signer_key": FINGERPRINT, "roles": roles, "floor": "v25"}));
+        "listed_at": "2026-10-16T13:00:00Z", "signer_key": FINGERPRINT, "roles": roles, "floor": "v31"}));
     let mut catalogue = h.platform.catalogue.lock().unwrap();
     let mut version = catalogue["listings"][0]["versions"][0].clone();
     version["version"] = json!("1.5.0");
@@ -291,6 +291,7 @@ async fn an_instance_is_moved_to_a_newer_version_from_its_source_registry_and_a_
         version: version.into(),
         approved_roles: roles.iter().map(|r| r.to_string()).collect(),
         note: "The new statement format.".into(),
+        approved_egress_hosts: Vec::new(),
     };
     // A widening approved as anything but exactly the new roles waits.
     let refused: Result<PluginLaunch, String> = ask(
@@ -381,6 +382,7 @@ async fn a_local_instance_moves_only_to_a_listing_of_its_own_plugin() {
             version: "1.4.0".into(),
             approved_roles: vec!["custody".into()],
             note: "Onto the listing.".into(),
+            approved_egress_hosts: Vec::new(),
         },
     )
     .await

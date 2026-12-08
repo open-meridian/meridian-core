@@ -102,10 +102,8 @@ spec:
     spec:
       restartPolicy: OnFailure
       serviceAccountName: {{ $name }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: settings-key
           image: "{{ .Values.image.repository }}:{{ .Values.conductor.image.tag | default .Values.image.tag }}"
@@ -125,5 +123,6 @@ spec:
               value: {{ $binding | quote }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

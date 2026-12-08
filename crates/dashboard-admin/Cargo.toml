@@ -1,0 +1,50 @@
+[package]
+name = "meridian-dashboard-admin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's admin part: its acts, the stores they keep, and core's own tools"
+
+[features]
+# What the tests of the crate above build on: a plugin's sessions in memory,
+# a test's pinned names, the settings form, the data terms' `then`, and the
+# tickets' test records and a dashboard holding them.
+fakes = ["dep:meridian-clock"]
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+# Fair shares per person, terminal and delegation (section 10a).
+meridian-budget.workspace = true
+# The clock of the tickets' test records, under `fakes` only.
+meridian-clock = { workspace = true, optional = true }
+# Its stores' TLS through the stores' one connector (ruling 1084).
+meridian-changes = { path = "../changes" }
+meridian-domain.workspace = true
+meridian-first-run = { path = "../first-run" }
+# The contract range a listed version's floor is marked against (W8.10).
+meridian-grants = { path = "../grants" }
+axum.workspace = true
+http.workspace = true
+postgres.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+prost.workspace = true
+rand.workspace = true
+meridian-pb.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+unicode-normalization.workspace = true
+pulldown-cmark.workspace = true
+
+[dev-dependencies]
+meridian-clock.workspace = true
+async-trait.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

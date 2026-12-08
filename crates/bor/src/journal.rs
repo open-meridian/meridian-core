@@ -305,6 +305,59 @@ mod tests {
         };
         assert_eq!(Body::from_bytes(&body.to_bytes()).unwrap(), body);
     }
+
+    /// An entry kept before contract 31 named its meta's field 4
+    /// `event_time_ns`. The journal keeps the meta by its encoding, so the
+    /// same bytes read as `published_at_ns` with the same value, encode back
+    /// to the same bytes, and the entry's digest still holds.
+    #[test]
+    fn a_pre_31_entry_meta_reads_its_field_4_as_published_at_ns() {
+        // Hand-encoded as a pre-31 book kept it: entry_id (1), kind (2),
+        // event_time_ns (4) and received_at_ns (5).
+        const PRE_31: &[u8] = &[
+            0x0a, 0x05, 0x45, 0x4e, 0x54, 0x2d, 0x31, 0x12, 0x0e, 0x6f, 0x72, 0x64, 0x65, 0x72,
+            0x2d, 0x70, 0x72, 0x6f, 0x70, 0x6f, 0x73, 0x65, 0x64, 0x20, 0xfb, 0xc0, 0xd2, 0xa7,
+            0xa7, 0xf2, 0x8f, 0xef, 0x18, 0x28, 0xc8, 0xc3, 0xd2, 0xa7, 0xa7, 0xf2, 0x8f, 0xef,
+            0x18,
+        ];
+        let meta = EntryMeta::decode(PRE_31).unwrap();
+        assert_eq!(meta.entry_id, "ENT-1");
+        assert_eq!(meta.kind, "order-proposed");
+        assert_eq!(meta.published_at_ns, 1_791_939_600_000_000_123);
+        assert_eq!(meta.received_at_ns, 1_791_939_600_000_000_456);
+        assert_eq!(meta.encode_to_vec(), PRE_31);
+
+        // The digest taken over the bytes as kept holds over the entry read.
+        let cause = ChangeCause::default().encode_to_vec();
+        let body = Body::default().to_bytes();
+        let stored = Stored {
+            entry_id: "ENT-1",
+            account_id: "ACC-1",
+            first_sequence: 1,
+            last_sequence: 1,
+            message_id: "MSG-1",
+            idempotency_key: "",
+            meta: PRE_31,
+            cause: &cause,
+            body: &body,
+            previous_digest: &[],
+        };
+        let entry = Entry {
+            entry_id: "ENT-1".into(),
+            account_id: "ACC-1".into(),
+            partition: "P-1".into(),
+            first_sequence: 1,
+            last_sequence: 1,
+            message_id: "MSG-1".into(),
+            idempotency_key: String::new(),
+            meta,
+            cause: ChangeCause::default(),
+            body: Body::default(),
+            previous_digest: Vec::new(),
+            digest: meridian_changes::integrity::chained(&[], &stored.canonical()),
+        };
+        entry.verify().unwrap();
+    }
 }
 
 /// An entry as its partition's change (step 3a): carried whole, its records

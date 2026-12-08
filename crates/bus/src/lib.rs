@@ -39,17 +39,18 @@ pub mod write_ahead;
 mod backend;
 mod memory;
 mod nats;
+mod not_served;
 mod router;
 
 pub use backend::{
-    overloaded, read_refusal, read_refusal_status, refusal, refusal_fields, refusal_naming,
-    refusal_retry_after, refusal_retrying, refusal_status_retrying, refusal_with_status, Answer,
-    Backend, BusError, Delivery, DropCount, Handler, HandlerReply, RefusalStatus, Settled,
-    Subscription, Withdrawn,
+    not_served, overloaded, read_refusal, read_refusal_status, refusal, refusal_fields,
+    refusal_naming, refusal_retry_after, refusal_retrying, refusal_status_retrying,
+    refusal_with_status, Answer, Backend, BusError, Delivery, DropCount, Handler, HandlerReply,
+    RefusalStatus, Settled, Subscription, Withdrawn,
 };
 pub use memory::MemoryBackend;
 pub use nats::{header_words, servers_asked, NatsBackend, INTERNAL_TLS_CA};
-pub use router::{caller_of, CANCELLED_QUERY};
+pub use router::{caller_of, kind_of, CANCELLED_QUERY};
 pub use router::{
     calls_by_topic, calls_said, expired_requests, timed, Bus, CallObserver, RouteRule, SendGate,
     Stamp, TimedCall,
@@ -63,3 +64,16 @@ pub use meridian_domain::v1::Envelope;
 pub use meridian_pb::v1::MessageMeta;
 
 pub type Result<T> = std::result::Result<T, BusError>;
+
+/// How often a want asked and not answered is asked again.
+pub const ASK_AGAIN_NS: i64 = 60 * 1_000_000_000;
+
+/// How often a standing want is delivered again, the same want under the
+/// same ID: a data plugin restarted -- relaunched, upgraded -- holds nothing it
+/// cannot lose, and the lake hears no registration, so a stream it kept
+/// current resumes on the next delivery, within this.
+pub const REDELIVER_STANDING_NS: i64 = ASK_AGAIN_NS;
+
+/// How often the standing wants are swept for withdrawal, and how often
+/// retention is applied.
+pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(15);

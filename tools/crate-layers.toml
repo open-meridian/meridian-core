@@ -1,0 +1,265 @@
+# Every workspace crate, and every edge it may have (S1). make check-layers
+# holds Cargo.toml to this and to the rules in tools/check_layers.py: a
+# library depends only on libraries; a component crate on libraries and its
+# own component's crates; a binary crate on those, and on another component's
+# crate only through `exceptions`, each with its reason; nothing depends on a
+# binary crate. Dev edges are listed and otherwise exempt.
+# `relinks` is the binary crates that link a crate, read from the graph. A new edge changes
+# this file in the same change, with a `Baseline-Change:` trailer saying why.
+
+# ── Libraries ──────────────────────────────────────────────────────────────
+[crates.meridian-clock]
+kind = "library"
+deps = []
+
+[crates.meridian-budget]
+kind = "library"
+deps = []
+
+[crates.meridian-domain]
+kind = "library"
+deps = []
+
+[crates.meridian-symbology]
+kind = "library"
+deps = ["meridian-domain"]
+
+# A component's metrics and logs by open standards: OpenTelemetry, OTLP,
+# `/metrics` and JSON logs through the redaction step. The bus records each
+# request it answers through it, and the member crate starts it for every
+# binary.
+[crates.meridian-telemetry]
+kind = "library"
+deps = ["meridian-clock"]
+
+[crates.meridian-bus]
+kind = "library"
+deps = ["meridian-budget", "meridian-clock", "meridian-domain", "meridian-telemetry"]
+
+[crates.meridian-changes]
+kind = "library"
+deps = ["meridian-bus", "meridian-clock", "meridian-domain"]
+
+# Each store's schema migrations, as data: what the upgrade preflight lists
+# without linking the store.
+[crates.meridian-bor-migrations]
+kind = "library"
+deps = []
+
+[crates.meridian-lake-migrations]
+kind = "library"
+deps = []
+
+[crates.meridian-street-migrations]
+kind = "library"
+deps = []
+
+[crates.meridian-dashboard-migrations]
+kind = "library"
+deps = []
+
+[crates.meridian-access]
+kind = "library"
+deps = ["meridian-domain"]
+
+# The library; the first-run component's binary is meridian-first-run-bin.
+[crates.meridian-first-run]
+kind = "library"
+deps = ["meridian-access", "meridian-clock", "meridian-domain"]
+
+[crates.meridian-analytics-engine]
+kind = "library"
+deps = ["meridian-domain"]
+
+# What the contract grants a plugin, and the checks its registration runs.
+[crates.meridian-grants]
+kind = "library"
+deps = ["meridian-bus"]
+dev = ["meridian-domain"]
+
+# What every component's process shares: its bus, its key, its environment,
+# its writer's lease and its database's probe, provisioning, reach and scrub;
+# and what more than one binary calls: the shards, resilience, the broker's
+# configuration and the launched plugins.
+[crates.meridian-member]
+kind = "library"
+deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
+        "meridian-first-run", "meridian-grants", "meridian-telemetry"]
+dev = ["meridian-analytics", "meridian-changes", "meridian-config", "meridian-dashboard-sign-in",
+       "meridian-lake", "meridian-street"]
+
+# ── Component crates ───────────────────────────────────────────────────────
+[crates.meridian-bor]
+kind = "component"
+component = "bor"
+deps = ["meridian-bor-migrations", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain"]
+dev = ["meridian-changes"]
+relinks = ["meridian-bor-bin"]
+
+[crates.meridian-lake]
+kind = "component"
+component = "lake"
+deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
+        "meridian-lake-migrations"]
+dev = ["meridian-changes"]
+relinks = ["meridian-lake-bin"]
+
+[crates.meridian-street]
+kind = "component"
+component = "street"
+deps = ["meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain", "meridian-street-migrations"]
+dev = ["meridian-changes"]
+relinks = ["meridian-street-bin"]
+
+[crates.meridian-instrument]
+kind = "component"
+component = "instrument"
+deps = ["meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain", "meridian-symbology"]
+dev = ["meridian-changes"]
+relinks = ["meridian-instrument-bin"]
+
+# The conductor's store.
+[crates.meridian-config]
+kind = "component"
+component = "conductor"
+deps = ["meridian-access", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
+        "meridian-first-run", "meridian-grants"]
+dev = ["meridian-changes"]
+relinks = ["meridian-conductor-bin"]
+
+# The platform link; its name and public API are the CLI's.
+[crates.meridian-conductor]
+kind = "component"
+component = "conductor"
+deps = ["meridian-bus", "meridian-clock", "meridian-domain", "meridian-symbology"]
+
+[crates.meridian-analytics]
+kind = "component"
+component = "analytics"
+deps = ["meridian-analytics-engine", "meridian-budget", "meridian-bus", "meridian-clock", "meridian-domain"]
+
+[crates.meridian-sidecar]
+kind = "component"
+component = "sidecar"
+deps = ["meridian-bus", "meridian-clock", "meridian-domain", "meridian-grants"]
+dev = ["meridian-budget"]
+
+# What every part of the dashboard shares: the page kit, the clock, the custody
+# and health checks, the record cache and the terminal's sign-in checks.
+[crates.meridian-dashboard-base]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-bus", "meridian-clock", "meridian-domain"]
+relinks = ["meridian-dashboard-bin", "meridian-first-run-bin"]
+
+# Who is signed in, and how: accounts, the directory, OIDC, sessions,
+# delegations, the first run, and the dashboard's database.
+[crates.meridian-dashboard-sign-in]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-bus", "meridian-changes", "meridian-dashboard-base",
+        "meridian-dashboard-migrations", "meridian-domain", "meridian-first-run"]
+relinks = ["meridian-dashboard-bin", "meridian-first-run-bin"]
+
+# What a person administers: plugins, the registry, tickets, prepared
+# changes, service accounts, data use and the archive, the stores they keep,
+# and core's own tools.
+[crates.meridian-dashboard-admin]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock",
+        "meridian-dashboard-base", "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run",
+        "meridian-grants"]
+dev = ["meridian-clock"]
+relinks = ["meridian-dashboard-bin"]
+
+# The pages: signing in, delegations, the OAuth endpoints and the password
+# reset, each request's timing line, and the operations not served yet.
+[crates.meridian-dashboard-pages]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-bus", "meridian-dashboard-admin", "meridian-dashboard-base",
+        "meridian-dashboard-sign-in", "meridian-domain"]
+dev = ["meridian-clock"]
+relinks = ["meridian-dashboard-bin"]
+
+# The MCP surface, a sibling of the pages.
+[crates.meridian-dashboard-mcp]
+kind = "component"
+component = "dashboard"
+deps = ["meridian-access", "meridian-dashboard-admin", "meridian-dashboard-base", "meridian-dashboard-sign-in"]
+relinks = ["meridian-dashboard-bin"]
+
+# ── Binary crates ──────────────────────────────────────────────────────────
+[crates.meridian-street-bin]
+kind = "binary"
+component = "street"
+deps = ["meridian-changes", "meridian-member", "meridian-street"]
+
+[crates.meridian-bor-bin]
+kind = "binary"
+component = "bor"
+deps = ["meridian-bor", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-member"]
+
+[crates.meridian-lake-bin]
+kind = "binary"
+component = "lake"
+deps = ["meridian-bus", "meridian-changes", "meridian-lake", "meridian-member"]
+
+[crates.meridian-instrument-bin]
+kind = "binary"
+component = "instrument"
+deps = ["meridian-bus", "meridian-changes", "meridian-instrument", "meridian-member"]
+
+[crates.meridian-sidecar-bin]
+kind = "binary"
+component = "sidecar"
+deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
+        "meridian-member", "meridian-sidecar"]
+dev = ["meridian-lake", "meridian-member"]
+
+[crates.meridian-conductor-bin]
+kind = "binary"
+component = "conductor"
+deps = ["meridian-analytics-engine", "meridian-bor-migrations", "meridian-bus", "meridian-changes",
+        "meridian-conductor", "meridian-config", "meridian-dashboard-migrations", "meridian-domain",
+        "meridian-first-run", "meridian-lake-migrations", "meridian-member", "meridian-street-migrations"]
+dev = ["meridian-bor", "meridian-changes", "meridian-clock", "meridian-dashboard-admin",
+       "meridian-dashboard-sign-in", "meridian-instrument",
+       "meridian-lake", "meridian-member", "meridian-sidecar", "meridian-street"]
+
+# The router, which composes the pages and the MCP surface, and the tests
+# that reach it, in its library.
+[crates.meridian-dashboard-bin]
+kind = "binary"
+component = "dashboard"
+deps = ["meridian-dashboard-admin", "meridian-dashboard-base", "meridian-dashboard-mcp",
+        "meridian-dashboard-pages", "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run",
+        "meridian-member"]
+dev = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock",
+       "meridian-dashboard-admin", "meridian-dashboard-sign-in", "meridian-sidecar"]
+
+# The broker's configuration: a binary, no component's.
+[crates.meridian-broker-config-bin]
+kind = "binary"
+deps = ["meridian-first-run", "meridian-grants", "meridian-member"]
+
+[crates.meridian-first-run-bin]
+kind = "binary"
+component = "first-run"
+deps = ["meridian-changes", "meridian-dashboard-sign-in", "meridian-domain", "meridian-first-run",
+        "meridian-member"]
+
+[crates.meridian-first-run-bin.exceptions]
+meridian-dashboard-sign-in = "the directory and the OIDC issuer the first run checks, the ones the dashboard signs in through"
+
+[crates.meridian-launcher-bin]
+kind = "binary"
+component = "launcher"
+deps = ["meridian-bus", "meridian-clock", "meridian-domain", "meridian-first-run", "meridian-member"]
+dev = ["meridian-config"]
+
+[crates.meridian-analytics-bin]
+kind = "binary"
+component = "analytics"
+deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]

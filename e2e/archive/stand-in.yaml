@@ -1,4 +1,4 @@
-# Core's stand-in as two plugins at the edge built at contract v16, for `make
+# Core's stand-in as two plugins at the edge (contract v16), for `make
 # e2e-archive` (plans/an-edge-plugins-older-records-move-to-the-archive):
 # `custody`, given the harness's archive as a deployment admin allows one,
 # and `keeper`, given none, whose records past their window are kept. Each

@@ -159,6 +159,14 @@ spec:
       {{- if and .storage $top.Values.pluginStorage.fsGroup }}
       {{- $podSecurity = merge (deepCopy $podSecurity) (dict "fsGroup" $top.Values.pluginStorage.fsGroup "fsGroupChangePolicy" "OnRootMismatch") }}
       {{- end }}
+      {{- /*
+        Restricted (v31b item 7): a pod with no storage holds no volume of
+        its own, and takes the RuntimeDefault seccomp profile. One with
+        storage holds its claim, and is K2's: INTERIM(v31b): a plugin pod with storage keeps its securityContext as it was until K2's upgrade proof
+      */}}
+      {{- if not .storage }}
+      {{- $podSecurity = include "meridian-runtime.restrictedPod" (dict "base" $podSecurity) | fromYaml }}
+      {{- end }}
       {{- with $podSecurity }}
       securityContext:
         {{- toYaml . | nindent 8 }}
@@ -231,6 +239,7 @@ spec:
               value: {{ .roles | quote }}
             - name: RUST_LOG
               value: {{ $top.Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" $top) }}{{ . | nindent 12 }}{{- end }}
             {{- if $several }}
             {{- /* Its instance's shard count, this pod's name and the
                    leases' timing (step 3d): it serves
@@ -303,10 +312,16 @@ spec:
             - name: MERIDIAN_DEVELOPMENT
               value: "true"
             {{- end }}
-          {{- if $top.Values.dashboard.enabled }}
+          {{- $metrics := include "meridian-runtime.metricsPort" $top }}
+          {{- if or $top.Values.dashboard.enabled $metrics }}
           ports:
+            {{- if $top.Values.dashboard.enabled }}
             - name: front-door
               containerPort: {{ $top.Values.sidecar.frontDoorPort }}
+            {{- end }}
+            {{- with $metrics }}{{ . | nindent 12 }}{{- end }}
+          {{- end }}
+          {{- if $top.Values.dashboard.enabled }}
           {{- if $several }}
           {{- /* A standby's front door is closed until it holds a shard:
                  not ready, so the sidecars' Service never names it. */}}

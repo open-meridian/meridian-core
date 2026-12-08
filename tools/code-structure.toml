@@ -24,11 +24,11 @@ pins_allowlist = "tools/pins-allowlist.txt"
 size_baseline = "tools/size-baseline.tsv"
 size_exempt = [
   "*.lock", "LICENSE", "tools/interims.tsv",
-  "crates/domain/src/v1.rs", "crates/bor/src/transitions.rs", "crates/dashboard/src/mcp/fields.json",
+  "crates/domain/src/v1.rs", "crates/bor/src/transitions.rs", "crates/dashboard-admin/src/tools/fields.json",
   "deploy/nats/permissions.conf",
-  "crates/sidecar/src/operations.rs", "crates/sidecar/src/broker_tables.rs", "deploy/contract/*",
+  "crates/sidecar/src/operations.rs", "crates/grants/src/broker_tables.rs", "deploy/contract/*",
   "crates/bus/src/bus_tables.rs",
-  "deploy/prompt-attacks.json", "crates/dashboard/src/tickets/screen-rules.json",
+  "deploy/prompt-attacks.json", "crates/dashboard-admin/src/tickets/screen-rules.json",
   "crates/analytics-engine/reference_cases/*", "crates/analytics-engine/oracle_cases/*",
 ]
 

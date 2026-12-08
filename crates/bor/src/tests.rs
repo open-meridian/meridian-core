@@ -15,6 +15,8 @@ use crate::service::*;
 use crate::store::{PositionsRead, Scope, Store};
 use crate::MemoryStore;
 
+mod not_served;
+
 const PERSON: &str = "https://directory.example.org|8812";
 const ACC: &str = "ACC-1";
 const AAPL: &str = "INS-01J8XQ4M7K0000000000AAPL";
@@ -161,6 +163,7 @@ async fn base_usd(bus: &Bus) {
                 "USD".into(),
             )),
             reason: "the account's functional currency".into(),
+            idempotency_key: String::new(),
         },
         Some(PERSON),
     )
@@ -1210,6 +1213,46 @@ async fn an_adjustment_resolves_the_break_in_the_same_act() {
     assert_eq!(code(&refused), Some(RefusalReason::BreakState));
 }
 
+/// Contract 31's re-cut (DL 2026-12-06, P31b-5b's stopped items, A): a
+/// resolution is its account's writer's, read from its first field. Naming
+/// an account that is not the breaks', it reads that account's book, which
+/// holds none of them: refused, and the breaks stay open. Naming none, it
+/// is refused before any book is read. Either way, nothing is journalled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolution_naming_another_account_or_none_is_refused_and_its_breaks_stay_open() {
+    let (bus, _) = wired();
+    open(&bus).await;
+    let break_id = record_break(&bus, &aapl_break()).await.unwrap().breaks[0]
+        .break_id
+        .clone();
+    let closing = |account: &str| ResolveBreakRequest {
+        account_id: account.into(),
+        break_ids: vec![break_id.clone()],
+        reason: "custodian error".into(),
+        resolution: Some(resolve_break_request::Resolution::Explanation(
+            "the custodian reported it on the wrong account".into(),
+        )),
+        idempotency_key: String::new(),
+    };
+
+    let elsewhere = resolve(&bus, &closing("ACC-2"), Some(PERSON))
+        .await
+        .unwrap_err();
+    assert!(
+        elsewhere.contains(&format!("account ACC-2 holds no break {break_id}")),
+        "{elsewhere}"
+    );
+    let unnamed = resolve(&bus, &closing(""), Some(PERSON)).await.unwrap_err();
+    assert!(
+        unnamed.contains("the command names no account"),
+        "{unnamed}"
+    );
+
+    // Still open: its own account closes it.
+    let closed = resolve(&bus, &closing(ACC), Some(PERSON)).await.unwrap();
+    assert_eq!(closed.breaks[0].state, BreakState::Closed as i32);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_break_is_closed_with_an_explanation_or_as_cleared_and_nothing_moves() {
     let (bus, _) = wired();
@@ -1439,10 +1482,12 @@ async fn a_read_answers_within_the_scope_since_a_watermark_and_by_date() {
     let within = list(ListPositionsRequest::default(), &[ACC]).await.unwrap();
     assert_eq!(within.positions.len(), 2);
     assert_eq!(
-        within.as_of.unwrap().partitions[0],
+        within.watermark.unwrap().partitions[0],
         PartitionSequence {
             partition: "P0".into(),
-            sequence: 6
+            sequence: 6,
+            epoch: 0,
+            generation: 0,
         }
     );
     let none = list(ListPositionsRequest::default(), &[]).await.unwrap();
@@ -1465,6 +1510,8 @@ async fn a_read_answers_within_the_scope_since_a_watermark_and_by_date() {
         partitions: vec![PartitionSequence {
             partition: "P0".into(),
             sequence,
+            epoch: 0,
+            generation: 0,
         }],
     };
     let changed = list(
@@ -1535,6 +1582,7 @@ async fn attributes_are_set_for_a_person_before_or_after_an_opening_balance() {
             code.into(),
         )),
         reason: "the fund reports in it".into(),
+        idempotency_key: String::new(),
     };
     let reply = send(
         &bus,
@@ -1618,6 +1666,7 @@ async fn a_base_currency_set_names_its_cash_instrument() {
                 "CHF".into(),
             )),
             reason: "the fund reports in it".into(),
+            idempotency_key: String::new(),
         },
         Some("local|harness"),
     )
@@ -2476,6 +2525,8 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
                     partitions: vec![meridian_pb::v1::PartitionSequence {
                         partition: partition.clone(),
                         sequence,
+                        epoch: 0,
+                        generation: 0,
                     }],
                 }),
                 ..Default::default()
@@ -2497,7 +2548,7 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
                 .unwrap();
             let reply = ListLifecycleEventsReply::decode(&reply[..]).unwrap();
             reply
-                .as_of
+                .watermark
                 .unwrap()
                 .partitions
                 .iter()

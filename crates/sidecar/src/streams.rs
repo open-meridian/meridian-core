@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use meridian_domain::v1::PluginConfiguration;
 use meridian_pb::v1::{
-    AccountScopeDelivery, LinkedExternalAccount, PluginAccessReply, PluginAccessRequest,
+    AccountScopeDelivery, LinkedExternalAccount, ReadPluginAccessReply, ReadPluginAccessRequest,
     SettingDeclaration, SettingValue, SettingsDelivery,
 };
 use prost::Message;
@@ -24,7 +24,7 @@ use crate::configuration::{Configuration, REFRESH_NS};
 use crate::service::Sidecar;
 use crate::typed::refused;
 
-pub const PLUGIN_ACCESS: &str = "platform.config.query.plugin-access";
+pub const PLUGIN_ACCESS: &str = "platform.config.query.read-plugin-access";
 
 pub(crate) type Following<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
@@ -176,19 +176,19 @@ pub(crate) fn scope(configuration: &PluginConfiguration) -> AccountScopeDelivery
 #[allow(clippy::result_large_err)]
 impl Sidecar {
     /// The access table, asked as this plugin.
-    pub(crate) async fn access_table(&self) -> Result<PluginAccessReply, Status> {
+    pub(crate) async fn access_table(&self) -> Result<ReadPluginAccessReply, Status> {
         let (_, payload) = self
             .bus
             .call(
                 PLUGIN_ACCESS,
-                "meridian.v1.PluginAccessRequest",
-                PluginAccessRequest {}.encode_to_vec(),
+                "meridian.v1.ReadPluginAccessRequest",
+                ReadPluginAccessRequest {}.encode_to_vec(),
                 None,
                 Some(Duration::from_secs(5)),
             )
             .await
             .map_err(refused)?;
-        PluginAccessReply::decode(payload.as_slice()).map_err(|failed| {
+        ReadPluginAccessReply::decode(payload.as_slice()).map_err(|failed| {
             Status::internal(format!("the access table did not decode: {failed}"))
         })
     }

@@ -13,10 +13,10 @@ usually have to, to name a scratch database):
 
   * `SystemTime::now` appears only in crates/clock, inside `SystemClock`.
   * `trait Clock` is defined only in crates/clock.
-  * `SystemClock` is named only in crates/clock and in the runtime crate, which
-    is the composition root that chooses the clock and hands it to every
-    component. A component that constructs one has stopped taking the clock it
-    is given.
+  * `SystemClock` is named only in crates/clock and in the member crate, whose
+    `clock()` every binary's process takes its clock from: the composition
+    root that chooses the clock and hands it to every component. A component
+    that constructs one has stopped taking the clock it is given.
 
 Test code is a file named tests.rs, anything under a tests/, examples/ or
 benches/ directory, and a `#[cfg(test)] mod name { ... }` block.
@@ -33,7 +33,7 @@ import re
 import sys
 
 CLOCK_CRATE = "crates/clock"
-COMPOSITION_ROOT = "crates/runtime"
+COMPOSITION_ROOT = "crates/member"
 
 WALL_CLOCK = re.compile(r"\bSystemTime::now\b")
 TRAIT = re.compile(r"\btrait\s+Clock\b")
@@ -81,7 +81,7 @@ def findings(relative: pathlib.PurePosixPath, text: str) -> list[str]:
         if SYSTEM_CLOCK.search(line) and not path.startswith(COMPOSITION_ROOT + "/"):
             found.append(
                 f"{where}: constructs the wall clock; a component takes the clock it is given, "
-                "and only the runtime chooses one"
+                "and only the member crate chooses one"
             )
     return found
 
@@ -99,7 +99,7 @@ def self_test() -> None:
     p = pathlib.PurePosixPath
     reads = "fn now() -> i64 { std::time::SystemTime::now(); 0 }\n"
     assert findings(p("crates/street/src/service.rs"), reads), "a component's wall-clock read passed"
-    assert findings(p("crates/runtime/src/lib.rs"), reads), "the runtime's own wall-clock read passed"
+    assert findings(p("crates/member/src/lib.rs"), reads), "the composition root's own wall-clock read passed"
     assert not findings(p("crates/clock/src/lib.rs"), reads), "the clock itself was refused"
     assert not findings(p("crates/street/tests/postgres.rs"), reads), "a test file was refused"
     assert not findings(p("crates/street/src/x/tests.rs"), reads), "a tests.rs was refused"
@@ -111,7 +111,7 @@ def self_test() -> None:
 
     constructs = "fn wire() -> Arc<dyn Clock> { Arc::new(SystemClock) }\n"
     assert findings(p("crates/sidecar/src/service.rs"), constructs), "a component chose its clock"
-    assert not findings(p("crates/runtime/src/bin/street.rs"), constructs), "the composition root was refused"
+    assert not findings(p("crates/member/src/lib.rs"), constructs), "the composition root was refused"
 
     second = "pub trait Clock: Send + Sync { fn now_ns(&self) -> i64; }\n"
     assert findings(p("crates/street/src/service.rs"), second), "a second Clock trait passed"
@@ -146,7 +146,7 @@ def main() -> int:
             print(f"  {line}", file=sys.stderr)
         return 1
 
-    print(f"check-one-clock OK: {scanned} source files, one clock, chosen by the runtime")
+    print(f"check-one-clock OK: {scanned} source files, one clock, chosen by the member crate")
     return 0
 
 

@@ -1,6 +1,6 @@
 //! A lake range moved to another writer group (step 3d; spec/a-deployment-
 //! scales-out-and-fails-over-by-configuration section 6.8; W6.39;
-//! `MovePartition`, `PartitionMoved`, `PartitionMoveAborted` and
+//! `MoveLakePartition`, `PartitionMoved`, `PartitionMoveAborted` and
 //! `MoveAbortCause` approved by 1057 and 2026-11-12; `writer_group` ruled
 //! 2026-11-14; fixtures/lake/move-lake-partition.yaml). A dataset's full
 //! range moves whole; once split, each child range moves on its own
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use meridian_changes::groups::Groups;
 pub use meridian_changes::moves::{Asked, Settings};
 use meridian_domain::v1::{
-    IntegrityFinding, MoveAbortCause, MovePartitionReply, MovePartitionRequest,
+    IntegrityFinding, MoveAbortCause, MoveLakePartitionReply, MoveLakePartitionRequest,
     PartitionMoveAborted, PartitionMoved,
 };
 use prost::Message;
@@ -37,7 +37,7 @@ use crate::postgres::{PostgresStore, Switched};
 use crate::store::{Result, StoreError};
 
 /// The act's topic (W6.39; approved 2026-11-09).
-pub const MOVE_PARTITION: &str = "platform.lake.command.move-partition";
+pub const MOVE_PARTITION: &str = "platform.lake.command.move-lake-partition";
 
 /// The record kinds a move logs in the lake's `control`.
 pub const MOVED: &str = "meridian.v1.PartitionMoved";
@@ -261,7 +261,7 @@ impl Mover {
 
     /// The move's request checked (fixtures/lake/move-lake-partition.yaml):
     /// answers the group that owns the range now.
-    pub fn check(&self, request: &MovePartitionRequest) -> std::result::Result<u32, Refused> {
+    pub fn check(&self, request: &MoveLakePartitionRequest) -> std::result::Result<u32, Refused> {
         let partition = request.partition.as_str();
         let invalid = |field: &'static str, words: String| Refused {
             status: meridian_bus::RefusalStatus::InvalidArgument,
@@ -696,14 +696,14 @@ impl Mover {
 pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
     let (bus2, mover) = (bus.clone(), mover.clone());
     bus.serve(MOVE_PARTITION, move |envelope| {
-        if envelope.payload_type != "meridian.v1.MovePartitionRequest" {
+        if envelope.payload_type != "meridian.v1.MoveLakePartitionRequest" {
             return Err(format!(
-                "expected meridian.v1.MovePartitionRequest, got {}",
+                "expected meridian.v1.MoveLakePartitionRequest, got {}",
                 envelope.payload_type
             ));
         }
-        let request = MovePartitionRequest::decode(envelope.payload.as_slice())
-            .map_err(|failed| format!("a MovePartitionRequest did not read: {failed}"))?;
+        let request = MoveLakePartitionRequest::decode(envelope.payload.as_slice())
+            .map_err(|failed| format!("a MoveLakePartitionRequest did not read: {failed}"))?;
         let meta = envelope.meta.clone().unwrap_or_default();
         if meta.acting_for_subject.is_empty() {
             return Err(meridian_bus::refusal_with_status(
@@ -758,8 +758,8 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
             }
         });
         Ok((
-            "meridian.v1.MovePartitionReply".to_string(),
-            MovePartitionReply {
+            "meridian.v1.MoveLakePartitionReply".to_string(),
+            MoveLakePartitionReply {
                 from_group: from,
                 started_at_ns,
             }

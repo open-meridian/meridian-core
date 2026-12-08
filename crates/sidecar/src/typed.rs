@@ -98,8 +98,8 @@ const CONFIGURATION: &str = "platform.config.";
 const LINK_EXTERNAL_ACCOUNT: &str = "platform.config.command.link-external-account";
 /// A plugin's ticket, filed with the dashboard (PluginFilesTicket, W4.12).
 pub(crate) const FILE_TICKET: &str = "platform.config.command.file-ticket";
-/// What became of the tickets a plugin filed (ReadFiledTickets, W4.12).
-pub(crate) const FILED_TICKETS: &str = "platform.config.query.filed-tickets";
+/// What became of the tickets a plugin filed (ListFiledTickets, W4.12).
+pub(crate) const FILED_TICKETS: &str = "platform.config.query.list-filed-tickets";
 /// The `config` topics sent for a person at any level -- `read`, `write` or
 /// `admin` -- rather than only for an admin of the plugin: the two named
 /// exceptions of W4.9's notes (contract v13, ruled 2026-10-03). Every other
@@ -113,7 +113,7 @@ pub(crate) const FOR_A_PERSON_AT_ANY_LEVEL: [&str; 2] = [FILE_TICKET, FILED_TICK
 /// main session's settlement, 2026-10-12). Sent for nobody, whatever
 /// assertion the call carries.
 pub(crate) const AS_ITSELF: [&str; 2] = [
-    "platform.config.query.venue-catalogue",
+    "platform.config.query.read-venue-catalogue",
     // Contract v28 (W6.38; ruling 600): an ems reads what the deployment
     // permits at its own role, as it reads its own settings.
     "platform.config.query.read-stale-reference-actions-permitted",
@@ -137,7 +137,7 @@ pub(crate) const BY_ID_ALONE: [&str; 25] = [
     "meridian.v1.RequestPlacementChangeRequest",
     "meridian.v1.ReportPlacementRequest",
     "meridian.v1.ReportChargeRequest",
-    "meridian.v1.AcknowledgeFlagRequest",
+    "meridian.v1.AcknowledgeOrderConditionRequest",
     "meridian.v1.RecordLocateUseRequest",
     // Contract v23 (W11.23, W11.24): executions named by their IDs alone.
     "meridian.v1.AcceptExecutionRequest",
@@ -251,10 +251,11 @@ pub(crate) fn stamp_of(claims: &CallerClaims, with_prepared: bool) -> Stamp {
         } else {
             String::new()
         },
+        // Contract 31, row 74: a person's, said so.
         acting_for_kind: if service_account {
             SubjectKind::ServiceAccount as i32
         } else {
-            SubjectKind::Unspecified as i32
+            SubjectKind::Person as i32
         },
         owner_subject: if service_account {
             claims.owner_subject.clone()
@@ -277,6 +278,8 @@ pub(crate) fn stamp_of(claims: &CallerClaims, with_prepared: bool) -> Stamp {
         on_behalf_of_instance_id: String::new(),
         // Named by the bus's session as the read is asked (contract v30).
         read_after: None,
+        // Contract v31's further envelope fields: none stamped yet.
+        ..Stamp::default()
     }
 }
 
@@ -385,14 +388,10 @@ impl Sidecar {
         value: Option<&domain::Money>,
     ) -> Result<(), Status> {
         self.exact(field, value.and_then(|money| money.amount.as_ref()))?;
-        // From contract v18 a Money names its asset (decisions/023 as
-        // amended): a fiat currency by its ISO 4217 code, or its cash
-        // instrument; a token's code in currency_code, or neither, refused.
-        // A plugin built before keeps the code it always sent.
-        let built_at = self
-            .registration()
-            .map_or(0, |held| crate::contract::declared(&held.contract_version));
-        if let Some(money) = value.filter(|_| built_at >= 18) {
+        // A Money names its asset (contract v18; decisions/023 as amended):
+        // a fiat currency by its ISO 4217 code, or its cash instrument; a
+        // token's code in currency_code, or neither, refused.
+        if let Some(money) = value {
             if let Err(refusal) = meridian_domain::money::asset_of(field, money) {
                 self.note_refusal(&refusal);
                 return Err(Status::invalid_argument(refusal));
@@ -649,8 +648,7 @@ impl Sidecar {
             meridian_domain::v1::AgeHop::Sidecar,
             self.clock.now_ns(),
         );
-        // A command naming no account names none: a statement from a plugin
-        // built before v7 is admitted with no account (crate::older).
+        // A command naming no account names none.
         let account = account.filter(|account| !account.is_empty());
         let now = self.clock.now_ns();
         if topic.starts_with(CONFIGURATION) {
@@ -1065,7 +1063,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         if !matches!(
             AccessLevel::try_from(claims.level),
             Ok(AccessLevel::Admin | AccessLevel::Write | AccessLevel::Read)
@@ -1106,7 +1104,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         if is_service_account(&claims) {
             return refuse(never_administering(topic, &claims));
         }
@@ -1269,7 +1267,7 @@ impl Sidecar {
         })?;
         let claims = verifier
             .vouched(assertion, now_ns)
-            .map_err(|refusal| Status::unauthenticated(refusal.said()))?;
+            .map_err(|refusal| crate::typed::assertion_refused(refusal.said()))?;
         let refuse = |refusal: String| {
             self.note_refusal(&refusal);
             Err(Status::permission_denied(refusal))
@@ -1543,6 +1541,18 @@ pub(crate) fn refused_for(code: Code, words: String, reason: RefusalReason) -> S
     refused_naming(code, words, reason, Vec::new())
 }
 
+/// An assertion the sidecar could not vouch for -- unreadable, out of date,
+/// for another instance, or not signed by the dashboard's key: UNAUTHENTICATED,
+/// with REFUSAL_REASON_ASSERTION_REFUSED (contract 31; P31b-0, item 4).
+pub(crate) fn assertion_refused(words: String) -> Status {
+    refused_naming(
+        Code::Unauthenticated,
+        words,
+        RefusalReason::AssertionRefused,
+        Vec::new(),
+    )
+}
+
 /// A refusal with its reason code and, for one naming what the command left
 /// out, each field by its path (contract v9's REFUSAL_REASON_INCOMPLETE).
 pub(crate) fn refused_naming(
@@ -1582,6 +1592,7 @@ fn refused_with(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds,
+                facts: None,
             }
             .encode_to_vec(),
         ),
@@ -1607,20 +1618,20 @@ pub(crate) fn refused(failed: BusError) -> Status {
         {
             let (status, fields, words) =
                 meridian_bus::read_refusal_status(&detail).expect("matched above");
-            refused_naming(
-                match status {
-                    meridian_bus::RefusalStatus::InvalidArgument => Code::InvalidArgument,
-                    meridian_bus::RefusalStatus::PermissionDenied => Code::PermissionDenied,
-                    meridian_bus::RefusalStatus::NotFound => Code::NotFound,
-                    meridian_bus::RefusalStatus::FailedPrecondition => Code::FailedPrecondition,
-                    // Contract v30 (W4.4, ruled 2026-11-10): a read whose
-                    // read_after its store cannot reach, to be asked again.
-                    meridian_bus::RefusalStatus::Unavailable => Code::Unavailable,
-                },
-                words.to_string(),
-                RefusalReason::Unspecified,
-                fields,
-            )
+            let code = match status {
+                meridian_bus::RefusalStatus::InvalidArgument => Code::InvalidArgument,
+                meridian_bus::RefusalStatus::PermissionDenied => Code::PermissionDenied,
+                meridian_bus::RefusalStatus::NotFound => Code::NotFound,
+                meridian_bus::RefusalStatus::FailedPrecondition => Code::FailedPrecondition,
+                // Contract v30 (W4.4, ruled 2026-11-10): a read whose
+                // read_after its store cannot reach, to be asked again.
+                meridian_bus::RefusalStatus::Unavailable => Code::Unavailable,
+                // An operation of the contract whose build is v32's
+                // (contract 31, F-P6): UNIMPLEMENTED by name, with no
+                // Refusal until v32.
+                meridian_bus::RefusalStatus::Unimplemented => return Status::unimplemented(words),
+            };
+            refused_naming(code, words.to_string(), RefusalReason::Unspecified, fields)
         }
         BusError::HandlerFailed { detail, .. } => match meridian_bus::read_refusal(&detail)
             .and_then(|(reason, words)| Some((RefusalReason::try_from(reason).ok()?, words)))
@@ -1647,6 +1658,20 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     words.to_string(),
                     RefusalReason::ShardFenced,
                     Vec::new(),
+                )
+            }
+            // A reason whose every refusal carries the retry-after the
+            // contract's refusals table fixes for it
+            // ([`crate::refusals::retry_after_seconds`]): that figure, with
+            // the status the table gives the reason. Never a figure the
+            // component's refusal carried.
+            Some((reason, words)) if crate::refusals::retry_after_seconds(reason).is_some() => {
+                refused_with(
+                    crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
+                    words.to_string(),
+                    reason,
+                    meridian_bus::refusal_fields(&detail),
+                    crate::refusals::retry_after_seconds(reason).expect("matched above"),
                 )
             }
             // Every other refusal of a component's: the status the

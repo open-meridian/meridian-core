@@ -9,8 +9,15 @@
 # separation without API separation is decorative -- the schema becomes the
 # interface the moment a second component links against it.
 
-meridian-runtime->meridian-instrument	The composition root for the instrument store: it opens the database and hands it to the crate that uses it. It calls no store method itself.
-meridian-runtime->meridian-street	The same composition root, for the street store: it opens the store and hands it over, and calls no store method itself.
-meridian-runtime->meridian-bor	The same composition root, for the book of record: it opens the store and hands it to the service, and calls no store method itself but `rebuild`, the binary's own subcommand. Its wiring test reads the book's topic names.
-meridian-runtime->meridian-config	The composition root for the configuration store: the conductor's binary opens the database and hands it to the service that uses it, joined to the platform through an Upstream. It calls no store method itself.
-meridian-runtime->meridian-lake	The same composition root, for the lake (contract v18): it opens the store and hands it to the service, and calls no store method itself.
+meridian-instrument-bin->meridian-instrument	The composition root for the instrument store: it opens the database and hands it to the crate that uses it. It calls no store method itself.
+meridian-street-bin->meridian-street	The same composition root, for the street store: it opens the store and hands it over, and calls no store method itself.
+meridian-bor-bin->meridian-bor	The same composition root, for the book of record: it opens the store and hands it to the service, and calls no store method itself but `rebuild`, the binary's own subcommand.
+meridian-conductor-bin->meridian-config	The composition root for the configuration store: the conductor's binary opens the database and hands it to the service that uses it, joined to the platform through an Upstream. It calls no store method itself.
+meridian-lake-bin->meridian-lake	The same composition root, for the lake (contract v18): it opens the store and hands it to the service, and calls no store method itself.
+meridian-member->meridian-lake	A test edge only: the broker's tests grant the lake's topics, and the Postgres suites migrate and read its database.
+meridian-member->meridian-street	A test edge only: the Postgres suites start the street store before its database answers.
+meridian-conductor-bin->meridian-bor	A test edge only: the parity tests hold the book's routing against the bus's tables, the upgrade preflight's suite its migrations against its own list, and the wiring test reads its topic names.
+meridian-conductor-bin->meridian-lake	A test edge only: the parity tests hold the lake's routing against the bus's tables, the replicas check's test reads its log names, and the preflight and wiring tests its migrations and topics.
+meridian-conductor-bin->meridian-street	A test edge only: the replicas check's test reads the street store's log names, and the preflight, wiring and outage tests its migrations and service.
+meridian-conductor-bin->meridian-instrument	A test edge only: the replicas check's test reads the instrument store's log names, and the wiring, outage and end-to-end tests its service.
+meridian-sidecar-bin->meridian-lake	A test edge only: a plugin's serving's tests take a shard through an in-memory lake.

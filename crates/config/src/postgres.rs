@@ -136,6 +136,44 @@ struct KeptDeclaration {
 }
 
 impl PostgresStore {
+    /// An instance's live launch ended, where it is the one begun at
+    /// `launched_at_ns` when that is said.
+    fn end_live(
+        &self,
+        instance_id: &str,
+        launched_at_ns: Option<i64>,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        let state = ending.state as i16;
+        let ended = self
+            .conn()?
+            .query_opt(
+                &format!(
+                    "UPDATE config_plugin_launch
+                        SET state = $2, stopped_by = $3, stopped_at_ns = $4, failure = $5,
+                            stopped_through_delegation = $6, stopped_client_name = $7,
+                            stop_note = $8, stopped_prepared_call_id = $9
+                      WHERE instance_id = $1 AND state = 1
+                        AND ($10::bigint IS NULL OR launched_at_ns = $10)
+                  RETURNING {LAUNCH_COLUMNS}"
+                ),
+                &[
+                    &instance_id,
+                    &state,
+                    &ending.by,
+                    &ending.at_ns,
+                    &ending.failure,
+                    &ending.delegation,
+                    &ending.client,
+                    &ending.note,
+                    &ending.prepared_call_id,
+                    &launched_at_ns,
+                ],
+            )
+            .map_err(unavailable)?;
+        Ok(ended.as_ref().map(launch_from))
+    }
+
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
         let manager = PostgresConnectionManager::new(
@@ -315,7 +353,7 @@ impl PostgresStore {
 
     /// [`Self::migrate`], its schema lock waited for at most `lock_waits`:
     /// what is left of the migration's bound when it is applied again
-    /// (meridian_runtime::migrate_once_it_answers; review c5s L3).
+    /// (meridian_member::migrate_once_it_answers; review c5s L3).
     pub fn migrate_within(
         &self,
         clock: &dyn meridian_clock::Clock,
@@ -1930,32 +1968,16 @@ impl Store for PostgresStore {
     }
 
     fn end_launch(&self, instance_id: &str, ending: &Ending) -> Result<Option<PluginLaunch>> {
-        let state = ending.state as i16;
-        let ended = self
-            .conn()?
-            .query_opt(
-                &format!(
-                    "UPDATE config_plugin_launch
-                        SET state = $2, stopped_by = $3, stopped_at_ns = $4, failure = $5,
-                            stopped_through_delegation = $6, stopped_client_name = $7,
-                            stop_note = $8, stopped_prepared_call_id = $9
-                      WHERE instance_id = $1 AND state = 1
-                  RETURNING {LAUNCH_COLUMNS}"
-                ),
-                &[
-                    &instance_id,
-                    &state,
-                    &ending.by,
-                    &ending.at_ns,
-                    &ending.failure,
-                    &ending.delegation,
-                    &ending.client,
-                    &ending.note,
-                    &ending.prepared_call_id,
-                ],
-            )
-            .map_err(unavailable)?;
-        Ok(ended.as_ref().map(launch_from))
+        self.end_live(instance_id, None, ending)
+    }
+
+    fn end_launch_begun_at(
+        &self,
+        instance_id: &str,
+        launched_at_ns: i64,
+        ending: &Ending,
+    ) -> Result<Option<PluginLaunch>> {
+        self.end_live(instance_id, Some(launched_at_ns), ending)
     }
 
     fn launch_notes(&self, instance_id: &str) -> Result<Vec<LaunchNote>> {
@@ -2236,7 +2258,7 @@ impl Store for PostgresStore {
                  VALUES ($1, $2, $3, $4)",
                 &[
                     &entitlement.dataset,
-                    &entitlement.instance,
+                    &entitlement.instance_id,
                     &entitlement.encode_to_vec(),
                     &entitlement.updated_at_ns,
                 ],
@@ -2467,25 +2489,36 @@ impl Store for PostgresStore {
             .collect())
     }
 
-    fn set_connectivity_link(
+    fn change_connectivity_link(
         &self,
-        link: &meridian_pb::v1::ConnectivityLink,
+        instance_id: &str,
+        change: &dyn Fn(
+            meridian_pb::v1::ConnectivityLink,
+        ) -> std::result::Result<meridian_pb::v1::ConnectivityLink, String>,
         author: &Author,
         at_ns: i64,
-    ) -> Result<meridian_pb::v1::ConnectivityLink> {
+    ) -> Result<
+        std::result::Result<
+            (
+                meridian_pb::v1::ConnectivityLink,
+                meridian_pb::v1::ConnectivityLink,
+            ),
+            String,
+        >,
+    > {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
-        let instance = &link.connectivity_instance_id;
+        let instance = instance_id.to_string();
         // One instance's link in turn, so two changes never interleave.
         tx.execute(
             "SELECT pg_advisory_xact_lock(hashtext('config_connectivity_link:' || $1))",
-            &[instance],
+            &[&instance],
         )
         .map_err(unavailable)?;
         let from: Option<Vec<u8>> = tx
             .query_opt(
                 "SELECT link FROM config_connectivity_link WHERE connectivity_instance_id = $1",
-                &[instance],
+                &[&instance],
             )
             .map_err(unavailable)?
             .map(|row| row.get(0));
@@ -2498,16 +2531,25 @@ impl Store for PostgresStore {
                 ..Default::default()
             },
         };
-        if standing == *link {
+        // The change made of the link as it stands under the lock, never of
+        // one read before it (review-f6-writes).
+        let link = match change(standing.clone()) {
+            Ok(link) => link,
+            Err(refused) => {
+                tx.rollback().map_err(unavailable)?;
+                return Ok(Err(refused));
+            }
+        };
+        if standing == link {
             tx.commit().map_err(unavailable)?;
-            return Ok(standing);
+            return Ok(Ok((standing, link)));
         }
         let to = link.encode_to_vec();
         tx.execute(
             "INSERT INTO config_connectivity_link (connectivity_instance_id, link)
              VALUES ($1, $2)
              ON CONFLICT (connectivity_instance_id) DO UPDATE SET link = excluded.link",
-            &[instance, &to],
+            &[&instance, &to],
         )
         .map_err(unavailable)?;
         tx.execute(
@@ -2516,7 +2558,7 @@ impl Store for PostgresStore {
                      through_delegation, client_name, changed_at_ns, note)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
-                instance,
+                &instance,
                 &from,
                 &to,
                 &author.by,
@@ -2528,7 +2570,7 @@ impl Store for PostgresStore {
         )
         .map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
-        Ok(link.clone())
+        Ok(Ok((standing, link)))
     }
 
     fn connectivity_link_changes(&self, instance_id: &str) -> Result<Vec<ConnectivityLinkChange>> {

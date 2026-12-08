@@ -43,10 +43,8 @@ spec:
       {{- end }}
     spec:
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "bor" "values" $.Values.bor) | nindent 6 }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: bor
           image: "{{ .Values.image.repository }}:{{ .Values.bor.image.tag | default .Values.image.tag }}"
@@ -70,6 +68,7 @@ spec:
               value: {{ .Values.bor.hotLayer.booksMiB | quote }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
             # Its working memory (stage M), less the hot layer's bound; glibc's
             # arenas and mmap threshold, as every component's.
             {{- include "meridian-runtime.memoryEnv" (dict "top" $ "container" "bor" "values" .Values.bor "resources" (.Values.bor.resources | default .Values.resources) "heldMiB" .Values.bor.hotLayer.booksMiB "name" "bor") | nindent 12 }}
@@ -97,6 +96,10 @@ spec:
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" .) }}{{ . | nindent 12 }}{{- end }}
+          {{- with (include "meridian-runtime.metricsPort" .) }}
+          ports:
+            {{- . | nindent 12 }}
+          {{- end }}
           {{- include "meridian-runtime.readyProbe" . | nindent 10 }}
           volumeMounts:
             {{- include "meridian-runtime.readyMount" . | nindent 12 }}

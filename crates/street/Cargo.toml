@@ -7,6 +7,8 @@ license.workspace = true
 description = "The deployment's street store: holdings statements, holdings and positions"
 
 [dependencies]
+# Its schema migrations, as data a binary can list without linking the store.
+meridian-street-migrations = { path = "../street-migrations" }
 meridian-clock.workspace = true
 meridian-domain.workspace = true
 meridian-pb.workspace = true

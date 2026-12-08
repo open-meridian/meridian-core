@@ -15,6 +15,7 @@
 
 /// The hash space's highest value: `0000` to `ffff`.
 pub use meridian_bus::constants::TOP;
+pub use meridian_changes::groups::{dataset_of, parse};
 
 /// A row's place in the hash space: the first two bytes of SHA-256 over its
 /// first subject.
@@ -31,34 +32,6 @@ pub fn id(dataset: &str, lo: u16, hi: u16) -> String {
     } else {
         format!("{dataset}/{lo:04x}-{hi:04x}")
     }
-}
-
-/// A partition ID read: its dataset and its range. An ID that does not end
-/// in a range is a dataset's full range.
-pub fn parse(partition: &str) -> (&str, u16, u16) {
-    if let Some((dataset, range)) = partition.rsplit_once('/') {
-        if let Some((lo, hi)) = range.split_once('-') {
-            let hex = |said: &str| {
-                (said.len() == 4
-                    && said
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                .then(|| u16::from_str_radix(said, 16).ok())
-                .flatten()
-            };
-            if let (Some(lo), Some(hi)) = (hex(lo), hex(hi)) {
-                if lo <= hi && !dataset.is_empty() {
-                    return (dataset, lo, hi);
-                }
-            }
-        }
-    }
-    (partition, 0, TOP)
-}
-
-/// The dataset a partition is a range of.
-pub fn dataset_of(partition: &str) -> &str {
-    parse(partition).0
 }
 
 /// Whether `partition` is one of `dataset`'s ranges, the full one among them.
@@ -214,5 +187,61 @@ mod tests {
         assert_eq!(placed("d", &ranges, 0xba78), "d/8000-ffff");
         assert_eq!(placed("d", &ranges, 0x0001), "d/0000-7fff");
         assert_eq!(placed("d", &[], 0x0001), "d");
+    }
+
+    /// The slot map's golden vectors (contract 31; M5 §13 item 3, the
+    /// identity and routing spec's slot map): the first subject's UTF-8 as
+    /// sent, non-ASCII included, with no normalisation, in a space of 65,536
+    /// slots whose range bounds are inclusive lowercase hex.
+    #[test]
+    fn a_non_ascii_subjects_slot_is_sha256_of_its_utf8_as_sent_never_normalised() {
+        assert_eq!(hash("注文-Ω-7"), 0x993e);
+        assert_eq!(hash("Ünï-1"), 0x2f62);
+        assert_eq!(hash("😀x"), 0x10f5);
+        // U+00E9 and its decomposed form, e and U+0301: two subjects.
+        assert_eq!(hash("INS-\u{e9}"), 0xc5be);
+        assert_eq!(hash("INS-e\u{301}"), 0xe735);
+        assert_eq!(u32::from(TOP) + 1, 65_536);
+        let split = halves(0, TOP).unwrap();
+        let ranges: Vec<Open> = [split.0, split.1]
+            .into_iter()
+            .map(|(lo, hi)| Open {
+                partition: id("d", lo, hi),
+                lo,
+                hi,
+            })
+            .collect();
+        assert_eq!(placed("d", &ranges, hash("注文-Ω-7")), "d/8000-ffff");
+        assert_eq!(placed("d", &ranges, hash("😀x")), "d/0000-7fff");
+        // Each bound is inside its range: 7fff is the first half's, 8000
+        // the second's.
+        assert_eq!(placed("d", &ranges, 0x7fff), "d/0000-7fff");
+        assert_eq!(placed("d", &ranges, 0x8000), "d/8000-ffff");
+    }
+
+    /// Every case of the bundle's `slot` vectors (M3 §12.2 row 18), as core
+    /// vendors them (deploy/contract/vectors/, the schema pin's): the slot
+    /// in lowercase hex, four digits.
+    #[test]
+    fn every_vendored_slot_vector_is_the_slot_the_bundle_says() {
+        let family: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/contract/vectors/slot.json"
+        )))
+        .unwrap();
+        let cases = family["cases"].as_array().unwrap();
+        let mut wrong = Vec::new();
+        for case in cases {
+            let got = format!("{:04x}", hash(case["input"]["subject"].as_str().unwrap()));
+            let expected = case["expected"].as_str().unwrap();
+            if got != expected {
+                wrong.push(format!(
+                    "{}: expected {expected}, placed {got}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(cases.len() >= 8, "{} cases", cases.len());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

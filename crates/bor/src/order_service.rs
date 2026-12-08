@@ -21,13 +21,13 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
-    unplaced_fact, AcceptExecutionReply, AcceptExecutionRequest, AcknowledgeFlagRequest,
+    unplaced_fact, AcceptExecutionReply, AcceptExecutionRequest, AcknowledgeOrderConditionRequest,
     CreatePlacementRequest, DecideApprovalRequest, DontKnowExecutionReply,
     DontKnowExecutionRequest, ExecutionRecordedEvent, FactReply, ListLocatesReply,
     ListLocatesRequest, ListOrdersReply, ListOrdersRequest, ListTradingInstructionsReply,
-    ListTradingInstructionsRequest, LocateReply, LocateUpdatedEvent, OrderHistoryReply,
-    OrderHistoryRequest, OrderReply, OrderUpdatedEvent, PickPlacementQuoteRequest, PlacementReply,
-    PlacementUpdatedEvent, ProposeOrderRequest, RecordCheckRequest, RecordLocateRequest,
+    ListTradingInstructionsRequest, LocateChangedEvent, LocateReply, OrderChangedEvent, OrderReply,
+    PickPlacementQuoteRequest, PlacementChangedEvent, PlacementReply, ProposeOrderRequest,
+    ReadOrderHistoryReply, ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest,
     RecordLocateUseRequest, RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest,
     ReportExecutionRequest, ReportPlacementQuoteRequest, ReportPlacementRequest,
     ReportValueDateRollRequest, RequestOrderChangeRequest, RequestPlacementChangeRequest,
@@ -68,15 +68,15 @@ pub const REPORT_VALUE_DATE_ROLL: &str = "platform.book.command.report-value-dat
 pub const REPORT_PLACEMENT_QUOTE: &str = "platform.book.command.report-placement-quote";
 pub const PICK_PLACEMENT_QUOTE: &str = "platform.book.command.pick-placement-quote";
 
-pub const ORDER_UPDATED: &str = "platform.book.event.order-updated";
-pub const PLACEMENT_UPDATED: &str = "platform.book.event.placement-updated";
+pub const ORDER_UPDATED: &str = "platform.book.event.order-changed";
+pub const PLACEMENT_UPDATED: &str = "platform.book.event.placement-changed";
 pub const EXECUTION_RECORDED: &str = "platform.book.event.execution-recorded";
 pub const UNPLACED_FACT_RECORDED: &str = "platform.book.event.unplaced-fact-recorded";
 pub const TRADING_INSTRUCTION_CHANGED: &str = "platform.book.event.trading-instruction-changed";
-pub const LOCATE_UPDATED: &str = "platform.book.event.locate-updated";
+pub const LOCATE_UPDATED: &str = "platform.book.event.locate-changed";
 
 pub const LIST_ORDERS: &str = "platform.book.query.list-orders";
-pub const ORDER_HISTORY: &str = "platform.book.query.order-history";
+pub const ORDER_HISTORY: &str = "platform.book.query.read-order-history";
 pub const LIST_TRADING_INSTRUCTIONS: &str = "platform.book.query.list-trading-instructions";
 pub const LIST_LOCATES: &str = "platform.book.query.list-locates";
 
@@ -89,7 +89,7 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     let entry = &decided.entry;
     let changes = &decided.changes;
     for (order, changed) in &changes.orders {
-        let mut event = OrderUpdatedEvent {
+        let mut event = OrderChangedEvent {
             order: Some(order.clone()),
             changed: changed.clone(),
             entry: Some(entry.meta.clone()),
@@ -99,12 +99,12 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
         meridian_domain::money::fill_known(&mut event);
         say(
             ORDER_UPDATED,
-            "meridian.v1.OrderUpdatedEvent",
+            "meridian.v1.OrderChangedEvent",
             event.encode_to_vec(),
         );
     }
     for (placement, changed) in &changes.placements {
-        let mut event = PlacementUpdatedEvent {
+        let mut event = PlacementChangedEvent {
             placement: Some(placement.clone()),
             changed: changed.clone(),
             entry: Some(entry.meta.clone()),
@@ -114,7 +114,7 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
         meridian_domain::money::fill_known(&mut event);
         say(
             PLACEMENT_UPDATED,
-            "meridian.v1.PlacementUpdatedEvent",
+            "meridian.v1.PlacementChangedEvent",
             event.encode_to_vec(),
         );
     }
@@ -148,8 +148,8 @@ pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     for locate in &changes.locates {
         say(
             LOCATE_UPDATED,
-            "meridian.v1.LocateUpdatedEvent",
-            LocateUpdatedEvent {
+            "meridian.v1.LocateChangedEvent",
+            LocateChangedEvent {
                 locate: Some(locate.clone()),
                 entry: Some(entry.meta.clone()),
                 journal: locate.last_change.clone(),
@@ -918,6 +918,13 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             }
             let fact = unplaced_fact::Fact::Execution(request.clone());
             if request.account_id.is_empty() {
+                // A leg's package fields, held before a fill naming no account
+                // is kept (review-p31b-5a's finding 3; DL 2026-12-06). A fill
+                // naming its account is held to them in report_execution,
+                // after the dedup, so a re-send of one an earlier core
+                // recorded is answered as it was (review-p31b-5a-2's
+                // finding 1).
+                orders::package_fields_hold(&request).map_err(|failed| failed.on_the_bus())?;
                 if !ctx.acting_for.is_empty() {
                     return Err(StoreError::Malformed {
                         fields: vec!["account_id".into()],
@@ -1039,7 +1046,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The pair's records, so a pair that is not two cash
             // instruments is refused (approved 2026-10-13).
-            let found = references(&bus2, &request.pair, ctx.received_at_ns);
+            let found = references(&bus2, &request.pair_instrument_ids, ctx.received_at_ns);
             ctx.reference_versions = found.versions;
             ctx.records = found.records;
             ctx.reference_unavailable = found.unavailable;
@@ -1140,8 +1147,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(ACKNOWLEDGE_FLAG, move |envelope| {
-            let request: AcknowledgeFlagRequest =
-                decode(&envelope, "meridian.v1.AcknowledgeFlagRequest")?;
+            let request: AcknowledgeOrderConditionRequest =
+                decode(&envelope, "meridian.v1.AcknowledgeOrderConditionRequest")?;
             let ctx = context_of(&envelope, clock.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
@@ -1413,7 +1420,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             .map_err(|failed| failed.on_the_bus())?;
         let mut reply = ListOrdersReply {
             orders: page.orders,
-            as_of: Some(crate::store::watermark_for(
+            watermark: Some(crate::store::watermark_for(
                 reading.as_ref(),
                 &request.account_id,
                 &page.as_of,
@@ -1432,7 +1439,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
     let reading = store.clone();
     bus.serve(ORDER_HISTORY, move |envelope| {
-        let request: OrderHistoryRequest = decode(&envelope, "meridian.v1.OrderHistoryRequest")?;
+        let request: ReadOrderHistoryRequest =
+            decode(&envelope, "meridian.v1.ReadOrderHistoryRequest")?;
         let page = reading
             .order_history(&HistoryRead {
                 scope: scope_of(&envelope),
@@ -1440,14 +1448,14 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 order_id: request.order_id.clone(),
                 limit: page_limit(
                     request.page_size,
-                    bounds::ORDER_HISTORY_REQUEST_PAGE_SIZE_RANGE,
+                    bounds::READ_ORDER_HISTORY_REQUEST_PAGE_SIZE_RANGE,
                 ),
                 cursor: request.cursor.clone(),
             })
             .map_err(|failed| failed.on_the_bus())?;
         Ok((
-            "meridian.v1.OrderHistoryReply".to_string(),
-            OrderHistoryReply {
+            "meridian.v1.ReadOrderHistoryReply".to_string(),
+            ReadOrderHistoryReply {
                 entries: page.records,
                 next_cursor: page.next_cursor,
             }
@@ -1477,8 +1485,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             ListTradingInstructionsReply {
                 instructions: page.records,
                 control_sequence,
-                as_of: Some(watermark_of(&page.as_of)),
+                watermark: Some(watermark_of(&page.as_of)),
                 next_cursor: page.next_cursor,
+                restore_pause: None,
             }
             .encode_to_vec(),
         ))
@@ -1503,7 +1512,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             "meridian.v1.ListLocatesReply".to_string(),
             ListLocatesReply {
                 locates: page.records,
-                as_of: Some(crate::store::watermark_for(
+                watermark: Some(crate::store::watermark_for(
                     reading.as_ref(),
                     &request.account_id,
                     &page.as_of,

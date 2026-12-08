@@ -21,7 +21,7 @@ meridian-domain.workspace = true
 meridian-pb.workspace = true
 # The deployment's fixed roles and components, which an upload's are held to
 # (decisions/020), compiled in as the sidecar's are.
-meridian-sidecar = { path = "../sidecar" }
+meridian-grants = { path = "../grants" }
 prost.workspace = true
 # A version's documentation held to the digests its declaration names (W8.1,
 # contract v25). Already in the tree.

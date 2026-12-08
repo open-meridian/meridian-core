@@ -523,7 +523,7 @@ pub const BOOKING_TRANSITIONS: &[Transition<BookingState>] = &[
     Transition {
         row: "b9",
         from: &[From::State(BookingState::HandedOff), From::State(BookingState::Closed)],
-        cause: "executions moved after the hand-off or closing by a bust or a correction (a fact, never refused): the state kept; operations hears it on BookingUpdated and corrects by a replace (b7), as FIX corrects an affirmed allocation (ruled 2026-10-14)",
+        cause: "executions moved after the hand-off or closing by a bust or a correction (a fact, never refused): the state kept; operations hears it on BookingChanged and corrects by a replace (b7), as FIX corrects an affirmed allocation (ruled 2026-10-14)",
         caused_by: &["connectivity", "ems", "oms", "bor"],
         to: &[To::Unchanged],
         refusal: &[],

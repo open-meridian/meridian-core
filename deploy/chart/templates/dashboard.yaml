@@ -64,10 +64,8 @@ spec:
       {{- if gt (int $copies) 1 }}
       {{- include "meridian-runtime.spread" (dict "top" . "component" "dashboard") | nindent 6 }}
       {{- end }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: dashboard
           image: "{{ .Values.image.repository }}:{{ .Values.dashboard.image.tag | default .Values.image.tag }}"
@@ -81,6 +79,7 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            {{- with (include "meridian-runtime.metricsPort" .) }}{{ . | nindent 12 }}{{- end }}
           env:
             - name: MERIDIAN_INSTANCE_ID
               value: {{ .Values.dashboard.instanceId | quote }}
@@ -295,6 +294,7 @@ spec:
             {{- end }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
             # Its working memory (stage M; the resilience spec's section 10a),
             # and glibc's arenas and mmap threshold, as every component's.
             {{- include "meridian-runtime.memoryEnv" (dict "top" $ "container" "dashboard" "values" .Values.dashboard "resources" .Values.resources "heldMiB" 0 "name" "dashboard") | nindent 12 }}

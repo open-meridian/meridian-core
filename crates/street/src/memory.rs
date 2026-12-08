@@ -239,6 +239,9 @@ impl Held {
         }
 
         let mut statement = statement;
+        // No request carries the flag from contract 31 (C7), so a statement
+        // recorded now is false, as Postgres' column default makes it.
+        statement.currency_assumed = false;
         // Nothing is coming, so nothing is outstanding.
         let completion = if statement.expected_rows == 0 && statement.completed.is_none() {
             let change = self.next(Chain::Statement, &statement.account_id);
@@ -265,6 +268,14 @@ impl Held {
         cause: &Cause,
     ) -> Result<(Settled, Completion)> {
         holding.validate()?;
+        // No request carries the flags from contract 31 (C7), so a row
+        // recorded now is false, as Postgres' column defaults make it, and so
+        // is the position it settles.
+        let holding = Holding {
+            currency_assumed: false,
+            also_counted_in_cash: false,
+            ..holding
+        };
 
         let Some(statement) = self.statements.get(&holding.statement_id).cloned() else {
             return Err(StoreError::UnknownStatement(holding.statement_id.clone()));

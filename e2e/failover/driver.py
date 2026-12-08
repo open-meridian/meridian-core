@@ -452,10 +452,10 @@ async def drive_page(plugin):
 class Managing(oms.Role):
     seed = False
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
-    async def on_booking_updated(self, heard):
+    async def on_booking_changed(self, heard):
         pass
 
     async def on_alert_changed(self, heard):
@@ -647,13 +647,13 @@ async def drive_oms(plugin, gen):
 class Desking(ems.Role):
     seed = False
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
     async def on_execution_recorded(self, heard):
         pass
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         pass
 
     async def on_trading_instruction_changed(self, heard):
@@ -689,7 +689,7 @@ class Desk:
         done = await bounded(self.stub.CreatePlacement(ops.CreatePlacementParams(
             order_id=order_id, quantity=decimal("1"),
             time_in_force=ops.TimeInForce.TIME_IN_FORCE_GOOD_TILL_CANCELLED,
-            placement_type=ops.PlacementType.PLACEMENT_TYPE_MANUAL, destination=VENUE,
+            placement_type=ops.PlacementType.PLACEMENT_TYPE_MANUAL, destination_venue_id=VENUE,
             idempotency_key=f"desk-place-{number}", acting_for=self.person.assertion())))
         say(f"PLACED {done.placement.placement_id} {order_id}")
         acked("placement", done.placement.placement_id)
@@ -880,7 +880,7 @@ async def drive_flood(plugin):
     def asked(cursor, page):
         return ops.ListPricesParams(
             subjects=[ops.SubjectRef(entity_id=INSTRUMENT)],
-            sources=ops.SourceChoice(named=[dataset]),
+            sources=ops.SourceChoice(named_datasets=[dataset]),
             valid_from_ns=1, valid_until_ns=time.time_ns(), page_size=page, cursor=cursor)
 
     async def whole(mode):
@@ -964,7 +964,7 @@ async def drive_flood(plugin):
             try:
                 listed = await bounded(stub.ListPrices(ops.ListPricesParams(
                     subjects=[ops.SubjectRef(entity_id=INSTRUMENT)],
-                    sources=ops.SourceChoice(named=[named]))))
+                    sources=ops.SourceChoice(named_datasets=[named]))))
                 said["answered"] += 1
                 if any(p.meta.row_key.startswith("unkept-") for p in listed.prices):
                     said["served"] += 1

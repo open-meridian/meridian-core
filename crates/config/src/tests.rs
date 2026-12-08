@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_domain::v1::{
-    AccessEntry, AccessGroup, AccessRecords, AccessRecordsRequest, AccountGroup, AccountRecord,
-    AccountState, Accounts, AccountsRequest, ClaimCodePurpose, CloseAccountRequest,
-    DefineAccessGroupRequest, DefineAccountGroupRequest, DefineAccountRequest,
-    DefineUserGroupRequest, DiagnosticBundle, DiagnosticBundleReceipt, ExternalAccountLink,
-    GrantPermissionRequest, LinkExternalAccountRequest, Permission, PluginConfiguration,
-    PluginConfigurationChangedEvent, PluginConfigurationRequest, PluginReport, PluginSettingValue,
-    PluginSettingsRecord, RedeemClaimCodeReply, RedeemClaimCodeRequest, SetPluginSettingsRequest,
-    SignInRecord, UserGroup, WithdrawPermissionReply, WithdrawPermissionRequest,
+    AccessEntry, AccessGroup, AccessRecords, AccountGroup, AccountRecord, AccountState, Accounts,
+    ClaimCodePurpose, CloseAccountRequest, DefineAccessGroupRequest, DefineAccountGroupRequest,
+    DefineAccountRequest, DefineUserGroupRequest, DiagnosticBundle, DiagnosticBundleReceipt,
+    ExternalAccountLink, GrantPermissionRequest, LinkExternalAccountRequest, ListAccountsRequest,
+    Permission, PluginConfiguration, PluginConfigurationChangedEvent, PluginReport,
+    PluginSettingValue, PluginSettingsRecord, ReadAccessRecordsRequest,
+    ReadPluginConfigurationRequest, RedeemClaimCodeReply, RedeemClaimCodeRequest,
+    RevokePermissionReply, RevokePermissionRequest, SetPluginSettingsRequest, SignInRecord,
+    UserGroup,
 };
 use meridian_pb::v1::{AccessLevel, SettingChoice, SettingDeclaration, SettingType};
 use prost::Message;
@@ -262,8 +263,8 @@ async fn a_link_names_only_an_account_granted_its_instance_and_the_accounts_read
     let read: Accounts = ask(
         &h,
         ACCOUNTS,
-        "meridian.v1.AccountsRequest",
-        AccountsRequest {},
+        "meridian.v1.ListAccountsRequest",
+        ListAccountsRequest {},
     )
     .await
     .unwrap();
@@ -323,6 +324,45 @@ async fn a_link_names_only_an_account_granted_its_instance_and_the_accounts_read
     .await
     .unwrap_err();
     assert!(missing.contains("grant_account_ids[0]"), "{missing}");
+}
+
+#[tokio::test]
+async fn an_account_granted_and_withdrawn_in_one_change_is_refused_and_records_nothing() {
+    // review-f6-writes 6: the store inserted it, deleted it and recorded
+    // the change, and every repeat recorded it again.
+    let h = harness("oms-1");
+    reported(&h, true, declared(), 1).await;
+    let account = account(&h, "Both ways").await;
+    let before = h.store.linkable_accounts_changes("oms-1").unwrap().len();
+    for _ in 0..2 {
+        let refused = ask::<_, meridian_domain::v1::LinkableAccounts>(
+            &h,
+            SET_LINKABLE_ACCOUNTS,
+            "meridian.v1.SetLinkableAccountsRequest",
+            meridian_domain::v1::SetLinkableAccountsRequest {
+                plugin_instance_id: "oms-1".into(),
+                grant_account_ids: vec![account.account_id.clone()],
+                withdraw_account_ids: vec![account.account_id.clone()],
+                note: "both ways".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        let at = refused.find("[refusal-status").expect("a refusal's status");
+        assert_eq!(
+            meridian_bus::read_refusal_status(&refused[at..]).map(|(s, f, _)| (s, f)),
+            Some((
+                meridian_bus::RefusalStatus::InvalidArgument,
+                vec!["withdraw_account_ids[0]".to_string()]
+            )),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        h.store.linkable_accounts_changes("oms-1").unwrap().len(),
+        before,
+        "no change recorded"
+    );
 }
 
 async fn user_group(h: &Harness) -> UserGroup {
@@ -414,8 +454,8 @@ async fn records(h: &Harness) -> AccessRecords {
     ask(
         h,
         ACCESS_RECORDS,
-        "meridian.v1.AccessRecordsRequest",
-        AccessRecordsRequest {},
+        "meridian.v1.ReadAccessRecordsRequest",
+        ReadAccessRecordsRequest {},
     )
     .await
     .unwrap()
@@ -784,11 +824,11 @@ async fn the_last_permission_to_deployment_admin_cannot_be_withdrawn() {
     let withdraw = |id: String| {
         let h = &h;
         async move {
-            ask::<_, WithdrawPermissionReply>(
+            ask::<_, RevokePermissionReply>(
                 h,
                 WITHDRAW_PERMISSION,
-                "meridian.v1.WithdrawPermissionRequest",
-                WithdrawPermissionRequest {
+                "meridian.v1.RevokePermissionRequest",
+                RevokePermissionRequest {
                     permission_id: id,
                     note: "no longer needed".into(),
                 },
@@ -1022,8 +1062,8 @@ async fn a_sidecar_is_told_its_own_plugins_configuration_and_no_other() {
     let configured: PluginConfiguration = ask(
         &h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap();
@@ -1074,6 +1114,16 @@ fn a_configuration_asked_as_another_instance_is_refused() {
         refused.contains("publisher_instance_id"),
         "the refusal names the field: {refused}"
     );
+    // Contract 31 (P31b-0, item 4): REFUSAL_REASON_SENDER_MISMATCH.
+    assert_eq!(
+        meridian_bus::read_refusal(&refused).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+        "{refused}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&refused),
+        vec!["publisher_instance_id".to_string()]
+    );
     assert_eq!(
         within_asker(Some("oms-1".into()), || crate::service::asking_plugin(
             &asked("oms-1")
@@ -1110,8 +1160,8 @@ async fn a_sidecar_is_told_the_accounts_its_links_name_and_when_one_is_renamed()
         ask(
             h,
             PLUGIN_CONFIGURATION,
-            "meridian.v1.PluginConfigurationRequest",
-            PluginConfigurationRequest {},
+            "meridian.v1.ReadPluginConfigurationRequest",
+            ReadPluginConfigurationRequest {},
         )
         .await
         .unwrap()
@@ -1267,18 +1317,27 @@ async fn an_expected_link_refusal_carries_its_category_and_the_field() {
             meridian_bus::RefusalStatus::InvalidArgument,
             &["account_id", "new_account_name"][..],
         ),
-        (
-            link_request("other-1", "", "A new one"),
-            ADA,
-            meridian_bus::RefusalStatus::PermissionDenied,
-            &["plugin_instance_id"][..],
-        ),
     ] {
         let failed = detail(link_for(&h, request, by).await.unwrap_err());
         let (said, fields, _) = meridian_bus::read_refusal_status(&failed).expect("readable");
         assert_eq!(said, status, "{failed}");
         assert_eq!(fields, field, "{failed}");
     }
+    // Contract 31 (P31b-0, item 4): a link naming another plugin is
+    // REFUSAL_REASON_SENDER_MISMATCH, naming the field.
+    let failed = link_for(&h, link_request("other-1", "", "A new one"), ADA)
+        .await
+        .unwrap_err();
+    let at = failed.find("[refusal-reason").expect("a refusal's reason");
+    assert_eq!(
+        meridian_bus::read_refusal(&failed[at..]).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+        "{failed}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&failed[at..]),
+        vec!["plugin_instance_id".to_string()]
+    );
 }
 
 #[tokio::test]
@@ -1316,8 +1375,8 @@ async fn a_link_naming_a_new_account_creates_and_links_it_in_one_step() {
     let configured: PluginConfiguration = ask(
         &h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap();
@@ -1556,8 +1615,8 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
     let read: Accounts = ask(
         &h,
         ACCOUNTS,
-        "meridian.v1.AccountsRequest",
-        AccountsRequest {},
+        "meridian.v1.ListAccountsRequest",
+        ListAccountsRequest {},
     )
     .await
     .unwrap();
@@ -1589,8 +1648,8 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
         .bus
         .call(
             ACCOUNTS,
-            "meridian.v1.AccountsRequest",
-            AccountsRequest {}.encode_to_vec(),
+            "meridian.v1.ListAccountsRequest",
+            ListAccountsRequest {}.encode_to_vec(),
             None,
             None,
         )
@@ -1602,7 +1661,7 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
 }
 
 /// The book reads every account's record as itself, to place a new one by
-/// its owner label (step 3d; ReadAccountsForPlacement, ruled 2026-11-13):
+/// its owner label (step 3d; ListAccounts, ruled 2026-11-13):
 /// told by the bus identity it arrived on. The same unscoped read from any
 /// other instance is refused PERMISSION_DENIED.
 #[tokio::test]
@@ -1637,8 +1696,8 @@ async fn the_book_reads_every_account_as_itself_and_no_one_else_reads_them_for_n
             .bus
             .call(
                 ACCOUNTS,
-                "meridian.v1.AccountsRequest",
-                AccountsRequest {}.encode_to_vec(),
+                "meridian.v1.ListAccountsRequest",
+                ListAccountsRequest {}.encode_to_vec(),
                 None,
                 None,
             )
@@ -2014,8 +2073,8 @@ async fn told(h: &Harness) -> PluginConfiguration {
     ask(
         h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap()
@@ -2440,7 +2499,7 @@ async fn a_table_cell_names_an_account_the_plugin_reported_or_links_and_an_instr
     );
     custody
         .publish(
-            "platform.custody.oms-1.event.external-accounts",
+            "platform.custody.oms-1.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             meridian_domain::v1::ExternalAccountsEvent {
                 accounts: vec![meridian_domain::v1::ExternalAccount {
@@ -2473,7 +2532,7 @@ async fn a_table_cell_names_an_account_the_plugin_reported_or_links_and_an_instr
     );
     elsewhere
         .publish(
-            "platform.custody.oms-2.event.external-accounts",
+            "platform.custody.oms-2.event.external-accounts-reported",
             "meridian.v1.ExternalAccountsEvent",
             meridian_domain::v1::ExternalAccountsEvent {
                 accounts: vec![meridian_domain::v1::ExternalAccount {
@@ -3162,11 +3221,11 @@ async fn all_plugins_admin_and_all_accounts_are_built_in() {
     )
     .await
     .unwrap();
-    let withdrawn: WithdrawPermissionReply = ask(
+    let withdrawn: RevokePermissionReply = ask(
         &h,
         WITHDRAW_PERMISSION,
-        "meridian.v1.WithdrawPermissionRequest",
-        WithdrawPermissionRequest {
+        "meridian.v1.RevokePermissionRequest",
+        RevokePermissionRequest {
             permission_id: linked.permission_id,
             note: "no longer needed".into(),
         },
@@ -3485,11 +3544,11 @@ async fn every_grant_change_is_its_own_record_naming_who_and_when() {
     )
     .await
     .unwrap();
-    let withdrawn: WithdrawPermissionReply = ask(
+    let withdrawn: RevokePermissionReply = ask(
         &h,
         WITHDRAW_PERMISSION,
-        "meridian.v1.WithdrawPermissionRequest",
-        WithdrawPermissionRequest {
+        "meridian.v1.RevokePermissionRequest",
+        RevokePermissionRequest {
             permission_id: permission.permission_id.clone(),
             note: "no longer needed".into(),
         },
@@ -4068,11 +4127,11 @@ async fn the_stale_reference_actions_permitted_are_refuse_only_until_a_deploymen
 async fn a_permission_withdrawn_says_why_or_is_refused() {
     // Contract v28 (W6.7, ruling 549): the note is required.
     let h = harness("dashboard-1");
-    let refused = ask::<_, WithdrawPermissionReply>(
+    let refused = ask::<_, RevokePermissionReply>(
         &h,
         WITHDRAW_PERMISSION,
-        "meridian.v1.WithdrawPermissionRequest",
-        WithdrawPermissionRequest {
+        "meridian.v1.RevokePermissionRequest",
+        RevokePermissionRequest {
             permission_id: "PRM-1".into(),
             note: "  ".into(),
         },
@@ -4204,8 +4263,8 @@ async fn the_usage_report_is_on_until_a_deployment_admin_turns_it_off_saying_why
         ask::<_, meridian_domain::v1::ReportsUsageSetting>(
             &h,
             crate::service::SET_REPORTS_USAGE,
-            "meridian.v1.SetReportsUsageRequest",
-            meridian_domain::v1::SetReportsUsageRequest {
+            "meridian.v1.SetReportsInstrumentUsageRequest",
+            meridian_domain::v1::SetReportsInstrumentUsageRequest {
                 reports_usage: on,
                 reason: reason.into(),
             },
@@ -4221,11 +4280,11 @@ async fn the_usage_report_is_on_until_a_deployment_admin_turns_it_off_saying_why
             .reports_usage
     );
     assert!(!h.store.reports_usage().unwrap());
-    let listed: meridian_domain::v1::ListUsageReportsReply = ask(
+    let listed: meridian_domain::v1::ListInstrumentUsageReportsReply = ask(
         &h,
         crate::service::LIST_USAGE_REPORTS,
-        "meridian.v1.ListUsageReportsRequest",
-        meridian_domain::v1::ListUsageReportsRequest {},
+        "meridian.v1.ListInstrumentUsageReportsRequest",
+        meridian_domain::v1::ListInstrumentUsageReportsRequest {},
     )
     .await
     .unwrap();
@@ -4262,11 +4321,11 @@ async fn the_licensed_schemes_are_declared_from_the_licence_list_saying_why() {
     assert_eq!(setting.licensed_schemes, vec!["cusip", "sedol"]);
     assert!(setting.reports_usage);
     assert_eq!(h.store.licensed_schemes().unwrap(), vec!["cusip", "sedol"]);
-    let listed: meridian_domain::v1::ListUsageReportsReply = ask(
+    let listed: meridian_domain::v1::ListInstrumentUsageReportsReply = ask(
         &h,
         crate::service::LIST_USAGE_REPORTS,
-        "meridian.v1.ListUsageReportsRequest",
-        meridian_domain::v1::ListUsageReportsRequest {},
+        "meridian.v1.ListInstrumentUsageReportsRequest",
+        meridian_domain::v1::ListInstrumentUsageReportsRequest {},
     )
     .await
     .unwrap();
@@ -4381,11 +4440,11 @@ async fn unlink_all_and_close_withdraws_each_grant_and_closes_or_changes_nothing
 async fn the_reports_read_answers_the_setting_in_force() {
     let h = harness("dashboard-1");
     let read = || async {
-        ask::<_, meridian_domain::v1::ListUsageReportsReply>(
+        ask::<_, meridian_domain::v1::ListInstrumentUsageReportsReply>(
             &h,
             crate::service::LIST_USAGE_REPORTS,
-            "meridian.v1.ListUsageReportsRequest",
-            meridian_domain::v1::ListUsageReportsRequest {},
+            "meridian.v1.ListInstrumentUsageReportsRequest",
+            meridian_domain::v1::ListInstrumentUsageReportsRequest {},
         )
         .await
         .unwrap()
@@ -4520,8 +4579,8 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
     let configured: PluginConfiguration = ask(
         &h,
         PLUGIN_CONFIGURATION,
-        "meridian.v1.PluginConfigurationRequest",
-        PluginConfigurationRequest {},
+        "meridian.v1.ReadPluginConfigurationRequest",
+        ReadPluginConfigurationRequest {},
     )
     .await
     .unwrap();
@@ -4534,7 +4593,7 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
     // The sidecar's check against it: the same registration admitted, one
     // registering another setting refused naming it.
     let registering = |declaration: &meridian_pb::v1::PluginDeclaration| RegisterRequest {
-        schema_version: "v25".into(),
+        schema_version: "v31".into(),
         settings: declaration.settings.clone(),
         interface: declaration.interface.clone(),
         tools: declaration.tools.clone(),
@@ -4542,7 +4601,7 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
         declaration: Some(declaration.clone()),
     };
     assert_eq!(
-        meridian_sidecar::held::difference(&registering(&declared), &uploaded),
+        meridian_grants::held::difference(&registering(&declared), &uploaded),
         None
     );
     let mut wider = declared.clone();
@@ -4551,7 +4610,7 @@ async fn a_relaunched_instance_is_held_to_its_running_version_s_uploaded_declara
         ..Default::default()
     });
     assert!(
-        meridian_sidecar::held::difference(&registering(&wider), &uploaded)
+        meridian_grants::held::difference(&registering(&wider), &uploaded)
             .is_some_and(|first| first.contains("venue")),
     );
 }
@@ -4650,6 +4709,8 @@ async fn a_model_id_is_built_in_until_routed_to_a_running_pricing_instance() {
 
 /// Item 30: the storage copy's record, on the memory store (the Postgres
 /// store's in tests/postgres.rs).
+mod not_served;
+
 mod storage_copied {
     use crate::store::{Ending, Store};
     use meridian_domain::v1::{PluginLaunch, PluginLaunchState};

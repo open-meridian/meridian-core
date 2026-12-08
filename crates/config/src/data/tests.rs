@@ -178,7 +178,7 @@ fn an_entitlement_names_a_running_instance_and_entries_of_the_datasets_types() {
     let snapshot = store.snapshot().unwrap();
     let ask = |instance: &str, allowed: bool, fields: &[&str]| SetDatasetEntitlementRequest {
         dataset: "coinbase-1:daily".into(),
-        instance: instance.into(),
+        instance_id: instance.into(),
         allowed,
         fields: fields.iter().map(|f| f.to_string()).collect(),
         note: "The valuation reads it.".into(),

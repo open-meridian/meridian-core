@@ -122,8 +122,171 @@ pub fn journal_one(bus: &Bus, store: &dyn Store, record: &Owed) -> Result<bool, 
 
 /// The record a book change carries, where it is a `~control` entry with
 /// one: its kind and its protobuf. What the conductor's history reads of
-/// the book's control partition.
+/// the book's control partition, by meridian-changes' reader of the two
+/// fields it needs ([`meridian_changes::records::of_book_change`]).
 pub fn record_of_change(change: &meridian_changes::Change) -> Option<(String, Vec<u8>)> {
-    let entry = crate::journal::Entry::from_change(change).ok()?;
-    entry.body.record
+    meridian_changes::records::of_book_change(change)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::journal::{Body, Entry};
+
+    fn entry(record: Option<(String, Vec<u8>)>) -> Entry {
+        Entry {
+            entry_id: "ENT-1".into(),
+            account_id: "~control".into(),
+            partition: meridian_changes::CONTROL.into(),
+            first_sequence: 1,
+            last_sequence: 1,
+            message_id: String::new(),
+            idempotency_key: String::new(),
+            meta: Default::default(),
+            cause: Default::default(),
+            body: Body {
+                record,
+                ..Default::default()
+            },
+            previous_digest: Vec::new(),
+            digest: Vec::new(),
+        }
+    }
+
+    /// The reader in meridian-changes reads the record the book's own
+    /// change carries: the same kind and bytes back, and none for an entry
+    /// without one.
+    #[test]
+    fn a_control_entrys_record_reads_back_from_its_change() {
+        let record = ("meridian.v1.WriterTookOver".to_string(), vec![8, 7, 0, 255]);
+        let change = entry(Some(record.clone())).to_change(3, "om-bor-0");
+        assert_eq!(super::record_of_change(&change), Some(record));
+        assert_eq!(
+            super::record_of_change(&entry(None).to_change(3, "om-bor-0")),
+            None
+        );
+        let unreadable = meridian_changes::Change {
+            body: b"{not json".to_vec(),
+            ..change
+        };
+        assert_eq!(super::record_of_change(&unreadable), None);
+    }
+
+    /// `change` with its carried entry's JSON changed by `edit`.
+    fn carried(
+        change: &meridian_changes::Change,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> meridian_changes::Change {
+        let mut fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&change.body).expect("a carried entry");
+        edit(&mut fields);
+        meridian_changes::Change {
+            body: serde_json::to_vec(&fields).expect("JSON"),
+            ..change.clone()
+        }
+    }
+
+    /// `change` with its entry's kept body's JSON changed by `edit`.
+    fn kept(
+        change: &meridian_changes::Change,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> meridian_changes::Change {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        carried(change, |fields| {
+            let body = STANDARD
+                .decode(fields["body"].as_str().expect("a body"))
+                .expect("base64");
+            let mut kept: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&body).expect("a kept body");
+            edit(&mut kept);
+            fields["body"] = STANDARD
+                .encode(serde_json::to_vec(&kept).expect("JSON"))
+                .into();
+        })
+    }
+
+    /// A control change whose record reads but whose entry does not is
+    /// none, as the entry's own reader refuses it: each way an entry fails
+    /// to read, the record with it.
+    #[test]
+    fn a_control_change_whose_entry_does_not_read_has_no_record() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        let record = ("meridian.v1.WriterTookOver".to_string(), vec![8, 7, 0, 255]);
+        let change = entry(Some(record.clone())).to_change(3, "om-bor-0");
+        // A length past the end: no message decodes from it.
+        let not_protobuf: serde_json::Value = STANDARD.encode([0x0a, 0xff]).into();
+        let broken = [
+            (
+                "a carried field missing",
+                carried(&change, |fields| {
+                    fields.remove("entry_id");
+                }),
+            ),
+            (
+                "its meta not base64",
+                carried(&change, |fields| {
+                    fields.insert("meta".into(), "!!".into());
+                }),
+            ),
+            (
+                "its meta not protobuf",
+                carried(&change, |fields| {
+                    fields.insert("meta".into(), not_protobuf.clone());
+                }),
+            ),
+            (
+                "its cause not base64",
+                carried(&change, |fields| {
+                    fields.insert("cause".into(), "!!".into());
+                }),
+            ),
+            (
+                "its cause not protobuf",
+                carried(&change, |fields| {
+                    fields.insert("cause".into(), not_protobuf.clone());
+                }),
+            ),
+            (
+                "its previous digest not base64",
+                carried(&change, |fields| {
+                    fields.insert("previous_digest".into(), "!!".into());
+                }),
+            ),
+            (
+                "a kept line not base64",
+                kept(&change, |body| {
+                    body.insert("lines".into(), serde_json::json!(["!!"]));
+                }),
+            ),
+            (
+                "a kept break not protobuf",
+                kept(&change, |body| {
+                    body.insert("breaks".into(), serde_json::json!([not_protobuf.clone()]));
+                }),
+            ),
+            (
+                "a kept field of the wrong type",
+                kept(&change, |body| {
+                    body.insert("trade".into(), serde_json::json!("yes"));
+                }),
+            ),
+        ];
+        for (why, change) in broken {
+            assert!(
+                Entry::from_change(&change).is_err(),
+                "{why}: the entry reads"
+            );
+            assert_eq!(super::record_of_change(&change), None, "{why}");
+        }
+        // And each edit's control: the same change, unbroken, reads.
+        assert_eq!(
+            super::record_of_change(&carried(&change, |_| {})),
+            Some(record.clone())
+        );
+        assert_eq!(
+            super::record_of_change(&kept(&change, |_| {})),
+            Some(record)
+        );
+    }
 }

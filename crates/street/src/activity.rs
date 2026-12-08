@@ -165,7 +165,7 @@ pub fn list_activities(
             .map(activity_recorded)
             .collect::<Result<_>>()?,
         next_cursor: page.next_cursor,
-        as_of: Some(as_of(page.as_of)),
+        watermark: Some(as_of(page.as_of)),
         history_from: page.history_from,
         re_resolutions: page
             .re_resolutions
@@ -223,7 +223,7 @@ pub fn list_sync_statuses(
             .map(sync_status_recorded)
             .collect::<Result<_>>()?,
         next_cursor: page.next_cursor,
-        as_of: Some(as_of(page.as_of)),
+        watermark: Some(as_of(page.as_of)),
     })
 }
 
@@ -356,6 +356,8 @@ mod tests {
             partitions: vec![PartitionSequence {
                 partition: "street".into(),
                 sequence,
+                epoch: 0,
+                generation: 0,
             }],
         }
     }
@@ -388,7 +390,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read.activities.len(), 1);
-        assert_eq!(read.as_of.unwrap().partitions[0].sequence, 1);
+        assert_eq!(read.watermark.unwrap().partitions[0].sequence, 1);
     }
 
     #[test]

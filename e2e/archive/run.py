@@ -3,7 +3,7 @@ to end on the plugin harness (contract v16;
 plans/an-edge-plugins-older-records-move-to-the-archive, "What the tests
 prove"; spec/an-edge-plugins-older-records-move-to-the-archive).
 
-Core's stand-in twice, each a custody plugin built at v16 declaring two kinds
+Core's stand-in twice, each a custody plugin at the edge declaring two kinds
 of raw record, activity and responses, with the window settings the SDK
 declares for each (e2e/plugin-page/archiving.py): `custody`, given the
 harness's archive, and `keeper`, given none. The harness's admin, a
@@ -208,7 +208,7 @@ def run():
          f"step 8, one archive allowed: {archives}")
 
     took = int(time.time() - started)
-    print(f"e2e-archive OK in {took}s: on the plugin harness, a custody plugin built at v16 shows "
+    print(f"e2e-archive OK in {took}s: on the plugin harness, a custody plugin at the edge shows "
           "per kind what its storage holds on its Summary; a deployment admin allows it an archive "
           "with a bound and sets a hold, a window below the hold is refused naming the setting and "
           "a write-once hold refused on a local archive; a unit past its window is archived by the "

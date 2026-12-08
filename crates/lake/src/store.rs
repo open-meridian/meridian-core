@@ -14,7 +14,7 @@ use meridian_domain::v1::{
 };
 
 use crate::row::{DataType, Observation};
-pub use meridian_changes::shard_fence::{ShardFenced, ShardStamp};
+pub use meridian_changes::shard_fence::{ShardFenced, ShardStamp, CONTROL_SHARD_TOOK_OVER};
 use meridian_changes::{Change, ReadChangesReply, ReadError};
 
 #[derive(Debug, thiserror::Error)]
@@ -427,9 +427,6 @@ pub const CONTROL_OWNER: &str = "meridian.v1.PartitionOwner";
 /// A range's split (step 3d; section 6.1, approved 2026-11-12): its
 /// `PartitionSplit`, in the `control` partition.
 pub const CONTROL_SPLIT: &str = "meridian.v1.PartitionSplit";
-/// A plugin shard's take (step 3d, checkpoint 5, item 32): its
-/// `ShardTookOver`, in the `control` partition.
-pub const CONTROL_SHARD_TOOK_OVER: &str = "meridian.v1.ShardTookOver";
 
 /// What a batch did.
 #[derive(Debug, Clone, Default, PartialEq)]

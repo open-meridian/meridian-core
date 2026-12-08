@@ -9,6 +9,9 @@ description = "Topic routing and in-process transport for the Meridian bus"
 [dependencies]
 meridian-clock.workspace = true
 meridian-budget.workspace = true
+# Each request it answers, timed and classed by its answer, where the
+# process's binary installed telemetry.
+meridian-telemetry.workspace = true
 async-nats.workspace = true
 futures-util.workspace = true
 meridian-pb.workspace = true
@@ -21,4 +24,6 @@ tokio-stream.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The bundle's golden vectors, read as vendored (deploy/contract/vectors/).
+serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

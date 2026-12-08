@@ -1,0 +1,871 @@
+# What moves between crates, from `base`: tools/crate_split.py makes the move
+# from this map (`apply`), and make check-baselines proves the branch holds
+# exactly what it makes (`check`). A move carries the source's own text and
+# the rewrites listed here; nothing else.
+#
+# INTERIM(v31b): the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
+base = "5adc27e8b0a7a63dcf7da7b94d3b0de2ac7e4667"
+
+# ── meridian-dashboard-pages: the pages' ways in -- signing in, the
+#    delegations' pages, the OAuth endpoints, the password reset -- each
+#    request's timing line, and the operations not served yet.
+
+[[new]]
+path = "crates/dashboard-pages/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-pages"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's pages: signing in, delegations, its OAuth endpoints and the password reset"
+
+[lib]
+doctest = false
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-dashboard-admin = { path = "../dashboard-admin" }
+meridian-access.workspace = true
+meridian-bus = { path = "../bus" }
+meridian-domain.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+prost.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+meridian-clock.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+'''
+
+[[new]]
+path = "crates/dashboard-pages/src/lib.rs"
+text = '''
+//! The dashboard's pages: signing in, the delegations' pages, the OAuth
+//! endpoints and the password reset ([`web`]), each request's timing line
+//! ([`timing`]), and the operations it does not serve yet ([`not_served`]).
+//! The router, which composes them with the MCP surface, is above; the admin
+//! part, sign-in and the base are below.
+
+pub mod not_served;
+pub mod timing;
+pub mod web;
+
+// The admin part's, sign-in's and the base's modules, by the paths they had
+// beside these.
+use meridian_dashboard_admin::{
+    admin, archive, area, catalogue, data_use, documentation, plugin_status, plugins, prepared,
+    registry, service_accounts, tickets, tools,
+};
+use meridian_dashboard_base::{brand, html, records, terminal};
+use meridian_dashboard_sign_in::{accounts, delegation, directory, first_run, session};
+'''
+
+[[move]]
+from = "crates/dashboard/src/web.rs"
+to = "crates/dashboard-pages/src/web.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/delegations.rs"
+to = "crates/dashboard-pages/src/web/delegations.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/oauth.rs"
+to = "crates/dashboard-pages/src/web/oauth.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/reset.rs"
+to = "crates/dashboard-pages/src/web/reset.rs"
+
+[[move]]
+from = "crates/dashboard/src/timing.rs"
+to = "crates/dashboard-pages/src/timing.rs"
+
+[[move]]
+from = "crates/dashboard/src/not_served.rs"
+to = "crates/dashboard-pages/src/not_served.rs"
+
+# ── meridian-dashboard-mcp: the deployment's MCP surface, `/mcp`.
+
+[[new]]
+path = "crates/dashboard-mcp/Cargo.toml"
+text = '''
+[package]
+name = "meridian-dashboard-mcp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The dashboard's MCP surface: /mcp, the tools a delegation may call"
+
+# Its tests reach the router, so they are the binary crate's.
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+meridian-dashboard-base = { path = "../dashboard-base" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-dashboard-admin = { path = "../dashboard-admin" }
+meridian-access.workspace = true
+meridian-pb.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+'''
+
+[[new]]
+path = "crates/dashboard-mcp/src/lib.rs"
+text = '''
+//! The dashboard's MCP surface ([`mcp`]): `/mcp`, the tools a delegation
+//! may call, a plugin's and core's own. The router, which composes it with
+//! the pages, is above; the admin part, sign-in and the base are below.
+
+pub mod mcp;
+
+// The admin part's, sign-in's and the base's modules, by the paths they had
+// beside this one.
+use meridian_dashboard_admin::{admin, plugins, prepared, tools};
+use meridian_dashboard_base::terminal;
+use meridian_dashboard_sign_in::delegation;
+'''
+
+[[move]]
+from = "crates/dashboard/src/mcp.rs"
+to = "crates/dashboard-mcp/src/mcp.rs"
+
+# ── meridian-dashboard-bin's library: the router, which composes the pages
+#    and the MCP surface, and the tests that reach it, at the path their
+#    module had under `tests`; the parts' modules re-exported by the paths
+#    they had.
+
+[[move]]
+from = "crates/dashboard/src/lib.rs"
+to = "crates/dashboard-bin/src/lib.rs"
+
+[[move]]
+from = "crates/dashboard/src/router.rs"
+to = "crates/dashboard-bin/src/router.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests.rs"
+to = "crates/dashboard-bin/src/tests.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/admin.rs"
+to = "crates/dashboard-bin/src/tests/admin.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/admin/data_sources.rs"
+to = "crates/dashboard-bin/src/tests/admin/data_sources.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/admin/home_served.rs"
+to = "crates/dashboard-bin/src/tests/admin/home_served.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/admin/served.rs"
+to = "crates/dashboard-bin/src/tests/admin/served.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/admin/terminal.rs"
+to = "crates/dashboard-bin/src/tests/admin/terminal.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/catalogue.rs"
+to = "crates/dashboard-bin/src/tests/catalogue.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/data_use.rs"
+to = "crates/dashboard-bin/src/tests/data_use.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/first_run.rs"
+to = "crates/dashboard-bin/src/tests/first_run.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/plugins.rs"
+to = "crates/dashboard-bin/src/tests/plugins.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/prepared.rs"
+to = "crates/dashboard-bin/src/tests/prepared.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/service_accounts.rs"
+to = "crates/dashboard-bin/src/tests/service_accounts.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/tickets.rs"
+to = "crates/dashboard-bin/src/tests/tickets.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/tickets/pages.rs"
+to = "crates/dashboard-bin/src/tests/tickets/pages.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/tools.rs"
+to = "crates/dashboard-bin/src/tests/tools.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/tools/data_use.rs"
+to = "crates/dashboard-bin/src/tests/tools/data_use.rs"
+
+[[move]]
+from = "crates/dashboard/src/tests/tools/plugin_area.rs"
+to = "crates/dashboard-bin/src/tests/tools/plugin_area.rs"
+
+[[move]]
+from = "crates/dashboard/src/mcp/tests.rs"
+to = "crates/dashboard-bin/src/tests/mcp.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/delegations/tests.rs"
+to = "crates/dashboard-bin/src/tests/web/delegations.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/oauth/tests.rs"
+to = "crates/dashboard-bin/src/tests/web/oauth.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/reset/tests.rs"
+to = "crates/dashboard-bin/src/tests/web/reset.rs"
+
+[[move]]
+from = "crates/dashboard/src/web/tests.rs"
+to = "crates/dashboard-bin/src/tests/web.rs"
+
+[[move]]
+from = "crates/dashboard/tests/directory.rs"
+to = "crates/dashboard-bin/tests/directory.rs"
+
+[[move]]
+from = "crates/dashboard/tests/postgres.rs"
+to = "crates/dashboard-bin/tests/postgres.rs"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/lib.rs"
+old = '''
+pub mod mcp;
+pub mod not_served;
+pub mod router;
+pub mod timing;
+pub mod web;
+'''
+new = '''
+pub mod router;
+
+// The pages and the MCP surface, by the paths they had here.
+pub use meridian_dashboard_mcp::mcp;
+pub use meridian_dashboard_pages::{not_served, timing, web};
+'''
+
+# ── The parts' tests that reach the router go with it.
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web.rs"
+old = '''
+
+#[cfg(test)]
+pub(crate) mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = '''
+
+#[cfg(test)]
+pub(in crate::web) mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/reset.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/delegations.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-mcp/src/mcp.rs"
+old = '''
+
+#[cfg(test)]
+mod tests;
+'''
+new = ''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/delegations.rs"
+old = '''
+use super::*;
+'''
+new = '''
+use crate::web::delegations::*;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/delegations.rs"
+old = "crate::web::tests::"
+new = "crate::tests::web::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/delegations.rs"
+old = "crate::web::oauth::tests::"
+new = "crate::tests::web::oauth::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = '''
+use super::*;
+'''
+new = '''
+use crate::web::oauth::*;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = "pub(in crate::web)"
+new = "pub(in crate::tests::web)"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = "crate::web::tests::"
+new = "crate::tests::web::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/reset.rs"
+old = '''
+use super::*;
+'''
+new = '''
+use crate::web::reset::*;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/reset.rs"
+old = "crate::web::tests::"
+new = "crate::tests::web::"
+
+# The module's items by its path, from the router's side.
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = '''
+use super::*;
+'''
+new = '''
+use crate::web::*;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = "pub(in crate::web)"
+new = "pub(in crate::tests::web)"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/mcp.rs"
+old = "super::INSTRUCTIONS"
+new = "crate::mcp::INSTRUCTIONS"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/admin/terminal.rs"
+old = "crate::web::tests::"
+new = "crate::tests::web::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = '''
+use crate::session::{named, Sessions};
+'''
+new = '''
+use crate::session::{named, Sessions};
+
+/// The delegations' pages, the OAuth endpoints and the password reset.
+mod delegations;
+mod oauth;
+mod reset;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests.rs"
+old = '''
+mod tickets;
+mod tools;
+'''
+new = '''
+mod tickets;
+mod tools;
+
+/// The MCP surface, served by the dashboard's router.
+mod mcp;
+
+/// The pages' ways in, served by the dashboard's router.
+mod web;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../web.rs")'''
+new = '''
+include_str!("../../../../dashboard-pages/src/web.rs")'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/tools/plugin_area.rs"
+old = '''
+include_str!("../../mcp.rs")'''
+new = '''
+include_str!("../../../../dashboard-mcp/src/mcp.rs")'''
+
+# ── meridian-dashboard-bin's binary reads its library by the library's name.
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/main.rs"
+old = "meridian_dashboard::"
+new = "meridian_dashboard_bin::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/tests/directory.rs"
+old = "meridian_dashboard::"
+new = "meridian_dashboard_bin::"
+
+[[rewrite]]
+path = "crates/dashboard-bin/tests/postgres.rs"
+old = "meridian_dashboard::"
+new = "meridian_dashboard_bin::"
+
+# ── What the router's side reaches across the crate line, made `pub`.
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web.rs"
+old = '''
+mod delegations;
+pub(crate) mod oauth;
+mod reset;
+'''
+new = '''
+pub mod delegations;
+pub mod oauth;
+pub mod reset;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "struct Holdable {"
+new = "pub struct Holdable {"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "    plugins: BTreeMap<(String, String), Vec<AccessLevel>>,"
+new = "    pub plugins: BTreeMap<(String, String), Vec<AccessLevel>>,"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "    account_groups: BTreeMap<String, (String, usize)>,"
+new = "    pub account_groups: BTreeMap<String, (String, usize)>,"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = '''
+    deployment_admin: bool,
+}'''
+new = '''
+    pub deployment_admin: bool,
+}'''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "    fn picked(&self, covers: &Covers) -> Covers {"
+new = "    pub fn picked(&self, covers: &Covers) -> Covers {"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "struct Granted {"
+new = "pub struct Granted {"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = '''
+    name: String,
+    title: String,
+    reads: bool,'''
+new = '''
+    pub name: String,
+    pub title: String,
+    pub reads: bool,'''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "    new: bool,"
+new = "    pub new: bool,"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = '''
+    level: Option<crate::prepared::levels::Level>,
+    eyes: bool,'''
+new = '''
+    pub level: Option<crate::prepared::levels::Level>,
+    pub eyes: bool,'''
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "fn tools_said(reach"
+new = "pub fn tools_said(reach"
+
+[[rewrite]]
+path = "crates/dashboard-pages/src/web/oauth.rs"
+old = "fn may_do(picked"
+new = "pub fn may_do(picked"
+
+# What the module's own `use`s brought its tests, named.
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = '''
+use crate::web::*;
+'''
+new = '''
+use crate::web::*;
+use crate::admin::App;
+use crate::session::{cookie, set_cookie};
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use prost::Message;
+use std::sync::Arc;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/delegations.rs"
+old = '''
+use crate::web::delegations::*;
+'''
+new = '''
+use crate::admin::App;
+use axum::http::StatusCode;
+use axum::response::Response;
+use std::sync::Arc;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/reset.rs"
+old = '''
+use crate::web::reset::*;
+'''
+new = '''
+use crate::admin::App;
+use crate::first_run::REDEEM_CLAIM_CODE;
+use axum::http::StatusCode;
+use meridian_domain::v1::{ClaimCodePurpose, RedeemClaimCodeReply, RedeemClaimCodeRequest};
+use prost::Message;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = '''
+use crate::web::oauth::*;
+'''
+new = '''
+use crate::web::oauth::*;
+use crate::admin::App;
+use crate::delegation::Covers;
+use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use meridian_access::AccessLevel;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+'''
+
+# ── rustfmt's layout of the lines a rename made longer, or its `use` reordered.
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/main.rs"
+old = '''
+    let plugins = match (public_url.is_empty(), var("MERIDIAN_PLUGIN_FRONT_DOOR")) {
+        (false, Some(front_door)) => match meridian_dashboard_bin::plugins::pages_possible(&public_url)
+        {
+            // Said and carried on: everything else a dashboard does works at
+            // an IP address, and refusing to start would take it all away.
+            Err(reason) => {
+                tracing::warn!("no plugin pages: {reason}");
+                None
+            }
+            Ok(()) => {
+                let key =
+                    var("MERIDIAN_DASHBOARD_SIGNING_KEY_DIR").unwrap_or_else(|| SIGNING_KEY.into());
+                let plugins = Plugins::new(&public_url, &front_door, Signer::at(key))?;
+                if !plugins.frames() {
+                    tracing::warn!(
+                        %public_url,
+                        "this dashboard's host has no domain, so a browser keeps no framed \
+                         plugin page's session: plugins open in a window of their own. A name \
+                         like meridian.localhost frames them"
+                    );
+                }
+                Some(plugins)
+            }
+        },
+        _ => {
+'''
+new = '''
+    let plugins = match (public_url.is_empty(), var("MERIDIAN_PLUGIN_FRONT_DOOR")) {
+        (false, Some(front_door)) => {
+            match meridian_dashboard_bin::plugins::pages_possible(&public_url) {
+                // Said and carried on: everything else a dashboard does works at
+                // an IP address, and refusing to start would take it all away.
+                Err(reason) => {
+                    tracing::warn!("no plugin pages: {reason}");
+                    None
+                }
+                Ok(()) => {
+                    let key = var("MERIDIAN_DASHBOARD_SIGNING_KEY_DIR")
+                        .unwrap_or_else(|| SIGNING_KEY.into());
+                    let plugins = Plugins::new(&public_url, &front_door, Signer::at(key))?;
+                    if !plugins.frames() {
+                        tracing::warn!(
+                            %public_url,
+                            "this dashboard's host has no domain, so a browser keeps no framed \
+                             plugin page's session: plugins open in a window of their own. A name \
+                             like meridian.localhost frames them"
+                        );
+                    }
+                    Some(plugins)
+                }
+            }
+        }
+        _ => {
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/main.rs"
+old = '''
+    > = match &database {
+        Some(database) => Arc::new(meridian_dashboard_bin::service_accounts::store::InPostgres::on(
+            database.clone(),
+        )),
+        None => Arc::new(meridian_dashboard_bin::service_accounts::store::InMemory::default()),
+'''
+new = '''
+    > = match &database {
+        Some(database) => Arc::new(
+            meridian_dashboard_bin::service_accounts::store::InPostgres::on(database.clone()),
+        ),
+        None => Arc::new(meridian_dashboard_bin::service_accounts::store::InMemory::default()),
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/main.rs"
+old = '''
+        // contract v30, stage D; `gap_found`, ruled 2026-11-11).
+        meridian_member::keep(meridian_dashboard_bin::dataset_gaps::judge_forever(Arc::clone(
+            &app.admin,
+        )));
+        meridian_member::keep(meridian_dashboard_bin::component_health::judge_forever(
+'''
+new = '''
+        // contract v30, stage D; `gap_found`, ruled 2026-11-11).
+        meridian_member::keep(meridian_dashboard_bin::dataset_gaps::judge_forever(
+            Arc::clone(&app.admin),
+        ));
+        meridian_member::keep(meridian_dashboard_bin::component_health::judge_forever(
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/tools/plugin_area.rs"
+old = '''
+    for (file, source) in [
+        ("mcp.rs", include_str!("../../../../dashboard-mcp/src/mcp.rs")),
+        (
+'''
+new = '''
+    for (file, source) in [
+        (
+            "mcp.rs",
+            include_str!("../../../../dashboard-mcp/src/mcp.rs"),
+        ),
+        (
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/delegations.rs"
+old = '''
+use crate::admin::App;
+use axum::http::StatusCode;
+use axum::response::Response;
+use std::sync::Arc;
+use crate::delegation::DAY_NS;
+'''
+new = '''
+use crate::admin::App;
+use crate::delegation::DAY_NS;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/delegations.rs"
+old = '''
+use crate::web::SESSION_COOKIE;
+
+'''
+new = '''
+use crate::web::SESSION_COOKIE;
+use axum::http::StatusCode;
+use axum::response::Response;
+use std::sync::Arc;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = '''
+
+use crate::web::oauth::*;
+use crate::admin::App;
+use crate::delegation::Covers;
+use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+'''
+new = '''
+
+use crate::accounts::Accounts as _;
+use crate::admin::App;
+use crate::clock::{Clock, MINUTE_NS};
+use crate::delegation::Covers;
+use crate::router::router;
+use crate::tests::web::{app_with, body_of, T0};
+use crate::web::oauth::*;
+use crate::web::{caller_of, SESSION_COOKIE};
+use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = '''
+use std::sync::Arc;
+use crate::accounts::Accounts as _;
+use crate::clock::{Clock, MINUTE_NS};
+use crate::router::router;
+use crate::tests::web::{app_with, body_of, T0};
+use crate::web::{caller_of, SESSION_COOKIE};
+
+'''
+new = '''
+use std::sync::Arc;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/oauth.rs"
+old = '''
+/// All the way through, as `meridian connect` goes: the token answer.
+pub(in crate::tests::web) async fn connected(app: &Arc<App>, answer: &str) -> (String, serde_json::Value) {
+    let client_id = register_cli(app).await;
+'''
+new = '''
+/// All the way through, as `meridian connect` goes: the token answer.
+pub(in crate::tests::web) async fn connected(
+    app: &Arc<App>,
+    answer: &str,
+) -> (String, serde_json::Value) {
+    let client_id = register_cli(app).await;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/reset.rs"
+old = '''
+use crate::first_run::REDEEM_CLAIM_CODE;
+use axum::http::StatusCode;
+'''
+new = '''
+use crate::first_run::REDEEM_CLAIM_CODE;
+use crate::router::router;
+use crate::tests::web::{app_holding_ada, app_with, T0};
+use axum::http::StatusCode;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web/reset.rs"
+old = '''
+use prost::Message;
+use crate::router::router;
+use crate::tests::web::{app_holding_ada, app_with, T0};
+
+'''
+new = '''
+use prost::Message;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = '''
+
+use crate::web::*;
+use crate::admin::App;
+use crate::session::{cookie, set_cookie};
+use axum::http::header::SET_COOKIE;
+'''
+new = '''
+
+use crate::accounts::Accounts;
+use crate::admin::App;
+use crate::clock::Clock;
+use crate::records::{RecordsCache, CEILING_NS};
+use crate::router::router;
+use crate::session::{cookie, set_cookie};
+use crate::session::{named, Sessions};
+use crate::web::*;
+use axum::http::header::SET_COOKIE;
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = '''
+use std::sync::Arc;
+use crate::accounts::Accounts;
+use crate::clock::Clock;
+use crate::records::{RecordsCache, CEILING_NS};
+use crate::router::router;
+use crate::session::{named, Sessions};
+
+'''
+new = '''
+use std::sync::Arc;
+
+'''
+
+[[rewrite]]
+path = "crates/dashboard-bin/src/tests/web.rs"
+old = '''
+
+pub(in crate::tests::web) fn app_with(records: Option<AccessRecords>, read_at: i64, now: i64) -> Arc<App> {
+    let cache = Arc::new(RecordsCache::default());
+'''
+new = '''
+
+pub(in crate::tests::web) fn app_with(
+    records: Option<AccessRecords>,
+    read_at: i64,
+    now: i64,
+) -> Arc<App> {
+    let cache = Arc::new(RecordsCache::default());
+'''

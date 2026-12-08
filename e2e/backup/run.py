@@ -44,6 +44,7 @@ import time
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import chart_restricted  # noqa: E402
 
 NAMESPACE = os.environ.get("E2E_NAMESPACE", "meridian-backup-e2e")
 RELEASE = os.environ.get("E2E_RELEASE", "backup-e2e")
@@ -528,6 +529,8 @@ def main():
     first_run_finishes()
     wait_for("every component ready", all_ready, seconds=600)
     s.check(True, "every component is ready")
+    s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
+            "every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
     s.check(started_with_the_database(), "the conductor and the dashboard started with the database's URL")
     s.check(first_run_finished(), "first run finished, and holds no rights")
     wait_for("the administrator's permission, which the conductor writes", lambda: ADMIN in psql(

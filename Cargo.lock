@@ -1482,15 +1482,6 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "itertools"
-version = "0.10.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
@@ -1763,6 +1754,8 @@ version = "0.1.0"
 dependencies = [
  "meridian-domain",
  "meridian-pb",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1777,9 +1770,20 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",
- "prost",
+ "prost 0.13.5",
  "rand 0.8.8",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-analytics-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-analytics",
+ "meridian-analytics-engine",
+ "meridian-member",
  "tokio",
  "tracing",
 ]
@@ -1799,19 +1803,50 @@ name = "meridian-bor"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "meridian-bor-migrations",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "r2d2",
  "r2d2_postgres",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-bor-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bor",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-member",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-bor-migrations"
+version = "0.1.0"
+
+[[package]]
+name = "meridian-broker-config-bin"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "meridian-first-run",
+ "meridian-grants",
+ "meridian-member",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1835,7 +1870,9 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",
- "prost",
+ "meridian-telemetry",
+ "prost 0.13.5",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -1847,14 +1884,16 @@ dependencies = [
 name = "meridian-changes"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "lz4_flex",
  "meridian-bus",
  "meridian-clock",
  "meridian-domain",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "r2d2",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -1878,7 +1917,7 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-symbology",
- "prost",
+ "prost 0.13.5",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -1886,6 +1925,44 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-conductor-bin"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "libc",
+ "meridian-analytics-engine",
+ "meridian-bor",
+ "meridian-bor-migrations",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-conductor",
+ "meridian-config",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-migrations",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-instrument",
+ "meridian-lake",
+ "meridian-lake-migrations",
+ "meridian-member",
+ "meridian-pb",
+ "meridian-sidecar",
+ "meridian-street",
+ "meridian-street-migrations",
+ "postgres",
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
 ]
 
@@ -1903,10 +1980,10 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-first-run",
+ "meridian-grants",
  "meridian-pb",
- "meridian-sidecar",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "r2d2",
  "r2d2_postgres",
  "rand 0.8.8",
@@ -1919,42 +1996,159 @@ dependencies = [
 ]
 
 [[package]]
-name = "meridian-dashboard"
+name = "meridian-dashboard-admin"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
  "http",
- "ldap3",
  "meridian-access",
  "meridian-budget",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
+ "meridian-grants",
+ "meridian-pb",
+ "postgres",
+ "prost 0.13.5",
+ "pulldown-cmark",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "meridian-dashboard-base"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "meridian-bus",
+ "meridian-clock",
+ "meridian-domain",
+ "meridian-pb",
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-dashboard-bin"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "meridian-access",
+ "meridian-budget",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-mcp",
+ "meridian-dashboard-pages",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-member",
  "meridian-pb",
  "meridian-sidecar",
+ "postgres",
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tonic",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-dashboard-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "meridian-access",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
+ "meridian-pb",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-dashboard-migrations"
+version = "0.1.0"
+
+[[package]]
+name = "meridian-dashboard-pages"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "meridian-access",
+ "meridian-bus",
+ "meridian-clock",
+ "meridian-dashboard-admin",
+ "meridian-dashboard-base",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
+ "prost 0.13.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-dashboard-sign-in"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "ldap3",
+ "meridian-access",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-dashboard-base",
+ "meridian-dashboard-migrations",
+ "meridian-domain",
+ "meridian-first-run",
  "openidconnect",
  "postgres",
- "prost",
- "pulldown-cmark",
+ "prost 0.13.5",
  "r2d2",
  "r2d2_postgres",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
- "tonic",
- "tower",
  "tracing",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -1962,7 +2156,7 @@ name = "meridian-domain"
 version = "0.1.0"
 dependencies = [
  "meridian-pb",
- "prost",
+ "prost 0.13.5",
  "serde",
  "serde_json",
 ]
@@ -1986,6 +2180,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-first-run-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-changes",
+ "meridian-dashboard-sign-in",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-member",
+ "postgres",
+ "prost 0.13.5",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-grants"
+version = "0.1.0"
+dependencies = [
+ "meridian-bus",
+ "meridian-domain",
+ "meridian-pb",
+ "prost 0.13.5",
+ "serde",
+ "serde_json",
+ "tonic",
+]
+
+[[package]]
 name = "meridian-instrument"
 version = "0.1.0"
 dependencies = [
@@ -1996,13 +2218,26 @@ dependencies = [
  "meridian-pb",
  "meridian-symbology",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "r2d2",
  "r2d2_postgres",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-instrument-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-instrument",
+ "meridian-member",
+ "postgres",
  "tokio",
  "tracing",
 ]
@@ -2019,9 +2254,10 @@ dependencies = [
  "meridian-changes",
  "meridian-clock",
  "meridian-domain",
+ "meridian-lake-migrations",
  "meridian-pb",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "r2d2",
  "r2d2_postgres",
  "serde_json",
@@ -2032,53 +2268,78 @@ dependencies = [
 ]
 
 [[package]]
-name = "meridian-pb"
+name = "meridian-lake-bin"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=5687d3d680296d942871e5a98d62ef42187b322d#5687d3d680296d942871e5a98d62ef42187b322d"
 dependencies = [
- "prost",
- "tonic",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-lake",
+ "meridian-member",
+ "postgres",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
-name = "meridian-runtime"
+name = "meridian-lake-migrations"
+version = "0.1.0"
+
+[[package]]
+name = "meridian-launcher-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-bus",
+ "meridian-clock",
+ "meridian-config",
+ "meridian-domain",
+ "meridian-first-run",
+ "meridian-member",
+ "prost 0.13.5",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-member"
 version = "0.1.0"
 dependencies = [
  "axum",
  "bcrypt",
- "ed25519-dalek",
- "hyper-util",
  "libc",
  "meridian-analytics",
- "meridian-analytics-engine",
- "meridian-bor",
  "meridian-budget",
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
- "meridian-conductor",
  "meridian-config",
- "meridian-dashboard",
+ "meridian-dashboard-sign-in",
  "meridian-domain",
  "meridian-first-run",
- "meridian-instrument",
+ "meridian-grants",
  "meridian-lake",
  "meridian-pb",
- "meridian-sidecar",
  "meridian-street",
+ "meridian-telemetry",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "rand 0.8.8",
  "reqwest",
  "serde_json",
  "tokio",
  "tokio-postgres",
- "tokio-rustls",
- "tokio-stream",
- "tonic",
  "tracing",
  "tracing-subscriber",
  "turmoil",
+]
+
+[[package]]
+name = "meridian-pb"
+version = "0.1.0"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=9241fcbbb82eaecc7ed835e3d642dca3665b9ddf#9241fcbbb82eaecc7ed835e3d642dca3665b9ddf"
+dependencies = [
+ "prost 0.13.5",
+ "tonic",
 ]
 
 [[package]]
@@ -2093,8 +2354,9 @@ dependencies = [
  "meridian-bus",
  "meridian-clock",
  "meridian-domain",
+ "meridian-grants",
  "meridian-pb",
- "prost",
+ "prost 0.13.5",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -2102,6 +2364,29 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-sidecar-bin"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hyper-util",
+ "meridian-budget",
+ "meridian-bus",
+ "meridian-changes",
+ "meridian-clock",
+ "meridian-domain",
+ "meridian-lake",
+ "meridian-member",
+ "meridian-pb",
+ "meridian-sidecar",
+ "prost 0.13.5",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
  "tonic",
  "tracing",
 ]
@@ -2123,8 +2408,9 @@ dependencies = [
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",
+ "meridian-street-migrations",
  "postgres",
- "prost",
+ "prost 0.13.5",
  "r2d2",
  "r2d2_postgres",
  "rand 0.8.8",
@@ -2134,10 +2420,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-street-bin"
+version = "0.1.0"
+dependencies = [
+ "meridian-changes",
+ "meridian-member",
+ "meridian-street",
+ "postgres",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meridian-street-migrations"
+version = "0.1.0"
+
+[[package]]
 name = "meridian-symbology"
 version = "0.1.0"
 dependencies = [
  "meridian-domain",
+]
+
+[[package]]
+name = "meridian-telemetry"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "meridian-clock",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost 0.14.6",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2329,7 +2648,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac 0.12.1",
  "http",
- "itertools 0.14.0",
+ "itertools",
  "log",
  "oauth2",
  "p256",
@@ -2353,6 +2672,77 @@ name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+
+[[package]]
+name = "opentelemetry"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "opentelemetry-http"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "302249bd8ee804789faaa7b5b2cbf79bc61cb864714079c644e3828af5b7e811"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "opentelemetry",
+ "reqwest",
+]
+
+[[package]]
+name = "opentelemetry-otlp"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a"
+dependencies = [
+ "http",
+ "httpdate",
+ "opentelemetry",
+ "opentelemetry-http",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost 0.14.6",
+ "reqwest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost 0.14.6",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "percent-encoding",
+ "portable-atomic",
+ "rand 0.9.5",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "ordered-float"
@@ -2676,7 +3066,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
 dependencies = [
  "bytes",
- "prost-derive",
+ "prost-derive 0.13.5",
+]
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive 0.14.6",
 ]
 
 [[package]]
@@ -2686,7 +3086,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2964,6 +3377,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -3893,7 +4307,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
- "prost",
+ "prost 0.13.5",
  "socket2 0.5.10",
  "tokio",
  "tokio-stream",

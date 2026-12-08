@@ -323,7 +323,7 @@ pub fn linkable(
                 request.plugin_instance_id
             )
         })?;
-    let roles = meridian_domain::roles_now(&plugin.roles);
+    let roles = &plugin.roles;
     if !roles.is_empty() && roles.iter().all(|role| role == "connectivity") {
         return Err(format!(
             "plugin_instance_id: {} is a connectivity plugin, which links no accounts and takes no \
@@ -339,6 +339,22 @@ pub fn linkable(
             return Err(format!(
                 "{field}: {} accounts; at most {MOST_LINKABLE_CHANGE}",
                 ids.len()
+            ));
+        }
+    }
+    // An account granted and withdrawn in one change: refused, so neither
+    // it nor a repeat of it records a change that changed nothing
+    // (review-f6-writes 6).
+    for (j, id) in request.withdraw_account_ids.iter().enumerate() {
+        if request.grant_account_ids.contains(id) {
+            let field = format!("withdraw_account_ids[{j}]");
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::InvalidArgument,
+                std::slice::from_ref(&field),
+                format!(
+                    "{field}: {id} is granted in the same change; a change grants an account \
+                     or withdraws it, not both"
+                ),
             ));
         }
     }

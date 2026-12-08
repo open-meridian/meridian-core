@@ -31,7 +31,7 @@ use serde_json::Value;
 use crate::platform::{encode, Platform, PlatformError};
 
 /// W3.18, heard: a calendar or a rule the instrument store does not hold.
-pub const CALENDAR_MISSING: &str = "platform.reference.event.calendar-missing";
+pub const CALENDAR_MISSING: &str = "platform.reference.event.missing-calendar-detected";
 
 /// W3.16: what the platform answered, for the instrument store to keep.
 pub const CALENDAR_PULLED: &str = "platform.reference.event.calendar-pulled";
@@ -482,7 +482,7 @@ fn calendar(value: &Value) -> Result<CalendarRecord, String> {
         trading_sessions: trading_sessions(value)?,
         version: number(value, "version")?,
         valid_time_ns: number(value, "valid_time_ns")?,
-        record_time_ns: number(value, "record_time_ns")?,
+        recorded_at_ns: number(value, "record_time_ns")?,
         note: text(value, "note"),
         lifecycle_state: named(value, "lifecycle_state", |n| {
             InstrumentLifecycleState::from_str_name(n).map(|s| s as i32)
@@ -506,7 +506,7 @@ fn rule(value: &Value) -> Result<DateRuleVersion, String> {
         ))
     } else if let Some(spot) = value.get("spot") {
         Some(date_rule_version::Parameters::Spot(SpotDateRule {
-            pair: strings(spot, "pair"),
+            pair_instrument_ids: strings(spot, "pair"),
             lag_days: number(spot, "lag_days")? as i32,
             counting_calendars: strings(spot, "counting_calendars"),
             spot_calendars: strings(spot, "spot_calendars"),
@@ -545,7 +545,7 @@ fn rule(value: &Value) -> Result<DateRuleVersion, String> {
         parameters,
         sources: sources(value)?,
         note: text(value, "note"),
-        record_time_ns: number(value, "record_time_ns")?,
+        recorded_at_ns: number(value, "record_time_ns")?,
     })
 }
 

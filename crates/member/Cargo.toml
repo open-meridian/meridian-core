@@ -1,0 +1,67 @@
+[package]
+name = "meridian-member"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What every Meridian component's process shares: its bus, its key, its environment, its writer's lease and its database"
+
+[lib]
+doctest = false
+
+[features]
+# The servers a test stands in for a database with (reach.rs), and the
+# shards' Leases in memory (shards/fakes.rs), for the tests of a crate that
+# attempts a database or takes a shard through this one.
+fakes = ["dep:libc"]
+
+[dependencies]
+meridian-clock.workspace = true
+meridian-budget.workspace = true
+meridian-bus = { path = "../bus" }
+meridian-changes = { path = "../changes" }
+meridian-first-run = { path = "../first-run" }
+# The contract's tables the broker's configuration grants from.
+meridian-grants = { path = "../grants" }
+meridian-pb.workspace = true
+meridian-domain.workspace = true
+postgres.workspace = true
+# An attempt at a database that can be stopped at its bound (reach.rs).
+tokio-postgres.workspace = true
+serde_json.workspace = true
+# A writer's lease, a Kubernetes Lease in its own namespace, over the
+# in-cluster API with the pod's service account, as first run reaches it.
+reqwest.workspace = true
+libc = { workspace = true, optional = true }
+prost.workspace = true
+# The broker checks a launched plugin's password against a hash of it, so
+# the configuration it reloads holds no password (the registry spec, decision 3).
+bcrypt.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing.workspace = true
+# Its telemetry and its log lines, started first in every binary
+# (start_telemetry), the plain text lines where nothing is set.
+meridian-telemetry.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+# The stores and the dashboard its Postgres suites migrate and read (tests/postgres),
+# and the lake whose topics the broker's tests grant.
+meridian-lake = { path = "../lake" }
+meridian-street = { path = "../street" }
+meridian-config = { path = "../config" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+# The schemas and databases its tests make, dropped with them (PO 65).
+meridian-changes = { path = "../changes", features = ["scratch"] }
+# The analytics' stream and consumer the broker grants (the broker's tests).
+meridian-analytics = { path = "../analytics" }
+libc.workspace = true
+# The lease's election over a simulated network, in virtual time, with
+# links cut and held on a seeded schedule (ruling 1105).
+# 0.7 seeds the network and the hosts' order from one seed (`rng_seed`);
+# tokio's own random number generator only under `--cfg tokio_unstable`.
+turmoil = "0.7.2"
+# The member's loops on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }

@@ -76,33 +76,37 @@ async fn plugin(instance: &str, roles: &[&str], map: Option<VenueAccountMap>) ->
         });
     }
     let keeping = Arc::clone(&heard);
-    bus.serve("platform.config.query.venue-catalogue", move |envelope| {
-        let asked = meridian_domain::v1::ReadVenueCatalogueRequest::decode(&envelope.payload[..])
-            .unwrap_or_default();
-        keeping
-            .lock()
-            .unwrap()
-            .push((envelope.meta.clone().unwrap_or_default(), envelope.payload));
-        // Contract v26: a session reporting a demo environment for the
-        // code DEMO, and none for any other.
-        let environment = if asked.venue_account_code == "DEMO" {
-            "sandbox"
-        } else {
-            ""
-        };
-        Ok((
-            "meridian.v1.ReadVenueCatalogueReply".into(),
-            ReadVenueCatalogueReply {
-                catalogue: Some(VenueCatalogue {
-                    connectivity_instance_id: "fix-1".into(),
-                    venue_account_code: "ACCT-7".into(),
-                    environment: environment.into(),
-                    ..Default::default()
-                }),
-            }
-            .encode_to_vec(),
-        ))
-    });
+    bus.serve(
+        "platform.config.query.read-venue-catalogue",
+        move |envelope| {
+            let asked =
+                meridian_domain::v1::ReadVenueCatalogueRequest::decode(&envelope.payload[..])
+                    .unwrap_or_default();
+            keeping
+                .lock()
+                .unwrap()
+                .push((envelope.meta.clone().unwrap_or_default(), envelope.payload));
+            // Contract v26: a session reporting a demo environment for the
+            // code DEMO, and none for any other.
+            let environment = if asked.venue_account_code == "DEMO" {
+                "sandbox"
+            } else {
+                ""
+            };
+            Ok((
+                "meridian.v1.ReadVenueCatalogueReply".into(),
+                ReadVenueCatalogueReply {
+                    catalogue: Some(VenueCatalogue {
+                        connectivity_instance_id: "fix-1".into(),
+                        venue_account_code: "ACCT-7".into(),
+                        environment: environment.into(),
+                        ..Default::default()
+                    }),
+                }
+                .encode_to_vec(),
+            ))
+        },
+    );
     let instance_id = instance.to_string();
     bus.serve(crate::configuration::PLUGIN_CONFIGURATION, move |_| {
         Ok((
@@ -128,7 +132,7 @@ async fn plugin(instance: &str, roles: &[&str], map: Option<VenueAccountMap>) ->
     .with_verifier(verifier);
     let reply = sidecar
         .register(Request::new(RegisterRequest {
-            schema_version: "v22".into(),
+            schema_version: "v31".into(),
             declaration: Some(PluginDeclaration {
                 algorithms: vec![AlgorithmDeclaration {
                     algorithm_id: "drift".into(),
@@ -539,7 +543,7 @@ async fn a_code_its_map_holds_for_another_account_is_refused_before_the_conducto
 fn a_placement_reaches_a_connectivity_plugin_only_at_the_instance_it_names() {
     // matrix/directed.tsv (contract v22): directed to the connectivity role
     // alone; every other role hearing the row hears it by its scope.
-    const PLACEMENT: &str = "platform.book.event.placement-updated";
+    const PLACEMENT: &str = "platform.book.event.placement-changed";
     let directed = vec![("connectivity", "fix-1".to_string())];
     let here = |roles: &[&str], instance: &str| {
         let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();

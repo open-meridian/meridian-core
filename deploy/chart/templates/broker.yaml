@@ -495,6 +495,7 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_BROKER_SERVER_NAME
               valueFrom:
                 fieldRef:
@@ -506,6 +507,7 @@ spec:
             - name: cluster
               containerPort: 6222
             {{- end }}
+            {{- with (include "meridian-runtime.metricsPort" .) }}{{ . | nindent 12 }}{{- end }}
           volumeMounts:
             - name: config
               mountPath: /etc/nats

@@ -151,6 +151,7 @@ fn wired_with(store: MemoryStore) -> Wired {
                         "CHF".into(),
                     )),
                     reason: "the account's functional currency".into(),
+                    idempotency_key: String::new(),
                 },
             )?;
             Ok(crate::service::decided(made, Vec::new()))
@@ -301,6 +302,7 @@ async fn waits(w: &Wired, account: &str, on: bool) {
             account_id: account.into(),
             attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(on)),
             reason: "set by the deployment admin".into(),
+            idempotency_key: String::new(),
         },
         &As {
             person: Some(ADMIN),
@@ -533,7 +535,7 @@ async fn a_proposal_is_proposed_entered_by_its_user_and_names_what_its_instrumen
     );
     let entered = order.person_roles.unwrap().entered_by.unwrap();
     assert!(matches!(entered.kind, Some(actor::Kind::Person(ref p)) if p.subject == PM));
-    let heard = OrderUpdatedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
+    let heard = OrderChangedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.order.unwrap().order_id, order.order_id);
     assert_eq!(heard.entry.unwrap().kind, "order-proposed");
 
@@ -686,6 +688,31 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
     .placement
     .unwrap();
     assert!(placement.change_requests.is_empty());
+    // A cause from a sender that is not the placement's connectivity plugin
+    // is refused, never ignored (RequestPlacementChange's `person_required`,
+    // `user|none:cause`), and records nothing: the one change request read
+    // below is the replace.
+    let caused = send_from(
+        &w.bus,
+        REQUEST_PLACEMENT_CHANGE,
+        "meridian.v1.RequestPlacementChangeRequest",
+        &RequestPlacementChangeRequest {
+            placement_id: placement.placement_id.clone(),
+            change: Some(PlacementChange {
+                kind: PlacementChangeKind::Cancel as i32,
+                ..Default::default()
+            }),
+            cause: Some(EntryMeta {
+                entry_id: "ENT-1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &person(TRADER),
+    )
+    .await
+    .unwrap_err();
+    assert!(caused.contains("cause"), "{caused}");
     let mut placed = w.bus.subscribe_every(PLACEMENT_UPDATED);
     let replaced = send_from(
         &w.bus,
@@ -736,7 +763,7 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
     );
     // Heard on the placement, as its connectivity plugin hears it.
     let heard =
-        PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
     assert_eq!(asked(&heard.placement.unwrap()), vec![replace.clone()]);
 
     // An order cancel carries a cancel to the placement, beside the replace;
@@ -765,7 +792,7 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
         .all(|request| request.placement_id.is_empty()));
     let heard = loop {
         let event =
-            PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+            PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
         let now = event.placement.unwrap();
         if now.change_requests.len() == 2 {
             break now;
@@ -999,7 +1026,7 @@ async fn an_order_is_placed_acknowledged_filled_in_two_and_moves_the_position() 
         PlacementState::Queued as i32
     );
     let heard =
-        PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.placement.unwrap().connectivity_instance_id, ME);
     let working = order_now(&w, &order.order_id);
     assert_eq!(state(&working), OrderState::Working);
@@ -1100,7 +1127,7 @@ async fn a_placement_at_a_connectivity_plugin_the_caller_may_not_route_through_i
         .meta
         .reason
         .contains("REFUSAL_REASON_CONNECTIVITY_NOT_ALLOWED"));
-    let heard = OrderUpdatedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
+    let heard = OrderChangedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.entry.unwrap().kind, "placement-refused");
     // Nothing was placed.
     assert_eq!(state(&order_now(&w, &order.order_id)), OrderState::Released);
@@ -1195,6 +1222,7 @@ async fn the_agents_guard_is_on_recorded_at_the_upgrade_and_refused_off() {
                 &SetAgentOrdersDemoOnlyRequest {
                     agent_orders_demo_only: on,
                     reason: reason.into(),
+                    idempotency_key: String::new(),
                 },
                 &from,
             )
@@ -1569,8 +1597,8 @@ async fn a_fill_after_the_cancel_is_a_late_fact_and_an_overfill_does_not_tie_out
     let refused = order_command(
         &w,
         ACKNOWLEDGE_FLAG,
-        "meridian.v1.AcknowledgeFlagRequest",
-        &AcknowledgeFlagRequest {
+        "meridian.v1.AcknowledgeOrderConditionRequest",
+        &AcknowledgeOrderConditionRequest {
             order_id: order.order_id.clone(),
             condition: OrderCondition::DoesNotTieOut as i32,
             ..Default::default()
@@ -1583,8 +1611,8 @@ async fn a_fill_after_the_cancel_is_a_late_fact_and_an_overfill_does_not_tie_out
     let acknowledged = order_command(
         &w,
         ACKNOWLEDGE_FLAG,
-        "meridian.v1.AcknowledgeFlagRequest",
-        &AcknowledgeFlagRequest {
+        "meridian.v1.AcknowledgeOrderConditionRequest",
+        &AcknowledgeOrderConditionRequest {
             order_id: order.order_id.clone(),
             condition: OrderCondition::LateFact as i32,
             reason: "late fill confirmed with the broker".into(),
@@ -1694,6 +1722,7 @@ async fn trading_instructions_are_journalled_in_their_partitions_and_read_with_t
             value: value as i32,
             reason: reason.into(),
             setter_level,
+            idempotency_key: String::new(),
         }
     };
     let admin = As {
@@ -1881,7 +1910,7 @@ async fn trading_instructions_are_journalled_in_their_partitions_and_read_with_t
     .unwrap();
     assert_eq!(listed.instructions.len(), 4);
     let control_head = listed
-        .as_of
+        .watermark
         .unwrap()
         .partitions
         .iter()
@@ -2168,6 +2197,7 @@ async fn accept(
             execution_ids: execution_ids.iter().map(|id| id.to_string()).collect(),
             matched_order,
             note: "Confirmed with the client by phone".into(),
+            idempotency_key: String::new(),
         },
         from,
     )
@@ -2205,6 +2235,7 @@ async fn dont_know(
             execution_ids: execution_ids.iter().map(|id| id.to_string()).collect(),
             reason: reason as i32,
             text: text.into(),
+            idempotency_key: String::new(),
         },
         from,
     )
@@ -2494,7 +2525,7 @@ async fn an_accept_to_a_new_order_makes_it_filled_with_the_ems_s_placement_as_of
     assert_eq!(placement.connectivity_instance_id, ME);
     assert_eq!(placement.venue_account_code, "SNAP-ACCT-9F2");
     assert_eq!(placement.venue_order_id, "ALP-77310-004");
-    assert_eq!(placement.destination, "VEN-XNAS");
+    assert_eq!(placement.destination_venue_id, "VEN-XNAS");
     assert_eq!(read(&placement.quantity), "30");
     for execution in &done.executions {
         assert_eq!(execution.state, ExecutionState::Matched as i32);
@@ -2504,13 +2535,13 @@ async fn an_accept_to_a_new_order_makes_it_filled_with_the_ems_s_placement_as_of
     }
     // Compliance hears the order created after the trade, and the
     // connectivity plugin the placement it sends BN Accepted on.
-    let heard = OrderUpdatedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
+    let heard = OrderChangedEvent::decode(&next(&mut ordered).await.envelope.payload[..]).unwrap();
     assert_eq!(
         heard.order.unwrap().origin,
         OrderOrigin::AcceptedExecution as i32
     );
     let heard =
-        PlacementUpdatedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
+        PlacementChangedEvent::decode(&next(&mut placed).await.envelope.payload[..]).unwrap();
     assert_eq!(heard.placement.unwrap().connectivity_instance_id, ME);
     // As of the trade date, by an entry recorded at the accept (ruling 13).
     let entry = w.store.journal(ACC).unwrap().last().unwrap().clone();
@@ -3049,8 +3080,8 @@ fn fx_market(quote: &str) -> ProposeOrderRequest {
         side: Side::Buy as i32,
         quantity: d("10000"),
         order_type: OrderType::Market as i32,
-        dealt_currency: EUR.into(),
-        quote_currency: quote.into(),
+        dealt_currency_instrument_id: EUR.into(),
+        quote_currency_instrument_id: quote.into(),
         time_in_force: TimeInForce::Day as i32,
         ..Default::default()
     }
@@ -3061,7 +3092,7 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
     let w = wired();
     // A market order names its pair through its instrument and the field.
     let order = propose(&w, &fx_market(CHF)).await.unwrap();
-    assert_eq!(order.quote_currency, CHF);
+    assert_eq!(order.quote_currency_instrument_id, CHF);
     assert_eq!(order.instrument_id, EUR);
     // Its own instrument as the quote currency: a pair is two currencies.
     let refused = propose(&w, &fx_market(EUR)).await.unwrap_err();
@@ -3069,7 +3100,7 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
         status_of(&refused),
         Some((
             meridian_bus::RefusalStatus::InvalidArgument,
-            vec!["quote_currency".to_string()]
+            vec!["quote_currency_instrument_id".to_string()]
         ))
     );
     // A limit, or a stop, priced in another currency.
@@ -3095,9 +3126,21 @@ async fn an_fx_order_names_its_quote_currency_and_a_limit_or_stop_is_in_it() {
     let mut by_code = fx_market(CHF);
     by_code.order_type = OrderType::Limit as i32;
     by_code.limit_price = usd("0.93");
-    assert_eq!(propose(&w, &by_code).await.unwrap().quote_currency, CHF);
+    assert_eq!(
+        propose(&w, &by_code)
+            .await
+            .unwrap()
+            .quote_currency_instrument_id,
+        CHF
+    );
     limit.limit_price = priced_in(other);
-    assert_eq!(propose(&w, &limit).await.unwrap().quote_currency, other);
+    assert_eq!(
+        propose(&w, &limit)
+            .await
+            .unwrap()
+            .quote_currency_instrument_id,
+        other
+    );
     // No quote currency: checked as before.
     assert!(propose(&w, &buy("10")).await.is_ok());
 }
@@ -3136,7 +3179,7 @@ fn roll(from: &str, to: &str, key: &str) -> ReportValueDateRollRequest {
     ReportValueDateRollRequest {
         account_id: ACC.into(),
         venue_account_code: "SNAP-ACCT-9F2".into(),
-        pair: vec![EUR.into(), CHF.into()],
+        pair_instrument_ids: vec![EUR.into(), CHF.into()],
         from_value_date: from.into(),
         to_value_date: to.into(),
         value_date_basis: Some(meridian_pb::v1::DateBasis {
@@ -3239,8 +3282,8 @@ async fn a_roll_moves_the_pending_lines_in_the_pair_to_the_next_value_date_and_n
             Box::new(|r: &mut ReportValueDateRollRequest| r.to_value_date = "2026-10-15".into()),
         ),
         (
-            "pair",
-            Box::new(|r: &mut ReportValueDateRollRequest| r.pair.truncate(1)),
+            "pair_instrument_ids",
+            Box::new(|r: &mut ReportValueDateRollRequest| r.pair_instrument_ids.truncate(1)),
         ),
         (
             "value_date_basis",
@@ -3394,13 +3437,13 @@ async fn a_roll_moves_the_pending_lines_in_the_pair_to_the_next_value_date_and_n
     for account in [ACC, ""] {
         let mut equity = roll("2026-10-19", "2026-10-20", "6402");
         equity.account_id = account.into();
-        equity.pair = vec![EUR.into(), AAPL.into()];
+        equity.pair_instrument_ids = vec![EUR.into(), AAPL.into()];
         let refused = report_roll(&w, &equity).await.unwrap_err();
         assert_eq!(
             status_of(&refused),
             Some((
                 meridian_bus::RefusalStatus::InvalidArgument,
-                vec!["pair".to_string()]
+                vec!["pair_instrument_ids".to_string()]
             )),
             "{account:?}"
         );
@@ -3779,7 +3822,8 @@ async fn a_package_is_two_to_sixteen_legs_in_lowest_terms_each_opening_or_closin
 #[tokio::test(flavor = "multi_thread")]
 async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package() {
     // Contract v28 (559; FIX 231): one option bought at 2.50 is 250.00 of
-    // cost and cash; a leg's fill names its package execution.
+    // cost and cash; a leg's fill names its package's fill (contract 31:
+    // by package_venue_execution_id, row 43).
     let w = wired();
     let order = propose(
         &w,
@@ -3806,7 +3850,7 @@ async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package(
     let refused = execute(&w, &leg).await.unwrap_err();
     assert_eq!(
         status_of(&refused).map(|(_, f)| f).unwrap_or_default(),
-        vec!["package_execution_id"]
+        vec!["package_venue_execution_id"]
     );
     execute(&w, &filled).await.unwrap();
     let positions = w
@@ -3833,4 +3877,342 @@ async fn an_option_fill_is_priced_by_its_multiplier_and_a_leg_names_its_package(
     let terms = option.lots[0].terms.clone().unwrap();
     assert_eq!(read(&terms.cost.unwrap().amount), "250.00");
     assert_eq!(read(&terms.unit_cost.unwrap().amount), "2.50");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fills_execution_id_source_and_its_packages_venue_execution_id_are_recorded_with_it() {
+    // Contract 31 (rows 42 and 43; M8 §9 items 4 and 8): the source of the
+    // execution ID and the venue's ID for the package's fill are kept on the
+    // execution recorded, as reported; the package execution is the book's
+    // to set, and the book holds none here.
+    let w = wired();
+    let order = propose(
+        &w,
+        &ProposeOrderRequest {
+            instrument_id: CALL_230.into(),
+            position_effect: PositionEffect::Open as i32,
+            limit_price: usd("2.50"),
+            ..buy("1")
+        },
+    )
+    .await
+    .unwrap();
+    waits(&w, ACC, false).await;
+    release(&w, &order.order_id).await.unwrap();
+    let placement = place(&w, &order.order_id, "1", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap();
+    let mut leg = fill(
+        &placement.placement_id,
+        "1",
+        "d1:8ee49334769b4545abed42f9a9f4347551d51f9f6fd84ed378c75210d961c4a3",
+    );
+    leg.price = usd("2.50");
+    leg.multi_leg_reporting_type = MultiLegReportingType::Leg as i32;
+    leg.package_venue_execution_id = "VENUE-PACKAGE-1".into();
+    leg.execution_id_source = ExecutionIdSource::Derived as i32;
+    let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
+    let book = w.store.book(ACC).unwrap();
+    let recorded = &book
+        .ledger
+        .executions
+        .get(&reported.execution_id)
+        .expect("recorded")
+        .execution;
+    assert_eq!(
+        recorded.execution_id_source,
+        ExecutionIdSource::Derived as i32
+    );
+    assert_eq!(recorded.package_venue_execution_id, "VENUE-PACKAGE-1");
+    assert_eq!(recorded.package_execution_id, "");
+}
+
+/// A released order for ten calls, placed at this connectivity instance.
+async fn option_placement(w: &Wired) -> Placement {
+    let order = propose(
+        w,
+        &ProposeOrderRequest {
+            instrument_id: CALL_230.into(),
+            position_effect: PositionEffect::Open as i32,
+            limit_price: usd("2.50"),
+            ..buy("10")
+        },
+    )
+    .await
+    .unwrap();
+    waits(w, ACC, false).await;
+    release(w, &order.order_id).await.unwrap();
+    place(w, &order.order_id, "10", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap()
+}
+
+/// A fill of one call on `placement`: a package's, a leg's or a single's.
+fn one_call(
+    placement: &Placement,
+    venue_id: &str,
+    kind: MultiLegReportingType,
+) -> ReportExecutionRequest {
+    let mut filled = fill(&placement.placement_id, "1", venue_id);
+    filled.price = usd("2.50");
+    filled.multi_leg_reporting_type = kind as i32;
+    filled
+}
+
+/// The execution as the book recorded it in `ACC`.
+fn recorded_in_acc(w: &Wired, execution_id: &str) -> Execution {
+    w.store
+        .book(ACC)
+        .unwrap()
+        .ledger
+        .executions
+        .get(execution_id)
+        .expect("recorded")
+        .execution
+        .clone()
+}
+
+/// T26 (M8 §9 item 8; DL 2026-12-05, G7d(2) part A item 8, option (a)): a
+/// leg's `package_venue_execution_id` is the venue's, as reported; its
+/// `package_execution_id` is the book's own, the package's execution first
+/// recorded in the leg's account under (sender, that venue ID), so a later
+/// finality move of the package's fill does not move it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legs_package_execution_is_the_books_first_recorded_under_the_package_fills_venue_id() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut package = one_call(&placement, "PKG-V-1", MultiLegReportingType::Package);
+    package.finality = Some(Finality {
+        level: FinalityLevel::Matched as i32,
+        at_ns: NOW,
+    });
+    let first = execute(&w, &package).await.unwrap().execution.unwrap();
+    // The package fill's finality moves: a fact of its own under the same
+    // venue execution ID.
+    package.finality = Some(Finality {
+        level: FinalityLevel::Final as i32,
+        at_ns: NOW,
+    });
+    let moved = execute(&w, &package).await.unwrap().execution.unwrap();
+    assert_ne!(moved.execution_id, first.execution_id);
+    let mut leg = one_call(&placement, "LEG-V-1", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-1".into();
+    let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
+    let recorded = recorded_in_acc(&w, &reported.execution_id);
+    assert_eq!(recorded.package_venue_execution_id, "PKG-V-1");
+    assert_eq!(recorded.package_execution_id, first.execution_id);
+}
+
+/// The stated limit (M8 §9 item 8): where the book held no package
+/// execution in the leg's account when the leg was recorded, the leg's
+/// `package_execution_id` is empty -- a package fill in another account is
+/// never read, and one recorded after the leg is never filled in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legs_package_execution_is_empty_where_its_account_held_none_and_never_filled_in_later() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut elsewhere = unmatched("1", "PKG-V-2", Side::Buy);
+    elsewhere.account_id = OTHER.into();
+    elsewhere.multi_leg_reporting_type = MultiLegReportingType::Package as i32;
+    execute(&w, &elsewhere).await.unwrap();
+    let mut leg = one_call(&placement, "LEG-V-2", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-2".into();
+    let reported = execute(&w, &leg).await.unwrap().execution.unwrap();
+    execute(
+        &w,
+        &one_call(&placement, "PKG-V-2", MultiLegReportingType::Package),
+    )
+    .await
+    .unwrap();
+    let recorded = recorded_in_acc(&w, &reported.execution_id);
+    assert_eq!(recorded.package_venue_execution_id, "PKG-V-2");
+    assert_eq!(recorded.package_execution_id, "");
+}
+
+/// Row 43 (DL 2026-12-05, G7d(2) part A items 8 and 12): a plugin's
+/// `package_execution_id` is not accepted; a leg names its package's fill
+/// by `package_venue_execution_id`, and a fill that is not a leg naming one
+/// is refused, as contract v28 refused it on the field before the rename.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_package_execution_id_is_not_accepted_and_only_a_leg_names_a_package_fill() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let refused_naming = |field: &str, request: ReportExecutionRequest| {
+        let field = field.to_string();
+        let w = &w;
+        async move {
+            let refused = execute(w, &request).await.unwrap_err();
+            assert_eq!(
+                status_of(&refused).map(|(_, f)| f).unwrap_or_default(),
+                vec![field],
+                "{refused}"
+            );
+        }
+    };
+    let mut leg = one_call(&placement, "LEG-V-3", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-3".into();
+    leg.package_execution_id = "EXE-PACKAGE-1".into();
+    refused_naming("package_execution_id", leg.clone()).await;
+    leg.package_execution_id.clear();
+    leg.package_venue_execution_id.clear();
+    refused_naming("package_venue_execution_id", leg).await;
+    let mut single = one_call(&placement, "ONE-V-3", MultiLegReportingType::Single);
+    single.package_venue_execution_id = "PKG-V-3".into();
+    refused_naming("package_venue_execution_id", single).await;
+    assert!(w.store.book(ACC).unwrap().ledger.executions.is_empty());
+}
+
+/// review-p31b-5a's finding 3 (DL 2026-12-06): a fill naming no account,
+/// which the book would keep as an unplaced fact, is held to the same
+/// three package checks first: none is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_naming_no_account_is_held_to_the_package_checks_before_it_is_kept() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let refused_naming = |field: &str, mut request: ReportExecutionRequest| {
+        let field = field.to_string();
+        let w = &w;
+        async move {
+            request.account_id = String::new();
+            let refused = execute(w, &request).await.unwrap_err();
+            assert_eq!(
+                status_of(&refused).map(|(_, f)| f).unwrap_or_default(),
+                vec![field],
+                "{refused}"
+            );
+        }
+    };
+    let mut leg = one_call(&placement, "LEG-V-5", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-5".into();
+    leg.package_execution_id = "X".into();
+    refused_naming("package_execution_id", leg.clone()).await;
+    leg.package_execution_id.clear();
+    leg.package_venue_execution_id.clear();
+    refused_naming("package_venue_execution_id", leg).await;
+    let mut single = one_call(&placement, "ONE-V-5", MultiLegReportingType::Single);
+    single.package_venue_execution_id = "PKG-V-5".into();
+    refused_naming("package_venue_execution_id", single).await;
+    let kept = w
+        .store
+        .orders(&OrdersRead {
+            scope: Scope::Everything,
+            account_id: crate::store::NO_ACCOUNT.into(),
+            since: None,
+            limit: 100,
+            cursor: String::new(),
+            execution_state: 0,
+        })
+        .unwrap();
+    assert!(kept.unplaced.is_empty(), "{:?}", kept.unplaced);
+}
+
+/// review-p31b-5a-2's finding 1: a leg an earlier core recorded while it
+/// carried `package_execution_id`, sent again under the same idempotency
+/// key, is the same command again and answered with the first's reply,
+/// not refused for the field: the package checks run on a fill naming its
+/// account after the dedup, and before it only where no account is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leg_recorded_before_contract_31_sent_again_is_answered_with_its_first_reply() {
+    use crate::store::Acted;
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut leg = one_call(&placement, "LEG-V-7", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-7".into();
+    leg.package_execution_id = "X".into();
+    leg.idempotency_key = "K-LEG-V-7".into();
+    // The earlier core, which recorded the leg as sent: a decision of its
+    // own, kept under the key with the request's bytes and its reply.
+    let ctx = crate::decide::Context {
+        instance_id: ME.into(),
+        received_at_ns: NOW,
+        ..Default::default()
+    };
+    let mut recorded = leg.clone();
+    recorded.package_execution_id.clear();
+    let mut first = Vec::new();
+    let acted = w
+        .store
+        .act_stamped(
+            ACC,
+            "MSG-EARLIER-CORE",
+            &leg.idempotency_key,
+            &leg.encode_to_vec(),
+            None,
+            &mut |book, head| {
+                let made = crate::order_decide::report_execution(book, head, &ctx, &recorded)?;
+                let reply = FactReply {
+                    execution: made.changes.executions.first().cloned(),
+                    ..Default::default()
+                };
+                first = reply.encode_to_vec();
+                Ok(crate::service::decided(made, first.clone()))
+            },
+        )
+        .unwrap();
+    assert!(matches!(acted, Acted::Committed(_)));
+    let again = execute(&w, &leg).await;
+    assert_eq!(again, Ok(FactReply::decode(&first[..]).unwrap()));
+}
+
+/// review-p31b-5a's finding 6 (DL 2026-12-06): where several of the
+/// package fill's executions are held, the first recorded is the one whose
+/// entry the account's journal holds first. One whose entry it does not
+/// hold is a book that is not what it wrote: a fault, never a guess by key
+/// order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_package_execution_whose_entry_the_journal_lacks_is_a_fault_not_a_guess() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut package = one_call(&placement, "PKG-V-6", MultiLegReportingType::Package);
+    package.finality = Some(Finality {
+        level: FinalityLevel::Matched as i32,
+        at_ns: NOW,
+    });
+    let first = execute(&w, &package).await.unwrap().execution.unwrap();
+    package.finality = Some(Finality {
+        level: FinalityLevel::Final as i32,
+        at_ns: NOW,
+    });
+    execute(&w, &package).await.unwrap();
+    let mut book = w.store.book(ACC).unwrap();
+    let held = &book.ledger.executions[&first.execution_id];
+    let entry = held.entry_id.clone();
+    book.entries.retain(|held| held.entry_id != entry);
+    let head = w.store.heads().unwrap()[crate::store::FIRST_PARTITION];
+    let ctx = crate::decide::Context {
+        instance_id: ME.into(),
+        received_at_ns: NOW,
+        ..Default::default()
+    };
+    let mut leg = one_call(&placement, "LEG-V-6", MultiLegReportingType::Leg);
+    leg.package_venue_execution_id = "PKG-V-6".into();
+    let decided = crate::order_decide::report_execution(&book, head, &ctx, &leg);
+    assert!(
+        matches!(
+            &decided,
+            Err(crate::store::StoreError::Unavailable(words)) if words.contains(&entry)
+        ),
+        "{:?}",
+        decided.as_ref().err()
+    );
+}
+
+/// F6 (DL 2026-12-05, G7d(2) part A item 12): an execution ID source the
+/// contract does not define, from a component sender (the sidecar checks a
+/// plugin's), is recorded as reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_execution_id_source_is_recorded_as_reported() {
+    let w = wired();
+    let placement = option_placement(&w).await;
+    let mut single = one_call(&placement, "ONE-V-4", MultiLegReportingType::Single);
+    single.execution_id_source = 7;
+    let reported = execute(&w, &single).await.unwrap().execution.unwrap();
+    assert_eq!(
+        recorded_in_acc(&w, &reported.execution_id).execution_id_source,
+        7
+    );
 }

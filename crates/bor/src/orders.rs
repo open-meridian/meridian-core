@@ -1640,7 +1640,8 @@ impl Ledger {
                     held.conditions
                         .remove(&(PlacementCondition::OutcomeUnknown as i32));
                 }
-                PlacementEvent::Unspecified => {}
+                // Both are refused before a report is recorded.
+                PlacementEvent::Unspecified | PlacementEvent::SendIntended => {}
             }
         }
         for (id, outcome) in outcomes {
@@ -2261,7 +2262,7 @@ fn change_words(request: &ChangeRequest) -> String {
 }
 
 /// Each top-level field of an order that differs between `before` and
-/// `after`, by its name in the data dictionary: what OrderUpdated says
+/// `after`, by its name in the data dictionary: what OrderChanged says
 /// changed.
 pub fn order_changed(before: Option<&Order>, after: &Order) -> Vec<String> {
     let empty = Order::default();
@@ -2286,7 +2287,7 @@ pub fn order_changed(before: Option<&Order>, after: &Order) -> Vec<String> {
         order_type,
         limit_price,
         stop_price,
-        dealt_currency,
+        dealt_currency_instrument_id,
         legs,
         allocation_instruction,
         time_in_force,
@@ -2323,7 +2324,7 @@ pub fn order_changed(before: Option<&Order>, after: &Order) -> Vec<String> {
     changed
 }
 
-/// The same, for a placement (PlacementUpdated's `changed`).
+/// The same, for a placement (PlacementChanged's `changed`).
 pub fn placement_changed(before: Option<&Placement>, after: &Placement) -> Vec<String> {
     let empty = Placement::default();
     let before = before.unwrap_or(&empty);
@@ -2346,7 +2347,7 @@ pub fn placement_changed(before: Option<&Placement>, after: &Placement) -> Vec<S
         limit_price,
         time_in_force,
         strategy,
-        destination,
+        destination_venue_id,
         route_type,
         routed_at_ns,
         routed_precision,

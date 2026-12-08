@@ -701,7 +701,7 @@ fn master_values(master: &InstrumentRecord) -> Vec<(Field, String)> {
 }
 
 /// The platform's open identifiers on its record, each sourced to it.
-fn master_identifiers(master: &InstrumentRecord) -> Vec<Asked> {
+pub(crate) fn master_identifiers(master: &InstrumentRecord) -> Vec<Asked> {
     master
         .identifiers
         .iter()

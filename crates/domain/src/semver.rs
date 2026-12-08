@@ -51,3 +51,20 @@ pub fn semver_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
 pub fn is_prerelease(version: &str) -> bool {
     version.split('+').next().is_some_and(|v| v.contains('-'))
 }
+
+/// A listing's name, `organisation/plugin`, each a lower-case DNS label.
+pub fn is_listing(listing: &str) -> bool {
+    let label = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 39
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+    };
+    match listing.split_once('/') {
+        Some((organisation, plugin)) => label(organisation) && label(plugin),
+        None => false,
+    }
+}

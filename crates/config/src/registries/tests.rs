@@ -59,7 +59,7 @@ impl Platform {
             &image,
             json!({"listing": LISTING, "version": "1.4.0", "registry": "community",
                    "listed_at": "2026-10-16T12:00:00Z", "signer_key": FINGERPRINT,
-                   "roles": ["custody"], "floor": "v25"}),
+                   "roles": ["custody"], "floor": "v31"}),
         );
         let key_status = signer.sign_document(json!({
             "issued_at_ns": 1_792_000_000_000_000_000i64,
@@ -75,7 +75,7 @@ impl Platform {
                 "versions": [{
                     "listing": LISTING, "version": "1.4.0", "registry": "community",
                     "image_digest": image, "metadata": metadata(&["custody"]),
-                    "approved_roles": [], "schema_version": "v25",
+                    "approved_roles": [], "schema_version": "v31",
                     "build": {"signer_fingerprint": FINGERPRINT}, "listed_at_ns": 1,
                     "withdrawn_at_ns": 0, "sequence": 7, "listing_statement": statement,
                 }],
@@ -101,7 +101,7 @@ impl Platform {
             signer.statement(
                 METADATA_PREDICATE,
                 &image,
-                json!({"metadata": metadata(&["custody"]), "schema_version": "v25",
+                json!({"metadata": metadata(&["custody"]), "schema_version": "v31",
                        "documentation": [{"name": "overview", "text": "Reads accounts."}]}),
             ),
         ];

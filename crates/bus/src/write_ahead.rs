@@ -902,7 +902,7 @@ mod tests {
                     row_key: "r-1".into(),
                     source: Some(meridian_domain::v1::Source {
                         dataset: dataset.into(),
-                        instance: "truefx".into(),
+                        instance_id: "truefx".into(),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -942,7 +942,7 @@ mod tests {
                     row_key: format!("k{n}"),
                     source: Some(meridian_domain::v1::Source {
                         dataset: dataset.to_string(),
-                        instance: "truefx".into(),
+                        instance_id: "truefx".into(),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1050,6 +1050,8 @@ mod tests {
                         partitions: vec![PartitionSequence {
                             partition: partition.into(),
                             sequence: 7,
+                            epoch: 0,
+                            generation: 0,
                         }],
                     }),
                     ..Default::default()

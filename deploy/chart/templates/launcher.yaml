@@ -289,10 +289,8 @@ spec:
     spec:
       serviceAccountName: {{ $name }}
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "launcher" "values" $.Values.launcher "account" true) | nindent 6 }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: launcher
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -364,11 +362,16 @@ spec:
                   key: {{ .Values.launcher.instanceId }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
             # Its working memory (stage M; the resilience spec's section 10a),
             # and glibc's arenas and mmap threshold, as every component's.
             {{- include "meridian-runtime.memoryEnv" (dict "top" $ "container" "launcher" "values" .Values.launcher "resources" .Values.resources "heldMiB" 0 "name" "launcher") | nindent 12 }}
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 12 }}{{- end }}
+          {{- with (include "meridian-runtime.metricsPort" .) }}
+          ports:
+            {{- . | nindent 12 }}
+          {{- end }}
           {{- include "meridian-runtime.readyProbe" . | nindent 10 }}
           volumeMounts:
             - name: template

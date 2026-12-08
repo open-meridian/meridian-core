@@ -126,7 +126,7 @@ pub fn datasets(snapshot: &Snapshot) -> Vec<DatasetRef> {
             let stale_after_ns = ceilings.get(&declared.key).copied().unwrap_or(0);
             out.push(DatasetRef {
                 dataset: lake::dataset_id(&instance, &declared.key),
-                instance: instance.clone(),
+                instance_id: instance.clone(),
                 vendor: declared.vendor.clone(),
                 aggregator: declared.aggregator.clone(),
                 declared_delay_ns: declared.declared_delay_ns,
@@ -323,14 +323,14 @@ pub fn set_entitlement(
     let running = snapshot
         .plugins
         .iter()
-        .any(|p| p.plugin_instance_id == request.instance)
+        .any(|p| p.plugin_instance_id == request.instance_id)
         || snapshot.catalogue.launches.iter().any(|l| {
-            l.instance_id == request.instance && l.state == PluginLaunchState::Launched as i32
+            l.instance_id == request.instance_id && l.state == PluginLaunchState::Launched as i32
         });
     if !running {
         return Err(format!(
             "instance: {:?} is no instance launched in this deployment, and nothing was changed",
-            request.instance
+            request.instance_id
         ));
     }
     if !SET_DATASET_ENTITLEMENT_REQUEST_FIELDS_COUNT.admits(request.fields.len()) {
@@ -353,7 +353,7 @@ pub fn set_entitlement(
     }
     let entitlement = DatasetEntitlement {
         dataset: request.dataset.clone(),
-        instance: request.instance.clone(),
+        instance_id: request.instance_id.clone(),
         allowed: request.allowed,
         fields: if request.allowed {
             request.fields.clone()
@@ -372,7 +372,7 @@ pub fn set_entitlement(
         .map_err(|failed| failed.to_string())?;
     tracing::info!(
         dataset = entitlement.dataset,
-        instance = entitlement.instance,
+        instance = entitlement.instance_id,
         allowed = entitlement.allowed,
         by = entitlement.updated_by,
         "an entitlement set"

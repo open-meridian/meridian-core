@@ -12,8 +12,9 @@ pub struct Request {
     pub topic: &'static str,
     /// The queue group its topic is served by, if any.
     pub queue_group: Option<&'static str>,
-    /// What its owner is found by: `one-item:<field>`, `several-items`,
-    /// `every-owner`, `none`, `partition:control` or `account:~control`.
+    /// What its owner is found by: `one-item:<field>`,
+    /// `one-item:sender-instance`, `several-items`, `every-owner`, `none`,
+    /// `partition:control` or `account:~control`.
     pub routing_key: &'static str,
     /// Who answers it: `g<n>`, group n's writer; `r<n>`, any member serving
     /// reads from group n's database; `any`, any member.
@@ -24,7 +25,7 @@ pub struct Request {
 }
 
 /// Every request, by name.
-pub static REQUESTS: [Request; 219] = [
+pub static REQUESTS: [Request; 236] = [
     Request {
         name: "AcceptExecution",
         topic: "platform.book.command.accept-execution",
@@ -72,6 +73,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "none",
         owner_form: "any",
         sender: &["instance"],
+    },
+    Request {
+        name: "AnswerWant",
+        topic: "platform.lake.command.answer-want",
+        queue_group: Some("lake"),
+        routing_key: "partition:control",
+        owner_form: "g<n>",
+        sender: &["sidecar"],
     },
     Request {
         name: "ApplyFirstRunConfiguration",
@@ -128,6 +137,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "none",
         owner_form: "any",
         sender: &["instance"],
+    },
+    Request {
+        name: "CancelWants",
+        topic: "platform.lake.command.cancel-wants",
+        queue_group: Some("lake"),
+        routing_key: "partition:control",
+        owner_form: "g<n>",
+        sender: &["sidecar"],
     },
     Request {
         name: "CheckFirstRunAnswer",
@@ -242,6 +259,14 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard"],
     },
     Request {
+        name: "DeleteKeptState",
+        topic: "platform.lake.command.delete-kept-state",
+        queue_group: Some("lake"),
+        routing_key: "one-item:sender-instance",
+        owner_form: "g<n>",
+        sender: &["sidecar"],
+    },
+    Request {
         name: "DontKnowExecution",
         topic: "platform.book.command.dont-know-execution",
         queue_group: Some("bor"),
@@ -322,6 +347,14 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["instance"],
     },
     Request {
+        name: "ListAccessChanges",
+        topic: "platform.config.query.list-access-changes",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
         name: "ListAccountAttributes",
         topic: "platform.book.query.list-account-attributes",
         queue_group: Some("bor"),
@@ -336,6 +369,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "none",
         owner_form: "any",
         sender: &["instance"],
+    },
+    Request {
+        name: "ListAccounts",
+        topic: "platform.config.query.list-accounts",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["bor", "instance"],
     },
     Request {
         name: "ListActivities",
@@ -426,6 +467,14 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard", "instance"],
     },
     Request {
+        name: "ListEgressApprovals",
+        topic: "platform.config.query.list-egress-approvals",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
         name: "ListEventGroups",
         topic: "platform.reference.query.list-event-groups",
         queue_group: Some("instrument"),
@@ -456,6 +505,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "partition:control",
         owner_form: "r<n>",
         sender: &["analytics", "bor", "dashboard", "instance"],
+    },
+    Request {
+        name: "ListFiledTickets",
+        topic: "platform.config.query.list-filed-tickets",
+        queue_group: Some("dashboard"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["sidecar"],
     },
     Request {
         name: "ListFilings",
@@ -490,12 +547,28 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["conductor"],
     },
     Request {
+        name: "ListInstrumentUsageReports",
+        topic: "platform.config.query.list-instrument-usage-reports",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
         name: "ListInstrumentsToComplete",
         topic: "platform.reference.query.list-instruments-to-complete",
         queue_group: Some("instrument"),
         routing_key: "none",
         owner_form: "any",
         sender: &["dashboard"],
+    },
+    Request {
+        name: "ListKeptState",
+        topic: "platform.lake.query.list-kept-state",
+        queue_group: Some("lake"),
+        routing_key: "one-item:sender-instance",
+        owner_form: "g<n>",
+        sender: &["sidecar"],
     },
     Request {
         name: "ListLifecycleEvents",
@@ -528,6 +601,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "none",
         owner_form: "any",
         sender: &["analytics", "dashboard"],
+    },
+    Request {
+        name: "ListMoves",
+        topic: "platform.config.query.list-moves",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
     },
     Request {
         name: "ListOrders",
@@ -603,7 +684,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ListRegistryPacks",
-        topic: "platform.config.query.registry-packs",
+        topic: "platform.config.query.list-registry-packs",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -611,7 +692,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ListRegistryPlugins",
-        topic: "platform.config.query.registry-plugins",
+        topic: "platform.config.query.list-registry-plugins",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -632,6 +713,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "partition:control",
         owner_form: "r<n>",
         sender: &["dashboard", "instance"],
+    },
+    Request {
+        name: "ListRestores",
+        topic: "platform.config.query.list-restores",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
     },
     Request {
         name: "ListScenarios",
@@ -714,12 +803,12 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard", "instance"],
     },
     Request {
-        name: "ListUsageReports",
-        topic: "platform.config.query.list-usage-reports",
-        queue_group: Some("conductor"),
-        routing_key: "none",
-        owner_form: "any",
-        sender: &["dashboard"],
+        name: "ListWants",
+        topic: "platform.lake.query.list-wants",
+        queue_group: Some("lake"),
+        routing_key: "partition:control",
+        owner_form: "r<n>",
+        sender: &["sidecar"],
     },
     Request {
         name: "MapVenueAccount",
@@ -747,7 +836,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "MoveBookPartition",
-        topic: "platform.book.command.move-partition",
+        topic: "platform.book.command.move-book-partition",
         queue_group: Some("bor"),
         routing_key: "account:~control",
         owner_form: "g<n>",
@@ -755,7 +844,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "MoveLakePartition",
-        topic: "platform.lake.command.move-partition",
+        topic: "platform.lake.command.move-lake-partition",
         queue_group: Some("lake"),
         routing_key: "partition:control",
         owner_form: "g<n>",
@@ -797,6 +886,14 @@ pub static REQUESTS: [Request; 219] = [
         name: "PluginRecordsMove",
         topic: "platform.config.command.record-move",
         queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["sidecar"],
+    },
+    Request {
+        name: "PluginRequestsAgentToken",
+        topic: "platform.config.command.issue-agent-token",
+        queue_group: Some("dashboard"),
         routing_key: "none",
         owner_form: "any",
         sender: &["sidecar"],
@@ -851,19 +948,11 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadAccessRecords",
-        topic: "platform.config.query.access-records",
+        topic: "platform.config.query.read-access-records",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
         sender: &["dashboard"],
-    },
-    Request {
-        name: "ReadAccountsForLinking",
-        topic: "platform.config.query.accounts",
-        queue_group: Some("conductor"),
-        routing_key: "none",
-        owner_form: "any",
-        sender: &["bor", "instance"],
     },
     Request {
         name: "ReadAgentOrdersDemoOnly",
@@ -907,23 +996,15 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadEnrolmentState",
-        topic: "platform.config.query.enrolment",
+        topic: "platform.config.query.read-enrolment-state",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
         sender: &["dashboard"],
     },
     Request {
-        name: "ReadFiledTickets",
-        topic: "platform.config.query.filed-tickets",
-        queue_group: Some("dashboard"),
-        routing_key: "none",
-        owner_form: "any",
-        sender: &["sidecar"],
-    },
-    Request {
         name: "ReadFirstRunSealingKey",
-        topic: "platform.config.query.first-run-sealing-key",
+        topic: "platform.config.query.read-first-run-sealing-key",
         queue_group: Some("first-run"),
         routing_key: "none",
         owner_form: "any",
@@ -954,6 +1035,14 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["instance"],
     },
     Request {
+        name: "ReadKeptState",
+        topic: "platform.lake.query.read-kept-state",
+        queue_group: Some("lake"),
+        routing_key: "one-item:sender-instance",
+        owner_form: "g<n>",
+        sender: &["sidecar"],
+    },
+    Request {
         name: "ReadLocalRecordOrders",
         topic: "platform.book.query.read-local-record-orders",
         queue_group: Some("bor"),
@@ -962,20 +1051,20 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard", "instance"],
     },
     Request {
-        name: "ReadMoves",
-        topic: "platform.config.query.moves",
-        queue_group: Some("conductor"),
-        routing_key: "none",
-        owner_form: "any",
-        sender: &["dashboard"],
-    },
-    Request {
         name: "ReadOrderHistory",
-        topic: "platform.book.query.order-history",
+        topic: "platform.book.query.read-order-history",
         queue_group: Some("bor"),
         routing_key: "none",
         owner_form: "any",
         sender: &["analytics", "instance"],
+    },
+    Request {
+        name: "ReadOwnerMap",
+        topic: "platform.config.query.read-owner-map",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["sidecar"],
     },
     Request {
         name: "ReadPack",
@@ -987,7 +1076,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadPluginAccess",
-        topic: "platform.config.query.plugin-access",
+        topic: "platform.config.query.read-plugin-access",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -995,7 +1084,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadPluginCatalogue",
-        topic: "platform.config.query.plugin-catalogue",
+        topic: "platform.config.query.read-plugin-catalogue",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1003,7 +1092,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadPluginConfiguration",
-        topic: "platform.config.query.plugin-configuration",
+        topic: "platform.config.query.read-plugin-configuration",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1011,7 +1100,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadPluginDocumentation",
-        topic: "platform.config.query.plugin-documentation",
+        topic: "platform.config.query.read-plugin-documentation",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1019,7 +1108,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadPreparedCall",
-        topic: "platform.config.query.prepared-call",
+        topic: "platform.config.query.read-prepared-call",
         queue_group: Some("dashboard"),
         routing_key: "none",
         owner_form: "any",
@@ -1036,6 +1125,14 @@ pub static REQUESTS: [Request; 219] = [
     Request {
         name: "ReadResilienceProfile",
         topic: "platform.deployment.query.read-resilience-profile",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
+        name: "ReadRestore",
+        topic: "platform.config.query.read-restore",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1067,7 +1164,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "ReadVenueCatalogue",
-        topic: "platform.config.query.venue-catalogue",
+        topic: "platform.config.query.read-venue-catalogue",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1187,7 +1284,7 @@ pub static REQUESTS: [Request; 219] = [
     },
     Request {
         name: "RecordHoldingsStatement",
-        topic: "platform.street.command.record-statement",
+        topic: "platform.street.command.record-holdings-statement",
         queue_group: Some("street"),
         routing_key: "none",
         owner_form: "any",
@@ -1306,6 +1403,14 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["instance"],
     },
     Request {
+        name: "RecordRestoreResumed",
+        topic: "platform.book.command.record-restore-resumed",
+        queue_group: Some("bor"),
+        routing_key: "account:~control",
+        owner_form: "g<n>",
+        sender: &["conductor"],
+    },
+    Request {
         name: "RecordScenarios",
         topic: "platform.lake.command.record-scenarios",
         queue_group: Some("lake"),
@@ -1352,6 +1457,14 @@ pub static REQUESTS: [Request; 219] = [
         routing_key: "none",
         owner_form: "any",
         sender: &["dashboard"],
+    },
+    Request {
+        name: "RegisterWants",
+        topic: "platform.lake.command.register-wants",
+        queue_group: Some("lake"),
+        routing_key: "partition:control",
+        owner_form: "g<n>",
+        sender: &["analytics", "bor", "dashboard", "instrument", "sidecar"],
     },
     Request {
         name: "ReleaseLifecycleEvent",
@@ -1493,8 +1606,8 @@ pub static REQUESTS: [Request; 219] = [
         name: "ResolveBreak",
         topic: "platform.book.command.resolve-break",
         queue_group: Some("bor"),
-        routing_key: "none",
-        owner_form: "any",
+        routing_key: "one-item:account_id",
+        owner_form: "g<n>",
         sender: &["instance"],
     },
     Request {
@@ -1530,8 +1643,24 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard", "instance"],
     },
     Request {
+        name: "ResumeAfterRestore",
+        topic: "platform.config.command.resume-after-restore",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
         name: "RetirePluginVersion",
         topic: "platform.config.command.retire-plugin-version",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
+        name: "RevokePermission",
+        topic: "platform.config.command.revoke-permission",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1610,6 +1739,14 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard"],
     },
     Request {
+        name: "SetEgressApproval",
+        topic: "platform.config.command.set-egress-approval",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
         name: "SetFxPivotCurrencies",
         topic: "platform.config.command.set-fx-pivot-currencies",
         queue_group: Some("conductor"),
@@ -1666,16 +1803,16 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard"],
     },
     Request {
-        name: "SetReportsPluginUsage",
-        topic: "platform.config.command.set-reports-plugin-usage",
+        name: "SetReportsInstrumentUsage",
+        topic: "platform.config.command.set-reports-instrument-usage",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
         sender: &["dashboard"],
     },
     Request {
-        name: "SetReportsUsage",
-        topic: "platform.config.command.set-reports-usage",
+        name: "SetReportsPluginUsage",
+        topic: "platform.config.command.set-reports-plugin-usage",
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
@@ -1770,12 +1907,12 @@ pub static REQUESTS: [Request; 219] = [
         sender: &["dashboard"],
     },
     Request {
-        name: "WithdrawPermission",
-        topic: "platform.config.command.withdraw-permission",
-        queue_group: Some("conductor"),
-        routing_key: "none",
-        owner_form: "any",
-        sender: &["dashboard"],
+        name: "WriteKeptState",
+        topic: "platform.lake.command.write-kept-state",
+        queue_group: Some("lake"),
+        routing_key: "one-item:sender-instance",
+        owner_form: "g<n>",
+        sender: &["sidecar"],
     },
 ];
 
@@ -1788,7 +1925,12 @@ pub struct Stamped {
 }
 
 /// Every stamped field, by message and field.
-pub static STAMPED: [Stamped; 25] = [
+pub static STAMPED: [Stamped; 26] = [
+    Stamped {
+        message: "meridian.v1.AnswerPriceBatchRequest",
+        field: "pricing_instance_id",
+        from: "instance",
+    },
     Stamped {
         message: "meridian.v1.CreatePlacementRequest",
         field: "ems_instance_id",
@@ -1796,7 +1938,7 @@ pub static STAMPED: [Stamped; 25] = [
     },
     Stamped {
         message: "meridian.v1.DatasetLiveness",
-        field: "instance",
+        field: "instance_id",
         from: "instance",
     },
     Stamped {
@@ -1808,6 +1950,11 @@ pub static STAMPED: [Stamped; 25] = [
         message: "meridian.v1.Identifier",
         field: "valid_until_ns",
         from: "empty",
+    },
+    Stamped {
+        message: "meridian.v1.IssueAgentTokenRequest",
+        field: "page_assertion",
+        from: "meridian-caller",
     },
     Stamped {
         message: "meridian.v1.LatencySnapshot",
@@ -1840,13 +1987,8 @@ pub static STAMPED: [Stamped; 25] = [
         from: "empty",
     },
     Stamped {
-        message: "meridian.v1.PriceBatchReply",
-        field: "pricing_instance_id",
-        from: "instance",
-    },
-    Stamped {
         message: "meridian.v1.QualityAssessment",
-        field: "assessed_by_instance",
+        field: "assessed_by_instance_id",
         from: "instance",
     },
     Stamped {
@@ -1896,7 +2038,7 @@ pub static STAMPED: [Stamped; 25] = [
     },
     Stamped {
         message: "meridian.v1.Source",
-        field: "instance",
+        field: "instance_id",
         from: "instance",
     },
     Stamped {
@@ -1925,24 +2067,24 @@ pub struct Directed {
 }
 
 /// Every directed event, by message and role.
-pub static DIRECTED: [Directed; 11] = [
+pub static DIRECTED: [Directed; 12] = [
     Directed {
-        message: "meridian.v1.DerivedSeriesUpdatedEvent",
+        message: "meridian.v1.DerivedSeriesChangedEvent",
         role: "compliance",
         instance_field: "client_instance_id",
     },
     Directed {
-        message: "meridian.v1.DerivedSeriesUpdatedEvent",
+        message: "meridian.v1.DerivedSeriesChangedEvent",
         role: "portfolio",
         instance_field: "client_instance_id",
     },
     Directed {
-        message: "meridian.v1.DerivedSeriesUpdatedEvent",
+        message: "meridian.v1.DerivedSeriesChangedEvent",
         role: "reporting",
         instance_field: "client_instance_id",
     },
     Directed {
-        message: "meridian.v1.DerivedSeriesUpdatedEvent",
+        message: "meridian.v1.DerivedSeriesChangedEvent",
         role: "signal",
         instance_field: "client_instance_id",
     },
@@ -1972,7 +2114,7 @@ pub static DIRECTED: [Directed; 11] = [
         instance_field: "client_instance_id",
     },
     Directed {
-        message: "meridian.v1.PlacementUpdatedEvent",
+        message: "meridian.v1.PlacementChangedEvent",
         role: "connectivity",
         instance_field: "placement.connectivity_instance_id",
     },
@@ -1980,5 +2122,10 @@ pub static DIRECTED: [Directed; 11] = [
         message: "meridian.v1.PriceBatchRequest",
         role: "pricing",
         instance_field: "pricing_instance_id",
+    },
+    Directed {
+        message: "meridian.v1.WantsChangedEvent",
+        role: "data",
+        instance_field: "instance_id",
     },
 ];

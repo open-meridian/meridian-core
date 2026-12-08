@@ -929,6 +929,18 @@ def git(root: Path, *args: str) -> str:
     return out.stdout if out.returncode == 0 else ""
 
 
+# INTERIM(v31b): the crate split's map (tools/crate_split.py), read so a file it moves keeps its size row's figure at its new path; deleted with the map.
+SPLIT_MAP = "tools/crate-split.toml"
+
+
+def split_moves(root: Path) -> dict[str, str]:
+    """Each path the crate split's map moves a whole file to, and where from."""
+    text = text_of(root, SPLIT_MAP)
+    if not text:
+        return {}
+    return {entry["to"]: entry["from"] for entry in tomllib.loads(text).get("move", [])}
+
+
 def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     files = [cfg["size_baseline"], cfg["interims_register"]]
     for key in ("pins_allowlist",):
@@ -967,8 +979,9 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     if cfg["size_baseline"] in watched and was:
         old = {l.split("\t")[0]: int(l.split("\t")[1]) for l in was.splitlines()
                if l.strip() and not l.startswith("#")}
+        moved = split_moves(root)
         for path, lines in read_size_baseline(root, cfg).items():
-            if lines > old.get(path, 0):
+            if lines > old.get(path, old.get(moved.get(path, ""), 0)):
                 failures.append(f"S2: {cfg['size_baseline']} raises {path} to {lines}; it only goes down")
     # The output budget (src/budget.rs measures it): each figure only goes down.
     at = cfg.get("output_baseline")
@@ -1239,6 +1252,22 @@ def self_test() -> int:
                         "grow\n\nBaseline-Change: grew"], check=True)
         expect("S2: a baseline entry may not rise, trailer or not",
                any("raises src/big.py to 1800" in f for f in check_baselines(root, cfg_new, "HEAD~1")))
+        # A file the crate split's map moves keeps its figure at its new path.
+        write(SPLIT_MAP, '[[move]]\nfrom = "src/big.py"\nto = "lib/big.py"\n')
+        write("tools/new-size.tsv", "lib/big.py\t1700\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm",
+                        "moved\n\nBaseline-Change: the file moved"], check=True)
+        expect("S2: a moved file's row keeps the figure it had",
+               check_baselines(root, cfg_new, "HEAD~1") == [])
+        write("tools/new-size.tsv", "lib/big.py\t1700\nlib/other.py\t1600\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm",
+                        "another\n\nBaseline-Change: another"], check=True)
+        expect("S2: a new row for a file no move made is a rise",
+               any("raises lib/other.py to 1600" in f for f in check_baselines(root, cfg_new, "HEAD~1")))
+        (root / SPLIT_MAP).unlink()
+        write("tools/new-size.tsv", "src/big.py\t1700\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qam",
+                        "back\n\nBaseline-Change: back"], check=True)
         cfg_out = dict(cfg, output_baseline="tools/output.tsv")
         write("tools/output.tsv", "root_help_lines\t50\n")
         subprocess.run(["git", *env, "-C", str(root), "commit", "-qm",

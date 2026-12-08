@@ -52,6 +52,7 @@ pub mod control;
 pub mod dates;
 pub mod deadline;
 pub mod decide;
+pub mod execution_id;
 pub mod factors;
 pub mod fixed_income_backfill;
 pub mod group_commit;
@@ -83,6 +84,8 @@ mod memory;
 mod lifecycle_tests;
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod system_account_senders_tests;
 #[cfg(test)]
 mod tests;
 

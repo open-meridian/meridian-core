@@ -27,7 +27,10 @@
 -- replacement removed is kept by the store as a tombstone, and not printed.
 -- A statement's figures are those of its set with no segment, the account's
 -- as a whole (contract v7 keeps them per margin segment). An `assumed` line is a row
--- of a latest statement whose currency the connector assumed. A statement is
+-- of a latest statement whose currency the connector assumed. Contract 31
+-- removed the request flags behind `assumed`, <in-cash> and <currency assumed>:
+-- each comes only from a row stored before 31, and `in-cash` only until a
+-- later statement restates the position. A statement is
 -- the latest each source recorded for each account, by its rows' account: a
 -- statement none of whose rows was recorded -- every one refused, its account
 -- unlinked -- belongs to no account and is not printed.

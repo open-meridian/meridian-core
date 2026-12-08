@@ -1,0 +1,870 @@
+//! The dashboard's HTTP surface.
+//!
+//! Every page that shows anything about the deployment first asks
+//! [`RecordsCache::current`], and refuses with its sentence when the records
+//! are stale: a dashboard past the ceiling serves nothing but that refusal
+//! and its own health. That includes signing in.
+//!
+//! Cookies are HttpOnly and SameSite=Lax, and Secure whenever the dashboard's
+//! own address is HTTPS. Lax rather than Strict because the directory sends
+//! the person back with a top-level redirect, which Strict would strip the
+//! sign-in cookie from. Every form posts a token bound to its session, so Lax
+//! costs nothing a form could be tricked into.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Form, Query, State};
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use meridian_domain::v1::SignInRecord;
+use prost::Message;
+
+use crate::accounts;
+use crate::admin::App;
+use crate::html::{escape, page, page_with, Chrome, Viewer};
+use crate::records::refresh;
+use crate::session::ABSOLUTE_NS;
+
+pub mod delegations;
+pub mod oauth;
+pub mod reset;
+pub use crate::admin::terminal::{caller_of, Caller, Through};
+pub(crate) use crate::admin::{monogram, redirect};
+pub use crate::admin::{refused, session_of, SESSION_COOKIE};
+
+pub use crate::session::cookie_name;
+pub(crate) use crate::session::{cookie, set_cookie};
+
+pub const SIGN_IN_COOKIE: &str = "meridian_signin";
+pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
+
+/// The pages' routes, for the router to compose with the MCP surface's.
+pub fn routes(app: &App) -> Router<Arc<App>> {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/", get(home))
+        .route("/sign-in", get(sign_in).post(sign_in_with_password))
+        .route("/callback", get(callback))
+        .route("/sign-out", post(sign_out))
+        .route("/mode", get(mode))
+        .route("/.meridian/ui/{*file}", get(kit))
+        .route(crate::html::ACTS_PATH, get(acts))
+        .route("/favicon.ico", get(icon))
+        .route("/favicon.svg", get(icon))
+        .route("/favicon-32.png", get(icon))
+        .route("/apple-touch-icon.png", get(icon))
+        .merge(oauth::routes())
+        .merge(crate::tickets::pages::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::prepared::pages::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::service_accounts::pages::routes().with_state(Arc::clone(&app.admin)))
+        // Contract v28 (W10.1, W10.13): the professional test, a status
+        // changed, the counts exported.
+        .merge(crate::data_use::pages::routes().with_state(Arc::clone(&app.admin)))
+        .merge(delegations::routes())
+        .merge(reset::routes())
+        .merge(crate::catalogue::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::admin::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::documentation::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::registry::routes().with_state(Arc::clone(&app.admin)))
+        .merge(crate::first_run::routes().with_state(Arc::clone(&app.sign_in)))
+        .route(
+            "/plugins/{instance}",
+            get(crate::plugins::frame).with_state(Arc::clone(&app.admin)),
+        )
+        // Its archive, a deployment admin's to allow and withdraw from its
+        // Manage page (W8.7, contract v16).
+        .route(
+            "/plugins/{instance}/archive",
+            axum::routing::post(crate::archive::allow).with_state(Arc::clone(&app.admin)),
+        )
+        .route(
+            "/plugins/{instance}/archive/withdraw",
+            axum::routing::post(crate::archive::withdraw).with_state(Arc::clone(&app.admin)),
+        )
+        .route(
+            "/plugins/{instance}/enter",
+            get(crate::plugins::open).with_state(Arc::clone(&app.admin)),
+        )
+}
+
+/// The Open Meridian icon, on the dashboard's own host ([`crate::brand`]).
+/// The chrome's popovers and destructive-act dialogs (351's audit), one
+/// script every page names, the same for everyone.
+async fn acts() -> Response {
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/javascript; charset=utf-8",
+            ),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        crate::html::ACTS_SCRIPT,
+    )
+        .into_response()
+}
+
+async fn icon(request: axum::extract::Request) -> Response {
+    crate::brand::serve(request.method(), request.uri().path())
+}
+
+/// The kit, on the dashboard's own host, for the dashboard's own pages.
+async fn kit(State(app): State<Arc<App>>, request: axum::extract::Request) -> Response {
+    match &app.kit {
+        Some(kit) => kit.serve(request.method(), request.uri().path()).await,
+        None => (StatusCode::NOT_FOUND, "this dashboard carries no kit\n").into_response(),
+    }
+}
+
+/// The person's mode, where no script set it: remembered for this browser
+/// and back to the page they chose it on. Every value but the three is
+/// ignored.
+async fn mode(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(asked): Query<HashMap<String, String>>,
+) -> Response {
+    let chosen = asked.get("set").map(String::as_str).unwrap_or_default();
+    let back = headers
+        .get(axum::http::header::REFERER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|referer| reqwest::Url::parse(referer).ok())
+        .map(|url| match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        })
+        .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+        .unwrap_or_else(|| "/".into());
+    let mut response = redirect(&back);
+    let (value, age) = match chosen {
+        "light" | "dark" => (chosen, 31_536_000),
+        "system" => ("", 0),
+        _ => return response,
+    };
+    let (name, secure) = (
+        cookie_name(app.secure_cookies, crate::html::MODE_COOKIE),
+        if app.secure_cookies { "; Secure" } else { "" },
+    );
+    if let Ok(cookie) = HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; Max-Age={age}; SameSite=Lax{secure}"
+    )) {
+        response.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    response
+}
+
+/// Alive, and whether the records are fresh enough to serve. A load balancer
+/// takes a stale dashboard out rather than sending people to a refusal.
+async fn healthz(State(app): State<Arc<App>>) -> Response {
+    match app.records.current(app.clock.now_ns()) {
+        // Said in health too, where whoever watches deployments looks.
+        Ok(_) if crate::html::is_development() => {
+            (StatusCode::OK, "serving, for development\n").into_response()
+        }
+        Ok(_) => (StatusCode::OK, "serving\n").into_response(),
+        Err(stale) => (StatusCode::SERVICE_UNAVAILABLE, format!("{stale}\n")).into_response(),
+    }
+}
+
+async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    // Before first run there is nobody to sign in and nothing to sign in
+    // with: what there is to do is the wizard.
+    if app.first_run {
+        return Html(page(
+            "Not set up yet",
+            "<h1>Open Meridian</h1><p>This deployment is not set up yet.</p>\
+             <p><a href=\"/first-run\">Set it up</a> with the first-run code from the \
+             platform.</p>",
+        ))
+        .into_response();
+    }
+    let records = match app.records.current(app.clock.now_ns()) {
+        Ok(records) => records,
+        Err(stale) => return refused(&stale.to_string()),
+    };
+    let Some(session) = session_of(&app, &headers) else {
+        return Html(page(
+            "Sign in",
+            "<h1>Open Meridian</h1><p><a href=\"/sign-in\">Sign in</a> to this deployment.</p>",
+        ))
+        .into_response();
+    };
+
+    let access =
+        meridian_access::person_access(&records, &session.subject, &session.directory_groups);
+    // W6.9: the instances the person holds any level on, `admin` included;
+    // through All plugins (admin), every one running -- launched from the
+    // catalogue, or reporting.
+    let every_launch = crate::catalogue::every_launch(&app).await;
+    let launches: Vec<&meridian_domain::v1::PluginLaunch> = every_launch
+        .iter()
+        .filter(|launch| launch.state == meridian_domain::v1::PluginLaunchState::Launched as i32)
+        .collect();
+    // An instance's latest launch, live or ended: for its name, and its
+    // status badge's Stopped.
+    let latest = |instance: &str| {
+        every_launch
+            .iter()
+            .filter(|launch| launch.instance_id == instance)
+            .max_by_key(|launch| launch.launched_at_ns)
+    };
+    let mut listed: std::collections::BTreeSet<String> = access
+        .plugins
+        .iter()
+        .filter(|(_, held)| held.holds_any())
+        .map(|(instance, _)| instance.clone())
+        .collect();
+    if access.all_plugins_admin {
+        listed.extend(launches.iter().map(|launch| launch.instance_id.clone()));
+        listed.extend(app.health.view().into_keys());
+    }
+    let name_of = |instance: &str| {
+        latest(instance)
+            .map(|launch| launch.name.clone())
+            .filter(|name| !name.is_empty())
+    };
+    // The page's head: the heading, Manage plugins for an admin on a wide
+    // screen (the header's gear does it on a phone), and the view switch.
+    let manage = if access.deployment_admin {
+        "<a class=\"muted wide-only\" href=\"/admin#plugins\">Manage plugins</a>"
+    } else {
+        ""
+    };
+    let mut body = format!(
+        "<div class=\"page-head\"><div><h1>Your plugins</h1></div><div class=\"actions\">{manage}\
+         <div class=\"segmented\" role=\"group\" aria-label=\"View\">\
+         <button type=\"button\" data-view=\"tiles\" aria-pressed=\"true\">{TILES_ICON}<span>Tiles</span></button>\
+         <button type=\"button\" data-view=\"list\" aria-pressed=\"false\">{LIST_ICON}<span>List</span></button>\
+         </div></div></div>",
+    );
+    if !access.deployment_admin
+        && !records
+            .permissions
+            .iter()
+            .any(|p| p.access_group_id == meridian_access::DEPLOYMENT_ADMIN)
+    {
+        body.push_str(
+            "<p class=\"notice warn\">Nobody administers this deployment yet. \
+             <a href=\"/claim\">Claim it</a> with a code from open-meridian.com.</p>",
+        );
+    }
+    body.push_str(&delegations::notices(&app, &session.subject).await);
+    // The service accounts the person answers for (W6.34, contract v21):
+    // the way to what each does, and to stopping one.
+    let owned = app
+        .service_accounts
+        .accounts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|account| {
+            account.owner_subject == session.subject
+                && account.state != crate::service_accounts::store::State::Removed
+        })
+        .count();
+    if owned > 0 {
+        body.push_str(&format!(
+            "<p class=\"notice\" data-owned-service-accounts=\"{owned}\">You answer for {owned} \
+             service account{s}. <a href=\"/service-accounts\">See what {they} did</a>, and stop \
+             one at once.</p>",
+            s = if owned == 1 { "" } else { "s" },
+            they = if owned == 1 { "it" } else { "they" },
+        ));
+    }
+    // W3.11 and contract v24 (W3.11, W11.37): the records the book cannot
+    // use yet and the provisional ones, for the deployment admin alone, said
+    // as where each stands; a person is asked only for what the platform
+    // cannot resolve (ruling 831). Then the live orders on local records --
+    // a count, naming no account.
+    if access.deployment_admin {
+        let waiting = crate::admin::instruments::waiting_for_home(&app.bus).await;
+        let provisional = crate::admin::instruments::provisional(&app.bus).await.ok();
+        body.push_str(&crate::admin::instruments::home_status(
+            waiting.as_ref(),
+            provisional.as_ref(),
+        ));
+        // Contract v26 (W11.38): the agents' guard, on, with no switch.
+        let guard = crate::admin::trading::read_agent_orders_demo_only(&app.bus)
+            .await
+            .ok();
+        body.push_str(&crate::admin::trading::agent_orders_demo_only_line(
+            guard.as_ref(),
+        ));
+        if let Ok(local) = crate::admin::trading::read_local_record_orders(&app.bus).await {
+            let n = local.open_order_count;
+            if n > 0 {
+                body.push_str(&format!(
+                    "<p class=\"notice\" id=\"local-record-orders\" data-open-order-count=\"{n}\">\
+                     {n} live order{s} on local records, not priced. \
+                     <a href=\"/admin/trading-instructions#local-records\">Orders on local records</a></p>",
+                    s = if n == 1 { "" } else { "s" },
+                ));
+            }
+        }
+    }
+    // The instances the person may open, set up and not stopped (the
+    // 2026-11-23 consensus): one Open each, at the highest data level held.
+    // Their status is judged as Settings › Plugins and list_plugins judge it.
+    let listed: Vec<String> = listed.into_iter().collect();
+    let statuses = crate::plugin_status::every(
+        &app,
+        &records,
+        &session.subject,
+        access.deployment_admin,
+        &listed,
+    )
+    .await;
+    let mut items: Vec<Item> = listed
+        .iter()
+        .filter(|instance| statuses.get(*instance).is_some_and(|s| s.on_home()))
+        .filter(|instance| app.plugins.is_some() && crate::plugins::is_instance(instance))
+        .filter_map(|instance| {
+            let level = open_level(&access.plugin(instance).union().levels())?;
+            let full = name_of(instance).unwrap_or_else(|| instance.clone());
+            Some(Item {
+                instance: instance.clone(),
+                href: crate::area::href(instance, level, None),
+                name: full.rsplit('/').next().unwrap_or(&full).to_string(),
+                publisher: full
+                    .rsplit_once('/')
+                    .map(|(publisher, _)| publisher.to_string())
+                    .unwrap_or_default(),
+                full,
+            })
+        })
+        .collect();
+    items.sort_by_key(|item| (item.name.to_lowercase(), item.instance.clone()));
+    if items.is_empty() {
+        let line = if access.deployment_admin {
+            "A plugin appears here once it is set up. See where each one stands in \
+             <a href=\"/admin#plugins\">Settings › Plugins</a>."
+        } else {
+            "A plugin appears here once a deployment admin sets it up and gives you access."
+        };
+        body.push_str(&format!(
+            "<section class=\"panel\"><div class=\"empty-state\">\
+             <span class=\"empty-icon\" aria-hidden=\"true\">{TILES_ICON}</span>\
+             <strong>Nothing to open yet</strong><p>{line}</p></div></section>"
+        ));
+    } else {
+        let tiles: String = items.iter().map(|item| open_item(item, &items)).collect();
+        body.push_str(&format!(
+            "<om-pager label=\"\"><ul class=\"open-grid\" id=\"home-plugins\" aria-label=\"Your plugins\">\
+             {tiles}</ul></om-pager>"
+        ));
+    }
+    body.push_str(&format!("<script>{HOME_SCRIPT}</script>"));
+    let viewer = Viewer {
+        display_name: &session.display_name,
+        form_token: &session.form_token,
+        admin: access.deployment_admin,
+    };
+    Html(page_with(
+        "Home",
+        &format!("<div class=\"home\">{body}</div>"),
+        &Chrome {
+            viewer: Some(viewer),
+            main: "page wide",
+            ..Default::default()
+        },
+    ))
+    .into_response()
+}
+
+/// One thing to open on the home page.
+struct Item {
+    instance: String,
+    href: String,
+    /// The plugin's short name ("alpaca"), its whole ("open-meridian/alpaca")
+    /// and its publisher; an instance not from the catalogue is its id.
+    name: String,
+    full: String,
+    publisher: String,
+}
+
+/// The level a tile opens: the highest data level held (write, else read),
+/// else admin; the area's level switch reaches the rest. None where the
+/// person holds none.
+fn open_level(levels: &[meridian_access::AccessLevel]) -> Option<meridian_access::AccessLevel> {
+    use meridian_access::AccessLevel::{Admin, Read, Write};
+    [Write, Read, Admin]
+        .into_iter()
+        .find(|wanted| levels.contains(wanted))
+}
+
+/// One tile (or list row): the whole of it a link, its mark, its short name
+/// whole in its title, and Open, the link's look. Where another item reads
+/// the same, a second line tells them apart: the publisher where theirs
+/// differ, else the instance.
+fn open_item(item: &Item, all: &[Item]) -> String {
+    let twins: Vec<&Item> = all
+        .iter()
+        .filter(|other| other.name.eq_ignore_ascii_case(&item.name))
+        .collect();
+    let by = if twins.len() < 2 {
+        String::new()
+    } else if twins.iter().any(|other| other.publisher != item.publisher) {
+        format!("<span class=\"hint\">{}</span>", escape(&item.publisher))
+    } else {
+        format!("<span class=\"hint\">{}</span>", escape(&item.instance))
+    };
+    format!(
+        "<li data-instance=\"{id}\"><a class=\"open-item\" href=\"{href}\" aria-label=\"Open {name}\" title=\"{full}\">\
+         <span class=\"monogram\" aria-hidden=\"true\">{mark}</span><strong>{name}</strong>{by}\
+         <span class=\"button\" aria-hidden=\"true\">Open</span></a></li>",
+        id = escape(&item.instance),
+        href = escape(&item.href),
+        name = escape(&item.name),
+        full = escape(&item.full),
+        mark = escape(&monogram(&item.name)),
+    )
+}
+
+/// The kit's grid and list icons, for the view switch and the empty state.
+const TILES_ICON: &str = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" \
+    stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"4\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/>\
+    <rect x=\"14\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"4\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/>\
+    <rect x=\"14\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/></svg>";
+const LIST_ICON: &str =
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" \
+    stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">\
+    <path d=\"M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01\"/></svg>";
+
+/// The tiles and the list, and the person's choice between them remembered
+/// in this browser; until they choose, tiles from 40rem up and the list
+/// below. Without script the tiles are shown and the switch is not.
+const HOME_SCRIPT: &str = r#"(function () {
+  var home = document.querySelector(".home");
+  if (!home) return;
+  home.classList.add("js");
+  var grid = home.querySelector("ul.open-grid");
+  var pager = home.querySelector("om-pager");
+  var buttons = Array.prototype.slice.call(home.querySelectorAll(".segmented [data-view]"));
+  function show(view) {
+    if (grid) grid.classList.toggle("list", view === "list");
+    buttons.forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-view") === view ? "true" : "false"); });
+    if (pager && pager.refit) pager.refit();
+  }
+  var saved = null;
+  try { saved = localStorage.getItem("meridian.home.view"); } catch (e) {}
+  if (saved !== "list" && saved !== "tiles") saved = window.matchMedia("(min-width: 40rem)").matches ? "tiles" : "list";
+  show(saved);
+  buttons.forEach(function (b) {
+    b.addEventListener("click", function () {
+      var view = b.getAttribute("data-view");
+      try { localStorage.setItem("meridian.home.view", view); } catch (e) {}
+      show(view);
+    });
+  });
+})();"#;
+
+async fn sign_in(
+    State(app): State<Arc<App>>,
+    Query(asked): Query<HashMap<String, String>>,
+) -> Response {
+    let now = app.clock.now_ns();
+    if let Err(stale) = app.records.current(now) {
+        return refused(&stale.to_string());
+    }
+    if app.first_run {
+        // Somebody trying to sign in to a deployment nobody has set up yet is
+        // looking for the wizard, and the wizard is where a directory comes
+        // from. Refusing them with a sentence about configuration would be
+        // true and useless.
+        return redirect("/first-run");
+    }
+    // A directory we bind to ourselves has nowhere to send the browser, so
+    // the form is here rather than at somebody else's address. That absence
+    // is the point of 018: no redirect means no second address, and no issuer
+    // whose URL has to resolve from a pod and a browser at once.
+    if app.directory.is_some() || app.accounts.is_some() {
+        let notice = if asked.get("reset").map(String::as_str) == Some("done") {
+            "Your password is set. Sign in with it."
+        } else {
+            ""
+        };
+        return Html(password_page(&app, "", For::Browser, notice)).into_response();
+    }
+    let Some(oidc) = &app.oidc else {
+        return refused("no directory is configured for this deployment's dashboard");
+    };
+    let (url, state) = oidc.begin(now);
+    let mut response = redirect(&url);
+    response.headers_mut().insert(
+        SET_COOKIE,
+        set_cookie(&app, SIGN_IN_COOKIE, &state, "/callback", 600),
+    );
+    response
+}
+
+/// The sign-in form, for a directory this deployment binds to itself.
+///
+/// Deliberately plain about failure: one sentence, and the same one whether
+/// the name is unknown or the password is wrong. Telling them apart would let
+/// anybody who can reach this page enumerate a firm's staff.
+///
+/// The same form signs somebody in for a client's authorisation (W6.17),
+/// carrying it so the sign-in ends in consent rather than a browser session.
+pub(crate) fn password_page(app: &App, refusal: &str, purpose: For<'_>, notice: &str) -> String {
+    let told = if refusal.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"refused\">{}</p>", escape(refusal))
+    };
+    let told = if notice.is_empty() {
+        told
+    } else {
+        format!("<p class=\"passed\">{}</p>{told}", escape(notice))
+    };
+    // Where this deployment holds the accounts: the way back in for an
+    // administrator who lost their password (W6.16). A directory's password
+    // is the directory's to reset.
+    let lost = if app.accounts.is_some() && app.directory.is_none() {
+        "<p class=\"hint\"><a href=\"/sign-in/reset\">Lost your password?</a></p>"
+    } else {
+        ""
+    };
+    let (heading, carried) = match purpose {
+        For::Client(id) => (
+            "Sign in to allow a client",
+            format!(
+                "<input type=\"hidden\" name=\"authorize\" value=\"{}\">",
+                escape(id)
+            ),
+        ),
+        For::Browser => ("Sign in", String::new()),
+    };
+    page(
+        "Sign in",
+        &format!(
+            "<h1>{heading}</h1>{told}\
+             <form method=\"post\" action=\"/sign-in\">{carried}\
+             <label>Username<input id=\"name\" name=\"name\" autocomplete=\"username\" \
+             required></label>\
+             <label>Password<input id=\"password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required></label>\
+             <button type=\"submit\" class=\"primary\">Sign in</button>\
+             </form>{lost}"
+        ),
+    )
+}
+
+/// What a sign-in is for: a browser's session, or a client's authorisation
+/// (W6.17). Only the first makes a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum For<'a> {
+    Browser,
+    Client(&'a str),
+}
+
+#[derive(serde::Deserialize)]
+pub struct Credentials {
+    name: String,
+    password: String,
+    /// A client's authorisation, when this sign-in is for one.
+    #[serde(default)]
+    authorize: String,
+}
+
+impl Credentials {
+    fn purpose(&self) -> For<'_> {
+        match self.authorize.as_str() {
+            "" => For::Browser,
+            id => For::Client(id),
+        }
+    }
+}
+
+/// Where a sign-in goes once the directory has vouched for somebody.
+async fn signed_in_for(
+    app: &Arc<App>,
+    purpose: For<'_>,
+    subject: &str,
+    display_name: &str,
+    groups: Vec<String>,
+    now: i64,
+) -> Response {
+    match purpose {
+        For::Browser => began(app, subject, display_name, groups, now).await,
+        For::Client(id) => oauth::signed_in(app, id, subject, display_name, groups, now).await,
+    }
+}
+
+/// A fresh sign-in, of any kind: the person's directory groups now, on every
+/// delegation they hold (requirement 7 of
+/// spec/clients-act-on-a-persons-delegation). A store that cannot be written
+/// does not stop the sign-in; the delegation's groups age instead.
+pub(crate) async fn afresh(app: &App, subject: &str, groups: Vec<String>, now: i64) {
+    if let Err(failed) = app.delegations.signed_in_afresh(subject, groups, now).await {
+        tracing::warn!(%failed, subject, "a sign-in's groups did not reach its delegations");
+    }
+}
+
+/// W7.7 by the other route. The directory checks the password; we never do.
+async fn sign_in_with_password(
+    State(app): State<Arc<App>>,
+    Form(credentials): Form<Credentials>,
+) -> Response {
+    let now = app.clock.now_ns();
+    if let Err(stale) = app.records.current(now) {
+        return refused(&stale.to_string());
+    }
+    let purpose = credentials.purpose();
+    // The same sentence for both halves, wherever the refusal came from.
+    let no = |reason: &str, status: StatusCode| {
+        let mut response = Html(password_page(&app, reason, purpose, "")).into_response();
+        *response.status_mut() = status;
+        response
+    };
+    let refused_them = || {
+        no(
+            "That username and password were not accepted.",
+            StatusCode::UNAUTHORIZED,
+        )
+    };
+
+    if let Some(directory) = &app.directory {
+        return match directory
+            .authenticate(&credentials.name, &credentials.password)
+            .await
+        {
+            Ok(person) => {
+                let subject = format!("{}|{}", directory.issuer(), person.subject);
+                signed_in_for(&app, purpose, &subject, &person.name, person.groups, now).await
+            }
+            Err(crate::directory::Failure::Refused) => refused_them(),
+            Err(ours) => {
+                // Not the person's fault and not something they can act on,
+                // so it is said plainly here and loudly in the log.
+                tracing::warn!(%ours, "a sign-in could not reach the directory");
+                no(&ours.to_string(), StatusCode::SERVICE_UNAVAILABLE)
+            }
+        };
+    }
+
+    let Some(accounts) = &app.accounts else {
+        return refused("this deployment does not sign people in with a password");
+    };
+
+    // On the blocking pool: this is the synchronous Postgres client, as every
+    // store in this deployment is, and it makes a runtime of its own. Called
+    // straight from an async handler it panics in a destructor, which arrives
+    // at the browser as a connection closed with no response and in the log
+    // as a backtrace with no cause.
+    //
+    // Argon2 belongs off the async threads anyway. It is deliberately slow,
+    // and a handful of sign-ins would otherwise stall every other request.
+    let asked = Arc::clone(accounts);
+    let name = credentials.name.clone();
+    let password = credentials.password.clone();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        accounts::authenticate(asked.as_ref(), &name, &password, now)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(joined) => {
+            tracing::error!(%joined, "a sign-in did not finish");
+            return no(
+                "This deployment could not check that sign-in. Try again shortly.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    };
+
+    match outcome {
+        accounts::Outcome::SignedIn {
+            subject,
+            display_name,
+            groups,
+        } => {
+            app.sign_in_failures.clear(&credentials.name);
+            signed_in_for(&app, purpose, &subject, &display_name, groups, now).await
+        }
+        // With how many attempts are left once there have been three, by the
+        // name typed, so the page reads the same whether or not it is one.
+        accounts::Outcome::Refused => no(
+            &format!(
+                "That username and password were not accepted.{}",
+                accounts::warning(app.sign_in_failures.failed(&credentials.name, now))
+            ),
+            StatusCode::UNAUTHORIZED,
+        ),
+        // Said plainly, and not as a refusal: somebody locked out and not
+        // told keeps trying and cannot tell it from a wrong password.
+        accounts::Outcome::Locked => no(
+            "Too many attempts. Try again in a little while.",
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        accounts::Outcome::Unavailable(ours) => {
+            tracing::warn!(%ours, "a sign-in could not be checked");
+            no(
+                "This deployment could not check that sign-in. Try again shortly.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+        }
+    }
+}
+
+/// Start the session, record who it was, and hand back the cookie.
+///
+/// One place, because both ways in owe the same things afterwards and a
+/// second copy is where they would drift: a person signed in through one
+/// route appearing in the access table and not the other.
+async fn began(
+    app: &Arc<App>,
+    subject: &str,
+    display_name: &str,
+    groups: Vec<String>,
+    now: i64,
+) -> Response {
+    // The access records read again, so a person lands holding what they
+    // hold now rather than what they held at the last 30-second read. First
+    // run is where that differs: the dashboard restarts and reads, then the
+    // conductor writes the administrator the wizard named, and the page that
+    // told them to sign in sent them to a dashboard that did not know yet.
+    // Best effort: records that cannot be read now are the ones already held,
+    // and the ceiling, not this, decides when they are too old to serve.
+    if let Err(failed) = refresh(&app.bus, &app.records, app.clock.as_ref()).await {
+        tracing::warn!("the access records could not be read at sign-in: {failed}");
+    }
+    let key = app
+        .sessions
+        .start(subject, display_name, groups.clone(), now);
+    record_sign_in(app, subject, display_name, groups.clone(), now);
+    afresh(app, subject, groups, now).await;
+    tracing::info!(subject, "signed in");
+
+    let mut response = redirect("/");
+    response.headers_mut().append(
+        SET_COOKIE,
+        set_cookie(app, SESSION_COOKIE, &key, "/", ABSOLUTE_NS / 1_000_000_000),
+    );
+    response
+}
+
+/// Say who signed in, for the access table and the count. Every sign-in,
+/// a browser's or a terminal's, because W6.1 records them all.
+pub(crate) fn record_sign_in(
+    app: &App,
+    subject: &str,
+    display_name: &str,
+    groups: Vec<String>,
+    now: i64,
+) {
+    let record = SignInRecord {
+        subject: subject.to_string(),
+        display_name: display_name.to_string(),
+        directory_groups: groups,
+        signed_in_at_ns: now,
+    };
+    if let Err(failed) = app.bus.publish(
+        PERSON_SIGNED_IN,
+        "meridian.v1.SignInRecord",
+        record.encode_to_vec(),
+        None,
+        None,
+    ) {
+        // The session stands: recording who signed in is for the access table
+        // and the count, and a person should not be locked out because a
+        // broker hiccupped.
+        tracing::warn!("a sign-in was not recorded: {failed}");
+    }
+}
+
+async fn callback(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let now = app.clock.now_ns();
+    if let Err(stale) = app.records.current(now) {
+        return refused(&stale.to_string());
+    }
+    let Some(oidc) = &app.oidc else {
+        return refused("no directory is configured for this deployment's dashboard");
+    };
+    if let Some(error) = query.get("error") {
+        return bad_request(&format!("the directory declined the sign-in: {error}"));
+    }
+    let (Some(state), Some(code)) = (query.get("state"), query.get("code")) else {
+        return bad_request("the directory's reply is missing its state or code");
+    };
+    // The state must come back to the browser that started it. Without this,
+    // someone could send a person a link that signs them in as someone else.
+    if cookie(&app, &headers, SIGN_IN_COOKIE).as_deref() != Some(state.as_str()) {
+        return bad_request("this sign-in was started in another browser; start again here");
+    }
+
+    // Whether this sign-in was a client's, asked before it is finished so a
+    // state is matched to at most one request, whatever happens next.
+    let client = app.delegations.for_provider_state(state, now);
+    let identity = match oidc.finish(state, code, now).await {
+        Ok(identity) => identity,
+        Err(failed) => return bad_request(&failed),
+    };
+    let purpose = match &client {
+        Some(id) => For::Client(id),
+        None => For::Browser,
+    };
+    let mut response = signed_in_for(
+        &app,
+        purpose,
+        &identity.subject,
+        &identity.display_name,
+        identity.groups,
+        now,
+    )
+    .await;
+    // And the one cookie only this route sets: the state it was matched
+    // against has done its work and should not outlive it.
+    response.headers_mut().append(
+        SET_COOKIE,
+        set_cookie(&app, SIGN_IN_COOKIE, "", "/callback", 0),
+    );
+    response
+}
+
+#[derive(serde::Deserialize)]
+struct Posted {
+    form_token: String,
+}
+
+async fn sign_out(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(posted): Form<Posted>,
+) -> Response {
+    if let (Some(key), Some(session)) = (
+        cookie(&app, &headers, SESSION_COOKIE),
+        session_of(&app, &headers),
+    ) {
+        if session.form_token != posted.form_token {
+            return bad_request("this form did not come from your session");
+        }
+        app.sessions.end(&key);
+    }
+    let mut response = redirect("/");
+    response
+        .headers_mut()
+        .insert(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
+    response
+}
+
+fn bad_request(sentence: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(page(
+            "Not signed in",
+            &format!(
+                "<h1>Not signed in</h1><p class=\"refused\">{}</p><p><a href=\"/sign-in\">Start again</a></p>",
+                escape(sentence)
+            ),
+        )),
+    )
+        .into_response()
+}

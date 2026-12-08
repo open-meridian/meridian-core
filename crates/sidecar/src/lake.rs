@@ -667,14 +667,14 @@ mod tests {
             entitlements: vec![
                 DatasetEntitlement {
                     dataset: "coinbase-1:daily".into(),
-                    instance: "reporting-1".into(),
+                    instance_id: "reporting-1".into(),
                     allowed: true,
                     fields: vec!["meridian.v1.Bar.close".into()],
                     ..Default::default()
                 },
                 DatasetEntitlement {
                     dataset: "coinbase-1:daily".into(),
-                    instance: "reporting-2".into(),
+                    instance_id: "reporting-2".into(),
                     allowed: true,
                     ..Default::default()
                 },

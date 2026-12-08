@@ -39,22 +39,7 @@ fn is_digest(digest: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// A listing's name, `organisation/plugin`, each a lower-case DNS label.
-pub fn is_listing(listing: &str) -> bool {
-    let label = |part: &str| {
-        !part.is_empty()
-            && part.len() <= 39
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !part.starts_with('-')
-            && !part.ends_with('-')
-    };
-    match listing.split_once('/') {
-        Some((organisation, plugin)) => label(organisation) && label(plugin),
-        None => false,
-    }
-}
+pub use meridian_domain::semver::is_listing;
 
 fn pull(value: &Value) -> Option<PluginPull> {
     if !value.is_object() {
@@ -236,6 +221,7 @@ pub fn listing(value: &Value, at: &str) -> Result<PluginListing, String> {
         replaced_by: Some(text(value, "replaced_by"))
             .filter(|successor| is_listing(successor))
             .unwrap_or_default(),
+        install_jobs: Vec::new(),
     })
 }
 

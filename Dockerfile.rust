@@ -132,8 +132,10 @@ RUN --mount=type=bind,from=fetched,target=/fetched \
 # Every test binary: each crate's unit tests and every integration test, in
 # one invocation with the whole workspace's features, as `test` always built
 # them. Kept, with a manifest saying whose each is, in /tests -- with the
-# workspace's binaries a test starts, and only those, linked back where it
-# finds them (the runtime's waiting tests, by CARGO_BIN_EXE_<name>) -- the only part of the target
+# workspace's binaries a test starts, and only those, from the build of every
+# binary the check stage made (fresh here, so compiled again by nothing), kept
+# beside the test binaries where a test finds them (the member's waiting
+# tests, by name) -- the only part of the target
 # directory this image holds; tools/run-tests.sh runs them as `cargo test`
 # would. test-store, test-broker and test-directory run this image
 # beside their services (docker-compose.yaml's `tests`), where each used to
@@ -151,6 +153,8 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=secret,id=gha-cache-v2,required=false \
     with-sccache fresh-sources cargo test --workspace --locked --no-run --lib --test '*' \
       --message-format=json-render-diagnostics >/tmp/compiled.json \
+ && with-sccache fresh-sources cargo build --workspace --locked --bins \
+      --message-format=json-render-diagnostics >>/tmp/compiled.json \
  && run-tests collect </tmp/compiled.json \
  && rm /tmp/compiled.json \
  && with-sccache cargo nextest list --workspace --locked --lib --test '*' --list-type binaries-only \
@@ -161,7 +165,7 @@ RUN run-tests link
 
 # The unit tests, and the integration tests that stand up their own world
 # in-process, are run from this image by `make test` (`run-tests --workspace
-# --lib`, and the runtime's wiring module on its own run), as the services'
+# --lib`, and the conductor's wiring module on its own run), as the services'
 # suites are: the image is built once and every stage that needs a test
 # binary runs it (ruling 1068), rather than a build stage of its own running
 # them again on top of it.
@@ -269,7 +273,7 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=cache,id=meridian-core-target,target=/w/target \
     fresh-sources cargo test --workspace --locked --no-run --lib --test '*' \
       --message-format=json-render-diagnostics >/tmp/compiled.json \
- && exe=$(sed -n 's/.*"manifest_path":"[^"]*\/crates\/dashboard\/Cargo.toml".*"target":{"kind":\["lib"\].*"executable":"\([^"]*\)".*/\1/p' /tmp/compiled.json | head -1) \
+ && exe=$(sed -n 's/.*"manifest_path":"[^"]*\/crates\/dashboard-bin\/Cargo.toml".*"target":{"kind":\["lib"\].*"executable":"\([^"]*\)".*/\1/p' /tmp/compiled.json | head -1) \
  && test -n "$exe" \
  && cp "$exe" /settings-page \
  && rm /tmp/compiled.json
@@ -286,8 +290,47 @@ FROM ${SETTINGS_BINARY} AS settings-binary-from
 
 # A plugin's Settings pages served for a real browser (make e2e-settings-page):
 # the dashboard's unit-test binary, whose ignored server
-# (crates/dashboard/src/admin/tests/served.rs) stands up its own world in-process,
+# (crates/dashboard-bin/src/tests/admin/served.rs) stands up its own world in-process,
 # on the runtime image so it serves the kit that image carries.
 FROM ${RUNTIME_IMAGE} AS settings-page
 COPY --from=settings-binary-from /settings-page /usr/local/bin/settings-page
-ENTRYPOINT ["settings-page", "--ignored", "--exact", "admin::tests::served::serve_a_plugins_settings_pages_for_a_browser", "--nocapture"]
+ENTRYPOINT ["settings-page", "--ignored", "--exact", "tests::admin::served::serve_a_plugins_settings_pages_for_a_browser", "--nocapture"]
+
+# The build's report (make report-build; S8): what a change rebuilds and
+# what it costs. The gate's debug build of the workspace, as check and fast
+# run it -- the same cargo caches, flags and features, so the caches stay the
+# gate's -- with cargo's own timings, its JSON (which units
+# were rebuilt, `fresh: false`, and which binaries were linked again), and
+# the linker timed: ld.lld wrapped, so each link's start, end and output are
+# recorded and a rebuild's time splits into compiling and linking. The
+# wrapper is outside cargo's fingerprints, so it rebuilds nothing.
+FROM toolchain AS report-toolchain
+COPY tools/report-build-ld.sh /usr/local/bin/report-build-ld
+RUN mkdir -p /usr/local/libexec/report-build \
+ && ln -s "$(readlink -f /usr/bin/ld.lld)" /usr/local/libexec/report-build/ld.lld \
+ && rm /usr/bin/ld.lld \
+ && ln -s /usr/local/bin/report-build-ld /usr/bin/ld.lld \
+ && ld.lld --version
+
+FROM report-toolchain AS report-build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY deploy/ deploy/
+# A value per run, so a run is never answered from the build cache.
+ARG REPORT_BUILD_NONCE=
+RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=meridian-core-target,target=/w/target \
+    mkdir -p /report && : >/tmp/report-links.log && echo "$REPORT_BUILD_NONCE" >/report/nonce \
+ && rm -f target/cargo-timings/cargo-timing*.html \
+ && date +%s.%N >/report/began \
+ && { fresh-sources cargo build --workspace --locked --timings --message-format=json \
+        >/report/build.json 2>/report/build.err; echo $? >/report/status; } \
+ && date +%s.%N >/report/ended \
+ && cp /tmp/report-links.log /report/links.log \
+ && cp target/cargo-timings/cargo-timing.html /report/timing.html \
+ && rm -f target/cargo-timings/cargo-timing*.html \
+ && nproc >/report/nproc && rustc -vV >/report/rustc
+
+FROM scratch AS report-build-export
+COPY --from=report-build /report /

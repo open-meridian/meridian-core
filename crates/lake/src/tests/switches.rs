@@ -101,7 +101,7 @@ fn alive(h: &Harness, at: i64) {
                     dataset: COINBASE.into(),
                     venue_id: String::new(),
                     alive_at_ns: at,
-                    instance: String::new(),
+                    instance_id: String::new(),
                 }],
             },
             &envelope("coinbase-1", true, ""),
@@ -280,7 +280,7 @@ async fn a_read_as_of_a_time_or_naming_its_sources_switches_nothing() {
         &[BTC],
         "",
         SourceChoice {
-            named: vec![COINBASE.into()],
+            named_datasets: vec![COINBASE.into()],
             ..Default::default()
         },
         0,

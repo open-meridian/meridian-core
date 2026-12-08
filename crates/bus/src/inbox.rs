@@ -10,7 +10,7 @@
 //! A responder answers whoever asked on the asker's inbox, granted it by
 //! name, publish alone: the runtime's credential every other's, and each
 //! other core credential those of the credentials that may send it a
-//! request (`meridian_runtime::broker::answer_grants`). No plugin's
+//! request (`meridian_member::broker::answer_grants`). No plugin's
 //! credential publishes into another's. The broker's `allow_responses`,
 //! one answer to the reply subject of each request delivered whatever the
 //! grants, is the fallback alone: a configuration reload forgets it.
@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(owner("_INBOX.Zx81kq"), None);
         assert_eq!(owner("_INBOX.>"), None);
         assert_eq!(owner("_INBOX.*.x"), None);
-        assert_eq!(owner("platform.config.query.enrolment"), None);
+        assert_eq!(owner("platform.config.query.read-enrolment-state"), None);
         assert_eq!(owner("_INBOX..x"), None);
         assert_eq!(owner("_INBOX.a."), None);
     }

@@ -210,8 +210,8 @@ impl Writer {
             .map_err(|_| not_placed("no runtime to ask the conductor on".into()))?;
         let asked = handle.block_on(self.bus.call(
             crate::store::READ_ACCOUNTS,
-            "meridian.v1.AccountsRequest",
-            meridian_domain::v1::AccountsRequest {}.encode_to_vec(),
+            "meridian.v1.ListAccountsRequest",
+            meridian_domain::v1::ListAccountsRequest {}.encode_to_vec(),
             None,
             Some(std::time::Duration::from_secs(5)),
         ));

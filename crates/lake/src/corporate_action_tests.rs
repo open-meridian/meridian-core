@@ -112,7 +112,7 @@ fn configuration() -> EntitlementsChangedEvent {
     EntitlementsChangedEvent {
         datasets: vec![DatasetRef {
             dataset: DIVIDENDS.into(),
-            instance: instance.into(),
+            instance_id: instance.into(),
             vendor: "SEC EDGAR".into(),
             declaration: Some(DatasetDeclaration {
                 key: key.into(),
@@ -126,7 +126,7 @@ fn configuration() -> EntitlementsChangedEvent {
         licences: vec![],
         entitlements: vec![DatasetEntitlement {
             dataset: DIVIDENDS.into(),
-            instance: "signal-1".into(),
+            instance_id: "signal-1".into(),
             allowed: true,
             ..Default::default()
         }],
@@ -181,7 +181,7 @@ fn dividend(row_key: &str, amount: &str, ex_date: &str) -> CorporateActionAnnoun
                 subject(APPLE, SubjectRole::Issuer),
             ],
             source: Some(Source {
-                instance: "sec-edgar-1".into(),
+                instance_id: "sec-edgar-1".into(),
                 dataset: DIVIDENDS.into(),
                 ..Default::default()
             }),
@@ -358,6 +358,8 @@ async fn a_dividend_is_recorded_heard_every_version_and_read_by_subject_role_and
                 partitions: vec![PartitionSequence {
                     partition: DIVIDENDS.into(),
                     sequence: 0,
+                    epoch: 0,
+                    generation: 0,
                 }],
             }),
             ..Default::default()

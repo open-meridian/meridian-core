@@ -1,0 +1,25 @@
+[package]
+name = "meridian-first-run-bin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The first run's process: the meridian-first-run binary"
+autobins = false
+
+[[bin]]
+name = "meridian-first-run"
+path = "src/main.rs"
+doc = false
+test = false
+
+[dependencies]
+meridian-member = { path = "../member" }
+meridian-first-run = { path = "../first-run" }
+meridian-changes = { path = "../changes" }
+meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }
+meridian-domain.workspace = true
+postgres.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -26,8 +26,8 @@ use postgres::types::ToSql;
 use r2d2_postgres::PostgresConnectionManager;
 
 use crate::store::{
-    Asked, Change, Conflict, Field, Identifier, Instrument, Offer, Replaced, Result, Source, Stood,
-    Store, StoreError, Version, Written,
+    Asked, Change, Conflict, Field, Identifier, Instrument, MergeWrite, Offer, Replaced, Result,
+    Source, Stood, Store, StoreError, Version, Written,
 };
 
 thread_local! {
@@ -339,7 +339,7 @@ impl PostgresStore {
 
     /// [`Self::migrate`], its schema lock waited for at most `lock_waits`:
     /// what is left of the migration's bound when it is applied again
-    /// (meridian_runtime::migrate_once_it_answers; review c5s L3).
+    /// (meridian_member::migrate_once_it_answers; review c5s L3).
     pub fn migrate_within(
         &self,
         clock: &dyn meridian_clock::Clock,
@@ -852,6 +852,43 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// The record's row at its next version, unless it has moved past
+    /// `expected`: the rows updated, none where it had or is not held.
+    fn update_row(
+        tx: &mut postgres::Transaction<'_>,
+        record: &Instrument,
+        expected: i64,
+    ) -> Result<u64> {
+        tx.execute(
+            "UPDATE instrument
+                SET asset_class = $2, currency = $3, exchange_mic = $4, description = $5,
+                    lifecycle_state = $6, version = $7, valid_from_ns = $8,
+                    record_time_ns = $9, instrument_type = $11, money_market_fund = $12,
+                    listing_venue_id = $13, binary_event_contract = $14, one_id = $15,
+                    listed_terms = $16
+              WHERE instrument_id = $1 AND version = $10",
+            &[
+                &record.instrument_id,
+                &record.asset_class,
+                &record.currency,
+                &record.exchange_mic,
+                &record.description,
+                &record.lifecycle_state,
+                &record.version,
+                &record.valid_from_ns,
+                &record.record_time_ns,
+                &expected,
+                &record.instrument_type,
+                &record.money_market_fund,
+                &record.listing_venue_id,
+                &record.binary_event_contract,
+                &record.local.to_text(),
+                &record.listed_terms,
+            ],
+        )
+        .map_err(unavailable)
+    }
+
     fn write_version(tx: &mut postgres::Transaction<'_>, entry: &Version) -> Result<()> {
         let changes = serde_json::to_string(&entry.changes)
             .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
@@ -1108,35 +1145,7 @@ impl Store for PostgresStore {
     fn write(&self, record: Instrument, expected: i64, entry: Version) -> Result<Written> {
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
-        let updated = tx
-            .execute(
-                "UPDATE instrument
-                    SET asset_class = $2, currency = $3, exchange_mic = $4, description = $5,
-                        lifecycle_state = $6, version = $7, valid_from_ns = $8,
-                        record_time_ns = $9, instrument_type = $11, money_market_fund = $12,
-                        listing_venue_id = $13, binary_event_contract = $14, one_id = $15,
-                        listed_terms = $16
-                  WHERE instrument_id = $1 AND version = $10",
-                &[
-                    &record.instrument_id,
-                    &record.asset_class,
-                    &record.currency,
-                    &record.exchange_mic,
-                    &record.description,
-                    &record.lifecycle_state,
-                    &record.version,
-                    &record.valid_from_ns,
-                    &record.record_time_ns,
-                    &expected,
-                    &record.instrument_type,
-                    &record.money_market_fund,
-                    &record.listing_venue_id,
-                    &record.binary_event_contract,
-                    &record.local.to_text(),
-                    &record.listed_terms,
-                ],
-            )
-            .map_err(unavailable)?;
+        let updated = Self::update_row(&mut tx, &record, expected)?;
         if updated == 0 {
             let held: Option<i64> = tx
                 .query_opt(
@@ -1305,6 +1314,56 @@ impl Store for PostgresStore {
             .get(0);
         tx.commit().map_err(unavailable)?;
         Ok(Replaced::AlreadyRecorded { replaced_by: held })
+    }
+
+    fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
+        let (stays_id, merged_id) = (&merge.stays.instrument_id, &merge.merged.instrument_id);
+        if stays_id == merged_id {
+            return Ok(false);
+        }
+        let mut conn = self.conn()?;
+        let mut tx = conn.transaction().map_err(unavailable)?;
+        // The replacement's lock first, as replace_because takes it, so the
+        // sequence has no holes and neither record is replaced meanwhile.
+        tx.execute(
+            "LOCK TABLE instrument_replacement IN SHARE ROW EXCLUSIVE MODE",
+            &[],
+        )
+        .map_err(unavailable)?;
+        let replaced: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM instrument_replacement
+                                 WHERE replaced_id = $1 OR replaced_id = $2)",
+                &[stays_id, merged_id],
+            )
+            .map_err(unavailable)?
+            .get(0);
+        if replaced
+            || Self::update_row(&mut tx, &merge.stays, merge.stays_expected)? == 0
+            || Self::update_row(&mut tx, &merge.merged, merge.merged_expected)? == 0
+        {
+            tx.rollback().map_err(unavailable)?;
+            return Ok(false);
+        }
+        Self::write_parts(&mut tx, &merge.stays)?;
+        Self::write_version(&mut tx, &merge.stays_entry)?;
+        Self::write_parts(&mut tx, &merge.merged)?;
+        Self::write_version(&mut tx, &merge.merged_entry)?;
+        tx.execute(
+            "INSERT INTO instrument_replacement
+                    (replaced_id, replaced_by, replaced_at_ns, cause, sequence)
+             VALUES ($1, $2, $3, $4,
+                     (SELECT COALESCE(max(sequence), 0) + 1 FROM instrument_replacement))",
+            &[
+                merged_id,
+                stays_id,
+                &merge.replaced_at_ns,
+                &(meridian_domain::v1::ReplacementCause::Merged as i32),
+            ],
+        )
+        .map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
+        Ok(true)
     }
 
     fn replacement_record(
@@ -1623,7 +1682,7 @@ impl Store for PostgresStore {
             return Ok(None);
         };
         let kept = meridian_domain::v1::EventGroup {
-            record_time_ns: now_ns,
+            recorded_at_ns: now_ns,
             sequence,
             ..group.clone()
         };

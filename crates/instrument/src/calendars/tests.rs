@@ -96,7 +96,7 @@ fn spot_rule(
             subject: subject.into(),
             version: 1,
             parameters: Some(date_rule_version::Parameters::Spot(SpotDateRule {
-                pair: pair.iter().map(|side| side.to_string()).collect(),
+                pair_instrument_ids: pair.iter().map(|side| side.to_string()).collect(),
                 lag_days: lag,
                 counting_calendars: counting.iter().map(|c| c.to_string()).collect(),
                 spot_calendars: spot.iter().map(|c| c.to_string()).collect(),
@@ -208,7 +208,7 @@ fn settlement(trade: &str) -> Inputs {
 
 fn spot(pair: [&str; 2], trade: &str) -> Inputs {
     Inputs::Spot(SpotDateInputs {
-        pair: pair.iter().map(|s| s.to_string()).collect(),
+        pair_instrument_ids: pair.iter().map(|s| s.to_string()).collect(),
         trade_date: trade.into(),
         at_ns: 0,
     })
@@ -308,7 +308,7 @@ fn usd_jpy_one_month_from_a_month_end_spot_lands_on_the_target_months_last_busin
     // Spot is Friday 26 February 2027, February's last business day: 1M
     // under the end-of-month rule is Wednesday 31 March, not the 26th.
     let tenor = Inputs::Tenor(TenorDateInputs {
-        pair: vec![CASH_USD.into(), CASH_JPY.into()],
+        pair_instrument_ids: vec![CASH_USD.into(), CASH_JPY.into()],
         tenor: Some(Tenor {
             count: 1,
             unit: TenorUnit::Month as i32,
@@ -337,7 +337,7 @@ fn the_short_dates_count_single_business_days() {
         ask(
             &latest(),
             Inputs::Tenor(TenorDateInputs {
-                pair: vec![CASH_EUR.into(), CASH_USD.into()],
+                pair_instrument_ids: vec![CASH_EUR.into(), CASH_USD.into()],
                 tenor: Some(Tenor {
                     count: 1,
                     unit: unit as i32,
@@ -362,7 +362,7 @@ fn an_execution_at_1730_new_york_takes_the_next_trade_date() {
     // 17:00 cut: trade date Tuesday the 14th, EUR/USD spot Thursday the 16th.
     let at = |ns: i64| {
         Inputs::Spot(SpotDateInputs {
-            pair: vec![CASH_EUR.into(), CASH_USD.into()],
+            pair_instrument_ids: vec![CASH_EUR.into(), CASH_USD.into()],
             trade_date: String::new(),
             at_ns: ns,
         })
@@ -386,7 +386,7 @@ fn a_trade_date_after_fridays_cut_rolls_past_the_weekend_and_never_a_holiday() {
     let after = ask(
         &latest(),
         Inputs::Spot(SpotDateInputs {
-            pair: vec![CASH_EUR.into(), CASH_USD.into()],
+            pair_instrument_ids: vec![CASH_EUR.into(), CASH_USD.into()],
             trade_date: String::new(),
             at_ns: 1_791_581_400_000_000_000,
         }),
@@ -580,9 +580,10 @@ fn a_malformed_question_is_refused_naming_its_field() {
     };
     assert!(refused(None).starts_with("inputs"));
     assert!(refused(Some(settlement("2026-02-30"))).starts_with("settlement.trade_date"));
-    assert!(refused(Some(spot([CASH_USD, CASH_USD], "2026-10-09"))).starts_with("spot.pair"));
+    assert!(refused(Some(spot([CASH_USD, CASH_USD], "2026-10-09")))
+        .starts_with("spot.pair_instrument_ids"));
     assert!(refused(Some(Inputs::Spot(SpotDateInputs {
-        pair: vec![CASH_EUR.into(), CASH_USD.into()],
+        pair_instrument_ids: vec![CASH_EUR.into(), CASH_USD.into()],
         trade_date: "2026-10-09".into(),
         at_ns: 1,
     })))
@@ -878,7 +879,7 @@ fn a_spot_read_by_resolved_local_currency_ids_reads_the_platforms_rule() {
     // A tenor's pair is followed too; any other question is left alone.
     let tenor = ComputeDateRequest {
         inputs: Some(Inputs::Tenor(TenorDateInputs {
-            pair: vec![LOCAL_EUR.into(), LOCAL_USD.into()],
+            pair_instrument_ids: vec![LOCAL_EUR.into(), LOCAL_USD.into()],
             trade_date: "2026-10-09".into(),
             tenor: None,
         })),
@@ -887,7 +888,10 @@ fn a_spot_read_by_resolved_local_currency_ids_reads_the_platforms_rule() {
     let Some(Inputs::Tenor(read)) = pair_followed(&tenor, platform).inputs else {
         panic!("a tenor stays a tenor");
     };
-    assert_eq!(read.pair, vec![CASH_EUR.to_string(), CASH_USD.to_string()]);
+    assert_eq!(
+        read.pair_instrument_ids,
+        vec![CASH_EUR.to_string(), CASH_USD.to_string()]
+    );
     let business = ComputeDateRequest {
         inputs: Some(Inputs::BusinessDay(BusinessDayInputs {
             date: "2026-10-09".into(),

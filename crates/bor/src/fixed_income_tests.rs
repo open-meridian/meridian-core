@@ -332,6 +332,7 @@ async fn accrued_interest_is_its_own_cash_line_and_the_coupon_returns_it_before_
                     execution_ids: ids,
                     allocations,
                     hand_off: false,
+                    idempotency_key: String::new(),
                 },
                 &person(TRADER),
             )
@@ -547,6 +548,7 @@ async fn a_pools_fill_before_its_months_factor_is_provisional_then_revised_then_
                 ..Default::default()
             }],
             hand_off: false,
+            idempotency_key: String::new(),
         },
         &person(TRADER),
     )
@@ -615,6 +617,7 @@ async fn a_pools_fill_before_its_months_factor_is_provisional_then_revised_then_
         &ReleaseLifecycleEventRequest {
             event_id: claim.event_id.clone(),
             note: " ".into(),
+            idempotency_key: String::new(),
         },
         &person(ADMIN),
     )
@@ -628,6 +631,7 @@ async fn a_pools_fill_before_its_months_factor_is_provisional_then_revised_then_
         &ReleaseLifecycleEventRequest {
             event_id: claim.event_id.clone(),
             note: "the counterparty paid the claim".into(),
+            idempotency_key: String::new(),
         },
         &person(ADMIN),
     )
@@ -648,6 +652,7 @@ async fn a_pools_fill_before_its_months_factor_is_provisional_then_revised_then_
         &ReleaseLifecycleEventRequest {
             event_id: claim.event_id.clone(),
             note: "again".into(),
+            idempotency_key: String::new(),
         },
         &person(ADMIN),
     )
@@ -697,6 +702,7 @@ async fn a_booking_of_fills_stating_conflicting_factors_is_refused_naming_them()
                 ..Default::default()
             }],
             hand_off: false,
+            idempotency_key: String::new(),
         },
         &person(TRADER),
     )
@@ -759,6 +765,7 @@ async fn the_upgrades_backfill_gives_a_bonds_fill_its_orders_capacity_and_says_w
                 ..Default::default()
             }],
             hand_off: false,
+            idempotency_key: String::new(),
         },
         &person(TRADER),
     )

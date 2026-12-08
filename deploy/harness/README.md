@@ -297,7 +297,10 @@ plugin's e2e reads its raw records through the plugin, on its own page.
   empty, never zero. `<in-cash>` is `in-cash` for a position the venue also
   counts in cash.
 - `assumed` is a row of a latest statement whose currency the connector assumed
-  (a plugin before contract v11; from v11 the currency's provenance says it).
+  (from v11 the currency's provenance says it).
+- Contract 31 removed the request flags behind `assumed`, `<in-cash>` and
+  `<currency assumed>`: each comes only from a row stored before 31, and
+  `in-cash` only until a later statement restates the position.
 - From contract v11: `pending` is a position's quantity not yet settled, by its
   value date; `closed` a value of a position the custody plugin closed rather
   than read, by its path in the row (`quantity`, `settle_date_quantity`,

@@ -24,9 +24,11 @@ use crate::MemoryStore;
 mod changes;
 mod groups;
 mod hot;
+mod not_served;
 mod quality;
 mod read_from_writer;
 mod reader;
+mod row_24;
 mod shards;
 mod switches;
 mod write_ahead;
@@ -136,14 +138,14 @@ fn declaration(key: &str, cadence: u32) -> DatasetDeclaration {
 fn configuration(kept: bool, bar_fields: &[&str]) -> EntitlementsChangedEvent {
     let dataset = |instance: &str, key: &str| DatasetRef {
         dataset: format!("{instance}:{key}"),
-        instance: instance.into(),
+        instance_id: instance.into(),
         vendor: "Coinbase".into(),
         declaration: Some(declaration(key, 0)),
         ..Default::default()
     };
     let entitled = |dataset: &str, fields: &[&str]| DatasetEntitlement {
         dataset: dataset.into(),
-        instance: "reporting-1".into(),
+        instance_id: "reporting-1".into(),
         allowed: true,
         fields: fields.iter().map(|f| f.to_string()).collect(),
         ..Default::default()
@@ -184,6 +186,20 @@ fn envelope(instance: &str, plugin: bool, person: &str) -> Envelope {
     }
 }
 
+/// Contract 31 (P31b-0, item 4): a sender the request's fields do not name
+/// is REFUSAL_REASON_SENDER_MISMATCH, naming the field; the fields the
+/// refusal names, where it carries that reason.
+fn sender_mismatch(refused: &str) -> Vec<String> {
+    let at = refused.find("[refusal-reason").expect("a refusal's reason");
+    let (reason, _) = meridian_bus::read_refusal(&refused[at..]).expect("readable");
+    assert_eq!(
+        reason,
+        meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+        "{refused}"
+    );
+    meridian_bus::refusal_fields(&refused[at..])
+}
+
 fn decimal(text: &str) -> Option<Decimal> {
     Some(
         text.parse::<meridian_domain::exact::Exact>()
@@ -209,7 +225,7 @@ fn close(instance: &str, row_key: &str, subject: &str, date: &str, amount: &str)
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: instance.into(),
+                instance_id: instance.into(),
                 dataset: format!("{instance}:daily"),
                 ..Default::default()
             }),
@@ -496,7 +512,7 @@ async fn a_reader_not_entitled_is_refused_per_dataset_and_a_field_it_may_not_rea
         &[BTC],
         "2026-10-07",
         SourceChoice {
-            named: vec!["coinbase-1:daily".into()],
+            named_datasets: vec!["coinbase-1:daily".into()],
             ..Default::default()
         },
         0,
@@ -599,7 +615,7 @@ async fn a_read_not_answered_is_wanted_once_for_two_readers_answered_and_a_decli
         let mut c = configuration(true, &[]);
         c.entitlements.push(DatasetEntitlement {
             dataset: "coinbase-1:daily".into(),
-            instance: "reporting-2".into(),
+            instance_id: "reporting-2".into(),
             allowed: true,
             ..Default::default()
         });
@@ -677,7 +693,7 @@ async fn a_read_not_answered_is_wanted_once_for_two_readers_answered_and_a_decli
         &[AAPL],
         "2026-10-07",
         SourceChoice {
-            named: vec!["coinbase-1:daily".into()],
+            named_datasets: vec!["coinbase-1:daily".into()],
             ..Default::default()
         },
         0,
@@ -927,7 +943,7 @@ async fn a_read_that_asks_a_dataset_served_not_kept_hears_what_is_served() {
         SourceChoice::default(),
         0,
     );
-    assert!(started.elapsed() >= service::SERVED_WAIT);
+    assert!(started.elapsed() >= service::SERVED_WAIT_SECONDS);
     assert!(again.rows.is_empty());
     let coinbase: Vec<i32> = again
         .unanswered
@@ -1264,7 +1280,7 @@ async fn a_read_with_an_invalid_date_or_two_times_is_refused_and_misses_are_coun
         listed
             .datasets
             .iter()
-            .find(|d| d.instance == "coinbase-1")
+            .find(|d| d.instance_id == "coinbase-1")
             .unwrap()
             .miss_count,
         1
@@ -1287,7 +1303,7 @@ fn live_configuration() -> EntitlementsChangedEvent {
     let mut c = configuration(true, &[]);
     c.datasets.push(DatasetRef {
         dataset: "coinbase-1:live".into(),
-        instance: "coinbase-1".into(),
+        instance_id: "coinbase-1".into(),
         vendor: "Coinbase".into(),
         declaration: Some(DatasetDeclaration {
             key: "live".into(),
@@ -1301,7 +1317,7 @@ fn live_configuration() -> EntitlementsChangedEvent {
     });
     c.entitlements.push(DatasetEntitlement {
         dataset: "coinbase-1:live".into(),
-        instance: "signal-1".into(),
+        instance_id: "signal-1".into(),
         allowed: true,
         ..Default::default()
     });
@@ -1316,7 +1332,7 @@ fn live_meta(row_key: &str, valid_from_ns: i64) -> Option<ObservationMeta> {
             ..Default::default()
         }],
         source: Some(Source {
-            instance: "coinbase-1".into(),
+            instance_id: "coinbase-1".into(),
             dataset: "coinbase-1:live".into(),
             venue_id: VENUE.into(),
             ..Default::default()
@@ -1599,7 +1615,7 @@ async fn the_latest_is_chosen_per_asset_for_prices_and_quotes() {
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "coinbase-1".into(),
+                instance_id: "coinbase-1".into(),
                 dataset: "coinbase-1:daily".into(),
                 venue_id: VENUE.into(),
                 ..Default::default()
@@ -1698,7 +1714,7 @@ async fn a_decline_stands_for_the_date_asked_only_and_a_streamed_latest_is_stand
     })
     .unwrap();
     let named = SourceChoice {
-        named: vec!["coinbase-1:daily".into()],
+        named_datasets: vec!["coinbase-1:daily".into()],
         ..Default::default()
     };
     let declined = read(&h, "reporting-1", &[AAPL], "2026-10-07", named.clone(), 0);
@@ -1775,7 +1791,7 @@ fn outcomes_configuration() -> EntitlementsChangedEvent {
     let mut c = configuration(true, &[]);
     c.datasets.push(DatasetRef {
         dataset: "kalshi-1:outcomes".into(),
-        instance: "kalshi-1".into(),
+        instance_id: "kalshi-1".into(),
         vendor: "Kalshi".into(),
         declaration: Some(DatasetDeclaration {
             key: "outcomes".into(),
@@ -1790,7 +1806,7 @@ fn outcomes_configuration() -> EntitlementsChangedEvent {
     for reader in ["reporting-1", "portfolio-1", "compliance-1", "operations-1"] {
         c.entitlements.push(DatasetEntitlement {
             dataset: "kalshi-1:outcomes".into(),
-            instance: reader.into(),
+            instance_id: reader.into(),
             allowed: true,
             ..Default::default()
         });
@@ -1812,7 +1828,7 @@ fn outcome(
                 ..Default::default()
             }],
             source: Some(Source {
-                instance: "kalshi-1".into(),
+                instance_id: "kalshi-1".into(),
                 dataset: "kalshi-1:outcomes".into(),
                 ..Default::default()
             }),
@@ -2393,7 +2409,7 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
     )
     .unwrap();
     assert_eq!(for_person.prices.len(), 2);
-    assert!(asked(
+    let another = asked(
         "reporting-2",
         true,
         meridian_domain::v1::QueryLakeRequest {
@@ -2401,8 +2417,117 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
             ..request
         },
     )
-    .unwrap_err()
-    .contains("instance_id"));
+    .unwrap_err();
+    assert_eq!(sender_mismatch(&another), vec!["instance_id".to_string()]);
+}
+
+/// W10.10 and W10.7 ("the lake never answers `asked_source` without the want
+/// sent"): a query asks no source, so a dataset that could be asked and
+/// holds nothing for the subject is answered SOURCE_SILENT -- each such
+/// dataset, none passed over for the one a list read would ask first --
+/// and no want is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_asks_no_source_and_never_says_it_asked() {
+    let h = harness();
+    let mut wanted = h.bus.subscribe_every(service::OBSERVATIONS_WANTED);
+    for (from_date, to_date) in [("", ""), ("2026-10-07", "2026-10-07")] {
+        let answer = tokio::task::block_in_place(|| {
+            h.lake.query_lake(
+                meridian_domain::v1::QueryLakeRequest {
+                    kind: "prices".into(),
+                    subjects: vec![SubjectRef {
+                        entity_id: AAPL.into(),
+                        ..Default::default()
+                    }],
+                    from_date: from_date.into(),
+                    to_date: to_date.into(),
+                    ..Default::default()
+                },
+                &envelope("reporting-1", true, ""),
+            )
+        })
+        .unwrap();
+        assert!(answer.prices.is_empty());
+        let said: Vec<(&str, i32)> = answer
+            .unanswered
+            .iter()
+            .map(|u| (u.dataset.as_str(), u.reason))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("coinbase-1:daily", UnansweredReason::SourceSilent as i32),
+                ("kraken-1:daily", UnansweredReason::SourceSilent as i32),
+            ],
+            "a query of {from_date:?}: nothing was asked, and it says so"
+        );
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), wanted.recv())
+            .await
+            .is_err(),
+        "a query publishes no want"
+    );
+}
+
+/// The twin of the query above, through a list read (W10.7): the first
+/// dataset that can be asked is, ASKED_SOURCE with its one want published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_read_of_the_same_asks_the_source_and_says_so() {
+    let h = harness();
+    let mut wanted = h.bus.subscribe_every(service::OBSERVATIONS_WANTED);
+    let answer = read(
+        &h,
+        "reporting-1",
+        &[AAPL],
+        "2026-10-07",
+        SourceChoice::default(),
+        0,
+    );
+    let said: Vec<(&str, i32)> = answer
+        .unanswered
+        .iter()
+        .map(|u| (u.dataset.as_str(), u.reason))
+        .collect();
+    assert_eq!(
+        said,
+        vec![
+            ("coinbase-1:daily", UnansweredReason::AskedSource as i32),
+            ("kraken-1:daily", UnansweredReason::NotCovered as i32),
+        ]
+    );
+    let want = ObservationsWantedEvent::decode(&wanted.recv().await.unwrap().envelope.payload[..])
+        .unwrap();
+    assert_eq!(want.dataset, "coinbase-1:daily");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), wanted.recv())
+            .await
+            .is_err(),
+        "one want, of the one dataset asked"
+    );
+}
+
+/// Contract 31 (P31b-0, item 4): a row whose source names an instance other
+/// than the one recording it is REFUSAL_REASON_SENDER_MISMATCH, naming the
+/// row's field, and nothing is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_another_instance_s_source_names_is_a_sender_mismatch() {
+    let h = harness();
+    let refused = record(
+        &h,
+        "coinbase-1",
+        vec![close("kraken-1", "d5", BTC, "2026-10-05", "1")],
+        "",
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("not the instance recording it"),
+        "{refused}"
+    );
+    assert_eq!(
+        sender_mismatch(&refused),
+        vec!["prices[0].meta.source.instance_id".to_string()]
+    );
 }
 
 /// Contract v26 (W12.2): the analytics component reads for its client --
@@ -2562,7 +2687,7 @@ async fn a_datasets_liveness_is_kept_published_and_listed() {
         dataset: dataset.into(),
         venue_id: "VEN-01JA0000000000000CBEXC".into(),
         alive_at_ns: at,
-        instance: "someone-else".into(),
+        instance_id: "someone-else".into(),
     };
     let record = |items: Vec<DatasetLiveness>| {
         tokio::task::block_in_place(|| {
@@ -2579,7 +2704,10 @@ async fn a_datasets_liveness_is_kept_published_and_listed() {
         .liveness
         .unwrap();
     assert_eq!(event.alive_at_ns, NOW - 5);
-    assert_eq!(event.instance, "coinbase-1", "whose it is, the lake's word");
+    assert_eq!(
+        event.instance_id, "coinbase-1",
+        "whose it is, the lake's word"
+    );
     // An earlier one heard late changes nothing.
     assert_eq!(
         record(vec![alive("coinbase-1:daily", NOW - 9)])
