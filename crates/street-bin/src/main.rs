@@ -261,7 +261,11 @@ fn run() -> Result<(), String> {
 /// does nothing.
 fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
     match var("MERIDIAN_SERVING_DATABASE_URL") {
-        Some(serving) => meridian_member::grant_serving(migrating_url, &serving),
+        Some(serving) => meridian_member::grant_once_it_answers(
+            "the street store's database",
+            migrating_url,
+            || meridian_member::grant_serving(migrating_url, &serving),
+        ),
         None => Ok(()),
     }
 }

@@ -64,7 +64,11 @@ fn run() -> Result<(), String> {
         tracing::info!("the dashboard's schema is applied");
         // The table belongs to the role that just made it.
         return match var("MERIDIAN_SERVING_DATABASE_URL") {
-            Some(serving) => meridian_member::grant_serving(&url, &serving),
+            Some(serving) => {
+                meridian_member::grant_once_it_answers("the dashboard's database", &url, || {
+                    meridian_member::grant_serving(&url, &serving)
+                })
+            }
             None => Ok(()),
         };
     }

@@ -514,6 +514,45 @@ fn migrate_once_connected<S>(
     }
 }
 
+/// What a migration Job's container does once its schema is applied -- the
+/// serving role's grants, and on the conductor the components' logins on
+/// the brought database -- under the wait the migration itself has
+/// ([`migrate_once_it_answers`]): cut off by its database restarting or
+/// handing its primary on, waited for and done again once it answers, for
+/// at most [`MIGRATION_WAITS_AT_MOST`]. Each is idempotent, a grant made
+/// again and a login kept. Anything else it fails of fails at once, as
+/// before.
+///
+/// PR CI 48308985003's ha upgrade run: the second upgrade's roll stopped the
+/// database's primary as the conductor's container made the components'
+/// logins, a second after its schema was applied; that step had one attempt
+/// ("meridian_lake could not be made: connection closed"), and the Job, with
+/// no retries, failed a release whose every member then settled.
+pub fn grant_once_it_answers(
+    what: &str,
+    url: &str,
+    grant: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let brought = brought_database();
+    grant_once_connected(
+        what,
+        MIGRATION_WAITS_AT_MOST,
+        WAIT_AGAIN_AFTER,
+        || database_as_released(url, brought.as_ref()),
+        grant,
+    )
+}
+
+fn grant_once_connected(
+    what: &str,
+    at_most: Duration,
+    every: Duration,
+    answers: impl FnMut() -> Result<(), Wait>,
+    mut grant: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    migrate_once_connected(what, at_most, every, answers, |(), _| grant())
+}
+
 /// Whether a migration's failure is its connection cut by its database
 /// restarting or handing its primary on, not the migration failing: what
 /// the Postgres client says of a closed connection, a server shutting down
@@ -1754,7 +1793,7 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
-    use super::{migrate_once_connected, Wait};
+    use super::{grant_once_connected, migrate_once_connected, Wait};
 
     const EVERY: Duration = Duration::from_millis(1);
     const AT_MOST: Duration = Duration::from_secs(5);
@@ -2061,6 +2100,56 @@ mod tests {
             "it did not say why: {said}"
         );
         assert!(migrated.get() > 1, "it gave up without trying again");
+    }
+
+    /// PR CI 48308985003, the ha upgrade's second migration: the step after
+    /// the schema, the components' logins, cut off by the roll stopping the
+    /// primary, is done again once the database answers.
+    #[test]
+    fn a_grant_cut_off_by_its_database_restarting_is_made_again_once_it_answers() {
+        let (asked, granted) = (Cell::new(0), Cell::new(0));
+        let done = grant_once_connected(
+            "the database",
+            AT_MOST,
+            EVERY,
+            || {
+                asked.set(asked.get() + 1);
+                Ok(())
+            },
+            || {
+                granted.set(granted.get() + 1);
+                if granted.get() == 1 {
+                    Err("meridian_lake could not be made: connection closed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(done, Ok(()), "a grant cut off failed the migration");
+        assert_eq!(
+            (asked.get(), granted.get()),
+            (2, 2),
+            "not asked again and granted again once the database answered"
+        );
+    }
+
+    /// And one that fails of anything else fails at once, as a migration
+    /// does: no grant is tried again into a database that refused it.
+    #[test]
+    fn a_grant_that_fails_once_connected_fails_at_once() {
+        let granted = Cell::new(0);
+        let done = grant_once_connected(
+            "the database",
+            AT_MOST,
+            EVERY,
+            || Ok(()),
+            || {
+                granted.set(granted.get() + 1);
+                Err("grant usage on schema \"public\" to \"serving\": permission denied".into())
+            },
+        );
+        assert!(done.unwrap_err().contains("permission denied"));
+        assert_eq!(granted.get(), 1, "it was tried again");
     }
 
     /// Review c5s L3: a migration cut off near the end of its bound, applied
