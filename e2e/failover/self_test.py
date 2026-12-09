@@ -1522,6 +1522,154 @@ class ArchiveClaim(unittest.TestCase):
             self.assertEqual(made, [(run.UPGRADE_CLAIM, True)], "the ha upgrade's archive claim takes the group")
 
 
+class Nodes:
+    """`docker exec <node> crictl images` and the harness's own import
+    (image-load.sh), as the upgrade run calls them: each node's listing by
+    `held`, the images the import hands over added to the nodes in `arrive`."""
+
+    def __init__(self, held, arrive=()):
+        self.held, self.arrive, self.loaded = held, arrive, []
+
+    def __call__(self, *command, input=None, check=True, quiet=False):
+        import subprocess
+        if command[:2] == ("docker", "exec") and command[3:] == ("crictl", "images"):
+            rows = "".join(f"docker.io/library/{name} {tag} 0123456789ab 1MB\n"
+                           for name, _, tag in (i.partition(":") for i in self.held[command[2]]))
+            return subprocess.CompletedProcess(command, 0, f"IMAGE TAG IMAGE ID SIZE\n{rows}".encode(), b"")
+        if command[:1] == ("e2e/cluster/image-load.sh",):
+            self.loaded.append(command)
+            for node in self.arrive:
+                self.held[node] = sorted(set(self.held[node]) | set(command[3:]))
+            return subprocess.CompletedProcess(command, 0, b"image-load: handed over", b"")
+        raise AssertionError(f"{' '.join(command)} was not expected")
+
+
+class ImagesOnEveryNode(unittest.TestCase):
+    """What the K2b second-server run (base 0.1.852) met: agent-0 no longer
+    held meridian-runtime:local at the second upgrade, unused there while
+    rolled back to the published images, and the upgrade's preflight pod
+    sat in ImagePullBackOff to its Job's deadline. Before each upgrade and
+    rollback the upgrade run proves every node holds the runtime's and the
+    analytics' images, hands over again what one lacks, and stops naming the
+    node and the image where one still lacks it."""
+
+    OURS = ["meridian-runtime:local", "meridian-analytics:local"]
+    NODES = [{"metadata": {"name": "k3d-meridian-e2e-server-0"}}, {"metadata": {"name": "k3d-meridian-e2e-agent-0"}}]
+
+    def held(self, nodes, load="e2e/cluster/image-load.sh k3d meridian-e2e"):
+        checks = Checks()
+        with mock.patch.object(run, "run", nodes), mock.patch.object(run, "IMAGE_LOAD", load), \
+                mock.patch.object(run, "NODE_IMAGES", self.OURS), mock.patch.object(run, "nodes", lambda: self.NODES):
+            try:
+                run.images_on_every_node(checks, "before the second upgrade")
+                stopped = None
+            except SystemExit as said:
+                stopped = str(said)
+        return checks, stopped
+
+    def test_a_node_lacking_the_image_after_it_is_handed_over_again_stops_the_run_naming_both(self):
+        nodes = Nodes({"k3d-meridian-e2e-server-0": self.OURS, "k3d-meridian-e2e-agent-0": self.OURS[1:]})
+        checks, stopped = self.held(nodes)
+        self.assertEqual(nodes.loaded, [("e2e/cluster/image-load.sh", "k3d", "meridian-e2e", "meridian-runtime:local")])
+        failed = [what for ok, what in checks.said if not ok]
+        self.assertEqual(len(failed), 1, checks.said)
+        self.assertIn("k3d-meridian-e2e-agent-0 lacks meridian-runtime:local", failed[0])
+        self.assertIn("before the second upgrade", failed[0])
+        self.assertIn("k3d-meridian-e2e-agent-0 lacks meridian-runtime:local", stopped or "")
+
+    def test_a_node_lacking_the_image_is_handed_it_again_and_the_run_goes_on(self):
+        nodes = Nodes({"k3d-meridian-e2e-server-0": self.OURS, "k3d-meridian-e2e-agent-0": self.OURS[1:]},
+                      arrive=["k3d-meridian-e2e-agent-0"])
+        checks, stopped = self.held(nodes)
+        self.assertIsNone(stopped)
+        self.assertEqual(len(nodes.loaded), 1)
+        self.assertTrue(all(ok for ok, _ in checks.said) and checks.said, checks.said)
+        self.assertTrue(any("k3d-meridian-e2e-agent-0 lacked meridian-runtime:local" in n for n in checks.notes),
+                        checks.notes)
+
+    def test_every_node_holding_both_hands_nothing_over(self):
+        nodes = Nodes({"k3d-meridian-e2e-server-0": self.OURS, "k3d-meridian-e2e-agent-0": self.OURS})
+        checks, stopped = self.held(nodes)
+        self.assertIsNone(stopped)
+        self.assertEqual(nodes.loaded, [])
+        self.assertEqual([ok for ok, _ in checks.said], [True])
+
+    def test_a_cluster_on_the_daemon_that_built_the_images_is_not_asked(self):
+        nodes = Nodes({})
+        checks, stopped = self.held(nodes, load="")
+        self.assertIsNone(stopped)
+        self.assertEqual((nodes.loaded, checks.said), ([], []))
+
+    def test_each_upgrade_and_rollback_of_the_upgrade_run_is_preceded_by_it(self):
+        import inspect
+        for function in (run.upgraded_from_published, run.rolled_back_and_upgraded_again):
+            lines = inspect.getsource(function).splitlines()
+            applied = [n for n, line in enumerate(lines)
+                       if "= upgrade(" in line or "= rollback(" in line or 'pins_held("helm"' in line]
+            self.assertTrue(applied, function.__name__)
+            for before, n in zip([0] + applied, applied):
+                self.assertTrue(any("images_on_every_node(" in line for line in lines[before:n]),
+                                f"{function.__name__}: {lines[n].strip()}")
+
+
+class HookPodNeverRan(unittest.TestCase):
+    """The same run's second upgrade: its preflight's pod never started, so
+    `kubectl logs` had nothing, and the check said "the preflight said: "
+    with nothing; the Job controller deleted the pod at the deadline, and
+    only the Makefile's end-of-run capture held the reason. HookLog keeps
+    the pod's waiting reason and the Job's and pod's events beside the log."""
+
+    JOB = f"{run.FULL}-preflight"
+    POD = f"{run.FULL}-preflight-lx6mx"
+
+    def answer(self, pods, events):
+        import subprocess
+
+        def kubectl(*args, input=None, check=True, quiet=False):
+            said, code = "", 0
+            if args[0] == "logs":
+                said, code = "", 1
+            elif args[:2] == ("get", "pods") and f"job-name={self.JOB}" in args:
+                said = json.dumps({"items": pods()})
+            elif args[:2] == ("get", "events"):
+                about = next(a.partition("=")[2] for a in args if a.startswith("involvedObject.name="))
+                said = json.dumps({"items": [e for e in events if e["involvedObject"]["name"] == about]})
+            elif args[:2] in (("get", "endpoints"), ("get", "pod")):
+                said = "{}" if "json" in args else ""
+            else:
+                raise AssertionError(f"kubectl {' '.join(args)} was not expected")
+            return subprocess.CompletedProcess(args, code, said.encode(), b"")
+        return kubectl
+
+    def test_a_pod_in_image_pull_back_off_leaves_its_reason_and_events(self):
+        pod = {"metadata": {"name": self.POD}, "spec": {"nodeName": "k3d-meridian-e2e-agent-0"},
+               "status": {"phase": "Pending", "containerStatuses": [{"name": "preflight", "state": {"waiting": {
+                   "reason": "ImagePullBackOff", "message": 'Back-off pulling image "meridian-runtime:local"'}}}]}}
+        there = [pod]
+        events = [{"involvedObject": {"kind": "Pod", "name": self.POD}, "reason": "Failed",
+                   "message": "pull access denied", "lastTimestamp": "2026-12-08T04:29:15Z"},
+                  {"involvedObject": {"kind": "Job", "name": self.JOB}, "reason": "DeadlineExceeded",
+                   "message": "Job was active longer than specified deadline", "lastTimestamp": "2026-12-08T04:34:13Z"}]
+        with mock.patch.object(run, "kubectl", self.answer(lambda: list(there), events)):
+            with run.HookLog("preflight") as hook:
+                deadline = time.time() + 10
+                while not hook.why and time.time() < deadline:
+                    time.sleep(0.1)
+                there.clear()  # deleted at the deadline
+        told = hook.told()
+        for said in ("ImagePullBackOff", "k3d-meridian-e2e-agent-0", "pull access denied", "DeadlineExceeded"):
+            self.assertIn(said, told)
+        self.assertEqual(hook.said, "")
+
+    def test_a_pod_that_ran_is_told_by_its_log_alone(self):
+        pod = {"metadata": {"name": self.POD}, "status": {"phase": "Running", "containerStatuses": [
+            {"name": "preflight", "state": {"running": {}}}]}}
+        with mock.patch.object(run, "kubectl", self.answer(lambda: [pod], [])):
+            with run.HookLog("preflight") as hook:
+                time.sleep(1.5)
+        self.assertEqual((hook.why, hook.told()), ("", "(nothing read)"))
+
+
 class RolledBackBroker(unittest.TestCase):
     """What core#209's PR CI 48154522731 (upgrade, ha) met: a rollback across
     the broker's change of user replaced server 2 alone, which ran as root
