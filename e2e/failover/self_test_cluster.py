@@ -1,0 +1,744 @@
+"""The failover harness's own tests of the broker, its disk, the nodes and the
+upgrades, no cluster. Run with the rest by self_test.py (`make e2e-harness-check`)."""
+
+import json
+import os
+import time
+import unittest
+from unittest import mock
+
+from stand_ins import Checks, held  # noqa: E402  (first: it puts the harness on the path)
+import run  # noqa: E402
+
+
+class Roll:
+    """kubectl as `jetstream_rolled` calls it: the broker's roll outlives
+    its first `rollout status` (exit 1) and finishes on the next; its
+    servers' previous containers have logs. Every call is recorded."""
+
+    def __init__(self):
+        self.calls, self.statuses = [], 0
+
+    def __call__(self, *args, input=None, check=True, quiet=False):
+        import json
+        import subprocess
+        self.calls.append(" ".join(args))
+        said, code = "", 0
+        if args[:2] == ("rollout", "status") and args[2].startswith("statefulset/"):
+            self.statuses += 1
+            code = 1 if self.statuses == 1 else 0
+        elif args[:2] == ("rollout", "status") or args[:2] == ("rollout", "restart"):
+            pass
+        elif args[:2] == ("get", "pods") and "meridian.dev/component=broker" in args[3]:
+            said = json.dumps({"items": [{"metadata": {"name": f"{run.FULL}-broker-{i}"}} for i in range(3)]})
+        elif args[:2] == ("get", "pods"):
+            said = json.dumps({"items": []})
+        elif args[0] == "get" and args[1].startswith("statefulset/"):
+            said = json.dumps({"spec": {"replicas": 3}, "status": {
+                "readyReplicas": 3, "updatedReplicas": 3, "currentRevision": "b", "updateRevision": "b"}})
+        elif args[0] == "logs" and "--previous" in args:
+            said = "[1] JetStream cluster not current with the meta leader\n"
+        else:
+            raise AssertionError(f"kubectl {' '.join(args)} was not expected")
+        return subprocess.CompletedProcess(args, code, said.encode(), b"")
+
+
+class BrokerRolledLate(unittest.TestCase):
+    """PR #147's scaled run: the broker's roll outlived its 300 s, the run
+    went straight on to the shard section, and the servers' previous logs
+    were lost. Now the check fails, then each server's previous lines and
+    health are printed and the run waits for the set rolled and ready
+    before anything after it."""
+
+    def test_a_roll_past_its_wait_fails_then_says_why_and_waits_for_it_rolled_and_ready(self):
+        roll, checks = Roll(), Checks()
+        asked = []
+        with mock.patch.object(run, "kubectl", roll), \
+                mock.patch.object(run, "monitored", lambda server, paths: asked.append(server) or {
+                    "/healthz": (503, '{"status":"unavailable"}')}), \
+                mock.patch.object(run.time, "sleep", lambda _: None):
+            run.jetstream_rolled(checks)
+        self.assertIn((False, "broker: its servers restarted one at a time"), checks.said)
+        previous = [c for c in roll.calls if c.startswith("logs ") and "--previous" in c]
+        self.assertEqual(len(previous), 3)
+        self.assertEqual(len(asked), 3)
+        statuses = [i for i, c in enumerate(roll.calls) if c.startswith("rollout status statefulset/")]
+        self.assertEqual(len(statuses), 2)
+        ready = max(i for i, c in enumerate(roll.calls) if c.startswith("get statefulset/"))
+        analytics = roll.calls.index(f"rollout restart deployment/{run.FULL}-analytics-coordinator")
+        self.assertLess(statuses[1], analytics)
+        self.assertLess(ready, analytics)
+
+
+class NoLossAllowed(unittest.TestCase):
+    """Roadmap v31a item 10: the ha whole-run check passed a lake row lost
+    after it was acknowledged, as a note (`lake_may_lose`, fault 7). No
+    caller may allow loss now: in every profile a lost acknowledged row
+    fails the check and names the row."""
+
+    def lost(self, lake_lost):
+        return {"book": {"acknowledged": 3, "lost": [], "lost_s": 0, "by_database": {"each": [3], "none": 0}},
+                "lake": {"acknowledged": 5, "lost": lake_lost, "lost_s": 0.4,
+                         "by_database": {"each": [5 - len(lake_lost)], "none": len(lake_lost)}}}
+
+    def test_no_caller_can_allow_the_lake_to_lose(self):
+        import inspect
+        self.assertNotIn("lake_may_lose", inspect.signature(run.driver_rpo_held).parameters)
+
+    def test_a_lake_row_lost_in_the_ha_whole_run_fails_and_is_named(self):
+        for profile in ("ha", "tolerant"):
+            checks = Checks()
+            with mock.patch.object(run, "PROFILE", profile):
+                run.driver_rpo_held(checks, "the whole run", rpo=self.lost(["price 7"]))
+            failed = [what for ok, what in checks.said if not ok]
+            self.assertEqual(len(failed), 1, (profile, checks.said))
+            self.assertIn("every price the lake acknowledged is in it (1 lost: price 7", failed[0])
+
+
+class Broker:
+    """The broker's one server as the crash loop sees it: each crash
+    restarts it; `back` says, by crash, whether the stores answer again."""
+
+    def __init__(self, back=lambda n: True, history=""):
+        self.crashes, self.back, self.history, self.rpo = 0, back, history, []
+        self.claims = []
+
+    def patched(self):
+        return [
+            mock.patch.object(run, "pods", lambda component: [
+                {"metadata": {"name": f"{run.FULL}-broker-0"},
+                 "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]),
+            mock.patch.object(run, "crash", self.crash),
+            mock.patch.object(run, "restarts", lambda pod: self.crashes),
+            mock.patch.object(run, "answering", lambda component: {"answers": {"ok": True}}
+                              if self.back(self.crashes) else None),
+            mock.patch.object(run, "acked_since", lambda began_ms: self.back(self.crashes)),
+            mock.patch.object(run, "members_settled", lambda component: True),
+            mock.patch.object(run, "driver_rpo_held", lambda s, after: self.rpo.append(after)),
+            mock.patch.object(run, "driver_file", lambda instance, path: self.history),
+            mock.patch.object(run, "claim", lambda s, *said: self.claims.append(said)),
+            mock.patch.object(run, "DRIVEN", True),
+            mock.patch.object(run.time, "sleep", lambda _: None),
+        ]
+
+    def crash(self, pod, component):
+        assert component == "broker", component
+        self.crashes += 1
+
+    def loop(self, checks):
+        patches = self.patched()
+        for patch in patches:
+            patch.start()
+        try:
+            run.FAILURES["broker-crash-loop"](checks)
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+
+
+class BrokerCrashLoop(unittest.TestCase):
+    """Roadmap v31a item 6a: the broker's server crashed five times in a
+    row, a NIGHT class (failover-repeat, by hand) and no profile's
+    default. Each crash held to the tolerant broker bound, 60 s, and then
+    no acknowledged write lost and none doubled."""
+
+    def test_a_night_class_in_no_profiles_default(self):
+        self.assertIn("broker-crash-loop", run.FAILURES)
+        for profile, failures in run.DEFAULT_FAILURES.items():
+            self.assertNotIn("broker-crash-loop", failures, profile)
+        self.assertIn("broker-crash-loop", run.RPO_IN_CLASS)
+
+    def test_five_crashes_each_back_within_60_s_none_lost_none_doubled(self):
+        broker, checks = Broker(history='{:type :ok, :f :txn, :value [[:r "book/ACC-DRIVE-1" [1 2 3]]]}\n'), Checks()
+        broker.loop(checks)
+        self.assertEqual(broker.crashes, 5)
+        self.assertEqual(broker.rpo, [f"broker-crash-loop: crash {n} of 5" for n in range(1, 6)])
+        self.assertTrue(all(ok for ok, _ in checks.said), checks.said)
+        for n in range(1, 6):
+            self.assertTrue(any(f"crash {n} of 5" in what and "within 60s" in what for _, what in checks.said),
+                            (n, checks.said))
+
+    def test_a_crash_not_back_within_60_s_fails_naming_it_and_ends_the_loop(self):
+        broker, checks = Broker(back=lambda n: n < 4), Checks()
+        with mock.patch.object(run, "happens", lambda ready, seconds, every=2.0: ready()):
+            broker.loop(checks)
+        self.assertEqual(broker.crashes, 4)
+        failed = [what for ok, what in checks.said if not ok]
+        self.assertEqual(len(failed), 1, checks.said)
+        self.assertIn("broker-crash-loop: crash 4 of 5", failed[0])
+        self.assertIn("within 60s", failed[0])
+
+    def test_a_crash_not_back_within_60_s_is_claimed_as_not_held(self):
+        """The 4b-restarts review, finding 6: the crash that missed its
+        bound left no figure, so the ledger held only the crashes that made
+        it. It is claimed too: past its bound, and said not recovered."""
+        broker, checks, now = Broker(back=lambda n: n < 4), Checks(), [1000.0]
+
+        def happens(ready, seconds, every=2.0):
+            # Given up only once the whole wait has passed.
+            if not ready():
+                now[0] += seconds + 0.5
+                return False
+            return True
+        with mock.patch.object(run, "happens", happens), mock.patch.object(run.time, "time", lambda: now[0]):
+            broker.loop(checks)
+        self.assertEqual([said[4]["crash"] for said in broker.claims], [1, 2, 3, 4], broker.claims)
+        failure, component, seconds, bound, extra = broker.claims[-1]
+        self.assertEqual((failure, component, bound), ("broker-crash-loop", "bor", 60))
+        self.assertGreater(seconds, bound)
+        self.assertIs(extra["recovered"], False)
+        self.assertTrue(all("recovered" not in said[4] for said in broker.claims[:-1]), broker.claims)
+
+    def test_an_order_read_twice_in_its_account_fails_naming_it(self):
+        history = ('{:type :ok, :f :txn, :value [[:r "book/ACC-DRIVE-1" [1 2 2 3]]], :process 0}\n'
+                   '{:type :ok, :f :txn, :value [[:r "book/ACC-DRIVE-2" [4 5]]], :process 0}\n'
+                   '{:type :invoke, :f :txn, :value [[:r "book/ACC-DRIVE-3" nil]], :process 0}\n')
+        self.assertEqual(run.doubled(history), ["book/ACC-DRIVE-1: 2"])
+        broker, checks = Broker(history=history), Checks()
+        broker.loop(checks)
+        failed = [what for ok, what in checks.said if not ok]
+        self.assertEqual(len(failed), 5, checks.said)
+        self.assertIn("book/ACC-DRIVE-1: 2", failed[0])
+
+
+class BrokerDiskFull(unittest.TestCase):
+    """Fault 1 (ruled 2026-11-27): the broker's disk full, every JetStream
+    server's store on one bounded filesystem, a NIGHT class in ha alone
+    (failover-repeat, by hand) and no profile's default."""
+
+    def test_a_night_class_in_no_profiles_default(self):
+        self.assertIn("broker-disk-full", run.FAILURES)
+        for profile, failures in run.DEFAULT_FAILURES.items():
+            self.assertNotIn("broker-disk-full", failures, profile)
+        self.assertIn("broker-disk-full", run.RPO_IN_CLASS)
+
+    def test_asked_for_by_name_in_ha_alone(self):
+        for profile, failure, asked in (("ha", "broker-disk-full", True), ("ha", "zone,broker-disk-full", True),
+                                        ("ha", "", False), ("ha", "write-ahead-bound", False),
+                                        ("tolerant", "broker-disk-full", False)):
+            with mock.patch.object(run, "PROFILE", profile), mock.patch.dict(os.environ, {"FAILURE": failure}):
+                self.assertIs(run.broker_disk_asked(), asked, (profile, failure))
+
+    def mounted(self, said, total=1_000_000):
+        checks = Checks()
+        with mock.patch.object(run, "jetstream_servers", lambda: list(said)), \
+                mock.patch.object(run, "disk_of", lambda pod: said[pod]), \
+                mock.patch.object(run, "host_disk", lambda: (total, total // 2)):
+            run.broker_disk_mounted(checks)
+        return [(ok, what) for ok, what in checks.said if "stores on the bounded filesystem" in what]
+
+    def test_every_server_s_store_on_the_bounded_filesystem_holds(self):
+        said = {f"js-{n}": (1_000_000, 400_000, "/dev/loop3") for n in range(3)}
+        self.assertEqual([ok for ok, _ in self.mounted(said)], [True])
+
+    def test_a_server_s_store_on_another_filesystem_fails(self):
+        said = {"js-0": (1_000_000, 1, "/dev/loop3"), "js-1": (1_000_000, 1, "/dev/loop3"),
+                "js-2": (72_000_000_000, 1, "overlay")}
+        self.assertEqual([ok for ok, _ in self.mounted(said)], [False])
+        said["js-2"] = None
+        self.assertEqual([ok for ok, _ in self.mounted(said)], [False])
+
+    def test_fewer_than_three_servers_fails(self):
+        said = {f"js-{n}": (1_000_000, 1, "/dev/loop3") for n in range(2)}
+        self.assertEqual([ok for ok, _ in self.mounted(said)], [False])
+
+    def test_each_server_s_volume_bound_ahead_to_its_claim_on_the_filesystem(self):
+        import json
+        import tempfile
+        applied = []
+        with tempfile.TemporaryDirectory() as disk, mock.patch.object(run, "BROKER_DISK", disk), \
+                mock.patch.object(run, "SHAPE", "ha"), \
+                mock.patch.object(run, "run", lambda *command, input=None, **_: applied.append((command, input))):
+            run.broker_disk_volumes(3)
+            for n in range(3):
+                self.assertEqual(os.stat(os.path.join(disk, f"jetstream-{n}")).st_mode & 0o777, 0o777)
+        (command, body), = applied
+        self.assertEqual(command, ("kubectl", "apply", "-f", "-"))
+        volumes = json.loads(body)["items"]
+        self.assertEqual([v["spec"]["claimRef"]["name"] for v in volumes],
+                         [f"jetstream-{run.FULL}-broker-jetstream-{n}" for n in range(3)])
+        self.assertTrue(all(v["spec"]["storageClassName"] == run.BROKER_DISK_CLASS for v in volumes))
+        self.assertTrue(all(v["spec"]["hostPath"]["path"].startswith(disk) for v in volumes))
+
+
+class DiskFull:
+    """The class's world, its clock stood in for: the broker refuses a
+    price `refused_after` s into the fault, the notice is filed
+    `notice_after` s after the first refusal (None: never), the lake
+    acknowledges again `back_after` s after the room is given (None:
+    never); the prices lost, the gaps and what the broker said given."""
+
+    def __init__(self, refused_after=4, notice_after=50, back_after=20, lost=(), gaps=(), said=None,
+                 made_again=False, raise_in_fill=False):
+        self.now = [1_000_000.0]
+        self.refused_after, self.notice_after, self.back_after = refused_after, notice_after, back_after
+        self.lost, self.gaps, self.said, self.made_again = list(lost), list(gaps), said or {}, made_again
+        self.raise_in_fill, self.rooms, self.claims = raise_in_fill, 0, []
+        self.start = self.now[0]
+
+    def refused(self, began_ms):
+        at = self.start + self.refused_after
+        return [(int(at * 1000), "UNAVAILABLE: no space")] if self.now[0] >= at else []
+
+    def notices(self, since_ns):
+        if self.notice_after is None:
+            return []
+        at = self.start + self.refused_after + self.notice_after
+        return [int(at * 1e9)] if self.now[0] >= at else []
+
+    def acked_after(self, at_ms):
+        if self.back_after is None or self.room_at is None:
+            return None
+        at = self.room_at + self.back_after
+        return int(at * 1000) if self.now[0] >= at else None
+
+    def fill(self):
+        if self.raise_in_fill:
+            raise SystemExit("kubectl exec failed")
+        return 1 << 30
+
+    def give_room(self):
+        self.rooms += 1
+        self.room_at = self.now[0]
+
+    def run(self):
+        self.room_at = None
+        checks = Checks()
+        acked = {f"price {n}": int((self.start + n) * 1000) for n in range(1, 30)}
+        patches = [
+            mock.patch.object(run, "PROFILE", "ha"), mock.patch.object(run, "BROKER_DISK", "/disk"),
+            mock.patch.object(run, "DRIVEN", True),
+            mock.patch.object(run, "broker_disk_mounted", lambda s: True),
+            mock.patch.object(run, "wait_for", lambda *a, **k: None),
+            mock.patch.object(run, "fill_disk", self.fill), mock.patch.object(run, "give_room", self.give_room),
+            mock.patch.object(run, "host_disk", lambda: (1 << 30, 0)),
+            mock.patch.object(run, "prices_refused", self.refused),
+            mock.patch.object(run, "refused_notices", self.notices),
+            mock.patch.object(run, "price_acked_after", self.acked_after),
+            mock.patch.object(run, "store_logs_at_first_refusal", lambda *a: None),
+            mock.patch.object(run, "broker_disk_said", lambda began: self.said),
+            mock.patch.object(run, "lake_said_since", lambda began: {
+                "lake-0": run.MADE_AGAIN if self.made_again else ""}),
+            mock.patch.object(run, "gap_windows", lambda dataset, since: self.gaps),
+            mock.patch.object(run, "gaps_found_in", lambda dataset, since: {}),
+            mock.patch.object(run, "store_rpo", lambda: {"book": {"lost": []}, "lake": {"lost": self.lost}}),
+            mock.patch.object(run, "driver_acked", lambda: {"price": acked}),
+            mock.patch.object(run, "claim", lambda s, *said: self.claims.append(said)),
+            mock.patch.object(run, "figure", lambda *a, **k: None),
+            mock.patch.object(run.time, "time", lambda: self.now[0]),
+            mock.patch.object(run.time, "sleep", lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)),
+        ]
+        for patch in patches:
+            patch.start()
+        try:
+            run.FAILURES["broker-disk-full"](checks)
+        except SystemExit:
+            pass
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+        return checks
+
+    def failed(self, checks):
+        return [what for ok, what in checks.said if not ok]
+
+
+class BrokerDiskFullAsserted(unittest.TestCase):
+    """The class's assertions (the spec's row, its bounds candidates): the
+    standing notice within 2 minutes of the first refusal, the lake's
+    writes acknowledged again within 2 minutes of the room given back, no
+    acknowledged price missing outside a marked gap, and a stream deleted
+    as orphaned coming out as a gap."""
+
+    def test_all_held_is_green_and_the_room_given_back_once(self):
+        world = DiskFull()
+        checks = world.run()
+        self.assertEqual(world.failed(checks), [])
+        self.assertEqual(world.rooms, 1)
+        (failure, component, seconds, bound, extra), = world.claims
+        self.assertEqual((failure, component, bound), ("broker-disk-full", "lake", 120))
+        self.assertLessEqual(seconds, 120)
+        self.assertGreaterEqual(extra["held_s"], 90)
+
+    def test_no_notice_fails_naming_its_bound(self):
+        world = DiskFull(notice_after=None)
+        failed = world.failed(world.run())
+        self.assertEqual(len(failed), 1, failed)
+        self.assertIn("the standing notice (component-write-ahead-refused) within 120s", failed[0])
+        self.assertIn("none within", failed[0])
+
+    def test_a_late_notice_fails_and_says_how_late(self):
+        failed = DiskFull(notice_after=150).failed(DiskFull(notice_after=150).run())
+        self.assertEqual(len(failed), 1, failed)
+        self.assertRegex(failed[0], r"\(15\d(\.\d)?s\)")
+
+    def test_writes_never_acknowledged_again_are_claimed_past_the_bound(self):
+        world = DiskFull(back_after=None)
+        world.run()
+        (_, _, seconds, bound, extra), = world.claims
+        self.assertGreater(seconds, bound)
+        self.assertIs(extra["acknowledged_again"], False)
+
+    def test_how_long_the_lake_took_to_acknowledge_again_is_said(self):
+        world = DiskFull(back_after=211)
+        checks = world.run()
+        self.assertTrue(any("acknowledged a price again 21" in note and "after the room given back" in note
+                            for note in checks.notes), checks.notes)
+
+    def test_a_lost_price_inside_a_marked_gap_holds_and_outside_fails(self):
+        # Acknowledged at the start + n s; the gap marks 20 s to 30 s in.
+        gap = [(int((1_000_000 + 20) * 1e9), int((1_000_000 + 30) * 1e9))]
+        inside = DiskFull(lost=["price 25"], gaps=gap)
+        self.assertEqual(inside.failed(inside.run()), [])
+        outside = DiskFull(lost=["price 5"], gaps=gap)
+        failed = outside.failed(outside.run())
+        self.assertEqual(len(failed), 1, failed)
+        self.assertIn("1 of them in no gap: price 5", failed[0])
+
+    def test_a_stream_deleted_as_orphaned_without_a_gap_fails(self):
+        said = {"js-0": ["[WRN] Detected orphaned stream '$G > LAKE_WRITE_AHEAD', will cleanup"]}
+        for world in (DiskFull(said=said), DiskFull(made_again=True)):
+            failed = world.failed(world.run())
+            self.assertEqual(len(failed), 1, failed)
+            self.assertIn("deleted as orphaned", failed[0])
+        held = DiskFull(said=said, gaps=[(1, 2)])
+        self.assertEqual(held.failed(held.run()), [])
+
+    def test_the_room_is_given_back_whatever_stops_the_fill(self):
+        world = DiskFull(raise_in_fill=True)
+        world.run()
+        self.assertEqual(world.rooms, 1)
+
+    def test_a_price_outside_every_gap_s_span_is_named(self):
+        acked = {"a": 100_000, "b": 200_000}
+        windows = [(99_000 * 10**6, 99_500 * 10**6)]
+        self.assertEqual(run.outside_gaps(["a", "b"], acked, windows), ["b"])
+
+
+
+class GapNotices(unittest.TestCase):
+    """What core#160's PR CI 46136597669 (failover, ha) met: the dashboard's
+    words for a gap not yet tied to a dataset became "GAP-…: rows held …", and
+    `gap_notices` keyed that notice "GAP-…:", so the gap's notice was not found.
+    A notice is keyed by its gap's ID however its words go on."""
+
+    def test_each_notice_is_keyed_by_its_gaps_id_whatever_follows_it(self):
+        said = ("GAP-01A: rows held in the lake's write-ahead stream from x to y (stream time) were lost.|10|local|alice\n"
+                "GAP-01B in drive-data:drive, valid from x to y: unrecovered. Rows held …|20|local|alice")
+        with mock.patch.object(run, "psql", lambda *a, **k: said):
+            found = run.gap_notices()
+        self.assertEqual(sorted(found), ["GAP-01A", "GAP-01B"])
+        self.assertEqual(found["GAP-01A"], [(10, "local|alice")])
+
+
+class ArchiveClaim(unittest.TestCase):
+    """What core#209's PR CI 48154522731 (reconfigure) met: the WAL archive
+    turned on for the first time on a claim whose volume was a hostPath
+    directory, made by root and given no group, where the archive's
+    container, the database's user, could not make its directory. The
+    reconfigure run's claim is on a `local` volume, which takes the pod's
+    group; the ha upgrade's, where the published chart's root archive makes
+    the directory first, stays a hostPath volume."""
+
+    def test_the_reconfigure_runs_archive_claim_is_on_a_volume_that_takes_the_group(self):
+        hostpath = run.shared_volume("v", "c", "/shared/ns", False)["spec"]
+        local = run.shared_volume("v", "c", "/shared/ns", True)["spec"]
+        self.assertEqual(hostpath["hostPath"], {"path": "/shared/ns", "type": "DirectoryOrCreate"})
+        self.assertNotIn("local", hostpath)
+        self.assertEqual(local["local"], {"path": "/shared/ns"})
+        self.assertNotIn("hostPath", local)
+        self.assertIn("nodeAffinity", local)
+        made = []
+        with mock.patch.object(run, "SHARED_PATH", "/shared"), \
+                mock.patch.object(run, "server_node", lambda: "node-0"), \
+                mock.patch.object(run, "run", lambda *a, **k: made.append(("run", a))), \
+                mock.patch.object(run, "kubectl", lambda *a, **k: made.append(
+                    ("kubectl", a, json.loads(k["input"]) if k.get("input") else None))):
+            run.shared_claim(run.RESTORE_CLAIM, takes_group=True)
+            taken = [m[2]["spec"] for m in made if m[0] == "kubectl" and m[2] and m[2]["kind"] == "PersistentVolume"]
+            self.assertIn(("run", ("docker", "exec", "node-0", "mkdir", "-p", f"/shared/{run.NAMESPACE}")), made)
+            self.assertIn("local", taken[0])
+            made.clear()
+            run.shared_claim(run.UPGRADE_CLAIM)
+            taken = [m[2]["spec"] for m in made if m[0] == "kubectl" and m[2] and m[2]["kind"] == "PersistentVolume"]
+            self.assertIn("hostPath", taken[0])
+            self.assertFalse([m for m in made if m[0] == "run"])
+            made.clear()
+            with mock.patch.object(run, "shared_claim", lambda claim, takes_group=False: made.append((claim, takes_group))):
+                run.upgrade_archive()
+            self.assertEqual(made, [(run.UPGRADE_CLAIM, True)], "the ha upgrade's archive claim takes the group")
+
+
+class Nodes:
+    """`docker exec <node> crictl images` and the harness's own import
+    (image-load.sh), as the upgrade run calls them: each node's listing by
+    `held`, the images the import hands over added to the nodes in `arrive`."""
+
+    def __init__(self, held, arrive=()):
+        self.held, self.arrive, self.loaded = held, arrive, []
+
+    def __call__(self, *command, input=None, check=True, quiet=False):
+        import subprocess
+        if command[:2] == ("docker", "exec") and command[3:] == ("crictl", "images"):
+            rows = "".join(f"docker.io/library/{name} {tag} 0123456789ab 1MB\n"
+                           for name, _, tag in (i.partition(":") for i in self.held[command[2]]))
+            return subprocess.CompletedProcess(command, 0, f"IMAGE TAG IMAGE ID SIZE\n{rows}".encode(), b"")
+        if command[:1] == ("e2e/cluster/image-load.sh",):
+            self.loaded.append(command)
+            for node in self.arrive:
+                self.held[node] = sorted(set(self.held[node]) | set(command[3:]))
+            return subprocess.CompletedProcess(command, 0, b"image-load: handed over", b"")
+        raise AssertionError(f"{' '.join(command)} was not expected")
+
+
+class ImagesOnEveryNode(unittest.TestCase):
+    """What the K2b second-server run (base 0.1.852) met: agent-0 no longer
+    held meridian-runtime:local at the second upgrade, unused there while
+    rolled back to the published images, and the upgrade's preflight pod
+    sat in ImagePullBackOff to its Job's deadline. Before each upgrade and
+    rollback the upgrade run proves every node holds the runtime's and the
+    analytics' images, hands over again what one lacks, and stops naming the
+    node and the image where one still lacks it."""
+
+    OURS = ["meridian-runtime:local", "meridian-analytics:local"]
+    NODES = [{"metadata": {"name": "k3d-meridian-e2e-server-0"}}, {"metadata": {"name": "k3d-meridian-e2e-agent-0"}}]
+
+    def held(self, nodes, load="e2e/cluster/image-load.sh k3d meridian-e2e"):
+        checks = Checks()
+        with mock.patch.object(run, "run", nodes), mock.patch.object(run, "IMAGE_LOAD", load), \
+                mock.patch.object(run, "NODE_IMAGES", self.OURS), mock.patch.object(run, "nodes", lambda: self.NODES):
+            try:
+                run.images_on_every_node(checks, "before the second upgrade")
+                stopped = None
+            except SystemExit as said:
+                stopped = str(said)
+        return checks, stopped
+
+    def test_a_node_lacking_the_image_after_it_is_handed_over_again_stops_the_run_naming_both(self):
+        nodes = Nodes({"k3d-meridian-e2e-server-0": self.OURS, "k3d-meridian-e2e-agent-0": self.OURS[1:]})
+        checks, stopped = self.held(nodes)
+        self.assertEqual(nodes.loaded, [("e2e/cluster/image-load.sh", "k3d", "meridian-e2e", "meridian-runtime:local")])
+        failed = [what for ok, what in checks.said if not ok]
+        self.assertEqual(len(failed), 1, checks.said)
+        self.assertIn("k3d-meridian-e2e-agent-0 lacks meridian-runtime:local", failed[0])
+        self.assertIn("before the second upgrade", failed[0])
+        self.assertIn("k3d-meridian-e2e-agent-0 lacks meridian-runtime:local", stopped or "")
+
+    def test_a_node_lacking_the_image_is_handed_it_again_and_the_run_goes_on(self):
+        nodes = Nodes({"k3d-meridian-e2e-server-0": self.OURS, "k3d-meridian-e2e-agent-0": self.OURS[1:]},
+                      arrive=["k3d-meridian-e2e-agent-0"])
+        checks, stopped = self.held(nodes)
+        self.assertIsNone(stopped)
+        self.assertEqual(len(nodes.loaded), 1)
+        self.assertTrue(all(ok for ok, _ in checks.said) and checks.said, checks.said)
+        self.assertTrue(any("k3d-meridian-e2e-agent-0 lacked meridian-runtime:local" in n for n in checks.notes),
+                        checks.notes)
+
+    def test_every_node_holding_both_hands_nothing_over(self):
+        nodes = Nodes({"k3d-meridian-e2e-server-0": self.OURS, "k3d-meridian-e2e-agent-0": self.OURS})
+        checks, stopped = self.held(nodes)
+        self.assertIsNone(stopped)
+        self.assertEqual(nodes.loaded, [])
+        self.assertEqual([ok for ok, _ in checks.said], [True])
+
+    def test_a_cluster_on_the_daemon_that_built_the_images_is_not_asked(self):
+        nodes = Nodes({})
+        checks, stopped = self.held(nodes, load="")
+        self.assertIsNone(stopped)
+        self.assertEqual((nodes.loaded, checks.said), ([], []))
+
+    def test_each_upgrade_and_rollback_of_the_upgrade_run_is_preceded_by_it(self):
+        import inspect
+        for function in (run.upgraded_from_published, run.rolled_back_and_upgraded_again):
+            lines = inspect.getsource(function).splitlines()
+            applied = [n for n, line in enumerate(lines)
+                       if "= upgrade(" in line or "= rollback(" in line or 'pins_held("helm"' in line]
+            self.assertTrue(applied, function.__name__)
+            for before, n in zip([0] + applied, applied):
+                self.assertTrue(any("images_on_every_node(" in line for line in lines[before:n]),
+                                f"{function.__name__}: {lines[n].strip()}")
+
+
+class HookPodNeverRan(unittest.TestCase):
+    """The same run's second upgrade: its preflight's pod never started, so
+    `kubectl logs` had nothing, and the check said "the preflight said: "
+    with nothing; the Job controller deleted the pod at the deadline, and
+    only the Makefile's end-of-run capture held the reason. HookLog keeps
+    the pod's waiting reason and the Job's and pod's events beside the log."""
+
+    JOB = f"{run.FULL}-preflight"
+    POD = f"{run.FULL}-preflight-lx6mx"
+
+    def answer(self, pods, events):
+        import subprocess
+
+        def kubectl(*args, input=None, check=True, quiet=False):
+            said, code = "", 0
+            if args[0] == "logs":
+                said, code = "", 1
+            elif args[:2] == ("get", "pods") and f"job-name={self.JOB}" in args:
+                said = json.dumps({"items": pods()})
+            elif args[:2] == ("get", "events"):
+                about = next(a.partition("=")[2] for a in args if a.startswith("involvedObject.name="))
+                said = json.dumps({"items": [e for e in events if e["involvedObject"]["name"] == about]})
+            elif args[:2] in (("get", "endpoints"), ("get", "pod")):
+                said = "{}" if "json" in args else ""
+            else:
+                raise AssertionError(f"kubectl {' '.join(args)} was not expected")
+            return subprocess.CompletedProcess(args, code, said.encode(), b"")
+        return kubectl
+
+    def test_a_pod_in_image_pull_back_off_leaves_its_reason_and_events(self):
+        pod = {"metadata": {"name": self.POD}, "spec": {"nodeName": "k3d-meridian-e2e-agent-0"},
+               "status": {"phase": "Pending", "containerStatuses": [{"name": "preflight", "state": {"waiting": {
+                   "reason": "ImagePullBackOff", "message": 'Back-off pulling image "meridian-runtime:local"'}}}]}}
+        there = [pod]
+        events = [{"involvedObject": {"kind": "Pod", "name": self.POD}, "reason": "Failed",
+                   "message": "pull access denied", "lastTimestamp": "2026-12-08T04:29:15Z"},
+                  {"involvedObject": {"kind": "Job", "name": self.JOB}, "reason": "DeadlineExceeded",
+                   "message": "Job was active longer than specified deadline", "lastTimestamp": "2026-12-08T04:34:13Z"}]
+        with mock.patch.object(run, "kubectl", self.answer(lambda: list(there), events)):
+            with run.HookLog("preflight") as hook:
+                deadline = time.time() + 10
+                while not hook.why and time.time() < deadline:
+                    time.sleep(0.1)
+                there.clear()  # deleted at the deadline
+        told = hook.told()
+        for said in ("ImagePullBackOff", "k3d-meridian-e2e-agent-0", "pull access denied", "DeadlineExceeded"):
+            self.assertIn(said, told)
+        self.assertEqual(hook.said, "")
+
+    def test_a_pod_that_ran_is_told_by_its_log_alone(self):
+        pod = {"metadata": {"name": self.POD}, "status": {"phase": "Running", "containerStatuses": [
+            {"name": "preflight", "state": {"running": {}}}]}}
+        with mock.patch.object(run, "kubectl", self.answer(lambda: [pod], [])):
+            with run.HookLog("preflight") as hook:
+                time.sleep(1.5)
+        self.assertEqual((hook.why, hook.told()), ("", "(nothing read)"))
+
+
+class RolledBackBroker(unittest.TestCase):
+    """What core#209's PR CI 48154522731 (upgrade, ha) met: a rollback across
+    the broker's change of user replaced server 2 alone, which ran as root
+    and never turned Ready, and servers 0 and 1 went on serving the
+    write-ahead stream, from 256 to 506. The run held "no broker server
+    serves the stream" and failed on what the deployment does."""
+
+    SERVERS = [f"fo-meridian-runtime-broker-jetstream-{n}" for n in range(3)]
+    # What /jsz said of the stream while rolled back, as the run printed it.
+    ROLLED_BACK = {SERVERS[1]: (1, 506, 506), SERVERS[0]: (1, 506, 506)}
+    # And after the second upgrade.
+    UPGRADED_AGAIN = {SERVERS[1]: (1, 616, 616), SERVERS[0]: (1, 616, 616), SERVERS[2]: (1, 617, 617)}
+
+    def test_the_first_form_fails_on_what_the_run_met(self):
+        served = {k: v for k, v in self.ROLLED_BACK.items() if v}
+        self.assertTrue(served, "'no broker server serves the stream' held, on a state where two did")
+
+    def test_the_replaced_server_serves_nothing_and_the_others_hold_to_the_mark(self):
+        self.assertFalse(any(self.ROLLED_BACK.get(self.SERVERS[2], ())))
+        self.assertTrue(run.holds_to(self.ROLLED_BACK, self.SERVERS[:2], 1, 256))
+
+    def test_a_server_that_says_nothing_or_misses_a_message_does_not_hold(self):
+        self.assertFalse(run.holds_to(self.ROLLED_BACK, self.SERVERS, 1, 256), "server 2 says nothing")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (1, 506, 505)}, self.SERVERS[:1], 1, 256), "one missing")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (1, 200, 200)}, self.SERVERS[:1], 1, 256), "short of the mark")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (9, 506, 498)}, self.SERVERS[:1], 1, 256), "its first gone")
+
+    def test_upgraded_again_every_server_holds_to_the_second_mark(self):
+        self.assertTrue(run.holds_to(self.UPGRADED_AGAIN, self.SERVERS, 1, 506))
+        self.assertFalse(run.holds_to(self.UPGRADED_AGAIN, self.SERVERS, 1, 617), "a mark two servers are short of")
+
+class RolledBackBrokerLooks(unittest.TestCase):
+    """The read-only review of core#209's second round, before its PR CI:
+    what the stream's readings passed without reading.
+
+    - A server whose monitoring port gave no answer was taken as one that
+      says it holds no stream (R3).
+    - A mark no server answered for is 0, which every stream reaches (R4)."""
+
+    SERVERS = RolledBackBroker.SERVERS
+    HELD = {SERVERS[0]: (1, 506, 506), SERVERS[1]: (1, 506, 506), SERVERS[2]: (0, 0, 0)}
+
+    def test_a_mark_is_what_two_servers_say_and_never_none(self):
+        # R4. With no server answering the mark was 0, and every check
+        # against it held:
+        self.assertTrue(run.holds_to(self.HELD, self.SERVERS[:2], 1, 0))
+        self.assertEqual(run.mark_of({}), 0)
+        self.assertEqual(run.mark_of({self.SERVERS[0]: None, self.SERVERS[1]: None, self.SERVERS[2]: (0, 0, 0)}), 0)
+        self.assertEqual(run.mark_of({self.SERVERS[0]: (1, 200, 200), self.SERVERS[1]: None}), 0, "one behind")
+        self.assertEqual(run.mark_of(self.HELD), 506)
+        with mock.patch.object(run, "jetstream_servers", lambda: self.SERVERS), \
+                mock.patch.object(run, "write_ahead_answered", lambda server: None), \
+                mock.patch.object(run.time, "sleep", lambda _: None):
+            self.assertEqual(run.write_ahead_mark(seconds=0.05)[0], 0)
+        answers = iter([None, None, None, (1, 256, 256), (1, 255, 255), (0, 0, 0)])
+        with mock.patch.object(run, "jetstream_servers", lambda: self.SERVERS), \
+                mock.patch.object(run, "write_ahead_answered", lambda server: next(answers)), \
+                mock.patch.object(run.time, "sleep", lambda _: None):
+            self.assertEqual(run.write_ahead_mark()[0], 256)
+
+    def test_what_one_server_answers_tells_not_asked_from_says_none(self):
+        jsz = "/jsz?accounts=true&streams=true"
+        stream = {"name": run.WRITE_AHEAD_STREAM, "state": {"first_seq": 1, "last_seq": 506, "messages": 506}}
+        for answer, want in (((0, "its monitoring endpoint: no port-forward within 10 s"), None),
+                             ((503, "{}"), None), ((200, "not json"), None), ((200, "[]"), None),
+                             ((200, json.dumps({"disabled": True})), (0, 0, 0)),
+                             ((200, json.dumps({"account_details": [{"stream_detail": [{"name": "OTHER"}]}]})),
+                              (0, 0, 0)),
+                             ((200, json.dumps({"account_details": [{"stream_detail": [stream]}]})), (1, 506, 506))):
+            with mock.patch.object(run, "monitored", lambda server, paths, answer=answer: {jsz: answer}):
+                self.assertEqual(run.write_ahead_answered("s"), want, answer)
+
+class RolledBackBrokerSecondRound(unittest.TestCase):
+    """What core#209's PR CI 48178530238 (upgrade, ha) met, on a deployment
+    doing what it should.
+
+    - The stream's first message moved on at its age limit, 10 minutes
+      after the stream was made: (106, 1218, 1113) at look 3 and (1251,
+      2399, 1149) after the second upgrade, none missing, against "from 1"."""
+
+    SERVERS = RolledBackBroker.SERVERS
+
+    def test_what_the_age_limit_still_owes_is_the_earliest_reading_younger_than_it(self):
+        # The run's own times, in seconds from the stream's `created`
+        # (22:53:41Z), its max_age 600 s: the mark, 309, read at about 150 s.
+        readings = [(0.0, 0), (150.0, 309)]
+        self.assertEqual(run.owed(readings, 599.0, 600.0), 1, "inside the limit, everything from 1")
+        self.assertEqual(run.owed(readings, 601.0, 600.0), 310, "past it, what was appended after the mark")
+        self.assertIsNone(run.owed(readings, 751.0, 600.0), "no reading young enough says nothing")
+        self.assertEqual(run.owed(readings + [(590.0, 1100)], 751.0, 600.0), 1101)
+        self.assertEqual(run.owed(readings, 10 ** 9, float("inf")), 1, "a stream with no age limit")
+        # Look 3 of the run, about 605 s after `created`:
+        held = {self.SERVERS[0]: (106, 1218, 1113), self.SERVERS[1]: (106, 1218, 1113)}
+        self.assertFalse(run.holds_to(held, self.SERVERS[:2], 1, 309), "the first form, 'from 1', on a whole stream")
+        self.assertTrue(run.holds_to(held, self.SERVERS[:2], run.owed(readings, 605.0, 600.0), 309))
+        # After the second upgrade, held to the mark read before it:
+        kept = {server: (1251, 2399, 1149) for server in self.SERVERS}
+        self.assertTrue(run.holds_to(kept, self.SERVERS, run.owed(readings + [(1100.0, 1961)], 1250.0, 600.0), 1961))
+        # A front lost inside the limit, a gap, or a server short of the mark still fails.
+        self.assertFalse(run.holds_to(held, self.SERVERS[:2], run.owed(readings, 599.0, 600.0), 309), "its front lost")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (106, 1218, 1112)}, self.SERVERS[:1], 310, 309), "one missing")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (106, 300, 195)}, self.SERVERS[:1], 310, 309), "short")
+        self.assertFalse(run.holds_to(held, self.SERVERS[:2], None, 309), "nothing known of what is owed")
+
+    def test_the_streams_age_limit_and_created_are_read_from_its_own_config(self):
+        path = "/jsz?streams=true&config=true"
+        stream = {"name": run.WRITE_AHEAD_STREAM, "created": "2026-12-08T22:53:41.5Z",
+                  "config": {"max_age": 600_000_000_000}}
+        said = json.dumps({"account_details": [{"stream_detail": [{"name": "OTHER"}, stream]}]})
+        with mock.patch.object(run, "broker_servers", lambda: ["a", "b"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: {path: (0, "") if server == "a" else (200, said)}):
+            created, age = run.write_ahead_limits()
+        self.assertEqual((time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created)), created % 1, age),
+                         ("2026-12-08T22:53:41Z", 0.5, 600.0))
+        unlimited = json.dumps({"account_details": [{"stream_detail": [{**stream, "config": {"max_age": 0}}]}]})
+        with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: {path: (200, unlimited)}):
+            self.assertEqual(run.write_ahead_limits()[1], float("inf"))
+        with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: {path: (200, "not json")}):
+            self.assertIsNone(run.write_ahead_limits())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2, buffer=True)
