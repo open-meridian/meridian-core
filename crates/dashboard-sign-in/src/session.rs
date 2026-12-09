@@ -648,6 +648,8 @@ pub const SESSION_PATH: &str = "/session";
 /// behind a request -- ended by its clock, by Sign out or by an admin, or
 /// never there at all -- so a page goes to sign-in and the desktop closes
 /// its windows. One value, `true`, answered with `Cache-Control: no-store`.
+/// A plugin's host answers a script's request with the same header, and
+/// strips it from every plugin's own answer, so no plugin can say it.
 pub const SESSION_ENDED_HEADER: &str = "meridian-session-ended";
 
 /// How long a session's own marker is: 22 base64url characters, 132 bits

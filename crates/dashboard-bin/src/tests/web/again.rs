@@ -26,7 +26,7 @@ use super::{admins, app_holding_ada, app_with, body_of, ADA, T0};
 use crate::admin::App;
 use crate::oidc::{Oidc, OidcConfig};
 use crate::router::router;
-use crate::session::{InMemory, Resumed, Session, SessionStore, Sessions};
+use crate::session::{InMemory, Resumed, Session, SessionStore, Sessions, SESSION_ENDED_HEADER};
 use crate::web::{PERSON_SIGNED_IN, SESSION_COOKIE, SIGN_IN_COOKIE};
 
 const HINT: &str = "__Host-meridian_signin_hint";
@@ -756,14 +756,14 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
     ] {
         let refused = get_with(&app, SESSION, &cookie).await;
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(refused.headers()["meridian-session-ended"], "true");
+        assert_eq!(refused.headers()[SESSION_ENDED_HEADER], "true");
         assert_eq!(refused.headers()["cache-control"], "no-store");
         assert_eq!(body_of(refused).await, r#"{"error":"not signed in"}"#);
     }
 
     let answered = get_with(&app, SESSION, &session).await;
     assert_eq!(answered.status(), StatusCode::OK);
-    assert!(answered.headers().get("meridian-session-ended").is_none());
+    assert!(answered.headers().get(SESSION_ENDED_HEADER).is_none());
     assert_eq!(answered.headers()["cache-control"], "no-store");
     assert_eq!(
         answered.headers()["cross-origin-resource-policy"],
@@ -792,7 +792,7 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
         )
         .await;
         assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{site}");
-        assert!(answer.headers().get("meridian-session-ended").is_none());
+        assert!(answer.headers().get(SESSION_ENDED_HEADER).is_none());
         assert!(answer
             .headers()
             .get("access-control-allow-origin")
@@ -913,7 +913,7 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
     );
     assert!(answer.headers().contains_key("retry-after"));
     assert!(
-        answer.headers().get("meridian-session-ended").is_none(),
+        answer.headers().get(SESSION_ENDED_HEADER).is_none(),
         "not known to have ended"
     );
     assert_eq!(answer.headers()["cache-control"], "no-store");
