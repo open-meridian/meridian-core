@@ -934,6 +934,459 @@ fn the_closed_day_count_tests_the_version_in_force_as_a_join() {
     );
 }
 
+/// How long a session takes to plan `statement`, in milliseconds.
+fn planning_ms(session: &mut postgres::Client, statement: &str) -> f64 {
+    session
+        .query(&format!("EXPLAIN (SUMMARY) {statement}"), &[])
+        .unwrap()
+        .iter()
+        .map(|line| line.get::<_, String>(0))
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("Planning Time: ")
+                .and_then(|ms| ms.strip_suffix(" ms"))
+                .map(|ms| ms.parse::<f64>().expect("a planning time"))
+        })
+        .expect("EXPLAIN (SUMMARY) says its planning time")
+}
+
+/// How long a session takes to plan each of `statements`, in milliseconds:
+/// each planned once first, so no figure holds the session's first reading
+/// of the month tables' catalogue, then in turn several times over, the
+/// least of each taken -- what its planning costs, whatever else the test
+/// database was doing at the time (the suite's other tests run beside this
+/// one: one planning measured 213 ms that takes 61 alone).
+fn planning_of(session: &mut postgres::Client, statements: &[&str]) -> Vec<f64> {
+    for statement in statements {
+        planning_ms(session, statement);
+    }
+    let mut least = vec![f64::INFINITY; statements.len()];
+    for _ in 0..9 {
+        for (least_of, statement) in least.iter_mut().zip(statements) {
+            *least_of = least_of.min(planning_ms(session, statement));
+        }
+    }
+    least
+}
+
+/// The listing's counts plan a lake of many months about as fast as the plain
+/// scan of the rows they count, never a join weighed against every month
+/// table. Found on the development deployment, 2026-12-09, with 1,608 month
+/// tables: the version in force tested by an `EXISTS` beside the scan of
+/// `lake_row` planned in 4.5 to 6 s on a warm session, every time it ran --
+/// ten to twenty times the scan alone -- under the serving session's 5 s, so
+/// neither count could be read and the datasets' listing was refused. A
+/// ratio in one session, so the runner's speed is not what it tests; and
+/// still no SubPlan (M4 section 7, point 5). The closed-day count's second
+/// reading of `lake_row`, for its re-checks, is as it was and is taken off
+/// its figure.
+#[test]
+fn the_counts_plan_a_lake_of_many_months_as_its_plain_scan_plans() {
+    use meridian_domain::v1::{DateCheck, DateCheckReason};
+    const MONTHS: i64 = 420;
+    const MONTH_NS: i64 = 31 * 86_400_000_000_000;
+    let (url, store) = isolated("counts_plan");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    // A row a month, in batches: each new month is a table and its indexes,
+    // and one transaction's locks hold only so many.
+    for batch in 0..MONTHS / 20 {
+        let rows = (batch * 20..batch * 20 + 20)
+            .map(|month| {
+                let mut row = close(&dataset, &format!("m{month}"), &subject, "2026-10-10", 10);
+                // Thirty-one days apart, so no two in one calendar month.
+                row.meta_mut().valid_from_ns = month * MONTH_NS + 100;
+                row.meta_mut().valid_until_ns = row.meta().valid_from_ns + 100;
+                if month % 3 == 0 {
+                    row.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+                        scheme: "coinbase".into(),
+                        code: "X".into(),
+                        text: "a value as reported".into(),
+                    }];
+                }
+                if month % 5 == 0 {
+                    row.meta_mut().closed_day = Some(DateCheck {
+                        date: "2026-10-10".into(),
+                        reason: DateCheckReason::Weekend as i32,
+                        ..Default::default()
+                    });
+                }
+                row
+            })
+            .collect();
+        store.record(&dataset, rows, 1_000).unwrap();
+    }
+    let mut session = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    session.batch_execute("SET jit = off").unwrap();
+    let months: i64 = session
+        .query_one(
+            "SELECT count(*) FROM pg_inherits i
+              WHERE i.inhparent = $1::text::regclass",
+            &[&meridian_lake::postgres::range_table_of(&dataset)],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        months >= 400,
+        "the fixture is a lake of many months, not of {months}"
+    );
+
+    let (unconverted, unconverted_plan) = store.unconverted_counts_planned().unwrap();
+    let (closed_day, closed_day_plan) = store.closed_day_counts_planned().unwrap();
+    for (statement, plan) in [
+        (&unconverted, &unconverted_plan),
+        (&closed_day, &closed_day_plan),
+    ] {
+        assert!(
+            statement.contains("lake_latest"),
+            "a new lake's latest holds every key, so the count tests by it: {statement}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("SubPlan")),
+            "the count tests each row by a subquery of its own: {statement}"
+        );
+    }
+    // The closed-day count reads `lake_row` a second time, for the re-checks
+    // of rows recorded unflagged: a branch of its own, planned by itself
+    // here, which the scan of the flagged rows is no part of.
+    let rechecks = closed_day
+        .split_once("UNION ALL")
+        .and_then(|(_, rest)| rest.rsplit_once(") flagged"))
+        .map(|(rechecks, _)| rechecks.trim().to_string())
+        .expect("the closed-day count's branch for the re-checks");
+    let planned = planning_of(
+        &mut session,
+        &[
+            "SELECT count(*) FROM lake_row r WHERE r.unconverted",
+            &unconverted,
+            &closed_day,
+            &rechecks,
+        ],
+    );
+    let (scan, unconverted_ms, closed_day_ms, rechecks_ms) =
+        (planned[0], planned[1], planned[2], planned[3]);
+    println!(
+        "PLANNING lake of {months} months: the plain scan {scan:.1} ms, the count of rows as \
+         reported {unconverted_ms:.1} ms, the closed-day count {closed_day_ms:.1} ms, of which \
+         its re-checks' branch alone {rechecks_ms:.1} ms"
+    );
+    assert!(
+        unconverted_ms <= 3.0 * scan,
+        "the count of rows as reported plans in {unconverted_ms:.1} ms on {months} months, more \
+         than three times the plain scan's {scan:.1} ms"
+    );
+    assert!(
+        closed_day_ms - rechecks_ms <= 3.0 * scan,
+        "the closed-day count plans in {closed_day_ms:.1} ms on {months} months, its re-checks' \
+         branch alone in {rechecks_ms:.1} ms: its flagged rows take more than three times the \
+         plain scan's {scan:.1} ms"
+    );
+    assert_eq!(
+        store.unconverted_counts().unwrap().get(&dataset),
+        Some(&(MONTHS as u64 / 3))
+    );
+    assert_eq!(
+        store.closed_day_counts().unwrap().get(&dataset),
+        Some(&(MONTHS as u64 / 5, 0))
+    );
+}
+
+/// The count of rows as reported and in force, as the lake read it before
+/// its scan of `lake_row` was fenced: the `EXISTS` beside the scan.
+const UNCONVERTED_COUNTS_BEFORE: &str = "SELECT r.dataset, count(*) FROM lake_row r
+          WHERE r.unconverted AND EXISTS (
+    SELECT 1 FROM lake_latest l
+     WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
+       AND l.force_version = r.version)
+          GROUP BY r.dataset";
+
+/// The closed-day count, as the lake read it before its scan of `lake_row`
+/// was fenced.
+const CLOSED_DAY_COUNTS_BEFORE: &str = "SELECT dataset,
+            count(*) FILTER (WHERE reason IN (1, 2)),
+            count(*) FILTER (WHERE reason = 3)
+       FROM (
+            SELECT r.dataset, coalesce(a.reason, r.closed_reason) AS reason
+              FROM lake_row r
+              LEFT JOIN LATERAL (
+                   SELECT c.reason FROM lake_closed_day c
+                    WHERE c.dataset = r.dataset AND c.sequence = r.sequence
+                      AND coalesce(c.row_key, r.row_key) = r.row_key
+                    ORDER BY c.amendment_id DESC LIMIT 1) a ON true
+             WHERE r.closed_reason <> 0 AND EXISTS (
+    SELECT 1 FROM lake_latest l
+     WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
+       AND l.force_version = r.version)
+            UNION ALL
+            (SELECT DISTINCT ON (c.dataset, c.sequence, c.row_key) c.dataset, c.reason
+            FROM lake_closed_day c
+            JOIN lake_latest l ON l.dataset = c.dataset AND l.force_sequence = c.sequence
+                              AND l.row_key = coalesce(c.row_key, l.row_key)
+           CROSS JOIN LATERAL (
+                 SELECT 1 FROM lake_row r
+                  WHERE r.partition = l.force_partition
+                    AND r.valid_from_ns = l.force_valid_from
+                    AND r.dataset = l.dataset AND r.sequence = l.force_sequence
+                    AND r.row_key = l.row_key AND r.closed_reason = 0
+                  LIMIT 1) r
+           ORDER BY c.dataset, c.sequence, c.row_key, c.amendment_id DESC)
+       ) flagged
+      GROUP BY dataset";
+
+/// Fencing the counts' scan of `lake_row` changes how they are planned and
+/// nothing they answer: on each database of a lake of two, holding
+/// restatements, rows as reported, closed days and their re-checks, and a
+/// rate's late older publication, each count answers row for row what the
+/// statement before the fence answers there, and the lake's count is their
+/// sum.
+#[test]
+fn the_counts_answer_as_they_did_before_their_scan_was_fenced() {
+    use meridian_domain::v1::{DateCheck, DateCheckReason, QualityState};
+    use meridian_lake::store::ClosedDayAmendment;
+    const MONTH_NS: i64 = 31 * 86_400_000_000_000;
+    let urls = two_databases();
+    let as_reported = |mut row: Observation| {
+        row.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+            scheme: "coinbase".into(),
+            code: "X".into(),
+            text: "a value as reported".into(),
+        }];
+        row
+    };
+    let on = |reason: DateCheckReason, mut row: Observation| {
+        row.meta_mut().closed_day = Some(DateCheck {
+            date: row.meta().business_date.clone(),
+            reason: reason as i32,
+            ..Default::default()
+        });
+        row
+    };
+    let recheck = |dataset: &str, row: &Observation, reason: Option<DateCheckReason>, at_ns| {
+        ClosedDayAmendment {
+            dataset: dataset.into(),
+            sequence: row.meta().sequence,
+            row_key: String::new(),
+            closed_day: reason.map(|reason| DateCheck {
+                date: row.meta().business_date.clone(),
+                reason: reason as i32,
+                ..Default::default()
+            }),
+            why: "a calendar's next version applied".into(),
+            at_ns,
+        }
+    };
+    let mut datasets = Vec::new();
+    for group in 0..2u32 {
+        let member = spread(&urls, group);
+        // Two datasets a group, of different shapes, so each database
+        // answers several rows.
+        for shape in 0..2i64 {
+            let dataset = owned_by(group);
+            let subject = unique("LCL-BTC");
+            // In another month by key, so several month tables are read.
+            let at = |key: i64, row: Observation| {
+                let mut row = row;
+                row.meta_mut().valid_from_ns = key * MONTH_NS + 100;
+                row.meta_mut().valid_until_ns = key * MONTH_NS + 200;
+                row
+            };
+            let key = |k: i64| format!("k{k}");
+            let keys = 12 + 6 * shape;
+            let first = member
+                .record(
+                    &dataset,
+                    (0..keys)
+                        .map(|k| {
+                            let row = at(k, close(&dataset, &key(k), &subject, "2026-10-10", 10));
+                            match k % 6 {
+                                0 | 1 => as_reported(row),
+                                2 => on(DateCheckReason::Weekend, row),
+                                3 => on(DateCheckReason::OutsideCoverage, row),
+                                4 => as_reported(on(DateCheckReason::Holiday, row)),
+                                _ => row,
+                            }
+                        })
+                        .collect(),
+                    1_000,
+                )
+                .unwrap();
+            // Restated, some twice: a row as reported converted, a flagged
+            // row corrected flagged and corrected open, a plain row restated
+            // as reported and on a closed day.
+            for round in 0..2 + shape {
+                member
+                    .record(
+                        &dataset,
+                        (0..keys)
+                            .filter(|k| (k + round) % 2 == 0)
+                            .map(|k| {
+                                let row = at(
+                                    k,
+                                    close(&dataset, &key(k), &subject, "2026-10-10", 20 + round),
+                                );
+                                match (k + round) % 12 {
+                                    0 => row,
+                                    2 => on(DateCheckReason::Weekend, row),
+                                    4 => as_reported(row),
+                                    6 => as_reported(on(DateCheckReason::OutsideCoverage, row)),
+                                    8 => row,
+                                    _ => on(DateCheckReason::Holiday, as_reported(row)),
+                                }
+                            })
+                            .collect(),
+                        2_000 + round,
+                    )
+                    .unwrap();
+            }
+            // Re-checks: of versions replaced and of versions in force,
+            // flagged and open, one re-checked twice.
+            let amendments: Vec<_> = first
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| k % 2 == 1 || k % 5 == 0)
+                .map(|(k, row)| {
+                    let reason = match k % 3 {
+                        0 => Some(DateCheckReason::Holiday),
+                        1 => None,
+                        _ => Some(DateCheckReason::OutsideCoverage),
+                    };
+                    recheck(&dataset, row, reason, 3_000)
+                })
+                .collect();
+            // A re-check is the lake's own record: writer group 0's to write.
+            let home = spread(&urls, 0);
+            home.amend_closed_day(&amendments).unwrap();
+            home.amend_closed_day(&[recheck(
+                &dataset,
+                &first.rows[5],
+                Some(DateCheckReason::Weekend),
+                4_000,
+            )])
+            .unwrap();
+            datasets.push(dataset);
+
+            // A rate's late-arriving older publication, as reported, and one
+            // in force as reported.
+            let rates = loop {
+                let rates = unique("ny-fed-1:rates");
+                if meridian_changes::groups::owner(&rates, 2) == group {
+                    break rates;
+                }
+            };
+            let rate = unique("INS-SOFR");
+            member
+                .record(
+                    &rates,
+                    vec![
+                        rate_row(&rates, "k", &rate, 432, 2_000, QualityState::Valid),
+                        as_reported(rate_row(
+                            &rates,
+                            "j",
+                            &rate,
+                            430,
+                            2_000,
+                            QualityState::Valid,
+                        )),
+                    ],
+                    1_000,
+                )
+                .unwrap();
+            member
+                .record(
+                    &rates,
+                    vec![as_reported(rate_row(
+                        &rates,
+                        "k",
+                        &rate,
+                        431,
+                        1_000,
+                        QualityState::Valid,
+                    ))],
+                    2_000,
+                )
+                .unwrap();
+            datasets.push(rates);
+        }
+    }
+
+    let groups = meridian_changes::groups::Groups::new(0, 2).unwrap();
+    let mut unconverted_summed: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut closed_day_summed: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    for (database, store) in stores_of(&urls, groups, 2).iter().enumerate() {
+        let mut session = postgres::Client::connect(&urls[database], postgres::NoTls).unwrap();
+        let (statement, _) = store.unconverted_counts_planned().unwrap();
+        assert!(
+            statement.contains("OFFSET 0") && statement != UNCONVERTED_COUNTS_BEFORE,
+            "the count's scan is fenced, so this compares two statements: {statement}"
+        );
+        let (statement, _) = store.closed_day_counts_planned().unwrap();
+        assert!(
+            statement.contains("OFFSET 0") && statement != CLOSED_DAY_COUNTS_BEFORE,
+            "the count's scan is fenced, so this compares two statements: {statement}"
+        );
+        let before: std::collections::BTreeMap<String, u64> = session
+            .query(UNCONVERTED_COUNTS_BEFORE, &[])
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get::<_, i64>(1) as u64))
+            .collect();
+        assert!(
+            before.len() >= 3,
+            "database {database} holds rows as reported and in force in several datasets: \
+             {before:?}"
+        );
+        assert_eq!(
+            store.unconverted_counts().unwrap(),
+            before,
+            "the rows as reported, database {database}"
+        );
+        for (dataset, counted) in &before {
+            *unconverted_summed.entry(dataset.clone()).or_default() += counted;
+        }
+        let before: std::collections::BTreeMap<String, (u64, u64)> = session
+            .query(CLOSED_DAY_COUNTS_BEFORE, &[])
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get(0),
+                    (row.get::<_, i64>(1) as u64, row.get::<_, i64>(2) as u64),
+                )
+            })
+            .collect();
+        assert!(
+            before.len() >= 2
+                && before
+                    .values()
+                    .all(|(closed, outside)| *closed > 0 && *outside > 0),
+            "database {database} holds rows on a closed day and outside coverage, in force, in \
+             several datasets: {before:?}"
+        );
+        assert_eq!(
+            store.closed_day_counts().unwrap(),
+            before,
+            "the rows on a closed day, database {database}"
+        );
+        for (dataset, (closed, outside)) in &before {
+            let sum = closed_day_summed.entry(dataset.clone()).or_default();
+            sum.0 += closed;
+            sum.1 += outside;
+        }
+    }
+    let lake = spread(&urls, 0);
+    assert_eq!(lake.unconverted_counts().unwrap(), unconverted_summed);
+    assert_eq!(lake.closed_day_counts().unwrap(), closed_day_summed);
+    assert!(
+        datasets
+            .iter()
+            .filter(|dataset| unconverted_summed.contains_key(*dataset))
+            .count()
+            >= 6,
+        "each group's datasets are counted: {unconverted_summed:?}"
+    );
+}
+
 /// Ruling 1006 (c): the rows carrying a value as reported and those flagged
 /// on a closed day are counted in force -- a row key once, at the version a
 /// default read serves -- as the quality counts are; a re-check of a
