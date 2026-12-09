@@ -71,10 +71,13 @@ tools/code-structure.toml and the files it names.
   a crate under another licence holds no GPL or AGPL text and depends on no
   AGPL crate. Each published image ships core's LICENSE and NOTICE, and the
   licence and notice of what it bundles (the UI kit's).
-- **S2 file size:** `make check-size` reports a hand-written file over 1,500
-  lines that is new, or has grown past tools/size-baseline.tsv (a warning now,
-  failing from v31b; growth then needs a `Size-Exception:` trailer). Generated
-  files are exempt.
+- **S1 layering:** `make check-layers`. Each crate's edges follow
+  tools/crate-layers.toml, nothing depends on a binary crate, and the binaries
+  that link a store are the ones its row names.
+- **S2 file size:** `make check-size`. Per change: a listed file grows only
+  with `Size-Exception: <path>: <reason>`; a new file over 1,500 lines, or one
+  crossing it, is split. A file `size_interim` holds stays at its lines.
+  Generated files are exempt.
 - A baseline or allowlist changes only in a commit with a `Baseline-Change:`
   trailer saying why (`make check-baselines`); baselines only go down.
 

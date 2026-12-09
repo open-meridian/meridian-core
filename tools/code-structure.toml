@@ -14,7 +14,8 @@ interims_register_lines = false
 # S5: exceptions, each with its INTERIM(vNN) marker.
 pins_allowlist = "tools/pins-allowlist.txt"
 
-# S2: files over 1,500 lines today, and what is generated or vendored: here
+# S2: files over 1,500 lines when the rule was adopted, at their lowest since,
+# and what is generated or vendored: here
 # (make codegen, make nats-permissions), from meridian-schema at the pin
 # (the sidecar's typed operations, the broker's tables and the bus's tables;
 # deploy/contract/, every file of which make check-contract holds to the
@@ -56,3 +57,14 @@ files = ["LICENSE", "NOTICE", "ui:/ui/LICENSE", "ui:/ui/NOTICE"]
 dockerfile = "Dockerfile"
 stage = "analytics"
 files = ["LICENSE", "NOTICE"]
+
+# S2: a file held over the limit until a stop-gap ends, at its lines: it
+# cannot grow, with or without a `Size-Exception:` line, its figure follows
+# it down, and its `why` names its INTERIM(vNN): reason. A change to
+# size_exempt or size_interim carries a `Baseline-Change:` trailer naming it.
+# config.proto is hashed by name in the contract's manifest, so it is split
+# with a contract revision.
+[[size_interim]]
+path = "proto/meridian/v1/config.proto"
+lines = 1687
+why = "INTERIM(v32): split move-only in the contract's next revision, as its first change to core, before anything is added to the file"

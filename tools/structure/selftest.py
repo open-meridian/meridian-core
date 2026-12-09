@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 from .baselines import check_baselines
@@ -59,7 +60,6 @@ def self_test() -> int:
         expect("S4 holds on a later marker", check_interims(root, cfg, False) == [])
         expect("S9 holds on a named, listed kind; tests not counted", check_shellouts(root, cfg) == [])
         expect("S5 holds on a SHA and a version", check_pins(root, cfg) == [])
-        expect("S2 is quiet at its baseline", check_size(root, cfg) == [])
         expect("S10 holds", check_licences(root, cfg) == [])
 
         write("src/b.rs", "// INTERIM(v31a): due now\n// INTERIM(v40)\n")
@@ -175,14 +175,6 @@ def self_test() -> int:
         write("Cargo.toml", "")
         write("pyproject.toml", "")
         write(".github/workflows/ci.yml", "")
-
-        write("src/big.py", "x\n" * 1700)
-        write("src/new.py", "x\n" * 1501)
-        found = check_size(root, cfg)
-        expect("S2: a listed file that grew is reported", any("grew from 1600 to 1700" in f for f in found))
-        expect("S2: a new file over the limit is reported", any("src/new.py" in f for f in found))
-        write("gen/huge.py", "x\n" * 5000)
-        expect("S2: a generated file is exempt", not any("gen/huge.py" in f for f in check_size(root, cfg)))
 
         write("src/copied.py", "# SPDX-License-Identifier: AGPL-3.0-or-later\n")
         expect("S10: an AGPL file in an Apache repository fails",
@@ -344,6 +336,107 @@ def self_test() -> int:
         write("src/d.rs", "")
         move("v32", "its reason")
         expect("S4: fewer markers naming no reason holds", check_baselines(root, cfg, "HEAD~1") == [])
+
+        # S2 per change, each change on a branch of its own off `trunk`.
+        subprocess.run(["git", "-C", str(root), "checkout", "-q", "-b", "trunk"], check=True)
+        write("src/big.py", "x\n" * 1600)
+        write("tools/size.tsv", "# path\tlines\nsrc/big.py\t1600\n")
+        write("proto/c.proto", "x\n" * 1600)
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "trunk"], check=True)
+        interim = {"path": "proto/c.proto", "lines": 1600, "why": "INTERIM(v40): split at the next revision"}
+        held = dict(cfg, size_interim=[interim])
+
+        def change(files: dict[str, str], message: str) -> None:
+            subprocess.run(["git", "-C", str(root), "checkout", "-q", "-B", "change", "trunk"], check=True)
+            for path, text in files.items():
+                write(path, text)
+            subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", message], check=True)
+
+        change({"src/small.py": "x\n"}, "a small change")
+        expect("S2 is quiet on a change that grows nothing over the limit",
+               check_size(root, held, "trunk")[0] == [])
+        change({"src/big.py": "x\n" * 1601}, "grow it")
+        expect("S2: a listed file that grew with no trailer fails",
+               any("grew from 1600 to 1601" in f for f in check_size(root, held, "trunk")[0]))
+        change({"src/big.py": "x\n" * 1601}, "grow it\n\nSize-Exception: src/big.py: one more case")
+        expect("S2: a listed file that grew with a trailer naming it holds",
+               check_size(root, held, "trunk")[0] == [])
+        expect("S2: a row the file has passed is noted",
+               any("its row is 1600" in n for n in check_size(root, held, "trunk")[1]))
+        change({"src/big.py": "x\n" * 1601, "src/other.py": "x\n"},
+               "grow it\n\nSize-Exception: src/other.py: not the file that grew")
+        found = check_size(root, held, "trunk")[0]
+        expect("S2: a trailer naming another file does not cover a growth",
+               any("grew from 1600 to 1601" in f for f in found))
+        expect("S2: a trailer naming an unlisted file fails", any("names src/other.py" in f for f in found))
+        change({"src/big.py": "x\n" * 1601}, "grow it\n\nSize-Exception: src/big.py grows by one")
+        expect("S2: a trailer in another form fails",
+               any("is not `Size-Exception: <path>: <reason>`" in f for f in check_size(root, held, "trunk")[0]))
+        change({"src/new.py": "x\n" * 1501}, "a new file\n\nSize-Exception: src/new.py: big")
+        expect("S2: a new file over the limit fails, trailer or not",
+               any("src/new.py has 1501 lines" in f and "is new" in f for f in check_size(root, held, "trunk")[0]))
+        change({"src/a_tests.rs": "x\n" * 1501}, "cross it\n\nSize-Exception: src/a_tests.rs: crossed")
+        expect("S2: a file crossing the limit has no trailer route",
+               any("had 1 at the merge base" in f for f in check_size(root, held, "trunk")[0]))
+        change({"gen/huge.py": "x\n" * 5000}, "generated")
+        expect("S2: a generated file is exempt", check_size(root, held, "trunk")[0] == [])
+        subprocess.run(["git", "-C", str(root), "mv", "src/big.py", "lib/big.py"], check=True)
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "moved"], check=True)
+        expect("S2: a renamed listed file is no new file", not any(
+            "lib/big.py" in f and "is new" in f for f in check_size(root, held, "trunk")[0]))
+        expect("S2: a base that is not there fails rather than passing unread",
+               any("not a commit here" in f for f in check_size(root, held, "origin/nowhere")[0]))
+        change({"proto/c.proto": "x\n" * 1601}, "grow the held file")
+        expect("S2: a file size_interim holds may not grow",
+               any("proto/c.proto has 1601 lines, and size_interim holds it at 1600" in f
+                   for f in check_size(root, held, "trunk")[0]))
+        change({"proto/c.proto": "x\n" * 1601}, "grow it\n\nSize-Exception: proto/c.proto: one more message")
+        found = check_size(root, held, "trunk")[0]
+        expect("S2: a file size_interim holds may not grow with a trailer either",
+               any("size_interim holds it at 1600" in f for f in found)
+               and any("names proto/c.proto, which has no row" in f for f in found))
+        change({"src/small.py": "x\n"}, "a small change")
+        expect("S2: a file size_interim holds is quiet at its lines", check_size(root, held, "trunk")[0] == [])
+        bare = dict(cfg, size_interim=[dict(interim, why="split at the next revision")])
+        expect("S2: a size_interim entry with no INTERIM marker fails",
+               any("names no `INTERIM(vNN): reason`" in f for f in check_size(root, bare, "trunk")[0]))
+        change({"proto/c.proto": "x\n" * 1500}, "split it")
+        expect("S2: a size_interim entry whose file is at the limit is stale",
+               any("at or under 1500: remove its entry" in f for f in check_size(root, held, "trunk")[0]))
+        change({"proto/c.proto": "x\n" * 1550}, "shrink it")
+        expect("S2: a size_interim entry follows its file down",
+               any("lower its entry to 1550" in f for f in check_size(root, held, "trunk")[0]))
+
+        # S2's exemptions and stop-gaps change in the open, as a baseline does.
+        def configured(text: str, message: str) -> dict:
+            write("tools/code-structure.toml", text)
+            subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", message], check=True)
+            return dict(cfg, **tomllib.loads(text))
+
+        entry = '{ path = "proto/c.proto", lines = 1600, why = "INTERIM(v40): split at the next revision" }'
+        change({"src/small.py": "y\n"}, "off trunk")
+        configured(f'size_exempt = ["gen/*"]\nsize_interim = [\n  {entry},\n]\n',
+                   "the held file\n\nBaseline-Change: proto/c.proto, until the next revision")
+        expect("S2: a size_interim entry named in a trailer holds", check_baselines(root, held, "HEAD~1") == [])
+        second = configured(f'size_exempt = ["gen/*"]\nsize_interim = [\n  {entry},\n'
+                            '  { path = "src/big.py", lines = 1601, why = "INTERIM(v40): later" },\n]\n',
+                            "a second one")
+        found = check_baselines(root, second, "HEAD~1")
+        expect("S2: a second size_interim entry with no trailer fails",
+               any("size_interim changed with no `Baseline-Change:`" in f for f in found))
+        expect("S2: a new size_interim entry not named in a trailer fails",
+               any("src/big.py is new in tools/code-structure.toml's size_interim" in f for f in found))
+        raised = configured(f'size_exempt = ["gen/*"]\nsize_interim = [\n  {entry.replace("1600", "1700")},\n]\n',
+                            "raise it\n\nBaseline-Change: proto/c.proto grew")
+        expect("S2: a size_interim entry may not rise, trailer or not",
+               any("size_interim raises proto/c.proto to 1700" in f for f in check_baselines(root, raised, "HEAD~1")))
+        exempt = configured(f'size_exempt = ["gen/*", "src/*"]\nsize_interim = [\n  {entry},\n]\n',
+                            "exempt the sources")
+        found = check_baselines(root, exempt, "HEAD~1")
+        expect("S2: a size_exempt glob added with no trailer fails",
+               any("size_exempt changed with no `Baseline-Change:`" in f for f in found))
+        expect("S2: a new size_exempt glob not named in a trailer fails",
+               any("src/* is new in tools/code-structure.toml's size_exempt" in f for f in found))
 
     for name in failed:
         print(f"FAIL  {name}", file=sys.stderr)

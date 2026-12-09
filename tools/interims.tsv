@@ -103,6 +103,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
+v32	tools/code-structure.toml	split move-only in the contract's next revision, as its first change to core, before anything is added to the file
 v33	Makefile	the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once

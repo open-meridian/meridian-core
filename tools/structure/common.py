@@ -64,3 +64,10 @@ def renamed_from(root: Path, since: str) -> dict[str, str]:
         if parts[0].startswith("R") and len(parts) == 3:
             found[parts[2]] = parts[1]
     return found
+
+
+def range_lines(root: Path, base: str, prefix: str) -> list[str]:
+    """Each line of the change's commit messages (`base`..HEAD) that starts
+    with `prefix`."""
+    return [line.strip() for line in git(root, "log", "--format=%B", f"{base}..HEAD").splitlines()
+            if line.strip().startswith(prefix)]

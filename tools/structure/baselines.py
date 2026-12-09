@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 from .common import OWN_FILES, TRAILER, change_base, git, renamed_from, text_of, tracked
 from .interims import markers, moved_interims
 from .shellouts import read_kinds
 from .size import read_size_baseline
+
+
+CONFIG = "tools/code-structure.toml"
 
 
 def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
@@ -54,6 +58,27 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
         for path, lines in read_size_baseline(root, cfg).items():
             if lines > old.get(path, old.get(moved.get(path, ""), 0)):
                 failures.append(f"S2: {cfg['size_baseline']} raises {path} to {lines}; it only goes down")
+    # S2's exemptions and stop-gaps are its bounds: a change to either is said in
+    # a trailer, a new entry by name, and a stop-gap's lines only go down.
+    was_cfg = git(root, "show", f"{base}:{CONFIG}")
+    if was_cfg:
+        then = tomllib.loads(was_cfg)
+        for key, name in (("size_exempt", lambda e: e), ("size_interim", lambda e: e.get("path", ""))):
+            before, after = then.get(key, []), cfg.get(key, [])
+            if before == after:
+                continue
+            if not trailers:
+                failures.append(f"S2: {CONFIG}'s {key} changed with no `{TRAILER}` trailer saying why")
+            for entry in after:
+                if entry not in before and not any(str(name(entry)) in line for line in trailers):
+                    failures.append(f"S2: {name(entry)} is new in {CONFIG}'s {key} with no `{TRAILER}` "
+                                    "trailer line naming it")
+        held = {e.get("path"): e.get("lines") for e in then.get("size_interim", [])}
+        for entry in cfg.get("size_interim", []):
+            was = held.get(entry.get("path"))
+            if isinstance(was, int) and isinstance(entry.get("lines"), int) and entry["lines"] > was:
+                failures.append(f"S2: {CONFIG}'s size_interim raises {entry['path']} to {entry['lines']}; "
+                                "it only goes down")
     # The output budget (src/budget.rs measures it): each figure only goes down.
     at = cfg.get("output_baseline")
     was = git(root, "show", f"{base}:{at}") if at in watched else ""

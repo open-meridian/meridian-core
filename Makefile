@@ -24,7 +24,7 @@ help:
 	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
-	@echo "  make check-structure  the code-structure rules: S1, S3, S4, S5, S10, and S2 as a warning"
+	@echo "  make check-structure  the code-structure rules: S1, S2, S3, S4, S5, S10"
 	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
@@ -459,14 +459,18 @@ licence-check-test:
 #   S10 check-licences: no GPL or AGPL text in, or AGPL crate under, a crate
 #       of another licence, and each published image ships its licence and
 #       notice files and those of what it bundles;
-#   S2  check-size: a warning until v31b, for a hand-written file over 1,500
-#       lines that is new or has grown past tools/size-baseline.tsv;
+#   S2  check-size: per change against the base, a hand-written file over
+#       1,500 lines in tools/size-baseline.tsv grows only where a line
+#       `Size-Exception: <path>: <reason>` names it; a new one, or one
+#       crossing the limit, is split; a file size_interim holds stays at its
+#       lines;
 #   and check-baselines: a baseline or allowlist changed only with a
 #       `Baseline-Change:` trailer, a ratchet only lowered, and an INTERIM
 #       marker moved to a later version only with a trailer naming it.
 # CI's checks job gives the pull request's or merge group's base as
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
-# tools/code_structure.py is the same in every repository that runs it.
+# Core's checks are in tools/structure/, one module per rule; a check the
+# SDK's or the CLI's tools/code_structure.py also holds is kept the same by hand.
 check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-baselines
 
 check-structure-selftest:
@@ -483,7 +487,7 @@ check-licences:
 	@$(PY) tools/code_structure.py licences
 
 check-size:
-	@$(PY) tools/code_structure.py size
+	@$(PY) tools/code_structure.py size --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"

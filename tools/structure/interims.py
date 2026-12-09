@@ -25,7 +25,7 @@ def markers(root: Path, files: list[str], skip: list[str]) -> tuple[list[tuple[s
                                      f"write `INTERIM({m.group(1)}): <why, and what ends it>`")
                     found.append((m.group(1), f"{path}:{n}", ""))
                     continue
-                reason = m.group(2)[1:].strip().rstrip("*/#-> ").strip()
+                reason = m.group(2)[1:].strip().rstrip("*/#-> \"").strip()
                 found.append((m.group(1), f"{path}:{n}", reason))
     return found, malformed
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """The code-structure rules' checks (standing rules adopted 2026-11-20; each
-repository's CLAUDE.md states them). One copy, the same byte for
-byte in every repository that runs it; standard library only.
+repository's CLAUDE.md states them). Core's are in tools/structure/, one
+module per rule; this file runs them. The SDK and the CLI each hold a
+tools/code_structure.py of their own, and the copies are not the same file:
+a check two copies share is the same in both, function for function, kept so
+by hand. Standard library only.
 
     python3 tools/code_structure.py interims [--write]
     python3 tools/code_structure.py pins
     python3 tools/code_structure.py shellouts
-    python3 tools/code_structure.py size
+    python3 tools/code_structure.py size --base <ref>
     python3 tools/code_structure.py licences
     python3 tools/code_structure.py baselines --base <ref>
     python3 tools/code_structure.py --self-test
@@ -22,6 +25,8 @@ Each reads its settings from tools/code-structure.toml:
     shellouts         S9: the source globs read, and the kinds file
     size_baseline     S2: the files over the limit today, with their lines
     size_exempt       S2: generated and vendored globs
+    size_interim      S2: a file held over the limit until a stop-gap ends:
+                      its path, its lines and `why`, its INTERIM(vNN): reason
     licence_scan      S10: the globs that ship under Apache-2.0
     notice            S10: true where NOTICE must ship beside LICENSE
     notices           S10: each image (a Dockerfile's stage) and the licence
@@ -52,9 +57,15 @@ S9  Each kubectl and helm call in the CLI's source names its kind (tool, verb
     listed fails, and so does one listed and not called. A new kind needs
     its reason and a `Baseline-Change:` trailer naming it; the number listed
     with no reason only goes down.
-S2  A hand-written file over 1,500 lines: a new one, or a listed one grown
-    past its baseline, is reported (a warning in v31a; failing from v31b,
-    where growth needs a `Size-Exception:` trailer).
+S2  A hand-written file over 1,500 lines, per change against the merge base
+    with <ref>: a listed one grows only where a line `Size-Exception: <path>:
+    <reason>` in the change's commits names it; a new one, or one crossing
+    the limit, fails with no trailer route. A row names a file over the limit
+    when the rule was adopted, at its figure then or its lowest since; it is
+    the list a `Size-Exception:` may name, and is never raised. A file
+    size_interim holds stays at its lines, trailer or not, until its
+    stop-gap ends; a change to size_exempt or size_interim needs a
+    `Baseline-Change:` line naming what it adds.
 S10 What ships under Apache-2.0 (licence_scan) carries no GPL or AGPL
     licence text; where notice is set, NOTICE ships beside LICENSE. A crate
     whose licence is not GPL or AGPL holds no such text and depends on no
@@ -101,10 +112,11 @@ def main(argv: list[str]) -> int:
     elif command == "shellouts":
         found = check_shellouts(root, cfg)
     elif command == "size":
-        for warning in check_size(root, cfg):
-            print(f"warning: {warning}", file=sys.stderr)
-        print("check-size: reported (a warning until v31b)")
-        return 0
+        if "--base" not in argv:
+            return 2
+        found, notes = check_size(root, cfg, argv[argv.index("--base") + 1])
+        for note in notes:
+            print(note)
     elif command == "licences":
         found = check_licences(root, cfg)
     elif command == "baselines":
