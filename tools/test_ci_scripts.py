@@ -651,20 +651,25 @@ class NightRun(unittest.TestCase):
     """v31a item 6a, the first NIGHT job: failover-repeat runs, by hand,
     the NIGHT classes no profile runs by default (broker-crash-loop), and
     each run that fails ends, as ci's cluster jobs do, with the verdict's
-    line naming the failed check. Not every night yet (the 4b-restarts
-    review, finding 6): the kubelet's restart backoff puts the fifth crash
-    at least 80 s out, past the class's 60 s, so a schedule would be red
-    every night until the broker's restart backoff is bounded, which is a
-    proposal and not yet a ruled design."""
+    line naming the failed check. The NIGHT classes are never on the
+    schedule (the 4b-restarts review, finding 6): the kubelet's restart
+    backoff puts the fifth crash at least 80 s out, past the class's 60 s,
+    so they would be red every night. The schedule runs the ha profile's
+    whole sequence once on one install, which ci's two-part ha failover
+    no longer does."""
 
     def workflow(self):
         with open(os.path.join(TOOLS, "..", ".github", "workflows", "failover-repeat.yaml")) as f:
             return f.read()
 
-    def test_it_runs_the_night_classes_by_hand_and_on_no_schedule_yet(self):
+    def test_it_runs_the_night_classes_by_hand_and_the_ha_sequence_every_night(self):
         text = self.workflow()
         triggers = text.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
-        self.assertNotRegex(triggers, r"(?m)^  schedule:", "the night run fails every night by construction")
+        self.assertRegex(triggers, r"(?m)^  schedule:\n    - cron: ")
+        self.assertIn("github.event_name == 'schedule' && 'ha' || inputs.profiles", text)
+        self.assertIn("github.event_name == 'schedule' && '1' || inputs.repeat", text)
+        self.assertIn("github.event_name == 'schedule' && '' || inputs.failure", text,
+                      "the schedule names no failure class: the profile's default holds no NIGHT class")
         self.assertRegex(triggers, r"(?m)^  workflow_dispatch:$")
         self.assertIn("\n      failure:\n", triggers)
         self.assertIn("broker-crash-loop", text.split("\non:\n", 1)[0])
