@@ -1054,7 +1054,8 @@ const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
 /// origin only -- a plugin's host is the same site, not the same origin --
 /// and never cached, drawn or logged. Reading it is not the person's use:
 /// the session is neither touched nor ended here. A table that cannot be
-/// read is said as a 503, never as "not signed in". A navigation to it is
+/// read is said as a 503, never as "not signed in"; no live session, as the
+/// marked 401. A navigation to it is
 /// refused, so its answer is never drawn.
 async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
@@ -1085,8 +1086,13 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
                 "now_ms": now / 1_000_000,
             }))
             .into_response(),
+            // The marked 401, as for a script's request with no live session.
             Ok(None) => (
                 StatusCode::UNAUTHORIZED,
+                [(
+                    axum::http::HeaderName::from_static(crate::session::SESSION_ENDED_HEADER),
+                    HeaderValue::from_static("true"),
+                )],
                 axum::Json(serde_json::json!({"error": "not signed in"})),
             )
                 .into_response(),

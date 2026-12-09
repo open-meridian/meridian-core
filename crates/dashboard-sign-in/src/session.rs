@@ -645,6 +645,12 @@ impl SessionStore for InPostgres {
 /// use, so nothing on its way touches the session.
 pub const SESSION_PATH: &str = "/session";
 
+/// The marked 401: the response header that says there is no live session
+/// behind a request -- ended by its clock, by Sign out or by an admin, or
+/// never there at all -- so a page goes to sign-in and the desktop closes
+/// its windows. One value, `true`, answered with `Cache-Control: no-store`.
+pub const SESSION_ENDED_HEADER: &str = "meridian-session-ended";
+
 /// How long a session's own marker is: 22 base64url characters, 132 bits
 /// of SHA-256.
 pub const MARKER_CHARS: usize = 22;

@@ -750,12 +750,21 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
     let key = app.sessions.start(ADA, "Ada Park", vec![], T0);
     let session = format!("__Host-{SESSION_COOKIE}={key}");
 
-    let refused = get_with(&app, SESSION, "").await;
-    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(refused.headers()["cache-control"], "no-store");
+    // No session, never or no longer: the marked 401.
+    for cookie in [
+        String::new(),
+        format!("__Host-{SESSION_COOKIE}=ended-or-never"),
+    ] {
+        let refused = get_with(&app, SESSION, &cookie).await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.headers()["meridian-session-ended"], "true");
+        assert_eq!(refused.headers()["cache-control"], "no-store");
+        assert_eq!(body_of(refused).await, r#"{"error":"not signed in"}"#);
+    }
 
     let answered = get_with(&app, SESSION, &session).await;
     assert_eq!(answered.status(), StatusCode::OK);
+    assert!(answered.headers().get("meridian-session-ended").is_none());
     assert_eq!(answered.headers()["cache-control"], "no-store");
     assert_eq!(
         answered.headers()["cross-origin-resource-policy"],
@@ -784,6 +793,7 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
         )
         .await;
         assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{site}");
+        assert!(answer.headers().get("meridian-session-ended").is_none());
         assert!(answer
             .headers()
             .get("access-control-allow-origin")
@@ -903,6 +913,10 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
         "a 401 would send her to sign in, and the desktop would drop what it reopens"
     );
     assert!(answer.headers().contains_key("retry-after"));
+    assert!(
+        answer.headers().get("meridian-session-ended").is_none(),
+        "not known to have ended"
+    );
     assert_eq!(answer.headers()["cache-control"], "no-store");
     let body: serde_json::Value = serde_json::from_str(&body_of(answer).await).unwrap();
     assert_eq!(body["error"], "temporarily_unavailable");
