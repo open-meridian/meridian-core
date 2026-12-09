@@ -2201,16 +2201,21 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
 /// back to the frame; one in the frame, to the frame's way in, so it comes
 /// back at the page it was on rather than the frame inside itself.
 ///
-/// A script's read -- `Sec-Fetch-Mode` said and not `navigate` -- is told
-/// so ([`signed_out`]) rather than sent a page's redirect it cannot follow
-/// (batch k1, item 1); a request that does not say its mode is sent back
-/// as a page is, as before.
+/// A script's request -- `Sec-Fetch-Mode` said and not `navigate`, of any
+/// method -- is told so ([`signed_out`]) rather than sent a page's redirect
+/// it cannot follow, or a page of HTML it cannot tell from a plugin's own
+/// 401 (batch k1 item 1, batch n); anything else that is not a GET or HEAD
+/// is refused as a page, unmarked, and a GET or HEAD that does not say its
+/// mode is sent back as a page is, as before.
 fn again(
     plugins: &Plugins,
     instance: &str,
     level: Option<AccessLevel>,
     request: &Request,
 ) -> Response {
+    if by_a_script(request.headers()) {
+        return signed_out();
+    }
     let method = request.method();
     if method != Method::GET && method != Method::HEAD {
         return said(
@@ -2218,13 +2223,6 @@ fn again(
             "Signed out",
             "Open this plugin from the dashboard again.",
         );
-    }
-    let by_a_script = request
-        .headers()
-        .get("sec-fetch-mode")
-        .is_some_and(|mode| mode != "navigate");
-    if by_a_script {
-        return signed_out();
     }
     let in_a_window = request
         .headers()
@@ -2253,6 +2251,15 @@ fn again(
             .append_pair("level", level_name(level));
     }
     redirect(url.as_str())
+}
+
+/// Whether a request is a script's: its `Sec-Fetch-Mode` said and not
+/// `navigate`. The one test of it the host's answers to a request with no
+/// live session make.
+fn by_a_script(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-mode")
+        .is_some_and(|mode| mode != "navigate")
 }
 
 /// A script's request on a plugin's host with no live session there --

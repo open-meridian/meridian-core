@@ -2684,6 +2684,58 @@ async fn a_plugins_answer_never_carries_the_hosts_marker_of_an_ended_session() {
     assert_eq!(own.headers()[SESSION_ENDED], "true");
 }
 
+/// Review finding F2 (batch n): a script's request -- `Sec-Fetch-Mode`
+/// said and not `navigate` -- is told its session ended with the host's
+/// marked 401 whatever its method, a page's `fetch` POST as much as its
+/// GET: it was given an unmarked page of HTML, which the kit could not tell
+/// from a plugin's own 401. A POST that says no mode, or a form's POST
+/// navigation, is answered the page as before, unmarked.
+#[tokio::test]
+async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
+    let h = harness(&[INSTANCE]).await;
+    let asked = |method: Method, mode: Option<&'static str>| {
+        let app = Arc::clone(&h.app);
+        async move {
+            let mut request = HttpRequest::builder()
+                .method(method)
+                .uri("/holdings?page=2")
+                .header(HOST, PLUGIN_HOST);
+            if let Some(mode) = mode {
+                request = request.header("sec-fetch-mode", mode);
+            }
+            router(app)
+                .oneshot(request.body(Body::from("a=1")).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
+        for mode in ["same-origin", "cors"] {
+            let answer = asked(method.clone(), Some(mode)).await;
+            assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{method} {mode}");
+            assert_eq!(answer.headers()[SESSION_ENDED], "true", "{method} {mode}");
+            assert_eq!(
+                answer.headers()["cache-control"],
+                "no-store",
+                "{method} {mode}"
+            );
+            assert!(answer.headers().get(LOCATION).is_none(), "{method} {mode}");
+            let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(said, serde_json::json!({"error": "not signed in"}));
+        }
+    }
+    for mode in [None, Some("navigate")] {
+        let answer = asked(Method::POST, mode).await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode:?}");
+        assert!(answer.headers().get(SESSION_ENDED).is_none(), "{mode:?}");
+    }
+    assert!(
+        h.reached.lock().unwrap().is_empty(),
+        "nothing reached the plugin"
+    );
+}
+
 #[tokio::test]
 async fn the_icon_is_served_on_the_plugins_host_and_the_dashboards_to_anybody_and_linked() {
     let h = harness(&[INSTANCE]).await;
