@@ -1,6 +1,5 @@
-//! Signing in again after a session ends, with only what the directory asks
-//! (the consensus of 2026-12-09, batch l item 5 and its added point): the
-//! sign-in hint kept in the browser, the directory's address carrying it,
+//! Signing in again after a session ends, with only what the directory asks:
+//! the sign-in hint kept in the browser, the directory's address carrying it,
 //! "Sign in as someone else", and the session's own marker.
 //!
 //! The firm's provider is stood in for here by a few routes on a loopback
@@ -879,7 +878,7 @@ async fn reading_the_marker_is_not_a_use_and_says_when_the_session_ends() {
         (began + ABSOLUTE_NS) / 1_000_000
     );
     // The server's clock beside them, so a reader counts down by it and not
-    // by its own (F1).
+    // by its own.
     assert_eq!(first["now_ms"], T0 / 1_000_000);
     // Read again: the idle end has not moved, as a page's use would move it.
     assert_eq!(

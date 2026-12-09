@@ -339,11 +339,10 @@ impl Sessions {
     /// sweep to remove.
     ///
     /// The table is read every time, never answered from a held copy alone:
-    /// another replica may have used the session since this one read it,
-    /// which moves its idle end, or ended it (batch m: read again before
-    /// answering from a copy). With the table away, a held copy within both
-    /// bounds stands, as for a find; otherwise it is Unavailable, never "no
-    /// session" -- that is the signal to sign in again, and a table briefly
+    /// another replica may have used the session since this one read it, which
+    /// moves its idle end, or ended it. With the table away, a held copy within
+    /// both bounds stands, as for a find; otherwise it is Unavailable, never
+    /// "no session" -- that is the signal to sign in again, and a table briefly
     /// away is no reason to (terminal's rule).
     pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
         let hash = crate::terminal::hashed(key);
@@ -656,7 +655,7 @@ pub const SESSION_ENDED_HEADER: &str = "meridian-session-ended";
 pub const MARKER_CHARS: usize = 22;
 
 /// A session's own marker: who is signed in, as a value only that person
-/// has in this deployment (batch l item 5, the added point). SHA-256 over
+/// has in this deployment. SHA-256 over
 /// the deployment's ID, the issuer and the subject, cut short.
 ///
 /// Computed, never stored, and never taken as input. Unkeyed, because its

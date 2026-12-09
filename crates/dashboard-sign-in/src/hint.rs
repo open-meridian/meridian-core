@@ -1,7 +1,6 @@
 //! The sign-in hint: the login name a person last signed in with, kept in
 //! their own browser so that signing in again after a session ends asks
-//! only for what the directory asks (the consensus of 2026-12-09 on the PO's
-//! Q45 line).
+//! only for what the directory asks.
 //!
 //! A suggestion, and nothing more. It is held in that browser's cookie and
 //! nowhere in this deployment: not on the session's row, not in the sign-in
@@ -55,9 +54,8 @@ pub fn bounded(name: &str) -> Option<String> {
     .then(|| name.to_string())
 }
 
-/// Unicode's general category Cf (format), as of Unicode 16. Listed rather
-/// than read from a crate: the workspace enters a crate by a ruling
-/// (deny.toml), and these ranges are the whole of the category.
+/// Unicode's general category Cf (format), as of Unicode 16: these ranges
+/// are the whole of the category.
 fn is_format(c: char) -> bool {
     matches!(
         c,

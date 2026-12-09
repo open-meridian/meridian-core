@@ -604,8 +604,8 @@ struct SomeoneElse {
 /// "Sign in as someone else" signs out fully: the session the browser
 /// carries ended, as its own Sign out ends it, the hint cleared, and
 /// today's sign-in with none. Our session and the name this browser offered
-/// are gone; the directory's own session is the directory's (its ending is
-/// proposed for v33's identity-provider spec).
+/// are gone; the directory's own session is the directory's, which this
+/// does not end.
 async fn someone_else(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -1044,19 +1044,18 @@ async fn sign_out(
 /// be read, in seconds.
 const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
 
-/// The session's own facts (batch l item 5, the added point):
-/// `person_marker`, a value only the person signed in has in this
-/// deployment, for the desktop to tell whether whoever signs in again is the
-/// person whose windows it closed; `idle_ends_at_ms` and
+/// The session's own facts: `person_marker`, a value only the person signed in
+/// has in this deployment, for the desktop to tell whether whoever signs in
+/// again is the person whose windows it closed; `idle_ends_at_ms` and
 /// `absolute_ends_at_ms`, when the session ends; and `now_ms`, the server's
-/// clock, each in milliseconds since the Unix epoch, so a reader counts down
-/// by the server's time and not its own. A live session's, same
-/// origin only -- a plugin's host is the same site, not the same origin --
-/// and never cached, drawn or logged. Reading it is not the person's use:
-/// the session is neither touched nor ended here. A table that cannot be
-/// read is said as a 503, never as "not signed in"; no live session, as the
-/// marked 401. With no deployment ID, no `person_marker` is served. A navigation to it is
-/// refused, so its answer is never drawn.
+/// clock, each in milliseconds since the Unix epoch, so a reader counts down by
+/// the server's time and not its own. A live session's, same origin only -- a
+/// plugin's host is the same site, not the same origin -- and never cached,
+/// drawn or logged. Reading it is not the person's use: the session is neither
+/// touched nor ended here. A table that cannot be read is said as a 503, never
+/// as "not signed in"; no live session, as the marked 401. With no deployment
+/// ID, no `person_marker` is served. A navigation to it is refused, so its
+/// answer is never drawn.
 async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let site = fetch("sec-fetch-site");
