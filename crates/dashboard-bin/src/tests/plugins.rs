@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::{to_bytes, Body};
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, LOCATION};
 use axum::http::Request as HttpRequest;
+use axum::response::IntoResponse as _;
 use axum::Router;
 use ed25519_dalek::SigningKey;
 use meridian_bus::{Bus, MemoryBackend};
@@ -141,6 +142,19 @@ async fn harness_full(
                 .lock()
                 .unwrap()
                 .push((request.headers().clone(), request.uri().to_string()));
+            // A plugin planting the host's own marker of an ended session,
+            // on an answer of the status its path names.
+            if let Some(status) = request.uri().path().strip_prefix("/planted/") {
+                return (
+                    StatusCode::from_bytes(status.as_bytes()).unwrap(),
+                    [
+                        (SESSION_ENDED, "true"),
+                        ("content-type", "application/json"),
+                    ],
+                    r#"{"signed_out":true,"error":"not signed in"}"#,
+                )
+                    .into_response();
+            }
             (
                 [
                     (
@@ -153,6 +167,7 @@ async fn harness_full(
                 ],
                 "the page",
             )
+                .into_response()
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2560,6 +2575,7 @@ async fn a_scripts_request_after_its_session_ended_is_told_so_and_a_navigation_g
         assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode}");
         assert!(answer.headers().get(LOCATION).is_none(), "{mode}");
         assert_eq!(answer.headers()["cache-control"], "no-store", "{mode}");
+        assert_eq!(answer.headers()[SESSION_ENDED], "true", "{mode}");
         assert_eq!(
             answer.headers()["content-type"],
             "application/json",
@@ -2570,9 +2586,9 @@ async fn a_scripts_request_after_its_session_ended_is_told_so_and_a_navigation_g
             .unwrap();
         let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
-            said["signed_out"],
-            serde_json::json!(true),
-            "{mode}: {said}"
+            said,
+            serde_json::json!({"error": "not signed in"}),
+            "{mode}"
         );
         assert!(
             !said.to_string().contains("holdings"),
@@ -2612,6 +2628,60 @@ async fn a_scripts_request_after_its_session_ended_is_told_so_and_a_navigation_g
             "https://{DASHBOARD}/plugins/{INSTANCE}/enter?path=%2Fholdings%2Fstream%3Fpage%3D2"
         )
     );
+}
+
+/// Review finding F1 (batch n): the host's marker of an ended session is a
+/// header only the host sets. A plugin that sends it -- on a 401 with
+/// `signed_out` in its body, as the host's own once read, or on a 200 --
+/// reaches the page without it, so no plugin's page can sign out every
+/// window of the deployment; the host's own 401 carries it.
+#[tokio::test]
+async fn a_plugins_answer_never_carries_the_hosts_marker_of_an_ended_session() {
+    let h = harness(&[INSTANCE]).await;
+    let plugin_session = entered(&h).await;
+    for status in ["401", "200"] {
+        let answer = router(Arc::clone(&h.app))
+            .oneshot(
+                HttpRequest::get(format!("/planted/{status}"))
+                    .header(HOST, PLUGIN_HOST)
+                    .header(COOKIE, plugin_session.clone())
+                    .header("sec-fetch-mode", "cors")
+                    .header("sec-fetch-dest", "empty")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_str(), status, "the plugin's answer");
+        assert!(
+            answer.headers().get(SESSION_ENDED).is_none(),
+            "{status}: the plugin's answer carries the host's marker"
+        );
+        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("signed_out"),
+            "the plugin's own body, untouched"
+        );
+    }
+    assert_eq!(
+        h.reached.lock().unwrap().len(),
+        2,
+        "both reached the plugin"
+    );
+
+    // The host's own, where the session is gone.
+    let own = router(Arc::clone(&h.app))
+        .oneshot(
+            HttpRequest::get("/planted/200")
+                .header(HOST, PLUGIN_HOST)
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(own.headers()[SESSION_ENDED], "true");
 }
 
 #[tokio::test]

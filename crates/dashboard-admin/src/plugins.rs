@@ -94,6 +94,12 @@ pub const ENTER_PATH: &str = "/.meridian/enter";
 /// The header the sidecar verifies (plans/a-person-reaches-a-plugin, ruling 2).
 pub const CALLER: &str = "meridian-caller";
 
+/// The plugin host's marker of an ended session, on its own 401 to a
+/// script's request ([`signed_out`]): a header only the host sets, stripped
+/// from every plugin's answer ([`forward`]), so no plugin's page can say a
+/// session ended (batch n). Its value is always `true`.
+pub const SESSION_ENDED: &str = "meridian-session-ended";
+
 /// The most of a page `--print` hands back: a page, not a download.
 const PAGE_MOST: usize = 8 << 20;
 
@@ -2249,23 +2255,24 @@ fn again(
     redirect(url.as_str())
 }
 
-/// A script's request on a plugin's host after its session ended: 401,
-/// with the fixed field `signed_out` the UI kit keys on, and naming no path
-/// or address -- the page goes back by its own address, which [`again`]
-/// routes -- kept by no cache.
+/// A script's request on a plugin's host with no live session there --
+/// one that ended, and one there never was: 401 marked by the host's own
+/// header, [`SESSION_ENDED`] `true`, which clients test for and no plugin's
+/// answer carries ([`forward`] strips it); naming no path or address -- the
+/// page goes back by its own address, which [`again`] routes -- and kept by
+/// no cache (batch k1 item 1, batch n).
 fn signed_out() -> Response {
     let mut response = (
         StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({
-            "signed_out": true,
-            "title": "Signed out",
-            "sentence": "Open this plugin from the dashboard again.",
-        })),
+        Json(serde_json::json!({ "error": "not signed in" })),
     )
         .into_response();
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static(SESSION_ENDED),
+        HeaderValue::from_static("true"),
+    );
     response
 }
 
@@ -2402,7 +2409,9 @@ pub(crate) async fn forward(
         if HOP_BY_HOP.contains(&name.as_str()) {
             continue;
         }
-        if name == SET_COOKIE {
+        // The plugin's cookies are its own business, and the host's marker
+        // of an ended session is the host's alone (batch n).
+        if name == SET_COOKIE || name == SESSION_ENDED {
             continue;
         }
         response = response.header(name, value);
