@@ -334,10 +334,10 @@ fn askers_of_different_counts_not_held_read_them_one_at_a_time() {
     );
 }
 
-/// The one to read a count waits its turn behind a read of another no
-/// longer than its request's wait (section 10a, overload answered): then it
-/// is refused for load with a retry-after, having read nothing, and the
-/// next to ask reads the count.
+/// The one read of a count waits its turn behind a read of another; its
+/// asker waits no longer than its request's wait (section 10a, overload
+/// answered): then it is refused for load with a retry-after, having read
+/// nothing, and the read its asking began answers the next to ask.
 #[test]
 fn a_count_whose_turn_does_not_come_within_its_askers_wait_is_asked_again() {
     use std::sync::atomic::Ordering;
@@ -412,7 +412,8 @@ fn a_count_held_and_behind_is_answered_while_another_count_is_read() {
     assert_eq!(noted::take(), (true, "catalogue"));
     assert_eq!(reads.load(Ordering::SeqCst), 1, "it read nothing");
 
-    // Held further behind than it may be answered, it waits its turn.
+    // Held further behind than it may be answered, it waits for the read
+    // its asking began, which waits its turn.
     let refused = hot
         .quality_counts_within(
             Some(std::time::Instant::now() + wait),
@@ -428,15 +429,18 @@ fn a_count_held_and_behind_is_answered_while_another_count_is_read() {
 
     go_on.send(()).unwrap();
     reader.join().unwrap().expect("the one read answers");
-    // Its turn free, the next to ask reads them.
+    // Its turn free, the read the first asking began reads them.
     go_on.send(()).unwrap();
-    assert_eq!(in_force(&hot.quality_counts().unwrap()), 2);
+    let landed = hot
+        .quality_counts_within(None, std::time::Duration::ZERO)
+        .expect("read up to date");
+    assert_eq!(in_force(&landed), 2);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
 /// A read of a count that fails is not read again by each asker that
-/// waited for it: they are refused for load with a retry-after, and the
-/// one that read it says why it failed. Each read it, and failed, before.
+/// waited for it: they are refused for load with a retry-after, saying why
+/// it failed. Each read it, and failed, before.
 #[test]
 fn askers_waiting_for_a_count_whose_read_fails_are_told_to_ask_again() {
     const ASKERS: usize = 8;
@@ -450,33 +454,26 @@ fn askers_waiting_for_a_count_whose_read_fails_are_told_to_ask_again() {
         1,
         "read once, by one of them"
     );
-    let mut failed = 0;
-    let mut again = 0;
     for answer in answers {
         let refused = answer.expect_err("none is answered").on_the_bus();
-        match meridian_bus::refusal_retry_after(&refused) {
-            Some(seconds) => {
-                assert!(seconds >= 1, "{refused}");
-                again += 1;
-            }
-            None => {
-                assert!(refused.contains("the count was not read"), "{refused}");
-                failed += 1;
-            }
-        }
+        assert!(
+            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
+            "{refused}"
+        );
+        assert!(refused.contains("the count was not read"), "{refused}");
     }
-    assert_eq!((failed, again), (1, ASKERS - 1));
 
     // The next to ask reads it, once.
     hot.quality_counts().expect_err("it fails still");
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
-/// A batch committed leaves the counts held, behind: while one asker reads
-/// them again, the others are answered what is held, and a batch committed
-/// meanwhile starts no second read -- the answer that read brings is held
-/// behind in its turn, and the next asker reads once more. A commit let
-/// them go before, and every asker until one landed read them itself.
+/// A batch committed leaves the counts held, behind: while one read brings
+/// them up to date, every asker is answered what is held, and a batch
+/// committed meanwhile starts no second read -- the answer that read brings
+/// is held behind in its turn, and the next asking begins one more. A
+/// commit let them go before, and every asker until one landed read them
+/// itself.
 #[test]
 fn a_count_held_and_behind_is_answered_while_one_read_brings_it_up_to_date() {
     use std::sync::atomic::Ordering;
@@ -507,13 +504,14 @@ fn a_count_held_and_behind_is_answered_while_one_read_brings_it_up_to_date() {
             .expect("let go on");
         Ok(())
     });
-    let reader = {
-        let hot = hot.clone();
-        std::thread::spawn(move || hot.quality_counts())
-    };
+    assert_eq!(
+        in_force(&hot.quality_counts().unwrap()),
+        1,
+        "the first asker, answered what is held"
+    );
     has_begun
         .recv_timeout(std::time::Duration::from_secs(20))
-        .expect("the one read begins");
+        .expect("the one read its asking began");
 
     // A batch commits while it reads, and three ask: each is answered what
     // is held, from memory, and none reads.
@@ -528,19 +526,79 @@ fn a_count_held_and_behind_is_answered_while_one_read_brings_it_up_to_date() {
     assert_eq!(
         reads.load(Ordering::SeqCst),
         1,
-        "one read, the first asker's"
+        "one read, the first asking's"
     );
 
+    // What it brings is behind the batch committed while it read: the first
+    // asking to be answered it begins one more read.
     go_on.send(()).unwrap();
-    assert_eq!(in_force(&reader.join().unwrap().unwrap()), 3);
-
-    // What it brought is behind the batch committed while it read: the
-    // next asker reads once more, and then it is held.
+    let landed = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while in_force(&hot.quality_counts().unwrap()) != 3 {
+        assert!(std::time::Instant::now() < landed, "the read never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    has_begun
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("one more read");
     go_on.send(()).unwrap();
-    assert_eq!(in_force(&hot.quality_counts().unwrap()), 3);
+    let landed = hot
+        .quality_counts_within(None, std::time::Duration::ZERO)
+        .expect("the read lands");
+    assert_eq!(in_force(&landed), 3);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert_eq!(in_force(&hot.quality_counts().unwrap()), 3);
     assert_eq!(reads.load(Ordering::SeqCst), 2, "held: no third read");
+}
+
+/// The first to ask after a commit is not the one to read the count again
+/// (dev, 2026-12-09: of the askers after a commit, the one that read the
+/// count waited 5 s on average, 9 s at most, and some were refused): what is
+/// held, no further behind than it may be, is answered from memory at once,
+/// and one read off the asker's path, begun by that asking, brings it up to
+/// date. A commit alone begins no read.
+#[test]
+fn a_count_held_and_behind_within_its_bound_is_answered_from_memory_with_no_read_under_way() {
+    use std::sync::atomic::Ordering;
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    hot.record("quotes", vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(in_force(&hot.quality_counts().unwrap()), 1, "held now");
+    let (reads, has_begun, go_on) = gated_reads(&record);
+    hot.record("quotes", vec![quote_of(BTC, "b", NOW + 1, "101")], NOW)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "a commit reads nothing");
+
+    let (answered, answer) = std::sync::mpsc::channel();
+    let asker = {
+        let hot = hot.clone();
+        std::thread::spawn(move || {
+            noted::begin();
+            let counts = hot.quality_counts().map(|counts| in_force(&counts));
+            answered.send((counts, noted::take())).unwrap();
+        })
+    };
+    let Ok((counts, layer)) = answer.recv_timeout(std::time::Duration::from_secs(5)) else {
+        go_on.send(()).unwrap();
+        asker.join().unwrap();
+        panic!("the asker waited on the record: it read the count itself");
+    };
+    assert_eq!(counts.expect("answered what is held"), 1);
+    assert_eq!(layer, (true, "catalogue"), "from memory");
+    has_begun
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("one read, begun by the asking, off the asker's path");
+    assert_eq!(in_force(&hot.quality_counts().unwrap()), 1, "held, again");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "never a second read");
+
+    go_on.send(()).unwrap();
+    let landed = hot
+        .quality_counts_within(None, std::time::Duration::ZERO)
+        .expect("the read brings it up to date");
+    assert_eq!(in_force(&landed), 2);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    asker.join().unwrap();
 }
 
 /// The record's reads of the listing's counts, each waiting once begun to
@@ -578,6 +636,7 @@ fn gated_reads(
 /// again: its asker waits for that read's answer, and reads nothing itself.
 #[test]
 fn a_count_held_further_behind_than_it_may_be_waits_for_the_read_of_it() {
+    let behind_at_all = std::time::Duration::ZERO;
     use std::sync::atomic::Ordering;
     let record = Arc::new(MemoryStore::new());
     let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
@@ -588,17 +647,17 @@ fn a_count_held_further_behind_than_it_may_be_waits_for_the_read_of_it() {
         .unwrap();
 
     let (reads, has_begun, go_on) = gated_reads(&record);
+    // Behind at all is too far behind, for these askers.
     let reader = {
         let hot = hot.clone();
-        std::thread::spawn(move || hot.quality_counts())
+        std::thread::spawn(move || hot.quality_counts_within(None, behind_at_all))
     };
     has_begun
         .recv_timeout(std::time::Duration::from_secs(20))
         .expect("the one read begins");
-    // Behind at all is too far behind, for this asker.
     let asker = {
         let hot = hot.clone();
-        std::thread::spawn(move || hot.quality_counts_within(None, std::time::Duration::ZERO))
+        std::thread::spawn(move || hot.quality_counts_within(None, behind_at_all))
     };
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!asker.is_finished(), "it waits, answered nothing held");
