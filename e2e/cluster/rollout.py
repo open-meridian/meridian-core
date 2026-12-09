@@ -121,6 +121,81 @@ def first_before(steps, earlier, later):
     return None not in at.values() and at[earlier] < at[later]
 
 
+def node_image(image):
+    """An image as a node's containerd lists it, as e2e/cluster/image-load.sh
+    names it: `name:tag`, a name with no tag being `:latest`; one by digest
+    as given."""
+    return image if "@" in image or ":" in image.rsplit("/", 1)[-1] else f"{image}:latest"
+
+
+def images_lacking(listings, images):
+    """Each (node, image) of `images` that a node does not hold, by its
+    `crictl images` listing (`listings`, by node; None where the node could
+    not be asked, which holds none): held under its registry's full name
+    (docker.io/library/name:tag) or as given, as image-load.sh's `present`
+    finds it."""
+    def held(listing, image):
+        want = node_image(image)
+        rows = (line.split() for line in (listing or "").splitlines()[1:])
+        return any(f"{row[0]}:{row[1]}" == want or f"{row[0]}:{row[1]}".endswith(f"/{want}")
+                   for row in rows if len(row) >= 2)
+    return [(node, image) for node, listing in listings.items() for image in images if not held(listing, image)]
+
+
+def images_held(nodes, images, listed, load):
+    """Every node holding every one of `images`, as an upgrade run proves it
+    before each upgrade and rollback: each node's listing read (`listed(node)`,
+    its `crictl images`, or None), the images any node lacks handed over again
+    by `load(images)` (the harness's own import, image-load.sh) and every
+    node read again. Answers (the (node, image) pairs lacking at first, those
+    still lacking after); nothing is handed over where none lacked."""
+    first = images_lacking({node: listed(node) for node in nodes}, images)
+    if not first:
+        return [], []
+    load([image for image in images if any(lacked == image for _, lacked in first)])
+    return first, images_lacking({node: listed(node) for node in nodes}, images)
+
+
+def container_started(pod):
+    """Whether any container of a pod (as the API answers it), an init
+    container's too, has started: it runs, or ran and ended."""
+    status = pod.get("status", {})
+    return any("running" in (c.get("state") or {}) or "terminated" in (c.get("state") or {})
+               or "terminated" in (c.get("lastState") or {})
+               for c in (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or []))
+
+
+def hook_never_ran(names, pods, events):
+    """Why a hook Job's pod never ran, where none of its pods (as the API
+    answers them) started a container: each pod's phase and node, why it was
+    not scheduled, each container's waiting reason and message, then the
+    events of the Job and its pods (`names`), oldest first, each once.
+    Nothing where one started, or where there is nothing to say."""
+    if any(container_started(pod) for pod in pods):
+        return ""
+    lines = []
+    for pod in pods:
+        status = pod.get("status", {})
+        said = [f"pod {pod['metadata']['name']} {status.get('phase', '?')} on "
+                f"{pod.get('spec', {}).get('nodeName') or 'no node'}"]
+        said += [f"not scheduled: {c.get('reason')}: {c.get('message')}" for c in status.get("conditions") or []
+                 if c.get("type") == "PodScheduled" and c.get("status") == "False"]
+        for container in (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or []):
+            waiting = (container.get("state") or {}).get("waiting")
+            if waiting:
+                said.append(f"{container.get('name')} waiting: {waiting.get('reason')}: {waiting.get('message', '')}")
+        lines.append("; ".join(said))
+    seen = set()
+    for event in sorted(events, key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or ""):
+        about = event.get("involvedObject", {})
+        told = (about.get("name"), event.get("reason"), event.get("message"))
+        if about.get("name") in names and told not in seen:
+            seen.add(told)
+            lines.append(f"event {about.get('kind', '?')}/{told[0]} {told[1]}: {told[2]}"
+                         + (f" ({event['count']} times)" if event.get("count", 1) > 1 else ""))
+    return "\n".join(["its pod never ran a container:"] + lines) if lines else ""
+
+
 def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1):
     """A Deployment as the API answers one, its Available condition True:
     for the self-tests here and the harness's (e2e/failover/self_test.py)."""
@@ -261,6 +336,95 @@ def self_test():
     holds("http://127.0.0.1:9" in hostpath, False, "host paths installs with the platform's address")
     holds('"scale", "statefulset"' in hostpath, False, "host paths never scales the database by hand")
     holds("/first-run/apply" in hostpath, True, "host paths answers the wizard")
+
+    # The K2b second-server run (base 0.1.852): agent-0 held
+    # meridian-runtime:local at the first upgrade and not at the second,
+    # unused there while rolled back to the published images; the second
+    # upgrade's preflight pod pulled it from Docker Hub, was refused, and its
+    # Job met its deadline with nothing in its log.
+    listing = ("IMAGE                                     TAG      IMAGE ID       SIZE\n"
+               "docker.io/library/meridian-runtime        local    1a2b3c4d5e6f   120MB\n"
+               "docker.io/library/meridian-analytics      local    2b3c4d5e6f7a   90MB\n"
+               "ghcr.io/open-meridian/meridian-runtime    dff42a4  3c4d5e6f7a8b   118MB\n")
+    collected = ("IMAGE                                     TAG      IMAGE ID       SIZE\n"
+                 "docker.io/library/meridian-analytics      local    2b3c4d5e6f7a   90MB\n"
+                 "ghcr.io/open-meridian/meridian-runtime    dff42a4  3c4d5e6f7a8b   118MB\n")
+    ours = ["meridian-runtime:local", "meridian-analytics:local"]
+    holds(images_lacking({"server-0": listing, "agent-0": collected}, ours)
+          == [("agent-0", "meridian-runtime:local")], True, "agent-0 lacks the runtime's image and no other")
+    holds(images_lacking({"server-0": listing, "agent-0": listing}, ours), False, "every node holds both")
+    holds(images_lacking({"agent-1": None}, ours) == [("agent-1", i) for i in ours], True,
+          "a node that could not be asked holds none")
+    holds(images_lacking({"a": listing}, ["meridian-runtime"]), True, "no tag is :latest, which none holds")
+    holds(images_lacking({"a": listing}, ["ghcr.io/open-meridian/meridian-runtime:dff42a4"]), False,
+          "a registry's image held under its own name")
+    holds(images_lacking({"a": listing.replace("meridian-runtime  ", "xmeridian-runtime")}, ours[:1]), True,
+          "a name that only ends in the image's is not it")
+    handed = []
+
+    def listed_after(loaded):
+        return lambda node: listing if node != "agent-0" or handed and loaded else collected
+    first, still = images_held(["server-0", "agent-0"], ours, listed_after(True), handed.append)
+    holds((first, still, handed) == ([("agent-0", "meridian-runtime:local")], [], [["meridian-runtime:local"]]),
+          True, "the lacking image handed over again, once, and then held")
+    handed.clear()
+    first, still = images_held(["server-0", "agent-0"], ours, listed_after(False), handed.append)
+    holds(still == [("agent-0", "meridian-runtime:local")] and handed == [["meridian-runtime:local"]], True,
+          "handed over and still lacking: the node and the image named")
+    handed.clear()
+    holds(images_held(["server-0", "agent-0"], ours, lambda node: listing, handed.append) == ([], [])
+          and not handed, True, "nothing handed over where every node holds both")
+
+    job = "fo-meridian-runtime-preflight"
+    pulling = {"metadata": {"name": f"{job}-lx6mx"},
+               "spec": {"nodeName": "k3d-meridian-e2e-agent-0"},
+               "status": {"phase": "Pending", "containerStatuses": [{
+                   "name": "preflight", "restartCount": 0, "started": False,
+                   "state": {"waiting": {"reason": "ImagePullBackOff",
+                                         "message": 'Back-off pulling image "meridian-runtime:local"'}}}]}}
+    events = [
+        {"involvedObject": {"kind": "Job", "name": job}, "reason": "DeadlineExceeded",
+         "message": "Job was active longer than specified deadline", "lastTimestamp": "2026-12-08T04:34:13Z"},
+        {"involvedObject": {"kind": "Pod", "name": f"{job}-lx6mx"}, "reason": "Failed",
+         "message": 'Failed to pull image "meridian-runtime:local": pull access denied',
+         "lastTimestamp": "2026-12-08T04:29:15Z", "count": 3},
+        {"involvedObject": {"kind": "Pod", "name": "fo-meridian-runtime-lake-0"}, "reason": "Started",
+         "message": "Started container lake", "lastTimestamp": "2026-12-08T04:29:14Z"},
+        {"involvedObject": {"kind": "Pod", "name": f"{job}-lx6mx"}, "reason": "Failed",
+         "message": 'Failed to pull image "meridian-runtime:local": pull access denied',
+         "lastTimestamp": "2026-12-08T04:29:15Z", "count": 3},
+    ]
+    names = {job, f"{job}-lx6mx"}
+    why = hook_never_ran(names, [pulling], events)
+    holds(all(said in why for said in ("ImagePullBackOff", "k3d-meridian-e2e-agent-0", "pull access denied",
+                                       "DeadlineExceeded")), True, "a pod in ImagePullBackOff: its reason and events")
+    holds(why.count("pull access denied") == 1 and "Started container lake" not in why, True,
+          "each event once, and only the Job's and its pods'")
+    holds(why.find("pull access denied") < why.find("DeadlineExceeded"), True, "the events oldest first")
+    holds("DeadlineExceeded" in hook_never_ran(names, [], events), True,
+          "the pod deleted at the deadline: the events still say why")
+    unscheduled = {"metadata": {"name": f"{job}-q"}, "status": {"phase": "Pending", "conditions": [
+        {"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+         "message": "0/4 nodes are available"}]}}
+    holds("0/4 nodes are available" in hook_never_ran({job}, [unscheduled], []), True, "a pod never placed")
+    ran = {**pulling, "status": {"phase": "Failed", "containerStatuses": [{
+        "name": "preflight", "state": {"terminated": {"exitCode": 1}}}]}}
+    holds(hook_never_ran(names, [ran], events), False, "a pod that ran: its log says why, nothing more here")
+    holds(container_started(pulling), False, "a container waiting has not started")
+    holds(container_started({"status": {"initContainerStatuses": [{"state": {"running": {}}}],
+                                        "containerStatuses": [{"state": {"waiting": {"reason": "PodInitializing"}}}]}}),
+          True, "an init container running has")
+    holds(hook_never_ran(names, [], []), False, "nothing to say")
+    # Each upgrade and rollback of the plain upgrade and host paths runs is
+    # preceded by the proof that every node holds this checkout's images.
+    for arm in ("published_again", "co_owned", "upgraded", "rolled_back_to_published", "on_host_paths"):
+        lines = part(f"def {arm}(", "\ndef ").splitlines()
+        applied = [n for n, line in enumerate(lines) if any(said in line for said in (
+            '"upgrade", RELEASE', 'helm("upgrade"', '"rollback", RELEASE', '"rollback-deployment"'))]
+        holds(bool(applied), True, f"{arm} upgrades or rolls back")
+        for before, n in zip([0] + applied, applied):
+            holds(any("images_on_every_node(" in line for line in lines[before:n]), True,
+                  f"{arm}: {lines[n].strip()[:80]} preceded by images_on_every_node")
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:
