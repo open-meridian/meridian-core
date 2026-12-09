@@ -371,7 +371,7 @@ store-suites: test-database
 	@[ -n "$(PRE_PUSH_SUITES_store)" ] || { echo "store-suites: no suite named (PRE_PUSH_SUITES_store)" >&2; exit 2; }
 	@status=0; \
 	$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target store --allow network.host \
-		--build-arg FAST_TESTS="$(PRE_PUSH_TESTS)" --build-arg STORE_DATABASE_URL="$(STORE_DATABASE_URL)" \
+		--build-arg STORE_DATABASE_URL="$(STORE_DATABASE_URL)" \
 		--build-arg STORE_SUITES="$(PRE_PUSH_SUITES_store)" $(STORE_BUILD) \
 		--progress=plain $(VERDICT) . >.pre-push-store.log 2>&1 || status=$$?; \
 	sed -E 's/^#[0-9]+ [0-9.]+ //' .pre-push-store.log | grep '^store-suites: ' || true; \

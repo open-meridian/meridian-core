@@ -206,8 +206,11 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
 # compiled for the whole workspace, as `cargo test --workspace --lib` would,
 # so a selection never changes the features a dependency is built with, and
 # only the selection's run. Each step a layer of its own: a tree already
-# checked is answered from the build cache.
-FROM base AS fast
+# checked is answered from the build cache. The build is a stage of its own,
+# fast-build, which the store stage below starts from too: the gate frees
+# the build cache between its stages, and a store stage built on the unit
+# tests' layer ran them a second time.
+FROM base AS fast-build
 RUN rustup component add clippy rustfmt
 COPY --from=nextest /usr/local/bin/cargo-nextest /usr/local/bin/cargo-nextest
 COPY .config/ .config/
@@ -220,6 +223,8 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=meridian-core-target,target=/w/target \
     fresh-sources cargo build --workspace --locked
+
+FROM fast-build AS fast
 ARG FAST_TESTS=
 RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
@@ -239,7 +244,7 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
 # database; the make target starts it fresh first and reads what the suites
 # left after. A tree already checked is answered from the build cache, as
 # the rust stage's tests are.
-FROM fast AS store
+FROM fast-build AS store
 COPY tools/run-tests.sh /usr/local/bin/run-tests
 COPY tools/store-suites.sh /usr/local/bin/store-suites
 ARG STORE_DATABASE_URL=
