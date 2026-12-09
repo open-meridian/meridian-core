@@ -19,7 +19,9 @@ use axum::response::Response;
 use prost::Message;
 use std::sync::Arc;
 
-/// The delegations' pages, the OAuth endpoints and the password reset.
+/// The bar page, the delegations' pages, the OAuth endpoints and the
+/// password reset.
+mod bar;
 mod delegations;
 mod oauth;
 mod reset;
