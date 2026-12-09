@@ -33,6 +33,16 @@ size_exempt = [
   "crates/analytics-engine/reference_cases/*", "crates/analytics-engine/oracle_cases/*",
 ]
 
+# S12: each shipped file's count of time sites outside crates/clock
+# (tools/check_one_clock.py), a ratchet: no row rises, and no file joins it.
+clock_baseline = "tools/clock-baseline.tsv"
+
+# S13: the store crates, by package name, whose shipped code blocks no async
+# worker; each file's thread::sleep and block_in_place counted in
+# blocking_baseline, a ratchet as clock_baseline is.
+store_crates = ["meridian-bor", "meridian-lake", "meridian-street", "meridian-instrument", "meridian-config"]
+blocking_baseline = "tools/blocking-baseline.tsv"
+
 # S10: core is AGPL-3.0-or-later, every crate of it; nothing here ships under
 # Apache-2.0 today, and a crate that comes to is held to its own licence
 # (crate_licences in tools/code_structure.py). NOTICE ships beside LICENSE.

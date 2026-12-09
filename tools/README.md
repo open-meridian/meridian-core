@@ -9,3 +9,7 @@ version wins.
 `structure/`, one module per rule. The SDK and the CLI each hold a
 `code_structure.py` of their own; a check two copies share is kept the
 same by hand.
+
+`structure/rust.py` says what of a crate's Rust ships and resolves the paths
+it names; `check_one_clock.py` (S12) and `structure/blocking.py` (S13) count
+with it.

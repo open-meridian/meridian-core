@@ -78,6 +78,11 @@ tools/code-structure.toml and the files it names.
   with `Size-Exception: <path>: <reason>`; a new file over 1,500 lines, or one
   crossing it, is split. A file `size_interim` holds stays at its lines.
   Generated files are exempt.
+- **S12 one clock:** `make check-one-clock`. Time sites outside crates/clock
+  are counted per file in tools/clock-baseline.tsv.
+- **S13 no blocking in a store:** `make check-blocking`. In `store_crates`,
+  `thread::sleep` and `block_in_place` are counted per file in
+  tools/blocking-baseline.tsv.
 - A baseline or allowlist changes only in a commit with a `Baseline-Change:`
   trailer saying why (`make check-baselines`); baselines only go down.
 

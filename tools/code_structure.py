@@ -12,6 +12,7 @@ by hand. Standard library only.
     python3 tools/code_structure.py size --base <ref>
     python3 tools/code_structure.py licences
     python3 tools/code_structure.py baselines --base <ref>
+    python3 tools/code_structure.py blocking [--write]
     python3 tools/code_structure.py --self-test
 
 Each reads its settings from tools/code-structure.toml:
@@ -31,6 +32,10 @@ Each reads its settings from tools/code-structure.toml:
     notice            S10: true where NOTICE must ship beside LICENSE
     notices           S10: each image (a Dockerfile's stage) and the licence
                       and notice files it ships, a bundled component's too
+    clock_baseline    S12: each file's count of time sites, a ratchet
+                      (tools/check_one_clock.py)
+    store_crates      S13: the store crates, by package name
+    blocking_baseline S13: each store crate file's blocking calls, a ratchet
 
 S4  INTERIM(vNN): reason. A marker is `INTERIM(` then a version (v31a, v32),
     `):` and a reason. A marker whose version is the roadmap version or
@@ -71,6 +76,12 @@ S10 What ships under Apache-2.0 (licence_scan) carries no GPL or AGPL
     whose licence is not GPL or AGPL holds no such text and depends on no
     GPL or AGPL crate of the repository. Each image `notices` names ships
     the licence and notice files listed for it.
+S13 A store crate's shipped code (store_crates) blocks no async worker: each
+    call of `std::thread::sleep` (a bare `sleep` brought by `use` from
+    std::thread included; tokio's `sleep` is not one) and of tokio's
+    `block_in_place` is counted per file against blocking_baseline. A file
+    not listed may have none, and no row rises; a crate leaves store_crates
+    only with a `Baseline-Change:` line naming it.
     Baselines and allowlists change only in a commit with a
     `Baseline-Change:` trailer saying why, and a ratchet's baseline only goes
     down.
@@ -85,6 +96,7 @@ import tomllib
 from pathlib import Path
 
 from structure.baselines import check_baselines
+from structure.blocking import check_blocking
 from structure.interims import check_interims
 from structure.licences import check_licences
 from structure.pins import check_pins
@@ -119,6 +131,11 @@ def main(argv: list[str]) -> int:
             print(note)
     elif command == "licences":
         found = check_licences(root, cfg)
+    elif command == "blocking":
+        found = check_blocking(root, cfg, write="--write" in argv)
+        if "--write" in argv:
+            print(f"check-blocking: {cfg['blocking_baseline']} written")
+            return 0
     elif command == "baselines":
         if "--base" not in argv:
             return 2

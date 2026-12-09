@@ -6,6 +6,7 @@ import tomllib
 from pathlib import Path
 
 from .common import OWN_FILES, TRAILER, change_base, git, renamed_from, text_of, tracked
+from .blocking import read_rows
 from .interims import markers, moved_interims
 from .shellouts import read_kinds
 from .size import read_size_baseline
@@ -16,7 +17,7 @@ CONFIG = "tools/code-structure.toml"
 
 def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     files = [cfg["size_baseline"], cfg["interims_register"]]
-    for key in ("pins_allowlist",):
+    for key in ("pins_allowlist", "clock_baseline", "blocking_baseline"):
         if cfg.get(key):
             files.append(cfg[key])
     if cfg.get("shellouts"):
@@ -58,6 +59,16 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
         for path, lines in read_size_baseline(root, cfg).items():
             if lines > old.get(path, old.get(moved.get(path, ""), 0)):
                 failures.append(f"S2: {cfg['size_baseline']} raises {path} to {lines}; it only goes down")
+    # S12's and S13's ratchets: no row rises, and a file not listed may not
+    # join; a ratchet new on this branch starts at today's figures.
+    for rule, key in (("S12", "clock_baseline"), ("S13", "blocking_baseline")):
+        name = cfg.get(key)
+        was = git(root, "show", f"{base}:{name}") if name in watched else ""
+        if was:
+            old = read_rows(was)
+            for path, figure in read_rows(text_of(root, name) or "").items():
+                if figure > old.get(path, 0):
+                    failures.append(f"{rule}: {name} raises {path} to {figure}; it only goes down")
     # S2's exemptions and stop-gaps are its bounds: a change to either is said in
     # a trailer, a new entry by name, and a stop-gap's lines only go down.
     was_cfg = git(root, "show", f"{base}:{CONFIG}")
@@ -73,6 +84,11 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
                 if entry not in before and not any(str(name(entry)) in line for line in trailers):
                     failures.append(f"S2: {name(entry)} is new in {CONFIG}'s {key} with no `{TRAILER}` "
                                     "trailer line naming it")
+        # S13's scope: a store crate leaves it in the open.
+        for crate in sorted(set(then.get("store_crates", [])) - set(cfg.get("store_crates", []))):
+            if not any(crate in line for line in trailers):
+                failures.append(f"S13: {crate} left {CONFIG}'s store_crates with no `{TRAILER}` "
+                                "trailer line naming it")
         held = {e.get("path"): e.get("lines") for e in then.get("size_interim", [])}
         for entry in cfg.get("size_interim", []):
             was = held.get(entry.get("path"))

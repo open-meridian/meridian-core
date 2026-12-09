@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 
 from .baselines import check_baselines
+from .blocking import check_blocking
 from .interims import check_interims
 from .licences import check_licences
 from .pins import check_pins
@@ -437,6 +438,76 @@ def self_test() -> int:
                any("size_exempt changed with no `Baseline-Change:`" in f for f in found))
         expect("S2: a new size_exempt glob not named in a trailer fails",
                any("src/* is new in tools/code-structure.toml's size_exempt" in f for f in found))
+
+        # S13: a store crate's blocking calls, per file, a ratchet.
+        stores = dict(cfg, store_crates=["meridian-x"], blocking_baseline="tools/blocking.tsv",
+                      clock_baseline="tools/clock.tsv")
+        change({"crates/x/Cargo.toml": '[package]\nname = "meridian-x"\n',
+                "crates/y/Cargo.toml": '[package]\nname = "meridian-y"\n',
+                "crates/x/src/lib.rs": "fn f() { std::thread::sleep(d); }\n#[cfg(test)]\nmod a_tests;\n",
+                "crates/x/src/a_tests.rs": "fn t() { std::thread::sleep(d); }\n",
+                "crates/y/src/lib.rs": "fn f() { std::thread::sleep(d); }\n",
+                "tools/blocking.tsv": "crates/x/src/lib.rs\t1\n",
+                "tools/clock.tsv": "crates/x/src/lib.rs\t1\n"},
+               "stores\n\nBaseline-Change: the store crates' blocking calls, today's")
+        expect("S13 holds at its baseline; a test module and a crate not listed are not read",
+               check_blocking(root, stores) == [])
+        write("crates/x/src/b.rs", "fn f() { std::thread::sleep(d); }\n")
+        expect("S13: a thread::sleep in a file not listed fails",
+               any("crates/x/src/b.rs has 1 blocking calls, above its 0" in f for f in check_blocking(root, stores)))
+        write("crates/x/src/b.rs", "use std::thread::sleep;\nfn f() { sleep(d); }\n")
+        expect("S13: a thread::sleep brought by `use` fails",
+               any("crates/x/src/b.rs has 1" in f for f in check_blocking(root, stores)))
+        write("crates/x/src/b.rs", "use tokio::task;\nfn f() { task::block_in_place(|| g()); }\n")
+        expect("S13: a block_in_place fails", any("crates/x/src/b.rs has 1" in f for f in check_blocking(root, stores)))
+        write("crates/x/src/b.rs", "use tokio::time::sleep;\nasync fn f() { sleep(d).await; tokio::time::sleep(d).await; }\n")
+        expect("S13: tokio's sleep is not a blocking call", check_blocking(root, stores) == [])
+        write("crates/x/src/lib.rs", "fn f() { std::thread::sleep(d); std::thread::sleep(d); }\n")
+        expect("S13: a listed file's count above its row fails",
+               any("above its 1" in f for f in check_blocking(root, stores)))
+        write("crates/x/src/lib.rs", "")
+        expect("S13: a count below its row asks for the row lowered",
+               any("below its 1" in f for f in check_blocking(root, stores)))
+        write("crates/x/src/lib.rs", "fn f() { std::thread::sleep(d); }\n")
+        write("crates/x/src/b.rs", "fn f() { std::thread::sleep(d); }\n")
+        check_blocking(root, stores, write=True)
+        expect("S13: --write never raises or adds a row",
+               (root / "tools/blocking.tsv").read_text(encoding="utf-8").endswith("crates/x/src/lib.rs\t1\n")
+               and "src/b.rs" not in (root / "tools/blocking.tsv").read_text(encoding="utf-8"))
+        write("crates/x/src/b.rs", "")
+        expect("S13: a store crate missing from the tree fails rather than passing unread",
+               any("no crates/*/Cargo.toml" in f for f in check_blocking(root, dict(stores, store_crates=["meridian-z"]))))
+        # S12's and S13's baselines: a row raised, or a file joining, fails, trailer or not.
+        write("tools/blocking.tsv", "crates/x/src/lib.rs\t2\n")
+        write("tools/clock.tsv", "crates/x/src/lib.rs\t1\ncrates/x/src/b.rs\t1\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm",
+                        "raise\n\nBaseline-Change: a second sleep"], check=True)
+        found = check_baselines(root, stores, "HEAD~1")
+        expect("S13: a raised blocking row fails",
+               any("S13: tools/blocking.tsv raises crates/x/src/lib.rs to 2" in f for f in found))
+        expect("S12: a file joining the clock baseline fails",
+               any("S12: tools/clock.tsv raises crates/x/src/b.rs to 1" in f for f in found))
+        write("tools/blocking.tsv", "crates/x/src/lib.rs\t1\n")
+        write("tools/clock.tsv", "crates/x/src/lib.rs\t2\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-q", "--amend", "-m",
+                        "raise\n\nBaseline-Change: a second timer"], check=True)
+        expect("S12: a raised clock row fails",
+               any("S12: tools/clock.tsv raises crates/x/src/lib.rs to 2" in f
+                   for f in check_baselines(root, stores, "HEAD~1")))
+        write("tools/clock.tsv", "")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-q", "--amend", "-m", "lowered"], check=True)
+        expect("S12: a lowered baseline with no trailer fails",
+               any("tools/clock.tsv changed with no `Baseline-Change:`" in f
+                   for f in check_baselines(root, stores, "HEAD~1")))
+        configured('store_crates = ["meridian-x"]\n', "listed\n\nBaseline-Change: meridian-x, a store")
+        cut = configured('store_crates = []\n', "no stores")
+        expect("S13: a crate leaving store_crates with no trailer fails",
+               any("meridian-x left tools/code-structure.toml's store_crates" in f
+                   for f in check_baselines(root, dict(stores, **cut), "HEAD~1")))
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-q", "--amend", "-m",
+                        "no stores\n\nBaseline-Change: meridian-x is no store now"], check=True)
+        expect("S13: a crate leaving store_crates named in a trailer holds",
+               not any("store_crates" in f for f in check_baselines(root, dict(stores, **cut), "HEAD~1")))
 
     for name in failed:
         print(f"FAIL  {name}", file=sys.stderr)
