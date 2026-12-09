@@ -108,6 +108,23 @@ pub fn connect(
     password: &[u8],
     database: &str,
 ) -> Result<postgres::Client, String> {
+    let config = config(login, password, database);
+
+    // Over TLS where the deployment's internal TLS is on (ruling 1084).
+    let (config, tls) = meridian_changes::tls::secured(config, false)
+        .map_err(|failed| format!("the database's TLS: {failed}"))?;
+    config
+        .connect(tls)
+        .map_err(|failed| format!("{} could not connect to {database}: {failed}", login.role))
+}
+
+/// The connection [`connect`] makes: bounded on its socket as a store's
+/// own are (`meridian_changes::database_config`, `reach::Attempt::held`),
+/// so one cut after it was made -- a primary handed on mid-statement, a
+/// network dropping packets without a reset -- is noticed in seconds, not
+/// the kernel's quarter of an hour, within the migration container's one
+/// bound (review finding F9).
+fn config(login: &DatabaseLogin, password: &[u8], database: &str) -> postgres::Config {
     let mut config = postgres::Config::new();
     config
         .host(&login.host)
@@ -119,14 +136,13 @@ pub fn connect(
         .dbname(database)
         .user(&login.role)
         .password(String::from_utf8_lossy(password).as_ref())
-        .connect_timeout(std::time::Duration::from_secs(10));
-
-    // Over TLS where the deployment's internal TLS is on (ruling 1084).
-    let (config, tls) = meridian_changes::tls::secured(config, false)
-        .map_err(|failed| format!("the database's TLS: {failed}"))?;
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .tcp_user_timeout(meridian_changes::DATABASE_GIVE_UP)
+        .keepalives(true)
+        .keepalives_idle(meridian_changes::DATABASE_GIVE_UP)
+        .keepalives_interval(std::time::Duration::from_secs(2))
+        .keepalives_retries(2);
     config
-        .connect(tls)
-        .map_err(|failed| format!("{} could not connect to {database}: {failed}", login.role))
 }
 
 /// A name, if it is one. Refused rather than escaped.
@@ -260,4 +276,41 @@ fn superuser_answers(privileged: &DatabaseLogin, password: &[u8]) -> Result<(), 
         })
         .map_err(Wait::NotYet)?;
     crate::a_primary(in_recovery)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_changes::DATABASE_GIVE_UP;
+
+    /// Review finding F9 (batch n): provisioning's connections notice one
+    /// cut after it was made -- a primary handed on, a network dropping
+    /// packets without a reset -- in seconds, as a store's own do
+    /// (`meridian_changes::database_config`, `reach::Attempt::held`): a
+    /// statement in flight waited the kernel's quarter of an hour, past
+    /// the migration container's one bound.
+    #[test]
+    fn provisionings_connections_notice_a_cut_in_seconds_as_a_stores_do() {
+        let login = DatabaseLogin {
+            host: "database.invalid".into(),
+            port: 0,
+            database: "postgres".into(),
+            role: "postgres".into(),
+            ..Default::default()
+        };
+        let config = config(&login, b"secret", "lake_1");
+        assert_eq!(config.get_tcp_user_timeout(), Some(&DATABASE_GIVE_UP));
+        assert!(config.get_keepalives(), "keepalives on");
+        assert_eq!(config.get_keepalives_idle(), DATABASE_GIVE_UP);
+        assert_eq!(
+            config.get_keepalives_interval(),
+            Some(std::time::Duration::from_secs(2))
+        );
+        assert_eq!(config.get_keepalives_retries(), Some(2));
+        assert_eq!(
+            config.get_connect_timeout(),
+            Some(&std::time::Duration::from_secs(10)),
+            "its connect bound, as before"
+        );
+    }
 }
