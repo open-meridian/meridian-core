@@ -732,8 +732,8 @@ fn versions(hot: &HotStore, query: &crate::store::Query) -> (Vec<u64>, (bool, &'
     )
 }
 
-/// A restatement of a key held removes it, as only the record can say what
-/// the key answers then; the key is queued for the loader, so the next read
+/// A restatement of a key held that memory cannot apply removes it, as only
+/// the record can say what the key answers then; the key is queued for the loader, so the next read
 /// is answered from memory, with the restated row (dev, 2026-12-08: three
 /// datasets restated the day's close about once a minute each, and the
 /// first read after each went to the record, which did not answer it within
@@ -750,9 +750,11 @@ fn a_held_key_a_restatement_removes_is_loaded_again_off_the_reads_path() {
     hot.load_wanted();
     assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
 
-    let restated = hot
-        .record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 1)
-        .unwrap();
+    // Restated invalid: only the record says which version is the latest
+    // not invalid (a restatement it can say is applied in place).
+    let mut invalid = quote_of(BTC, "a", NOW, "101");
+    invalid.meta_mut().quality = QualityState::Invalid as i32;
+    let restated = hot.record(LIVE, vec![invalid], NOW + 1).unwrap();
     assert_eq!(restated.rows[0].meta().version, 2);
     hot.load_wanted();
     assert_eq!(
@@ -793,8 +795,11 @@ fn a_load_a_restatement_spoils_is_queued_again() {
                 .unwrap();
         }
     });
-    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 1)
-        .unwrap();
+    // An invalid version: evicted, as only the record says which version is
+    // the latest not invalid.
+    let mut invalid = quote_of(BTC, "a", NOW, "101");
+    invalid.meta_mut().quality = QualityState::Invalid as i32;
+    hot.record(LIVE, vec![invalid], NOW + 1).unwrap();
     hot.load_wanted();
     assert!(!armed.load(Ordering::SeqCst), "the loader read the record");
     assert_eq!(
@@ -802,4 +807,150 @@ fn a_load_a_restatement_spoils_is_queued_again() {
         (vec![3], (true, "latest")),
         "loaded again with what spoiled its load"
     );
+}
+
+/// A quote of `row_key` naming each of `subjects`.
+fn quote_on(subjects: &[&str], row_key: &str, at: i64, bid: &str) -> Observation {
+    let mut row = quote_of(subjects[0], row_key, at, bid);
+    for subject in &subjects[1..] {
+        row.meta_mut().subjects.push(SubjectRef {
+            entity_id: (*subject).into(),
+            ..Default::default()
+        });
+    }
+    row
+}
+
+/// A row restated, already held as its conflation key's latest -- the same
+/// row key and subjects, the same valid time, the new version not invalid,
+/// no closed day -- is applied to what each of its keys holds as it
+/// commits, as a new row is: a bar still forming is restated as it fills
+/// (the-lake), and each restatement evicted its keys, so a key restated
+/// about once a minute was read from the record again each time (dev,
+/// 2026-12-09). Any other restatement evicts as before. After every batch
+/// memory's answer is the record's, and every load the batch caused is
+/// counted: one applied in place causes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restated_row_held_as_its_keys_latest_is_applied_in_place_answering_as_the_record() {
+    use meridian_domain::v1::DateCheck;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    thread_local! {
+        static COMPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let h = harness();
+    h.lake.configured(&live_configuration());
+    let (hot_lake, hot) = hot_lake(&h, h.store.clone(), Bounds::DEFAULT);
+    let record = h.store.clone();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let racing: Arc<std::sync::Mutex<Option<Observation>>> = Default::default();
+    {
+        let (loaded, racing, writer) = (loads.clone(), racing.clone(), Arc::downgrade(&hot));
+        let clock = h.clock.clone();
+        record.on_rows_read(move || {
+            if COMPARING.with(|comparing| comparing.get()) {
+                return;
+            }
+            loaded.fetch_add(1, Ordering::SeqCst);
+            // A commit while the loader reads.
+            if let Some(row) = racing.lock().unwrap().take() {
+                let hot = writer.upgrade().expect("the hot layer");
+                hot.record(LIVE, vec![row], clock.now_ns()).unwrap();
+            }
+        });
+    }
+    // A subject's latest as a read answers it: memory's answer the
+    // record's, and whether memory gave it.
+    let answered = |subject: &str| {
+        COMPARING.with(|comparing| comparing.set(true));
+        let (memory, from_memory) = latest(&hot_lake, &[subject]);
+        let (record, _) = latest(&h.lake, &[subject]);
+        let (all, _) = latest(&hot_lake, &SUBJECTS);
+        assert_eq!(all, latest(&h.lake, &SUBJECTS).0, "every subject");
+        COMPARING.with(|comparing| comparing.set(false));
+        assert_eq!(memory, record, "{subject}");
+        from_memory
+    };
+    // The loads the last batch caused, once each is done, and every key held
+    // again.
+    let since = std::cell::Cell::new(0);
+    let loaded = || {
+        hot.load_wanted();
+        for subject in SUBJECTS {
+            if !answered(subject) {
+                hot.load_wanted();
+                assert!(answered(subject), "{subject} held once loaded");
+            }
+        }
+        loads.load(Ordering::SeqCst) - since.get()
+    };
+    // Each batch committed at the lake's clock, which reads cut off at.
+    let commit = |rows: Vec<Observation>| {
+        h.clock.advance(1);
+        since.set(loads.load(Ordering::SeqCst));
+        hot.record(LIVE, rows, h.clock.now_ns()).unwrap();
+    };
+    commit(vec![
+        quote_of(BTC, "a", NOW, "100"),
+        quote_of(USDC, "u", NOW, "1"),
+        quote_on(&[AAPL, USDC], "pair", NOW, "5"),
+    ]);
+    loaded();
+
+    // The forming row restated as it fills: kept in place, every time.
+    for bid in ["101", "102", "103"] {
+        commit(vec![quote_of(BTC, "a", NOW, bid)]);
+        assert!(answered(BTC), "restated in place, at {bid}");
+        assert_eq!(loaded(), 0, "nothing loaded again, at {bid}");
+    }
+    // A row naming two subjects, restated naming both: in place in each.
+    commit(vec![quote_on(&[AAPL, USDC], "pair", NOW, "6")]);
+    assert!(answered(AAPL) && answered(USDC), "in place under both");
+    assert_eq!(loaded(), 0, "nothing loaded again");
+
+    // Restated invalid: "latest not invalid" is the record's to say.
+    let mut bad = quote_of(BTC, "a", NOW, "1");
+    bad.meta_mut().quality = QualityState::Invalid as i32;
+    commit(vec![bad]);
+    answered(BTC);
+    assert!(loaded() > 0, "an invalid version evicts");
+    // Restated valid over that invalid latest: in place.
+    commit(vec![quote_of(BTC, "a", NOW, "104")]);
+    assert!(answered(BTC));
+    assert_eq!(loaded(), 0, "valid over invalid, in place");
+
+    // Restated on a closed day: evicted.
+    let mut closed = quote_of(BTC, "a", NOW, "105");
+    closed.meta_mut().closed_day = Some(DateCheck {
+        reason: meridian_domain::v1::DateCheckReason::Holiday as i32,
+        ..Default::default()
+    });
+    commit(vec![closed]);
+    answered(BTC);
+    assert!(loaded() > 0, "a closed day evicts");
+
+    // A row that is not its key's latest, restated: evicted.
+    commit(vec![quote_of(BTC, "b", NOW + 10, "200")]);
+    assert!(answered(BTC));
+    assert_eq!(loaded(), 0, "a new row, appended");
+    commit(vec![quote_of(BTC, "a", NOW, "106")]);
+    answered(BTC);
+    assert!(loaded() > 0, "not the latest: evicted");
+
+    // Restated naming fewer subjects: evicted under each it names.
+    commit(vec![quote_on(&[AAPL], "pair", NOW, "7")]);
+    for subject in SUBJECTS {
+        answered(subject);
+    }
+    assert!(loaded() > 0, "fewer subjects: evicted");
+
+    // A load raced by a restatement that is applied in place.
+    let mut bad = quote_of(USDC, "u", NOW, "0");
+    bad.meta_mut().quality = QualityState::Invalid as i32;
+    commit(vec![bad]);
+    *racing.lock().unwrap() = Some(quote_of(USDC, "u", NOW, "2"));
+    assert!(loaded() > 0, "loaded, raced");
+    assert!(racing.lock().unwrap().is_none(), "the race ran");
+    for subject in SUBJECTS {
+        assert!(answered(subject), "{subject} held after the race");
+    }
 }

@@ -20,8 +20,10 @@
 //!
 //! **The writer holds the copy**, so it is never behind its own commit: every
 //! write passes through this store, and a batch's rows are applied to what
-//! is held as it commits -- a new row key's row added, anything else that
-//! could change what a key answers (a restatement, a rate, an assessment, a
+//! is held as it commits -- a new row key's row added, a restatement of the
+//! row a key holds as its latest replacing it where the record's answer is
+//! known to be that ([`restated_in_place`]), anything else that could
+//! change what a key answers (another restatement, a rate, an assessment, a
 //! closed-day amendment, a removal) evicting what it touches. A key held
 //! that a committed row evicts is queued for the loader, so the next read of
 //! it is not the record's.
@@ -628,6 +630,43 @@ fn appendable(row: &Observation) -> bool {
     row.meta().version == 1 && row.data_type() != DataType::Rate
 }
 
+/// Where a committed restatement can replace, in what a key holds, the row
+/// it restates, without asking the record again: the place of that row.
+///
+/// Only where the record's answer is known to be the held one with the row
+/// replaced: a data type in force by version (not a rate, in force by
+/// published time); the new version not invalid (else the record says
+/// which earlier version is the latest not invalid) and on no closed day;
+/// and the row it restates held as its conflation key's latest, with the
+/// same row key, the same subjects (a key the restatement no longer names
+/// is never visited) and the same valid time (so it stays the latest). A
+/// bar still forming is restated so as it fills (the-lake), and each
+/// restatement evicted its keys (dev, 2026-12-09). Anything else evicts.
+fn restated_in_place(held: &Held, row: &Observation) -> Option<usize> {
+    let meta = row.meta();
+    if meta.version <= 1
+        || row.data_type() == DataType::Rate
+        || invalid(row)
+        || meta.closed_day.is_some()
+    {
+        return None;
+    }
+    let key = conflation(row);
+    let order = |row: &Observation| (row.meta().valid_from_ns, row.meta().sequence);
+    let (at, was) = held
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, was)| conflation(was) == key)
+        .max_by_key(|(_, was)| order(was))?;
+    let restates = was.meta().row_key == meta.row_key
+        && was.data_type() == row.data_type()
+        && was.meta().version < meta.version
+        && was.meta().valid_from_ns == meta.valid_from_ns
+        && was.subjects() == row.subjects();
+    restates.then_some(at)
+}
+
 /// When the wait of the request this thread answers ends, where it answers
 /// one ([`meridian_budget::waiting`]): none for the lake's own work.
 fn waits_until() -> Option<Instant> {
@@ -914,6 +953,17 @@ impl HotStore {
                     }
                 }
                 if !appendable(row) {
+                    let replaced = layer.latest.get_mut(&key).and_then(|held| {
+                        let at = restated_in_place(held, row)?;
+                        held.rows[at] = row.clone();
+                        held.rows = pruned(std::mem::take(&mut held.rows));
+                        held.newest_ns = held.newest_ns.max(row.meta().recorded_at_ns);
+                        Some(cost_of(&held.rows))
+                    });
+                    if let Some(size) = replaced {
+                        layer.latest.resize(&key, size);
+                        continue;
+                    }
                     // Only the record says what the key answers now: read
                     // again by the loader, off the next read's path.
                     if layer.latest.contains(&key) {
