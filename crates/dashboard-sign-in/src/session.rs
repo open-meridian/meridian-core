@@ -336,9 +336,15 @@ impl Sessions {
     /// the latest this process holds or the table keeps, counted as idle
     /// counts it (ruling 854); its form token left empty. Nothing when there
     /// is none or it has passed either bound -- left for the next touch or
-    /// sweep to remove. Unavailable when the table cannot be read and this
-    /// process holds no copy: "no session" is the signal to sign in again,
-    /// and a table briefly away is no reason to (terminal's rule).
+    /// sweep to remove.
+    ///
+    /// The table is read every time, never answered from a held copy alone:
+    /// another replica may have used the session since this one read it,
+    /// which moves its idle end, or ended it (batch m: read again before
+    /// answering from a copy). With the table away, a held copy within both
+    /// bounds stands, as for a find; otherwise it is Unavailable, never "no
+    /// session" -- that is the signal to sign in again, and a table briefly
+    /// away is no reason to (terminal's rule).
     pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
         let hash = crate::terminal::hashed(key);
         let held = self
@@ -346,27 +352,25 @@ impl Sessions {
             .lock()
             .expect("session lock poisoned")
             .get(&hash)
-            .map(|held| (held.session.clone(), held.checked_at_ns));
-        let session = match (&self.store, held) {
-            (None, Some((session, _))) => session,
-            (Some(_), Some((session, checked))) if now_ns - checked < RECHECK_NS => session,
-            (None, None) => return Ok(None),
-            (Some(store), held) => match blocking(|| store.kept(&hash)) {
-                Ok(Some(mut kept)) => {
-                    kept.last_seen_at_ns = self
-                        .resumed
-                        .last_use(kept.last_seen_at_ns)
-                        .max(held.map_or(0, |(session, _)| session.last_seen_at_ns));
-                    kept
+            .map(|held| held.session.clone());
+        let Some(store) = &self.store else {
+            return Ok(held.filter(|session| within_bounds(session, now_ns)));
+        };
+        let session = match blocking(|| store.kept(&hash)) {
+            Ok(Some(mut kept)) => {
+                kept.last_seen_at_ns = self
+                    .resumed
+                    .last_use(kept.last_seen_at_ns)
+                    .max(held.map_or(0, |session| session.last_seen_at_ns));
+                kept
+            }
+            Ok(None) => return Ok(None),
+            Err(failed) => {
+                return match held {
+                    Some(session) if within_bounds(&session, now_ns) => Ok(Some(session)),
+                    _ => Err(Unavailable(failed)),
                 }
-                Ok(None) => return Ok(None),
-                // The table briefly away: what is held stands, as for a find;
-                // with nothing held, nothing is known.
-                Err(failed) => match held {
-                    Some((session, _)) => session,
-                    None => return Err(Unavailable(failed)),
-                },
-            },
+            }
         };
         Ok(within_bounds(&session, now_ns).then_some(session))
     }

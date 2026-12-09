@@ -833,3 +833,39 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
         (T0 + crate::session::IDLE_NS) / 1_000_000
     );
 }
+
+#[tokio::test]
+async fn another_replicas_use_is_read_before_a_held_copy_is_answered() {
+    use crate::session::IDLE_NS;
+    const SECOND: i64 = 1_000_000_000;
+    let store = Arc::new(Away::default());
+    let (a, b) = (keeping_in(&store, T0), keeping_in(&store, T0 + 85 * SECOND));
+    let key = a.sessions.start(ADA, "Ada Park", vec![], T0);
+    let session = format!("__Host-{SESSION_COOKIE}={key}");
+    // B serves a page at T0+60s and holds a copy of the session from it.
+    assert!(b.sessions.find(&key, T0 + 60 * SECOND).is_some());
+    // A serves one at T0+80s, and writes that use to the table.
+    assert!(a.sessions.find(&key, T0 + 80 * SECOND).is_some());
+
+    // At T0+85s B's copy is 25 s old, within its recheck; the table holds the
+    // later use, and the idle end is counted from it.
+    assert_eq!(
+        read(&b, &session).await["idle_ends_at_ms"],
+        (T0 + 80 * SECOND + IDLE_NS) / 1_000_000,
+        "the idle end from B's own copy would be 20 s early"
+    );
+
+    // Past the idle end by B's copy, not by A's use, with the table away:
+    // not known, so never "not signed in".
+    let late = T0 + 60 * SECOND + IDLE_NS + 10 * SECOND;
+    let b_late = reshaped(b, |sign_in| sign_in.clock = Arc::new(super::At(late)));
+    store.away.store(true, Ordering::SeqCst);
+    let answer = get_with(&b_late, MARKER, &session).await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The table back: A's use keeps it live.
+    store.away.store(false, Ordering::SeqCst);
+    assert_eq!(
+        read(&b_late, &session).await["idle_ends_at_ms"],
+        (T0 + 80 * SECOND + IDLE_NS) / 1_000_000
+    );
+}
