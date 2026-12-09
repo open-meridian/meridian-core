@@ -98,7 +98,7 @@ def unit_tests(root: pathlib.Path, paths: list[str] | None) -> list[str]:
     """The crates whose unit tests a pull request changing paths runs (None:
     every crate's), those with a library whose tests are built."""
     rules = pre_push.parse_map(pre_push_map(root / "Makefile"))
-    _, tested, _ = pre_push.plan(root, rules, [], [], paths)
+    _, tested, _, _ = pre_push.plan(root, rules, [], [], paths)
     return sorted(set(tested) & unit_tested(root))
 
 

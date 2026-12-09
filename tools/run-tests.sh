@@ -19,6 +19,10 @@
 #       one copied, were 1.1 GB of the image, and the tests start six (ruling
 #       354).
 #
+#       With MERIDIAN_TESTS_IN_PLACE set, nothing is copied: each is listed
+#       where cargo built it, for a run in the same build over the same
+#       target cache (the fast gate's store stage, Dockerfile.rust's `store`).
+#
 #   run-tests.sh link
 #       Once the target cache is no longer mounted: put each workspace binary
 #       back at the path cargo built it at, as a link to its copy.
@@ -60,10 +64,13 @@ if [ "${1:-}" = collect ]; then
           continue
         fi
         # Where cargo built it, under this directory's target/, so the
-        # binaries' list nextest reads finds it there (--target-dir-remap).
-        kept="$DIR/target/${exe#/w/target/}"
-        mkdir -p "$(dirname "$kept")"
-        cp "$exe" "$kept"
+        # binaries' list nextest reads finds it there (--target-dir-remap);
+        # or, in place, nowhere else.
+        if [ -z "${MERIDIAN_TESTS_IN_PLACE:-}" ]; then
+          kept="$DIR/target/${exe#/w/target/}"
+          mkdir -p "$(dirname "$kept")"
+          cp "$exe" "$kept"
+        fi
         printf '%s\t%s\t%s\t%s\t%s\n' "$pkg" "$kind" "$name" "$(dirname "$manifest")" "$exe"
       done >"$rows"
   [ -s "$rows" ] || { echo "run-tests: cargo reported no test executables" >&2; exit 1; }
@@ -127,6 +134,10 @@ while [ $# -gt 0 ]; do
 done
 
 profile=${NEXTEST_PROFILE:-default}
+# The binaries' copies where collect kept them; none where it listed them in
+# place, and nextest finds them where cargo built them.
+remap=()
+[ ! -d "$DIR/target" ] || remap=(--target-dir-remap "$DIR/target")
 ran=0
 while IFS=$'\t' read -r -u 3 pkg kind name dir _; do
   [ $every = 1 ] || among "$pkg" "${packages[@]}" || continue
@@ -139,7 +150,7 @@ while IFS=$'\t' read -r -u 3 pkg kind name dir _; do
   status=0
   marker=$(mktemp)
   cargo-nextest nextest run --binaries-metadata "$DIR/binaries.json" \
-    --cargo-metadata "$DIR/cargo-metadata.json" --target-dir-remap "$DIR/target" \
+    --cargo-metadata "$DIR/cargo-metadata.json" "${remap[@]+"${remap[@]}"}" \
     --workspace-remap /w --profile "$profile" --no-tests=pass -E "binary_id($id)" \
     "${options[@]+"${options[@]}"}" ${filters[@]+-- "${filters[@]}"} || status=$?
   # nextest keeps its JUnit in its store, under the target directory: the

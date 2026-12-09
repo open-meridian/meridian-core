@@ -22,17 +22,28 @@ linked once rather than once a file). The binary is then named as a file's
 would be, `--test <name>`, and each of its modules by the filter a target
 selects it with, `<module>::`:
 a module no target filters for is the same absent test one binary down.
+
+The stores' Postgres suites are run by one script, tools/store-suites.sh, in
+both places (test-store, and the fast gate's store stage), from its own list.
+A crate with a `postgres` test target that the list leaves out would be
+compiled by the store stage and run by neither; one the list names with no
+such target would fail only when run. So the crates with a `postgres` test
+target must be exactly the script's list (decisions log 2026-12-08, "one
+definition").
 """
 
 import argparse
 import pathlib
 import re
+import subprocess
 import sys
+
+STORE_SUITES = "tools/store-suites.sh"
 
 
 def reachable(root: pathlib.Path) -> tuple[set[str], set[str], list[str]]:
     """Test names, and module filters, mentioned by the places that run tests."""
-    sources = ["Makefile", "Dockerfile.rust"]
+    sources = ["Makefile", "Dockerfile.rust", STORE_SUITES]
     mentioned: set[str] = set()
     filtered: set[str] = set()
     for name in sources:
@@ -45,6 +56,32 @@ def reachable(root: pathlib.Path) -> tuple[set[str], set[str], list[str]]:
         for match in re.finditer(r"(?<![A-Za-z0-9_:])([A-Za-z0-9_]+)::(?![A-Za-z0-9_:])", text):
             filtered.add(match.group(1))
     return mentioned, filtered, sources
+
+
+def postgres_crates(root: pathlib.Path) -> set[str]:
+    """The packages with a `postgres` test target, a file or a binary of
+    modules."""
+    found = set()
+    for path in [*root.glob("crates/*/tests/postgres.rs"), *root.glob("crates/*/tests/postgres/main.rs")]:
+        crate = path.relative_to(root).parts[1]
+        manifest = (root / "crates" / crate / "Cargo.toml").read_text()
+        name = re.search(r'^name\s*=\s*"([^"]+)"', manifest, re.M)
+        found.add(name.group(1) if name else crate)
+    return found
+
+
+def suites_differ(having: set[str], listed: list[str]) -> list[str]:
+    """What keeps the crates with a `postgres` test target from being exactly
+    the store suites' list."""
+    problems = []
+    unlisted = sorted(having - set(listed))
+    if unlisted:
+        problems.append(f"{', '.join(unlisted)} has a postgres test target that {STORE_SUITES} does not list, "
+                        "so neither test-store nor the store stage runs it")
+    absent = sorted(set(listed) - having)
+    if absent:
+        problems.append(f"{STORE_SUITES} lists {', '.join(absent)}, which has no postgres test target")
+    return problems
 
 
 def modules(main: str) -> set[str]:
@@ -74,7 +111,12 @@ def main() -> int:
         declared = modules("//! a binary\nmod named;\nmod a_module_no_target_filters;\n")
         assert declared == {"named", "a_module_no_target_filters"}, declared
         assert "a_module_no_target_filters" not in filtered, "the invented module is filtered"
-        print("check-test-targets self-test OK: an unreached test would be caught")
+        listed = ["meridian-a", "meridian-b"]
+        assert not suites_differ({"meridian-a", "meridian-b"}, listed)
+        assert suites_differ({"meridian-a", "meridian-b", "meridian-new"}, listed), "an unlisted suite passed"
+        assert suites_differ({"meridian-a"}, listed), "a listed crate with no suite passed"
+        print("check-test-targets self-test OK: an unreached test, and a store suite the script's list "
+              "leaves out or names wrongly, would be caught")
         return 0
 
     if not present:
@@ -102,9 +144,19 @@ def main() -> int:
             "  A test no target reaches is not a slow test, it is an absent one."
         )
 
+    listing = subprocess.run(["bash", str(root / STORE_SUITES), "list"], capture_output=True, text=True)
+    if listing.returncode != 0:
+        sys.exit(f"check-test-targets FAILED: {STORE_SUITES} list: {listing.stderr.strip()}")
+    listed = listing.stdout.split()
+    having = postgres_crates(root)
+    differ = suites_differ(having, listed)
+    if differ:
+        sys.exit("check-test-targets FAILED: " + "; ".join(differ) + ".")
+
     print(
         f"check-test-targets OK: {len(present)} integration test(s), "
-        f"each named by a target that runs it"
+        f"each named by a target that runs it; the {len(having)} crates with a postgres "
+        f"test target are {STORE_SUITES}'s list"
     )
     return 0
 
