@@ -1101,8 +1101,8 @@ e2e-cluster-upgrade:
 # them) on hostPath volumes, and an edge plugin on an image that names no
 # user, upgraded to this checkout's chart; rolled back by `meridian
 # rollback-deployment` (E2E_CLI_IMAGE, meridian-cli's `e2e` image), and
-# upgraded again with root kept. Nothing enrols, but it runs in
-# e2e-cluster's harness, the platform beside it.
+# upgraded again with root kept. It runs in e2e-cluster's harness, the
+# platform beside it, and goes through first run by the wizard.
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
 .PHONY: e2e-cluster-upgrade e2e-cluster-host-paths

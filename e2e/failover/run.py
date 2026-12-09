@@ -4873,27 +4873,47 @@ def offline_act(act, database=None, **env):
     return bool(status.get("succeeded")), log
 
 
-def shared_claim(claim):
+def shared_claim(claim, takes_group=False):
     """`claim`, on the directory every node mounts (SHARED_PATH): a volume
     made for it, kept, for an archive every member of the database writes,
-    as NFS or a cloud's file store would hold it."""
+    as NFS or a cloud's file store would hold it.
+
+    A hostPath volume, which the kubelet makes as root and gives no group:
+    what the ha upgrade installs the published chart on, whose root archive
+    makes its directory there. With `takes_group`, a `local` volume each
+    node may hold, the directory made by root and left as made, which the
+    kubelet gives the pod's group as it mounts it (as enforced_ha_install
+    makes one): what this checkout's archive, the database's user, needs to
+    make its directory on a claim nothing has written (the reconfigure run;
+    PR CI 48154522731, "mkdir: can't create directory '/backups/wal-archive':
+    Permission denied" on the hostPath volume)."""
     if not SHARED_PATH:
         raise SystemExit("the archive in ha needs a directory every node mounts: make e2e-cluster-k3d makes one "
                          "for E2E_CLUSTER_TARGET=e2e-cluster-reconfigure and for e2e-cluster-upgrade with PROFILE=ha")
-    volume = f"{NAMESPACE}-{claim}"
+    volume, directory = f"{NAMESPACE}-{claim}", f"{SHARED_PATH}/{NAMESPACE}"
     kubectl("delete", "pv", volume, "--ignore-not-found", "--wait")
-    for made in (
-        {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
-         "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
-                  "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
-                  "claimRef": {"namespace": NAMESPACE, "name": claim},
-                  "hostPath": {"path": f"{SHARED_PATH}/{NAMESPACE}", "type": "DirectoryOrCreate"}}},
-        {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-         "metadata": {"name": claim, "namespace": NAMESPACE},
-         "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
-                  "resources": {"requests": {"storage": "1Gi"}}}},
-    ):
+    if takes_group:
+        run("docker", "exec", server_node(), "mkdir", "-p", directory)
+    for made in (shared_volume(volume, claim, directory, takes_group),
+                 {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                  "metadata": {"name": claim, "namespace": NAMESPACE},
+                  "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
+                           "resources": {"requests": {"storage": "1Gi"}}}}):
         kubectl("apply", "-f", "-", input=json.dumps(made).encode())
+
+
+def shared_volume(volume, claim, directory, takes_group):
+    """The volume shared_claim makes for `claim` on `directory`: a hostPath
+    volume, or with `takes_group` a `local` one any Linux node may hold."""
+    source = {"hostPath": {"path": directory, "type": "DirectoryOrCreate"}}
+    if takes_group:
+        source = {"local": {"path": directory},
+                  "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                      {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}
+    return {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
+            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
+                     "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
+                     "claimRef": {"namespace": NAMESPACE, "name": claim}, **source}}
 
 
 def archived_in_tolerant(s):
@@ -4917,7 +4937,7 @@ def archived_in_tolerant(s):
         raise SystemExit("backups could not be turned on")
     migrated(s, "backups on")
     member = f"{FULL}-database-0"
-    shared_claim(RESTORE_CLAIM)
+    shared_claim(RESTORE_CLAIM, takes_group=True)
     upgraded = upgrade("backup.path=", f"backup.existingClaim={RESTORE_CLAIM}", "backup.walArchive.enabled=true")
     s.check(upgraded.returncode == 0, "restore: the WAL archive turned on by an upgrade, on a claim every member mounts"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))

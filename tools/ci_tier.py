@@ -120,8 +120,9 @@ CLUSTERS = [
     # Security's restricted level is enforced (v31b item 7; a pre-step of one
     # existing cluster job, this one; e2e/cluster/run.py enforced_install).
     # A first limit, the sum of its parts: the base install's 20 (the rule
-    # below) and the enforced install's longest waits ahead of it, its pods
-    # Ready within 600 s and its namespace gone within 300 s, 15 minutes.
+    # below) and the enforced install's longest waits ahead of it, first run
+    # answered and its pods Ready within 600 s of the install, and its
+    # namespace gone within 300 s, 15 minutes.
     # Re-set by the rule below, down as well as up, once it has green runs.
     # The other base installs (external, ldap, oidc, each k3s) run without it.
     {"target": "e2e-cluster", "enforced": True, "timeout": 35},

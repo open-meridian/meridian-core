@@ -13,6 +13,12 @@ forwarded to the dashboard's last old pod there, and the rollout ended it
 under the Move dialog's post ("Remote end closed connection without
 response").
 
+And what a run holds a set of pods to, judged from the same objects: an
+install through first run with every pod Ready (`every_pod_ready`) and each
+volume pod as its own user (`own_users`). PR CI 48154522731 waited for
+"every pod Ready" on an install no wizard had answered, whose database had
+no member and whose four readers of its address waited.
+
 And what the upgrade runs read without a cluster's help, from PR CI
 48178530238: which Jobs are the harness's own (`harness_made`), a base backup
 expired in place of the one before (`expired_in_place`), how Helm last
@@ -49,6 +55,36 @@ def unfinished(deployments, statefulsets):
                     and status.get("currentRevision") != status.get("updateRevision"):
                 left.append(f"{name}: its update not finished")
     return left
+
+
+def pod_ready(pod):
+    return any(c.get("type") == "Ready" and c.get("status") == "True"
+               for c in pod.get("status", {}).get("conditions", []))
+
+
+def every_pod_ready(pods, components=()):
+    """Whether the pods given (as the API answers them) are a release's with
+    every pod Ready: one that has not ended (a Job's, Succeeded) is there,
+    each of those is Ready, and each of `components` has a pod among them
+    -- the database's member exists only once first run has started it."""
+    serving = [p for p in pods if p.get("status", {}).get("phase") != "Succeeded"]
+    there = {p["metadata"].get("labels", {}).get("meridian.dev/component") for p in serving}
+    return bool(serving) and set(components) <= there and all(pod_ready(p) for p in serving)
+
+
+def staying(pods):
+    """Those of the pods given (as the API answers them) that are Running
+    and not going: a pod being deleted is listed until it is gone, and
+    asking in it finds nothing to answer."""
+    return [p for p in pods if p.get("status", {}).get("phase") == "Running"
+            and not p["metadata"].get("deletionTimestamp")]
+
+
+def own_users(users, wanted):
+    """Whether `users`, each pod's `id -u` by (component, pod), names a pod
+    of every component in `wanted` and each as that component's user."""
+    return {component for component, _ in users} == set(wanted) and all(
+        got == wanted[component] for (component, _), got in users.items())
 
 
 def harness_made(jobs):
@@ -127,9 +163,46 @@ def self_test():
     case(unfinished([], [{**set_rolling, "status": {**set_rolling["status"], "currentRevision": "b"}}]), False,
          "a StatefulSet rolled out")
 
+    def pod(name, component, ready, phase="Running"):
+        return {"metadata": {"name": name, "labels": {"meridian.dev/component": component}},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+
     def holds(said, want, what):
         if bool(said) != want:
             failed.append(f"{what}: {want} was wanted, it said {said!r}")
+
+    # The enforced install as PR CI 48154522731 met it, no wizard answered:
+    # no database member, and bor, instrument, lake and street waiting on
+    # its address. Not Ready; nor is one whose pods are all Ready with no
+    # database member, which no first run has reached.
+    before_first_run = ([pod(f"trial-{c}-x", c, False) for c in ("bor", "instrument", "lake", "street")]
+                        + [pod(f"trial-{c}-x", c, True) for c in ("conductor", "dashboard", "broker")])
+    holds(every_pod_ready(before_first_run, ("database",)), False, "four pods waiting on the database's address")
+    holds(every_pod_ready([p for p in before_first_run if pod_ready(p)], ("database",)), False,
+          "every pod Ready, and no member of the database")
+    through = [pod(f"trial-{c}-x", c, True) for c in ("bor", "lake", "conductor", "database")]
+    holds(every_pod_ready(through + [pod("trial-first-run-x", "first-run", False, phase="Succeeded")],
+                          ("database",)), True, "through first run, its Job ended")
+    holds(every_pod_ready(through + [pod("trial-migrate-x", "migrate", False, phase="Failed")], ("database",)),
+          False, "a Job's pod that failed")
+    wanted = {"conductor": "10001", "database": "70"}
+    holds(own_users({("conductor", "c-1"): "10001", ("database", "d-0"): "70"}, wanted), True,
+          "the conductor as 10001 and the database as 70")
+    holds(own_users({("conductor", "c-1"): "10001", ("database", "d-0"): "0"}, wanted), False,
+          "the database as root")
+    holds(own_users({("conductor", "c-1"): "10001"}, wanted), False, "no member of the database to ask")
+    # A conductor first run's rollout replaced, still listed while it goes:
+    # asked, it reads "unread", and the install is not held to it.
+    listed = [pod("c-1", "conductor", True), pod("c-0", "conductor", False),
+              pod("c-9", "conductor", False, phase="Pending")]
+    listed[1]["metadata"]["deletionTimestamp"] = "2026-12-08T21:00:00Z"
+    said = {"c-1": "10001", "c-0": "unread", "c-9": "unread"}
+    holds(own_users({("conductor", p["metadata"]["name"]): said[p["metadata"]["name"]] for p in listed}
+                    | {("database", "d-0"): "70"}, wanted), False, "a going conductor asked with the one that stays")
+    holds(own_users({("conductor", p["metadata"]["name"]): said[p["metadata"]["name"]] for p in staying(listed)}
+                    | {("database", "d-0"): "70"}, wanted), True, "only the conductor that stays asked")
+    holds(own_users({("conductor", "c-1"): "unread", ("database", "d-0"): "70"}, wanted), False,
+          "a conductor that could not be asked")
 
     # PR CI 48178530238's plain upgrade and host paths.
     # A Job the harness made from the release's CronJob, left, is a Job
@@ -179,6 +252,12 @@ def self_test():
     holds(first_before(arm, "pushed_before(", "upgraded("), True, "run.py pushes e2e/busybox:1 before its upgrade")
     holds("e2e/busybox:1" in part("def pushed_before(", "\ndef "), True,
           "and what it pushes there is the tag the upgrade's check reads")
+    # Host paths goes through first run by the wizard: no address the
+    # platform is not at, and no member of the database scaled by hand.
+    hostpath = part("def on_host_paths(", "\ndef rolled_back(s)")
+    holds("http://127.0.0.1:9" in hostpath, False, "host paths installs with the platform's address")
+    holds('"scale", "statefulset"' in hostpath, False, "host paths never scales the database by hand")
+    holds("/first-run/apply" in hostpath, True, "host paths answers the wizard")
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

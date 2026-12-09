@@ -1312,7 +1312,25 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      # Elle (step 3b part 5; the PO's ruling of 2026-11-07, item 2): the
+      # The ha upgrade's rollback, kept whether the job passed or not
+      # (e2e/failover/run.py, rolled_back_server_said): the whole log of the
+      # broker server the rollback replaced and what root owns under its
+      # store, and under each store what the servers' user does not own,
+      # before the rollback and after the second upgrade; and beside it that
+      # server's log as followed from its first start. The second upgrade
+      # replaces that pod, and its log goes with it.
+      - name: Keep what the rolled-back broker server said
+        if: always() && matrix.target == 'e2e-cluster-upgrade' && matrix.profile == 'ha' && steps.answers.outputs.stalled != 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-ha-rolled-back-broker
+          path: workspace/meridian-core/.e2e-said-rolled-back-broker*.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
       # write driver's history, list-append under strict-serializable per
       # key -- per-partition linearizability, the book's account partitions
       # each one fenced log -- checked by elle-cli on a pinned JVM image, in

@@ -1483,5 +1483,40 @@ class GapNotices(unittest.TestCase):
         self.assertEqual(sorted(found), ["GAP-01A", "GAP-01B"])
         self.assertEqual(found["GAP-01A"], [(10, "local|alice")])
 
+
+class ArchiveClaim(unittest.TestCase):
+    """What core#209's PR CI 48154522731 (reconfigure) met: the WAL archive
+    turned on for the first time on a claim whose volume was a hostPath
+    directory, made by root and given no group, where the archive's
+    container, the database's user, could not make its directory. The
+    reconfigure run's claim is on a `local` volume, which takes the pod's
+    group; the ha upgrade's, where the published chart's root archive makes
+    the directory first, stays a hostPath volume."""
+
+    def test_the_reconfigure_runs_archive_claim_is_on_a_volume_that_takes_the_group(self):
+        hostpath = run.shared_volume("v", "c", "/shared/ns", False)["spec"]
+        local = run.shared_volume("v", "c", "/shared/ns", True)["spec"]
+        self.assertEqual(hostpath["hostPath"], {"path": "/shared/ns", "type": "DirectoryOrCreate"})
+        self.assertNotIn("local", hostpath)
+        self.assertEqual(local["local"], {"path": "/shared/ns"})
+        self.assertNotIn("hostPath", local)
+        self.assertIn("nodeAffinity", local)
+        made = []
+        with mock.patch.object(run, "SHARED_PATH", "/shared"), \
+                mock.patch.object(run, "server_node", lambda: "node-0"), \
+                mock.patch.object(run, "run", lambda *a, **k: made.append(("run", a))), \
+                mock.patch.object(run, "kubectl", lambda *a, **k: made.append(
+                    ("kubectl", a, json.loads(k["input"]) if k.get("input") else None))):
+            run.shared_claim(run.RESTORE_CLAIM, takes_group=True)
+            taken = [m[2]["spec"] for m in made if m[0] == "kubectl" and m[2] and m[2]["kind"] == "PersistentVolume"]
+            self.assertIn(("run", ("docker", "exec", "node-0", "mkdir", "-p", f"/shared/{run.NAMESPACE}")), made)
+            self.assertIn("local", taken[0])
+            made.clear()
+            run.shared_claim(run.UPGRADE_CLAIM)
+            taken = [m[2]["spec"] for m in made if m[0] == "kubectl" and m[2] and m[2]["kind"] == "PersistentVolume"]
+            self.assertIn("hostPath", taken[0])
+            self.assertFalse([m for m in made if m[0] == "run"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, buffer=True)

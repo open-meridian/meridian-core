@@ -794,10 +794,12 @@ broker:
   # The user the broker runs as: its image has no user of its own.
   # Emptying it needs the cluster to assign the user, as OpenShift does, or
   # podSecurityContext.runAsUser, which wins. In the ha profile, the
-  # broker's servers write JetStream's files as their own user from this
-  # release. A rollback to an earlier chart can't read them, so its broker
-  # doesn't start and the deployment doesn't serve until it is upgraded
-  # again, which reads everything written before the rollback.
+  # broker's servers write JetStream's files as their own user. A chart
+  # whose broker ran as root can't read them: a rollback to one replaces
+  # one server, which doesn't become ready, and stops there, the other
+  # two still serving on this chart. Upgrading again finishes the rollout;
+  # the stream still holds what was written before and during the
+  # rollback, up to lake.writeAhead.maxAge.
   runAsUser: 10001
   # The group its JetStream volumes are made writable by, at every start.
   # Empty where the cluster assigns its own, as OpenShift does;
@@ -1052,6 +1054,9 @@ backup:
   # The age public key (`age1...`) each backup is sealed to.
   recipient: ""
   path: ""
+  # With the WAL archive on, the archive's container makes its directory
+  # on the claim as the database's user. Storage that takes no group has
+  # to let that user write already: see database.runAsUser.
   existingClaim: ""
   # The user the backup runs as: the conductor's (10001, the runtime image's
   # user), since it reads the deployment's key, which only its owner reads.

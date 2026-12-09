@@ -247,6 +247,11 @@ INGRESS_UPSTREAM = os.environ.get(
 )
 DASHBOARD_URL = f"http://{HOST}"
 WIZARD = DASHBOARD_URL
+# The enforced install's own name (enforced_install), a deployment of its
+# own ahead of this run's: reached the same way, through the controller.
+ENFORCED_HOST = f"{NAMESPACE}-restricted.localhost"
+# And the host-paths deployment's wizard (on_host_paths), the same way.
+HOSTPATH_HOST = f"{NAMESPACE}-hostpath.localhost"
 # This machine's port the cluster's port 80 is published on (the Makefile's
 # E2E_CLUSTER_HTTP_PORT, 80 by default, as CI runs). On a laptop whose own
 # cluster holds 80 -- Rancher Desktop forwards it to its own ingress -- a run
@@ -265,7 +270,7 @@ def here(url):
     parts = urllib.parse.urlsplit(url)
     name = parts.hostname or ""
     if HTTP_PORT == 80 or parts.port not in (None, 80) or not (
-        name == HOST or name.endswith(f".{HOST}")
+        name in (HOST, ENFORCED_HOST, HOSTPATH_HOST) or name.endswith(f".{HOST}")
     ):
         return url, {}
     target = urllib.parse.urlunsplit(parts._replace(netloc=f"127.0.0.1:{HTTP_PORT}"))
@@ -374,11 +379,11 @@ def platform_psql(sql):
     )
 
 
-def post(path, fields, cookies):
+def post(path, fields, cookies, at=None):
     import urllib.parse
 
     data = urllib.parse.urlencode(fields).encode()
-    target, headers = here(f"{WIZARD}{path}")
+    target, headers = here(f"{at or WIZARD}{path}")
     request = urllib.request.Request(target, data=data, method="POST", headers=headers)
     request.add_header("Content-Type", "application/x-www-form-urlencoded")
     if cookies:
@@ -669,18 +674,18 @@ def published_chart(s):
 def main():
     s = Scorecard()
 
+    wait_for(
+        "the platform",
+        lambda: urllib.request.urlopen(f"{PLATFORM_FROM_HERE}/health").status == 200,
+        seconds=120,
+    )
+
     if HOST_PATHS:
         if not (UPGRADE_FROM and IMAGE):
             raise SystemExit("E2E_HOST_PATHS needs E2E_UPGRADE_FROM and E2E_IMAGE")
         published_chart(s)
         on_host_paths(s)
         return verdict(s)
-
-    wait_for(
-        "the platform",
-        lambda: urllib.request.urlopen(f"{PLATFORM_FROM_HERE}/health").status == 200,
-        seconds=120,
-    )
 
     print("A: a deployment on the platform, with no key and no person", flush=True)
     deployment_id = platform(
@@ -1518,12 +1523,31 @@ ENFORCED_INSTALL = os.environ.get("E2E_ENFORCED_INSTALL", "") == "1"
 
 def enforced_install(s):
     """The chart into a namespace of its own labelled enforce=restricted,
-    with a deployment of its own on the platform: the registry off (its node
-    proxy's host port is refused at baseline until v33), every pod of the
-    release admitted and Ready, and `meridian status` serving. Uninstalled
-    and its namespace deleted after, before this run's own install."""
+    with a deployment of its own on the platform, taken through first run:
+    the wizard answered as this run answers its own, so the database's
+    member is made and writes its fresh claim, the components that read the
+    database's address start, and first run's Jobs are admitted. Then every
+    pod of the release admitted and Ready, each pod holding a volume as its
+    own user (`id -u`: the conductor 10001, the database 70), and `meridian
+    status` serving. Uninstalled and its namespace deleted after, before
+    this run's own install.
+
+    Its values are the deployment's two and the platform's address, and:
+    - registry.enabled=false: its node proxy's host port is refused at
+      baseline until v33;
+    - ingress.enabled, ingress.host, ingress.className and
+      ingress.plainHttp: the wizard is reached through the cluster's
+      ingress controller at a name of this install's own, over plain HTTP,
+      as this run reaches its own. Not development=true: the wizard needs
+      none.
+
+    One limit, 600 s from the install, holds the wizard's steps and every
+    pod Ready together. A run that stops says what the namespace held
+    before it is deleted."""
     namespace, release = f"{NAMESPACE}-restricted", f"{RELEASE}-restricted"
-    print(f"R0: installed in {namespace}, where Pod Security's restricted level is enforced", flush=True)
+    wizard = f"http://{ENFORCED_HOST}"
+    print(f"R0: installed in {namespace}, where Pod Security's restricted level is enforced, through first run",
+          flush=True)
     deployment_id = platform(
         "register_deployment", "--organisation", "E2E", "--deployment", f"{release}-{RUN}"
     ).splitlines()[-1]
@@ -1543,40 +1567,83 @@ def enforced_install(s):
         "--set", f"deployment.enrolmentCode={enrolment_code}",
         "--set", f"platform.address={PLATFORM_FROM_POD}",
         "--set", "registry.enabled=false",
+        "--set", "ingress.enabled=true",
+        "--set", f"ingress.host={ENFORCED_HOST}",
+        "--set", f"ingress.className={INGRESS_CLASS}",
+        "--set", "ingress.plainHttp=true",
     ]
     if IMAGE:
         repository, _, tag = IMAGE.rpartition(":")
         values += ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
+
+    def there(*args):
+        return subprocess.run(["kubectl", "--namespace", namespace, *args],
+                              capture_output=True, text=True, errors="replace")
+
+    def listed(*selector):
+        return json.loads(there("get", "pods", "-l", ",".join((f"app.kubernetes.io/instance={release}", *selector)),
+                                "-o", "json").stdout or "{}").get("items", [])
+
+    stopped = len(s.failures)
     try:
         installed = subprocess.run([HELM, "install", release, CHART, "--namespace", namespace, *values],
                                    capture_output=True, text=True, errors="replace")
         s.check(installed.returncode == 0, f"helm install where restricted is enforced: exit {installed.returncode}"
                 + (f": {installed.stderr.strip()[-300:]}" if installed.returncode else ""))
+        until = time.time() + 600
+
+        def left():
+            return max(1, int(until - time.time()))
 
         def refused():
             # A pod restricted refuses is never made: its ReplicaSet,
             # StatefulSet or Job says why in its events.
-            said = subprocess.run(["kubectl", "--namespace", namespace, "get", "events", "-o", "json"],
-                                  capture_output=True, text=True, errors="replace")
+            said = there("get", "events", "-o", "json")
             return sorted({e.get("message", "")[:200] for e in json.loads(said.stdout or "{}").get("items", [])
                            if "violates PodSecurity" in e.get("message", "")})
 
         def ready():
-            said = json.loads(subprocess.run(
-                ["kubectl", "--namespace", namespace, "get", "pods", "-l", f"app.kubernetes.io/instance={release}",
-                 "-o", "json"], capture_output=True, text=True, errors="replace").stdout or "{}").get("items", [])
-            serving = [p for p in said if p.get("status", {}).get("phase") != "Succeeded"]
-            return bool(serving) and all(
-                any(c.get("type") == "Ready" and c.get("status") == "True"
-                    for c in p.get("status", {}).get("conditions", []))
-                for p in serving) and not refused()
+            return rollout.every_pod_ready(listed(), ("database",)) and not refused()
 
         try:
-            wait_for(f"every pod in {namespace} Ready", ready, seconds=600)
-            s.check(True, "every pod of the release admitted where restricted is enforced, and Ready")
+            wait_for("the dashboard where restricted is enforced, through the Ingress",
+                     lambda: opened(f"{wizard}/healthz").status == 200, seconds=left())
+            wait_for("enrolment where restricted is enforced",
+                     lambda: "not registered" not in opened(f"{wizard}/first-run").read().decode(), seconds=left())
+            first_run_code = platform(
+                "issue_claim_code", "--deployment", deployment_id, "--purpose", "first-run"
+            ).splitlines()[-1]
+            cookies = {}
+            status, _ = post("/first-run/claim", {"code": first_run_code}, cookies, at=wizard)
+            s.check(status == 303, f"where restricted is enforced, the first-run code is redeemed: {status}")
+            answers = {**the_answers(), "dashboard_url": wizard}
+            status, page = post("/first-run/check", answers, cookies, at=wizard)
+            passes = "Everything answered so far passes" in page
+            if not passes:
+                import re
+
+                s.note(f"findings: {re.findall(r'<li>([^<]*)</li>', page)} ({status})")
+            s.check(passes, "where restricted is enforced, the wizard's answers pass")
+            status, page = post("/first-run/apply", answers, cookies, at=wizard)
+            s.check("administers this deployment" in page,
+                    f"where restricted is enforced, first run applied, and it names who administers it ({status})")
+        except SystemExit as never:
+            s.check(False, f"first run where restricted is enforced: {never}; refused: "
+                    + ("; ".join(refused()[:4]) or "none"))
+        try:
+            wait_for(f"every pod in {namespace} Ready", ready, seconds=left())
+            s.check(True, "every pod of the release admitted where restricted is enforced, through first run, "
+                    "and Ready")
         except SystemExit:
-            s.check(False, "every pod of the release admitted where restricted is enforced, and Ready; refused: "
-                    + ("; ".join(refused()[:4]) or "none, but not every pod is Ready"))
+            s.check(False, "every pod of the release admitted where restricted is enforced, through first run, "
+                    "and Ready; refused: " + ("; ".join(refused()[:4]) or "none, but not every pod is Ready"))
+        users = {(component, p["metadata"]["name"]): there("exec", p["metadata"]["name"], "-c", container, "--",
+                                                           "id", "-u").stdout.strip() or "unread"
+                 for component, (container, _) in ENFORCED_USERS.items()
+                 for p in rollout.staying(listed(f"meridian.dev/component={component}"))}
+        s.check(rollout.own_users(users, {c: user for c, (_, user) in ENFORCED_USERS.items()}),
+                "where restricted is enforced, each pod holding a volume runs as its own user, the conductor "
+                f"10001 and the database 70 ({', '.join(f'{pod}: {got}' for (_, pod), got in sorted(users.items()))})")
         kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
         status = subprocess.run(
             ["docker", "run", "--rm", "--network", "host",
@@ -1588,9 +1655,20 @@ def enforced_install(s):
         s.check(status.returncode == 0, f"meridian status serves it: exit {status.returncode}"
                 + (f": {status.stderr.strip()[-300:]}" if status.returncode else ""))
     finally:
+        if len(s.failures) > stopped:
+            # What the namespace held when it stopped, before it is deleted:
+            # the run's own log is read after, and finds nothing there.
+            for asked in (("get", "pods,pvc,jobs", "-o", "wide"), ("get", "events", "--sort-by=.lastTimestamp")):
+                print("\n".join(f"    | {line[:300]}" for line in there(*asked).stdout.splitlines()[-40:]),
+                      flush=True)
         subprocess.run([HELM, "uninstall", release, "--namespace", namespace, "--wait"], capture_output=True)
         subprocess.run(["kubectl", "delete", "namespace", namespace, "--wait", "--timeout=300s"],
                        capture_output=True)
+
+
+# Each pod holding a volume in the enforced install: its component, its
+# container and the user this chart runs it as.
+ENFORCED_USERS = {"conductor": ("conductor", "10001"), "database": ("postgres", "70")}
 
 
 def restricted(s):
@@ -3028,12 +3106,13 @@ def rolled_back_to_published(s, settled, before):
 
 def on_host_paths(s):
     """Host paths: storage where the kubelet gives a volume no group. A
-    deployment of the published chart of its own, its key and its
-    database's data on hostPath volumes (as local-path's `volumeType:
-    hostPath` makes them), written by its root pods, its backups on
-    backup.path, a directory on the node, with the WAL archive beside them,
-    and an edge plugin whose image names no user (postgres:16-alpine's);
-    upgraded to this checkout's chart, whose conductor (10001) can't read
+    deployment of the published chart of its own, with a deployment of its
+    own on the platform, taken through first run by the wizard as this
+    run's own is, its key and its database's data on hostPath volumes (as
+    local-path's `volumeType: hostPath` makes them), written by its root
+    pods, its backups on backup.path, a directory on the node, with the WAL
+    archive beside them, and an edge plugin whose image names no user
+    (postgres:16-alpine's); upgraded to this checkout's chart, whose conductor (10001) can't read
     the key root wrote and stops naming it, so the upgrade's rollout never
     completes, while a backup is still written to backup.path by root
     beside a database now running as 70, and the plugin's container, held
@@ -3042,10 +3121,24 @@ def on_host_paths(s):
     its key and rows as they were; then upgraded with the conductor and the
     database kept as root (conductor.runAsUser and database.runAsUser 0) and
     podSecurityContext.runAsNonRoot false, which starts, reads both, and
-    runs the plugin. No platform: nothing here enrols."""
+    runs the plugin.
+
+    First run is the wizard's, reached through the cluster's ingress
+    controller at a name of this deployment's own over plain HTTP, its
+    steps held to one limit, 600 s from the install, as the enforced
+    install's are: before it the database has no member, the archive takes
+    no base backup, a backup is not counted against backup.keep, and
+    `meridian rollback-deployment` waits on components that can't start
+    (PR CI 48178530238)."""
     namespace, release = f"{NAMESPACE}-hostpath", f"{RELEASE}-hostpath"
     full, klass = f"{release}-meridian-runtime", f"{NAMESPACE}-hostpath"
-    print(f"H0: storage that takes no group: a deployment of its own in {namespace}, on hostPath volumes", flush=True)
+    wizard = f"http://{HOSTPATH_HOST}"
+    print(f"H0: storage that takes no group: a deployment of its own in {namespace}, on hostPath volumes, "
+          "through first run", flush=True)
+    deployment_id = platform(
+        "register_deployment", "--organisation", "E2E", "--deployment", f"{release}-{RUN}"
+    ).splitlines()[-1]
+    enrolment_code = platform("issue_enrolment_code", "--deployment", deployment_id).splitlines()[-1]
 
     def there(*args):
         return subprocess.run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
@@ -3150,7 +3243,11 @@ volumeBindingMode: WaitForFirstConsumer
                          "hostPath": {"path": path, "type": "DirectoryOrCreate"}}}))
         wait_for(f"the default service account in {namespace}",
                  lambda: there("get", "serviceaccount", "default").returncode == 0, seconds=120)
-        values = ["--set", "deployment.id=DEP-e2e-hostpath", "--set", "platform.address=http://127.0.0.1:9",
+        values = ["--set", f"deployment.id={deployment_id}", "--set", f"deployment.enrolmentCode={enrolment_code}",
+                  "--set", f"platform.address={PLATFORM_FROM_POD}",
+                  # The wizard, through the cluster's ingress controller, as the enforced install's.
+                  "--set", "ingress.enabled=true", "--set", f"ingress.host={HOSTPATH_HOST}",
+                  "--set", f"ingress.className={INGRESS_CLASS}", "--set", "ingress.plainHttp=true",
                   "--set", "registry.enabled=false", "--set", f"key.storage.className={klass}",
                   "--set", f"database.brought.storageClassName={klass}",
                   # Backups on a directory on the node, the WAL archive beside them.
@@ -3165,14 +3262,39 @@ volumeBindingMode: WaitForFirstConsumer
                 + ("" if installed.returncode == 0 else f": {installed.stderr.strip()[-300:]}"))
         if installed.returncode != 0:
             return
-        wait_for("the database's StatefulSet", lambda: there("get", "statefulset", f"{full}-database").returncode == 0)
-        there("scale", "statefulset", f"{full}-database", "--replicas=1")
-        wait_for("the database", lambda: inside(f"{full}-database-0", "pg_isready -h 127.0.0.1 -U postgres",
-                                                "-c", "postgres").endswith("accepting connections"), seconds=300)
+        until = time.time() + 600
+
+        def left():
+            return max(1, int(until - time.time()))
+        wait_for("the host-paths dashboard, through the Ingress",
+                 lambda: opened(f"{wizard}/healthz").status == 200, seconds=left())
+        wait_for("enrolment on host paths",
+                 lambda: "not registered" not in opened(f"{wizard}/first-run").read().decode(), seconds=left())
+        first_run_code = platform(
+            "issue_claim_code", "--deployment", deployment_id, "--purpose", "first-run"
+        ).splitlines()[-1]
+        cookies = {}
+        status, _ = post("/first-run/claim", {"code": first_run_code}, cookies, at=wizard)
+        s.check(status == 303, f"host paths: the first-run code is redeemed: {status}")
+        answers = {**the_answers(), "dashboard_url": wizard}
+        status, page = post("/first-run/check", answers, cookies, at=wizard)
+        passes = "Everything answered so far passes" in page
+        if not passes:
+            import re
+
+            s.note(f"findings: {re.findall(r'<li>([^<]*)</li>', page)} ({status})")
+        s.check(passes, "host paths: the wizard's answers pass")
+        status, page = post("/first-run/apply", answers, cookies, at=wizard)
+        s.check("administers this deployment" in page,
+                f"host paths: first run applied, and it names who administers it ({status})")
+        wait_for("the database first run starts", lambda: inside(
+            f"{full}-database-0", "pg_isready -h 127.0.0.1 -U postgres", "-c", "postgres"
+        ).endswith("accepting connections"), seconds=left())
         inside(f"{full}-database-0", "psql -U postgres -c 'create table e2e_hostpath (v text)' "
                "-c \"insert into e2e_hostpath values ('written as root')\"", "-c", "postgres")
-        # Rendered again once the database has its member, as a deployment's
-        # revisions after first run are: the revision a rollback returns to.
+        # Rendered again once first run has given the database its member, as
+        # a deployment's revisions after first run are: the revision a
+        # rollback returns to.
         again = helm("upgrade", release, *PUBLISHED, "--reset-then-reuse-values", "--timeout", "10m",
                      *helm_conflicts(release, namespace))
         s.check(again.returncode == 0, "host paths: the published chart rendered again with the database's member"
@@ -3263,7 +3385,7 @@ volumeBindingMode: WaitForFirstConsumer
         s.check(False, f"host paths: {str(stopped)[-300:]}")
         # What the namespace held when it stopped, before it is deleted: the
         # run's own log is read after, and finds nothing there.
-        for asked in (("get", "pods,pvc", "-o", "wide"), ("get", "events", "--sort-by=.lastTimestamp")):
+        for asked in (("get", "pods,pvc,jobs", "-o", "wide"), ("get", "events", "--sort-by=.lastTimestamp")):
             print("\n".join(f"    | {line[:300]}" for line in there(*asked).stdout.splitlines()[-40:]), flush=True)
     finally:
         helm("uninstall", release, "--wait", "--timeout", "5m")
