@@ -1067,9 +1067,9 @@ e2e-cluster-oidc:
 # (hostPath volumes, which take no group, in a run of their own, below);
 # Patroni, JetStream and the archive on a claim in the ha run, after a fresh
 # ha install where restricted is enforced; and in each a rollback to the
-# published chart, written to as root, and a second upgrade. The base is the
-# latest published chart: every chart published before this one wrote these volumes as root,
-# so it stands for the chart dev runs.
+# published chart, written to, and a second upgrade. The base is the latest
+# published chart, which runs each volume pod as this checkout's does: it
+# stands for the chart dev runs. The host paths run's base is pinned below.
 #
 # The chart comes from where `publish` pushes it, the latest version unless
 # E2E_UPGRADE_VERSION names one, and its image from the registry it names: the
@@ -1104,10 +1104,17 @@ e2e-cluster-upgrade:
 # upgraded again with root kept. It runs in e2e-cluster's harness, the
 # platform beside it, and goes through first run by the wizard.
 #
+# Its base is the last published chart whose pods ran as root and wrote
+# those volumes as root, the crossing it tests, whatever E2E_UPGRADE_VERSION
+# the other upgrade runs are given.
+# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
+#
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
+E2E_HOST_PATHS_BASE = 0.1.852
 .PHONY: e2e-cluster-upgrade e2e-cluster-host-paths
 e2e-cluster-host-paths:
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) E2E_HOST_PATHS=1
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) \
+	 E2E_UPGRADE_VERSION=$(E2E_HOST_PATHS_BASE) E2E_HOST_PATHS=1
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.
