@@ -2524,6 +2524,96 @@ async fn a_page_in_a_window_of_its_own_goes_back_to_the_frame_and_one_in_the_fra
     );
 }
 
+/// Batch k1, item 1: a script's request on a plugin's host after its
+/// session ended -- `Sec-Fetch-Mode` present and not `navigate` -- is told
+/// so, 401 with a fixed marker the kit keys on, naming no path and kept by
+/// no cache; it was sent the page's redirect, which a script's request
+/// cannot follow to a sign-in. A navigation goes back through the
+/// dashboard as before, in a window or in the frame, and so does a request
+/// that does not say its mode.
+#[tokio::test]
+async fn a_scripts_request_after_its_session_ended_is_told_so_and_a_navigation_goes_back() {
+    let h = harness(&[INSTANCE]).await;
+    let asked = |headers: &'static [(&'static str, &'static str)]| {
+        let app = Arc::clone(&h.app);
+        async move {
+            let mut request = HttpRequest::get("/holdings/stream?page=2").header(HOST, PLUGIN_HOST);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            router(app)
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    for mode in ["cors", "same-origin", "no-cors"] {
+        let answer = asked(match mode {
+            "cors" => &[("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")],
+            "same-origin" => &[
+                ("sec-fetch-mode", "same-origin"),
+                ("sec-fetch-dest", "empty"),
+            ],
+            _ => &[("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "script")],
+        })
+        .await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode}");
+        assert!(answer.headers().get(LOCATION).is_none(), "{mode}");
+        assert_eq!(answer.headers()["cache-control"], "no-store", "{mode}");
+        assert_eq!(
+            answer.headers()["content-type"],
+            "application/json",
+            "{mode}"
+        );
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            said["signed_out"],
+            serde_json::json!(true),
+            "{mode}: {said}"
+        );
+        assert!(
+            !said.to_string().contains("holdings"),
+            "a path is named: {said}"
+        );
+    }
+    for (dest, back) in [
+        (
+            "document",
+            format!("https://{DASHBOARD}/plugins/{INSTANCE}"),
+        ),
+        (
+            "iframe",
+            format!("https://{DASHBOARD}/plugins/{INSTANCE}/enter"),
+        ),
+    ] {
+        let navigated = match dest {
+            "document" => asked(&[
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ]),
+            _ => asked(&[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "iframe")]),
+        }
+        .await;
+        assert_eq!(navigated.status(), StatusCode::SEE_OTHER, "{dest}");
+        assert_eq!(
+            navigated.headers()[LOCATION],
+            format!("{back}?path=%2Fholdings%2Fstream%3Fpage%3D2"),
+            "{dest}"
+        );
+    }
+    let unsaid = asked(&[]).await;
+    assert_eq!(unsaid.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        unsaid.headers()[LOCATION],
+        format!(
+            "https://{DASHBOARD}/plugins/{INSTANCE}/enter?path=%2Fholdings%2Fstream%3Fpage%3D2"
+        )
+    );
+}
+
 #[tokio::test]
 async fn the_icon_is_served_on_the_plugins_host_and_the_dashboards_to_anybody_and_linked() {
     let h = harness(&[INSTANCE]).await;

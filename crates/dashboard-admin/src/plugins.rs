@@ -2194,6 +2194,11 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
 /// request cannot follow a sign-in. A page loaded in a window of its own goes
 /// back to the frame; one in the frame, to the frame's way in, so it comes
 /// back at the page it was on rather than the frame inside itself.
+///
+/// A script's read -- `Sec-Fetch-Mode` said and not `navigate` -- is told
+/// so ([`signed_out`]) rather than sent a page's redirect it cannot follow
+/// (batch k1, item 1); a request that does not say its mode is sent back
+/// as a page is, as before.
 fn again(
     plugins: &Plugins,
     instance: &str,
@@ -2207,6 +2212,13 @@ fn again(
             "Signed out",
             "Open this plugin from the dashboard again.",
         );
+    }
+    let by_a_script = request
+        .headers()
+        .get("sec-fetch-mode")
+        .is_some_and(|mode| mode != "navigate");
+    if by_a_script {
+        return signed_out();
     }
     let in_a_window = request
         .headers()
@@ -2235,6 +2247,26 @@ fn again(
             .append_pair("level", level_name(level));
     }
     redirect(url.as_str())
+}
+
+/// A script's request on a plugin's host after its session ended: 401,
+/// with the fixed field `signed_out` the UI kit keys on, and naming no path
+/// or address -- the page goes back by its own address, which [`again`]
+/// routes -- kept by no cache.
+fn signed_out() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "signed_out": true,
+            "title": "Signed out",
+            "sentence": "Open this plugin from the dashboard again.",
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn enter(
