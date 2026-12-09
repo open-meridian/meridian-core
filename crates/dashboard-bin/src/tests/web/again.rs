@@ -1081,3 +1081,18 @@ async fn after_a_password_reset_the_form_is_the_plain_one() {
     assert!(!page.contains("value=\"ben\""), "{page}");
     assert!(!page.contains("Sign in again as"), "{page}");
 }
+
+#[tokio::test]
+async fn without_a_deployment_id_no_person_marker_is_served() {
+    let app = reshaped(app_with(Some(admins()), T0, T0), |sign_in| {
+        sign_in.deployment_id = String::new();
+    });
+    let key = app.sessions.start(ADA, "Ada Park", vec![], T0);
+    let facts = read(&app, &format!("__Host-{SESSION_COOKIE}={key}")).await;
+    assert!(facts.get("person_marker").is_none(), "{facts}");
+    assert_eq!(
+        facts["idle_ends_at_ms"],
+        (T0 + crate::session::IDLE_NS) / 1_000_000
+    );
+    assert_eq!(facts["now_ms"], T0 / 1_000_000);
+}

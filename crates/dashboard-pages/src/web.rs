@@ -1055,7 +1055,7 @@ const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
 /// and never cached, drawn or logged. Reading it is not the person's use:
 /// the session is neither touched nor ended here. A table that cannot be
 /// read is said as a 503, never as "not signed in"; no live session, as the
-/// marked 401. A navigation to it is
+/// marked 401. With no deployment ID, no `person_marker` is served. A navigation to it is
 /// refused, so its answer is never drawn.
 async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
@@ -1079,13 +1079,20 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
             None => Ok(None),
         };
         match peeked {
-            Ok(Some(session)) => axum::Json(serde_json::json!({
-                "person_marker": crate::session::marker(&app.deployment_id, &session.subject),
-                "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
-                "absolute_ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
-                "now_ms": now / 1_000_000,
-            }))
-            .into_response(),
+            Ok(Some(session)) => {
+                let mut facts = serde_json::json!({
+                    "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
+                    "absolute_ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
+                    "now_ms": now / 1_000_000,
+                });
+                // Without the deployment's ID one person's marker would be
+                // the same in every deployment that lacks one: none is served.
+                if !app.deployment_id.is_empty() {
+                    facts["person_marker"] =
+                        crate::session::marker(&app.deployment_id, &session.subject).into();
+                }
+                axum::Json(facts).into_response()
+            }
             // The marked 401, as for a script's request with no live session.
             Ok(None) => (
                 StatusCode::UNAUTHORIZED,
