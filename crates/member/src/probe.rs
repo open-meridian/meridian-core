@@ -223,6 +223,68 @@ fn session(
     Ok(said)
 }
 
+/// The record's last scrub across a store's databases, database 0 first
+/// (step 3d; `lake.databases`, `bor.databases`), each scrubbed by its own
+/// loop and its run kept in that database: database 0's, with the oldest
+/// "not complete since" of all of them in its place, and, with several,
+/// `not_complete_database` naming the database it is in (review finding
+/// F7). Each read at once, in a session of its own; one that cannot be
+/// read says nothing; none where database 0 cannot be.
+#[doc(hidden)]
+pub fn integrity_across(urls: &[String], record: &str) -> Option<Value> {
+    let read: Vec<Option<Value>> = std::thread::scope(|scope| {
+        let reading: Vec<_> = urls
+            .iter()
+            .map(|url| scope.spawn(move || last_scrub(url, record)))
+            .collect();
+        reading
+            .into_iter()
+            .map(|thread| thread.join().ok().flatten())
+            .collect()
+    });
+    let mut said = read.first()?.clone()?;
+    if urls.len() > 1 {
+        let oldest = read
+            .iter()
+            .enumerate()
+            .filter_map(|(d, said)| Some((d, said.as_ref()?["not_complete_since_ns"].as_i64()?)))
+            .min_by_key(|(_, since)| *since);
+        said["not_complete_since_ns"] = json!(oldest.map(|(_, since)| since));
+        said["not_complete_database"] = json!(oldest.map(|(d, _)| d));
+    }
+    Some(said)
+}
+
+/// A store's databases past the first (step 3d): the integrity its
+/// database path says, as [`integrity_across`] reads every one of them.
+fn across_databases(found: &mut Value, store: &str, url: &str, record: &str) {
+    let Ok(databases) = meridian_changes::databases::Databases::from_env(store, url) else {
+        return;
+    };
+    if !databases.several() || found.get("integrity").is_none() {
+        return;
+    }
+    if let Some(said) = integrity_across(databases.urls(), record) {
+        found["integrity"] = said;
+    }
+}
+
+/// The record's last scrub in the database at `url`, read in a session of
+/// its own within twice [`WITHIN`]: none where it cannot be read.
+fn last_scrub(url: &str, record: &str) -> Option<Value> {
+    let (url, record) = (url.to_string(), record.to_string());
+    within(WITHIN * 2, move || {
+        let mut config: postgres::Config = url.parse().ok()?;
+        config.connect_timeout(WITHIN);
+        let named = meridian_changes::tls::names_ssl_mode(&url);
+        let (config, tls) = meridian_changes::tls::secured(config, named).ok()?;
+        let mut client = config.connect(tls).ok()?;
+        let now_ns = meridian_clock::Clock::now_ns(&*crate::clock());
+        meridian_changes::integrity::last(&mut client, &record, now_ns).ok()
+    })
+    .flatten()
+}
+
 /// How long the read of a member's partitions may take, within the
 /// database path's own bound.
 const PARTITIONS_WITHIN: Duration = Duration::from_secs(1);
@@ -402,7 +464,11 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         }
     }
     if let Some(url) = paths.database.and_then(var) {
-        found.push(database(&url, paths.record));
+        let mut path = database(&url, paths.record);
+        if let Some(record) = paths.record {
+            across_databases(&mut path, paths.component, &url, record);
+        }
+        found.push(path);
     }
     if var("MERIDIAN_LEASE_NAME").is_some() {
         if let Some(host) = var("KUBERNETES_SERVICE_HOST") {
