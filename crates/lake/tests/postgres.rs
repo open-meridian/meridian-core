@@ -761,12 +761,15 @@ fn the_rows_carrying_a_value_as_reported_are_counted_per_dataset() {
 /// s against the session's 5 s, every time, where the count itself took 0.2
 /// s. No listing of the datasets was answered.
 ///
-/// Here one month's rows as reported price the plan past the database's own
-/// `jit_above_cost`, no threshold set: a session as the database gives it
+/// Here one month's rows as reported price the plan past a `jit_above_cost`
+/// a database may be given: a session as the database gives it, jit on,
 /// plans to compile it, and the lake's, a serving component's, does not.
 /// Its count is answered within the statement_timeout either way with one
 /// month table to compile for; it is the plan that says what a lake with
-/// its every month would do.
+/// its every month would do. The threshold is the database's default
+/// (100,000) no longer: since the count tests the version in force as a join
+/// (2026-12-09) these rows price it at about 3,000, and the default would
+/// take some 600,000 of them; the plain session's is set below that.
 #[test]
 fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
     const ROWS: usize = 20_000;
@@ -791,9 +794,12 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
     }
 
     let (statement, plan) = store.unconverted_counts_planned().unwrap();
-    // The fixture does what it is for: the database's own session, with no
-    // option of ours, plans to compile this statement.
+    // The fixture does what it is for: a session with jit on, no option of
+    // the lake's, plans to compile this statement.
     let mut plain = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    plain
+        .batch_execute("SET jit = on; SET jit_above_cost = 1000")
+        .unwrap();
     let as_given: Vec<String> = plain
         .query(&format!("EXPLAIN {statement}"), &[])
         .unwrap()
@@ -802,8 +808,8 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
         .collect();
     assert!(
         as_given.iter().any(|line| line.trim() == "JIT:"),
-        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session as \
-         the database gives it, so this test proves nothing: {as_given:#?}"
+        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session \
+         with jit on, so this test proves nothing: {as_given:#?}"
     );
     assert!(
         !plan.iter().any(|line| line.trim() == "JIT:"),
@@ -818,6 +824,40 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
         took < meridian_changes::serving::STATEMENT_TIMEOUT,
         "counted within the session's statement_timeout, not in {took:?}"
     );
+}
+
+/// The count of rows as reported tests each row against its key's version
+/// in force as a join, never as a subquery run once per row (M4 section 7,
+/// point 5's first row: no SubPlan). Found on the development deployment,
+/// 2026-12-09: written as `NOT NOT EXISTS`, the planner could not turn the
+/// test into a join, and probed `lake_latest` once for each of 495,104
+/// unconverted versions to count 688 rows in force, past the serving
+/// session's 5 s. Written as the `EXISTS` it is, it is a join. It still plans
+/// every month table and reads every unconverted version: it costs less, and
+/// is not bounded (the catalogue's figures are, M4 section 6).
+#[test]
+fn the_count_of_rows_as_reported_tests_the_version_in_force_as_a_join() {
+    let (_url, store) = isolated("count_as_join");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    let mut reported = close(&dataset, "as-reported", &subject, "2026-10-13", 10);
+    reported.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+        scheme: "coinbase".into(),
+        code: "X".into(),
+        text: "a value as reported".into(),
+    }];
+    store.record(&dataset, vec![reported], 1_000).unwrap();
+
+    let (statement, plan) = store.unconverted_counts_planned().unwrap();
+    assert!(
+        statement.contains("lake_latest"),
+        "a new lake's latest holds every key, so the count tests by it: {statement}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("SubPlan")),
+        "the count tests each row by a subquery of its own: {plan:#?}"
+    );
+    assert_eq!(store.unconverted_counts().unwrap().get(&dataset), Some(&1));
 }
 
 /// Ruling 1006 (c): the rows carrying a value as reported and those flagged

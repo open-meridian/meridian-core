@@ -1656,14 +1656,32 @@ const SUPERSEDED_NOW: &str = "NOT EXISTS (
      WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
        AND l.force_version = r.version)";
 
+/// Whether the row `r` is its row key's version in force, from
+/// `lake_latest`: [`SUPERSEDED_NOW`]'s negation, written as the `EXISTS` it
+/// is. `NOT` over [`SUPERSEDED_NOW`] was `NOT NOT EXISTS`, which the planner
+/// cannot turn into a join: it probed `lake_latest` once for each row tested
+/// (dev, 2026-12-09: 495,104 unconverted versions probed to count 688 rows in
+/// force, past the serving session's 5 s).
+const IN_FORCE_NOW: &str = "EXISTS (
+    SELECT 1 FROM lake_latest l
+     WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
+       AND l.force_version = r.version)";
+
 /// The count of each dataset's rows carrying a value as reported and in
 /// force ([`Store::unconverted_counts`]), `superseded` being [`SUPERSEDED`]
-/// or [`SUPERSEDED_NOW`]. It names no range and no month, so its plan holds
-/// every month table the lake keeps.
+/// or [`SUPERSEDED_NOW`]; the latter tested as [`IN_FORCE_NOW`], a join. It
+/// names no range and no month, so its plan holds every month table the lake
+/// keeps, and it reads every unconverted version kept: a join costs less, and
+/// bounds nothing (the catalogue's figures do, M4 section 6).
 fn unconverted_counts_statement(superseded: &str) -> String {
+    let in_force = if superseded == SUPERSEDED_NOW {
+        IN_FORCE_NOW.to_string()
+    } else {
+        format!("NOT {superseded}")
+    };
     format!(
         "SELECT r.dataset, count(*) FROM lake_row r
-          WHERE r.unconverted AND NOT {superseded}
+          WHERE r.unconverted AND {in_force}
           GROUP BY r.dataset"
     )
 }
