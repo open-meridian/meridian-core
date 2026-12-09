@@ -31,6 +31,7 @@ v32	crates/bus/tests/nats.rs	a known gap, the asker read from the reply inbox; v
 v32	crates/changes/src/captured.rs	a captured log's scrub reads it whole and does not complete past a size;
 v32	crates/changes/src/members.rs	"newer" inferred from unordered revisions and process
 v32	crates/changes/src/members.rs	a stop told by member rows, not by the ownership record;
+v32	crates/changes/src/serving.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/conductor-bin/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
 v32	crates/conductor-bin/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
 v32	crates/conductor-bin/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
@@ -92,7 +93,10 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's write path and this guard with it.
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
+v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/member.rs	a heuristic for a writer-group count no record holds
+v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	deploy/contract/components.json	
