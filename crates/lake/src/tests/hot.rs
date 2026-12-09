@@ -1056,3 +1056,186 @@ async fn a_restated_row_held_as_its_keys_latest_is_applied_in_place_answering_as
         assert!(answered(subject), "{subject} held after the race");
     }
 }
+
+/// A rate of `row_key` on `subject`, published at `published`: in force by
+/// its published time, not its version.
+fn rate_of(subject: &str, row_key: &str, published: i64) -> Observation {
+    use meridian_domain::v1::{RateKind, SourceTime, SourceTimeKind};
+    Observation::Rate(Box::new(meridian_domain::v1::Rate {
+        meta: Some(ObservationMeta {
+            row_key: row_key.into(),
+            subjects: vec![SubjectRef {
+                entity_id: subject.into(),
+                ..Default::default()
+            }],
+            source: Some(Source {
+                instance_id: "coinbase-1".into(),
+                dataset: LIVE.into(),
+                ..Default::default()
+            }),
+            valid_from_ns: NOW,
+            source_times: vec![SourceTime {
+                kind: SourceTimeKind::Published as i32,
+                at_ns: published,
+            }],
+            ..Default::default()
+        }),
+        kind: RateKind::Fixing as i32,
+        ..Default::default()
+    }))
+}
+
+/// What a read answers, as text: memory's and the record's compared.
+fn answer(store: &dyn Store, query: &crate::store::Query) -> String {
+    format!("{:?}", store.read(query).unwrap())
+}
+
+/// The in-place update's own tests (review, batch n): a rate is in force by
+/// its published time, so a rate held and restated is never applied in
+/// place -- restated as published before the version held, the record
+/// keeps the held one in force -- and memory answers as the record does.
+#[test]
+fn a_rate_restated_is_never_applied_in_place_and_answers_as_the_record() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let query = crate::store::Query {
+        data_type: DataType::Rate,
+        ..latest_quote(BTC)
+    };
+    hot.record(LIVE, vec![rate_of(BTC, "fix", NOW)], NOW)
+        .unwrap();
+    versions(&hot, &query);
+    hot.load_wanted();
+    assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+    for (published, at) in [(NOW - 10, NOW + 1), (NOW + 10, NOW + 2)] {
+        hot.record(LIVE, vec![rate_of(BTC, "fix", published)], at)
+            .unwrap();
+        let (_, answered) = versions(&hot, &query);
+        assert_eq!(answered, (false, "record"), "evicted, not applied in place");
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query));
+        hot.load_wanted();
+        assert_eq!(
+            answer(&*hot, &query),
+            answer(&*record, &query),
+            "loaded again"
+        );
+    }
+}
+
+/// The in-place update's own tests: a read cut off before a restatement
+/// applied in place is the record's, and answers the version then in
+/// force; one cut off after it is memory's, with the restated version.
+#[test]
+fn a_read_as_of_before_a_restatement_applied_in_place_answers_as_the_record() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let latest = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    versions(&hot, &latest);
+    hot.load_wanted();
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 10)
+        .unwrap();
+    assert_eq!(
+        versions(&hot, &latest),
+        (vec![2], (true, "latest")),
+        "applied in place"
+    );
+    let before = crate::store::Query {
+        as_of_ns: NOW + 5,
+        ..latest_quote(BTC)
+    };
+    assert_eq!(versions(&hot, &before), (vec![1], (false, "record")));
+    assert_eq!(answer(&*hot, &before), answer(&*record, &before));
+    let after = crate::store::Query {
+        as_of_ns: NOW + 20,
+        ..latest_quote(BTC)
+    };
+    assert_eq!(versions(&hot, &after), (vec![2], (true, "latest")));
+    assert_eq!(answer(&*hot, &after), answer(&*record, &after));
+}
+
+/// The in-place update's own tests: a restatement applied in place that
+/// makes what memory holds larger keeps it within its bound, the least
+/// used key let go, and every read answers as the record does.
+#[test]
+fn a_restatement_applied_in_place_past_the_bound_trims_and_answers_as_the_record() {
+    use meridian_domain::v1::{SourceTime, SourceTimeKind};
+    let record = Arc::new(MemoryStore::new());
+    record
+        .record(
+            LIVE,
+            vec![
+                quote_of(BTC, "a", NOW, "100"),
+                quote_of(USDC, "u", NOW, "1"),
+            ],
+            NOW,
+        )
+        .unwrap();
+    // The bound: both keys as first held, and a little.
+    let measured = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    for subject in [BTC, USDC] {
+        versions(&measured, &latest_quote(subject));
+    }
+    measured.load_wanted();
+    let ((keys, bytes), _) = measured.held();
+    assert_eq!(keys, 2);
+    let bound = Bounds {
+        latest_bytes: bytes + 200,
+        listings_bytes: Bounds::DEFAULT.listings_bytes,
+    };
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, bound);
+    for subject in [BTC, USDC] {
+        versions(&hot, &latest_quote(subject));
+    }
+    hot.load_wanted();
+    assert_eq!(hot.held().0 .0, 2, "both held");
+
+    // Restated in place, larger by far more than the slack.
+    let mut larger = quote_of(BTC, "a", NOW, "101");
+    larger.meta_mut().source_times = (0..60)
+        .map(|at| SourceTime {
+            kind: SourceTimeKind::VendorReceived as i32,
+            at_ns: NOW - at,
+        })
+        .collect();
+    hot.record(LIVE, vec![larger], NOW + 1).unwrap();
+    let ((keys, bytes), _) = hot.held();
+    assert!(bytes <= bound.latest_bytes, "{bytes} held past the bound");
+    assert!(keys < 2, "a key let go");
+    for subject in [BTC, USDC] {
+        let query = latest_quote(subject);
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query), "{subject}");
+        hot.load_wanted();
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query), "{subject}");
+        assert!(hot.held().0 .1 <= bound.latest_bytes);
+    }
+}
+
+/// The in-place update's own tests: after restatements applied in place, a
+/// restarted layer over the same record -- holding nothing -- answers as
+/// the layer before it and as the record, before and once loaded.
+#[test]
+fn a_layer_restarted_after_restatements_applied_in_place_answers_the_same() {
+    let record = Arc::new(MemoryStore::new());
+    let before = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let query = latest_quote(BTC);
+    before
+        .record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    versions(&before, &query);
+    before.load_wanted();
+    for (bid, at) in [("101", NOW + 1), ("102", NOW + 2)] {
+        before
+            .record(LIVE, vec![quote_of(BTC, "a", NOW, bid)], at)
+            .unwrap();
+    }
+    assert_eq!(versions(&before, &query), (vec![3], (true, "latest")));
+
+    let after = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    assert_eq!(versions(&after, &query), (vec![3], (false, "record")));
+    assert_eq!(answer(&*after, &query), answer(&*before, &query));
+    after.load_wanted();
+    assert_eq!(versions(&after, &query), (vec![3], (true, "latest")));
+    assert_eq!(answer(&*after, &query), answer(&*record, &query));
+}
