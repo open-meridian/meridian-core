@@ -278,6 +278,14 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(line, "FAILED: the make was cancelled (the job's time limit) before any check failed; "
                                "its last line: e2e-cluster-failover: the driver writes")
 
+    def test_the_last_line_names_a_make_that_failed_with_no_check_and_no_step_named(self):
+        # A make killed before it could say which step died (no "make: ***"
+        # line) is the make's failure, not a step after it.
+        line = self.last_line(log="e2e-cluster-failover: the driver writes\n",
+                              steps={"make": {"outcome": "failure"}})
+        self.assertEqual(line, "FAILED: the make failed before any check failed, naming no step; "
+                               "its last line: e2e-cluster-failover: the driver writes")
+
     def test_the_last_line_names_a_step_after_the_make(self):
         line = self.last_line(log=self.READY.format(system="none", host="x:1"),
                               steps={"make": {"outcome": "success"}, "pulls": {"outcome": "failure"}})
