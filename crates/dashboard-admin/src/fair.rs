@@ -89,11 +89,12 @@ pub fn caller_of(app: &App, headers: &HeaderMap) -> String {
 }
 
 /// [`caller_of`] for a read that is not the person's use: the session is
-/// read without touching it.
+/// read without touching it. A table that cannot be read leaves the read
+/// anonymous here; the route itself says it is unavailable.
 fn untouched_caller(app: &App, headers: &HeaderMap) -> String {
     let now = app.clock.now_ns();
     match crate::session::cookie(app, headers, crate::admin::SESSION_COOKIE)
-        .and_then(|key| app.sessions.peek(&key, now))
+        .and_then(|key| app.sessions.peek(&key, now).ok().flatten())
     {
         Some(session) => format!("p:{}", session.subject),
         None => "anonymous".into(),

@@ -964,16 +964,20 @@ async fn sign_out(
     response
 }
 
+/// When to ask for a session's own facts again after its table could not
+/// be read, in seconds.
+const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
+
 /// The session's own marker (batch l item 5, the added point): a value
 /// only the person signed in has in this deployment, for the desktop to
 /// tell whether whoever signs in again is the person whose windows it
 /// closed; when the session ends, idle and at the latest, and the server's
 /// clock (`now_ms`), each in milliseconds since the Unix epoch, so a reader
 /// counts down by the server's time and not its own. A live session's, same
-/// origin only
-/// -- a plugin's host is the same site, not the same origin -- and never
-/// cached, drawn or logged. Reading it is not the person's use: the
-/// session is neither touched nor ended here.
+/// origin only -- a plugin's host is the same site, not the same origin --
+/// and never cached, drawn or logged. Reading it is not the person's use:
+/// the session is neither touched nor ended here. A table that cannot be
+/// read is said as a 503, never as "not signed in".
 async fn session_marker(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let site = headers
         .get("sec-fetch-site")
@@ -986,19 +990,40 @@ async fn session_marker(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
             .into_response()
     } else {
         let now = app.clock.now_ns();
-        match cookie(&app, &headers, SESSION_COOKIE).and_then(|key| app.sessions.peek(&key, now)) {
-            Some(session) => axum::Json(serde_json::json!({
+        let peeked = match cookie(&app, &headers, SESSION_COOKIE) {
+            Some(key) => app.sessions.peek(&key, now),
+            None => Ok(None),
+        };
+        match peeked {
+            Ok(Some(session)) => axum::Json(serde_json::json!({
                 "marker": crate::session::marker(&app.deployment_id, &session.subject),
                 "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
                 "ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
                 "now_ms": now / 1_000_000,
             }))
             .into_response(),
-            None => (
+            Ok(None) => (
                 StatusCode::UNAUTHORIZED,
                 axum::Json(serde_json::json!({"error": "not signed in"})),
             )
                 .into_response(),
+            // Not "not signed in": that sends a page to sign-in and makes the
+            // desktop drop what it would reopen, for a table briefly away.
+            Err(unavailable) => {
+                tracing::warn!(%unavailable, "a session's own facts could not be read");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(
+                        axum::http::header::RETRY_AFTER,
+                        HeaderValue::from_static(UNAVAILABLE_RETRY_AFTER_S),
+                    )],
+                    axum::Json(serde_json::json!({
+                        "error": "temporarily_unavailable",
+                        "error_description": unavailable.to_string(),
+                    })),
+                )
+                    .into_response()
+            }
         }
     };
     let headers = response.headers_mut();

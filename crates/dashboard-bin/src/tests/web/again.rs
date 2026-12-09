@@ -8,6 +8,7 @@
 //! sign-in -- the address, the callback, the token's checks -- runs in
 //! process.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -213,6 +214,63 @@ impl SessionStore for Recorded {
     fn latest_use(&self) -> Result<Option<i64>, String> {
         self.inner.latest_use()
     }
+}
+
+/// Sessions kept in memory, as a table that can be away: read, it fails
+/// while `away` is set.
+#[derive(Default)]
+struct Away {
+    inner: InMemory,
+    away: AtomicBool,
+}
+
+impl Away {
+    fn answers(&self) -> Result<(), String> {
+        if self.away.load(Ordering::SeqCst) {
+            Err("the sessions' table is away".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl SessionStore for Away {
+    fn keep(&self, hash: &str, session: &Session) -> Result<(), String> {
+        self.answers()?;
+        self.inner.keep(hash, session)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<Session>, String> {
+        self.answers()?;
+        self.inner.kept(hash)
+    }
+    fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
+        self.answers()?;
+        self.inner.touch(hash, last_seen_at_ns)
+    }
+    fn end(&self, hash: &str) -> Result<(), String> {
+        self.answers()?;
+        self.inner.end(hash)
+    }
+    fn end_person(&self, subject: &str) -> Result<usize, String> {
+        self.answers()?;
+        self.inner.end_person(subject)
+    }
+    fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
+        self.answers()?;
+        self.inner.sweep(now_ns, resumed)
+    }
+    fn latest_use(&self) -> Result<Option<i64>, String> {
+        self.answers()?;
+        self.inner.latest_use()
+    }
+}
+
+/// A dashboard whose sessions are kept in `store`, its clock at `now`.
+fn keeping_in(store: &Arc<Away>, now: i64) -> Arc<App> {
+    let kept = Arc::clone(store) as Arc<dyn SessionStore>;
+    reshaped(app_with(Some(admins()), T0, now), move |sign_in| {
+        sign_in.sessions = Arc::new(Sessions::keeping(kept, T0));
+    })
 }
 
 fn reshaped(app: Arc<App>, change: impl FnOnce(&mut crate::sign_in::SignIn)) -> Arc<App> {
@@ -740,4 +798,38 @@ async fn reading_the_marker_is_not_a_use_and_says_when_the_session_ends() {
     let after = read(&app, &session).await;
     assert_eq!(after["idle_ends_at_ms"], (T0 + IDLE_NS) / 1_000_000);
     assert_eq!(after["ends_at_ms"], first["ends_at_ms"]);
+}
+
+#[tokio::test]
+async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
+    let store = Arc::new(Away::default());
+    let app = keeping_in(&store, T0);
+    // Signed in on another replica: nothing of the session is held here.
+    let key = Sessions::keeping(Arc::clone(&store) as Arc<dyn SessionStore>, T0).start(
+        ADA,
+        "Ada Park",
+        vec![],
+        T0,
+    );
+    let session = format!("__Host-{SESSION_COOKIE}={key}");
+
+    store.away.store(true, Ordering::SeqCst);
+    let answer = get_with(&app, MARKER, &session).await;
+    assert_eq!(
+        answer.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a 401 would send her to sign in, and the desktop would drop what it reopens"
+    );
+    assert!(answer.headers().contains_key("retry-after"));
+    assert_eq!(answer.headers()["cache-control"], "no-store");
+    let body: serde_json::Value = serde_json::from_str(&body_of(answer).await).unwrap();
+    assert_eq!(body["error"], "temporarily_unavailable");
+    assert!(body.get("marker").is_none());
+
+    // The table back: answered.
+    store.away.store(false, Ordering::SeqCst);
+    assert_eq!(
+        read(&app, &session).await["idle_ends_at_ms"],
+        (T0 + crate::session::IDLE_NS) / 1_000_000
+    );
 }

@@ -42,6 +42,7 @@ use axum::http::{HeaderMap, HeaderValue};
 
 use crate::clock::{HOUR_NS, MINUTE_NS};
 use crate::sign_in::SignIn;
+use crate::terminal::Unavailable;
 
 /// Decisions/015. Changing either amends that decision.
 pub const IDLE_NS: i64 = 30 * MINUTE_NS;
@@ -335,8 +336,10 @@ impl Sessions {
     /// the latest this process holds or the table keeps, counted as idle
     /// counts it (ruling 854); its form token left empty. Nothing when there
     /// is none or it has passed either bound -- left for the next touch or
-    /// sweep to remove.
-    pub fn peek(&self, key: &str, now_ns: i64) -> Option<Session> {
+    /// sweep to remove. Unavailable when the table cannot be read and this
+    /// process holds no copy: "no session" is the signal to sign in again,
+    /// and a table briefly away is no reason to (terminal's rule).
+    pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
         let hash = crate::terminal::hashed(key);
         let held = self
             .live
@@ -347,7 +350,7 @@ impl Sessions {
         let session = match (&self.store, held) {
             (None, Some((session, _))) => session,
             (Some(_), Some((session, checked))) if now_ns - checked < RECHECK_NS => session,
-            (None, None) => return None,
+            (None, None) => return Ok(None),
             (Some(store), held) => match blocking(|| store.kept(&hash)) {
                 Ok(Some(mut kept)) => {
                     kept.last_seen_at_ns = self
@@ -356,12 +359,16 @@ impl Sessions {
                         .max(held.map_or(0, |(session, _)| session.last_seen_at_ns));
                     kept
                 }
-                Ok(None) => return None,
-                // The table briefly away: what is held stands, as for a find.
-                Err(_) => held?.0,
+                Ok(None) => return Ok(None),
+                // The table briefly away: what is held stands, as for a find;
+                // with nothing held, nothing is known.
+                Err(failed) => match held {
+                    Some((session, _)) => session,
+                    None => return Err(Unavailable(failed)),
+                },
             },
         };
-        within_bounds(&session, now_ns).then_some(session)
+        Ok(within_bounds(&session, now_ns).then_some(session))
     }
 
     /// Whether a session is live, without touching it: for a sweep, which
@@ -759,12 +766,13 @@ mod tests {
         let sessions = kept_in(&store);
         let key = sessions.start("ada", "Ada", vec![], T0);
         let later = T0 + 20 * MINUTE_NS;
-        let peeked = sessions.peek(&key, later).expect("live");
+        let peeked = sessions.peek(&key, later).unwrap().expect("live");
         assert_eq!(peeked.last_seen_at_ns, T0, "its last use is not moved");
         // Read again past the recheck, from the table: still not moved.
         assert_eq!(
             sessions
                 .peek(&key, T0 + 29 * MINUTE_NS)
+                .unwrap()
                 .unwrap()
                 .last_seen_at_ns,
             T0
@@ -775,15 +783,18 @@ mod tests {
             T0
         );
         // Past the idle bound it says nothing, and leaves the row for the sweep.
-        assert!(sessions.peek(&key, T0 + IDLE_NS + 1).is_none());
+        assert!(sessions.peek(&key, T0 + IDLE_NS + 1).unwrap().is_none());
         assert_eq!(store.kept.lock().unwrap().len(), 1);
         // And a use is counted as before.
         assert!(sessions.find(&key, later).is_some());
-        assert_eq!(sessions.peek(&key, later).unwrap().last_seen_at_ns, later);
+        assert_eq!(
+            sessions.peek(&key, later).unwrap().unwrap().last_seen_at_ns,
+            later
+        );
         // A session ended on another replica is gone once the table is read.
         let other = kept_in(&store);
         other.end(&key);
-        assert!(sessions.peek(&key, later + RECHECK_NS).is_none());
+        assert!(sessions.peek(&key, later + RECHECK_NS).unwrap().is_none());
     }
 
     #[test]
