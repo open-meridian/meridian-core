@@ -88,7 +88,11 @@ fn run() -> Result<(), String> {
             })
             .map_err(|failed| format!("the lake's schema could not be applied: {failed}"))?;
             return match var("MERIDIAN_SERVING_DATABASE_URL") {
-                Some(serving) => meridian_member::grant_serving(&url, &serving),
+                Some(serving) => {
+                    meridian_member::grant_once_it_answers("the lake's database", &url, || {
+                        meridian_member::grant_serving(&url, &serving)
+                    })
+                }
                 None => Ok(()),
             };
         }

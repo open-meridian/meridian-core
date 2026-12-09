@@ -868,13 +868,20 @@ fn install_named_administrator(store: &dyn meridian_config::Store) {
 /// does nothing.
 fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
     match var("MERIDIAN_SERVING_DATABASE_URL") {
-        Some(serving) => {
-            meridian_member::grant_serving(migrating_url, &serving)?;
-            // On the database this chart brings, each component's own login
-            // made or kept by its superuser (section 10a): a deployment
-            // installed before them gains them at its next upgrade.
-            meridian_member::component_logins_on_brought(&serving)
-        }
+        // Cut off by the database restarting beside the Job, both are made
+        // again once it answers (meridian_member::grant_once_it_answers).
+        Some(serving) => meridian_member::grant_once_it_answers(
+            "the configuration store's database",
+            migrating_url,
+            || {
+                meridian_member::grant_serving(migrating_url, &serving)?;
+                // On the database this chart brings, each component's own
+                // login made or kept by its superuser (section 10a): a
+                // deployment installed before them gains them at its next
+                // upgrade.
+                meridian_member::component_logins_on_brought(&serving)
+            },
+        ),
         None => Ok(()),
     }
 }

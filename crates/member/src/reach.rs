@@ -175,8 +175,10 @@ impl Attempt {
     /// on a thread of its own ([`within`]), and one given up on runs to its
     /// own end there. Nothing that waits without a limit of its own may use
     /// this: each attempt given up on holds its thread until what it waits
-    /// on ends. Its callers make one attempt (the components' logins, the
-    /// migration's grant) or stop at a deadline (the upgrade's preflight).
+    /// on ends. Its callers stop at a deadline: the upgrade's preflight at
+    /// its own, the migration's grant and the components' logins at the
+    /// migration's (`grant_once_it_answers`), each attempt given up on there
+    /// holding its thread no longer than its own connect takes to end.
     pub fn blocking(
         &self,
         said: impl FnOnce(&postgres::Error) -> String,
@@ -264,25 +266,66 @@ pub mod fakes {
         port
     }
 
+    /// A server that answers a session's start, and ends the session at its
+    /// first message after it as Postgres ends one its administrator
+    /// terminates: FATAL 57P01, the connection closed when its client goes.
+    pub fn starts_and_ends_the_first_query() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for accepted in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut stream = accepted.unwrap();
+                    if !start(&mut stream) {
+                        return;
+                    }
+                    let mut heard = [0u8; 512];
+                    if !matches!(stream.read(&mut heard), Ok(1..)) {
+                        return;
+                    }
+                    let fields = b"SFATAL\0VFATAL\0C57P01\0\
+                        Mterminating connection due to administrator command\0\0";
+                    let mut said = vec![b'E'];
+                    said.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                    said.extend_from_slice(fields);
+                    // And ready, so a client that asked in the extended
+                    // protocol has its answer and does not wait for more.
+                    said.extend_from_slice(b"Z\0\0\0\x05I");
+                    // Heard to its end, so the close does not reset what
+                    // was just said.
+                    if stream.write_all(&said).is_ok() {
+                        while matches!(stream.read(&mut heard), Ok(1..)) {}
+                    }
+                });
+            }
+        });
+        port
+    }
+
     fn started(mut stream: TcpStream) {
+        if !start(&mut stream) {
+            return;
+        }
+        let mut heard = [0u8; 512];
+        while matches!(stream.read(&mut heard), Ok(1..)) {}
+    }
+
+    /// A session's start answered: any login let in, ready for a query.
+    fn start(stream: &mut TcpStream) -> bool {
         // The startup message: its length, itself included, then the rest.
         let mut length = [0u8; 4];
         if stream.read_exact(&mut length).is_err() {
-            return;
+            return false;
         }
         let mut rest = vec![0u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
         if stream.read_exact(&mut rest).is_err() {
-            return;
+            return false;
         }
         let mut said = Vec::new();
         said.extend_from_slice(b"R\0\0\0\x08\0\0\0\0"); // AuthenticationOk
         said.extend_from_slice(b"K\0\0\0\x0c\0\0\0\x01\0\0\0\x02"); // BackendKeyData
         said.extend_from_slice(b"Z\0\0\0\x05I"); // ReadyForQuery, idle
-        if stream.write_all(&said).is_err() {
-            return;
-        }
-        let mut heard = [0u8; 512];
-        while matches!(stream.read(&mut heard), Ok(1..)) {}
+        stream.write_all(&said).is_ok()
     }
 
     /// A port whose connection attempts are dropped: a listener that never

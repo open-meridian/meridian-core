@@ -362,6 +362,7 @@ pub fn migrate_once_it_answers<S>(
     migrate: impl FnMut(S, Duration) -> Result<(), String>,
 ) -> Result<(), String> {
     let brought = brought_database();
+    MIGRATION_BEGAN.get_or_init(std::time::Instant::now);
     migrate_once_connected(
         what,
         MIGRATION_WAITS_AT_MOST,
@@ -512,6 +513,87 @@ fn migrate_once_connected<S>(
             Err(failed) => return Err(failed),
         }
     }
+}
+
+/// When this process began its migration: a migration Job's container
+/// applies one schema and then grants, and both wait within the one
+/// [`MIGRATION_WAITS_AT_MOST`] counted from here, so the bounds nest rather
+/// than add (review c5s, L3, and the review of this step).
+static MIGRATION_BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// What a migration Job's container does once its schema is applied -- the
+/// serving role's grants, and on the conductor the components' logins on
+/// the brought database -- under the wait the migration itself has
+/// ([`migrate_once_it_answers`]): cut off by its database restarting or
+/// handing its primary on, or its own connection not made while it does,
+/// waited for and done again once it answers, within what is left of the
+/// migration's own [`MIGRATION_WAITS_AT_MOST`]: one bound for the
+/// container, never a second. Each is idempotent, a grant made again and a
+/// login kept. Anything else it fails of -- a login refused, a privilege
+/// denied -- fails at once, as before.
+///
+/// PR CI 48308985003's ha upgrade run: the second upgrade's roll stopped the
+/// database's primary as the conductor's container made the components'
+/// logins, a second after its schema was applied; that step had one attempt
+/// ("meridian_lake could not be made: connection closed"), and the Job, with
+/// no retries, failed a release whose every member then settled.
+pub fn grant_once_it_answers(
+    what: &str,
+    url: &str,
+    grant: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let brought = brought_database();
+    grant_once_connected(
+        what,
+        *MIGRATION_BEGAN.get_or_init(std::time::Instant::now),
+        MIGRATION_WAITS_AT_MOST,
+        WAIT_AGAIN_AFTER,
+        || database_as_released(url, brought.as_ref()),
+        grant,
+    )
+}
+
+fn grant_once_connected(
+    what: &str,
+    since: std::time::Instant,
+    at_most: Duration,
+    every: Duration,
+    mut answers: impl FnMut() -> Result<(), Wait>,
+    mut grant: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    loop {
+        let left = at_most.saturating_sub(since.elapsed());
+        wait_within(what, Some(left), every, &mut answers)?;
+        match grant() {
+            Ok(()) => return Ok(()),
+            Err(failed)
+                if (cut_off(&failed) || not_connected(&failed)) && since.elapsed() < at_most =>
+            {
+                tracing::warn!(
+                    %failed,
+                    "{what}: the grant was cut off by its database restarting; made again once \
+                     it answers"
+                );
+                std::thread::sleep(every);
+            }
+            Err(failed) => return Err(failed),
+        }
+    }
+}
+
+/// Whether a grant's failure is its own connection not made -- refused,
+/// given up on within its bound, or reaching a server still starting --
+/// which a database restarting beside it does between the wait's answer and
+/// the grant's connection, and between the conductor's grant and its
+/// logins. A login the server refused is its answer, a `db error`, and is
+/// not one of these.
+fn not_connected(failed: &str) -> bool {
+    const SAID: [&str; 3] = [
+        "error connecting to server",
+        "no connection within",
+        "not yet accepting connections",
+    ];
+    SAID.iter().any(|said| failed.contains(said))
 }
 
 /// Whether a migration's failure is its connection cut by its database
@@ -1538,7 +1620,15 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
         // Cast, because `current_schema()` is a `name` and this wants text.
         .query_one("select current_schema()::text", &[])
         .and_then(|row| row.try_get(0))
-        .map_err(|failed| format!("the migrating role's schema could not be read: {failed}"))?;
+        .map_err(|failed| {
+            // With its causes: the client's own word for a session its
+            // server ended is "db error", and what tells a cut-off apart is
+            // underneath it.
+            format!(
+                "the migrating role's schema could not be read: {}",
+                reach::with_causes(&failed)
+            )
+        })?;
     let schema = format!("\"{schema}\"");
 
     for statement in [
@@ -1752,9 +1842,9 @@ mod tests {
     }
 
     use std::cell::Cell;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{migrate_once_connected, Wait};
+    use super::{grant_once_connected, migrate_once_connected, Wait};
 
     const EVERY: Duration = Duration::from_millis(1);
     const AT_MOST: Duration = Duration::from_secs(5);
@@ -2061,6 +2151,157 @@ mod tests {
             "it did not say why: {said}"
         );
         assert!(migrated.get() > 1, "it gave up without trying again");
+    }
+
+    /// PR CI 48308985003, the ha upgrade's second migration: the step after
+    /// the schema, the components' logins, cut off by the roll stopping the
+    /// primary, is done again once the database answers.
+    #[test]
+    fn a_grant_cut_off_by_its_database_restarting_is_made_again_once_it_answers() {
+        let (asked, granted) = (Cell::new(0), Cell::new(0));
+        let done = grant_once_connected(
+            "the database",
+            Instant::now(),
+            AT_MOST,
+            EVERY,
+            || {
+                asked.set(asked.get() + 1);
+                Ok(())
+            },
+            || {
+                granted.set(granted.get() + 1);
+                if granted.get() == 1 {
+                    Err("meridian_lake could not be made: connection closed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(done, Ok(()), "a grant cut off failed the migration");
+        assert_eq!(
+            (asked.get(), granted.get()),
+            (2, 2),
+            "not asked again and granted again once the database answered"
+        );
+    }
+
+    /// And one that fails of anything else fails at once, as a migration
+    /// does: no grant is tried again into a database that refused it, a
+    /// privilege denied or a login's password wrong.
+    #[test]
+    fn a_grant_that_fails_once_connected_fails_at_once() {
+        for refused in [
+            "grant usage on schema \"public\" to \"serving\": permission denied",
+            "the migrating role could not connect: db error: FATAL: password authentication \
+             failed for user \"migrator\"",
+            "the brought database could not be reached as its superuser: db error: FATAL: \
+             password authentication failed for user \"postgres\"",
+        ] {
+            let granted = Cell::new(0);
+            let done = grant_once_connected(
+                "the database",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || Ok(()),
+                || {
+                    granted.set(granted.get() + 1);
+                    Err(refused.into())
+                },
+            );
+            assert_eq!(done, Err(refused.to_string()));
+            assert_eq!(granted.get(), 1, "it was tried again: {refused}");
+        }
+    }
+
+    /// The review of this step, finding 1: the grant waits within what is
+    /// left of the migration's bound, one deadline for the container, where
+    /// it had a bound of its own after the migration's and the two added.
+    #[test]
+    fn a_grant_cut_off_again_and_again_is_given_up_on_within_the_migrations_bound() {
+        let at_most = Duration::from_secs(2);
+        let since = Instant::now();
+        migrate_once_connected(
+            "the database",
+            at_most,
+            EVERY,
+            || Ok(()),
+            |(), _| {
+                std::thread::sleep(at_most - Duration::from_millis(200));
+                Ok(())
+            },
+        )
+        .expect("the migration");
+        let done = grant_once_connected(
+            "the database",
+            since,
+            at_most,
+            EVERY,
+            || Ok(()),
+            || Err("meridian_lake could not be made: connection closed".into()),
+        );
+        assert!(done.unwrap_err().contains("connection closed"));
+        assert!(
+            since.elapsed() < at_most + Duration::from_millis(500),
+            "the migration and its grant took {:?}, past the one bound of {at_most:?}",
+            since.elapsed()
+        );
+    }
+
+    /// Finding 2: the grant's own connection not made -- the primary's
+    /// Service without an endpoint, the attempt given up on, the server
+    /// still starting -- is waited through as the migration's is.
+    #[test]
+    fn a_grant_whose_own_connection_is_not_made_is_made_again_once_it_answers() {
+        for not_made in [
+            "the brought database could not be reached as its superuser: error connecting to \
+             server: Connection refused (os error 111)",
+            "the migrating role could not connect: no connection within 5s: the attempt was \
+             given up on",
+            "the migrating role could not connect: db error: FATAL: the database system is not \
+             yet accepting connections",
+        ] {
+            let granted = Cell::new(0);
+            let done = grant_once_connected(
+                "the database",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || Ok(()),
+                || {
+                    granted.set(granted.get() + 1);
+                    if granted.get() == 1 {
+                        Err(not_made.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(done, Ok(()), "{not_made}");
+            assert_eq!(granted.get(), 2, "{not_made}");
+        }
+    }
+
+    /// Finding 3: a session its server ends as the grant reads its schema
+    /// (FATAL 57P01) is said with its cause, and so read as a cut-off: the
+    /// client's own word for it is "db error".
+    #[test]
+    fn a_grant_ended_by_its_server_as_it_reads_its_schema_is_read_as_cut_off() {
+        let port = super::reach::fakes::starts_and_ends_the_first_query();
+        let said = super::grant_serving(
+            &format!("postgres://migrator@127.0.0.1:{port}/meridian?sslmode=disable"),
+            "postgres://serving@127.0.0.1/meridian",
+        )
+        .unwrap_err();
+        assert!(
+            said.starts_with("the migrating role's schema could not be read: "),
+            "{said}"
+        );
+        assert!(
+            said.contains("terminating connection due to administrator command"),
+            "its cause is not said: {said}"
+        );
+        assert!(super::cut_off(&said), "not read as a cut-off: {said}");
     }
 
     /// Review c5s L3: a migration cut off near the end of its bound, applied
