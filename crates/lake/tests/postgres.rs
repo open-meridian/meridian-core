@@ -860,6 +860,43 @@ fn the_count_of_rows_as_reported_tests_the_version_in_force_as_a_join() {
     assert_eq!(store.unconverted_counts().unwrap().get(&dataset), Some(&1));
 }
 
+/// Review finding F5 (batch n): the closed-day count tests a flagged row's
+/// version in force as the count of rows as reported does (k2 item 6), a
+/// join, never `NOT NOT EXISTS`, which the planner could not turn into one:
+/// it probed `lake_latest` once for each flagged version kept.
+#[test]
+fn the_closed_day_count_tests_the_version_in_force_as_a_join() {
+    use meridian_domain::v1::{DateCheck, DateCheckReason};
+    let (_url, store) = isolated("closed_day_as_join");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    let mut sat = close(&dataset, "sat", &subject, "2026-10-10", 11);
+    sat.meta_mut().closed_day = Some(DateCheck {
+        date: "2026-10-10".into(),
+        reason: DateCheckReason::Weekend as i32,
+        ..Default::default()
+    });
+    store.record(&dataset, vec![sat], 1_000).unwrap();
+
+    let (statement, plan) = store.closed_day_counts_planned().unwrap();
+    assert!(
+        statement.contains("lake_latest"),
+        "a new lake's latest holds every key, so the count tests by it: {statement}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("SubPlan")),
+        "the count tests each row by a subquery of its own: {plan:#?}"
+    );
+    assert!(
+        !statement.contains("NOT NOT"),
+        "the version in force tested as a double negation: {statement}"
+    );
+    assert_eq!(
+        store.closed_day_counts().unwrap().get(&dataset),
+        Some(&(1, 0))
+    );
+}
+
 /// Ruling 1006 (c): the rows carrying a value as reported and those flagged
 /// on a closed day are counted in force -- a row key once, at the version a
 /// default read serves -- as the quality counts are; a re-check of a
