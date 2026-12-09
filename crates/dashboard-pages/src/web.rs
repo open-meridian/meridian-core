@@ -967,8 +967,10 @@ async fn sign_out(
 /// The session's own marker (batch l item 5, the added point): a value
 /// only the person signed in has in this deployment, for the desktop to
 /// tell whether whoever signs in again is the person whose windows it
-/// closed; and when the session ends, idle and at the latest, in
-/// milliseconds since the Unix epoch. A live session's, same origin only
+/// closed; when the session ends, idle and at the latest, and the server's
+/// clock (`now_ms`), each in milliseconds since the Unix epoch, so a reader
+/// counts down by the server's time and not its own. A live session's, same
+/// origin only
 /// -- a plugin's host is the same site, not the same origin -- and never
 /// cached, drawn or logged. Reading it is not the person's use: the
 /// session is neither touched nor ended here.
@@ -989,6 +991,7 @@ async fn session_marker(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
                 "marker": crate::session::marker(&app.deployment_id, &session.subject),
                 "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
                 "ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
+                "now_ms": now / 1_000_000,
             }))
             .into_response(),
             None => (

@@ -728,6 +728,9 @@ async fn reading_the_marker_is_not_a_use_and_says_when_the_session_ends() {
     let first = read(&app, &session).await;
     assert_eq!(first["idle_ends_at_ms"], (began + IDLE_NS) / 1_000_000);
     assert_eq!(first["ends_at_ms"], (began + ABSOLUTE_NS) / 1_000_000);
+    // The server's clock beside them, so a reader counts down by it and not
+    // by its own (F1).
+    assert_eq!(first["now_ms"], T0 / 1_000_000);
     // Read again: the idle end has not moved, as a page's use would move it.
     assert_eq!(
         read(&app, &session).await["idle_ends_at_ms"],
