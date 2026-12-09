@@ -463,9 +463,14 @@ fn askers_waiting_for_a_count_whose_read_fails_are_told_to_ask_again() {
         assert!(refused.contains("the count was not read"), "{refused}");
     }
 
-    // The next to ask reads it, once.
-    hot.quality_counts().expect_err("it fails still");
-    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The next to ask, within the pause after the failure, is refused
+    // saying why, and reads nothing (review finding F10).
+    let refused = hot
+        .quality_counts()
+        .expect_err("it fails still")
+        .on_the_bus();
+    assert!(refused.contains("the count was not read"), "{refused}");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// A batch committed leaves the counts held, behind: while one read brings
@@ -599,6 +604,60 @@ fn a_count_held_and_behind_within_its_bound_is_answered_from_memory_with_no_read
     assert_eq!(in_force(&landed), 2);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     asker.join().unwrap();
+}
+
+/// Review finding F10 (batch n): a count whose read failed is not read
+/// again at every ask: each asker within a pause after the failure is
+/// refused at once for load, saying why it failed, and reads nothing. A
+/// count that could not be read within the serving session's bound was
+/// read again by each ask, back to back, at the record.
+#[test]
+fn a_count_whose_read_failed_is_read_again_only_after_a_pause() {
+    use std::sync::atomic::Ordering;
+    let record = Arc::new(MemoryStore::new());
+    let reads = counted_reads(&record, std::time::Duration::ZERO, true);
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let pause = std::time::Duration::from_millis(300);
+    hot.pausing_counts_first(pause);
+    for _ in 0..20 {
+        let refused = hot
+            .quality_counts()
+            .expect_err("it cannot be read")
+            .on_the_bus();
+        assert!(refused.contains("the count was not read"), "{refused}");
+        assert!(
+            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "read once, and not again within its pause"
+    );
+
+    // Past its pause, the next to ask begins one more read; failed again,
+    // the pause after it is twice as long.
+    std::thread::sleep(pause + std::time::Duration::from_millis(50));
+    hot.quality_counts().expect_err("it cannot be read");
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "read again past its pause");
+    std::thread::sleep(pause + std::time::Duration::from_millis(50));
+    hot.quality_counts().expect_err("it cannot be read");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "the second pause is longer"
+    );
+}
+
+/// The pause after a count's failed reads in a row: the scrub's back-off's
+/// shape, at a count's scale -- ten seconds, doubled each time, at most
+/// [`crate::hot::COUNTS_BEHIND_AT_MOST`].
+#[test]
+fn a_counts_pause_after_failed_reads_doubles_to_its_bound() {
+    use crate::hot::{pause_after, COUNT_PAUSE_FIRST};
+    let seconds = |failed| pause_after(COUNT_PAUSE_FIRST, failed).as_secs();
+    assert_eq!([1, 2, 3, 4, 5, 40].map(seconds), [10, 20, 40, 60, 60, 60]);
 }
 
 /// Review finding F6 (batch n): where no thread can be made for a count's

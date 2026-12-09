@@ -267,6 +267,23 @@ struct Loading {
 /// around, not waited for.
 pub const COUNTS_BEHIND_AT_MOST: Duration = Duration::from_secs(60);
 
+/// The first pause after a count's read failed before another is begun:
+/// what [`pause_after`] doubles.
+pub const COUNT_PAUSE_FIRST: Duration = Duration::from_secs(10);
+
+/// After a count's `failed`th failed read in a row, how long before the
+/// next ask begins another: `first` doubled each time, at most
+/// [`COUNTS_BEHIND_AT_MOST`] -- the shape of the scrub's back-off
+/// (`meridian_member::scrub::next_run_after`), at a count's scale. Without
+/// it a count that could not be read within the serving session's bound was
+/// read again by every ask, back to back, at the record (review finding
+/// F10).
+pub(crate) fn pause_after(first: Duration, failed: u32) -> Duration {
+    first
+        .saturating_mul(1u32 << failed.saturating_sub(1).min(16))
+        .min(COUNTS_BEHIND_AT_MOST)
+}
+
 /// The one read there is at a time of any of the listing's counts: each
 /// count's one read ([`Count`]) waits its turn here, so a lake process has
 /// at most one counting statement at the record at any time (dev,
@@ -345,6 +362,31 @@ struct Counted<T> {
     /// The reads ended, and why the last failed, where it did.
     ended: u64,
     failed: Option<String>,
+    /// The reads failed in a row, and until when none is begun again after
+    /// the last of them ([`pause_after`]).
+    failed_in_a_row: u32,
+    paused_until: Option<Instant>,
+    /// The first pause: [`COUNT_PAUSE_FIRST`], shorter for a test.
+    first_pause: Duration,
+}
+
+impl<T> Counted<T> {
+    /// A read ended without an answer: why, and the pause before the next.
+    fn failed(&mut self, why: String) {
+        self.failed = Some(why);
+        self.failed_in_a_row = self.failed_in_a_row.saturating_add(1);
+        self.paused_until =
+            Some(Instant::now() + pause_after(self.first_pause, self.failed_in_a_row));
+    }
+
+    /// Whether a read of it may be begun now: none under way, and no pause
+    /// after a failed one.
+    fn may_begin(&self) -> bool {
+        !self.reading
+            && self
+                .paused_until
+                .is_none_or(|until| Instant::now() >= until)
+    }
 }
 
 /// The one read of a count under way: ended as failed where it is dropped
@@ -362,11 +404,16 @@ impl<T> Reading<T> {
         let mut now = self.of.now.lock().expect("a count is poisoned");
         now.reading = false;
         now.ended += 1;
-        now.failed = read.as_ref().err().cloned();
-        if let Ok(read) = read {
-            // Behind already where a batch committed while it was read.
-            now.behind_since = (now.changes != self.changes).then_some(self.began);
-            now.held = Some(read);
+        match read {
+            Ok(read) => {
+                now.failed = None;
+                now.failed_in_a_row = 0;
+                now.paused_until = None;
+                // Behind already where a batch committed while it was read.
+                now.behind_since = (now.changes != self.changes).then_some(self.began);
+                now.held = Some(read);
+            }
+            Err(why) => now.failed(why),
         }
         self.of.landed.notify_all();
     }
@@ -391,6 +438,9 @@ impl<T: Clone> Count<T> {
                 reading: false,
                 ended: 0,
                 failed: None,
+                failed_in_a_row: 0,
+                paused_until: None,
+                first_pause: COUNT_PAUSE_FIRST,
             }),
             landed: Condvar::new(),
         }
@@ -434,7 +484,7 @@ impl<T: Clone> Count<T> {
             let behind = now.behind_since;
             if behind.is_none_or(|since| since.elapsed() <= behind_at_most) {
                 let held = held.clone();
-                if behind.is_some() && !now.reading {
+                if behind.is_some() && now.may_begin() {
                     self.read_off_the_askers_path(&mut now, turn, read);
                 }
                 noted::memory("catalogue");
@@ -447,6 +497,14 @@ impl<T: Clone> Count<T> {
         // already, and it is refused at once, saying why.
         let ended = now.ended;
         if !now.reading {
+            if !now.may_begin() {
+                // Its last read failed a moment ago: none is begun again
+                // until its pause is over (review finding F10).
+                return Err(self.again(&format!(
+                    "could not be read, and are read again after a pause: {}",
+                    now.failed.as_deref().unwrap_or("its last read failed")
+                )));
+            }
             self.read_off_the_askers_path(&mut now, turn, read);
         }
         while now.ended == ended {
@@ -512,7 +570,7 @@ impl<T: Clone> Count<T> {
         if let Err(failed) = begun {
             now.reading = false;
             now.ended += 1;
-            now.failed = Some(format!("no thread to read it on: {failed}"));
+            now.failed(format!("no thread to read it on: {failed}"));
             self.landed.notify_all();
         }
     }
@@ -816,6 +874,14 @@ impl HotStore {
             .asked(&self.counts_turn, until, behind_at_most, move || {
                 inner.quality_counts()
             })
+    }
+
+    /// The first pause after a count's failed read, for a test of it.
+    #[cfg(test)]
+    pub(crate) fn pausing_counts_first(&self, first: Duration) {
+        self.unconverted.now.lock().unwrap().first_pause = first;
+        self.closed_day.now.lock().unwrap().first_pause = first;
+        self.quality.now.lock().unwrap().first_pause = first;
     }
 
     /// What each layer holds: keys and bytes, for the bench and the tests.
