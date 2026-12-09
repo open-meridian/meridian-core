@@ -114,6 +114,29 @@ pub fn scrub_every() -> Option<Duration> {
     (days > 0.0).then(|| Duration::from_secs_f64(days * 86_400.0))
 }
 
+/// When a store's scrub is said not complete: its last completed run older
+/// than its interval and a margin -- the interval again, at most a day --
+/// so a run that takes hours, or a failed run made again on its back-off
+/// (`meridian_member::scrub`), is not said late (batch k2, item 10; rule
+/// 1051: a scrub that never completes is detected and explained).
+pub fn scrub_late_after(every: Duration) -> Duration {
+    every + every.min(Duration::from_secs(86_400))
+}
+
+/// Since when a store's scrub has not completed, where it is late: the
+/// last completed run's end, when that is more than [`scrub_late_after`]
+/// before `now_ns`; None where the scrub is off, on time, or has not
+/// completed once (`not scrubbed yet`).
+pub fn not_complete_since(
+    last_scrub_at_ns: Option<i64>,
+    now_ns: i64,
+    every: Option<Duration>,
+) -> Option<i64> {
+    let (last, every) = (last_scrub_at_ns?, every?);
+    let late = i64::try_from(scrub_late_after(every).as_nanos()).unwrap_or(i64::MAX);
+    (now_ns.saturating_sub(last) > late).then_some(last)
+}
+
 /// What a scrub found wrong with one row: an `IntegrityFinding`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -287,11 +310,13 @@ pub fn logged_bytes(
 }
 
 /// The last scrub, as `status` and the probe read it: when it finished,
-/// what it checked, and every finding not yet answered, newest first (at
-/// most ten).
+/// what it checked, every finding not yet answered, newest first (at most
+/// ten), and, where it is late as of `now_ns`, since when it has not
+/// completed ([`not_complete_since`]).
 pub fn last(
     client: &mut impl GenericClient,
     prefix: &str,
+    now_ns: i64,
 ) -> Result<serde_json::Value, postgres::Error> {
     let scrub = client.query_opt(
         &format!(
@@ -307,8 +332,10 @@ pub fn last(
         ),
         &[],
     )?;
+    let last_scrub_at_ns = scrub.as_ref().map(|row| row.get::<_, i64>(0));
     Ok(serde_json::json!({
-        "last_scrub_at_ns": scrub.as_ref().map(|row| row.get::<_, i64>(0)),
+        "last_scrub_at_ns": last_scrub_at_ns,
+        "not_complete_since_ns": not_complete_since(last_scrub_at_ns, now_ns, scrub_every()),
         "checked": scrub.as_ref().map(|row| row.get::<_, i64>(1)),
         "filled": scrub.as_ref().map(|row| row.get::<_, i64>(2)),
         "findings": findings.iter().map(|row| serde_json::json!({
@@ -323,6 +350,38 @@ pub fn last(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Batch k2, item 10: a scrub whose last completed run is older than
+    /// its interval and a margin is said not complete since that run.
+    #[test]
+    fn a_scrub_late_past_its_interval_and_a_margin_is_said_not_complete_since_its_last_run() {
+        let day = 86_400_000_000_000i64;
+        let week = Some(Duration::from_secs(7 * 86_400));
+        let last = Some(1_000 * day);
+        assert_eq!(not_complete_since(last, 1_000 * day + 7 * day, week), None);
+        assert_eq!(not_complete_since(last, 1_000 * day + 8 * day, week), None);
+        assert_eq!(
+            not_complete_since(last, 1_000 * day + 8 * day + 1, week),
+            last
+        );
+        assert_eq!(
+            not_complete_since(last, 1_010 * day, None),
+            None,
+            "the scrub is off"
+        );
+        assert_eq!(
+            not_complete_since(None, 1_010 * day, week),
+            None,
+            "not scrubbed yet"
+        );
+        // A short interval's margin is the interval.
+        let hour = Duration::from_secs(3600);
+        let at = 1_000 * day;
+        assert_eq!(
+            not_complete_since(Some(at), at + 7_200_000_000_001, Some(hour)),
+            Some(at)
+        );
+    }
 
     fn change(sequence: u64, body: &[u8], digest: Vec<u8>) -> Change {
         Change {

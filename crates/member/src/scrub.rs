@@ -57,9 +57,27 @@ where
     Ok(report(component, &scrubbed, finished_at_ns))
 }
 
+/// How long after a run the next one starts: the interval after one that
+/// completed; after the `failed`th failed run in a row, ten minutes doubled
+/// each time, at most six hours and never past the interval. A failed run
+/// waited the whole interval before (seven days by default), so a scrub
+/// that could not finish was not run again for a week (batch k2, item 10).
+pub fn next_run_after(every: Duration, failed: u32) -> Duration {
+    const FIRST: Duration = Duration::from_secs(600);
+    const AT_MOST: Duration = Duration::from_secs(6 * 3600);
+    match failed {
+        0 => every,
+        failed => FIRST
+            .saturating_mul(1u32 << (failed - 1).min(16))
+            .min(AT_MOST)
+            .min(every),
+    }
+}
+
 /// Scrub every interval while this process writes: the first within ten
-/// minutes of taking the lease, then every `scrub_every()`; none where it
-/// is 0. Off the runtime's workers: it reads the whole record.
+/// minutes of taking the lease, then every `scrub_every()`, a failed run
+/// made again on its back-off ([`next_run_after`]); none where it is 0. Off
+/// the runtime's workers: it reads the whole record.
 pub fn forever<F>(component: &'static str, once: F)
 where
     F: Fn() -> Result<Value, String> + Send + Sync + 'static,
@@ -71,15 +89,59 @@ where
     let once = Arc::new(once);
     tokio::spawn(async move {
         let mut wait = every.min(Duration::from_secs(600));
+        let mut failed_in_a_row = 0u32;
         loop {
             tokio::time::sleep(wait).await;
-            wait = every;
             let run = Arc::clone(&once);
-            match tokio::task::spawn_blocking(move || run()).await {
-                Ok(Ok(said)) => tracing::info!(component, %said, "scrubbed the record"),
-                Ok(Err(failed)) => tracing::warn!(component, %failed, "the scrub did not finish"),
-                Err(failed) => tracing::warn!(component, %failed, "the scrub stopped"),
+            let failed = match tokio::task::spawn_blocking(move || run()).await {
+                Ok(Ok(said)) => {
+                    tracing::info!(component, %said, "scrubbed the record");
+                    None
+                }
+                Ok(Err(failed)) => Some(failed),
+                Err(failed) => Some(failed.to_string()),
+            };
+            failed_in_a_row = match failed {
+                None => 0,
+                Some(_) => failed_in_a_row.saturating_add(1),
+            };
+            wait = next_run_after(every, failed_in_a_row);
+            if let Some(failed) = failed {
+                tracing::warn!(
+                    component,
+                    %failed,
+                    failed_in_a_row,
+                    again_in_s = wait.as_secs(),
+                    "the scrub did not finish; it runs again on its back-off, and status says \
+                     since when it has not completed"
+                );
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_run_after;
+    use std::time::Duration;
+
+    /// Batch k2, item 10: a failed run is made again on a short back-off,
+    /// not after the whole interval.
+    #[test]
+    fn a_failed_scrub_runs_again_on_a_short_back_off_not_after_its_interval() {
+        let week = Duration::from_secs(7 * 86_400);
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(
+            next_run_after(week, 0),
+            week,
+            "a completed run waits its interval"
+        );
+        assert_eq!(next_run_after(week, 1), minutes(10));
+        assert_eq!(next_run_after(week, 2), minutes(20));
+        assert_eq!(next_run_after(week, 3), minutes(40));
+        assert_eq!(next_run_after(week, 7), minutes(360), "at most six hours");
+        assert_eq!(next_run_after(week, u32::MAX), minutes(360));
+        let hour = Duration::from_secs(3600);
+        assert_eq!(next_run_after(hour, 4), hour, "never past the interval");
+    }
 }

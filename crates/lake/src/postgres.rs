@@ -6099,6 +6099,9 @@ pub const LOG_HEAD: &str = "lake_change_head";
 
 /// [`PostgresStore::scrub`]'s reading, its errors Postgres's own so a page
 /// failing its checksum is told apart.
+///
+/// INTERIM(v32): the lake's scrub reads lake_row whole and does not complete past a size; status
+/// says since when (batch k2, item 10) until M4 section 5.7 row 23 walks it leaf by leaf.
 fn scrub_rows(
     conn: &mut impl postgres::GenericClient,
 ) -> std::result::Result<meridian_changes::integrity::Scrubbed, postgres::Error> {

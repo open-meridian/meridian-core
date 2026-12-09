@@ -211,7 +211,8 @@ fn session(
     }
     // Its record's last scrub and findings, where it keeps them.
     if let Some(prefix) = record {
-        if let Ok(found) = meridian_changes::integrity::last(&mut client, prefix) {
+        let now_ns = meridian_clock::Clock::now_ns(&*crate::clock());
+        if let Ok(found) = meridian_changes::integrity::last(&mut client, prefix, now_ns) {
             said.push(("integrity", found));
         }
     }

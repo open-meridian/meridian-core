@@ -4167,6 +4167,89 @@ fn the_control_partition_logs_what_is_not_a_row_and_is_fenced() {
 
 // ── Integrity at rest (step 3b) ─────────────────────────────────────────────
 
+/// Rule 1051, batch k2 item 10: a scrub whose statement runs past its
+/// session's bound does not complete -- here a row it must give a digest
+/// is held by another session past the bound, as a lake past a size holds
+/// it with its rows -- and `status` says since when it has not completed:
+/// the end of the last run that did, once that is older than the interval
+/// and a margin.
+#[test]
+fn a_scrub_that_cannot_finish_within_its_bound_is_said_not_complete_since_its_last_run() {
+    const DAY: i64 = 86_400_000_000_000;
+    let store = store();
+    let dataset = unique("integrity-late:daily");
+    let subject = unique("LCL-ETH");
+    store
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &subject, "2026-10-07", 10)],
+            1_000,
+        )
+        .unwrap();
+    let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // The last run that completed, nine days ago (the interval is seven).
+    let now_ns = SystemClock.now_ns();
+    store
+        .record_scrub(
+            &Default::default(),
+            "test",
+            now_ns - 9 * DAY - 1,
+            now_ns - 9 * DAY,
+        )
+        .expect("kept");
+    // A row with no digest, held by another session: made again where a
+    // scrub running beside this test gave it one before it was held.
+    let mut holder = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut tries = 0;
+    let held = loop {
+        client
+            .execute(
+                "UPDATE lake_row SET digest = NULL WHERE dataset = $1",
+                &[&dataset],
+            )
+            .unwrap();
+        let mut held = holder.transaction().unwrap();
+        let unfilled: bool = held
+            .query_one(
+                "SELECT digest IS NULL FROM lake_row WHERE dataset = $1 FOR UPDATE",
+                &[&dataset],
+            )
+            .unwrap()
+            .get(0);
+        if unfilled {
+            break held;
+        }
+        held.rollback().unwrap();
+        tries += 1;
+        assert!(
+            tries < 20,
+            "a scrub beside this test fills the row each time"
+        );
+    };
+    let joined = if url.contains('?') { '&' } else { '?' };
+    let bounded = PostgresStore::connect(
+        &format!("{url}{joined}options=-c%20statement_timeout%3D300"),
+        1,
+    )
+    .unwrap();
+    let failed = bounded.scrub();
+    held.rollback().unwrap();
+    let failed = failed
+        .expect_err("the scrub completed past its bound")
+        .to_string();
+    assert!(failed.contains("statement timeout"), "{failed}");
+
+    let said = meridian_changes::integrity::last(&mut client, "lake", now_ns).unwrap();
+    assert_eq!(
+        said["not_complete_since_ns"].as_i64(),
+        Some(now_ns - 9 * DAY),
+        "status does not say the scrub has not completed: {said}"
+    );
+    let on_time = meridian_changes::integrity::last(&mut client, "lake", now_ns - 2 * DAY).unwrap();
+    assert!(on_time["not_complete_since_ns"].is_null(), "{on_time}");
+}
+
 #[test]
 fn each_row_keeps_its_digest_and_the_scrub_names_one_changed_beneath_the_lake() {
     let store = store();
