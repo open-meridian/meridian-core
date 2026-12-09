@@ -86,7 +86,7 @@ spec:
             - name: MERIDIAN_DASHBOARD_LISTEN
               value: "0.0.0.0:8080"
             # This deployment's ID: what keeps a session's own marker
-            # (/session/marker) from matching another deployment's.
+            # (/session) from matching another deployment's.
             - name: MERIDIAN_DEPLOYMENT_ID
               value: {{ .Values.deployment.id | quote }}
             # The chart's values as the release states them, as the

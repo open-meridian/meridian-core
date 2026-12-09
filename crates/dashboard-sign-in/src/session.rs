@@ -640,9 +640,10 @@ impl SessionStore for InPostgres {
     }
 }
 
-/// Where a live session reads its own marker and when it ends: a read
-/// that is not the person's use, so nothing on its way touches the session.
-pub const MARKER_PATH: &str = "/session/marker";
+/// Where a live session reads its own facts -- the person's marker, when
+/// the session ends, the server's clock: a read that is not the person's
+/// use, so nothing on its way touches the session.
+pub const SESSION_PATH: &str = "/session";
 
 /// How long a session's own marker is: 22 base64url characters, 132 bits
 /// of SHA-256.

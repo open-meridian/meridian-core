@@ -47,8 +47,8 @@ pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
 /// session it carries.
 pub const SOMEONE_ELSE_PATH: &str = "/sign-in/someone-else";
 
-/// Where a live session reads its own marker ([`session_marker`]).
-pub use crate::session::MARKER_PATH;
+/// Where a live session reads its own facts ([`session_facts`]).
+pub use crate::session::SESSION_PATH;
 
 /// The pages' routes, for the router to compose with the MCP surface's.
 pub fn routes(app: &App) -> Router<Arc<App>> {
@@ -59,7 +59,7 @@ pub fn routes(app: &App) -> Router<Arc<App>> {
         .route("/callback", get(callback))
         .route(SOMEONE_ELSE_PATH, post(someone_else))
         .route("/sign-out", post(sign_out))
-        .route(MARKER_PATH, get(session_marker))
+        .route(SESSION_PATH, get(session_facts))
         .route("/mode", get(mode))
         .route("/.meridian/ui/{*file}", get(kit))
         .route(crate::html::ACTS_PATH, get(acts))
@@ -1044,18 +1044,19 @@ async fn sign_out(
 /// be read, in seconds.
 const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
 
-/// The session's own marker (batch l item 5, the added point): a value
-/// only the person signed in has in this deployment, for the desktop to
-/// tell whether whoever signs in again is the person whose windows it
-/// closed; when the session ends, idle and at the latest, and the server's
-/// clock (`now_ms`), each in milliseconds since the Unix epoch, so a reader
-/// counts down by the server's time and not its own. A live session's, same
+/// The session's own facts (batch l item 5, the added point):
+/// `person_marker`, a value only the person signed in has in this
+/// deployment, for the desktop to tell whether whoever signs in again is the
+/// person whose windows it closed; `idle_ends_at_ms` and
+/// `absolute_ends_at_ms`, when the session ends; and `now_ms`, the server's
+/// clock, each in milliseconds since the Unix epoch, so a reader counts down
+/// by the server's time and not its own. A live session's, same
 /// origin only -- a plugin's host is the same site, not the same origin --
 /// and never cached, drawn or logged. Reading it is not the person's use:
 /// the session is neither touched nor ended here. A table that cannot be
 /// read is said as a 503, never as "not signed in". A navigation to it is
 /// refused, so its answer is never drawn.
-async fn session_marker(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let site = fetch("sec-fetch-site");
     // A typed or bookmarked address is a navigation, and its answer would be
@@ -1078,9 +1079,9 @@ async fn session_marker(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
         };
         match peeked {
             Ok(Some(session)) => axum::Json(serde_json::json!({
-                "marker": crate::session::marker(&app.deployment_id, &session.subject),
+                "person_marker": crate::session::marker(&app.deployment_id, &session.subject),
                 "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
-                "ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
+                "absolute_ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
                 "now_ms": now / 1_000_000,
             }))
             .into_response(),

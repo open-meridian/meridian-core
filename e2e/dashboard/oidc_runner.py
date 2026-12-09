@@ -151,8 +151,8 @@ def through(browser, provider, path):
 
 
 def marker(browser):
-    answer = browser.get(dash("/session/marker"))
-    return json.loads(answer.body).get("marker") if answer.status == 200 else None
+    answer = browser.get(dash("/session"))
+    return json.loads(answer.body).get("person_marker") if answer.status == 200 else None
 
 
 def asked(location, name):

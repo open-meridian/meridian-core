@@ -31,7 +31,7 @@ use crate::session::{InMemory, Resumed, Session, SessionStore, Sessions};
 use crate::web::{PERSON_SIGNED_IN, SESSION_COOKIE, SIGN_IN_COOKIE};
 
 const HINT: &str = "__Host-meridian_signin_hint";
-const MARKER: &str = "/session/marker";
+const SESSION: &str = "/session";
 const SECRET: &str = "stand-in-secret-for-tests";
 
 fn hint_for(name: &str) -> String {
@@ -350,10 +350,13 @@ fn session_cookie(response: &Response) -> String {
 }
 
 async fn marker_of(app: &Arc<App>, session: &str) -> String {
-    let answer = get_with(app, MARKER, session).await;
+    let answer = get_with(app, SESSION, session).await;
     assert_eq!(answer.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_str(&body_of(answer).await).expect("JSON");
-    body["marker"].as_str().expect("a marker").to_string()
+    body["person_marker"]
+        .as_str()
+        .expect("a marker")
+        .to_string()
 }
 
 /// Every event and span field this thread logs while it is held.
@@ -747,11 +750,11 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
     let key = app.sessions.start(ADA, "Ada Park", vec![], T0);
     let session = format!("__Host-{SESSION_COOKIE}={key}");
 
-    let refused = get_with(&app, MARKER, "").await;
+    let refused = get_with(&app, SESSION, "").await;
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(refused.headers()["cache-control"], "no-store");
 
-    let answered = get_with(&app, MARKER, &session).await;
+    let answered = get_with(&app, SESSION, &session).await;
     assert_eq!(answered.status(), StatusCode::OK);
     assert_eq!(answered.headers()["cache-control"], "no-store");
     assert_eq!(
@@ -763,7 +766,7 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
         .get("access-control-allow-origin")
         .is_none());
     let body: serde_json::Value = serde_json::from_str(&body_of(answered).await).unwrap();
-    let marker = body["marker"].as_str().expect("a marker");
+    let marker = body["person_marker"].as_str().expect("a marker");
     assert_eq!(marker.len(), 22, "128 bits and a little more, base64url");
     assert!(!marker.contains(ADA) && !marker.contains("8812"));
 
@@ -772,7 +775,7 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
     for site in ["same-site", "cross-site"] {
         let answer = send(
             &app,
-            Request::get(MARKER)
+            Request::get(SESSION)
                 .header(COOKIE, &session)
                 .header("sec-fetch-site", site)
                 .header("origin", "https://alpaca.plugins.example.org")
@@ -788,7 +791,7 @@ async fn the_marker_needs_a_session_and_is_kept_from_other_origins_and_caches() 
     }
     let own = send(
         &app,
-        Request::get(MARKER)
+        Request::get(SESSION)
             .header(COOKIE, &session)
             .header("sec-fetch-site", "same-origin")
             .body(Body::empty())
@@ -847,7 +850,7 @@ async fn the_marker_is_in_no_page_log_line_or_store_row() {
 }
 
 async fn read(app: &Arc<App>, session: &str) -> serde_json::Value {
-    let answer = get_with(app, MARKER, session).await;
+    let answer = get_with(app, SESSION, session).await;
     assert_eq!(answer.status(), StatusCode::OK);
     serde_json::from_str(&body_of(answer).await).unwrap()
 }
@@ -861,7 +864,10 @@ async fn reading_the_marker_is_not_a_use_and_says_when_the_session_ends() {
     let session = format!("__Host-{SESSION_COOKIE}={key}");
     let first = read(&app, &session).await;
     assert_eq!(first["idle_ends_at_ms"], (began + IDLE_NS) / 1_000_000);
-    assert_eq!(first["ends_at_ms"], (began + ABSOLUTE_NS) / 1_000_000);
+    assert_eq!(
+        first["absolute_ends_at_ms"],
+        (began + ABSOLUTE_NS) / 1_000_000
+    );
     // The server's clock beside them, so a reader counts down by it and not
     // by its own (F1).
     assert_eq!(first["now_ms"], T0 / 1_000_000);
@@ -873,7 +879,7 @@ async fn reading_the_marker_is_not_a_use_and_says_when_the_session_ends() {
     get_with(&app, "/", &session).await;
     let after = read(&app, &session).await;
     assert_eq!(after["idle_ends_at_ms"], (T0 + IDLE_NS) / 1_000_000);
-    assert_eq!(after["ends_at_ms"], first["ends_at_ms"]);
+    assert_eq!(after["absolute_ends_at_ms"], first["absolute_ends_at_ms"]);
 }
 
 #[tokio::test]
@@ -890,7 +896,7 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
     let session = format!("__Host-{SESSION_COOKIE}={key}");
 
     store.away.store(true, Ordering::SeqCst);
-    let answer = get_with(&app, MARKER, &session).await;
+    let answer = get_with(&app, SESSION, &session).await;
     assert_eq!(
         answer.status(),
         StatusCode::SERVICE_UNAVAILABLE,
@@ -900,7 +906,7 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
     assert_eq!(answer.headers()["cache-control"], "no-store");
     let body: serde_json::Value = serde_json::from_str(&body_of(answer).await).unwrap();
     assert_eq!(body["error"], "temporarily_unavailable");
-    assert!(body.get("marker").is_none());
+    assert!(body.get("person_marker").is_none());
 
     // The table back: answered.
     store.away.store(false, Ordering::SeqCst);
@@ -936,7 +942,7 @@ async fn another_replicas_use_is_read_before_a_held_copy_is_answered() {
     let late = T0 + 60 * SECOND + IDLE_NS + 10 * SECOND;
     let b_late = reshaped(b, |sign_in| sign_in.clock = Arc::new(super::At(late)));
     store.away.store(true, Ordering::SeqCst);
-    let answer = get_with(&b_late, MARKER, &session).await;
+    let answer = get_with(&b_late, SESSION, &session).await;
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
     // The table back: A's use keeps it live.
     store.away.store(false, Ordering::SeqCst);
@@ -952,7 +958,7 @@ async fn the_marker_is_never_answered_to_a_navigation() {
     let key = app.sessions.start(ADA, "Ada Park", vec![], T0);
     let session = format!("__Host-{SESSION_COOKIE}={key}");
     let with = |headers: &[(&'static str, &'static str)]| {
-        let mut request = Request::get(MARKER).header(COOKIE, &session);
+        let mut request = Request::get(SESSION).header(COOKIE, &session);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -972,7 +978,7 @@ async fn the_marker_is_never_answered_to_a_navigation() {
     .await;
     assert_eq!(typed.status(), StatusCode::FORBIDDEN);
     let body = body_of(typed).await;
-    assert!(!body.contains("marker\""), "{body}");
+    assert!(!body.contains("person_marker"), "{body}");
     let followed = send(
         &app,
         with(&[
