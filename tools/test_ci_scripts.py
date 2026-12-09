@@ -40,6 +40,13 @@ of `make e2e-harness-check`.
 - tools/release-candidate.sh withdraw: the list tagged again from the same
   images with no proof and read back; none to withdraw passes; a proof
   still there after the tries fails, naming the tree.
+- publish.yaml's "Promote the tested images" step, run as publish runs it,
+  and tools/release-candidate.sh promote: both candidates of a tree are
+  read before a tag moves, and promoted by the digests read, only where
+  they say one version; a pair read while a run of ci was tagging them
+  again, one repository after the other, is read again, a bounded number
+  of tries (publish run 48302014575: the runtime's said 0.1.856 and the
+  analytics' 0.1.858, found after both `latest` tags had moved).
 """
 
 import hashlib
@@ -846,6 +853,112 @@ esac
         open(self.tagged, "w").close()
         done, calls = self.run_it()
         self.assertEqual((done.returncode, len(calls)), (0, 1), done.stderr)
+
+
+class CandidatePromote(unittest.TestCase):
+    """publish.yaml's "Promote the tested images" step, its own lines run
+    as publish runs them, with docker and sleep stood in for. The registry
+    holds two candidates of tree t1 in each repository: the one run 856
+    tagged and the one run 858 tagged over it. Which one a repository's
+    tested-t1 names is the scenario's; a sleep is time passing, after which
+    the run that was tagging has finished."""
+
+    RUNTIME = "ghcr.io/o/meridian-runtime"
+    ANALYTICS = "ghcr.io/o/meridian-analytics"
+    COMMIT = "abc1234"
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="cofr-promote-")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        self.calls = os.path.join(self.root, "calls")
+        self.later = os.path.join(self.root, "later")
+        self.output = os.path.join(self.root, "output")
+        self.addCleanup(shutil.rmtree, self.root)
+        with open(os.path.join(TOOLS, "..", ".github", "workflows", "publish.yaml")) as f:
+            workflow = f.read()
+        step = re.search(r"^      - name: Promote the tested images\n(?:.*\n)*?        run: \|\n((?:          .*\n|\n)+)",
+                         workflow, re.M)
+        self.assertIsNotNone(step, "publish.yaml has no 'Promote the tested images' step")
+        self.script = "\n".join(line[10:] for line in step.group(1).splitlines())
+
+    def run_step(self, runtime, analytics, finishes=True, commit_named=COMMIT):
+        """The step, where tested-t1 names `runtime` and `analytics` (856,
+        858 or none) now, and 858 in both once time has passed if the
+        tagging run `finishes`."""
+        def names(now):
+            return f'if [ -e {self.later} ]; then echo {858 if finishes else now}; else echo {now}; fi'
+        stub(self.bin, "sleep", f"touch {self.later}\n")
+        stub(self.bin, "docker", f"""printf '%s\\n' "$*" >> {self.calls}
+ref=""; for arg in "$@"; do ref="$arg"; done
+case "$ref" in
+  *meridian-runtime*) image=runtime; run=$({names(runtime)}) ;;
+  *) image=analytics; run=$({names(analytics)}) ;;
+esac
+case "$ref" in *@sha256:*) run="${{ref##*-}}" ;; esac
+[ "$run" = none ] && {{ echo "ERROR: $ref: not found" >&2; exit 1; }}
+case "$*" in
+  *"imagetools create"*) ;;
+  *"--raw"*) echo '{{"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": []}}' ;;
+  *".Manifest"*) echo '{{"mediaType": "application/vnd.oci.image.index.v1+json", "digest": "sha256:'"$image-$run"'"}}' ;;
+  *".Image"*) echo '{{"linux/amd64": {{"config": {{"Labels": {{"org.opencontainers.image.version": "0.1.'"$run"'+{commit_named}"}}}}}}}}' ;;
+esac
+""")
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], TREE="t1", SHA=self.COMMIT,
+                   IMAGE=self.RUNTIME, ANALYTICS=self.ANALYTICS, GITHUB_OUTPUT=self.output)
+        done = subprocess.run(["bash", "-c", self.script], capture_output=True, text=True, env=env,
+                              cwd=os.path.join(TOOLS, ".."))
+        calls, said = [], ""
+        if os.path.exists(self.calls):
+            with open(self.calls) as f:
+                calls = f.read().splitlines()
+        if os.path.exists(self.output):
+            with open(self.output) as f:
+                said = f.read()
+        return done, [c for c in calls if "imagetools create" in c], said
+
+    def moved(self, run):
+        return [f"buildx imagetools create -t {repo}:{self.COMMIT} -t {repo}:latest {repo}@sha256:{image}-{run}"
+                for repo, image in ((self.RUNTIME, "runtime"), (self.ANALYTICS, "analytics"))]
+
+    def test_one_version_is_promoted_by_the_digests_read(self):
+        done, tagged, said = self.run_step(856, 856)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(tagged, self.moved(856))
+        self.assertEqual(said, f"version=0.1.856+{self.COMMIT}\n")
+        self.assertFalse(os.path.exists(self.later), "a pair that agrees is not waited on")
+
+    def test_a_pair_read_while_a_run_tags_it_again_is_read_again(self):
+        # Publish run 48302014575: the runtime's candidate read before queue
+        # run 858 tagged it again, the analytics' after.
+        done, tagged, said = self.run_step(856, 858)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(tagged, self.moved(858))
+        self.assertEqual(said, f"version=0.1.858+{self.COMMIT}\n")
+
+    def test_two_versions_move_no_tag(self):
+        done, tagged, said = self.run_step(856, 858, finishes=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual((tagged, said), ([], ""))
+        self.assertIn(f"0.1.856+{self.COMMIT}", done.stderr + done.stdout)
+        self.assertIn(f"0.1.858+{self.COMMIT}", done.stderr + done.stdout)
+        self.assertIn("no tag is moved", done.stderr)
+        with open(self.calls) as f:
+            self.assertEqual(sum(".Manifest" in c and "meridian-runtime" in c for c in f), 4,
+                             "a bounded number of tries")
+
+    def test_a_repository_with_no_candidate_moves_no_tag(self):
+        for runtime, analytics in ((856, "none"), ("none", 856)):
+            done, tagged, said = self.run_step(runtime, analytics, finishes=False)
+            self.assertEqual(done.returncode, 1, (runtime, analytics))
+            self.assertEqual((tagged, said), ([], ""), (runtime, analytics))
+            self.assertIn("nothing is published", done.stderr)
+
+    def test_a_version_that_names_another_commit_moves_no_tag(self):
+        done, tagged, said = self.run_step(856, 856, commit_named="fffffff")
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual((tagged, said), ([], ""))
+        self.assertIn(f"does not name {self.COMMIT}", done.stderr)
 
 
 if __name__ == "__main__":

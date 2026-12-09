@@ -96,7 +96,12 @@ jobs:
 
       # The candidate tested-<tree>, tagged <commit> and latest: one
       # manifest list carrying both architectures. A release names a tag, so
-      # a rollback has a tag to find.
+      # a rollback has a tag to find. Both images' candidates are read
+      # before either tag moves, and tagged by the digests read, only where
+      # they say one version (tools/release-candidate.sh promote): run
+      # 48302014575 read the runtime's before a run of ci tagged the tree's
+      # candidates again and the analytics' after, and found the two
+      # versions with both `latest` tags already moved.
       - name: Promote the tested images
         id: promote
         env:
@@ -104,10 +109,7 @@ jobs:
           TREE: ${{ steps.tag.outputs.tree }}
         run: |
           set -euo pipefail
-          version=$(tools/release-candidate.sh promote "$TREE" "$SHA" "$IMAGE")
-          analytics=$(tools/release-candidate.sh promote "$TREE" "$SHA" "$ANALYTICS")
-          [ "$version" = "$analytics" ] \
-            || { echo "::error::the runtime candidate says $version and the analytics one $analytics"; exit 1; }
+          version=$(tools/release-candidate.sh promote "$TREE" "$SHA" "$IMAGE" "$ANALYTICS")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # Parsed rather than grepped. The first version of this matched the raw

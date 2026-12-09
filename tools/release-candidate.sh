@@ -32,9 +32,15 @@
 #       proof, and read back to carry none, a bounded number of tries: so a
 #       tree a run failed a job on is not reused. Passes where there is no
 #       list or it carries no proof; fails where the proof is still there.
-#   release-candidate.sh promote <tree> <commit> <repository>
-#       publish's: the list tested-<tree> tagged <commit> and latest, with no
-#       rebuild; refused when no green run tested that tree. Prints the
+#   release-candidate.sh promote <tree> <commit> <repository>...
+#       publish's: each repository's list tested-<tree> tagged <commit> and
+#       latest, with no rebuild. Every list is read first, by its digest,
+#       with the version its images say, and tagged by the digest read:
+#       no tag is moved unless every repository has a candidate and all
+#       say one version, which names <commit>. A run of ci that tests a
+#       tree again tags its candidates one repository after the other, so
+#       a pair that says two versions is read again, a bounded number of
+#       tries. Refused when no green run tested that tree. Prints the
 #       version the images say.
 #
 # Only in CI, logged in to the registry.
@@ -121,19 +127,48 @@ case "${1:-}" in
     exit 1
     ;;
   promote)
-    [ $# -eq 4 ] || { echo "usage: $0 promote <tree> <commit> <repository>" >&2; exit 2; }
-    tree=$2 commit=$3 repo=$4
-    docker buildx imagetools inspect "$repo:tested-$tree" >/dev/null 2>&1 \
-      || { echo "release-candidate: no run of ci tested tree $tree green, so $repo has no candidate for it: nothing is published" >&2; exit 1; }
-    version=$(docker buildx imagetools inspect --format '{{json .Image}}' "$repo:tested-$tree" \
-      | jq -r --arg l "$label" '(if has("rootfs") then . else (to_entries | map(select(.key == "linux/amd64")) | .[0].value) end) | .config.Labels[$l]')
-    case "$version" in
-      *+"$commit") ;;
-      *) echo "release-candidate: $repo:tested-$tree says version '$version', which does not name $commit" >&2; exit 1 ;;
-    esac
-    docker buildx imagetools create -t "$repo:$commit" -t "$repo:latest" "$repo:tested-$tree"
-    echo "release-candidate: $repo:$commit and latest are tested-$tree, $version" >&2
-    echo "$version"
+    [ $# -ge 4 ] || { echo "usage: $0 promote <tree> <commit> <repository>..." >&2; exit 2; }
+    tree=$2 commit=$3 tries=3
+    shift 3
+    for try in $(seq 0 "$tries"); do
+      [ "$try" = 0 ] || sleep "${PROMOTE_PAUSE:-5}"
+      digests=() versions=() agreed=1
+      for repo in "$@"; do
+        # The list by its digest, and the version of that digest's images:
+        # what is tagged below is what was read here, whatever the tag
+        # names by then.
+        digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$repo:tested-$tree" 2>/dev/null \
+          | jq -r '.digest // ""') || digest=""
+        [ -n "$digest" ] \
+          || { echo "release-candidate: no run of ci tested tree $tree green, so $repo has no candidate for it: nothing is published" >&2; exit 1; }
+        version=$(docker buildx imagetools inspect --format '{{json .Image}}' "$repo@$digest" \
+          | jq -r --arg l "$label" '(if has("rootfs") then . else (to_entries | map(select(.key == "linux/amd64")) | .[0].value) end) | .config.Labels[$l]')
+        case "$version" in
+          *+"$commit") ;;
+          *) echo "release-candidate: $repo:tested-$tree says version '$version', which does not name $commit: nothing is published" >&2; exit 1 ;;
+        esac
+        [ "$version" = "${versions[0]:-$version}" ] || agreed=0
+        digests+=("$digest") versions+=("$version")
+      done
+      [ "$agreed" = 0 ] || break
+      echo "release-candidate: the candidates of tree $tree say ${versions[*]}: read again once a run of ci has tagged them all" >&2
+    done
+    if [ "$agreed" = 0 ]; then
+      i=0
+      for repo in "$@"; do
+        echo "::error::the ${repo##*/} candidate of tree $tree says ${versions[$i]}"
+        i=$((i + 1))
+      done >&2
+      echo "release-candidate: the candidates of tree $tree do not say one version: no tag is moved" >&2
+      exit 1
+    fi
+    i=0
+    for repo in "$@"; do
+      docker buildx imagetools create -t "$repo:$commit" -t "$repo:latest" "$repo@${digests[$i]}" >&2
+      echo "release-candidate: $repo:$commit and latest are tested-$tree, ${digests[$i]}, ${versions[$i]}" >&2
+      i=$((i + 1))
+    done
+    echo "${versions[0]}"
     ;;
   *)
     echo "usage: $0 version | pushed | tag | read | withdraw | promote" >&2
