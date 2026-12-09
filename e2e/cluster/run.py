@@ -172,6 +172,12 @@ CLI_IMAGE = os.environ.get("E2E_CLI_IMAGE", "meridian-cli-e2e:local")
 # the latest published unless E2E_UPGRADE_VERSION names one.
 UPGRADE_FROM = os.environ.get("E2E_UPGRADE_FROM", "")
 UPGRADE_VERSION = os.environ.get("E2E_UPGRADE_VERSION", "")
+# The images this checkout's pods and hooks start from (IfNotPresent), and
+# the harness's own import that hands them to a cluster not on the daemon
+# that built them (k3d: e2e/cluster/image-load.sh); empty, the cluster sees
+# the daemon's own (images_on_every_node).
+NODE_IMAGES = os.environ.get("E2E_NODE_IMAGES", "").split()
+IMAGE_LOAD = os.environ.get("E2E_IMAGE_LOAD", "")
 # The helm this installs and upgrades with. CI gives the upgrade Helm 4, whose
 # --wait waits for every resource a release names to exist, which Helm 3's
 # never did: it is what found a RoleBinding the chart's own Job deletes.
@@ -2426,6 +2432,7 @@ def co_owned(s):
         s.note("Helm merges client-side here: no field of the launched Secret is Helm's to share or to release")
         return {}
     print("U: upgraded on the published chart over the launched plugins, their credentials Helm's too", flush=True)
+    images_on_every_node(s, "before the published chart applied over the launched plugins")
     done = subprocess.run(
         [HELM, "upgrade", RELEASE, *PUBLISHED, "--namespace", NAMESPACE,
          "--reset-then-reuse-values", "--wait", "--timeout", "10m", "--force-conflicts"],
@@ -2719,6 +2726,35 @@ def helm_conflicts(release=None, namespace=None):
         raise SystemExit(f"how Helm last applied {release or RELEASE} could not be read: {unread}") from None
 
 
+def images_on_every_node(s, when):
+    """Before an upgrade or a rollback of the upgrade runs: every node holds
+    the images this checkout's pods and hooks start from (NODE_IMAGES), as
+    the ha upgrade proves it (e2e/failover/run.py, images_on_every_node):
+    one a node lacks handed over again by the harness's own import, every
+    node asked again, and the run stopped naming the node and the image
+    where one still lacks it. Not asked with no IMAGE_LOAD."""
+    if not IMAGE_LOAD:
+        return
+
+    def listed(node):
+        done = subprocess.run(["docker", "exec", node, "crictl", "images"], capture_output=True, text=True,
+                              errors="replace")
+        return done.stdout if done.returncode == 0 else None
+
+    def load(images):
+        done = subprocess.run([*IMAGE_LOAD.split(), *images], capture_output=True, text=True, errors="replace")
+        print("\n".join(f"    | {line[:300]}" for line in (done.stdout + done.stderr).strip().splitlines()[-20:]),
+              flush=True)
+    nodes = sorted(n["metadata"]["name"] for n in json.loads(run("kubectl", "get", "nodes", "-o", "json"))["items"])
+    first, still = rollout.images_held(nodes, NODE_IMAGES, listed, load)
+    if first:
+        s.note(f"{when}: {'; '.join(f'{node} lacked {image}' for node, image in first)}: handed over again")
+    lacking = "; ".join(f"{node} lacks {image}" for node, image in still)
+    s.check(not still, f"{when}: every node holds {', '.join(NODE_IMAGES)}" + (f" ({lacking})" if lacking else ""))
+    if still:
+        raise SystemExit(f"{when}: {lacking}")
+
+
 def helm_revision():
     return int(json.loads(run(HELM, "status", RELEASE, "--namespace", NAMESPACE, "-o", "json"))["version"])
 
@@ -2729,6 +2765,7 @@ def published_again(s):
     returns to (rolled_back_to_published), as a deployment's revisions after
     its first run are. The install's own was rendered before first run
     started the database, at no members, which a rollback to it would apply."""
+    images_on_every_node(s, "before the published chart rendered again")
     done = subprocess.run([HELM, "upgrade", RELEASE, *PUBLISHED, "--namespace", NAMESPACE,
                            "--reset-then-reuse-values", "--timeout", "10m", *helm_conflicts()],
                           capture_output=True, text=True, errors="replace")
@@ -3051,6 +3088,7 @@ def rolled_back_to_published(s, settled, before):
     again; then upgraded again, where each reads what was written while
     rolled back."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
+    images_on_every_node(s, "before the rollback")
     back = subprocess.run([HELM, "rollback", RELEASE, str(settled), "--namespace", NAMESPACE, "--timeout", "10m"],
                           capture_output=True, text=True, errors="replace")
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {settled}"
@@ -3088,6 +3126,7 @@ def rolled_back_to_published(s, settled, before):
             f"rolled back: the enrolment marker written again by {PUBLISHED_USERS['conductor']}, 0600 ({marker})")
 
     repository, _, tag = IMAGE.rpartition(":")
+    images_on_every_node(s, "before the second upgrade")
     again = subprocess.run([HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
                             "--timeout", "10m", *helm_conflicts(), "--set", f"image.repository={repository}",
                             "--set", f"image.tag={tag}"], capture_output=True, text=True, errors="replace")
@@ -3320,6 +3359,7 @@ volumeBindingMode: WaitForFirstConsumer
         # Rendered again once first run has given the database its member, as
         # a deployment's revisions after first run are: the revision a
         # rollback returns to.
+        images_on_every_node(s, "host paths: before the published chart rendered again")
         again = helm("upgrade", release, *PUBLISHED, "--reset-then-reuse-values", "--timeout", "10m",
                      *helm_conflicts(release, namespace))
         s.check(again.returncode == 0, "host paths: the published chart rendered again with the database's member"
@@ -3338,6 +3378,7 @@ volumeBindingMode: WaitForFirstConsumer
                 f"({rooted}; {sets})")
 
         print("H1: upgraded to this chart: the conductor can't read the key root wrote, and says so", flush=True)
+        images_on_every_node(s, "host paths: before the upgrade")
         up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
                   *helm_conflicts(release, namespace), *ours)
         s.check(up.returncode == 0, "host paths: this chart applied"
@@ -3376,6 +3417,7 @@ volumeBindingMode: WaitForFirstConsumer
 
         print("H2: rolled back by `meridian rollback-deployment`", flush=True)
         kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
+        images_on_every_node(s, "host paths: before the rollback")
         back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
                                "-e", "KUBECONFIG=/kube/config", CLI_IMAGE, "rollback-deployment",
                                "--release", release, "-n", namespace, "--timeout", "10m", "--yes"],
@@ -3389,6 +3431,7 @@ volumeBindingMode: WaitForFirstConsumer
 
         print("H3: upgraded with the conductor and the database kept as root, and no pod held to runAsNonRoot",
               flush=True)
+        images_on_every_node(s, "host paths: before the second upgrade")
         kept = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
                     *helm_conflicts(release, namespace), *ours, "--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0",
                     "--set", "podSecurityContext.runAsNonRoot=false")
@@ -3575,6 +3618,7 @@ def upgraded(s):
     # owns -- the database's member count, which first run's scale set --
     # the chart takes back its own, as `meridian upgrade-deployment` does.
     conflicts = ["--force-conflicts"] if run(HELM, "version", "--short").startswith("v4") else []
+    images_on_every_node(s, "before the upgrade")
     started = time.time()
     # The conductor holds the generated key's volume, which takes the pod's
     # group only at a mount no other pod on its node holds: its new

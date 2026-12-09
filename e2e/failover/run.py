@@ -128,6 +128,12 @@ SHAPE = {"reconfigure": "tolerant"}.get(PROFILE, PROFILE)
 # version is the latest published unless E2E_UPGRADE_VERSION names one.
 UPGRADE_FROM = os.environ.get("E2E_UPGRADE_FROM", "")
 UPGRADE_VERSION = os.environ.get("E2E_UPGRADE_VERSION", "")
+# The images this checkout's pods and hooks start from (IfNotPresent), and
+# the harness's own import that hands them to a cluster not on the daemon
+# that built them (k3d: e2e/cluster/image-load.sh); empty, the cluster sees
+# the daemon's own (images_on_every_node).
+NODE_IMAGES = os.environ.get("E2E_NODE_IMAGES", "").split()
+IMAGE_LOAD = os.environ.get("E2E_IMAGE_LOAD", "")
 CLAIMS = os.environ.get("E2E_FAILOVER_CLAIMS", ".e2e-failover-claims.jsonl")
 # Every figure of a run, kept beside it and never printed: core is public,
 # and so are its CI logs and artifacts. Not a log and not the claims file,
@@ -3740,7 +3746,7 @@ def tls_turned_on(s):
     began = time.time()
     with HookLog("preflight") as preflight:
         upgraded = upgrade("tls.internal.enabled=true")
-    print(f"R: the preflight said:\n{preflight.said or '(nothing read)'}", flush=True)
+    print(f"R: the preflight said:\n{preflight.told()}", flush=True)
     s.check(upgraded.returncode == 0, "internal TLS on: the upgrade applied, its preflight passed first"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
     if upgraded.returncode != 0:
@@ -3818,6 +3824,38 @@ def ready_of(pod):
     return bool(pod) and ready(pod)
 
 
+def images_on_every_node(s, when):
+    """Before an upgrade or a rollback of the upgrade run: every node holds
+    the images this checkout's pods and hooks start from (NODE_IMAGES, the
+    runtime's and the analytics'), each node's containerd asked. The K2b
+    second-server run met agent-0 without meridian-runtime:local at its
+    second upgrade, unused there while rolled back to the published images,
+    and the upgrade's preflight pod pulled it from Docker Hub to its Job's
+    deadline. One a node lacks is handed over again by the harness's own
+    import (IMAGE_LOAD, e2e/cluster/image-load.sh), and every node asked
+    again; the run stops naming the node and the image where one still
+    lacks it. Not asked where the cluster is on the daemon that built them
+    (no IMAGE_LOAD)."""
+    if not IMAGE_LOAD:
+        return
+
+    def listed(node):
+        done = run("docker", "exec", node, "crictl", "images", check=False)
+        return done.stdout.decode(errors="replace") if done.returncode == 0 else None
+
+    def load(images):
+        done = run(*IMAGE_LOAD.split(), *images, check=False)
+        said = (done.stdout + done.stderr).decode(errors="replace").strip()
+        print("\n".join(f"    | {line[:300]}" for line in said.splitlines()[-20:]), flush=True)
+    first, still = rollout.images_held(sorted(n["metadata"]["name"] for n in nodes()), NODE_IMAGES, listed, load)
+    if first:
+        s.note(f"{when}: {'; '.join(f'{node} lacked {image}' for node, image in first)}: handed over again")
+    lacking = "; ".join(f"{node} lacks {image}" for node, image in still)
+    s.check(not still, f"{when}: every node holds {', '.join(NODE_IMAGES)}" + (f" ({lacking})" if lacking else ""))
+    if still:
+        raise SystemExit(f"{when}: {lacking}")
+
+
 class HookLog:
     """A hook Job's log, read every second while an upgrade runs, the last
     read kept: a hook that passes is deleted with its pod when it succeeds,
@@ -3829,6 +3867,11 @@ class HookLog:
         self.job = f"{FULL}-{job}"
         self.said = ""
         self.seen = []
+        # Where its pod never ran a container, why (ImagePullBackOff, never
+        # scheduled), with the Job's and its pods' events: no log is there to
+        # read, and the Job controller deletes the pod at the deadline (the
+        # K2b second-server run, whose second preflight said nothing).
+        self.why, self.pods, self.started, self.last = "", set(), False, []
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.follow, daemon=True)
 
@@ -3839,6 +3882,7 @@ class HookLog:
             text = done.stdout.decode(errors="replace").strip()
             if done.returncode == 0 and text:
                 self.said = text
+            self.look()
             # Beside it, what the database's Service routes to and what
             # member 0 says of itself, each change kept with its time: a
             # refused connection is either no endpoint behind the Service,
@@ -3854,6 +3898,28 @@ class HookLog:
                 last = now
             self.done.wait(1)
 
+    def look(self, last=False):
+        """The hook's pods, and where none has started a container, why
+        and the events: kept while a pod is there, the events read again
+        once the hook is done (a Job's DeadlineExceeded comes after its
+        pod is gone)."""
+        pods = json.loads(out("get", "pods", "-l", f"job-name={self.job}", "-o", "json", check=False)
+                          or "{}").get("items", [])
+        self.pods |= {pod["metadata"]["name"] for pod in pods}
+        self.started = self.started or any(rollout.container_started(pod) for pod in pods)
+        self.last = pods or self.last
+        if self.started or not (pods or last):
+            return
+        events = []
+        for name in sorted(self.pods | {self.job}):
+            events += json.loads(out("get", "events", "-o", "json", "--field-selector", f"involvedObject.name={name}",
+                                     check=False) or "{}").get("items", [])
+        self.why = rollout.hook_never_ran(self.pods | {self.job}, self.last, events) or self.why
+
+    def told(self):
+        """What the hook said: its log, and where its pod never ran, why."""
+        return "\n".join(said for said in (self.said, "" if self.started else self.why) if said) or "(nothing read)"
+
     def __enter__(self):
         self.thread.start()
         return self
@@ -3861,6 +3927,7 @@ class HookLog:
     def __exit__(self, *_):
         self.done.set()
         self.thread.join(timeout=20)
+        self.look(last=True)
 
 
 def member_now(when):
@@ -4295,7 +4362,7 @@ def reconfigure(s):
                     member_now("before the second upgrade")
                     with HookLog("preflight") as preflight:
                         again = upgrade(f"resilience.profile={target}")
-                    print(f"R: the second upgrade's preflight said:\n{preflight.said or '(nothing read)'}", flush=True)
+                    print(f"R: the second upgrade's preflight said:\n{preflight.told()}", flush=True)
                     print("R: the database's Service and member 0 meanwhile:\n" + "\n".join(preflight.seen), flush=True)
                     member_now("after the second upgrade")
                     s.check(again.returncode == 0, "reconfigure: the second upgrade adds the database's standbys"
@@ -4991,7 +5058,7 @@ def archived_in_tolerant(s):
     began = time.time()
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"backup.recipient={RESTORE_RECIPIENT}", f"backup.path={RESTORE_PATH}")
-    print(f"R: the preflight said:\n{preflight.said or '(nothing read)'}", flush=True)
+    print(f"R: the preflight said:\n{preflight.told()}", flush=True)
     s.check(upgraded.returncode == 0, "restore: backups turned on by an upgrade, its preflight passing first"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
     if upgraded.returncode != 0:
@@ -7881,6 +7948,7 @@ def upgraded_from_published(s):
     # database's members, as a deployment's revisions after its first run
     # are. The install's own was rendered before, at no members, and a
     # rollback to it would apply that.
+    images_on_every_node(s, "before the published chart rendered again")
     again = pins_held("helm", "upgrade", RELEASE, *PUBLISHED, "--namespace", NAMESPACE, "--reset-then-reuse-values",
                       "--timeout", "15m", *helm_takes_counts())
     s.check(again.returncode == 0, "before: the published chart rendered again after first run, nothing changed"
@@ -7922,10 +7990,11 @@ def upgraded_from_published(s):
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
+    images_on_every_node(s, "before the upgrade")
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
-    print(f"U: the preflight said:\n{preflight.said or '(nothing read)'}", flush=True)
+    print(f"U: the preflight said:\n{preflight.told()}", flush=True)
     s.check(upgraded.returncode == 0, "the upgrade applied, its preflight passed first"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
     if upgraded.returncode != 0:
@@ -8132,6 +8201,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users):
     s.check(mark > 0, f"before the rollback: at least two broker servers say how far the write-ahead stream has "
             f"reached, {mark} (first, last, count: {held_before})")
     readings.append((asked_at, mark))
+    images_on_every_node(s, "before the rollback")
     rolled = time.time()
     back = rollback(installed)
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {installed}"
@@ -8196,12 +8266,14 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users):
     print("U: upgraded again to this checkout's chart and images", flush=True)
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
+    images_on_every_node(s, "before the second upgrade")
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
+    print(f"U: the second upgrade's preflight said:\n{preflight.told()}", flush=True)
     s.check(upgraded.returncode == 0, "upgraded again, its preflight passing first"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"
-               f"; the preflight said: {preflight.said[-400:]}"))
+               f"; the preflight said: {preflight.told()[-600:]}"))
     if upgraded.returncode != 0:
         raise SystemExit("the second upgrade did not apply")
     migrated(s, "the second upgrade")
