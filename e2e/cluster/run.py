@@ -191,8 +191,9 @@ HOST_PATHS = os.environ.get("E2E_HOST_PATHS", "") == "1"
 # The upgrade's backups : kept on a claim made for them
 # (backup.existingClaim), a `local` volume that takes the pod's group, the
 # newest alone, with the WAL archive beside them, from the published chart's
-# install: written by root before the upgrade, by the conductor's user after,
-# which removes root's in its rotation. Sealed to a recipient whose identity
+# install: written before the upgrade as the published chart runs the
+# backup, by the conductor's user after, which removes the one before in its
+# rotation. Sealed to a recipient whose identity
 # no one keeps: nothing sealed here is opened.
 UPGRADE_BACKUP_CLAIM = "e2e-backups"
 UPGRADE_RECIPIENT = "age1l3rzqkwdt4puv2atznv6sstkjfxlc9c9cu0wdglnemhzwfkun4gq760k7v"
@@ -984,7 +985,9 @@ spec:
         held = co_owned(s)
         told_by_helms_own_entry(s)
         owned = volume_owners()
-        s.note(f"before the upgrade: {owned}")
+        s.check(owned["conductor"] == PUBLISHED_USERS["conductor"]
+                and (ROUTE != "brought" or owned.get("database") == PUBLISHED_USERS["database"]),
+                f"before the upgrade: the conductor and the database run as the published chart runs them ({owned})")
         backed = backed_up_before(s) if UPGRADE_BACKUPS else None
         stored = stored_before(s) if IMAGE else None
         pushed_before(s)
@@ -2624,6 +2627,12 @@ def kept_by_the_first_upgrade(s, held):
             f"{HELM_ALONE}'s, which was Helm's alone, is unchanged, the chart still stating it: {owners(HELM_ALONE)}")
 
 
+# What the published chart runs the pods holding a volume as, as this
+# checkout's chart runs them: the conductor, the backup and the registry as
+# 10001, the database as 70.
+PUBLISHED_USERS = {"conductor": "10001", "database": "70", "registry": "10001", "backup": "10001"}
+
+
 def volume_owners():
     """Who holds the key's and the database's volumes, read inside their
     pods: the conductor's user and its key's digest, the database's user and
@@ -2643,16 +2652,16 @@ def volume_owners():
 
 
 def owned_after_the_upgrade(s, before):
-    """The published chart's pods ran as root; this checkout's run the
-    conductor as 10001 and the database as 70, the kubelet giving their
-    volumes the pod's group, and each reads what root wrote: the same key,
-    and a PGDATA its start left at 0700, owned by 70."""
-    print("U: the volumes root wrote, held by the users that run now", flush=True)
+    """This checkout's chart runs the conductor as 10001 and the database
+    as 70, the kubelet giving their volumes the pod's group, and each reads
+    what the published chart's pods wrote: the same key, and a PGDATA its
+    start left at 0700, owned by 70."""
+    print("U: the volumes the published chart wrote, held by the users that run now", flush=True)
     after = volume_owners()
     s.note(f"after the upgrade: {after}")
     s.check(after["conductor"] == "10001", f"after the upgrade the conductor runs as 10001 ({after['conductor']})")
     s.check(len(before["key"]) == 64 and after["key"] == before["key"],
-            f"and reads the key root wrote, the same key ({before['key'][:12]} then {after['key'][:12]})")
+            f"and reads the key written before, the same key ({before['key'][:12]} then {after['key'][:12]})")
     if ROUTE == "brought":
         s.check(after["database"] == "70", f"after the upgrade the database runs as 70 ({after['database']})")
         s.check(after["pgdata"] == "700 70", f"and its PGDATA is 0700, owned by 70 ({after['pgdata']})")
@@ -2803,7 +2812,7 @@ def base_backups():
 
 
 def backed_up_before(s):
-    """The backups, before: under the published chart, its root pods, a
+    """The backups, before: under the published chart, a
     backup made from the CronJob onto its claim, taking a base backup into
     the WAL archive beside it."""
     print("U: backed up on a claim, the WAL archive beside it, by the published chart", flush=True)
@@ -2812,8 +2821,8 @@ def backed_up_before(s):
         capture_output=True, text=True, errors="replace").stdout, seconds=300)
     ok, node = job_ran("e2e-backup-before", "job", "e2e-backup-before", f"--from=cronjob/{FULL}-backup")
     files = node_backups(node)
-    s.check(ok and len(files) == 1 and set(files.values()) == {"0"},
-            f"before: a backup written to its claim by root, a base backup into the archive beside it ({files})")
+    s.check(ok and len(files) == 1 and set(files.values()) == {PUBLISHED_USERS["backup"]},
+            f"before: a backup written to its claim by {PUBLISHED_USERS['backup']}, a base backup into the archive beside it ({files})")
     return {"node": node, "files": files, "sets": base_backups()}
 
 
@@ -2821,7 +2830,8 @@ def backed_up_after(s, before):
     """The backups, after: the backup runs as the conductor's user (10001)
     and the database as 70, both in the claim's group. The archive serves
     from what the published chart's wrote; a backup made after writes a new
-    sealed file as 10001 and removes root's in its rotation (backup.keep 1);
+    sealed file as 10001 and removes the one before in its rotation
+    (backup.keep 1);
     the archive takes a new base backup and expires the one taken before
     (backup.keep is also how many base backups the archive keeps), and
     finds a segment archived."""
@@ -2834,7 +2844,7 @@ def backed_up_after(s, before):
     ok, node = job_ran("e2e-backup-after", "job", "e2e-backup-after", f"--from=cronjob/{FULL}-backup")
     files = node_backups(node)
     s.check(ok and len(files) == 1 and set(files.values()) == {"10001"} and not set(files) & set(before["files"]),
-            f"after: a backup written to its claim by 10001, its rotation removing the one root wrote before "
+            f"after: a backup written to its claim by 10001, its rotation removing the one written before "
             f"({before['files']} then {files})")
     sets = base_backups()
     s.check(rollout.expired_in_place(before["sets"], sets),
@@ -2955,33 +2965,37 @@ spec:
 
 def registry_said():
     """The registry's user, and the first few files or directories under its
-    store its group cannot write."""
+    store, below its volume's root, that 10001 does not own: the published
+    chart's registry runs as 10001, as this checkout's does, and owns what it
+    writes."""
     return (said_in(f"{REGISTRY}-0", "id -u", "-c", "registry"),
-            said_in(f"{REGISTRY}-0", "find /var/lib/registry ! -perm -020 2>/dev/null | head -3", "-c", "registry"))
+            said_in(f"{REGISTRY}-0", "find /var/lib/registry -mindepth 1 ! -user 10001 2>/dev/null | head -3",
+                    "-c", "registry"))
 
 
 def pushed_before(s):
     """The pushed image, before: e2e/busybox:1 put in the registry under
-    the published chart, whose registry writes its store as root, as the R
-    step's upload puts it there."""
+    the published chart, as the R step's upload puts it there."""
     print("U: an image pushed to the registry before the upgrade", flush=True)
     wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
     user, _ = registry_said()
     pushed = crane("e2e-push-before", "copy", "--insecure", "busybox:1.36", f"{REGISTRY}:5000/e2e/busybox:1")
-    s.check(pushed and user == "0", f"before: e2e/busybox:1 pushed to the registry, which runs as root ({user})")
+    s.check(pushed and user == PUBLISHED_USERS["registry"],
+            f"before: e2e/busybox:1 pushed to the registry, which runs as {PUBLISHED_USERS['registry']} ({user})")
 
 
 def registry_after_the_upgrade(s):
     """The pushed image: the image pushed before the upgrade, which the published
-    chart's registry wrote as root, read after it by the registry running as
-    10001, every file its group's to write (fsGroupChangePolicy: Always); a
-    new image pushed from it under the directories root made, and pulled by
+    chart's registry wrote, read after it by the registry running as 10001,
+    every file below its store's root 10001's; a new
+    image pushed from it under the directories made before, and pulled by
     the node."""
     print("U: the registry after the upgrade", flush=True)
     wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
-    user, unwritable = registry_said()
-    s.check(user == "10001" and not unwritable,
-            f"after: the registry runs as 10001 ({user}), every file under its store its group's to write ({unwritable or 'none not'})")
+    user, not_own = registry_said()
+    s.check(user == "10001" and not not_own,
+            f"after: the registry runs as 10001 ({user}), every file under its store 10001's "
+            f"({not_own or 'none of another user'})")
     pushed = crane("e2e-push-after", "mutate", "--insecure", "--label", "e2e=after",
                    f"{REGISTRY}:5000/e2e/busybox:1", "-t", f"{REGISTRY}:5000/e2e/busybox:2")
     s.check(pushed, "after: e2e/busybox:1, pushed before the upgrade, read, and e2e/busybox:2 pushed from it")
@@ -3031,11 +3045,12 @@ def not_walked_again(s):
 def rolled_back_to_published(s, settled, before):
     """The way back, and up again. Rolled
     back over this checkout's chart to the published chart's revision, as
-    `meridian rollback-deployment` runs it: its pods root again, reading the
-    key, the database and the registry the upgrade's users wrote, and the
-    registry and a backup written as root; then upgraded again, where the
-    registry, Always, takes back what root wrote, and each reads it."""
-    print("U: rolled back to the published chart, written to as root, and upgraded again", flush=True)
+    `meridian rollback-deployment` runs it: its pods run as the published
+    chart runs them (PUBLISHED_USERS), reading the key, the database and the
+    registry the upgrade wrote, and the registry and a backup written
+    again; then upgraded again, where each reads what was written while
+    rolled back."""
+    print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     back = subprocess.run([HELM, "rollback", RELEASE, str(settled), "--namespace", NAMESPACE, "--timeout", "10m"],
                           capture_output=True, text=True, errors="replace")
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {settled}"
@@ -3043,34 +3058,40 @@ def rolled_back_to_published(s, settled, before):
     if back.returncode != 0:
         return
     rolled_out(s, "rolled back to the published chart")
-    owned = wait_for("the conductor and the database as root", lambda: (o := volume_owners())["conductor"] == "0" and o)
-    s.check(owned["key"] == before["key"], f"rolled back: the conductor runs as root and reads the same key ({owned})")
+    owned = wait_for("the conductor as the published chart runs it",
+                     lambda: (o := volume_owners())["conductor"] == PUBLISHED_USERS["conductor"] and o)
+    s.check(bool(owned) and owned["key"] == before["key"],
+            f"rolled back: the conductor runs as {PUBLISHED_USERS['conductor']} and reads the same key ({owned})")
     if ROUTE == "brought":
-        s.check(owned.get("database") == "0" and owned.get("pgdata") == "700 70",
-                f"rolled back: the database's container runs as root, its PGDATA 0700 and owned by 70 ({owned})")
+        s.check(owned.get("database") == PUBLISHED_USERS["database"] and owned.get("pgdata") == "700 70",
+                f"rolled back: the database runs as {PUBLISHED_USERS['database']}, its PGDATA 0700 and owned by 70 "
+                f"({owned})")
         s.check(bool(wait_for("the database's rows", lambda: psql("select count(*) from config_user_group"), 300)),
                 "rolled back: the database's rows read")
     user, _ = registry_said()
-    s.check(user == "0", f"rolled back: the registry runs as root ({user})")
-    pushed = crane("e2e-push-root", "mutate", "--insecure", "--label", "e2e=root",
-                   f"{REGISTRY}:5000/e2e/busybox:2", "-t", f"{REGISTRY}:5000/e2e/busybox:root")
-    s.check(pushed, "rolled back: e2e/busybox:2, pushed by 10001, read by root, and e2e/busybox:root pushed as root")
+    s.check(user == PUBLISHED_USERS["registry"], f"rolled back: the registry runs as {PUBLISHED_USERS['registry']} ({user})")
+    pushed = crane("e2e-push-back", "mutate", "--insecure", "--label", "e2e=back",
+                   f"{REGISTRY}:5000/e2e/busybox:2", "-t", f"{REGISTRY}:5000/e2e/busybox:back")
+    s.check(pushed, "rolled back: e2e/busybox:2, pushed after the upgrade, read, and e2e/busybox:back pushed while "
+            "rolled back")
     if UPGRADE_BACKUPS:
-        ok, node = job_ran("e2e-backup-root", "job", "e2e-backup-root", f"--from=cronjob/{FULL}-backup")
-        rooted = node_backups(node)
-        s.check(ok and list(rooted.values()) == ["0"], f"rolled back: a backup written by root, alone after its rotation ({rooted})")
-    # The enrolment marker beside the key, written again by root as a new
-    # file readable by root alone, as a conductor enrolling while rolled
+        ok, node = job_ran("e2e-backup-back", "job", "e2e-backup-back", f"--from=cronjob/{FULL}-backup")
+        written_back = node_backups(node)
+        s.check(ok and list(written_back.values()) == [PUBLISHED_USERS["backup"]],
+                f"rolled back: a backup written by {PUBLISHED_USERS['backup']}, alone after its rotation ({written_back})")
+    # The enrolment marker beside the key, written again as a new file
+    # readable by its writer alone, as a conductor enrolling while rolled
     # back writes it.
     marker = said_in(f"deploy/{FULL}-conductor", f'm="${{MERIDIAN_KEY_PATH%.pem}}.enrolled"; {MARKER_READ} '
                      '&& cp "$m" "$m.new" && chmod 0600 "$m.new" && mv "$m.new" "$m" && stat -c "%u %a" "$m"')
-    s.check(marker.split("\n")[-1:] == ["0 600"], f"rolled back: the enrolment marker written again by root, 0600 ({marker})")
+    s.check(marker.split("\n")[-1:] == [f"{PUBLISHED_USERS['conductor']} 600"],
+            f"rolled back: the enrolment marker written again by {PUBLISHED_USERS['conductor']}, 0600 ({marker})")
 
     repository, _, tag = IMAGE.rpartition(":")
     again = subprocess.run([HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
                             "--timeout", "10m", *helm_conflicts(), "--set", f"image.repository={repository}",
                             "--set", f"image.tag={tag}"], capture_output=True, text=True, errors="replace")
-    s.check(again.returncode == 0, "upgraded again over what root wrote"
+    s.check(again.returncode == 0, "upgraded again over what was written while rolled back"
             + ("" if again.returncode == 0 else f": {again.stderr.strip()[-300:]}"))
     if again.returncode != 0:
         return
@@ -3080,28 +3101,32 @@ def rolled_back_to_published(s, settled, before):
     if ROUTE == "brought":
         s.check(owned.get("database") == "70" and owned.get("pgdata") == "700 70",
                 f"upgraded again: the database runs as 70, its PGDATA 0700 and owned by 70 ({owned})")
-    # The marker root wrote, read by the conductor's user: the key's volume
+    # The marker written while rolled back, read by the conductor's user: the key's volume
     # takes the conductor's group at every mount (fsGroupChangePolicy:
     # Always), and the conductor started on it, enrolled, without a restart.
     read = said_in(f"deploy/{FULL}-conductor", f'm="${{MERIDIAN_KEY_PATH%.pem}}.enrolled"; {MARKER_READ}')
     restarts = kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=conductor",
                        "-o", "jsonpath={.items[*].status.containerStatuses[*].restartCount}").split()
     s.check(read == marker.split("\n")[0] and len(read) == 64 and set(restarts) <= {"0"},
-            f"upgraded again: the conductor, as 10001, reads the marker root wrote, the same one, and started once "
+            f"upgraded again: the conductor, as 10001, reads the marker written while rolled back, the same one, and "
+            f"started once "
             f"({read[:12] or 'unread'}; restarts {restarts})")
     wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
-    user, unwritable = registry_said()
-    s.check(user == "10001" and not unwritable,
-            f"upgraded again: the registry runs as 10001 ({user}), what root wrote its group's to write ({unwritable or 'none not'})")
+    user, not_own = registry_said()
+    s.check(user == "10001" and not not_own,
+            f"upgraded again: the registry runs as 10001 ({user}), what was written while rolled back 10001's "
+            f"({not_own or 'none of another user'})")
     pushed = crane("e2e-push-again", "mutate", "--insecure", "--label", "e2e=again",
-                   f"{REGISTRY}:5000/e2e/busybox:root", "-t", f"{REGISTRY}:5000/e2e/busybox:3")
-    s.check(pushed, "upgraded again: e2e/busybox:root, pushed as root, read, and e2e/busybox:3 pushed under what root made")
+                   f"{REGISTRY}:5000/e2e/busybox:back", "-t", f"{REGISTRY}:5000/e2e/busybox:3")
+    s.check(pushed, "upgraded again: e2e/busybox:back, pushed while rolled back, read, and e2e/busybox:3 pushed under "
+            "what was made then")
     s.check(pulled("e2e-pulled-again", 3), f"upgraded again: the node pulled localhost:{REGISTRY_PORT}/e2e/busybox:3")
     if UPGRADE_BACKUPS:
         ok, node = job_ran("e2e-backup-again", "job", "e2e-backup-again", f"--from=cronjob/{FULL}-backup")
         again = node_backups(node)
-        s.check(ok and list(again.values()) == ["10001"] and not set(again) & set(rooted),
-                f"upgraded again: a backup written by 10001, its rotation removing root's ({rooted} then {again})")
+        s.check(ok and list(again.values()) == ["10001"] and not set(again) & set(written_back),
+                f"upgraded again: a backup written by 10001, its rotation removing the one written while rolled back "
+                f"({written_back} then {again})")
 
 
 def on_host_paths(s):

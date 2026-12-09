@@ -21,18 +21,21 @@
 #
 #   gh workflow run failover-repeat --ref <branch> -f profiles=ha -f failure=broker-disk-full -f repeat=1
 #
-# Not on a schedule yet. Every night it would fail by construction: the
-# kubelet's restart backoff (10, 20, 40, 80 s) puts the fifth crash at least
-# 80 s out, past the class's 60 s. Bounding the broker's restart backoff is a
-# pending proposal (the 4b-restarts review, finding 6), not a ruled design;
-# the nightly schedule comes back with it, and the `schedule` values below
-# are what it then runs. Each run keeps its claims
-# (failover-claims-<profile>-<n>), as ci's failover jobs keep theirs for the
-# claims ledger, and a failed run ends with a line naming the failed check,
-# as ci's cluster jobs do.
+# Every night: the ha profile's whole sequence, once, on one install (no
+# inputs: the `schedule` values below). ci's ha failover runs the classes
+# in two parts, each on an install of its own, so this run is the one that
+# takes every class in turn on the same install. The NIGHT classes above
+# are not on the schedule: broker-crash-loop would fail every night by
+# construction (the kubelet's restart backoff, 10, 20, 40, 80 s, puts the
+# fifth crash at least 80 s out, past the class's 60 s), and stays by hand.
+# Each run keeps its claims (failover-claims-<profile>-<n>), as ci's
+# failover jobs keep theirs for the claims ledger, and a failed run ends
+# with a line naming the failed check, as ci's cluster jobs do.
 name: failover-repeat
 
 on:
+  schedule:
+    - cron: "17 7 * * *"
   workflow_dispatch:
     inputs:
       profiles:
@@ -75,9 +78,9 @@ jobs:
         working-directory: .
         # The night's: no inputs, so its own profile, count and classes.
         env:
-          PROFILES: ${{ github.event_name == 'schedule' && 'tolerant' || inputs.profiles }}
+          PROFILES: ${{ github.event_name == 'schedule' && 'ha' || inputs.profiles }}
           REPEAT: ${{ github.event_name == 'schedule' && '1' || inputs.repeat }}
-          FAILURE: ${{ github.event_name == 'schedule' && 'broker-crash-loop' || inputs.failure }}
+          FAILURE: ${{ github.event_name == 'schedule' && '' || inputs.failure }}
           SDK_REF: ${{ inputs.sdk_ref }}
         run: |
           # Each profile named once, in the order given.

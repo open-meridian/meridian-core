@@ -101,9 +101,19 @@ import textwrap
 # ── What runs today, every job of it (the merge queue's tier) ──────────────
 
 # ci-local's stage legs after the images and compile jobs (ci.yaml `stages`).
+# A leg's limit in minutes is ci.yaml's 45 where none is given. The stores
+# leg's and the tests leg's, cut from one leg, by the rule for the cluster
+# runs below: half again the slowest green run, rounded up to five. Over the
+# 40 green runs of the one leg on 2026-12-05 to 08, the slowest was 31.1
+# minutes (run 47826709264), of which test-store took 17.8 and the steps
+# before make 1.9: the stores leg 1.9 + 17.8 + 0.1 for the gate and the
+# report = 19.8, half again 29.7, so 30; the tests leg the rest, 31.1 - 17.8
+# = 13.3, half again 19.95, so 20. Re-set by that rule, down as well as up,
+# once they have green runs of their own.
 STAGE_LEGS = [
     {"stage": "settings-page", "artifacts": "images settings-binary", "images": "runtime settings-binary"},
-    {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop"},
+    {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20},
+    {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30},
     {"stage": "sdk first-run image", "artifacts": "images", "images": "runtime interop version-check"},
 ]
 # The stages the static, images and compile jobs run, every run.
@@ -172,7 +182,25 @@ CLUSTERS = [
     {"target": "e2e-cluster-scaled", "agents": 3, "timeout": 30},
     {"target": "e2e-cluster-reconfigure", "agents": 3, "timeout": 35},
     {"target": "e2e-cluster-failover", "profile": "tolerant", "timeout": 30},
-    {"target": "e2e-cluster-failover", "profile": "ha", "agents": 3, "timeout": 50},
+    # The ha run in two, each on an install of its own with half the
+    # failure classes (FAILURE=, in the order the whole run takes them); the
+    # whole run on one install is failover-repeat's. Part 2 holds the writer
+    # groups and rebalance, which run.py runs after every class it is asked
+    # for only where `rebalance` is among them. Their halves, from the whole
+    # run's classes on merge-queue run 48090195120: part 1, 647 s of
+    # classes; part 2, 74 + 127 s of classes and 448 s of writer groups and
+    # rebalance, 649 s. Each limit by the rule above, from the slowest green
+    # whole run of 47 (33.7 minutes, run 47898105246): its install, to the
+    # first class, 693 s; its part 1 classes, 624 s; its end, after the last
+    # class, 94 s: 1411 s, 23.5 minutes; half again 35.3, so 40. Part 2 the
+    # same: 693 + 618 + 94 = 1405 s, 23.4 minutes, so 40. Re-set by the rule,
+    # down as well as up, once they have green runs.
+    {"target": "e2e-cluster-failover", "profile": "ha", "part": 1, "agents": 3, "timeout": 40,
+     "failure": "lake-writer,bor-writer,street-writer,instrument-writer,split-brain,node-freeze,node,zone,"
+                "network-policy,db-primary,broker,bit-rot,torn-write,volume-lost,replica-rot,order-plugin,"
+                "memory-pressure,noisy-plugin,apiserver"},
+    {"target": "e2e-cluster-failover", "profile": "ha", "part": 2, "agents": 3, "timeout": 40,
+     "failure": "standing-coordinator,write-ahead-bound,rebalance"},
     # The ha upgrade in place from the chart published last (v31b item 7,
     # the volume pods' upgrade proof), on the failover runs' cluster, now
     # with a fresh ha install where restricted is enforced before it, and a
@@ -190,20 +218,23 @@ CLUSTERS = [
 
 def cluster_name(run: dict) -> str:
     """The job's name, as ci.yaml names it: a required check's name."""
-    extra = (f", {run['profile']}" if run.get("profile") else "") + (f", k3s {run['k3s']}" if run.get("k3s") else "")
+    extra = ((f", {run['profile']}" if run.get("profile") else "") + (f", part {run['part']}" if run.get("part") else "")
+             + (f", k3s {run['k3s']}" if run.get("k3s") else ""))
     return f"e2e-cluster-k3d ({run['target']}{extra})"
 
 
 # ── The pull request's tier ────────────────────────────────────────────────
 
 # Every pull request: the checks and lint, the images and the compile, the
-# unit and integration tests and the dashboards' suites, and one base install.
+# unit and integration tests, the stores' and the dashboards' suites, and one
+# base install.
 FAST = {
-    "stages": ["tests dashboards"],
+    "stages": ["tests dashboards", "stores"],
     "harness": [],
     "clusters": ["e2e-cluster-k3d (e2e-cluster)"],
 }
-FAILOVER = ["e2e-cluster-k3d (e2e-cluster-failover, tolerant)", "e2e-cluster-k3d (e2e-cluster-failover, ha)",
+FAILOVER = ["e2e-cluster-k3d (e2e-cluster-failover, tolerant)", "e2e-cluster-k3d (e2e-cluster-failover, ha, part 1)",
+            "e2e-cluster-k3d (e2e-cluster-failover, ha, part 2)",
             "e2e-cluster-k3d (e2e-cluster-scaled)", "e2e-cluster-k3d (e2e-cluster-reconfigure)",
             "e2e-cluster-k3d (e2e-cluster-upgrade, ha)"]
 ALL_CLUSTERS = [cluster_name(run) for run in CLUSTERS]
@@ -1145,7 +1176,7 @@ def self_test() -> int:
     # A docs-only pull request: the fast tier alone.
     docs = plan("pull_request", ["INSTALL.md"])
     assert docs["full"] == "false"
-    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests dashboards"]
+    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests dashboards", "stores"]
     assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
     assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
     assert len(json.loads(docs["clusters_left"])["include"]) == len(CLUSTERS) - 1
