@@ -74,15 +74,18 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     was_cfg = git(root, "show", f"{base}:{CONFIG}")
     if was_cfg:
         then = tomllib.loads(was_cfg)
-        for key, name in (("size_exempt", lambda e: e), ("size_interim", lambda e: e.get("path", ""))):
+        # S7's run-elsewhere targets likewise: a target joins in the open.
+        for rule, key, name in (("S2", "size_exempt", lambda e: e),
+                                ("S2", "size_interim", lambda e: e.get("path", "")),
+                                ("S7", "ignored_run_by", lambda e: e)):
             before, after = then.get(key, []), cfg.get(key, [])
             if before == after:
                 continue
             if not trailers:
-                failures.append(f"S2: {CONFIG}'s {key} changed with no `{TRAILER}` trailer saying why")
+                failures.append(f"{rule}: {CONFIG}'s {key} changed with no `{TRAILER}` trailer saying why")
             for entry in after:
                 if entry not in before and not any(str(name(entry)) in line for line in trailers):
-                    failures.append(f"S2: {name(entry)} is new in {CONFIG}'s {key} with no `{TRAILER}` "
+                    failures.append(f"{rule}: {name(entry)} is new in {CONFIG}'s {key} with no `{TRAILER}` "
                                     "trailer line naming it")
         # S13's scope: a store crate leaves it in the open.
         for crate in sorted(set(then.get("store_crates", [])) - set(cfg.get("store_crates", []))):

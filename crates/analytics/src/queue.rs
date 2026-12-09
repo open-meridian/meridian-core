@@ -186,7 +186,7 @@ mod tests {
     /// is delivered and acknowledged, and the lake's write-ahead stream is
     /// not answered to it at all.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a JetStream cluster on the generated permissions: MERIDIAN_TEST_JETSTREAM_CLUSTER_URL_ANALYTICS"]
+    #[ignore = "needs a JetStream cluster on the generated permissions: make test-jetstream runs it"]
     async fn the_queue_runs_end_to_end_under_the_analytics_credential() {
         let url = std::env::var("MERIDIAN_TEST_JETSTREAM_CLUSTER_URL_ANALYTICS").unwrap();
         let mut units = Err(String::new());

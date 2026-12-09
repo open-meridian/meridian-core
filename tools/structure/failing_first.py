@@ -5,11 +5,33 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from pathlib import Path
 
 from .common import change_base, git, range_lines, text_of
 
 FAILING_FIRST = re.compile(r"^Failing-First:\s*(\S+?)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(\[[^\]]*\])?$")
+QUEUE_REF = re.compile(r"^(?:refs/heads/)?gh-readonly-queue/[^/]+(?:/[^/]+)*/pr-(\d+)-[0-9a-f]{40}$")
+
+
+def queue_branch(repository: str, ref: str) -> tuple[str | None, str]:
+    """A merge queue's run: its pull request's head ref, read with `gh api`
+    from the PR number in the queue's ref (gh-readonly-queue/<base>/pr-<N>-
+    <sha>), as (branch, what was said); (None, why) where it is no queue's
+    ref or the pull request could not be read."""
+    m = QUEUE_REF.match(ref)
+    if not m:
+        return None, f"{ref} is no merge queue's ref (gh-readonly-queue/<base>/pr-<N>-<sha>)"
+    try:
+        out = subprocess.run(["gh", "api", f"repos/{repository}/pulls/{m.group(1)}", "--jq", ".head.ref"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"pull request {m.group(1)} of {repository} could not be read: {e}"
+    branch = out.stdout.strip()
+    if out.returncode != 0 or not branch:
+        return None, (f"pull request {m.group(1)} of {repository} could not be read: "
+                      f"{out.stderr.strip() or 'no head ref'}")
+    return branch, f"pull request {m.group(1)}'s branch is {branch}"
 
 
 def branch_of(root: Path, given: str | None = None) -> str:

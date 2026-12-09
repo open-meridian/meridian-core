@@ -14,6 +14,8 @@ by hand. Standard library only.
     python3 tools/code_structure.py baselines --base <ref>
     python3 tools/code_structure.py blocking [--write]
     python3 tools/code_structure.py failing-first --base <ref> [--branch <name>]
+    python3 tools/code_structure.py queue-branch <queue ref>
+    python3 tools/code_structure.py quarantine
     python3 tools/code_structure.py --self-test
 
 Each reads its settings from tools/code-structure.toml:
@@ -37,6 +39,9 @@ Each reads its settings from tools/code-structure.toml:
                       (tools/check_one_clock.py)
     store_crates      S13: the store crates, by package name
     blocking_baseline S13: each store crate file's blocking calls, a ratchet
+    quarantine        S7: the tests held out of the runs, a row each (test,
+                      since, owner, reason, ends)
+    ignored_run_by    S7: the make targets whose recipes run ignored tests
 
 S4  INTERIM(vNN): reason. A marker is `INTERIM(` then a version (v31a, v32),
     `):` and a reason. A marker whose version is the roadmap version or
@@ -82,7 +87,15 @@ S7  A fix names the test that failed first: every `Failing-First: <file>::
     holds the name and that the change touches; a branch named `fix-...`
     carries one. The branch is the one --branch gives (a merge queue's run
     passes its pull request's head ref, which its event does not carry),
-    else CI's head ref, else the local branch.
+    else CI's head ref, else the local branch; queue-branch reads that pull
+    request's branch from the queue's ref, with `gh api`.
+    A test held out of the runs (an `#[ignore]`, a per-test retry override
+    in .config/nextest.toml, a pytest skip or xfail) is run elsewhere, its
+    reason naming a make target in ignored_run_by whose recipe runs ignored
+    tests selecting it, or it has a row in the quarantine file with its
+    owner, a crate's directory, and its end, a version (S4's due rule; a
+    reason's INTERIM(vNN) is its end). A row whose test is gone, or run,
+    fails.
 S13 A store crate's shipped code (store_crates) blocks no async worker: each
     call of `std::thread::sleep` (a bare `sleep` brought by `use` from
     std::thread included; tokio's `sleep` is not one) and of tokio's
@@ -104,10 +117,11 @@ from pathlib import Path
 
 from structure.baselines import check_baselines
 from structure.blocking import check_blocking
-from structure.failing_first import branch_of, check_failing_first
+from structure.failing_first import branch_of, check_failing_first, queue_branch
 from structure.interims import check_interims
 from structure.licences import check_licences
 from structure.pins import check_pins
+from structure.quarantine import check_quarantine
 from structure.selftest import self_test
 from structure.shellouts import check_shellouts
 from structure.size import check_size
@@ -149,6 +163,17 @@ def main(argv: list[str]) -> int:
             return 2
         given = argv[argv.index("--branch") + 1] if "--branch" in argv else None
         found = check_failing_first(root, argv[argv.index("--base") + 1], branch_of(root, given))
+    elif command == "queue-branch":
+        if len(argv) != 2:
+            return 2
+        branch, said = queue_branch(cfg["repository"], argv[1])
+        if branch is None:
+            print(f"S7: {said}", file=sys.stderr)
+            return 1
+        print(branch)
+        return 0
+    elif command == "quarantine":
+        found = check_quarantine(root, cfg)
     elif command == "baselines":
         if "--base" not in argv:
             return 2

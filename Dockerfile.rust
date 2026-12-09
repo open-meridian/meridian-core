@@ -335,10 +335,12 @@ FROM ${SETTINGS_BINARY} AS settings-binary-from
 # A plugin's Settings pages served for a real browser (make e2e-settings-page):
 # the dashboard's unit-test binary, whose ignored server
 # (crates/dashboard-bin/src/tests/admin/served.rs) stands up its own world in-process,
-# on the runtime image so it serves the kit that image carries.
+# on the runtime image so it serves the kit that image carries. The test it
+# runs is named where it is run, in the make's recipe (S7: a run elsewhere
+# is read from the runner).
 FROM ${RUNTIME_IMAGE} AS settings-page
 COPY --from=settings-binary-from /settings-page /usr/local/bin/settings-page
-ENTRYPOINT ["settings-page", "--ignored", "--exact", "tests::admin::served::serve_a_plugins_settings_pages_for_a_browser", "--nocapture"]
+ENTRYPOINT ["settings-page"]
 
 # The build's report (make report-build; S8): what a change rebuilds and
 # what it costs. The gate's debug build of the workspace, as check and fast

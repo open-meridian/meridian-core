@@ -2306,7 +2306,7 @@ mod tests {
     /// (ruling 729): `cargo test -p meridian-dashboard-base -- --ignored
     /// a_page_with_a_long_tab_row`.
     #[test]
-    #[ignore]
+    #[ignore = "writes a page for a browser to check the tab row fits: by hand (ruling 729)"]
     fn a_page_with_a_long_tab_row() {
         let Ok(out) = std::env::var("MERIDIAN_TABS_OUT") else {
             return;

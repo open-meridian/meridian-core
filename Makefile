@@ -9,7 +9,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-blocking check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -467,7 +467,11 @@ licence-check-test:
 #   S7  check-failing-first: every `Failing-First: <file>::<test name>`
 #       line names a test in a file the change touches, and a `fix-` branch
 #       carries one (a merge queue's run is given its pull request's branch:
-#       --branch);
+#       FAILING_FIRST_BRANCH, from CI);
+#   S7  check-quarantine: every test held out of the runs (an #[ignore], a
+#       per-test retry override in .config/nextest.toml, a pytest skip or
+#       xfail) is run by a target in ignored_run_by whose recipe selects it,
+#       or has a row in tools/quarantine.tsv with its owner and its end;
 #   S13 check-blocking: each store crate file's thread::sleep and
 #       block_in_place, counted against tools/blocking-baseline.tsv; none
 #       new, no row rises (S12's count is check-one-clock's);
@@ -478,7 +482,7 @@ licence-check-test:
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
 # Core's checks are in tools/structure/, one module per rule; a check the
 # SDK's or the CLI's tools/code_structure.py also holds is kept the same by hand.
-check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-blocking check-baselines
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
@@ -497,7 +501,11 @@ check-size:
 	@$(PY) tools/code_structure.py size --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 
 check-failing-first:
-	@$(PY) tools/code_structure.py failing-first --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+	@$(PY) tools/code_structure.py failing-first --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))" \
+		$${FAILING_FIRST_BRANCH:+--branch "$$FAILING_FIRST_BRANCH"}
+
+check-quarantine:
+	@$(PY) tools/code_structure.py quarantine
 
 check-blocking:
 	@$(PY) tools/code_structure.py blocking
@@ -2288,7 +2296,8 @@ e2e-settings-page: runtime-image settings-binary-image
 	for pass in all fit; do \
 		development=0; [ "$$pass" = fit ] && development=1; \
 		docker run -d --name settings-page --network $(SETTINGS_NET) -e MERIDIAN_SETTINGS_DEVELOPMENT=$$development \
-			$(SETTINGS_PAGE_IMAGE) >/dev/null; \
+			$(SETTINGS_PAGE_IMAGE) --ignored --exact tests::admin::served::serve_a_plugins_settings_pages_for_a_browser \
+			--nocapture >/dev/null; \
 		session=""; \
 		for i in $$(seq 1 60); do \
 			session="$$(docker logs settings-page 2>/dev/null | sed -n 's/^SESSION=//p')"; \

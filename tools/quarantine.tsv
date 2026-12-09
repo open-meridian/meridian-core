@@ -1,0 +1,25 @@
+# S7: the tests held out of the runs (tools/code_structure.py quarantine; CLAUDE.md, "Code structure").
+# One row a test, `<file>::<test name>`: since when, the component that must fix it (a crate's
+# directory), why, and the version it ends at, from the ruling that placed its fix.
+test	since	owner	reason	ends
+crates/bor/tests/postgres.rs::a_head_whose_digest_is_not_its_last_entrys_is_named_by_the_scrub	2026-11-27	bor	v31a item 7.1: the scrub, placed in v32 (18)	v32
+crates/bor/tests/postgres.rs::a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_of_group_one	2026-11-28	bor	a known gap until v32 item 1: the writer-group raise	v32
+crates/bor/tests/postgres.rs::an_entry_put_in_the_chain_without_a_digest_is_named_by_the_scrub	2026-11-27	bor	v31a item 7.1: the scrub, placed in v32 (18)	v32
+crates/bor/tests/postgres.rs::an_entry_put_past_the_head_without_a_digest_is_named_by_the_scrub_and_not_replayed	2026-11-27	bor	v31a item 7.1: the scrub, placed in v32 (18)	v32
+crates/bus/tests/nats.rs::a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it	2026-11-21	bus	a known gap, the asker read from the reply inbox; v32.8 turns it green	v32
+crates/changes/src/members.rs::a_member_at_the_raised_count_there_at_the_first_look_is_newer	2026-11-28	changes	a known gap until v32 item 1: the writer-group raise	v32
+crates/changes/src/members.rs::a_writer_of_another_group_at_the_raised_count_is_newer	2026-11-28	changes	a known gap until v32 item 1: the writer-group raise	v32
+crates/config/src/plugins/unanswered/tests.rs::a_create_made_late_lands_after_the_remove_that_follows_its_lost_answer	2026-12-06	config	the residue of v32 condition (i), covered by v32's (ii) and (iii)	v32
+crates/lake/tests/postgres.rs::a_batch_from_the_stream_commits_on_the_synchronous_standby	2026-11-27	lake	v31a item 7.5: placed in v32 lake (2)	v32
+crates/lake/tests/postgres.rs::a_long_history_written_under_reads_stays_within_its_lock_budget	2026-11-23	lake	the lock budget's known gaps (v31a.17); its build is v32 item 2 (decisions, 2026-11-23)	v32
+crates/lake/tests/postgres.rs::a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_row_is_kept_once	2026-11-28	lake	a known gap until v32 item 1: the writer-group raise	v32
+crates/lake/tests/postgres.rs::a_write_refused_and_answered_is_not_recorded_when_the_lakes_place_is_taken_back	2026-11-27	lake	v31a item 7.4: placed in v32 lake (2)	v32
+crates/member/tests/postgres/database_rights.rs::a_logins_statement_on_another_stores_tables_is_refused	2026-12-01	member	F14, per-login database rights in place of the serving role's, land at v32.8	v32
+crates/member/tests/postgres/database_rights.rs::each_components_login_has_a_connection_limit	2026-12-01	member	F14, each login's connection limit from its connections row, lands at v32.8	v32
+crates/sim/src/f2.rs::sweep	2026-11-20	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32
+crates/sim/src/groups.rs::sweep	2026-11-20	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32
+crates/sim/src/moves.rs::sweep	2026-11-20	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32
+crates/sim/src/noreplay.rs::sweep	2026-12-05	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32
+crates/sim/src/routing/tests.rs::sweep	2026-12-08	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32
+crates/sim/src/timeline.rs::sweep	2026-11-20	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32
+crates/sim/src/token.rs::sweep	2026-12-05	sim	the seed sweep, run by nobody: SIM_SEEDS is set by no target or workflow; ends where the 500-seed NIGHT job lands, v32 item 14 (CTO, 2026-12-09)	v32

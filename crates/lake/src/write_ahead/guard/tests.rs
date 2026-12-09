@@ -1305,7 +1305,7 @@ async fn a_look_at_a_stream_on_one_server_names_its_leader() {
 /// stream standing for the test after it, which the target runs once it
 /// has stopped two of the servers.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream cluster of three: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream cluster of three: make test-jetstream runs it"]
 async fn a_look_at_a_stream_on_three_servers_names_its_leader() {
     let context = a_look_at_a_stream_made_on(3).await;
     let mut stream = context
@@ -1331,7 +1331,7 @@ async fn a_look_at_a_stream_on_three_servers_names_its_leader() {
 /// stream and the target has stopped two of the three servers, the one at
 /// MERIDIAN_TEST_JETSTREAM_URL left running.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream cluster of three, two stopped: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream cluster of three, two stopped: make test-jetstream runs it"]
 async fn a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound() {
     use meridian_bus::write_ahead::subject;
     let context = real_broker().await;

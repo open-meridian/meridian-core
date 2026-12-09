@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,10 +11,11 @@ from pathlib import Path
 
 from .baselines import check_baselines
 from .blocking import check_blocking
-from .failing_first import branch_of, check_failing_first
+from .failing_first import branch_of, check_failing_first, queue_branch
 from .interims import check_interims
 from .licences import check_licences
 from .pins import check_pins
+from .quarantine import check_quarantine
 from .shellouts import check_shellouts
 from .size import check_size
 
@@ -439,6 +441,11 @@ def self_test() -> int:
                any("size_exempt changed with no `Baseline-Change:`" in f for f in found))
         expect("S2: a new size_exempt glob not named in a trailer fails",
                any("src/* is new in tools/code-structure.toml's size_exempt" in f for f in found))
+        runner = configured(f'size_exempt = ["gen/*"]\nsize_interim = [\n  {entry},\n]\n'
+                            'ignored_run_by = ["later"]\n', "a runner")
+        expect("S7: a target joining ignored_run_by with no trailer naming it fails",
+               any("S7: later is new in tools/code-structure.toml's ignored_run_by" in f
+                   for f in check_baselines(root, runner, "HEAD~1")))
 
         # S7: a fix names the test that failed first.
         test_file = "src/a_tests.rs"
@@ -448,9 +455,28 @@ def self_test() -> int:
         change({"src/c.rs": "// c\n"}, "fix, no line")
         expect("S7: a fix with no Failing-First line fails",
                any("is a fix" in f for f in check_failing_first(root, "trunk", "fix-the-fill")))
-        expect("S7: a merge queue's run of a fix, given its pull request's branch, with no line fails",
-               any("fix-the-fill is a fix" in f
-                   for f in check_failing_first(root, "trunk", branch_of(root, "fix-the-fill"))))
+        # The queue's run: its pull request's branch read from its ref, by a
+        # stand-in gh that knows pull request 7 alone.
+        stand_in = root / ".bin"
+        stand_in.mkdir()
+        (stand_in / "gh").write_text('#!/bin/sh\ncase "$*" in "api repos/o/x/pulls/7 "*) echo fix-the-fill ;;\n'
+                                     '  *) echo "HTTP 404: Not Found" >&2; exit 1 ;; esac\n', encoding="utf-8")
+        (stand_in / "gh").chmod(0o755)
+        path_was = os.environ["PATH"]
+        os.environ["PATH"] = f"{stand_in}{os.pathsep}{path_was}"
+        try:
+            queue = "refs/heads/gh-readonly-queue/main/pr-{}-" + "a" * 40
+            branch, _ = queue_branch("o/x", queue.format(7))
+            expect("S7: a merge queue's run reads its pull request's branch from its ref", branch == "fix-the-fill")
+            expect("S7: a merge queue's run of a fix with no line fails, as its pull request's run does",
+                   any("fix-the-fill is a fix" in f
+                       for f in check_failing_first(root, "trunk", branch_of(root, branch))))
+            branch, said = queue_branch("o/x", queue.format(8))
+            expect("S7: a queue's pull request that cannot be read is said, never passed unread",
+                   branch is None and "pull request 8 of o/x could not be read: HTTP 404" in said)
+            expect("S7: a ref that is no queue's names no branch", queue_branch("o/x", "refs/heads/main")[0] is None)
+        finally:
+            os.environ["PATH"] = path_was
         expect("S7: a change that is not a fix needs no line", check_failing_first(root, "trunk", "the-fill") == [])
         change({test_file: "fn keeps_the_fill() {}\n"}, "fix\n\nFailing-First: src/a_tests.rs::no_such_test")
         expect("S7: a line naming a test that isn't there fails",
@@ -470,6 +496,65 @@ def self_test() -> int:
         expect("S7: a pytest id with its class and case holds", check_failing_first(root, "trunk", "fix-x") == [])
         expect("S7: a base that is not there fails rather than passing unread",
                any("not a commit here" in f for f in check_failing_first(root, "origin/nowhere", "fix-x")))
+
+        # S7: a test held out of the runs is run by a listed target, or has a row.
+        held = dict(cfg, quarantine="tools/q.tsv", ignored_run_by=["runs", "all-of-it"])
+        q_head = "test\tsince\towner\treason\tends\n"
+        q_row = "crates/q/src/lib.rs::kept_out\t2026-12-09\tq\tv40 item 1 fixes it\tv40\n"
+        lib_rs = ('#[cfg(test)]\nmod tests {{\n    #[test]\n    #[ignore = "{}"]\n    fn run_there() {{}}\n\n'
+                  '    #[test]\n    #[ignore = "{}"]\n    fn kept_out() {{}}\n}}\n')
+        write("crates/q/Cargo.toml", '[package]\nname = "meridian-q"\n')
+        write("crates/q/src/lib.rs", lib_rs.format("needs a server: make runs runs it", "a known gap"))
+        write("crates/q/tests/postgres.rs", '#[test]\n#[ignore = "the whole binary: make all-of-it"]\nfn every() {}\n')
+        write("Makefile", "runs: helper\n\t@x run --rm tests run-tests -p meridian-q --lib -- --ignored --exact "
+                          "tests::run_there --nocapture >log 2>&1 \\\n\t\t|| exit 1\nhelper:\n\t@true\n"
+                          "all-of-it: inner\ninner:\n\t@run-tests -p meridian-q --test postgres -- --include-ignored\n")
+        write("tools/q.tsv", q_head + q_row)
+        expect("S7: a test its listed target runs, and one with its row, hold", check_quarantine(root, held) == [])
+
+        def q(name: str, wanted: str, cfg_q: dict | None = None) -> None:
+            expect(f"S7: {name}", any(wanted in f for f in check_quarantine(root, cfg_q or held)))
+            write("crates/q/src/lib.rs", lib_rs.format("needs a server: make runs runs it", "a known gap"))
+            write("tools/q.tsv", q_head + q_row)
+
+        write("tools/q.tsv", q_head)
+        q("a held-out test with no row fails", "`crates/q/src/lib.rs::kept_out` is held out of the runs (a known gap) "
+                                               "with no row")
+        write("crates/q/src/lib.rs", lib_rs.format("needs a server: MERIDIAN_URL", "a known gap"))
+        q("a variable alone is no run elsewhere", "`crates/q/src/lib.rs::run_there` is held out of the runs "
+                                                  "(needs a server: MERIDIAN_URL) with no row")
+        write("crates/q/src/lib.rs", lib_rs.format("run later: make someday", "a known gap"))
+        q("a target not in ignored_run_by fails", "names make someday, which is not in ignored_run_by")
+        write("crates/q/src/lib.rs", lib_rs.format("needs a server: make runs", "a known gap").replace(
+            "fn run_there", "fn run_here"))
+        q("a listed target whose recipe does not select the test fails",
+          "whose recipe runs no ignored test selecting tests::run_here")
+        write("tools/q.tsv", q_head + q_row.replace("\tq\t", "\t\t"))
+        q("a row with no owner fails", "`crates/q/src/lib.rs::kept_out` has no owner")
+        write("tools/q.tsv", q_head + q_row.replace("\tv40\n", "\t\n"))
+        q("a row with no end fails", "`crates/q/src/lib.rs::kept_out` has no end")
+        write("tools/q.tsv", q_head + q_row.replace("\tv40\n", "\tv31a\n"))
+        q("a row due at the roadmap version fails", "was to end at v31a")
+        write("crates/q/src/lib.rs", lib_rs.format("needs a server: make runs runs it", "INTERIM(v41): a gap"))
+        q("a row's end differs from its reason's marker fails", "ends v40, but its reason's marker is INTERIM(v41)")
+        write("tools/q.tsv", q_head + q_row + q_row.replace("kept_out", "fixed_since"))
+        q("a row whose test is gone fails", "`crates/q/src/lib.rs::fixed_since` is not held out of the runs")
+        write("tools/q.tsv", q_head + q_row + "crates/q/src/lib.rs::run_there\t2026-12-09\tq\tr\tv40\n")
+        q("a row for a test a listed target runs fails", "`crates/q/src/lib.rs::run_there` is not held out")
+        write("tools/q.tsv", q_head + q_row.replace("\tq\t", "\tnobody\t"))
+        q("a row whose owner is no component fails", "owner nobody is no component")
+        q("a listed target that runs no ignored test fails", "names make helper, whose recipe runs no ignored test",
+          dict(held, ignored_run_by=["runs", "all-of-it", "helper"]))
+        write(".config/nextest.toml", "[[profile.ci.overrides]]\nfilter = 'test(=flaky)'\nretries = 3\n")
+        q("a per-test retry override with no row fails", "`.config/nextest.toml::test(=flaky)` is held out")
+        write(".config/nextest.toml", "[profile.ci]\nretries = 1\n")
+        mark = "@pytest.mark." + "xfail"
+        write("tests/test_q.py", f"import pytest\n\n\n{mark}\ndef test_late():\n    assert False\n")
+        q("a pytest xfail with no row fails", "`tests/test_q.py::test_late` is held out")
+        write("tests/test_q.py", "def test_late():\n    if True:\n        " + "pytest." + "skip('later')\n")
+        q("a pytest skip inside a test with no row fails", "`tests/test_q.py::test_late` is held out")
+        write("tests/test_q.py", "def test_late():\n    pass\n")
+        expect("S7: the quarantine holds again", check_quarantine(root, held) == [])
 
         # S13: a store crate's blocking calls, per file, a ratchet.
         stores = dict(cfg, store_crates=["meridian-x"], blocking_baseline="tools/blocking.tsv",
