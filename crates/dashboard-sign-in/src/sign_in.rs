@@ -55,6 +55,10 @@ pub struct SignIn {
     /// Whether cookies carry `Secure`: true whenever this dashboard is served
     /// over HTTPS, which is always outside a developer's machine.
     pub secure_cookies: bool,
+    /// This deployment's ID, as the chart names it (`MERIDIAN_DEPLOYMENT_ID`):
+    /// what keeps a session's own marker from matching across deployments.
+    /// Empty where nothing said it (a test, a local stack).
+    pub deployment_id: String,
     /// What custody connectors last said about their accounts and their
     /// connections, heard on the bus (W2.1, W2.8, W4.8).
     pub custody: Arc<crate::custody::Custody>,

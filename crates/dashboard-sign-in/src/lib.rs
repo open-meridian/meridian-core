@@ -9,6 +9,7 @@ pub mod database;
 pub mod delegation;
 pub mod directory;
 pub mod first_run;
+pub mod hint;
 pub mod in_flight;
 pub mod oidc;
 pub mod session;

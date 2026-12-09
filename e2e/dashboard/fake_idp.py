@@ -17,7 +17,14 @@ Endpoints beyond the protocol's, all under /e2e:
   POST /e2e/stale      the next ID token claims a sign-in from an hour ago
   POST /e2e/fresh      undo that
   POST /e2e/rotate     sign with a second key, and publish only the new one
-  GET  /e2e/issued     what was handed out, for a runner to assert on
+  POST /e2e/type       who the person types at the next login page (person=ben)
+  GET  /e2e/issued     what was handed out, and what each sign-in was asked
+                       with, for a runner to assert on
+
+Its own session, as a provider keeps one: the browser it answered carries
+a cookie naming who signed in there. It honours `prompt=login` by asking
+again, and the person may then type somebody else's name (/e2e/type). That
+is the stand-in's reading of the parameter; each real provider has its own.
 """
 import base64
 import hashlib
@@ -48,7 +55,8 @@ PEOPLE = {
     "ben": {"sub": "8813", "name": "Ben Okafor", "groups": ["meridian-staff"]},
 }
 
-STATE = {"stale": False, "rotated": False, "issued": [], "pending": {}}
+STATE = {"stale": False, "rotated": False, "issued": [], "pending": {}, "asked": [],
+         "typing": None}
 LOCK = threading.Lock()
 
 
@@ -154,26 +162,44 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/authorize":
             code = base64.urlsafe_b64encode(os.urandom(12)).rstrip(b"=").decode()
+            hint = (fields.get("login_hint") or [""])[0]
+            cookies = dict(
+                part.strip().split("=", 1)
+                for part in (self.headers.get("Cookie") or "").split(";")
+                if "=" in part
+            )
             with LOCK:
+                STATE["asked"].append({
+                    "login_hint": fields.get("login_hint"),
+                    "prompt": fields.get("prompt"),
+                    "max_age": fields.get("max_age"),
+                    "session": cookies.get("fake_idp_session"),
+                })
+                # Who types at the login page, if the runner said; else who
+                # the hint names (by key or email); else the default person.
+                typed, STATE["typing"] = STATE["typing"], None
+                person = PEOPLE.get(typed) or PEOPLE.get(hint) or next(
+                    (p for p in PEOPLE.values() if f"{p['sub']}@example.org" == hint),
+                    {"sub": SUBJECT, "name": NAME, "groups": GROUPS},
+                )
                 STATE["pending"][code] = {
                     "nonce": (fields.get("nonce") or [""])[0],
                     "stale": STATE["stale"],
-                    "person": PEOPLE.get(
-                        (fields.get("login_hint") or [""])[0],
-                        {"sub": SUBJECT, "name": NAME, "groups": GROUPS},
-                    ),
+                    "person": person,
                 }
             back = (fields.get("redirect_uri") or [""])[0]
             state = (fields.get("state") or [""])[0]
             where = f"{back}?code={urllib.parse.quote(code)}&state={urllib.parse.quote(state)}"
             self.send_response(302)
             self.send_header("Location", where)
+            # The provider's own session in this browser, as a real one keeps.
+            self.send_header("Set-Cookie", f"fake_idp_session={person['sub']}; Path=/; HttpOnly")
             self.end_headers()
             return None
 
         if path == "/e2e/issued":
             with LOCK:
-                return self.reply(200, {"issued": STATE["issued"]})
+                return self.reply(200, {"issued": STATE["issued"], "asked": STATE["asked"]})
 
         return self.reply(404, {"error": "not found"})
 
@@ -192,6 +218,11 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 STATE["stale"] = False
             return self.reply(200, {"stale": False})
+
+        if path == "/e2e/type":
+            with LOCK:
+                STATE["typing"] = (fields.get("person") or [None])[0]
+            return self.reply(200, {"typing": STATE["typing"]})
 
         if path == "/e2e/rotate":
             # From here on, tokens carry the second kid and /jwks offers only

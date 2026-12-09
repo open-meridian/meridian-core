@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 /// The bar page, the delegations' pages, the OAuth endpoints and the
 /// password reset.
+mod again;
 mod bar;
 mod delegations;
 mod oauth;
@@ -65,6 +66,7 @@ pub(in crate::tests::web) fn app_with(
                 accounts: None,
                 sign_in_failures: Default::default(),
                 secure_cookies: true,
+                deployment_id: String::new(),
                 custody: Arc::default(),
                 health: Arc::default(),
                 kit: None,

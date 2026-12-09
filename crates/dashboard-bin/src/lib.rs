@@ -33,7 +33,7 @@ pub use meridian_dashboard_admin::{
 // The base's and sign-in's modules, by the paths they had here.
 pub use meridian_dashboard_base::{brand, clock, custody, health, html, kit, records, terminal};
 pub use meridian_dashboard_sign_in::{
-    accounts, database, delegation, directory, first_run, in_flight, oidc, session, sign_in,
+    accounts, database, delegation, directory, first_run, hint, in_flight, oidc, session, sign_in,
 };
 
 #[cfg(test)]

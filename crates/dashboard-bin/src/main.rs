@@ -599,6 +599,7 @@ fn run() -> Result<(), String> {
                     accounts: accounts.clone(),
                     sign_in_failures: Default::default(),
                     secure_cookies,
+                    deployment_id: var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
                     custody,
                     health,
                     kit,
