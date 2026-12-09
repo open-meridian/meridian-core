@@ -94,9 +94,11 @@ def parse_toml(path: pathlib.Path) -> dict:
     return data
 
 
-def workspace(root: pathlib.Path) -> tuple[dict[str, str], dict[str, set[str]]]:
+def workspace(root: pathlib.Path, tables: tuple[str, ...] = ("dependencies", "dev-dependencies", "build-dependencies"),
+              ) -> tuple[dict[str, str], dict[str, set[str]]]:
     """The workspace's crates, by directory under crates/ -> package name, and
-    each package's workspace dependencies (normal, dev and build)."""
+    each package's workspace dependencies in tables (normal, dev and build;
+    tools/job_map.py reads the linked ones alone)."""
     members = parse_toml(root / "Cargo.toml").get("workspace", {}).get("members", [])
     if isinstance(members, str):  # the fallback parser's flat value
         members = re.findall(r'"([^"]+)"', members) or [m.strip() for m in members.strip("[]").split(",")]
@@ -111,7 +113,7 @@ def workspace(root: pathlib.Path) -> tuple[dict[str, str], dict[str, set[str]]]:
     deps: dict[str, set[str]] = {}
     for name, manifest in manifests.items():
         found = set()
-        for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+        for table in tables:
             found |= {d for d in manifest.get(table, {}) if d in names}
         deps[name] = found - {name}
     return by_dir, deps

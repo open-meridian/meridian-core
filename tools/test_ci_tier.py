@@ -1,0 +1,526 @@
+"""tools/ci_tier.py's self-test: the tiers' plans, the job map's selection,
+the check's reading of ci.yaml, and the planted cases a merge queue's run must
+never take as a proof, run through the workflow's own steps where they can be.
+Run by `python3 tools/ci_tier.py --self-test`.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import textwrap
+
+import job_map
+from ci_tier import *  # noqa: F403 -- the self-test reads the module whole
+
+CI_TIER = str(pathlib.Path(__file__).resolve().parent / "ci_tier.py")
+
+
+# ── The planted cases: what the queue must never take as a proof ──────────
+
+T1, T2 = "1" * 40, "2" * 40                 # trees
+HEAD_SHA, OTHER_SHA = "a" * 40, "b" * 40    # commits the branch carried
+READ = {"cli": "c" * 40, "platform": "d" * 40, "sdk": "e" * 40, "chart": "0.1.512"}
+NOW = datetime.datetime(2026, 11, 30, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def green(**result: str) -> dict:
+    """Every job of the table succeeded, but those named."""
+    return {job: {"result": result.get(job.replace("-", "_"), "success")} for job in PROOF_JOBS}
+
+
+def written(**changed) -> tuple[dict[str, str] | None, str]:
+    """The proof a full, green, first-attempt pull request's run from this
+    repository writes, with the changes named."""
+    run = dict(event="pull_request", attempt="1", same_repo=True, full="true", needs=green(), tree=T1,
+               commit=HEAD_SHA, run="46430261544", repository="open-meridian/meridian-core", read=dict(READ),
+               now=NOW - datetime.timedelta(hours=1))
+    run.update(changed)
+    return proof_record(**run)
+
+
+def planted_writes() -> list[tuple[str, bool]]:
+    """Each case, and whether it was refused as it must be: no proof."""
+    return [
+        ("2: a fast-tier pull request's run (its plan not every job) records no proof",
+         written(full="false")[0] is None),
+        ("3: a run with a failed job records no proof", written(needs=green(e2e_cluster_k3d="failure"))[0] is None),
+        ("3: a run with a job cancelled by a newer push records no proof",
+         written(needs=green(stages="cancelled"))[0] is None),
+        ("3: a run with a job that timed out records no proof", written(needs=green(e2e_harness="failure"))[0] is None),
+        ("3: a run with a job skipped (a fast tier's placeholder) records no proof",
+         written(needs=green(e2e_cluster_arm64="skipped"))[0] is None),
+        ("3: a run whose job's result is not given records no proof",
+         written(needs={job: r for job, r in green().items() if job != "compile"})[0] is None),
+        ("4: a run whose claims-check failed records no proof", written(needs=green(claims_check="failure"))[0] is None),
+        ("4: a run whose footprint-judge failed records no proof",
+         written(needs=green(footprint_judge="failure"))[0] is None),
+        ("5: a run green on attempt 2 records no proof", written(attempt="2")[0] is None),
+        ("6: a workflow_dispatch run records no proof", written(event="workflow_dispatch")[0] is None),
+        ("7: a pull request's run from a fork records no proof", written(same_repo=False)[0] is None),
+        ("a run that did not read its chart records no proof", written(read={**READ, "chart": ""})[0] is None),
+    ]
+
+
+BASE_SHA = "f" * 40                        # the queue's base, main
+PROVED = "46430261544"                      # the run written() names
+
+
+def candidate(version: str = f"0.1.900+{HEAD_SHA[:COMMIT_ABBREV]}", annotations: dict | None = None, **changed) -> dict:
+    """A candidate as `release-candidate.sh read` says it: tagged by the
+    run written() describes, with the changes named."""
+    record, _ = written(**changed)
+    return {"annotations": dict(record or {}) if annotations is None else annotations, "version": version}
+
+
+def reused(store: dict | None = None, **changed) -> tuple[str, str]:
+    """decide() for the merge queue's run of tree T1, carrying HEAD_SHA onto
+    BASE_SHA, on READ, at NOW, over a store of candidates by (tree, image):
+    by default both, tagged by a full green pull request's run an hour ago."""
+    held = {(T1, image): candidate() for image in CANDIDATES} if store is None else store
+    run = dict(event="merge_group", base=BASE_SHA, first_parent=BASE_SHA, changed=["crates/bor/src/lib.rs"],
+               tree=T1, commit=HEAD_SHA, repository="open-meridian/meridian-core", current=dict(READ),
+               reader=lambda tree, image: held.get((tree, image)), now=NOW)
+    run.update(changed)
+    return decide(**run)
+
+
+def both(**changed) -> dict:
+    return {(T1, image): candidate(**changed) for image in CANDIDATES}
+
+
+def planted_reuses() -> list[tuple[str, str]]:
+    """Each case, and the run it would reuse: none, or it is not refused."""
+    hour = datetime.timedelta(hours=1)
+    told = lambda at: reused(now=at)  # noqa: E731 -- the proof, read again
+    return [
+        ("1: main moved after the pull request's run: this tree has no candidate", reused(tree=T2)[0]),
+        ("2-7: a candidate tagged again by a run that recorded no proof carries none",
+         reused(both(annotations={}))[0]),
+        ("2-7: a candidate whose proof lacks a field", reused({k: {**c, "annotations": {
+            key: value for key, value in c["annotations"].items() if not key.endswith(".sdk")}}
+            for k, c in both().items()})[0]),
+        ("5: a proof that says attempt 2", reused(both(annotations={
+            **candidate()["annotations"], PROOF_PREFIX + "attempt": "2"}))[0]),
+        ("6: a proof that says workflow_dispatch", reused(both(annotations={
+            **candidate()["annotations"], PROOF_PREFIX + "event": "workflow_dispatch"}))[0]),
+        ("7: a proof of another repository's run (a fork's)", reused(both(repository="someone/meridian-core"))[0]),
+        ("a proof of another format", reused(both(annotations={
+            **candidate()["annotations"], PROOF_PREFIX + "format": "2"}))[0]),
+        ("8: a proof for a different tree, under this tree's tag", reused(both(tree=T2))[0]),
+        ("8: a proof naming another commit than the one the branch carried", reused(both(commit=OTHER_SHA))[0]),
+        ("9: the CLI's main moved", reused(current={**READ, "cli": "9" * 40})[0]),
+        ("9: the platform's main moved", reused(current={**READ, "platform": "9" * 40})[0]),
+        ("9: the SDK's branch moved", reused(current={**READ, "sdk": "9" * 40})[0]),
+        ("9: a chart was published since", reused(current={**READ, "chart": "0.1.513"})[0]),
+        ("9: this run did not read its chart", reused(current={**READ, "chart": ""})[0]),
+        ("9: this run read its chart as no version, and a forged proof says the same",
+         reused(both(annotations={**candidate()["annotations"], PROOF_PREFIX + "chart": "latest"}),
+                current={**READ, "chart": "latest"})[0]),
+        ("10: the proof is older than a day", reused(both(now=NOW - 25 * hour))[0]),
+        ("10: the proof is dated after this run", reused(both(now=NOW + hour))[0]),
+        ("11: the analytics image's candidate is missing", reused({(T1, CANDIDATES[0]): candidate()})[0]),
+        ("11: the runtime image's candidate is missing", reused({(T1, CANDIDATES[1]): candidate()})[0]),
+        ("11: the version does not name the commit the branch carried",
+         reused(both(version=f"0.1.900+{OTHER_SHA[:COMMIT_ABBREV]}"))[0]),
+        ("11: the version names the commit by more characters than publish does",
+         reused(both(version=f"0.1.900+{HEAD_SHA[:COMMIT_ABBREV + 1]}"))[0]),
+        ("11: the version names the commit by fewer characters than publish does",
+         reused(both(version=f"0.1.900+{HEAD_SHA[:COMMIT_ABBREV - 1]}"))[0]),
+        ("11: the version names no commit", reused(both(version="0.1.900"))[0]),
+        ("11: the two candidates carry different runs' proofs",
+         reused({(T1, CANDIDATES[0]): candidate(), (T1, CANDIDATES[1]): candidate(run="46430261545")})[0]),
+        ("12: the registry does not answer", reused({})[0]),
+        ("12: release-candidate.sh fails", str(read_candidate(T1, "r", ("false",)))),
+        ("12: release-candidate.sh says what is not JSON", str(read_candidate(T1, "r", ("sh", "-c", "echo no")))),
+        ("12: release-candidate.sh says JSON that is not a candidate",
+         str(read_candidate(T1, "r", ("sh", "-c", "echo '[1]'")))),
+        ("12: release-candidate.sh runs out of time",
+         str(read_candidate(T1, "r", ("sh", "-c", "sleep 5"), seconds=1))),
+        ("12: release-candidate.sh is not there", str(read_candidate(T1, "r", ("/nonexistent/release-candidate.sh",)))),
+        ("13: the queue's changes touch .github/", reused(changed=[".github/workflows/ci.yaml"])[0]),
+        ("13: the queue's changes touch tools/ci_tier.py", reused(changed=["crates/x.rs", "tools/ci_tier.py"])[0]),
+        ("13: the queue's changes touch tools/release-candidate.sh",
+         reused(changed=["tools/release-candidate.sh"])[0]),
+        ("13: the queue's changes could not be read", reused(changed=None)[0]),
+        # A group of more than one pull request is carried by the tree key:
+        # its tree is none of theirs, so no candidate is keyed by it. The
+        # first-parent check is a second wall, kept so a later ruleset
+        # change cannot open it.
+        ("14: a group of more than one: its tree is no pull request's, so no candidate is keyed by it",
+         reused(tree=T2)[0]),
+        ("14: the queue commit's first parent is not its base", reused(first_parent=OTHER_SHA)[0]),
+        ("1: a candidate whose proof a run that failed a job on its tree withdrew", reused(both(annotations={}))[0]),
+        ("a pull request's run reuses nothing", reused(event="pull_request")[0]),
+        ("15: ci-local reads the proof again and it does not hold",
+         "x" if not verify(PROVED, NOW.strftime(WHEN), lambda at: reused(both(now=NOW - 25 * hour), now=at),
+                           NOW + datetime.timedelta(minutes=3)) else ""),
+        ("15: ci-local is told another run than the proof names",
+         "x" if not verify("46430261545", NOW.strftime(WHEN), told, NOW) else ""),
+        ("15: ci-local is told no run", "x" if not verify("", NOW.strftime(WHEN), told, NOW) else ""),
+        ("15: ci-local is told a time it cannot read", "x" if not verify(PROVED, "now", told, NOW) else ""),
+        ("15: ci-local is told a time long before now",
+         "x" if not verify(PROVED, (NOW - 2 * hour).strftime(WHEN), told, NOW) else ""),
+        ("15: ci-local is told a time after now", "x" if not verify(PROVED, (NOW + hour).strftime(WHEN), told, NOW)
+         else ""),
+    ]
+
+
+def git_env() -> dict[str, str]:
+    """A git of its own: none of the caller's GIT_ settings (a hook's), and
+    a name to commit under."""
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def git_in(repo: str, *args: str) -> str:
+    return subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false", *args], capture_output=True, text=True,
+                          check=True, env=git_env()).stdout.strip()
+
+
+def queued(repo: str, base: str, path: str, text: str, onto: str = "") -> tuple[str, str]:
+    """The merge queue's commit of a pull request that writes `text` to
+    `path` on `base`, merged onto `onto` (`base` where none), checked out:
+    the commit it carries, and that commit's tree."""
+    git_in(repo, "checkout", "-q", "--detach", base)
+    (pathlib.Path(repo) / path).parent.mkdir(parents=True, exist_ok=True)
+    (pathlib.Path(repo) / path).write_text(text, encoding="utf-8")
+    git_in(repo, "add", path)
+    git_in(repo, "commit", "-q", "-m", "a change")
+    head = git_in(repo, "rev-parse", "HEAD")
+    git_in(repo, "checkout", "-q", "--detach", onto or base)
+    git_in(repo, "merge", "-q", "--no-ff", "-m", "the queue's", head)
+    return head, git_in(repo, "rev-parse", "HEAD^{tree}")
+
+
+def stand_in(aside: str, head: str, tree: str, **proof: str) -> None:
+    """The candidate the stand-in release-candidate.sh says at every read:
+    tagged an hour ago by a full green run that proves `tree` carrying
+    `head`, with the proof's fields named changed."""
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+    record, _ = proof_record("pull_request", "1", True, "true", green(), tree, head, PROVED, "o/meridian-core",
+                             dict(READ), now)
+    record.update({PROOF_PREFIX + key: value for key, value in proof.items()})
+    (pathlib.Path(aside) / "candidate.json").write_text(
+        json.dumps({"annotations": record, "version": f"0.1.900+{head[:COMMIT_ABBREV]}"}), encoding="utf-8")
+
+
+def queue_repo(repo: str, aside: str) -> str:
+    """A repository whose base holds this file, the modules it imports and a stand-in
+    release-candidate.sh that says aside/candidate.json: the base."""
+    tools = pathlib.Path(repo) / "tools"
+    tools.mkdir(parents=True)
+    for name in ("ci_tier.py", "job_map.py", "pre_push.py"):
+        (tools / name).write_text((pathlib.Path(__file__).parent / name).read_text(encoding="utf-8"), encoding="utf-8")
+    (tools / "release-candidate.sh").write_text(f"#!/bin/sh\ncat '{aside}/candidate.json'\n", encoding="utf-8")
+    (tools / "release-candidate.sh").chmod(0o755)
+    git_in(aside, "init", "-q", repo)
+    git_in(repo, "add", "tools")
+    git_in(repo, "commit", "-q", "-m", "the base")
+    return git_in(repo, "rev-parse", "HEAD")
+
+
+REUSE_ARGS = ["--registry", "ghcr.io/o", "--repository", "o/meridian-core",
+              *(arg for name in INPUTS for arg in (f"--{name}", READ[name]))]
+
+
+def reuse_said(script: str, repo: str, base: str) -> tuple[str, str]:
+    """`<script> reuse`, the merge queue's, run in `repo`: what it says."""
+    done = subprocess.run([sys.executable, script, "reuse", "--event", "merge_group", "--base", base, *REUSE_ARGS],
+                          capture_output=True, text=True, cwd=repo, env=git_env())
+    return done.stdout, done.stderr
+
+
+def step_said(workflow: str, job: str, step_id: str, repo: str, aside: str, **env: str) -> tuple[int, str, str]:
+    """A step of `workflow`, by its job and id, run in `repo` as the runner
+    runs it: its exit status, what it adds to $GITHUB_OUTPUT, and its log."""
+    step = step_of(jobs_of(workflow).get(job, ""), step_id)
+    found = re.search(r"(?m)^        run: \|\n", step)
+    lines = []
+    for line in step[found.end():].splitlines() if found else []:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        lines.append(line)
+    output = pathlib.Path(aside) / "github_output"
+    output.write_text("", encoding="utf-8")
+    done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                           textwrap.dedent("\n".join(lines)) or "exit 9"], capture_output=True, text=True, cwd=repo,
+                          env={**git_env(), "OWNER": "o", "REPOSITORY": "o/meridian-core", "RUNNER_TEMP": aside,
+                               "GITHUB_OUTPUT": str(output), **{name.upper(): READ[name] for name in INPUTS}, **env})
+    return done.returncode, output.read_text(encoding="utf-8"), done.stdout + done.stderr
+
+
+def self_test() -> int:
+    assert job_map.self_test() == 0
+    queue = plan("merge_group", None)
+    assert queue["full"] == "true" and len(json.loads(queue["clusters"])["include"]) == len(CLUSTERS)
+    assert queue["clusters_left_any"] == "false" and queue["harness_left_any"] == "false"
+    # A docs-only pull request: the fast tier alone.
+    docs = plan("pull_request", ["INSTALL.md"])
+    assert docs["full"] == "false"
+    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests dashboards", "stores"]
+    assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
+    assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
+    assert len(json.loads(docs["clusters_left"])["include"]) == len(CLUSTERS) - 1
+    # The run's summary names what it leaves to the queue, each left cluster
+    # run said not to have run though its check passes.
+    said = left(docs)
+    assert "e2e-cluster-k3d (e2e-cluster-oidc) -- shows as passed, not run" in said
+    assert "e2e-cluster-k3d (e2e-cluster) " not in said and "e2e-cluster-k3d (e2e-cluster, arm64)" in said
+    assert "None: every job runs" in left(queue)
+    # Failover's paths select its runs; CI's own, everything; unreadable, everything.
+    fo = plan("pull_request", ["e2e/failover/run.py"])
+    names = {cluster_name(r) for r in json.loads(fo["clusters"])["include"]}
+    assert set(FAILOVER) <= names and "e2e-cluster-k3d (e2e-cluster-oidc)" not in names
+    # A store's migrations, in a crate of their own, select its harness suite.
+    for path, suite in [("crates/bor-migrations/migrations/0099_x.sql", "orders"),
+                        ("crates/lake-migrations/migrations/0099_x.sql", "lake"),
+                        ("crates/street-migrations/migrations/0099_x.sql", "tickets")]:
+        assert suite in select([path]).get("harness", []), path
+    # The crates the dashboard is built from select what the dashboard does.
+    for path in ["crates/dashboard-base/src/html.rs", "crates/dashboard-sign-in/src/session.rs",
+                 "crates/dashboard-admin/src/plugins.rs", "crates/dashboard-pages/src/web.rs",
+                 "crates/dashboard-mcp/src/mcp.rs", "crates/dashboard-bin/src/router.rs",
+                 "crates/dashboard-migrations/migrations/0099_x.sql"]:
+        assert "settings-page" in select([path]).get("stages", []), path
+        assert "e2e-cluster-k3d (e2e-cluster-oidc)" in select([path]).get("clusters", []), path
+    # The crates changed select the jobs declaring a binary they are linked
+    # into, from the workspace graph; a crate under every binary, every job
+    # that declares one, and no k3s run; a path in no crate, everything.
+    clock = select(["crates/clock/src/lib.rs"])
+    assert "e2e-cluster-k3d (e2e-cluster-failover, ha, part 1)" in clock["clusters"], clock
+    assert not any("k3s" in name for name in clock["clusters"]) and clock["harness"] == ["lake", "orders", "tickets"]
+    assert select(["crates/bor/src/lib.rs"])["harness"] == ["orders"]
+    assert select(["crates/launcher/src/lib.rs"])["full"]
+    # The pull request's unit tests: the crates changed and those depending
+    # on them, with a library whose tests are built; the queue's, all of them.
+    assert plan("pull_request", ["crates/bor/src/lib.rs"])["unit_tests"] == "meridian-bor meridian-conductor-bin"
+    assert plan("pull_request", ["INSTALL.md"])["unit_tests"] == "none" and queue["unit_tests"] == "all"
+    assert plan("pull_request", [".github/workflows/ci.yaml"])["full"] == "true"
+    assert plan("pull_request", None)["full"] == "true"
+    assert plan("workflow_dispatch", ["INSTALL.md"])["full"] == "true"
+    # A pull request into a stage branch runs everything, whatever it touches
+    # (ruling 205: the stage branch has no merge queue); one into main, its tier.
+    assert plan("pull_request", ["INSTALL.md"], base_ref="c30d")["full"] == "true"
+    assert plan("pull_request", ["INSTALL.md"], base_ref="main")["full"] == "false"
+    # The head commit's `Ci-Tier: full` asks a pull request for everything;
+    # nothing else it says does, and it asks nothing of the queue's plan.
+    assert plan("pull_request", ["INSTALL.md"], asked="full")["full"] == "true"
+    assert "Ci-Tier: full" in plan("pull_request", ["INSTALL.md"], asked="full")["why"]
+    for other in ("", "fast", "Full", "full,fast"):
+        assert plan("pull_request", ["INSTALL.md"], asked=other)["full"] == "false", other
+    assert plan("merge_group", None, asked="fast")["full"] == "true"
+    with tempfile.TemporaryDirectory() as repo:
+        def commit(message: str) -> str:
+            subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty",
+                            "-m", message], check=True,
+                           env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            return subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            assert asked_tier(commit("a change\n\nCi-Tier: full\n")) == "full"
+            assert asked_tier(commit("a change\n\nCi-Tier: full, later\n")) != "full"
+            assert asked_tier(commit("a change, Ci-Tier: full in the subject")) == ""
+            assert asked_tier(commit("a change\n\nCi-Tier: full\nCi-Tier: fast\n")) == "full,fast"
+            assert asked_tier(commit("a change")) == ""
+            assert asked_tier("not-a-commit") == ""
+        finally:
+            os.chdir(cwd)
+    # Every cluster name a rule names is a cluster run.
+    for _, adds in RULES:
+        for name in adds.get("clusters", []):
+            assert name in ALL_CLUSTERS, name
+        for leg in adds.get("stages", []):
+            assert any(leg == s["stage"] for s in STAGE_LEGS), leg
+    # The outside inputs: each a full SHA (the chart, a version) or empty;
+    # the SDK checked out at its commit where read, at its ref where not.
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    read = inputs({"cli": sha, "platform": sha, "sdk": sha, "chart": "0.1.512"}, "v0.43.0")
+    assert (read["sdk_ref"], read["chart"], read["unread"]) == (sha, "0.1.512", ""), read
+    unread = inputs({"cli": "", "platform": "main", "sdk": sha[:12], "chart": "latest"}, "v0.43.0")
+    assert [unread[name] for name in INPUTS] == ["", "", "", ""], unread
+    assert (unread["sdk_ref"], unread["unread"]) == ("v0.43.0", "cli platform sdk chart"), unread
+    # The proof: written by a full, green, first-attempt run, and by no other.
+    record, _ = written()
+    assert record is not None and record[PROOF_PREFIX + "tree"] == T1 and record[PROOF_PREFIX + "commit"] == HEAD_SHA
+    assert {key[len(PROOF_PREFIX):] for key in record} == {"format", "tree", "commit", "run", "attempt", "event",
+                                                           "repository", "time", *INPUTS}, record
+    assert written(event="merge_group", same_repo=False)[0] is not None
+    for case, refused in planted_writes():
+        assert refused, f"planted case not refused: {case}"
+    # The reuse: a full green run's proof of this tree and these inputs,
+    # from a pull request's run or the queue's, both candidates naming the
+    # commit carried, is reused, and holds when ci-local reads it again.
+    assert reused() == (PROVED, f"run {PROVED} proved tree {T1} on these inputs at 2026-11-30T11:00:00Z"), reused()
+    assert reused(both(event="merge_group"))[0] == PROVED
+    assert reused(both(now=NOW - datetime.timedelta(hours=23, minutes=59)))[0] == PROVED
+    assert reused(changed=[])[0] == PROVED
+    assert verify(PROVED, NOW.strftime(WHEN), lambda at: reused(now=at), NOW + datetime.timedelta(minutes=4)) == ""
+    for case, run in planted_reuses():
+        assert run in ("", "None"), f"planted case not refused: {case}"
+    # And it reaches no job: the plan of a queue's run that reuses carries
+    # every required check by name, and no other run's plan reuses.
+    plan_reused = plan("merge_group", [], proved_by=PROVED)
+    assert (plan_reused["reuse"], plan_reused["proved_by"], plan_reused["full"]) == ("true", PROVED, "true")
+    assert plan("merge_group", [], proved_by="")["reuse"] == "false"
+    assert plan("merge_group", [], proved_by="run 1")["reuse"] == "false"
+    assert plan("pull_request", [], proved_by=PROVED)["reuse"] == "false"
+    assert plan("workflow_dispatch", [], proved_by=PROVED)["reuse"] == "false"
+    # ci-local and the release candidate wait on the claims ledger's check
+    # and the footprint's judge: a workflow where either does not is refused.
+    here = pathlib.Path(__file__).resolve().parent.parent
+    workflow = (here / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+    stages = makefile_stages(here / "Makefile")
+    assert check_text(workflow, stages) == [], check_text(workflow, stages)
+    for job in ("ci-local", "release-candidate"):
+        for gate in GATING:
+            block = jobs_of(workflow)[job]
+            planted = workflow.replace(block, re.sub(rf", {gate}(?=[,\]])", "", block, count=1))
+            assert planted != workflow, (job, gate)
+            assert any(f"{job} does not wait on {gate}" in m for m in check_text(planted, stages)), (job, gate)
+    # A job added to the workflow and not to the proof's table, or one the
+    # job that tags does not wait on, is refused.
+    added = workflow.replace("\n  footprint-judge:\n", "\n  new-job:\n    runs-on: ubuntu-24.04\n\n  footprint-judge:\n")
+    assert any("['new-job']" in m for m in check_text(added, stages)), check_text(added, stages)
+    block = jobs_of(workflow)["release-candidate"]
+    unwaited = workflow.replace(block, block.replace(", stages,", ",", 1))
+    assert any("release-candidate does not wait on stages" in m for m in check_text(unwaited, stages))
+    # A job of the table that a reuse does not skip, or a step of static's
+    # that runs on one, is refused.
+    for job in ("e2e-cluster-k3d", "release-candidate", "footprint-judge"):
+        block = jobs_of(workflow)[job]
+        ungated = workflow.replace(block, block.replace(f" && {REUSE_GATE}", "", 1).replace(f"{REUSE_GATE}\n      && ", "", 1))
+        assert ungated != workflow, job
+        assert any(f"{job} is not skipped" in m for m in check_text(ungated, stages)), (job, check_text(ungated, stages))
+    block = jobs_of(workflow)["static"]
+    ungated = workflow.replace(block, block.replace("        if: env.RUN_STAGE == 'true'\n", "", 1))
+    assert any("static runs a step on a reuse" in m for m in check_text(ungated, stages))
+    # ci-local's reuse branch: a line of it taken out, or the queue's run it
+    # passes widened, is refused.
+    for needle in REUSE_PASSES:
+        planted = workflow.replace(needle, "true", 1)
+        assert planted != workflow and any(needle in m for m in check_text(planted, stages)), needle
+    # ci-local waits on every job of the table: one it does not is refused.
+    block = jobs_of(workflow)["ci-local"]
+    for job in ("e2e-cluster-arm64", "stages"):
+        planted = workflow.replace(block, re.sub(rf", {job}(?=[,\]])", "", block, count=1))
+        assert planted != workflow and any(f"ci-local does not wait on {job}" in m
+                                           for m in check_text(planted, stages)), job
+    # A job that carries a check's name, run where the plan leaves it none.
+    for carrier, gate in CARRIER_IF.items():
+        planted = workflow.replace(f"if: {gate}", "if: ${{ always() }}", 1)
+        assert planted != workflow and any(f"{carrier} does not run only" in m for m in check_text(planted, stages))
+    # The proof step: without the files' check, without continue-on-error,
+    # without its limit, or with one that no longer fits the job's, refused.
+    tier = jobs_of(workflow)["tier"]
+    proof = step_of(tier, "proof")
+    for needle, put in ((BLOB_GUARD[0], "for path in tools/release-candidate.sh; do"),
+                        (BLOB_GUARD[1], "true"), (BLOB_GUARD_FULL, "|| true"),
+                        ("continue-on-error: true\n        ", ""),
+                        ("timeout-minutes: 1\n        ", ""), ("timeout-minutes: 1\n", "timeout-minutes: 3\n")):
+        planted = workflow.replace(proof, proof.replace(needle, put, 1))
+        assert planted != workflow and check_text(planted, stages), needle
+    read = step_of(tier, "inputs")
+    planted = workflow.replace(read, read.replace("timeout 40 helm", "timeout 100 helm", 1))
+    assert planted != workflow and any("do not fit inside their steps' limits" in m
+                                       for m in check_text(planted, stages))
+    # ci-local's reading again: without the files' check, or with one that
+    # passes a difference, refused.
+    block = jobs_of(workflow)["ci-local"]
+    for needle, put in ((BLOB_GUARD[1], "true"), (BLOB_GUARD_RED, "|| true")):
+        planted = workflow.replace(block, block.replace(needle, put, 1))
+        assert planted != workflow and any("holding the files that read the proof" in m
+                                           for m in check_text(planted, stages)), needle
+    # The tree check: one that passes a stale branch on the queue, refused.
+    check_step = step_of(tier, "tree")
+    planted = workflow.replace(check_step, check_step.replace("exit 1", "exit 0", 1))
+    assert planted != workflow and any("tree is not its branch's" in m for m in check_text(planted, stages))
+    # The withdrawal: not waiting on a job of the table, not always, or
+    # unable to write the candidates, refused.
+    block = jobs_of(workflow)[WITHDRAW_JOB]
+    for old, new, said_ in ((", e2e-cluster-k3d,", ",", "does not wait on e2e-cluster-k3d"),
+                            ("${{ always()", "${{ success()", "if: always()"),
+                            ("packages: write", "packages: read", "packages: write")):
+        planted = workflow.replace(block, block.replace(old, new, 1))
+        assert planted != workflow and any(said_ in m for m in check_text(planted, stages)), old
+    # The version and publish name the commit alike, by COMMIT_ABBREV characters.
+    stamp = (here / "tools/release-candidate.sh").read_text(encoding="utf-8")
+    publish = (here / ".github/workflows/publish.yaml").read_text(encoding="utf-8")
+    assert abbrev_check(stamp, publish) == [], abbrev_check(stamp, publish)
+    assert abbrev_check(stamp.replace(f"--short={COMMIT_ABBREV} ", "--short ", 1), publish)
+    assert abbrev_check(stamp, publish.replace(f"--short={COMMIT_ABBREV} ", "--short ", 1))
+    assert abbrev_check(stamp, publish.replace(f"--short={COMMIT_ABBREV} ", "--short=9 ", 1))
+    # A withdrawal: wanted where a job of the table failed, on any event or
+    # attempt, and where the jobs cannot be read; not where all succeeded,
+    # nor where jobs were only cancelled or skipped.
+    assert withdraw_wanted(green(e2e_cluster_k3d="failure"))[0]
+    assert withdraw_wanted(green(ci_local="failure", stages="cancelled"))[0]
+    assert withdraw_wanted(None)[0] and withdraw_wanted([])[0]
+    assert not withdraw_wanted(green())[0]
+    assert not withdraw_wanted(green(stages="cancelled", e2e_harness="skipped"))[0]
+    assert not withdraw_wanted({**green(), "e2e-cluster-left": {"result": "failure"}})[0]
+    with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as aside:
+        base = queue_repo(repo, aside)
+        # The queue's run reuses a valid proof, end to end, and says one
+        # `proved_by=` line; a candidate's text that holds a line of its own
+        # adds none, and names no run.
+        head, tree = queued(repo, base, "crates/x.rs", "a change\n")
+        stand_in(aside, head, tree)
+        out, _ = reuse_said(CI_TIER, repo, base)
+        assert [line.partition("=")[0] for line in out.splitlines()] == ["proved_by", "decided_at"], out
+        assert out.startswith(f"proved_by={PROVED}\n"), out
+        stand_in(aside, head, tree, time=f"x\nproved_by={PROVED}")
+        out, log = reuse_said(CI_TIER, repo, base)
+        assert [line for line in out.splitlines() if line.startswith("proved_by=")] == ["proved_by="], out
+        assert [line.partition("=")[0] for line in out.splitlines()] == ["proved_by", "decided_at"], out
+        assert len(log.strip().splitlines()) == 1, log
+        # Through the workflow's own steps: the proof step reuses it, and
+        # ci-local's reading again holds, the files being the base's.
+        stand_in(aside, head, tree)
+        rc, said_, _ = step_said(workflow, "tier", "proof", repo, aside, BASE=base)
+        assert rc == 0 and re.search(rf"(?m)^proved_by={PROVED}$", said_), said_
+        at = re.search(r"(?m)^decided_at=(.*)$", said_).group(1)
+        rc, _, log = step_said(workflow, "ci-local", "verify", repo, aside, BASE=base, PROVED_BY=PROVED,
+                               DECIDED_AT=at)
+        assert rc == 0, log
+        # A stand-in withdrawn: the proof gone from the candidate, nothing reused.
+        withdrawn = json.loads((pathlib.Path(aside) / "candidate.json").read_text(encoding="utf-8"))
+        (pathlib.Path(aside) / "candidate.json").write_text(json.dumps({**withdrawn, "annotations": {}}),
+                                                             encoding="utf-8")
+        assert not re.search(r"(?m)^proved_by=[0-9]", step_said(workflow, "tier", "proof", repo, aside, BASE=base)[1])
+        # The guard: a change that drops this file from GUARDED passes its
+        # own guard and would reuse its own proof; the proof step, holding
+        # the file to the base's, reuses nothing, and ci-local fails.
+        text = pathlib.Path(CI_TIER).read_text(encoding="utf-8")
+        dropped = text.replace('GUARDED = (".github/*", "tools/ci_tier.py", ', 'GUARDED = (".github/*", ', 1)
+        assert dropped != text
+        head, tree = queued(repo, base, "tools/ci_tier.py", dropped)
+        stand_in(aside, head, tree)
+        assert reuse_said("tools/ci_tier.py", repo, base)[0].startswith(f"proved_by={PROVED}\n")
+        rc, said_, _ = step_said(workflow, "tier", "proof", repo, aside, BASE=base)
+        assert rc == 0 and not re.search(r"(?m)^proved_by=[0-9]", said_), said_
+        rc, _, log = step_said(workflow, "ci-local", "verify", repo, aside, BASE=base, PROVED_BY=PROVED,
+                               DECIDED_AT=at)
+        assert rc != 0 and "is not the base's" in log, log
+        # The tree: the queue commit of a branch up to date holds its tree;
+        # one behind main, or a commit with no second parent, fails the
+        # queue's run, and a pull request's run says so and passes.
+        queued(repo, base, "crates/z.rs", "z\n")
+        assert step_said(workflow, "tier", "tree", repo, aside, EVENT="merge_group")[0] == 0
+        moved, _ = queued(repo, base, "crates/main.rs", "main moved\n")
+        queued(repo, base, "crates/w.rs", "w\n", onto=moved)
+        assert step_said(workflow, "tier", "tree", repo, aside, EVENT="merge_group")[0] != 0
+        rc, _, log = step_said(workflow, "tier", "tree", repo, aside, EVENT="pull_request")
+        assert rc == 0 and "behind main: the queue will refuse it" in log, log
+        git_in(repo, "checkout", "-q", "--detach", base)
+        assert step_said(workflow, "tier", "tree", repo, aside, EVENT="merge_group")[0] != 0
+    print("ci_tier: self-test OK")
+    return 0

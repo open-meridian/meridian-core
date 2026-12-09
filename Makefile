@@ -218,8 +218,8 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 # The fast gate (accepted 2026-11-07; the pre-push hook runs it): ten minutes
 # or less on a warm cache, because CI on the pull request runs everything and
 # the merge queue decides what reaches main. Every push runs the checks that
-# need no image -- the contract diff, the mirror, the boundaries, the clock,
-# the test targets, the claims ledger -- and RustSec's advisories; the rest
+# need no image -- the contract diff, the mirror, the tiers and the job map, the boundaries,
+# the clock, the test targets, the claims ledger -- and RustSec's advisories; the rest
 # only when a path the branch changed against PRE_PUSH_BASE maps to them here:
 #
 #   rust      cargo fmt --check, clippy and the debug build of the workspace,
@@ -325,7 +325,7 @@ pre-push-run: GATE_BUDGETS_COLD = $(PRE_PUSH_BUDGETS_COLD)
 pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 	@$(GATE) finish
 
-pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
+pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
 	@$(GATE) end rust
@@ -623,12 +623,20 @@ build:
 # The run's own output is kept, and on a failure the failing tests' is
 # printed from it: a run on CI is not repeatable at will, and a test that
 # fails once must be named by the run it failed in, not by a second one.
+#
+# UNIT_TESTS, the crates whose unit tests run: `all` (or empty) every crate's,
+# `none` none, else those named; a pull request's CI run passes its plan's
+# (tools/ci_tier.py, from the workspace graph), the merge queue's all.
+UNIT_TESTS ?= all
+UNIT_TESTS_SOME = $(filter-out all,$(or $(strip $(UNIT_TESTS)),all))
+WIRING := run-tests -p meridian-conductor-bin --test it -- wiring::
+UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))),run-tests --workspace --lib && $(WIRING))
 test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
 	if docker run --rm -e NEXTEST_PROFILE=$(NEXTEST_PROFILE) -e MERIDIAN_JUNIT_DIR=/junit -v "$(CURDIR)/.junit:/junit" \
-	    $(TESTS_IMAGE) sh -c 'run-tests --workspace --lib && run-tests -p meridian-conductor-bin --test it -- wiring::' >$$log 2>&1; then \
-		rm -f $$log; echo "test OK: workspace tests pass"; \
+	    $(TESTS_IMAGE) sh -c '$(UNIT_TESTS_RUN)' >$$log 2>&1; then \
+		rm -f $$log; echo "test OK: $(if $(UNIT_TESTS_SOME),the unit tests of $(UNIT_TESTS),workspace tests) pass"; \
 	else \
 		echo "test FAILED; the failing tests and their output:" >&2; \
 		grep -E -e '---- .* stdout ----' -e 'panicked at' -e '^test .* FAILED$$' \

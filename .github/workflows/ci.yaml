@@ -97,6 +97,7 @@ jobs:
       sdk_ref: ${{ steps.inputs.outputs.sdk_ref }}
       chart: ${{ steps.inputs.outputs.chart }}
       full: ${{ steps.plan.outputs.full }}
+      unit_tests: ${{ steps.plan.outputs.unit_tests }}
       stage_names: ${{ steps.plan.outputs.stage_names }}
       harness: ${{ steps.plan.outputs.harness }}
       harness_any: ${{ steps.plan.outputs.harness_any }}
@@ -722,9 +723,12 @@ jobs:
           DOCKER_BUILDKIT: "1"
           STAGE: ${{ matrix.stage }}
           MERIDIAN_VERSION: ${{ needs.images.outputs.version }}
+          UNIT_TESTS: ${{ needs.tier.outputs.unit_tests }}
         # SHOTS: e2e-settings-page keeps a screenshot of each page and size
-        # it checks there, the Launch sheet's kept below.
-        run: make -k ci-stage STAGE="$STAGE" IMAGES=pulled MERIDIAN_VERSION="$MERIDIAN_VERSION" NEXTEST_PROFILE=ci SHOTS=.e2e-shots
+        # it checks there, the Launch sheet's kept below. UNIT_TESTS: the
+        # crates whose unit tests a pull request runs (the plan's, from the
+        # workspace graph); every crate's on the merge queue.
+        run: make -k ci-stage STAGE="$STAGE" IMAGES=pulled MERIDIAN_VERSION="$MERIDIAN_VERSION" NEXTEST_PROFILE=ci SHOTS=.e2e-shots UNIT_TESTS="$UNIT_TESTS"
 
       # A test that failed and then passed on its retry (nextest's ci
       # profile) named on the run and in its summary (tools/ci-flaky.py):
