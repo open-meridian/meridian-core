@@ -163,6 +163,10 @@ jobs:
           private-key: ${{ secrets.MERIDIAN_PLATFORM_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: meridian-platform
+          # Revoked by our own bounded step after its last use, not by the
+          # action's post step, which waits out the job's limit on a runner
+          # whose network died.
+          skip-token-revoke: true
 
       - uses: azure/setup-helm@v4
         with:
@@ -184,6 +188,12 @@ jobs:
           cli=$(read_sha meridian-cli main)
           platform=""
           [ -z "$PLATFORM_TOKEN" ] || platform=$(GH_TOKEN="$PLATFORM_TOKEN" read_sha meridian-platform main)
+          # The platform's token is read by nothing after this: revoked
+          # here, bounded inside this step's limit, never failing the run.
+          revoke() { timeout 10 curl -fsS -o /dev/null -X DELETE -H @- -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/installation/token" <<< "Authorization: Bearer $1"; }
+          [ -z "$PLATFORM_TOKEN" ] || revoke "$PLATFORM_TOKEN" \
+            || echo "::warning::the platform's token was not revoked; it expires within the hour"
           sdk=$(read_sha meridian-python "$SDK_REF")
           published=$(sed -n 's/^E2E_PUBLISHED_CHART ?= *//p' Makefile)
           chart=$(timeout 40 helm show chart "$published" 2>/dev/null | sed -n 's/^version: *//p' || true)
@@ -1060,6 +1070,10 @@ jobs:
           private-key: ${{ secrets.MERIDIAN_PLATFORM_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: meridian-platform
+          # Revoked by our own bounded step after its last use, not by the
+          # action's post step, which waits out the job's limit on a runner
+          # whose network died.
+          skip-token-revoke: true
 
       # The real platform, at its main as the tier job read it, as design's
       # gates read siblings. The token is not left behind for any later step.
@@ -1070,6 +1084,20 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
           path: workspace/meridian-platform
+
+      # The token is read by nothing after the checkout: revoked now, whatever
+      # came before, in a minute at most, and never failing the run -- it
+      # expires within the hour regardless.
+      - name: Revoke the platform's token
+        if: always() && steps.app-token.outputs.token != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          timeout 30 curl -fsS -o /dev/null -X DELETE -H @- -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/installation/token" <<< "Authorization: Bearer $TOKEN" \
+            || echo "::warning::the platform's token was not revoked; it expires within the hour"
 
       # The runtime and analytics images this run built, and for the backup
       # run the CLI's, which the images job built from meridian-cli's main.
@@ -1619,6 +1647,10 @@ jobs:
           private-key: ${{ secrets.MERIDIAN_PLATFORM_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: meridian-platform
+          # Revoked by our own bounded step after its last use, not by the
+          # action's post step, which waits out the job's limit on a runner
+          # whose network died.
+          skip-token-revoke: true
 
       - uses: actions/checkout@v4
         with:
@@ -1627,6 +1659,20 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
           path: workspace/meridian-platform
+
+      # The token is read by nothing after the checkout: revoked now, whatever
+      # came before, in a minute at most, and never failing the run -- it
+      # expires within the hour regardless.
+      - name: Revoke the platform's token
+        if: always() && steps.app-token.outputs.token != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          timeout 30 curl -fsS -o /dev/null -X DELETE -H @- -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/installation/token" <<< "Authorization: Bearer $TOKEN" \
+            || echo "::warning::the platform's token was not revoked; it expires within the hour"
 
       # Pinned, and checked against the release's own checksum; from
       # GitHub's cache where a run kept it (tools/ci-tools.txt).
