@@ -442,10 +442,13 @@ impl<T: Clone> Count<T> {
             }
         }
         // Nothing to be answered: the one read's answer, never a second read.
+        // Which read's end it waits for is marked before one is begun, so a
+        // read that could not begin -- no thread for it -- has ended it
+        // already, and it is refused at once, saying why.
+        let ended = now.ended;
         if !now.reading {
             self.read_off_the_askers_path(&mut now, turn, read);
         }
-        let ended = now.ended;
         while now.ended == ended {
             now = match until {
                 None => self.landed.wait(now).expect("a count is poisoned"),
@@ -489,9 +492,9 @@ impl<T: Clone> Count<T> {
     {
         now.reading = true;
         let (count, turn) = (self.clone(), turn.clone());
-        let begun = std::thread::Builder::new()
-            .name(format!("lake-count-{}", self.what))
-            .spawn(move || {
+        let begun = begin_thread(
+            std::thread::Builder::new().name(format!("lake-count-{}", self.what)),
+            move || {
                 let mut reading = Reading {
                     of: count.clone(),
                     changes: 0,
@@ -504,7 +507,8 @@ impl<T: Clone> Count<T> {
                 reading.changes = count.now.lock().expect("a count is poisoned").changes;
                 reading.began = Instant::now();
                 reading.end(read().map_err(|failed| failed.to_string()));
-            });
+            },
+        );
         if let Err(failed) = begun {
             now.reading = false;
             now.ended += 1;
@@ -512,6 +516,26 @@ impl<T: Clone> Count<T> {
             self.landed.notify_all();
         }
     }
+}
+
+/// A count's read begun on a thread of its own, or why none could be made.
+fn begin_thread(
+    builder: std::thread::Builder,
+    read: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_THREAD_FOR_A_COUNT.get() {
+        return Err(std::io::Error::other("none made, for a test"));
+    }
+    builder.spawn(read).map(drop)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test: no thread can be made for a count's read begun by this
+    /// thread's asking, as in a process at its limit of threads.
+    pub(crate) static NO_THREAD_FOR_A_COUNT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 struct Layer {

@@ -601,6 +601,49 @@ fn a_count_held_and_behind_within_its_bound_is_answered_from_memory_with_no_read
     asker.join().unwrap();
 }
 
+/// Review finding F6 (batch n): where no thread can be made for a count's
+/// read, its asker is refused at once, saying so, with a retry-after. It
+/// took its turn's mark after the failed beginning had already ended it, so
+/// it waited for another read that never came: to its request's end, then
+/// refused for having waited, or with no end to its wait, for ever.
+#[test]
+fn a_count_with_no_thread_to_read_it_on_is_refused_at_once_saying_so() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let asked = |until: Option<std::time::Duration>| {
+        let hot = hot.clone();
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            crate::hot::NO_THREAD_FOR_A_COUNT.set(true);
+            let began = std::time::Instant::now();
+            let asked = hot.quality_counts_within(
+                until.map(|until| began + until),
+                crate::hot::COUNTS_BEHIND_AT_MOST,
+            );
+            answered.send((asked.map(|_| ()), began.elapsed())).unwrap();
+        });
+        answer.recv_timeout(std::time::Duration::from_secs(5))
+    };
+    for until in [Some(std::time::Duration::from_secs(2)), None] {
+        let Ok((asked, waited)) = asked(until) else {
+            panic!("{until:?}: the asker waits for ever on a read never begun");
+        };
+        let refused = asked.expect_err("nothing to answer").on_the_bus();
+        assert!(
+            refused.contains("no thread to read it on"),
+            "{until:?}: {refused}"
+        );
+        assert!(
+            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
+            "{refused}"
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "{until:?}: it waited {waited:?}"
+        );
+    }
+}
+
 /// The record's reads of the listing's counts, each waiting once begun to
 /// be let go on: how many began, each one's beginning, and the letting go.
 fn gated_reads(
