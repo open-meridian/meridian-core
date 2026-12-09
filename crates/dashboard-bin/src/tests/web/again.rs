@@ -945,3 +945,55 @@ async fn another_replicas_use_is_read_before_a_held_copy_is_answered() {
         (T0 + 80 * SECOND + IDLE_NS) / 1_000_000
     );
 }
+
+#[tokio::test]
+async fn the_marker_is_never_answered_to_a_navigation() {
+    let app = app_with(Some(admins()), T0, T0);
+    let key = app.sessions.start(ADA, "Ada Park", vec![], T0);
+    let session = format!("__Host-{SESSION_COOKIE}={key}");
+    let with = |headers: &[(&'static str, &'static str)]| {
+        let mut request = Request::get(MARKER).header(COOKIE, &session);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.body(Body::empty()).unwrap()
+    };
+
+    // Typed into the address bar, or opened from a bookmark: refused, so the
+    // browser never draws it.
+    let typed = send(
+        &app,
+        with(&[
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ]),
+    )
+    .await;
+    assert_eq!(typed.status(), StatusCode::FORBIDDEN);
+    let body = body_of(typed).await;
+    assert!(!body.contains("marker\""), "{body}");
+    let followed = send(
+        &app,
+        with(&[
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "navigate"),
+        ]),
+    )
+    .await;
+    assert_eq!(followed.status(), StatusCode::FORBIDDEN);
+
+    // A page's own script, and the desktop's own process, which sends no
+    // Fetch Metadata: answered.
+    let script = send(
+        &app,
+        with(&[
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "cors"),
+        ]),
+    )
+    .await;
+    assert_eq!(script.status(), StatusCode::OK);
+    let desktop = send(&app, with(&[])).await;
+    assert_eq!(desktop.status(), StatusCode::OK);
+}

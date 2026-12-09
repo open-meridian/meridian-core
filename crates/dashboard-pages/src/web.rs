@@ -1039,12 +1039,18 @@ const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
 /// origin only -- a plugin's host is the same site, not the same origin --
 /// and never cached, drawn or logged. Reading it is not the person's use:
 /// the session is neither touched nor ended here. A table that cannot be
-/// read is said as a 503, never as "not signed in".
+/// read is said as a 503, never as "not signed in". A navigation to it is
+/// refused, so its answer is never drawn.
 async fn session_marker(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let site = headers
-        .get("sec-fetch-site")
-        .and_then(|value| value.to_str().ok());
-    let mut response = if site.is_some_and(|site| site != "same-origin" && site != "none") {
+    let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let site = fetch("sec-fetch-site");
+    // A typed or bookmarked address is a navigation, and its answer would be
+    // drawn. A read with no Fetch Metadata at all -- the desktop's own
+    // process -- is not one.
+    let navigated = fetch("sec-fetch-mode") == Some("navigate");
+    let mut response = if navigated
+        || site.is_some_and(|site| site != "same-origin" && site != "none")
+    {
         (
             StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({"error": "read from this dashboard's own pages only"})),
