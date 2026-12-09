@@ -485,6 +485,26 @@ async fn sign_in(
     headers: HeaderMap,
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
+    let reset = asked.get("reset").map(String::as_str) == Some("done");
+    let mut response = sign_in_answer(&app, &headers, &asked, reset);
+    // A hint not fit to offer is cleared where it is read, not carried to
+    // its age; and so is one carried to the form after a password reset,
+    // which may have been somebody else's.
+    if crate::hint::carried(&app, &headers) && (reset || crate::hint::of(&app, &headers).is_none())
+    {
+        response
+            .headers_mut()
+            .append(SET_COOKIE, crate::hint::cleared(&app));
+    }
+    response
+}
+
+fn sign_in_answer(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    asked: &HashMap<String, String>,
+    reset: bool,
+) -> Response {
     let now = app.clock.now_ns();
     if let Err(stale) = app.records.current(now) {
         return refused(&stale.to_string());
@@ -501,27 +521,21 @@ async fn sign_in(
     // is the point of 018: no redirect means no second address, and no issuer
     // whose URL has to resolve from a pod and a browser at once.
     if app.directory.is_some() || app.accounts.is_some() {
-        let notice = if asked.get("reset").map(String::as_str) == Some("done") {
-            "Your password is set. Sign in with it."
+        // After a reset, the plain form: the name this browser offered may
+        // be somebody else's than the account just reset.
+        let (notice, again) = if reset {
+            ("Your password is set. Sign in with it.", None)
         } else {
-            ""
+            ("", again_of(app, headers))
         };
-        let again = again_of(&app, &headers);
-        return Html(password_page(
-            &app,
-            "",
-            For::Browser,
-            notice,
-            again.as_ref(),
-        ))
-        .into_response();
+        return Html(password_page(app, "", For::Browser, notice, again.as_ref())).into_response();
     }
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
     };
     // The browser offers who signed in last: the page names them first,
     // and offers somebody else, before anybody is sent to the directory.
-    let again = again_of(&app, &headers);
+    let again = again_of(app, headers);
     if let (Some(again), false) = (&again, asked.contains_key("again")) {
         return Html(again_page(again)).into_response();
     }
@@ -529,7 +543,7 @@ async fn sign_in(
     let mut response = redirect(&url);
     response.headers_mut().insert(
         SET_COOKIE,
-        set_cookie(&app, SIGN_IN_COOKIE, &state, "/callback", 600),
+        set_cookie(app, SIGN_IN_COOKIE, &state, "/callback", 600),
     );
     response
 }

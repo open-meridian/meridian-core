@@ -1026,3 +1026,38 @@ async fn a_hint_that_would_draw_another_name_is_dropped() {
         Some(hint_for("ada@example.org"))
     );
 }
+
+#[tokio::test]
+async fn an_unfit_hint_is_cleared_where_it_is_read_and_a_fit_one_kept() {
+    let provider = stand_in().await;
+    let (oidc, _) = through(&provider, "DEP-again").await;
+    let form = app_holding_ada();
+    for app in [&oidc, &form] {
+        for unfit in [
+            format!("{HINT}=ada<b>"),
+            hint_for("ada\r\nX: 1"),
+            hint_for("ada\u{202E}nimda"),
+        ] {
+            let read = get_with(app, "/sign-in", &unfit).await;
+            let cleared = hint_set(&read).unwrap_or_else(|| panic!("cleared: {unfit}"));
+            assert!(cleared.contains("Max-Age=0"), "{cleared}");
+        }
+        let kept = get_with(app, "/sign-in", &hint_for("ada")).await;
+        assert!(hint_set(&kept).is_none(), "a fit hint is left as it is");
+    }
+}
+
+#[tokio::test]
+async fn after_a_password_reset_the_form_is_the_plain_one() {
+    let app = app_holding_ada();
+    // The browser offered somebody else than the account just reset.
+    let answered = get_with(&app, "/sign-in?reset=done", &hint_for("ben")).await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    let cleared = hint_set(&answered).expect("the offered name cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    let page = body_of(answered).await;
+    assert!(page.contains("Your password is set"), "{page}");
+    assert!(!page.contains("readonly"), "{page}");
+    assert!(!page.contains("value=\"ben\""), "{page}");
+    assert!(!page.contains("Sign in again as"), "{page}");
+}

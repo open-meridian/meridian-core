@@ -104,6 +104,12 @@ pub fn of(app: &SignIn, headers: &HeaderMap) -> Option<String> {
     decoded(&cookie(app, headers, HINT_COOKIE)?)
 }
 
+/// Whether a request carries a hint cookie at all, fit or not: one that is
+/// not fit is cleared where it is read.
+pub fn carried(app: &SignIn, headers: &HeaderMap) -> bool {
+    cookie(app, headers, HINT_COOKIE).is_some_and(|value| !value.is_empty())
+}
+
 /// The cookie a sign-in sets: the login name used, or, where there is none
 /// fit to keep, the previous one cleared -- so a hint never outlives a
 /// sign-in by somebody else.

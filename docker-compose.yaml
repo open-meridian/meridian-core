@@ -298,7 +298,9 @@ services:
       MERIDIAN_BROKER_URL: nats://dashboard-1:dashboard-1-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: dashboard-1
       MERIDIAN_DASHBOARD_LISTEN: 0.0.0.0:8080
-      MERIDIAN_DEPLOYMENT_ID: ${MERIDIAN_DEPLOYMENT_ID:-}
+      # Never empty: it keeps one person's session marker from matching
+      # across deployments. The same default as the plugins' below.
+      MERIDIAN_DEPLOYMENT_ID: ${MERIDIAN_DEPLOYMENT_ID:-DEP-local}
       MERIDIAN_DASHBOARD_URL: ${MERIDIAN_DASHBOARD_URL:-http://localhost:8088}
       # A directory to sign in against. Unset here, so the dashboard serves and
       # says nobody can sign in; the e2e targets set one of the three.
