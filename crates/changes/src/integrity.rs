@@ -124,17 +124,41 @@ pub fn scrub_late_after(every: Duration) -> Duration {
 }
 
 /// Since when a store's scrub has not completed, where it is late: the
-/// last completed run's end, when that is more than [`scrub_late_after`]
-/// before `now_ns`; None where the scrub is off, on time, or has not
-/// completed once (`not scrubbed yet`).
+/// last completed run's end -- or, where none has completed once, the
+/// store's first record, `first_record_ns` -- when that is more than
+/// [`scrub_late_after`] before `now_ns`; None where the scrub is off, on
+/// time, or has not completed once in a store too young for it to be late
+/// (`not scrubbed yet`). A store restored, or brought in already past the
+/// size a scrub can finish, is said late too (review finding F8).
 pub fn not_complete_since(
     last_scrub_at_ns: Option<i64>,
+    first_record_ns: Option<i64>,
     now_ns: i64,
     every: Option<Duration>,
 ) -> Option<i64> {
-    let (last, every) = (last_scrub_at_ns?, every?);
+    let (since, every) = (last_scrub_at_ns.or(first_record_ns)?, every?);
     let late = i64::try_from(scrub_late_after(every).as_nanos()).unwrap_or(i64::MAX);
-    (now_ns.saturating_sub(last) > late).then_some(last)
+    (now_ns.saturating_sub(since) > late).then_some(since)
+}
+
+/// A store's first record: when its first migration was applied, from its
+/// history table (`<prefix>_schema_migration`, or a store's own
+/// `schema_migration`), where it keeps one.
+fn first_record(client: &mut impl GenericClient, prefix: &str) -> Option<i64> {
+    let table = [
+        format!("{prefix}_schema_migration"),
+        "schema_migration".into(),
+    ]
+    .into_iter()
+    .find(|table| {
+        client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[table])
+            .is_ok_and(|row| row.get::<_, bool>(0))
+    })?;
+    client
+        .query_one(&format!("SELECT min(applied_at_ns) FROM {table}"), &[])
+        .ok()?
+        .get::<_, Option<i64>>(0)
 }
 
 /// What a scrub found wrong with one row: an `IntegrityFinding`.
@@ -333,9 +357,14 @@ pub fn last(
         &[],
     )?;
     let last_scrub_at_ns = scrub.as_ref().map(|row| row.get::<_, i64>(0));
+    let first_record_ns = match last_scrub_at_ns {
+        Some(_) => None,
+        None => first_record(client, prefix),
+    };
     Ok(serde_json::json!({
         "last_scrub_at_ns": last_scrub_at_ns,
-        "not_complete_since_ns": not_complete_since(last_scrub_at_ns, now_ns, scrub_every()),
+        "not_complete_since_ns":
+            not_complete_since(last_scrub_at_ns, first_record_ns, now_ns, scrub_every()),
         "checked": scrub.as_ref().map(|row| row.get::<_, i64>(1)),
         "filled": scrub.as_ref().map(|row| row.get::<_, i64>(2)),
         "findings": findings.iter().map(|row| serde_json::json!({
@@ -358,19 +387,25 @@ mod tests {
         let day = 86_400_000_000_000i64;
         let week = Some(Duration::from_secs(7 * 86_400));
         let last = Some(1_000 * day);
-        assert_eq!(not_complete_since(last, 1_000 * day + 7 * day, week), None);
-        assert_eq!(not_complete_since(last, 1_000 * day + 8 * day, week), None);
         assert_eq!(
-            not_complete_since(last, 1_000 * day + 8 * day + 1, week),
+            not_complete_since(last, None, 1_000 * day + 7 * day, week),
+            None
+        );
+        assert_eq!(
+            not_complete_since(last, None, 1_000 * day + 8 * day, week),
+            None
+        );
+        assert_eq!(
+            not_complete_since(last, None, 1_000 * day + 8 * day + 1, week),
             last
         );
         assert_eq!(
-            not_complete_since(last, 1_010 * day, None),
+            not_complete_since(last, None, 1_010 * day, None),
             None,
             "the scrub is off"
         );
         assert_eq!(
-            not_complete_since(None, 1_010 * day, week),
+            not_complete_since(None, None, 1_010 * day, week),
             None,
             "not scrubbed yet"
         );
@@ -378,8 +413,36 @@ mod tests {
         let hour = Duration::from_secs(3600);
         let at = 1_000 * day;
         assert_eq!(
-            not_complete_since(Some(at), at + 7_200_000_000_001, Some(hour)),
+            not_complete_since(Some(at), None, at + 7_200_000_000_001, Some(hour)),
             Some(at)
+        );
+    }
+
+    /// Review finding F8: a scrub that has never completed is said not
+    /// complete since the store's first record, once that is late; a run
+    /// that did complete counts from itself.
+    #[test]
+    fn a_scrub_never_completed_is_said_not_complete_since_the_stores_first_record() {
+        let day = 86_400_000_000_000i64;
+        let week = Some(Duration::from_secs(7 * 86_400));
+        let first = Some(1_000 * day);
+        assert_eq!(
+            not_complete_since(None, first, 1_000 * day + 8 * day, week),
+            None
+        );
+        assert_eq!(
+            not_complete_since(None, first, 1_000 * day + 8 * day + 1, week),
+            first
+        );
+        assert_eq!(
+            not_complete_since(Some(1_005 * day), first, 1_010 * day, week),
+            None,
+            "a completed run counts from itself"
+        );
+        assert_eq!(
+            not_complete_since(None, first, 1_010 * day, None),
+            None,
+            "the scrub is off"
         );
     }
 

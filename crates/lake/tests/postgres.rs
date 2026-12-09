@@ -860,6 +860,43 @@ fn the_count_of_rows_as_reported_tests_the_version_in_force_as_a_join() {
     assert_eq!(store.unconverted_counts().unwrap().get(&dataset), Some(&1));
 }
 
+/// Review finding F8 (batch n): a lake whose scrub has never completed --
+/// restored, or brought in already past the size a scrub can finish -- is
+/// said not complete since its first record (its first migration), once
+/// that is older than the interval and a margin. It said "not scrubbed yet"
+/// for ever.
+#[test]
+fn a_scrub_that_never_completed_is_said_not_complete_since_the_lakes_first_record() {
+    const DAY: i64 = 86_400_000_000_000;
+    let (url, _store) = isolated("never_scrubbed");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let now_ns = SystemClock.now_ns();
+    let first_record = |client: &mut postgres::Client, at: i64| {
+        client
+            .execute(
+                "UPDATE lake_schema_migration SET applied_at_ns = $1",
+                &[&at],
+            )
+            .unwrap();
+    };
+    first_record(&mut client, now_ns - 9 * DAY);
+    let said = meridian_changes::integrity::last(&mut client, "lake", now_ns).unwrap();
+    assert_eq!(said["last_scrub_at_ns"], serde_json::Value::Null, "{said}");
+    assert_eq!(
+        said["not_complete_since_ns"],
+        serde_json::json!(now_ns - 9 * DAY),
+        "{said}"
+    );
+    // A lake younger than the interval and a margin is not late yet.
+    first_record(&mut client, now_ns - 2 * DAY);
+    let said = meridian_changes::integrity::last(&mut client, "lake", now_ns).unwrap();
+    assert_eq!(
+        said["not_complete_since_ns"],
+        serde_json::Value::Null,
+        "{said}"
+    );
+}
+
 /// Review finding F5 (batch n): the closed-day count tests a flagged row's
 /// version in force as the count of rows as reported does (k2 item 6), a
 /// join, never `NOT NOT EXISTS`, which the planner could not turn into one:
