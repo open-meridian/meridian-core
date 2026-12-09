@@ -64,7 +64,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, SET_COOKIE};
+use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
@@ -154,7 +154,7 @@ impl Came {
     /// about, which is not the same as its having ended.
     async fn who(&self, app: &Admin, now_ns: i64) -> Result<Option<Who>, Unavailable> {
         Ok(match self {
-            Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns).map(|s| Who {
+            Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns)?.map(|s| Who {
                 subject: s.subject,
                 display_name: s.display_name,
                 directory_groups: s.directory_groups,
@@ -616,8 +616,9 @@ impl Plugins {
     }
 
     /// The plugin host's session behind a token: held here, or read from
-    /// the table it was kept in before a restart (ruling 855).
-    fn held(&self, key: &str) -> Option<Entered> {
+    /// the table it was kept in before a restart (ruling 855); unavailable
+    /// where that table cannot be read, which ends nobody's (batch n).
+    fn held(&self, key: &str) -> Result<Option<Entered>, Unavailable> {
         let hash = crate::terminal::hashed(key);
         if let Some(held) = self
             .entered
@@ -625,26 +626,33 @@ impl Plugins {
             .expect("entered lock poisoned")
             .get(&hash)
         {
-            return Some(held.clone());
+            return Ok(Some(held.clone()));
         }
-        let store = self.kept.as_ref()?;
+        let Some(store) = self.kept.as_ref() else {
+            return Ok(None);
+        };
         let kept = match crate::session::blocking(|| store.kept(&hash)) {
-            Ok(kept) => kept?,
+            Ok(Some(kept)) => kept,
+            Ok(None) => return Ok(None),
             Err(failed) => {
                 tracing::warn!("the plugin pages' sessions could not be read: {failed}");
-                return None;
+                return Err(Unavailable(failed));
             }
         };
         self.entered
             .lock()
             .expect("entered lock poisoned")
             .insert(hash, kept.clone());
-        Some(kept)
+        Ok(Some(kept))
     }
 
     /// The prepared change a plugin-host session was opened from, if any.
     fn prepared_of(&self, key: &str) -> String {
-        self.held(key).map(|held| held.prepared).unwrap_or_default()
+        self.held(key)
+            .ok()
+            .flatten()
+            .map(|held| held.prepared)
+            .unwrap_or_default()
     }
 
     /// The prepared change settled or gone: later requests name it no more.
@@ -665,9 +673,15 @@ impl Plugins {
         }
     }
 
-    fn entered(&self, key: &str, instance: &str) -> Option<(Came, AccessLevel)> {
-        let held = self.held(key)?;
-        (held.instance == instance).then_some((held.came, held.level))
+    fn entered(
+        &self,
+        key: &str,
+        instance: &str,
+    ) -> Result<Option<(Came, AccessLevel)>, Unavailable> {
+        Ok(self
+            .held(key)?
+            .filter(|held| held.instance == instance)
+            .map(|held| (held.came, held.level)))
     }
 
     fn leave(&self, key: &str) {
@@ -2082,16 +2096,19 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     }
 
     // Whose request this is: the plugin host's session, and the dashboard
-    // session or delegation it came from, still live.
+    // session or delegation it came from, still live. Either's table
+    // briefly away ends neither: refused for now (batch n).
     let key = cookie(app, request.headers(), PLUGIN_COOKIE);
-    let came = key
-        .as_deref()
-        .and_then(|key| plugins.entered(key, instance));
+    let came = match key.as_deref().map(|key| plugins.entered(key, instance)) {
+        Some(Ok(came)) => came,
+        Some(Err(unavailable)) => return not_now(&unavailable.to_string()),
+        None => None,
+    };
     let level = came.as_ref().map(|(_, level)| *level);
     let session = match came {
         Some((came, _)) => match came.who(app, now).await {
             Ok(who) => who,
-            Err(unavailable) => return refused(&unavailable.to_string()),
+            Err(unavailable) => return not_now(&unavailable.to_string()),
         },
         None => None,
     };
@@ -2252,6 +2269,21 @@ fn again(
     }
     redirect(url.as_str())
 }
+
+/// A session that could not be read, its table briefly away: refused for
+/// now, 503 with a retry-after and kept by no cache -- never the host's
+/// marker of an ended session, since nobody's has ended (batch n).
+fn not_now(sentence: &str) -> Response {
+    let mut response = refused(sentence);
+    let headers = response.headers_mut();
+    headers.insert(RETRY_AFTER, HeaderValue::from_static(SESSIONS_AGAIN_AFTER));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// How many seconds a request refused for a session table briefly away is
+/// asked to wait before it is sent again.
+const SESSIONS_AGAIN_AFTER: &str = "1";
 
 /// Whether a request is a script's: its `Sec-Fetch-Mode` said and not
 /// `navigate`. The one test of it the host's answers to a request with no

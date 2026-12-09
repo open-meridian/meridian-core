@@ -109,11 +109,84 @@ struct Harness {
     stores: Option<Stores>,
 }
 
-/// The two session tables, in memory: what a restart keeps.
-#[derive(Clone)]
+/// The two session tables, in memory: what a restart keeps. Either may be
+/// made briefly away, every call to it then failing.
+#[derive(Clone, Default)]
 struct Stores {
     sessions: Arc<crate::session::InMemory>,
     plugins: Arc<kept::InMemory>,
+    sessions_away: Arc<std::sync::atomic::AtomicBool>,
+    plugins_away: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A table, failing every call while `away` is set.
+struct Away<T> {
+    table: Arc<T>,
+    away: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> Away<T> {
+    fn up(&self) -> Result<(), String> {
+        if self.away.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("the table is briefly away".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::session::SessionStore for Away<crate::session::InMemory> {
+    fn keep(&self, hash: &str, session: &crate::session::Session) -> Result<(), String> {
+        self.up()?;
+        self.table.keep(hash, session)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<crate::session::Session>, String> {
+        self.up()?;
+        self.table.kept(hash)
+    }
+    fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
+        self.up()?;
+        self.table.touch(hash, last_seen_at_ns)
+    }
+    fn end(&self, hash: &str) -> Result<(), String> {
+        self.up()?;
+        self.table.end(hash)
+    }
+    fn end_person(&self, subject: &str) -> Result<usize, String> {
+        self.up()?;
+        self.table.end_person(subject)
+    }
+    fn sweep(&self, now_ns: i64, resumed: crate::session::Resumed) -> Result<(), String> {
+        self.up()?;
+        self.table.sweep(now_ns, resumed)
+    }
+    fn latest_use(&self) -> Result<Option<i64>, String> {
+        self.up()?;
+        self.table.latest_use()
+    }
+}
+
+impl kept::PluginSessionStore for Away<kept::InMemory> {
+    fn keep(&self, hash: &str, entered: &Entered, now_ns: i64) -> Result<(), String> {
+        self.up()?;
+        self.table.keep(hash, entered, now_ns)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<Entered>, String> {
+        self.up()?;
+        self.table.kept(hash)
+    }
+    fn forget_prepared(&self, hash: &str) -> Result<(), String> {
+        self.up()?;
+        self.table.forget_prepared(hash)
+    }
+    fn end(&self, hash: &str) -> Result<(), String> {
+        self.up()?;
+        self.table.end(hash)
+    }
+    fn held(&self) -> Result<Vec<(String, Came)>, String> {
+        self.up()?;
+        self.table.held()
+    }
 }
 
 /// A plugin behind its real sidecar and front door on loopback, a dashboard
@@ -267,7 +340,10 @@ fn dashboard(
     .unwrap()
     .resolving("snaptrade-1.sidecars.invalid", door_at);
     let plugins = match stores {
-        Some(stores) => plugins.keeping(Arc::clone(&stores.plugins) as _),
+        Some(stores) => plugins.keeping(Arc::new(Away {
+            table: Arc::clone(&stores.plugins),
+            away: Arc::clone(&stores.plugins_away),
+        }) as _),
         None => plugins,
     };
 
@@ -275,7 +351,13 @@ fn dashboard(
     let cache = Arc::new(RecordsCache::default());
     cache.store(records(instances), clock.now_ns());
     let sessions = Arc::new(match stores {
-        Some(stores) => Sessions::keeping(Arc::clone(&stores.sessions) as _, clock.now_ns()),
+        Some(stores) => Sessions::keeping(
+            Arc::new(Away {
+                table: Arc::clone(&stores.sessions),
+                away: Arc::clone(&stores.sessions_away),
+            }) as _,
+            clock.now_ns(),
+        ),
         None => Sessions::default(),
     });
     let session = match signed_in {
@@ -2736,6 +2818,72 @@ async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
     );
 }
 
+/// Review finding F3 (batch n): the session tables briefly away -- a
+/// dashboard just restarted, nothing of the session in its memory --
+/// sign nobody out. A script's request is refused for now, 503 with a
+/// retry-after, never the host's marker, and the session is not forgotten:
+/// once the tables answer, the same cookie is passed on. It was answered
+/// the marked 401, which closes every window of the deployment.
+#[tokio::test]
+async fn the_session_tables_briefly_away_sign_nobody_out() {
+    use std::sync::atomic::Ordering;
+    let stores = Stores::default();
+    let h = harness_full(&[INSTANCE], None, Some(stores.clone())).await;
+    let plugin_session = entered(&h).await;
+    let app = restarted(&h, &[INSTANCE]);
+    let script = || {
+        let app = Arc::clone(&app);
+        let cookie = plugin_session.clone();
+        async move {
+            router(app)
+                .oneshot(
+                    HttpRequest::get("/holdings")
+                        .header(HOST, PLUGIN_HOST)
+                        .header(COOKIE, cookie)
+                        .header("sec-fetch-mode", "cors")
+                        .header("sec-fetch-dest", "empty")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let refused = |answer: &axum::response::Response, which: &str| {
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{which}");
+        assert!(answer.headers().get(SESSION_ENDED).is_none(), "{which}");
+        assert!(
+            answer
+                .headers()
+                .get("retry-after")
+                .and_then(|after| after.to_str().ok()?.parse::<u64>().ok())
+                .is_some_and(|seconds| seconds >= 1),
+            "{which}: {:?}",
+            answer.headers()
+        );
+    };
+
+    // Both tables away: the plugin host's own session cannot be read.
+    stores.plugins_away.store(true, Ordering::SeqCst);
+    stores.sessions_away.store(true, Ordering::SeqCst);
+    refused(&script().await, "the plugin pages' table away");
+    // Its table back, the dashboard's sessions' still away.
+    stores.plugins_away.store(false, Ordering::SeqCst);
+    refused(&script().await, "the dashboard's sessions' table away");
+    assert_eq!(
+        stores.plugins.kept.lock().unwrap().len(),
+        1,
+        "the plugin page's session is kept"
+    );
+
+    // Both back: the same cookie is passed on.
+    stores.sessions_away.store(false, Ordering::SeqCst);
+    let answer = script().await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..], b"the page");
+}
+
 #[tokio::test]
 async fn the_icon_is_served_on_the_plugins_host_and_the_dashboards_to_anybody_and_linked() {
     let h = harness(&[INSTANCE]).await;
@@ -3814,10 +3962,7 @@ async fn the_launch_sheet_sends_shards_and_standby_and_shows_a_shards_refusal_at
 #[tokio::test]
 async fn a_plugin_pages_session_outlives_a_dashboard_restart_and_its_form_posts() {
     // Ruling 855: kept beside the browser's, a restart ends neither.
-    let stores = Stores {
-        sessions: Arc::default(),
-        plugins: Arc::default(),
-    };
+    let stores = Stores::default();
     let h = harness_full(&[INSTANCE], None, Some(stores.clone())).await;
     let plugin_session = entered(&h).await;
     assert_eq!(stores.plugins.kept.lock().unwrap().len(), 1);
