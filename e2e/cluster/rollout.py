@@ -13,14 +13,20 @@ forwarded to the dashboard's last old pod there, and the rollout ended it
 under the Move dialog's post ("Remote end closed connection without
 response").
 
-And what a run holds a set of pods to, judged from the same objects: an
-install through first run with every pod Ready (`every_pod_ready`) and each
-volume pod as its own user (`own_users`). PR CI 48154522731 waited for
-"every pod Ready" on an install no wizard had answered, whose database had
-no member and whose four readers of its address waited.
+And what two runs hold a set of pods to, judged from the same objects:
+- an install through first run with every pod Ready (`every_pod_ready`) and
+  each volume pod as its own user (`own_users`): PR CI 48154522731 waited
+  for "every pod Ready" on an install no wizard had answered, whose
+  database had no member and whose four readers of its address waited;
+- a StatefulSet's rollout stopped at the one pod it replaced
+  (`stopped_at`), the others the pods from before (`untouched`): the same
+  run's ha rollback across the broker's change of user, which replaced
+  server 2 alone and left servers 0 and 1 serving. The replaced server ran
+  there and never turned Ready; in PR CI 48178530238 it stopped at each
+  start instead (`between_starts`), and either is the rollout stopped.
 
-And what the upgrade runs read without a cluster's help, from PR CI
-48178530238: which Jobs are the harness's own (`harness_made`), a base backup
+And what the upgrade runs read without a cluster's help, from the same
+run: which Jobs are the harness's own (`harness_made`), a base backup
 expired in place of the one before (`expired_in_place`), how Helm last
 applied a release (`applied_on_server`), and one step before another in a
 run's order (`first_before`).
@@ -87,6 +93,69 @@ def own_users(users, wanted):
         got == wanted[component] for (component, _), got in users.items())
 
 
+def restarted(pod):
+    return sum(c.get("restartCount", 0) for c in pod.get("status", {}).get("containerStatuses", []))
+
+
+def backing_off(pod, container):
+    """Whether `container` of `pod` (as the API answers it; None where it
+    is not there) is between two runs: started once and not running now,
+    the kubelet waiting to start it again (CrashLoopBackOff) or it just
+    ended. The pod's phase stays Running all through, and nothing can be
+    asked in the container until it runs again."""
+    for status in (pod or {}).get("status", {}).get("containerStatuses", []):
+        if status.get("name") == container:
+            return "running" not in status.get("state", {}) and bool(
+                status.get("restartCount") or status.get("lastState") or "terminated" in status.get("state", {}))
+    return False
+
+
+def restarts_said(pod, container):
+    """How often `container` of `pod` has been started again, and how its
+    run before this one ended, as the API says it: for evidence."""
+    for status in (pod or {}).get("status", {}).get("containerStatuses", []):
+        if status.get("name") == container:
+            return (f"restartCount {status.get('restartCount', 0)}; state {status.get('state') or {}}; "
+                    f"lastState {status.get('lastState') or {}}")
+    return "no status for the container"
+
+
+def between_starts(pod, container, then=None):
+    """Whether `container` of `pod` is stopped between two starts as a
+    look ends: stopped now, having run at least once in this pod
+    (backing_off), or started again since `then`, the same pod as the look
+    first read it. No process ran through the look to be asked."""
+    return backing_off(pod, container) or bool(pod and then and restarted(pod) != restarted(then))
+
+
+def stopped_at(statefulset, pod, before, user, earlier="0", between=False):
+    """Why a StatefulSet's rollout is not stopped at `pod`, the one pod it
+    replaced, or "" where it is: one replica on the update revision, and
+    `pod` (as the API answers it; None where it is not there) that one, made
+    since `before` (each pod's UID by name, read before the rollout began),
+    Running and not Ready, its container in one of two states: stopped
+    between two starts (`between`: between_starts), where no user is asked,
+    or running as `earlier` (`user`: its `id -u`)."""
+    status = statefulset.get("status", {})
+    if status.get("updatedReplicas") != 1:
+        return f"{status.get('updatedReplicas')} replica(s) on the update revision, 1 wanted"
+    if not pod:
+        return "the replaced pod is not there"
+    name, labels = pod["metadata"]["name"], pod["metadata"].get("labels", {})
+    if labels.get("controller-revision-hash") != status.get("updateRevision"):
+        return (f"{name} is on revision {labels.get('controller-revision-hash')}, not the update's "
+                f"({status.get('updateRevision')})")
+    if pod["metadata"].get("uid") == before.get(name):
+        return f"{name} is the pod from before, not replaced"
+    if pod.get("status", {}).get("phase") != "Running":
+        return f"{name} is {pod.get('status', {}).get('phase')}, not Running"
+    if pod_ready(pod):
+        return f"{name} is Ready"
+    if not between and user != earlier:
+        return f"{name} runs as {user}, not {earlier}"
+    return ""
+
+
 def harness_made(jobs):
     """Those of the Jobs named that the cluster harness made itself, in
     its own names (`e2e-...`): never the release's, which carry its name."""
@@ -119,6 +188,27 @@ def first_before(steps, earlier, later):
     `earlier` comes before the first holding `later`, both there."""
     at = {what: next((n for n, step in enumerate(steps) if what in step), None) for what in (earlier, later)}
     return None not in at.values() and at[earlier] < at[later]
+
+
+def untouched(pods, before, users, own):
+    """Why the pods given are not, each one, the pod `before` names (its
+    UID by name, read before a rollout began) still running as `own`
+    (`users`: each pod's `id -u` by name), Ready and never restarted; or ""
+    where every pod `before` names is."""
+    by_name = {p["metadata"]["name"]: p for p in pods}
+    for name, uid in sorted(before.items()):
+        pod = by_name.get(name)
+        if not pod:
+            return f"{name} is not there"
+        if pod["metadata"].get("uid") != uid:
+            return f"{name} was replaced"
+        if users.get(name) != own:
+            return f"{name} runs as {users.get(name)}, not {own}"
+        if not pod_ready(pod):
+            return f"{name} is not Ready"
+        if restarted(pod):
+            return f"{name} restarted {restarted(pod)} time(s)"
+    return ""
 
 
 def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1):
@@ -163,9 +253,12 @@ def self_test():
     case(unfinished([], [{**set_rolling, "status": {**set_rolling["status"], "currentRevision": "b"}}]), False,
          "a StatefulSet rolled out")
 
-    def pod(name, component, ready, phase="Running"):
-        return {"metadata": {"name": name, "labels": {"meridian.dev/component": component}},
-                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+    def pod(name, component, ready, uid="u", revision="a", phase="Running", restarts=0, state=None):
+        return {"metadata": {"name": name, "uid": uid,
+                             "labels": {"meridian.dev/component": component, "controller-revision-hash": revision}},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                           "containerStatuses": [{"name": component, "restartCount": restarts,
+                                                  "state": state or {"running": {}}}]}}
 
     def holds(said, want, what):
         if bool(said) != want:
@@ -204,7 +297,82 @@ def self_test():
     holds(own_users({("conductor", "c-1"): "unread", ("database", "d-0"): "70"}, wanted), False,
           "a conductor that could not be asked")
 
-    # PR CI 48178530238's plain upgrade and host paths.
+    # The ha broker's set as the same run's rollback left it: server 2
+    # replaced, on the update revision, root, Running and never Ready;
+    # servers 0 and 1 the pods from before, as 10001, Ready.
+    stuck = {"status": {"updatedReplicas": 1, "currentRevision": "a", "updateRevision": "b"}}
+    was = {"broker-0": "u0", "broker-1": "u1", "broker-2": "u2"}
+    two = pod("broker-2", "broker", False, uid="u2-again", revision="b")
+    rest = [pod("broker-0", "broker", True, uid="u0"), pod("broker-1", "broker", True, uid="u1")]
+    rest_was = {name: uid for name, uid in was.items() if name != "broker-2"}
+    as_before = {"broker-0": "10001", "broker-1": "10001"}
+    holds(stopped_at(stuck, two, was, "0"), False, "the rollout stopped at server 2")
+    holds(untouched(rest, rest_was, as_before, "10001"), False, "servers 0 and 1 untouched")
+    # What the run's first form took for granted: every server replaced.
+    holds(stopped_at({"status": {"updatedReplicas": 3, "updateRevision": "b"}}, two, was, "0"), True,
+          "every server on the update revision")
+    holds(stopped_at(stuck, {**two, "status": {**two["status"], "conditions": [
+        {"type": "Ready", "status": "True"}]}}, was, "0"), True, "the replaced server Ready")
+    holds(stopped_at(stuck, two, was, "10001"), True, "the replaced server not as root")
+    holds(stopped_at(stuck, pod("broker-2", "broker", False, uid="u2", revision="b"), was, "0"), True,
+          "server 2 the pod from before")
+    holds(stopped_at(stuck, pod("broker-2", "broker", False, uid="u2-again", revision="a"), was, "0"), True,
+          "server 2 on the current revision")
+    holds(stopped_at(stuck, None, was, "0"), True, "no server 2")
+    # A container the kubelet waits to start again: the pod stays Running,
+    # and an exec in it reads "unread". Unread alone is no look that passes;
+    # it passes as stopped between two starts (below), read from the pod.
+    again = pod("broker-2", "broker", False, uid="u2-again", revision="b", restarts=1,
+                state={"waiting": {"reason": "CrashLoopBackOff"}})
+    holds(backing_off(again, "broker"), True, "the replaced server between two runs")
+    holds(stopped_at(stuck, again, was, "unread"), True, "unread, and not said to be between two starts")
+    holds(backing_off(pod("broker-2", "broker", False, restarts=1), "broker"), False, "running again")
+    holds(stopped_at(stuck, pod("broker-2", "broker", False, uid="u2-again", revision="b", restarts=1), was, "0"),
+          False, "the rollout stopped at server 2, started again once")
+    holds(backing_off(pod("broker-2", "broker", False, state={"waiting": {"reason": "PodInitializing"}}), "broker"),
+          False, "a container not yet started once")
+    holds(backing_off(None, "broker"), False, "no pod")
+    holds("restartCount 1" in restarts_said(again, "broker") and "CrashLoopBackOff" in restarts_said(again, "broker"),
+          True, "what the API says of a container started again")
+    holds(untouched([rest[0], pod("broker-1", "broker", True, uid="u1-again")], rest_was, as_before, "10001"), True,
+          "server 1 replaced")
+    holds(untouched(rest, rest_was, {**as_before, "broker-1": "0"}, "10001"), True, "server 1 as root")
+    holds(untouched([rest[0], pod("broker-1", "broker", False, uid="u1")], rest_was, as_before, "10001"), True,
+          "server 1 not Ready")
+    holds(untouched([rest[0], pod("broker-1", "broker", True, uid="u1", restarts=1)], rest_was, as_before, "10001"),
+          True, "server 1 restarted")
+    holds(untouched(rest[:1], rest_was, as_before, "10001"), True, "server 1 gone")
+
+    # What PR CI 48178530238 (upgrade, ha) met: the replaced server stopped
+    # within a second of each of eight starts ("Can't start JetStream:
+    # storage directory not readable"), CrashLoopBackOff, never a container
+    # to ask its user in. That is the rollout stopped there too.
+    looping = pod("broker-2", "broker", False, uid="u2-again", revision="b", restarts=7,
+                  state={"waiting": {"reason": "CrashLoopBackOff"}})
+    holds(stopped_at(stuck, looping, was, "unread", between=between_starts(looping, "broker")), False,
+          "the replaced server stopped between two starts, its user unread")
+    ended = pod("broker-2", "broker", False, uid="u2-again", revision="b", state={"terminated": {"exitCode": 1}})
+    holds(between_starts(ended, "broker"), True, "ended once, not yet counted as started again")
+    # Started again under the look, never seen stopped: one start more
+    # than at the look's first read.
+    once_more = pod("broker-2", "broker", False, uid="u2-again", revision="b", restarts=8)
+    holds(between_starts(once_more, "broker"), False, "running, with nothing to compare")
+    holds(between_starts(once_more, "broker", looping), True, "started again since the look's first read")
+    holds(between_starts(once_more, "broker", once_more), False, "running through the whole look")
+    # Running through the whole look and unread is still not a look that passes.
+    holds(stopped_at(stuck, once_more, was, "unread", between=False), True, "running through the look, unread")
+    holds(stopped_at(stuck, once_more, was, "10001", between=False), True, "running through the look, not as root")
+    holds(stopped_at(stuck, once_more, was, "0", between=False), False, "running through the look, as root")
+    # Stopped between two starts never excuses the rest of the predicate.
+    holds(stopped_at(stuck, {**looping, "status": {**looping["status"], "conditions": [
+        {"type": "Ready", "status": "True"}]}}, was, "unread", between=True), True, "stopped and Ready")
+    holds(stopped_at(stuck, pod("broker-2", "broker", False, uid="u2", revision="b", restarts=7,
+                                state={"waiting": {"reason": "CrashLoopBackOff"}}), was, "unread", between=True),
+          True, "stopped, the pod from before")
+    holds(between_starts(pod("broker-2", "broker", False, state={"waiting": {"reason": "PodInitializing"}}),
+                         "broker"), False, "a container not yet started once is not between two starts")
+
+    # The same run's plain upgrade and host paths.
     # A Job the harness made from the release's CronJob, left, is a Job
     # from before the revision; the harness's own are the ones it sweeps.
     holds(harness_made(["e2e-backup-before", "trial-meridian-runtime-migrate-4", "e2e-push-after", "e2e-upload",
