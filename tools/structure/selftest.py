@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .baselines import SPLIT_MAP, check_baselines
+from .baselines import check_baselines
 from .interims import check_interims
 from .licences import check_licences
 from .pins import check_pins
@@ -251,8 +251,9 @@ def self_test() -> int:
                         "grow\n\nBaseline-Change: grew"], check=True)
         expect("S2: a baseline entry may not rise, trailer or not",
                any("raises src/big.py to 1800" in f for f in check_baselines(root, cfg_new, "HEAD~1")))
-        # A file the crate split's map moves keeps its figure at its new path.
-        write(SPLIT_MAP, '[[move]]\nfrom = "src/big.py"\nto = "lib/big.py"\n')
+        # A file renamed keeps its figure at its new path.
+        (root / "lib").mkdir(exist_ok=True)
+        subprocess.run(["git", "-C", str(root), "mv", "src/big.py", "lib/big.py"], check=True)
         write("tools/new-size.tsv", "lib/big.py\t1700\n")
         subprocess.run(["git", *env, "-C", str(root), "commit", "-qm",
                         "moved\n\nBaseline-Change: the file moved"], check=True)
@@ -263,7 +264,7 @@ def self_test() -> int:
                         "another\n\nBaseline-Change: another"], check=True)
         expect("S2: a new row for a file no move made is a rise",
                any("raises lib/other.py to 1600" in f for f in check_baselines(root, cfg_new, "HEAD~1")))
-        (root / SPLIT_MAP).unlink()
+        subprocess.run(["git", "-C", str(root), "mv", "lib/big.py", "src/big.py"], check=True)
         write("tools/new-size.tsv", "src/big.py\t1700\n")
         subprocess.run(["git", *env, "-C", str(root), "commit", "-qam",
                         "back\n\nBaseline-Change: back"], check=True)

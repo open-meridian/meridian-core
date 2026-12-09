@@ -46,3 +46,21 @@ def git(root: Path, *args: str) -> str:
 
 # The checks' own files: their self-test plants markers, so S4 reads past them.
 OWN_FILES = ["tools/code_structure.py", "tools/structure/*"]
+
+
+def change_base(root: Path, base: str) -> str | None:
+    """Where this change left `base`: their merge base, or None where `base`
+    is not a commit here."""
+    if not git(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"):
+        return None
+    return git(root, "merge-base", base, "HEAD").strip() or None
+
+
+def renamed_from(root: Path, since: str) -> dict[str, str]:
+    """Each path at HEAD that a rename since `since` brought, to the path it had."""
+    found = {}
+    for line in git(root, "diff", "-M", "--name-status", since, "HEAD").splitlines():
+        parts = line.split("\t")
+        if parts[0].startswith("R") and len(parts) == 3:
+            found[parts[2]] = parts[1]
+    return found

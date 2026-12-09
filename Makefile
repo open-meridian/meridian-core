@@ -487,8 +487,6 @@ check-size:
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
-	@$(PY) tools/crate_split.py --self-test
-	@$(PY) tools/crate_split.py check --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 	@$(PY) tools/check_layers.py --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 
 # S1: each crate's edges are the ones tools/crate-layers.toml lists, in its

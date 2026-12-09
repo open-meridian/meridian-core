@@ -2,25 +2,12 @@
 
 from __future__ import annotations
 
-import tomllib
 from pathlib import Path
 
-from .common import OWN_FILES, TRAILER, git, text_of, tracked
+from .common import OWN_FILES, TRAILER, change_base, git, renamed_from, text_of, tracked
 from .interims import markers, moved_interims
 from .shellouts import read_kinds
 from .size import read_size_baseline
-
-
-# INTERIM(v31b): the crate split's map (tools/crate_split.py), read so a file it moves keeps its size row's figure at its new path; deleted with the map.
-SPLIT_MAP = "tools/crate-split.toml"
-
-
-def split_moves(root: Path) -> dict[str, str]:
-    """Each path the crate split's map moves a whole file to, and where from."""
-    text = text_of(root, SPLIT_MAP)
-    if not text:
-        return {}
-    return {entry["to"]: entry["from"] for entry in tomllib.loads(text).get("move", [])}
 
 
 def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
@@ -61,7 +48,9 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     if cfg["size_baseline"] in watched and was:
         old = {l.split("\t")[0]: int(l.split("\t")[1]) for l in was.splitlines()
                if l.strip() and not l.startswith("#")}
-        moved = split_moves(root)
+        # A file renamed since the merge base keeps its row's figure at its new path.
+        since = change_base(root, base)
+        moved = renamed_from(root, since) if since else {}
         for path, lines in read_size_baseline(root, cfg).items():
             if lines > old.get(path, old.get(moved.get(path, ""), 0)):
                 failures.append(f"S2: {cfg['size_baseline']} raises {path} to {lines}; it only goes down")
