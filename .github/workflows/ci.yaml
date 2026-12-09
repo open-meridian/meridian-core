@@ -629,7 +629,9 @@ jobs:
     # only on a merge queue's run that reuses an earlier run's proof.
     if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # A leg's own limit where the plan gives one (tools/ci_tier.py
+    # STAGE_LEGS), from its slowest green run; 45 minutes otherwise.
+    timeout-minutes: ${{ matrix.timeout || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -644,6 +646,11 @@ jobs:
           - stage: tests dashboards
             artifacts: images test-images
             images: runtime tests interop
+            timeout: 20
+          - stage: stores
+            artifacts: test-images
+            images: tests
+            timeout: 30
           - stage: sdk first-run image
             artifacts: images
             images: runtime interop version-check
@@ -980,7 +987,7 @@ jobs:
   # `meridian doctor` move with the oldest (ruling 936). The name stays
   # `e2e-cluster-k3d (<target>)` for the six; a smoke job's names its k3s.
   e2e-cluster-k3d:
-    name: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
+    name: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.part && format(', part {0}', matrix.part) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
     needs: [tier, images]
     # Run even when the images failed, to fail by name rather than be
     # skipped: GitHub counts a skipped required check as passed. A plan
@@ -1150,6 +1157,9 @@ jobs:
           # The install where restricted is enforced, ahead of the plain
           # base install's own (tools/ci_tier.py CLUSTERS, "enforced").
           ENFORCED: ${{ matrix.enforced && '1' || '' }}
+          # The failure classes a part of the ha failover run injects
+          # (tools/ci_tier.py CLUSTERS, "failure"); empty for the profile's all.
+          FAILURE: ${{ matrix.failure }}
         # Teed to a file the steps after it keep, its exit status unchanged.
         run: |
           set -o pipefail
@@ -1157,7 +1167,7 @@ jobs:
           if [ "$AGENTS" != 0 ]; then zones="zone-a zone-b zone-c"; fi
           make e2e-cluster-k3d E2E_CLUSTER_TARGET="$TARGET" IMAGES=pulled ${K3S:+E2E_K3S_IMAGE="rancher/k3s:$K3S"} \
             ${CHART:+E2E_UPGRADE_VERSION="$CHART"} ${ENFORCED:+E2E_CLUSTER_ENFORCED="$ENFORCED"} \
-            PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
+            ${FAILURE:+FAILURE="$FAILURE"} PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
 
       # k3s's, k3d's and the node's images were all loaded above, so making
       # the cluster pulls from no registry: the make says what kube-system
@@ -1221,7 +1231,7 @@ jobs:
           # The job's own name, so its evidence check run is named after it
           # (the key was the name's text from 0b987dbe, so CHECK_NAME was
           # never set and every run was "watchdog: a cluster job").
-          CHECK_NAME: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
+          CHECK_NAME: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.part && format(', part {0}', matrix.part) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
         run: |
           tools/ci-watchdog.sh tail "$RUNNER_TEMP/watchdog.log"
           tools/ci-watchdog.sh make-tail "$RUNNER_TEMP/make.log" "$RUNNER_TEMP/make-tail.log"
@@ -1289,7 +1299,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}${{ matrix.profile && format('-{0}', matrix.profile) || '' }}${{ matrix.k3s && format('-{0}', matrix.k3s) || '' }}-watchdog
+          name: ${{ matrix.target }}${{ matrix.profile && format('-{0}', matrix.profile) || '' }}${{ matrix.part && format('-{0}', matrix.part) || '' }}${{ matrix.k3s && format('-{0}', matrix.k3s) || '' }}-watchdog
           path: |
             ${{ runner.temp }}/make.log
             ${{ runner.temp }}/proof.log
@@ -1306,7 +1316,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-claims' || format('failover-claims-{0}', matrix.profile) }}
+          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-claims' || format('failover-claims-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
           path: workspace/meridian-core/.e2e-failover-claims.jsonl
           include-hidden-files: true
           if-no-files-found: warn
@@ -1351,7 +1361,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-history' || format('failover-history-{0}', matrix.profile) }}
+          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-history' || format('failover-history-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
           # And what Elle found in it and in its planted copy, whole
           # (tools/elle-check.sh, --output json).
           path: |
@@ -1415,7 +1425,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}${{ matrix.profile && format('-{0}', matrix.profile) || '' }}${{ matrix.k3s && format('-{0}', matrix.k3s) || '' }}-logs
+          name: ${{ matrix.target }}${{ matrix.profile && format('-{0}', matrix.profile) || '' }}${{ matrix.part && format('-{0}', matrix.part) || '' }}${{ matrix.k3s && format('-{0}', matrix.k3s) || '' }}-logs
           path: workspace/meridian-core/.e2e-*.log
           # The logs are dotfiles, which v4 leaves out unless told; with
           # `ignore` as well, every failure uploaded nothing and said nothing
@@ -1450,13 +1460,13 @@ jobs:
     timeout-minutes: 5
     strategy:
       matrix: ${{ fromJSON(needs.tier.outputs.clusters_left) }}
-    name: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
+    name: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.part && format(', part {0}', matrix.part) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
     steps:
       # As e2e-harness-left: its check passes, and it says it did not run,
       # and on the queue which run proved it.
       - name: Left to the merge queue
         env:
-          JOB: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
+          JOB: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.part && format(', part {0}', matrix.part) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
           PROVED_BY: ${{ needs.tier.outputs.proved_by }}
         run: |
           if [ -n "$PROVED_BY" ]; then
