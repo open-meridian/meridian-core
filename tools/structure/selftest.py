@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .baselines import check_baselines
 from .blocking import check_blocking
+from .failing_first import branch_of, check_failing_first
 from .interims import check_interims
 from .licences import check_licences
 from .pins import check_pins
@@ -438,6 +439,37 @@ def self_test() -> int:
                any("size_exempt changed with no `Baseline-Change:`" in f for f in found))
         expect("S2: a new size_exempt glob not named in a trailer fails",
                any("src/* is new in tools/code-structure.toml's size_exempt" in f for f in found))
+
+        # S7: a fix names the test that failed first.
+        test_file = "src/a_tests.rs"
+        change({test_file: "fn keeps_the_fill() {}\n"}, "fix\n\nFailing-First: src/a_tests.rs::keeps_the_fill")
+        expect("S7: a fix naming its test, in a file it touches, holds",
+               check_failing_first(root, "trunk", "fix-the-fill") == [])
+        change({"src/c.rs": "// c\n"}, "fix, no line")
+        expect("S7: a fix with no Failing-First line fails",
+               any("is a fix" in f for f in check_failing_first(root, "trunk", "fix-the-fill")))
+        expect("S7: a merge queue's run of a fix, given its pull request's branch, with no line fails",
+               any("fix-the-fill is a fix" in f
+                   for f in check_failing_first(root, "trunk", branch_of(root, "fix-the-fill"))))
+        expect("S7: a change that is not a fix needs no line", check_failing_first(root, "trunk", "the-fill") == [])
+        change({test_file: "fn keeps_the_fill() {}\n"}, "fix\n\nFailing-First: src/a_tests.rs::no_such_test")
+        expect("S7: a line naming a test that isn't there fails",
+               any("holds no no_such_test" in f for f in check_failing_first(root, "trunk", "fix-x")))
+        subprocess.run(["git", "-C", str(root), "checkout", "-q", "trunk"], check=True)
+        write(test_file, "fn keeps_the_fill() {}\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "the test, on trunk"], check=True)
+        change({"src/c.rs": "// c2\n"}, "fix\n\nFailing-First: src/a_tests.rs::keeps_the_fill")
+        expect("S7: a named test the change doesn't touch fails",
+               any("does not touch src/a_tests.rs" in f for f in check_failing_first(root, "trunk", "fix-x")))
+        change({test_file: "fn t() {}\n"}, "fix\n\nFailing-First: a red run's log (t red at abc)")
+        expect("S7: a line in a free-text form fails",
+               any("is not `Failing-First: <file>::<test name>`" in f
+                   for f in check_failing_first(root, "trunk", "fix-x")))
+        change({"tests/test_x.py": "class TestFill:\n    def test_kept(self): ...\n"},
+               "fix\n\nFailing-First: tests/test_x.py::TestFill::test_kept[case-1]")
+        expect("S7: a pytest id with its class and case holds", check_failing_first(root, "trunk", "fix-x") == [])
+        expect("S7: a base that is not there fails rather than passing unread",
+               any("not a commit here" in f for f in check_failing_first(root, "origin/nowhere", "fix-x")))
 
         # S13: a store crate's blocking calls, per file, a ratchet.
         stores = dict(cfg, store_crates=["meridian-x"], blocking_baseline="tools/blocking.tsv",

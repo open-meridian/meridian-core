@@ -13,6 +13,7 @@ by hand. Standard library only.
     python3 tools/code_structure.py licences
     python3 tools/code_structure.py baselines --base <ref>
     python3 tools/code_structure.py blocking [--write]
+    python3 tools/code_structure.py failing-first --base <ref> [--branch <name>]
     python3 tools/code_structure.py --self-test
 
 Each reads its settings from tools/code-structure.toml:
@@ -76,6 +77,12 @@ S10 What ships under Apache-2.0 (licence_scan) carries no GPL or AGPL
     whose licence is not GPL or AGPL holds no such text and depends on no
     GPL or AGPL crate of the repository. Each image `notices` names ships
     the licence and notice files listed for it.
+S7  A fix names the test that failed first: every `Failing-First: <file>::
+    <test name>` line in the change's commits names a file at the head that
+    holds the name and that the change touches; a branch named `fix-...`
+    carries one. The branch is the one --branch gives (a merge queue's run
+    passes its pull request's head ref, which its event does not carry),
+    else CI's head ref, else the local branch.
 S13 A store crate's shipped code (store_crates) blocks no async worker: each
     call of `std::thread::sleep` (a bare `sleep` brought by `use` from
     std::thread included; tokio's `sleep` is not one) and of tokio's
@@ -97,6 +104,7 @@ from pathlib import Path
 
 from structure.baselines import check_baselines
 from structure.blocking import check_blocking
+from structure.failing_first import branch_of, check_failing_first
 from structure.interims import check_interims
 from structure.licences import check_licences
 from structure.pins import check_pins
@@ -136,6 +144,11 @@ def main(argv: list[str]) -> int:
         if "--write" in argv:
             print(f"check-blocking: {cfg['blocking_baseline']} written")
             return 0
+    elif command == "failing-first":
+        if "--base" not in argv:
+            return 2
+        given = argv[argv.index("--branch") + 1] if "--branch" in argv else None
+        found = check_failing_first(root, argv[argv.index("--base") + 1], branch_of(root, given))
     elif command == "baselines":
         if "--base" not in argv:
             return 2

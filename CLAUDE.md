@@ -78,6 +78,8 @@ tools/code-structure.toml and the files it names.
   with `Size-Exception: <path>: <reason>`; a new file over 1,500 lines, or one
   crossing it, is split. A file `size_interim` holds stays at its lines.
   Generated files are exempt.
+- **S7 a fix names its test:** `make check-failing-first`. A `fix-` branch
+  carries `Failing-First: <file>::<test name>`.
 - **S12 one clock:** `make check-one-clock`. Time sites outside crates/clock
   are counted per file in tools/clock-baseline.tsv.
 - **S13 no blocking in a store:** `make check-blocking`. In `store_crates`,
