@@ -997,3 +997,32 @@ async fn the_marker_is_never_answered_to_a_navigation() {
     let desktop = send(&app, with(&[])).await;
     assert_eq!(desktop.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_hint_that_would_draw_another_name_is_dropped() {
+    let provider = stand_in().await;
+    let (app, _) = through(&provider, "DEP-again").await;
+    // Drawn, U+202E reverses what follows it ("ada" then "admin"), and the
+    // others are invisible: the page would show another name than the one the
+    // browser holds. Dropped, and today's sign-in with no hint.
+    for c in ['\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}'] {
+        let cookie = hint_for(&format!("ada{c}nimda"));
+        let started = get_with(&app, "/sign-in", &cookie).await;
+        assert_eq!(
+            started.status(),
+            StatusCode::SEE_OTHER,
+            "no page offered: U+{:04X}",
+            u32::from(c)
+        );
+        let url = reqwest::Url::parse(started.headers()[LOCATION].to_str().unwrap()).unwrap();
+        assert_eq!(param(&url, "login_hint"), None);
+    }
+    // And one a directory answered with is never kept.
+    provider.answer.lock().unwrap().claims["preferred_username"] =
+        serde_json::json!("ada\u{202E}nimda");
+    let back = signed_in(&app, &provider, "/sign-in", "").await;
+    assert_eq!(
+        hint_set(&back).map(|c| cookie_pair(&c)),
+        Some(hint_for("ada@example.org"))
+    );
+}

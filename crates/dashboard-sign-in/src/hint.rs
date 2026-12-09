@@ -14,9 +14,9 @@
 //! ends with no request to set anything on. The person's own Sign out
 //! clears it, and so does "Sign in as someone else".
 //!
-//! What comes back is untrusted: bounded, free of control characters, and
-//! carried base64url so a header never holds it raw. Pages escape it; the
-//! directory's address carries it URL-encoded.
+//! What comes back is untrusted: bounded, free of control and format
+//! characters, and carried base64url so a header never holds it raw. Pages
+//! escape it; the directory's address carries it URL-encoded.
 
 use axum::http::{HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -43,11 +43,46 @@ pub const HINT_MOST_BYTES: usize = 256;
 pub const LOGIN_NAME_CLAIMS: [&str; 2] = ["preferred_username", "email"];
 
 /// A login name fit to keep or show: trimmed, not empty, within the bound,
-/// and without control characters. Anything else is dropped, never cut.
+/// and without control or format characters. Anything else is dropped, never
+/// cut. A format character (bidi controls, zero-width marks) is invisible or
+/// reorders what is drawn, so "Sign in again as <name>" would not show the
+/// name the browser offers.
 pub fn bounded(name: &str) -> Option<String> {
     let name = name.trim();
-    (!name.is_empty() && name.len() <= HINT_MOST_BYTES && !name.chars().any(char::is_control))
-        .then(|| name.to_string())
+    (!name.is_empty()
+        && name.len() <= HINT_MOST_BYTES
+        && !name.chars().any(|c| c.is_control() || is_format(c)))
+    .then(|| name.to_string())
+}
+
+/// Unicode's general category Cf (format), as of Unicode 16. Listed rather
+/// than read from a crate: the workspace enters a crate by a ruling
+/// (deny.toml), and these ranges are the whole of the category.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// As the cookie carries it.
@@ -131,6 +166,36 @@ mod tests {
         assert_eq!(decoded(&URL_SAFE_NO_PAD.encode([0xff, 0xfe])), None);
         assert_eq!(decoded(&URL_SAFE_NO_PAD.encode("a".repeat(400))), None);
         assert_eq!(decoded(&URL_SAFE_NO_PAD.encode("ada\nbo")), None);
+    }
+
+    #[test]
+    fn a_hint_with_a_format_character_is_dropped() {
+        for c in [
+            '\u{202E}',  // right-to-left override
+            '\u{202A}',  // left-to-right embedding
+            '\u{2066}',  // left-to-right isolate
+            '\u{2067}',  // right-to-left isolate
+            '\u{2068}',  // first strong isolate
+            '\u{2069}',  // pop directional isolate
+            '\u{200B}',  // zero-width space
+            '\u{200C}',  // zero-width non-joiner
+            '\u{200D}',  // zero-width joiner
+            '\u{200E}',  // left-to-right mark
+            '\u{200F}',  // right-to-left mark
+            '\u{2060}',  // word joiner
+            '\u{FEFF}',  // zero-width no-break space
+            '\u{00AD}',  // soft hyphen
+            '\u{061C}',  // Arabic letter mark
+            '\u{E0041}', // a tag character
+        ] {
+            let name = format!("ada{c}nimda");
+            assert_eq!(bounded(&name), None, "U+{:04X}", u32::from(c));
+            assert_eq!(decoded(&URL_SAFE_NO_PAD.encode(&name)), None);
+        }
+        // Letters of any script stay names.
+        assert!(bounded("Zoë Ångström").is_some());
+        assert!(bounded("مريم").is_some());
+        assert!(bounded("山田").is_some());
     }
 
     #[test]
