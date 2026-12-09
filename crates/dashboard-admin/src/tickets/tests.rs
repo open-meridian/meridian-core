@@ -154,6 +154,7 @@ pub fn app_as(instance: &str, tickets: Arc<Tickets>) -> Arc<App> {
                 accounts: None,
                 sign_in_failures: Default::default(),
                 secure_cookies: true,
+                deployment_id: String::new(),
                 custody: Arc::default(),
                 health: Arc::default(),
                 kit: None,

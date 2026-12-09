@@ -20,7 +20,9 @@
 //! The directory's word reduces at once to three things: a deployment-local
 //! subject (issuer and subject), a name to show, and the directory groups
 //! presented. Nothing else from the token is stored, and nothing in it
-//! decides what the person may do.
+//! decides what the person may do. The login name the person used
+//! (`preferred_username`, else `email`) goes back to their own browser as
+//! the sign-in hint ([`crate::hint`]), and is held nowhere here.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -32,8 +34,8 @@ use openidconnect::core::{
 };
 use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
-    EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
-    TokenResponse,
+    EndpointSet, IssuerUrl, LoginHint, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    Scope, TokenResponse,
 };
 
 use crate::clock::{MINUTE_NS, SECOND_NS};
@@ -72,6 +74,9 @@ pub struct Identity {
     pub subject: String,
     pub display_name: String,
     pub groups: Vec<String>,
+    /// The name the directory knows the person by, for the sign-in hint in
+    /// their browser: never kept here, and deciding nothing.
+    pub login_name: Option<String>,
 }
 
 type Provider = CoreClient<
@@ -192,10 +197,16 @@ impl Oidc {
 
     /// Start a sign-in: where to send the browser, and the state that binds
     /// its return to this browser.
-    pub fn begin(&self, now_ns: i64) -> (String, String) {
+    ///
+    /// `hint` is the login name the browser offers (the sign-in hint), sent
+    /// as `login_hint` (OpenID Connect Core 3.1.2.1) so the directory can
+    /// ask only for what it asks of that person. A suggestion: the
+    /// directory may answer as anybody, and whoever it answers as is who
+    /// signs in. Every sign-in still asks afresh, hint or none.
+    pub fn begin(&self, now_ns: i64, hint: Option<&str>) -> (String, String) {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let (url, state, nonce) = self
-            .current()
+        let provider = self.current();
+        let mut request = provider
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
@@ -205,8 +216,11 @@ impl Oidc {
             .add_scope(Scope::new("email".into()))
             .set_pkce_challenge(challenge)
             .add_prompt(CoreAuthPrompt::Login)
-            .set_max_age(Duration::ZERO)
-            .url();
+            .set_max_age(Duration::ZERO);
+        if let Some(hint) = hint.and_then(crate::hint::bounded) {
+            request = request.set_login_hint(LoginHint::new(hint));
+        }
+        let (url, state, nonce) = request.url();
         let pending = Pending {
             verifier,
             nonce,
@@ -290,6 +304,7 @@ impl Oidc {
             subject: format!("{issuer}|{subject}"),
             display_name: display_name(&payload, &subject),
             groups: groups(&payload, &self.groups_claim),
+            login_name: crate::hint::login_name(&payload),
         })
     }
 }

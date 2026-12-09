@@ -599,6 +599,7 @@ async fn serve_the_home_for_a_browser() {
                 accounts: None,
                 sign_in_failures: Default::default(),
                 secure_cookies: false,
+                deployment_id: String::new(),
                 custody,
                 health,
                 kit: Some(Arc::new(kit)),

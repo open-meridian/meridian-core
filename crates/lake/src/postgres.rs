@@ -1683,29 +1683,51 @@ const IN_FORCE_NOW: &str = "EXISTS (
      WHERE l.dataset = r.dataset AND l.data_type = r.data_type AND l.row_key = r.row_key
        AND l.force_version = r.version)";
 
-/// Whether the row `r` is its row key's version in force, `superseded`
-/// being [`SUPERSEDED`] or [`SUPERSEDED_NOW`]: the latter as
-/// [`IN_FORCE_NOW`], the `EXISTS` the planner makes a join of, never `NOT`
-/// over it (k2 item 6; review finding F5).
-fn in_force(superseded: &str) -> String {
+/// The rows of `lake_row` that pass `filter`, as what follows `FROM`, named
+/// `r` and holding `columns`; and the test that leaves those that are their
+/// row keys' versions in force, as what follows `WHERE`: `superseded` being
+/// [`SUPERSEDED`] or [`SUPERSEDED_NOW`].
+///
+/// With [`SUPERSEDED_NOW`] the rows are read by `filter` alone, behind
+/// `OFFSET 0`, and what was read is tested by [`IN_FORCE_NOW`], one join
+/// with `lake_latest` (k2 item 6; review finding F5: never `NOT` over
+/// [`SUPERSEDED_NOW`], a SubPlan a row). `OFFSET 0` keeps the planner from
+/// weighing that join against every month table and each of its indexes: on
+/// the development deployment, 2026-12-09, with 1,608 month tables, the
+/// `EXISTS` beside the scan planned in 4.5 to 6 s on a warm session, every
+/// time it ran, under the serving session's 5 s; behind `OFFSET 0` it plans
+/// in 0.1 to 0.2 s, as the scan alone does. It spools nothing, as a
+/// materialized CTE would.
+fn in_force_rows(columns: &str, filter: &str, superseded: &str) -> (String, String) {
     if superseded == SUPERSEDED_NOW {
-        IN_FORCE_NOW.to_string()
+        (
+            format!("(SELECT {columns} FROM lake_row WHERE {filter} OFFSET 0) r"),
+            IN_FORCE_NOW.to_string(),
+        )
     } else {
-        format!("NOT {superseded}")
+        (
+            "lake_row r".to_string(),
+            format!("r.{filter} AND NOT {superseded}"),
+        )
     }
 }
 
 /// The count of each dataset's rows carrying a value as reported and in
 /// force ([`Store::unconverted_counts`]), `superseded` being [`SUPERSEDED`]
-/// or [`SUPERSEDED_NOW`]; the latter tested as [`IN_FORCE_NOW`], a join. It
-/// names no range and no month, so its plan holds every month table the lake
-/// keeps, and it reads every unconverted version kept: a join costs less, and
-/// bounds nothing (the catalogue's figures do, M4 section 6).
+/// or [`SUPERSEDED_NOW`]; the latter tested as [`IN_FORCE_NOW`], a join
+/// ([`in_force_rows`]). It names no range and no month, so its plan holds
+/// every month table the lake keeps, and it reads every unconverted version
+/// kept: a join costs less, and bounds nothing (the catalogue's figures do,
+/// M4 section 6).
 fn unconverted_counts_statement(superseded: &str) -> String {
-    let in_force = in_force(superseded);
+    let (rows, in_force) = in_force_rows(
+        "dataset, data_type, row_key, version",
+        "unconverted",
+        superseded,
+    );
     format!(
-        "SELECT r.dataset, count(*) FROM lake_row r
-          WHERE r.unconverted AND {in_force}
+        "SELECT r.dataset, count(*) FROM {rows}
+          WHERE {in_force}
           GROUP BY r.dataset"
     )
 }
@@ -1718,7 +1740,11 @@ fn unconverted_counts_statement(superseded: &str) -> String {
 /// count, so only those are read, never every row kept (ruling 816); each
 /// while it is its row key's version in force (ruling 1006 (c)).
 fn closed_day_counts_statement(superseded: &str) -> String {
-    let in_force = in_force(superseded);
+    let (flagged, in_force) = in_force_rows(
+        "dataset, data_type, row_key, version, sequence, closed_reason",
+        "closed_reason <> 0",
+        superseded,
+    );
     // The re-checks of rows recorded unflagged and in force: once
     // `lake_latest` holds every key (step 3d), each found by its key's
     // row there, and its row read in its own range's month alone.
@@ -1752,13 +1778,13 @@ fn closed_day_counts_statement(superseded: &str) -> String {
             count(*) FILTER (WHERE reason = 3)
        FROM (
             SELECT r.dataset, coalesce(a.reason, r.closed_reason) AS reason
-              FROM lake_row r
+              FROM {flagged}
               LEFT JOIN LATERAL (
                    SELECT c.reason FROM lake_closed_day c
                     WHERE c.dataset = r.dataset AND c.sequence = r.sequence
                       AND coalesce(c.row_key, r.row_key) = r.row_key
                     ORDER BY c.amendment_id DESC LIMIT 1) a ON true
-             WHERE r.closed_reason <> 0 AND {in_force}
+             WHERE {in_force}
             UNION ALL
             {rechecked}
        ) flagged

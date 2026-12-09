@@ -42,6 +42,7 @@ use axum::http::{HeaderMap, HeaderValue};
 
 use crate::clock::{HOUR_NS, MINUTE_NS};
 use crate::sign_in::SignIn;
+use crate::terminal::Unavailable;
 
 /// Decisions/015. Changing either amends that decision.
 pub const IDLE_NS: i64 = 30 * MINUTE_NS;
@@ -329,6 +330,50 @@ impl Sessions {
         Ok(Some(session))
     }
 
+    /// The session behind a token as it stands, without touching it and
+    /// without ending it: for a read that must not count as the person's
+    /// use (the session's own marker and when it ends). Its last use is
+    /// the latest this process holds or the table keeps, counted as idle
+    /// counts it (ruling 854); its form token left empty. Nothing when there
+    /// is none or it has passed either bound -- left for the next touch or
+    /// sweep to remove.
+    ///
+    /// The table is read every time, never answered from a held copy alone:
+    /// another replica may have used the session since this one read it, which
+    /// moves its idle end, or ended it. With the table away, a held copy within
+    /// both bounds stands, as for a find; otherwise it is Unavailable, never
+    /// "no session" -- that is the signal to sign in again, and a table briefly
+    /// away is no reason to (terminal's rule).
+    pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
+        let hash = crate::terminal::hashed(key);
+        let held = self
+            .live
+            .lock()
+            .expect("session lock poisoned")
+            .get(&hash)
+            .map(|held| held.session.clone());
+        let Some(store) = &self.store else {
+            return Ok(held.filter(|session| within_bounds(session, now_ns)));
+        };
+        let session = match blocking(|| store.kept(&hash)) {
+            Ok(Some(mut kept)) => {
+                kept.last_seen_at_ns = self
+                    .resumed
+                    .last_use(kept.last_seen_at_ns)
+                    .max(held.map_or(0, |session| session.last_seen_at_ns));
+                kept
+            }
+            Ok(None) => return Ok(None),
+            Err(failed) => {
+                return match held {
+                    Some(session) if within_bounds(&session, now_ns) => Ok(Some(session)),
+                    _ => Err(Unavailable(failed)),
+                }
+            }
+        };
+        Ok(within_bounds(&session, now_ns).then_some(session))
+    }
+
     /// Whether a session is live, without touching it: for a sweep, which
     /// would otherwise keep alive everything it looked at. Answered from
     /// memory, as the sweep it serves runs often; a session held only in
@@ -594,6 +639,40 @@ impl SessionStore for InPostgres {
     }
 }
 
+/// Where a live session reads its own facts -- the person's marker, when
+/// the session ends, the server's clock: a read that is not the person's
+/// use, so nothing on its way touches the session.
+pub const SESSION_PATH: &str = "/session";
+
+/// The marked 401: the response header that says there is no live session
+/// behind a request -- ended by its clock, by Sign out or by an admin, or
+/// never there at all -- so a page goes to sign-in and the desktop closes
+/// its windows. One value, `true`, answered with `Cache-Control: no-store`.
+/// A plugin's host answers a script's request with the same header, and
+/// strips it from every plugin's own answer, so no plugin can say it.
+pub const SESSION_ENDED_HEADER: &str = "meridian-session-ended";
+
+/// How long a session's own marker is: 22 base64url characters, 132 bits
+/// of SHA-256.
+pub const MARKER_CHARS: usize = 22;
+
+/// A session's own marker: who is signed in, as a value only that person
+/// has in this deployment. SHA-256 over
+/// the deployment's ID, the issuer and the subject, cut short.
+///
+/// Computed, never stored, and never taken as input. Unkeyed, because its
+/// only reader already holds that person's session; the deployment's ID
+/// keeps it from matching across deployments. Never joined with the
+/// sign-in hint, which is the browser's own text and identifies nobody.
+pub fn marker(deployment_id: &str, subject: &str) -> String {
+    // A session's subject is the issuer and the directory's subject, joined.
+    let (issuer, subject) = subject.split_once('|').unwrap_or(("", subject));
+    let mut marker =
+        crate::terminal::hashed(&format!("{deployment_id}\u{1f}{issuer}\u{1f}{subject}"));
+    marker.truncate(MARKER_CHARS);
+    marker
+}
+
 /// A cookie's name as the browser holds it. Over HTTPS every cookie of ours
 /// is `__Host-`: the browser then refuses one set with a `Domain`, or from
 /// anywhere but this host. That matters since plugin pages are served from
@@ -691,6 +770,59 @@ mod tests {
             a,
             "the form token is not the session token"
         );
+    }
+
+    #[test]
+    fn a_peek_neither_touches_nor_ends_a_session() {
+        let store = Arc::new(InMemory::default());
+        let sessions = kept_in(&store);
+        let key = sessions.start("ada", "Ada", vec![], T0);
+        let later = T0 + 20 * MINUTE_NS;
+        let peeked = sessions.peek(&key, later).unwrap().expect("live");
+        assert_eq!(peeked.last_seen_at_ns, T0, "its last use is not moved");
+        // Read again past the recheck, from the table: still not moved.
+        assert_eq!(
+            sessions
+                .peek(&key, T0 + 29 * MINUTE_NS)
+                .unwrap()
+                .unwrap()
+                .last_seen_at_ns,
+            T0
+        );
+        sessions.sweep(later);
+        assert_eq!(
+            store.kept.lock().unwrap()[&crate::terminal::hashed(&key)].last_seen_at_ns,
+            T0
+        );
+        // Past the idle bound it says nothing, and leaves the row for the sweep.
+        assert!(sessions.peek(&key, T0 + IDLE_NS + 1).unwrap().is_none());
+        assert_eq!(store.kept.lock().unwrap().len(), 1);
+        // And a use is counted as before.
+        assert!(sessions.find(&key, later).is_some());
+        assert_eq!(
+            sessions.peek(&key, later).unwrap().unwrap().last_seen_at_ns,
+            later
+        );
+        // A session ended on another replica is gone once the table is read.
+        let other = kept_in(&store);
+        other.end(&key);
+        assert!(sessions.peek(&key, later + RECHECK_NS).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_marker_is_one_persons_in_one_deployment() {
+        let ada = "https://directory.example.org|8812";
+        let a = marker("DEP-1", ada);
+        assert_eq!(a.len(), MARKER_CHARS);
+        assert_eq!(a, marker("DEP-1", ada), "computed the same each time");
+        assert_ne!(a, marker("DEP-1", "https://directory.example.org|8813"));
+        assert_ne!(a, marker("DEP-2", ada), "another deployment");
+        assert_ne!(
+            a,
+            marker("DEP-1", "https://other.example.org|8812"),
+            "another issuer"
+        );
+        assert!(!a.contains("8812"));
     }
 
     #[test]

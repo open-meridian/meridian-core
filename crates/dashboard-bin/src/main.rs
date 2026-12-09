@@ -599,6 +599,7 @@ fn run() -> Result<(), String> {
                     accounts: accounts.clone(),
                     sign_in_failures: Default::default(),
                     secure_cookies,
+                    deployment_id: deployment_id(),
                     custody,
                     health,
                     kit,
@@ -702,4 +703,16 @@ async fn discover(config: &OidcConfig) -> Result<Oidc, String> {
         "the directory at {} could not be reached: {last}",
         config.issuer
     ))
+}
+
+/// This deployment's ID, as the chart names it. Empty only outside the
+/// chart, which requires it: then no person's marker is served.
+fn deployment_id() -> String {
+    let id = var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default();
+    if id.is_empty() {
+        tracing::warn!(
+            "MERIDIAN_DEPLOYMENT_ID is not set, so a session's own facts carry no person_marker"
+        );
+    }
+    id
 }

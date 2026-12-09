@@ -43,6 +43,13 @@ pub(crate) use crate::session::{cookie, set_cookie};
 pub const SIGN_IN_COOKIE: &str = "meridian_signin";
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
 
+/// "Sign in as someone else" ([`someone_else`]): a post, since it ends the
+/// session it carries.
+pub const SOMEONE_ELSE_PATH: &str = "/sign-in/someone-else";
+
+/// Where a live session reads its own facts ([`session_facts`]).
+pub use crate::session::SESSION_PATH;
+
 /// The pages' routes, for the router to compose with the MCP surface's.
 pub fn routes(app: &App) -> Router<Arc<App>> {
     Router::new()
@@ -50,7 +57,9 @@ pub fn routes(app: &App) -> Router<Arc<App>> {
         .route("/", get(home))
         .route("/sign-in", get(sign_in).post(sign_in_with_password))
         .route("/callback", get(callback))
+        .route(SOMEONE_ELSE_PATH, post(someone_else))
         .route("/sign-out", post(sign_out))
+        .route(SESSION_PATH, get(session_facts))
         .route("/mode", get(mode))
         .route("/.meridian/ui/{*file}", get(kit))
         .route(crate::html::ACTS_PATH, get(acts))
@@ -473,7 +482,28 @@ const HOME_SCRIPT: &str = r#"(function () {
 
 async fn sign_in(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     Query(asked): Query<HashMap<String, String>>,
+) -> Response {
+    let reset = asked.get("reset").map(String::as_str) == Some("done");
+    let mut response = sign_in_answer(&app, &headers, &asked, reset);
+    // A hint not fit to offer is cleared where it is read, not carried to
+    // its age; and so is one carried to the form after a password reset,
+    // which may have been somebody else's.
+    if crate::hint::carried(&app, &headers) && (reset || crate::hint::of(&app, &headers).is_none())
+    {
+        response
+            .headers_mut()
+            .append(SET_COOKIE, crate::hint::cleared(&app));
+    }
+    response
+}
+
+fn sign_in_answer(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    asked: &HashMap<String, String>,
+    reset: bool,
 ) -> Response {
     let now = app.clock.now_ns();
     if let Err(stale) = app.records.current(now) {
@@ -491,22 +521,112 @@ async fn sign_in(
     // is the point of 018: no redirect means no second address, and no issuer
     // whose URL has to resolve from a pod and a browser at once.
     if app.directory.is_some() || app.accounts.is_some() {
-        let notice = if asked.get("reset").map(String::as_str) == Some("done") {
-            "Your password is set. Sign in with it."
+        // After a reset, the plain form: the name this browser offered may
+        // be somebody else's than the account just reset.
+        let (notice, again) = if reset {
+            ("Your password is set. Sign in with it.", None)
         } else {
-            ""
+            ("", again_of(app, headers))
         };
-        return Html(password_page(&app, "", For::Browser, notice)).into_response();
+        return Html(password_page(app, "", For::Browser, notice, again.as_ref())).into_response();
     }
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
     };
-    let (url, state) = oidc.begin(now);
+    // The browser offers who signed in last: the page names them first,
+    // and offers somebody else, before anybody is sent to the directory.
+    let again = again_of(app, headers);
+    if let (Some(again), false) = (&again, asked.contains_key("again")) {
+        return Html(again_page(again)).into_response();
+    }
+    let (url, state) = oidc.begin(now, again.as_ref().map(|again| again.name.as_str()));
     let mut response = redirect(&url);
     response.headers_mut().insert(
         SET_COOKIE,
-        set_cookie(&app, SIGN_IN_COOKIE, &state, "/callback", 600),
+        set_cookie(app, SIGN_IN_COOKIE, &state, "/callback", 600),
     );
+    response
+}
+
+/// Who this browser last signed in as, offered on the sign-in page; and,
+/// where the browser still carries a live session, its form token, for
+/// "Sign in as someone else", which ends that session.
+pub(crate) struct Again {
+    name: String,
+    form_token: Option<String>,
+}
+
+fn again_of(app: &App, headers: &HeaderMap) -> Option<Again> {
+    let name = crate::hint::of(app, headers)?;
+    let form_token = session_of(app, headers).map(|session| session.form_token);
+    Some(Again { name, form_token })
+}
+
+/// "Sign in as someone else", as a form: a post, so no link from another
+/// page ends anybody's session, carrying the live session's form token as
+/// every post of a session does.
+fn someone_else_form(again: &Again) -> String {
+    let token = again.form_token.as_deref().map_or(String::new(), |token| {
+        format!(
+            "<input type=\"hidden\" name=\"form_token\" value=\"{}\">",
+            escape(token)
+        )
+    });
+    format!(
+        "<form method=\"post\" action=\"{SOMEONE_ELSE_PATH}\">{token}\
+         <button type=\"submit\">Sign in as someone else</button></form>"
+    )
+}
+
+/// Signing in again through the firm's provider: who this browser last
+/// signed in as, and the way to somebody else. The directory decides what
+/// it asks, so nothing here promises only a password.
+fn again_page(again: &Again) -> String {
+    page(
+        "Sign in",
+        &format!(
+            "<h1>Sign in</h1>\
+             <p><a class=\"button primary\" href=\"/sign-in?again\">Sign in again as {name}</a></p>\
+             {someone_else}",
+            name = escape(&again.name),
+            someone_else = someone_else_form(again),
+        ),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct SomeoneElse {
+    /// Absent where the browser carries no live session to end.
+    #[serde(default)]
+    form_token: String,
+}
+
+/// "Sign in as someone else" signs out fully: the session the browser
+/// carries ended, as its own Sign out ends it, the hint cleared, and
+/// today's sign-in with none. Our session and the name this browser offered
+/// are gone; the directory's own session is the directory's, which this
+/// does not end.
+async fn someone_else(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(posted): Form<SomeoneElse>,
+) -> Response {
+    if let (Some(key), Some(session)) = (
+        cookie(&app, &headers, SESSION_COOKIE),
+        session_of(&app, &headers),
+    ) {
+        if session.form_token != posted.form_token {
+            return bad_request("this form did not come from your session");
+        }
+        app.sessions.end(&key);
+    }
+    let mut response = redirect("/sign-in");
+    response
+        .headers_mut()
+        .append(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
+    response
+        .headers_mut()
+        .append(SET_COOKIE, crate::hint::cleared(&app));
     response
 }
 
@@ -518,7 +638,16 @@ async fn sign_in(
 ///
 /// The same form signs somebody in for a client's authorisation (W6.17),
 /// carrying it so the sign-in ends in consent rather than a browser session.
-pub(crate) fn password_page(app: &App, refusal: &str, purpose: For<'_>, notice: &str) -> String {
+///
+/// With a sign-in hint, the name is filled in and shown as whose sign-in
+/// this is; that is presentation only, and the name is read from the form.
+pub(crate) fn password_page(
+    app: &App,
+    refusal: &str,
+    purpose: For<'_>,
+    notice: &str,
+    again: Option<&Again>,
+) -> String {
     let told = if refusal.is_empty() {
         String::new()
     } else {
@@ -539,25 +668,39 @@ pub(crate) fn password_page(app: &App, refusal: &str, purpose: For<'_>, notice: 
     };
     let (heading, carried) = match purpose {
         For::Client(id) => (
-            "Sign in to allow a client",
+            "Sign in to allow a client".to_string(),
             format!(
                 "<input type=\"hidden\" name=\"authorize\" value=\"{}\">",
                 escape(id)
             ),
         ),
-        For::Browser => ("Sign in", String::new()),
+        For::Browser => match again {
+            Some(again) => (
+                format!("Sign in again as {}", escape(&again.name)),
+                String::new(),
+            ),
+            None => ("Sign in".to_string(), String::new()),
+        },
+    };
+    let (name, password, someone_else) = match (purpose, again) {
+        (For::Browser, Some(again)) => (
+            format!(" value=\"{}\" readonly", escape(&again.name)),
+            " autofocus",
+            someone_else_form(again),
+        ),
+        _ => (String::new(), "", String::new()),
     };
     page(
         "Sign in",
         &format!(
             "<h1>{heading}</h1>{told}\
              <form method=\"post\" action=\"/sign-in\">{carried}\
-             <label>Username<input id=\"name\" name=\"name\" autocomplete=\"username\" \
+             <label>Username<input id=\"name\" name=\"name\" autocomplete=\"username\"{name} \
              required></label>\
              <label>Password<input id=\"password\" name=\"password\" type=\"password\" \
-             autocomplete=\"current-password\" required></label>\
+             autocomplete=\"current-password\"{password} required></label>\
              <button type=\"submit\" class=\"primary\">Sign in</button>\
-             </form>{lost}"
+             </form>{someone_else}{lost}"
         ),
     )
 }
@@ -596,9 +739,10 @@ async fn signed_in_for(
     display_name: &str,
     groups: Vec<String>,
     now: i64,
+    login_name: Option<&str>,
 ) -> Response {
     match purpose {
-        For::Browser => began(app, subject, display_name, groups, now).await,
+        For::Browser => began(app, subject, display_name, groups, now, login_name).await,
         For::Client(id) => oauth::signed_in(app, id, subject, display_name, groups, now).await,
     }
 }
@@ -616,6 +760,7 @@ pub(crate) async fn afresh(app: &App, subject: &str, groups: Vec<String>, now: i
 /// W7.7 by the other route. The directory checks the password; we never do.
 async fn sign_in_with_password(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     Form(credentials): Form<Credentials>,
 ) -> Response {
     let now = app.clock.now_ns();
@@ -623,9 +768,11 @@ async fn sign_in_with_password(
         return refused(&stale.to_string());
     }
     let purpose = credentials.purpose();
+    let again = again_of(&app, &headers);
     // The same sentence for both halves, wherever the refusal came from.
     let no = |reason: &str, status: StatusCode| {
-        let mut response = Html(password_page(&app, reason, purpose, "")).into_response();
+        let mut response =
+            Html(password_page(&app, reason, purpose, "", again.as_ref())).into_response();
         *response.status_mut() = status;
         response
     };
@@ -643,7 +790,16 @@ async fn sign_in_with_password(
         {
             Ok(person) => {
                 let subject = format!("{}|{}", directory.issuer(), person.subject);
-                signed_in_for(&app, purpose, &subject, &person.name, person.groups, now).await
+                signed_in_for(
+                    &app,
+                    purpose,
+                    &subject,
+                    &person.name,
+                    person.groups,
+                    now,
+                    Some(&credentials.name),
+                )
+                .await
             }
             Err(crate::directory::Failure::Refused) => refused_them(),
             Err(ours) => {
@@ -692,7 +848,16 @@ async fn sign_in_with_password(
             groups,
         } => {
             app.sign_in_failures.clear(&credentials.name);
-            signed_in_for(&app, purpose, &subject, &display_name, groups, now).await
+            signed_in_for(
+                &app,
+                purpose,
+                &subject,
+                &display_name,
+                groups,
+                now,
+                Some(&credentials.name),
+            )
+            .await
         }
         // With how many attempts are left once there have been three, by the
         // name typed, so the page reads the same whether or not it is one.
@@ -719,7 +884,8 @@ async fn sign_in_with_password(
     }
 }
 
-/// Start the session, record who it was, and hand back the cookie.
+/// Start the session, record who it was, and hand back the cookie, and
+/// the sign-in hint: the login name used, kept in this browser alone.
 ///
 /// One place, because both ways in owe the same things afterwards and a
 /// second copy is where they would drift: a person signed in through one
@@ -730,6 +896,7 @@ async fn began(
     display_name: &str,
     groups: Vec<String>,
     now: i64,
+    login_name: Option<&str>,
 ) -> Response {
     // The access records read again, so a person lands holding what they
     // hold now rather than what they held at the last 30-second read. First
@@ -753,6 +920,9 @@ async fn began(
         SET_COOKIE,
         set_cookie(app, SESSION_COOKIE, &key, "/", ABSOLUTE_NS / 1_000_000_000),
     );
+    response
+        .headers_mut()
+        .append(SET_COOKIE, crate::hint::set(app, login_name));
     response
 }
 
@@ -827,6 +997,7 @@ async fn callback(
         &identity.display_name,
         identity.groups,
         now,
+        identity.login_name.as_deref(),
     )
     .await;
     // And the one cookie only this route sets: the state it was matched
@@ -857,10 +1028,108 @@ async fn sign_out(
         }
         app.sessions.end(&key);
     }
+    // The person's own Sign out: the name this browser offered goes too, so
+    // the next sign-in here, perhaps somebody else's, starts fresh.
     let mut response = redirect("/");
     response
         .headers_mut()
-        .insert(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
+        .append(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
+    response
+        .headers_mut()
+        .append(SET_COOKIE, crate::hint::cleared(&app));
+    response
+}
+
+/// When to ask for a session's own facts again after its table could not
+/// be read, in seconds.
+const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
+
+/// The session's own facts: `person_marker`, a value only the person signed in
+/// has in this deployment, for the desktop to tell whether whoever signs in
+/// again is the person whose windows it closed; `idle_ends_at_ms` and
+/// `absolute_ends_at_ms`, when the session ends; and `now_ms`, the server's
+/// clock, each in milliseconds since the Unix epoch, so a reader counts down by
+/// the server's time and not its own. A live session's, same origin only -- a
+/// plugin's host is the same site, not the same origin -- and never cached,
+/// drawn or logged. Reading it is not the person's use: the session is neither
+/// touched nor ended here. A table that cannot be read is said as a 503, never
+/// as "not signed in"; no live session, as the marked 401. With no deployment
+/// ID, no `person_marker` is served. A navigation to it is refused, so its
+/// answer is never drawn.
+async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let site = fetch("sec-fetch-site");
+    // A typed or bookmarked address is a navigation, and its answer would be
+    // drawn. A read with no Fetch Metadata at all -- the desktop's own
+    // process -- is not one.
+    let navigated = fetch("sec-fetch-mode") == Some("navigate");
+    let mut response = if navigated
+        || site.is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({"error": "read from this dashboard's own pages only"})),
+        )
+            .into_response()
+    } else {
+        let now = app.clock.now_ns();
+        let peeked = match cookie(&app, &headers, SESSION_COOKIE) {
+            Some(key) => app.sessions.peek(&key, now),
+            None => Ok(None),
+        };
+        match peeked {
+            Ok(Some(session)) => {
+                let mut facts = serde_json::json!({
+                    "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
+                    "absolute_ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
+                    "now_ms": now / 1_000_000,
+                });
+                // Without the deployment's ID one person's marker would be
+                // the same in every deployment that lacks one: none is served.
+                if !app.deployment_id.is_empty() {
+                    facts["person_marker"] =
+                        crate::session::marker(&app.deployment_id, &session.subject).into();
+                }
+                axum::Json(facts).into_response()
+            }
+            // The marked 401, as for a script's request with no live session.
+            Ok(None) => (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    axum::http::HeaderName::from_static(crate::session::SESSION_ENDED_HEADER),
+                    HeaderValue::from_static("true"),
+                )],
+                axum::Json(serde_json::json!({"error": "not signed in"})),
+            )
+                .into_response(),
+            // Not "not signed in": that sends a page to sign-in and makes the
+            // desktop drop what it would reopen, for a table briefly away.
+            Err(unavailable) => {
+                tracing::warn!(%unavailable, "a session's own facts could not be read");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(
+                        axum::http::header::RETRY_AFTER,
+                        HeaderValue::from_static(UNAVAILABLE_RETRY_AFTER_S),
+                    )],
+                    axum::Json(serde_json::json!({
+                        "error": "temporarily_unavailable",
+                        "error_description": unavailable.to_string(),
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
     response
 }
 

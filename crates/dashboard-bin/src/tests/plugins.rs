@@ -30,7 +30,7 @@ use crate::plugins::kept;
 use crate::plugins::*;
 use crate::records::RecordsCache;
 use crate::router::router;
-use crate::session::{token, Sessions};
+use crate::session::{token, Sessions, SESSION_ENDED_HEADER};
 use crate::signing::Signer;
 use crate::Clock;
 use axum::http::header::SET_COOKIE;
@@ -221,7 +221,7 @@ async fn harness_full(
                 return (
                     StatusCode::from_bytes(status.as_bytes()).unwrap(),
                     [
-                        (SESSION_ENDED, "true"),
+                        (SESSION_ENDED_HEADER, "true"),
                         ("content-type", "application/json"),
                     ],
                     r#"{"signed_out":true,"error":"not signed in"}"#,
@@ -384,6 +384,7 @@ fn dashboard(
                 accounts: None,
                 sign_in_failures: Default::default(),
                 secure_cookies: true,
+                deployment_id: String::new(),
                 custody: Arc::default(),
                 health: Arc::default(),
                 kit: Some(Arc::new(kit())),
@@ -2657,7 +2658,7 @@ async fn a_scripts_request_after_its_session_ended_is_told_so_and_a_navigation_g
         assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode}");
         assert!(answer.headers().get(LOCATION).is_none(), "{mode}");
         assert_eq!(answer.headers()["cache-control"], "no-store", "{mode}");
-        assert_eq!(answer.headers()[SESSION_ENDED], "true", "{mode}");
+        assert_eq!(answer.headers()[SESSION_ENDED_HEADER], "true", "{mode}");
         assert_eq!(
             answer.headers()["content-type"],
             "application/json",
@@ -2736,7 +2737,7 @@ async fn a_plugins_answer_never_carries_the_hosts_marker_of_an_ended_session() {
             .unwrap();
         assert_eq!(answer.status().as_str(), status, "the plugin's answer");
         assert!(
-            answer.headers().get(SESSION_ENDED).is_none(),
+            answer.headers().get(SESSION_ENDED_HEADER).is_none(),
             "{status}: the plugin's answer carries the host's marker"
         );
         let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
@@ -2763,7 +2764,46 @@ async fn a_plugins_answer_never_carries_the_hosts_marker_of_an_ended_session() {
         .await
         .unwrap();
     assert_eq!(own.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(own.headers()[SESSION_ENDED], "true");
+    assert_eq!(own.headers()[SESSION_ENDED_HEADER], "true");
+}
+
+/// The dashboard's session route and a plugin's host say a session ended
+/// with the same header: one name, so a client keys on one, wherever its
+/// script's request went.
+#[tokio::test]
+async fn the_dashboard_and_a_plugins_host_mark_an_ended_session_with_one_header() {
+    let h = harness(&[INSTANCE]).await;
+    let ended = |host: &'static str, path: &'static str| {
+        let app = Arc::clone(&h.app);
+        async move {
+            router(app)
+                .oneshot(
+                    HttpRequest::get(path)
+                        .header(HOST, host)
+                        .header("sec-fetch-mode", "cors")
+                        .header("sec-fetch-site", "same-origin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let marks = |answer: &axum::response::Response| {
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+        let mut names: Vec<String> = answer
+            .headers()
+            .iter()
+            .filter(|(_, value)| value.as_bytes() == b"true")
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let dashboard = marks(&ended(DASHBOARD, crate::session::SESSION_PATH).await);
+    let host = marks(&ended(PLUGIN_HOST, "/holdings").await);
+    assert_eq!(dashboard, vec![SESSION_ENDED_HEADER.to_owned()]);
+    assert_eq!(host, dashboard, "one header name on both");
 }
 
 /// Review finding F2 (batch n): a script's request -- `Sec-Fetch-Mode`
@@ -2795,7 +2835,11 @@ async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
         for mode in ["same-origin", "cors"] {
             let answer = asked(method.clone(), Some(mode)).await;
             assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{method} {mode}");
-            assert_eq!(answer.headers()[SESSION_ENDED], "true", "{method} {mode}");
+            assert_eq!(
+                answer.headers()[SESSION_ENDED_HEADER],
+                "true",
+                "{method} {mode}"
+            );
             assert_eq!(
                 answer.headers()["cache-control"],
                 "no-store",
@@ -2810,7 +2854,10 @@ async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
     for mode in [None, Some("navigate")] {
         let answer = asked(Method::POST, mode).await;
         assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode:?}");
-        assert!(answer.headers().get(SESSION_ENDED).is_none(), "{mode:?}");
+        assert!(
+            answer.headers().get(SESSION_ENDED_HEADER).is_none(),
+            "{mode:?}"
+        );
     }
     assert!(
         h.reached.lock().unwrap().is_empty(),
@@ -2851,7 +2898,10 @@ async fn the_session_tables_briefly_away_sign_nobody_out() {
     };
     let refused = |answer: &axum::response::Response, which: &str| {
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{which}");
-        assert!(answer.headers().get(SESSION_ENDED).is_none(), "{which}");
+        assert!(
+            answer.headers().get(SESSION_ENDED_HEADER).is_none(),
+            "{which}"
+        );
         assert!(
             answer
                 .headers()

@@ -148,6 +148,7 @@ fn app(instances: &[&str], public_url: &str) -> Arc<App> {
                 accounts: None,
                 sign_in_failures: Default::default(),
                 secure_cookies: true,
+                deployment_id: String::new(),
                 custody: Arc::default(),
                 health,
                 kit: None,

@@ -88,6 +88,19 @@ pub fn caller_of(app: &App, headers: &HeaderMap) -> String {
     }
 }
 
+/// [`caller_of`] for a read that is not the person's use: the session is
+/// read without touching it. A table that cannot be read leaves the read
+/// anonymous here; the route itself says it is unavailable.
+fn untouched_caller(app: &App, headers: &HeaderMap) -> String {
+    let now = app.clock.now_ns();
+    match crate::session::cookie(app, headers, crate::admin::SESSION_COOKIE)
+        .and_then(|key| app.sessions.peek(&key, now).ok().flatten())
+    {
+        Some(session) => format!("p:{}", session.subject),
+        None => "anonymous".into(),
+    }
+}
+
 /// What takes no turn: the probe, the files served as they are, and `/mcp`,
 /// whose calls take theirs by delegation once the bounds admit them.
 fn untimed(path: &str) -> bool {
@@ -103,7 +116,13 @@ pub async fn in_turn(State(app): State<Arc<App>>, request: Request, next: Next) 
     if untimed(request.uri().path()) {
         return next.run(request).await;
     }
-    let caller = caller_of(&app, request.headers());
+    // The session's own facts are read without counting as the person's
+    // use, so their turn is keyed by a session left untouched.
+    let caller = if request.uri().path() == crate::session::SESSION_PATH {
+        untouched_caller(&app, request.headers())
+    } else {
+        caller_of(&app, request.headers())
+    };
     match app.turns.turn(&caller).await {
         Ok(turn) => {
             let answered = next.run(request).await;
