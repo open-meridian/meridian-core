@@ -43,6 +43,10 @@ pub(crate) use crate::session::{cookie, set_cookie};
 pub const SIGN_IN_COOKIE: &str = "meridian_signin";
 pub const PERSON_SIGNED_IN: &str = "platform.config.event.person-signed-in";
 
+/// "Sign in as someone else" ([`someone_else`]): a post, since it ends the
+/// session it carries.
+pub const SOMEONE_ELSE_PATH: &str = "/sign-in/someone-else";
+
 /// Where a live session reads its own marker ([`session_marker`]).
 pub use crate::session::MARKER_PATH;
 
@@ -53,7 +57,7 @@ pub fn routes(app: &App) -> Router<Arc<App>> {
         .route("/", get(home))
         .route("/sign-in", get(sign_in).post(sign_in_with_password))
         .route("/callback", get(callback))
-        .route("/sign-in/someone-else", get(someone_else))
+        .route(SOMEONE_ELSE_PATH, post(someone_else))
         .route("/sign-out", post(sign_out))
         .route(MARKER_PATH, get(session_marker))
         .route("/mode", get(mode))
@@ -502,13 +506,13 @@ async fn sign_in(
         } else {
             ""
         };
-        let hint = crate::hint::of(&app, &headers);
+        let again = again_of(&app, &headers);
         return Html(password_page(
             &app,
             "",
             For::Browser,
             notice,
-            hint.as_deref(),
+            again.as_ref(),
         ))
         .into_response();
     }
@@ -517,11 +521,11 @@ async fn sign_in(
     };
     // The browser offers who signed in last: the page names them first,
     // and offers somebody else, before anybody is sent to the directory.
-    let hint = crate::hint::of(&app, &headers);
-    if let (Some(name), false) = (&hint, asked.contains_key("again")) {
-        return Html(again_page(name)).into_response();
+    let again = again_of(&app, &headers);
+    if let (Some(again), false) = (&again, asked.contains_key("again")) {
+        return Html(again_page(again)).into_response();
     }
-    let (url, state) = oidc.begin(now, hint.as_deref());
+    let (url, state) = oidc.begin(now, again.as_ref().map(|again| again.name.as_str()));
     let mut response = redirect(&url);
     response.headers_mut().insert(
         SET_COOKIE,
@@ -530,27 +534,82 @@ async fn sign_in(
     response
 }
 
+/// Who this browser last signed in as, offered on the sign-in page; and,
+/// where the browser still carries a live session, its form token, for
+/// "Sign in as someone else", which ends that session.
+pub(crate) struct Again {
+    name: String,
+    form_token: Option<String>,
+}
+
+fn again_of(app: &App, headers: &HeaderMap) -> Option<Again> {
+    let name = crate::hint::of(app, headers)?;
+    let form_token = session_of(app, headers).map(|session| session.form_token);
+    Some(Again { name, form_token })
+}
+
+/// "Sign in as someone else", as a form: a post, so no link from another
+/// page ends anybody's session, carrying the live session's form token as
+/// every post of a session does.
+fn someone_else_form(again: &Again) -> String {
+    let token = again.form_token.as_deref().map_or(String::new(), |token| {
+        format!(
+            "<input type=\"hidden\" name=\"form_token\" value=\"{}\">",
+            escape(token)
+        )
+    });
+    format!(
+        "<form method=\"post\" action=\"{SOMEONE_ELSE_PATH}\">{token}\
+         <button type=\"submit\">Sign in as someone else</button></form>"
+    )
+}
+
 /// Signing in again through the firm's provider: who this browser last
 /// signed in as, and the way to somebody else. The directory decides what
 /// it asks, so nothing here promises only a password.
-fn again_page(name: &str) -> String {
+fn again_page(again: &Again) -> String {
     page(
         "Sign in",
         &format!(
             "<h1>Sign in</h1>\
              <p><a class=\"button primary\" href=\"/sign-in?again\">Sign in again as {name}</a></p>\
-             <p class=\"hint\"><a href=\"/sign-in/someone-else\">Sign in as someone else</a></p>",
-            name = escape(name),
+             {someone_else}",
+            name = escape(&again.name),
+            someone_else = someone_else_form(again),
         ),
     )
 }
 
-/// "Sign in as someone else": the hint cleared, and today's sign-in with
-/// none. Our session and the name this browser offered are gone; the
-/// directory's own session is the directory's (its ending is proposed for
-/// v33's identity-provider spec).
-async fn someone_else(State(app): State<Arc<App>>) -> Response {
+#[derive(serde::Deserialize)]
+struct SomeoneElse {
+    /// Absent where the browser carries no live session to end.
+    #[serde(default)]
+    form_token: String,
+}
+
+/// "Sign in as someone else" signs out fully: the session the browser
+/// carries ended, as its own Sign out ends it, the hint cleared, and
+/// today's sign-in with none. Our session and the name this browser offered
+/// are gone; the directory's own session is the directory's (its ending is
+/// proposed for v33's identity-provider spec).
+async fn someone_else(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(posted): Form<SomeoneElse>,
+) -> Response {
+    if let (Some(key), Some(session)) = (
+        cookie(&app, &headers, SESSION_COOKIE),
+        session_of(&app, &headers),
+    ) {
+        if session.form_token != posted.form_token {
+            return bad_request("this form did not come from your session");
+        }
+        app.sessions.end(&key);
+    }
     let mut response = redirect("/sign-in");
+    response
+        .headers_mut()
+        .append(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
     response
         .headers_mut()
         .append(SET_COOKIE, crate::hint::cleared(&app));
@@ -573,7 +632,7 @@ pub(crate) fn password_page(
     refusal: &str,
     purpose: For<'_>,
     notice: &str,
-    hint: Option<&str>,
+    again: Option<&Again>,
 ) -> String {
     let told = if refusal.is_empty() {
         String::new()
@@ -601,18 +660,21 @@ pub(crate) fn password_page(
                 escape(id)
             ),
         ),
-        For::Browser => match hint {
-            Some(name) => (format!("Sign in again as {}", escape(name)), String::new()),
+        For::Browser => match again {
+            Some(again) => (
+                format!("Sign in again as {}", escape(&again.name)),
+                String::new(),
+            ),
             None => ("Sign in".to_string(), String::new()),
         },
     };
-    let (name, password, someone_else) = match (purpose, hint) {
-        (For::Browser, Some(name)) => (
-            format!(" value=\"{}\" readonly", escape(name)),
+    let (name, password, someone_else) = match (purpose, again) {
+        (For::Browser, Some(again)) => (
+            format!(" value=\"{}\" readonly", escape(&again.name)),
             " autofocus",
-            "<p class=\"hint\"><a href=\"/sign-in/someone-else\">Sign in as someone else</a></p>",
+            someone_else_form(again),
         ),
-        _ => (String::new(), "", ""),
+        _ => (String::new(), "", String::new()),
     };
     page(
         "Sign in",
@@ -692,11 +754,11 @@ async fn sign_in_with_password(
         return refused(&stale.to_string());
     }
     let purpose = credentials.purpose();
-    let hint = crate::hint::of(&app, &headers);
+    let again = again_of(&app, &headers);
     // The same sentence for both halves, wherever the refusal came from.
     let no = |reason: &str, status: StatusCode| {
         let mut response =
-            Html(password_page(&app, reason, purpose, "", hint.as_deref())).into_response();
+            Html(password_page(&app, reason, purpose, "", again.as_ref())).into_response();
         *response.status_mut() = status;
         response
     };

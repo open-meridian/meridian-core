@@ -24,6 +24,7 @@ from ldap_runner import (  # noqa: E402
     Browser,
     check,
     dash,
+    form_token,
     home,
     say,
     signed_in_as,
@@ -172,7 +173,7 @@ def again_phase():
     ada.cookies.pop("meridian_session", None)
     page = ada.get(dash("/sign-in"))
     check(page.status == 200 and "Sign in again as 8812@example.org" in page.body
-          and 'href="/sign-in/someone-else"' in page.body,
+          and 'action="/sign-in/someone-else"' in page.body,
           f"the sign-in page names her and offers somebody else: {page.status}")
     started, _, back = through(ada, provider, "/sign-in?again")
     check(asked(started.location, "login_hint") == ["8812@example.org"]
@@ -182,12 +183,17 @@ def again_phase():
     check(back is not None and back.status == 303, "and she is signed in again")
     check(marker(ada) == first, "the same person: the same marker")
 
-    # Somebody else, at the same browser, with Ada's session at the provider
-    # still alive.
-    ada.cookies.pop("meridian_session", None)
-    other = ada.get(dash("/sign-in/someone-else"))
-    check(other.status == 303 and other.location == "/sign-in" and hint_of(ada) is None,
-          f"someone else clears the hint: {other.status} {other.location} {hint_of(ada)!r}")
+    # Somebody else, at the same browser, with Ada's session here and at the
+    # provider still alive: ours ends, the provider's is the provider's.
+    page = ada.get(dash("/sign-in"))
+    check(page.status == 200 and form_token(page),
+          f"offered with her session live, as a form of that session: {page.status}")
+    other = ada.post(dash("/sign-in/someone-else"), {"form_token": form_token(page)})
+    check(other.status == 303 and other.location == "/sign-in" and hint_of(ada) is None
+          and not ada.cookies.get("meridian_session"),
+          f"someone else clears the hint and the session: {other.status} {other.location} "
+          f"{hint_of(ada)!r}")
+    check(marker(ada) is None, "her session ended: no marker is read")
     Browser().post(IDP + "/e2e/type", {"person": "ben"})
     started, at_provider, back = through(ada, provider, "/sign-in")
     check(started.status == 303 and asked(started.location, "login_hint") is None

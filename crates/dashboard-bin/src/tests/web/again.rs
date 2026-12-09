@@ -417,7 +417,10 @@ async fn the_directorys_address_carries_the_hint_and_still_asks_afresh() {
     let page = body_of(page).await;
     assert!(page.contains("Sign in again as apark-login-7"), "{page}");
     assert!(page.contains("href=\"/sign-in?again\""), "{page}");
-    assert!(page.contains("href=\"/sign-in/someone-else\""), "{page}");
+    assert!(
+        page.contains("<form method=\"post\" action=\"/sign-in/someone-else\">"),
+        "{page}"
+    );
     assert!(page.contains("Sign in as someone else"), "{page}");
 
     // Going on: the hint on the directory's address, beside what made every
@@ -553,7 +556,7 @@ async fn the_direct_form_prefills_the_name_and_reads_it_from_the_form() {
     let page = body_of(get_with(&app, "/sign-in", &cookie_pair(&set)).await).await;
     assert!(page.contains("Sign in again as ada"), "{page}");
     assert!(page.contains("value=\"ada\" readonly"), "{page}");
-    assert!(page.contains("href=\"/sign-in/someone-else\""), "{page}");
+    assert!(page.contains("action=\"/sign-in/someone-else\""), "{page}");
 
     // Presentation only: the server reads the name from the form.
     let other = super::posting(Arc::clone(&app), "name=eve&password=correct+horse+battery").await;
@@ -607,8 +610,17 @@ async fn sign_out_and_someone_else_clear_the_hint_and_a_session_ending_by_its_cl
         "and the session's cookie, as before"
     );
 
-    // Sign in as someone else: cleared, and today's sign-in.
-    let elsewhere = get_with(&app, "/sign-in/someone-else", &hint).await;
+    // Sign in as someone else, with no session left to end: cleared, and
+    // today's sign-in.
+    let elsewhere = send(
+        &app,
+        Request::post("/sign-in/someone-else")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header(COOKIE, &hint)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(elsewhere.status(), StatusCode::SEE_OTHER);
     assert_eq!(elsewhere.headers()[LOCATION], "/sign-in");
     let cleared = hint_set(&elsewhere).expect("cleared");
@@ -632,6 +644,70 @@ async fn sign_out_and_someone_else_clear_the_hint_and_a_session_ending_by_its_cl
     );
     let page = body_of(get_with(&later, "/sign-in", &hint).await).await;
     assert!(page.contains("Sign in again as ada"), "{page}");
+}
+
+async fn someone_else(app: &Arc<App>, cookies: &str, body: String) -> Response {
+    send(
+        app,
+        Request::post("/sign-in/someone-else")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header(COOKIE, cookies)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn someone_else_ends_the_session_the_browser_carries_too() {
+    let app = app_holding_ada();
+    let first = super::posting(Arc::clone(&app), "name=ada&password=correct+horse+battery").await;
+    let hint = cookie_pair(&hint_set(&first).expect("set"));
+    let session = session_cookie(&first);
+    let key = session.split_once('=').unwrap().1.to_string();
+    let cookies = format!("{session}; {hint}");
+    let token = app.sessions.find(&key, T0).unwrap().form_token;
+
+    // Offered with her session live: a form carrying its form token.
+    let page = body_of(get_with(&app, "/sign-in", &cookies).await).await;
+    assert!(
+        page.contains("<form method=\"post\" action=\"/sign-in/someone-else\">"),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("name=\"form_token\" value=\"{token}\"")),
+        "{page}"
+    );
+
+    // A link, from this page or any other, ends nothing.
+    let linked = get_with(&app, "/sign-in/someone-else", &cookies).await;
+    assert_eq!(linked.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(app.sessions.is_live(&key, T0));
+    // Nor does a post that did not come from her session.
+    let forged = someone_else(&app, &cookies, "form_token=not-hers".into()).await;
+    assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
+    assert!(app.sessions.is_live(&key, T0));
+
+    // Hers: her session ended, both cookies cleared, today's sign-in.
+    let out = someone_else(&app, &cookies, format!("form_token={token}")).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(out.headers()[LOCATION], "/sign-in");
+    assert!(!app.sessions.is_live(&key, T0), "her session ended");
+    let set = set_cookies(&out);
+    assert!(
+        set.iter().any(
+            |c| c.starts_with(&format!("__Host-{SESSION_COOKIE}=;")) && c.contains("Max-Age=0")
+        ),
+        "{set:?}"
+    );
+    assert!(
+        set.iter()
+            .any(|c| c.starts_with(&format!("{HINT}=;")) && c.contains("Max-Age=0")),
+        "{set:?}"
+    );
+    // And her session's cookie, presented again, signs nobody in.
+    let home = body_of(get_with(&app, "/", &session).await).await;
+    assert!(home.contains("to this deployment"), "{home}");
 }
 
 #[tokio::test]
