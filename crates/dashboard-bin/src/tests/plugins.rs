@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::{to_bytes, Body};
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, LOCATION};
 use axum::http::Request as HttpRequest;
+use axum::response::IntoResponse as _;
 use axum::Router;
 use ed25519_dalek::SigningKey;
 use meridian_bus::{Bus, MemoryBackend};
@@ -108,11 +109,84 @@ struct Harness {
     stores: Option<Stores>,
 }
 
-/// The two session tables, in memory: what a restart keeps.
-#[derive(Clone)]
+/// The two session tables, in memory: what a restart keeps. Either may be
+/// made briefly away, every call to it then failing.
+#[derive(Clone, Default)]
 struct Stores {
     sessions: Arc<crate::session::InMemory>,
     plugins: Arc<kept::InMemory>,
+    sessions_away: Arc<std::sync::atomic::AtomicBool>,
+    plugins_away: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A table, failing every call while `away` is set.
+struct Away<T> {
+    table: Arc<T>,
+    away: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> Away<T> {
+    fn up(&self) -> Result<(), String> {
+        if self.away.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("the table is briefly away".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::session::SessionStore for Away<crate::session::InMemory> {
+    fn keep(&self, hash: &str, session: &crate::session::Session) -> Result<(), String> {
+        self.up()?;
+        self.table.keep(hash, session)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<crate::session::Session>, String> {
+        self.up()?;
+        self.table.kept(hash)
+    }
+    fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
+        self.up()?;
+        self.table.touch(hash, last_seen_at_ns)
+    }
+    fn end(&self, hash: &str) -> Result<(), String> {
+        self.up()?;
+        self.table.end(hash)
+    }
+    fn end_person(&self, subject: &str) -> Result<usize, String> {
+        self.up()?;
+        self.table.end_person(subject)
+    }
+    fn sweep(&self, now_ns: i64, resumed: crate::session::Resumed) -> Result<(), String> {
+        self.up()?;
+        self.table.sweep(now_ns, resumed)
+    }
+    fn latest_use(&self) -> Result<Option<i64>, String> {
+        self.up()?;
+        self.table.latest_use()
+    }
+}
+
+impl kept::PluginSessionStore for Away<kept::InMemory> {
+    fn keep(&self, hash: &str, entered: &Entered, now_ns: i64) -> Result<(), String> {
+        self.up()?;
+        self.table.keep(hash, entered, now_ns)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<Entered>, String> {
+        self.up()?;
+        self.table.kept(hash)
+    }
+    fn forget_prepared(&self, hash: &str) -> Result<(), String> {
+        self.up()?;
+        self.table.forget_prepared(hash)
+    }
+    fn end(&self, hash: &str) -> Result<(), String> {
+        self.up()?;
+        self.table.end(hash)
+    }
+    fn held(&self) -> Result<Vec<(String, Came)>, String> {
+        self.up()?;
+        self.table.held()
+    }
 }
 
 /// A plugin behind its real sidecar and front door on loopback, a dashboard
@@ -141,6 +215,19 @@ async fn harness_full(
                 .lock()
                 .unwrap()
                 .push((request.headers().clone(), request.uri().to_string()));
+            // A plugin planting the host's own marker of an ended session,
+            // on an answer of the status its path names.
+            if let Some(status) = request.uri().path().strip_prefix("/planted/") {
+                return (
+                    StatusCode::from_bytes(status.as_bytes()).unwrap(),
+                    [
+                        (SESSION_ENDED, "true"),
+                        ("content-type", "application/json"),
+                    ],
+                    r#"{"signed_out":true,"error":"not signed in"}"#,
+                )
+                    .into_response();
+            }
             (
                 [
                     (
@@ -153,6 +240,7 @@ async fn harness_full(
                 ],
                 "the page",
             )
+                .into_response()
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -252,7 +340,10 @@ fn dashboard(
     .unwrap()
     .resolving("snaptrade-1.sidecars.invalid", door_at);
     let plugins = match stores {
-        Some(stores) => plugins.keeping(Arc::clone(&stores.plugins) as _),
+        Some(stores) => plugins.keeping(Arc::new(Away {
+            table: Arc::clone(&stores.plugins),
+            away: Arc::clone(&stores.plugins_away),
+        }) as _),
         None => plugins,
     };
 
@@ -260,7 +351,13 @@ fn dashboard(
     let cache = Arc::new(RecordsCache::default());
     cache.store(records(instances), clock.now_ns());
     let sessions = Arc::new(match stores {
-        Some(stores) => Sessions::keeping(Arc::clone(&stores.sessions) as _, clock.now_ns()),
+        Some(stores) => Sessions::keeping(
+            Arc::new(Away {
+                table: Arc::clone(&stores.sessions),
+                away: Arc::clone(&stores.sessions_away),
+            }) as _,
+            clock.now_ns(),
+        ),
         None => Sessions::default(),
     });
     let session = match signed_in {
@@ -2524,6 +2621,269 @@ async fn a_page_in_a_window_of_its_own_goes_back_to_the_frame_and_one_in_the_fra
     );
 }
 
+/// Batch k1, item 1: a script's request on a plugin's host after its
+/// session ended -- `Sec-Fetch-Mode` present and not `navigate` -- is told
+/// so, 401 with a fixed marker the kit keys on, naming no path and kept by
+/// no cache; it was sent the page's redirect, which a script's request
+/// cannot follow to a sign-in. A navigation goes back through the
+/// dashboard as before, in a window or in the frame, and so does a request
+/// that does not say its mode.
+#[tokio::test]
+async fn a_scripts_request_after_its_session_ended_is_told_so_and_a_navigation_goes_back() {
+    let h = harness(&[INSTANCE]).await;
+    let asked = |headers: &'static [(&'static str, &'static str)]| {
+        let app = Arc::clone(&h.app);
+        async move {
+            let mut request = HttpRequest::get("/holdings/stream?page=2").header(HOST, PLUGIN_HOST);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            router(app)
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    for mode in ["cors", "same-origin", "no-cors"] {
+        let answer = asked(match mode {
+            "cors" => &[("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")],
+            "same-origin" => &[
+                ("sec-fetch-mode", "same-origin"),
+                ("sec-fetch-dest", "empty"),
+            ],
+            _ => &[("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "script")],
+        })
+        .await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode}");
+        assert!(answer.headers().get(LOCATION).is_none(), "{mode}");
+        assert_eq!(answer.headers()["cache-control"], "no-store", "{mode}");
+        assert_eq!(answer.headers()[SESSION_ENDED], "true", "{mode}");
+        assert_eq!(
+            answer.headers()["content-type"],
+            "application/json",
+            "{mode}"
+        );
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            said,
+            serde_json::json!({"error": "not signed in"}),
+            "{mode}"
+        );
+        assert!(
+            !said.to_string().contains("holdings"),
+            "a path is named: {said}"
+        );
+    }
+    for (dest, back) in [
+        (
+            "document",
+            format!("https://{DASHBOARD}/plugins/{INSTANCE}"),
+        ),
+        (
+            "iframe",
+            format!("https://{DASHBOARD}/plugins/{INSTANCE}/enter"),
+        ),
+    ] {
+        let navigated = match dest {
+            "document" => asked(&[
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ]),
+            _ => asked(&[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "iframe")]),
+        }
+        .await;
+        assert_eq!(navigated.status(), StatusCode::SEE_OTHER, "{dest}");
+        assert_eq!(
+            navigated.headers()[LOCATION],
+            format!("{back}?path=%2Fholdings%2Fstream%3Fpage%3D2"),
+            "{dest}"
+        );
+    }
+    let unsaid = asked(&[]).await;
+    assert_eq!(unsaid.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        unsaid.headers()[LOCATION],
+        format!(
+            "https://{DASHBOARD}/plugins/{INSTANCE}/enter?path=%2Fholdings%2Fstream%3Fpage%3D2"
+        )
+    );
+}
+
+/// Review finding F1 (batch n): the host's marker of an ended session is a
+/// header only the host sets. A plugin that sends it -- on a 401 with
+/// `signed_out` in its body, as the host's own once read, or on a 200 --
+/// reaches the page without it, so no plugin's page can sign out every
+/// window of the deployment; the host's own 401 carries it.
+#[tokio::test]
+async fn a_plugins_answer_never_carries_the_hosts_marker_of_an_ended_session() {
+    let h = harness(&[INSTANCE]).await;
+    let plugin_session = entered(&h).await;
+    for status in ["401", "200"] {
+        let answer = router(Arc::clone(&h.app))
+            .oneshot(
+                HttpRequest::get(format!("/planted/{status}"))
+                    .header(HOST, PLUGIN_HOST)
+                    .header(COOKIE, plugin_session.clone())
+                    .header("sec-fetch-mode", "cors")
+                    .header("sec-fetch-dest", "empty")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_str(), status, "the plugin's answer");
+        assert!(
+            answer.headers().get(SESSION_ENDED).is_none(),
+            "{status}: the plugin's answer carries the host's marker"
+        );
+        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("signed_out"),
+            "the plugin's own body, untouched"
+        );
+    }
+    assert_eq!(
+        h.reached.lock().unwrap().len(),
+        2,
+        "both reached the plugin"
+    );
+
+    // The host's own, where the session is gone.
+    let own = router(Arc::clone(&h.app))
+        .oneshot(
+            HttpRequest::get("/planted/200")
+                .header(HOST, PLUGIN_HOST)
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(own.headers()[SESSION_ENDED], "true");
+}
+
+/// Review finding F2 (batch n): a script's request -- `Sec-Fetch-Mode`
+/// said and not `navigate` -- is told its session ended with the host's
+/// marked 401 whatever its method, a page's `fetch` POST as much as its
+/// GET: it was given an unmarked page of HTML, which the kit could not tell
+/// from a plugin's own 401. A POST that says no mode, or a form's POST
+/// navigation, is answered the page as before, unmarked.
+#[tokio::test]
+async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
+    let h = harness(&[INSTANCE]).await;
+    let asked = |method: Method, mode: Option<&'static str>| {
+        let app = Arc::clone(&h.app);
+        async move {
+            let mut request = HttpRequest::builder()
+                .method(method)
+                .uri("/holdings?page=2")
+                .header(HOST, PLUGIN_HOST);
+            if let Some(mode) = mode {
+                request = request.header("sec-fetch-mode", mode);
+            }
+            router(app)
+                .oneshot(request.body(Body::from("a=1")).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
+        for mode in ["same-origin", "cors"] {
+            let answer = asked(method.clone(), Some(mode)).await;
+            assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{method} {mode}");
+            assert_eq!(answer.headers()[SESSION_ENDED], "true", "{method} {mode}");
+            assert_eq!(
+                answer.headers()["cache-control"],
+                "no-store",
+                "{method} {mode}"
+            );
+            assert!(answer.headers().get(LOCATION).is_none(), "{method} {mode}");
+            let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(said, serde_json::json!({"error": "not signed in"}));
+        }
+    }
+    for mode in [None, Some("navigate")] {
+        let answer = asked(Method::POST, mode).await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode:?}");
+        assert!(answer.headers().get(SESSION_ENDED).is_none(), "{mode:?}");
+    }
+    assert!(
+        h.reached.lock().unwrap().is_empty(),
+        "nothing reached the plugin"
+    );
+}
+
+/// Review finding F3 (batch n): the session tables briefly away -- a
+/// dashboard just restarted, nothing of the session in its memory --
+/// sign nobody out. A script's request is refused for now, 503 with a
+/// retry-after, never the host's marker, and the session is not forgotten:
+/// once the tables answer, the same cookie is passed on. It was answered
+/// the marked 401, which closes every window of the deployment.
+#[tokio::test]
+async fn the_session_tables_briefly_away_sign_nobody_out() {
+    use std::sync::atomic::Ordering;
+    let stores = Stores::default();
+    let h = harness_full(&[INSTANCE], None, Some(stores.clone())).await;
+    let plugin_session = entered(&h).await;
+    let app = restarted(&h, &[INSTANCE]);
+    let script = || {
+        let app = Arc::clone(&app);
+        let cookie = plugin_session.clone();
+        async move {
+            router(app)
+                .oneshot(
+                    HttpRequest::get("/holdings")
+                        .header(HOST, PLUGIN_HOST)
+                        .header(COOKIE, cookie)
+                        .header("sec-fetch-mode", "cors")
+                        .header("sec-fetch-dest", "empty")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let refused = |answer: &axum::response::Response, which: &str| {
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{which}");
+        assert!(answer.headers().get(SESSION_ENDED).is_none(), "{which}");
+        assert!(
+            answer
+                .headers()
+                .get("retry-after")
+                .and_then(|after| after.to_str().ok()?.parse::<u64>().ok())
+                .is_some_and(|seconds| seconds >= 1),
+            "{which}: {:?}",
+            answer.headers()
+        );
+    };
+
+    // Both tables away: the plugin host's own session cannot be read.
+    stores.plugins_away.store(true, Ordering::SeqCst);
+    stores.sessions_away.store(true, Ordering::SeqCst);
+    refused(&script().await, "the plugin pages' table away");
+    // Its table back, the dashboard's sessions' still away.
+    stores.plugins_away.store(false, Ordering::SeqCst);
+    refused(&script().await, "the dashboard's sessions' table away");
+    assert_eq!(
+        stores.plugins.kept.lock().unwrap().len(),
+        1,
+        "the plugin page's session is kept"
+    );
+
+    // Both back: the same cookie is passed on.
+    stores.sessions_away.store(false, Ordering::SeqCst);
+    let answer = script().await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..], b"the page");
+}
+
 #[tokio::test]
 async fn the_icon_is_served_on_the_plugins_host_and_the_dashboards_to_anybody_and_linked() {
     let h = harness(&[INSTANCE]).await;
@@ -3602,10 +3962,7 @@ async fn the_launch_sheet_sends_shards_and_standby_and_shows_a_shards_refusal_at
 #[tokio::test]
 async fn a_plugin_pages_session_outlives_a_dashboard_restart_and_its_form_posts() {
     // Ruling 855: kept beside the browser's, a restart ends neither.
-    let stores = Stores {
-        sessions: Arc::default(),
-        plugins: Arc::default(),
-    };
+    let stores = Stores::default();
     let h = harness_full(&[INSTANCE], None, Some(stores.clone())).await;
     let plugin_session = entered(&h).await;
     assert_eq!(stores.plugins.kept.lock().unwrap().len(), 1);

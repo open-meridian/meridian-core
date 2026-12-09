@@ -362,9 +362,9 @@ pub fn migrate_once_it_answers<S>(
     migrate: impl FnMut(S, Duration) -> Result<(), String>,
 ) -> Result<(), String> {
     let brought = brought_database();
-    MIGRATION_BEGAN.get_or_init(std::time::Instant::now);
     migrate_once_connected(
         what,
+        migration_began(),
         MIGRATION_WAITS_AT_MOST,
         WAIT_AGAIN_AFTER,
         || {
@@ -478,12 +478,13 @@ fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<()
 
 fn migrate_once_connected<S>(
     what: &str,
+    since: std::time::Instant,
     at_most: Duration,
     every: Duration,
     mut connect: impl FnMut() -> Result<S, Wait>,
     mut migrate: impl FnMut(S, Duration) -> Result<(), String>,
 ) -> Result<(), String> {
-    let started = std::time::Instant::now();
+    let started = since;
     loop {
         let left = at_most.saturating_sub(started.elapsed());
         let store = wait_within(what, Some(left), every, &mut connect)?;
@@ -493,6 +494,8 @@ fn migrate_once_connected<S>(
         let lock_waits = at_most
             .saturating_sub(started.elapsed())
             .max(Duration::from_millis(1));
+        // INTERIM(v32): this Job write waits unbounded on a strict quorum with both standbys down
+        // (R4's standing notice) until v32 item 2's check refuses it by name before it starts.
         match migrate(store, lock_waits) {
             Ok(()) => return Ok(()),
             // Cut off by its database restarting -- an upgrade that changes
@@ -516,10 +519,55 @@ fn migrate_once_connected<S>(
 }
 
 /// When this process began its migration: a migration Job's container
-/// applies one schema and then grants, and both wait within the one
+/// provisions a brought database where it has one, applies one schema and
+/// then grants, and all of them wait within the one
 /// [`MIGRATION_WAITS_AT_MOST`] counted from here, so the bounds nest rather
-/// than add (review c5s, L3, and the review of this step).
+/// than add (review c5s, L3, the review of this step, and batch j2 item B:
+/// set before provisioning, which had a bound of its own).
 static MIGRATION_BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// [`MIGRATION_BEGAN`], set by the first step to ask for it.
+pub fn migration_began() -> std::time::Instant {
+    *MIGRATION_BEGAN.get_or_init(std::time::Instant::now)
+}
+
+/// A database made and its roles, as its superuser
+/// ([`provision::provision_brought`]), under the container's one clock, as
+/// the grant is ([`grant_once_connected`]): its superuser's server waited
+/// for until it answers as a primary, and an attempt that could not
+/// connect, was cut off, or whose own connection was not made, made again
+/// once it answers, within what is left of `at_most` since `since`.
+/// Anything else fails at once.
+pub(crate) fn provision_once_connected(
+    what: &str,
+    since: std::time::Instant,
+    at_most: Duration,
+    every: Duration,
+    mut answers: impl FnMut() -> Result<(), Wait>,
+    mut provision: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    loop {
+        let left = at_most.saturating_sub(since.elapsed());
+        wait_within(what, Some(left), every, &mut answers)?;
+        match provision() {
+            Ok(()) => return Ok(()),
+            Err(failed)
+                if (failed.contains("could not connect")
+                    || cut_off(&failed)
+                    || not_connected(&failed))
+                    && since.elapsed() < at_most =>
+            {
+                tracing::warn!(
+                    %failed,
+                    "{what}: provisioning was cut off or not connected; made again once it \
+                     answers"
+                );
+                std::thread::sleep(every);
+            }
+            Err(failed) => return Err(failed),
+        }
+    }
+}
 
 /// What a migration Job's container does once its schema is applied -- the
 /// serving role's grants, and on the conductor the components' logins on
@@ -545,7 +593,7 @@ pub fn grant_once_it_answers(
     let brought = brought_database();
     grant_once_connected(
         what,
-        *MIGRATION_BEGAN.get_or_init(std::time::Instant::now),
+        migration_began(),
         MIGRATION_WAITS_AT_MOST,
         WAIT_AGAIN_AFTER,
         || database_as_released(url, brought.as_ref()),
@@ -1581,6 +1629,8 @@ pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
 }
 
 pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), String> {
+    // INTERIM(v32): this Job write waits unbounded on a strict quorum with both standbys down
+    // (R4's standing notice) until v32 item 2's check refuses it by name before it starts.
     let serving: postgres::Config = serving_url
         .parse()
         .map_err(|failed| format!("the serving database URL is unreadable: {failed}"))?;
@@ -1844,7 +1894,7 @@ mod tests {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
-    use super::{grant_once_connected, migrate_once_connected, Wait};
+    use super::{grant_once_connected, migrate_once_connected, provision_once_connected, Wait};
 
     const EVERY: Duration = Duration::from_millis(1);
     const AT_MOST: Duration = Duration::from_secs(5);
@@ -2044,6 +2094,7 @@ mod tests {
         let migrated = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             AT_MOST,
             EVERY,
             || {
@@ -2073,6 +2124,7 @@ mod tests {
         let migrated = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             AT_MOST,
             EVERY,
             || {
@@ -2105,6 +2157,7 @@ mod tests {
         let migrated = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             AT_MOST,
             EVERY,
             || {
@@ -2133,6 +2186,7 @@ mod tests {
         let migrated = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             Duration::from_millis(30),
             EVERY,
             || Ok(()),
@@ -2223,6 +2277,7 @@ mod tests {
         let since = Instant::now();
         migrate_once_connected(
             "the database",
+            since,
             at_most,
             EVERY,
             || Ok(()),
@@ -2246,6 +2301,106 @@ mod tests {
             "the migration and its grant took {:?}, past the one bound of {at_most:?}",
             since.elapsed()
         );
+    }
+
+    /// Batch j2, item B: a migration Job's container provisions a brought
+    /// database, applies its schema and grants under one clock, set before
+    /// provisioning: provisioning cut off or not connected, or reaching a
+    /// server in recovery, is waited for and made again, as the migration
+    /// and the grant are, and the three end within one bound. It had a
+    /// bound of its own (300 s), retried only "could not connect", and the
+    /// migration's bound began after it.
+    #[test]
+    fn provisioning_migrating_and_granting_are_waited_for_within_the_containers_one_bound() {
+        let at_most = Duration::from_secs(2);
+        let since = Instant::now();
+        let (asked, provisioned) = (Cell::new(0), Cell::new(0));
+        let done = provision_once_connected(
+            "the brought database",
+            since,
+            at_most,
+            EVERY,
+            || {
+                asked.set(asked.get() + 1);
+                match asked.get() {
+                    1 => Err(Wait::NotYet(
+                        "the server reached is in recovery, a standby".into(),
+                    )),
+                    _ => Ok(()),
+                }
+            },
+            || {
+                provisioned.set(provisioned.get() + 1);
+                match provisioned.get() {
+                    1 => Err("\"meridian\" could not be created: connection closed".into()),
+                    2 => Err(
+                        "postgres could not connect to meridian: error connecting to \
+                              server: Connection refused (os error 111)"
+                            .into(),
+                    ),
+                    3 => Err(
+                        "\"serving\" could not be made: db error: FATAL: the database \
+                              system is not yet accepting connections"
+                            .into(),
+                    ),
+                    _ => {
+                        std::thread::sleep(at_most / 2);
+                        Ok(())
+                    }
+                }
+            },
+        );
+        assert_eq!(done, Ok(()), "provisioning was not made again");
+        assert_eq!(provisioned.get(), 4);
+        assert!(
+            asked.get() >= 2,
+            "the superuser's server was not asked first"
+        );
+        let migrated = migrate_once_connected(
+            "the brought database",
+            since,
+            at_most,
+            EVERY,
+            || Ok(()),
+            |(), _| {
+                std::thread::sleep(Duration::from_millis(100));
+                Err("the lake is unavailable: connection closed".into())
+            },
+        );
+        assert!(migrated.unwrap_err().contains("connection closed"));
+        let granted = grant_once_connected(
+            "the brought database",
+            since,
+            at_most,
+            EVERY,
+            || Ok(()),
+            || Err("meridian_lake could not be made: connection closed".into()),
+        );
+        assert!(granted.unwrap_err().contains("connection closed"));
+        assert!(
+            since.elapsed() < at_most + Duration::from_millis(500),
+            "provisioning, the migration and its grant took {:?}, past the one bound of \
+             {at_most:?}",
+            since.elapsed()
+        );
+
+        // Anything else fails at once.
+        let tried = Cell::new(0);
+        let refused = "\"serving\" could not be made: db error: ERROR: permission denied to \
+                       create role";
+        let done = provision_once_connected(
+            "the brought database",
+            Instant::now(),
+            AT_MOST,
+            EVERY,
+            || Ok(()),
+            || {
+                tried.set(tried.get() + 1);
+                Err(refused.into())
+            },
+        );
+        assert_eq!(done, Err(refused.to_string()));
+        assert_eq!(tried.get(), 1);
     }
 
     /// Finding 2: the grant's own connection not made -- the primary's
@@ -2314,6 +2469,7 @@ mod tests {
         let migrated = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             at_most,
             EVERY,
             || Ok(()),
@@ -2343,6 +2499,7 @@ mod tests {
         let tried = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             Duration::from_millis(30),
             EVERY,
             || -> Result<(), Wait> {
@@ -2611,6 +2768,7 @@ mod tests {
         let tried = Cell::new(0);
         let done = migrate_once_connected(
             "the database",
+            Instant::now(),
             AT_MOST,
             EVERY,
             || -> Result<(), Wait> {

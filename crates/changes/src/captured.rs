@@ -81,6 +81,8 @@ impl Spec {
         }
     }
 
+    /// INTERIM(v32): a captured log's scrub reads it whole and does not complete past a size;
+    /// status says since when (batch k2, item 10) until v32 walks it under its bound.
     fn scrub_pages(
         &self,
         client: &mut impl GenericClient,

@@ -64,7 +64,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, SET_COOKIE};
+use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
@@ -93,6 +93,12 @@ pub const PLUGIN_COOKIE: &str = "meridian_plugin_session";
 pub const ENTER_PATH: &str = "/.meridian/enter";
 /// The header the sidecar verifies (plans/a-person-reaches-a-plugin, ruling 2).
 pub const CALLER: &str = "meridian-caller";
+
+/// The plugin host's marker of an ended session, on its own 401 to a
+/// script's request ([`signed_out`]): a header only the host sets, stripped
+/// from every plugin's answer ([`forward`]), so no plugin's page can say a
+/// session ended (batch n). Its value is always `true`.
+pub const SESSION_ENDED: &str = "meridian-session-ended";
 
 /// The most of a page `--print` hands back: a page, not a download.
 const PAGE_MOST: usize = 8 << 20;
@@ -148,7 +154,7 @@ impl Came {
     /// about, which is not the same as its having ended.
     async fn who(&self, app: &Admin, now_ns: i64) -> Result<Option<Who>, Unavailable> {
         Ok(match self {
-            Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns).map(|s| Who {
+            Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns)?.map(|s| Who {
                 subject: s.subject,
                 display_name: s.display_name,
                 directory_groups: s.directory_groups,
@@ -610,8 +616,9 @@ impl Plugins {
     }
 
     /// The plugin host's session behind a token: held here, or read from
-    /// the table it was kept in before a restart (ruling 855).
-    fn held(&self, key: &str) -> Option<Entered> {
+    /// the table it was kept in before a restart (ruling 855); unavailable
+    /// where that table cannot be read, which ends nobody's (batch n).
+    fn held(&self, key: &str) -> Result<Option<Entered>, Unavailable> {
         let hash = crate::terminal::hashed(key);
         if let Some(held) = self
             .entered
@@ -619,26 +626,33 @@ impl Plugins {
             .expect("entered lock poisoned")
             .get(&hash)
         {
-            return Some(held.clone());
+            return Ok(Some(held.clone()));
         }
-        let store = self.kept.as_ref()?;
+        let Some(store) = self.kept.as_ref() else {
+            return Ok(None);
+        };
         let kept = match crate::session::blocking(|| store.kept(&hash)) {
-            Ok(kept) => kept?,
+            Ok(Some(kept)) => kept,
+            Ok(None) => return Ok(None),
             Err(failed) => {
                 tracing::warn!("the plugin pages' sessions could not be read: {failed}");
-                return None;
+                return Err(Unavailable(failed));
             }
         };
         self.entered
             .lock()
             .expect("entered lock poisoned")
             .insert(hash, kept.clone());
-        Some(kept)
+        Ok(Some(kept))
     }
 
     /// The prepared change a plugin-host session was opened from, if any.
     fn prepared_of(&self, key: &str) -> String {
-        self.held(key).map(|held| held.prepared).unwrap_or_default()
+        self.held(key)
+            .ok()
+            .flatten()
+            .map(|held| held.prepared)
+            .unwrap_or_default()
     }
 
     /// The prepared change settled or gone: later requests name it no more.
@@ -659,9 +673,15 @@ impl Plugins {
         }
     }
 
-    fn entered(&self, key: &str, instance: &str) -> Option<(Came, AccessLevel)> {
-        let held = self.held(key)?;
-        (held.instance == instance).then_some((held.came, held.level))
+    fn entered(
+        &self,
+        key: &str,
+        instance: &str,
+    ) -> Result<Option<(Came, AccessLevel)>, Unavailable> {
+        Ok(self
+            .held(key)?
+            .filter(|held| held.instance == instance)
+            .map(|held| (held.came, held.level)))
     }
 
     fn leave(&self, key: &str) {
@@ -2076,16 +2096,19 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     }
 
     // Whose request this is: the plugin host's session, and the dashboard
-    // session or delegation it came from, still live.
+    // session or delegation it came from, still live. Either's table
+    // briefly away ends neither: refused for now (batch n).
     let key = cookie(app, request.headers(), PLUGIN_COOKIE);
-    let came = key
-        .as_deref()
-        .and_then(|key| plugins.entered(key, instance));
+    let came = match key.as_deref().map(|key| plugins.entered(key, instance)) {
+        Some(Ok(came)) => came,
+        Some(Err(unavailable)) => return not_now(&unavailable.to_string()),
+        None => None,
+    };
     let level = came.as_ref().map(|(_, level)| *level);
     let session = match came {
         Some((came, _)) => match came.who(app, now).await {
             Ok(who) => who,
-            Err(unavailable) => return refused(&unavailable.to_string()),
+            Err(unavailable) => return not_now(&unavailable.to_string()),
         },
         None => None,
     };
@@ -2194,12 +2217,22 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
 /// request cannot follow a sign-in. A page loaded in a window of its own goes
 /// back to the frame; one in the frame, to the frame's way in, so it comes
 /// back at the page it was on rather than the frame inside itself.
+///
+/// A script's request -- `Sec-Fetch-Mode` said and not `navigate`, of any
+/// method -- is told so ([`signed_out`]) rather than sent a page's redirect
+/// it cannot follow, or a page of HTML it cannot tell from a plugin's own
+/// 401 (batch k1 item 1, batch n); anything else that is not a GET or HEAD
+/// is refused as a page, unmarked, and a GET or HEAD that does not say its
+/// mode is sent back as a page is, as before.
 fn again(
     plugins: &Plugins,
     instance: &str,
     level: Option<AccessLevel>,
     request: &Request,
 ) -> Response {
+    if by_a_script(request.headers()) {
+        return signed_out();
+    }
     let method = request.method();
     if method != Method::GET && method != Method::HEAD {
         return said(
@@ -2235,6 +2268,51 @@ fn again(
             .append_pair("level", level_name(level));
     }
     redirect(url.as_str())
+}
+
+/// A session that could not be read, its table briefly away: refused for
+/// now, 503 with a retry-after and kept by no cache -- never the host's
+/// marker of an ended session, since nobody's has ended (batch n).
+fn not_now(sentence: &str) -> Response {
+    let mut response = refused(sentence);
+    let headers = response.headers_mut();
+    headers.insert(RETRY_AFTER, HeaderValue::from_static(SESSIONS_AGAIN_AFTER));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// How many seconds a request refused for a session table briefly away is
+/// asked to wait before it is sent again.
+const SESSIONS_AGAIN_AFTER: &str = "1";
+
+/// Whether a request is a script's: its `Sec-Fetch-Mode` said and not
+/// `navigate`. The one test of it the host's answers to a request with no
+/// live session make.
+fn by_a_script(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-mode")
+        .is_some_and(|mode| mode != "navigate")
+}
+
+/// A script's request on a plugin's host with no live session there --
+/// one that ended, and one there never was: 401 marked by the host's own
+/// header, [`SESSION_ENDED`] `true`, which clients test for and no plugin's
+/// answer carries ([`forward`] strips it); naming no path or address -- the
+/// page goes back by its own address, which [`again`] routes -- and kept by
+/// no cache (batch k1 item 1, batch n).
+fn signed_out() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": "not signed in" })),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static(SESSION_ENDED),
+        HeaderValue::from_static("true"),
+    );
+    response
 }
 
 async fn enter(
@@ -2370,7 +2448,9 @@ pub(crate) async fn forward(
         if HOP_BY_HOP.contains(&name.as_str()) {
             continue;
         }
-        if name == SET_COOKIE {
+        // The plugin's cookies are its own business, and the host's marker
+        // of an ended session is the host's alone (batch n).
+        if name == SET_COOKIE || name == SESSION_ENDED {
             continue;
         }
         response = response.header(name, value);

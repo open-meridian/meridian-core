@@ -225,6 +225,8 @@ impl Sessions {
     /// it has passed either bound -- in which case it is gone.
     pub fn find(&self, key: &str, now_ns: i64) -> Option<Session> {
         self.find_hashed(&crate::terminal::hashed(key), now_ns)
+            .ok()
+            .flatten()
             .map(|mut session| {
                 session.form_token = form_token(key);
                 session
@@ -233,18 +235,26 @@ impl Sessions {
 
     /// [`Sessions::find`] by the token's hash, as a plugin page's session
     /// names the one it came from: its form token left empty, since only
-    /// the token derives it.
-    pub fn find_hashed(&self, hash: &str, now_ns: i64) -> Option<Session> {
+    /// the token derives it. Found, absent -- none, or past either bound --
+    /// or, where the table cannot be read and nothing of it is held here,
+    /// unavailable: which ends nobody's session (batch n).
+    pub fn find_hashed(
+        &self,
+        hash: &str,
+        now_ns: i64,
+    ) -> Result<Option<Session>, crate::terminal::Unavailable> {
         let resumed = self.resumed;
         let Some(store) = &self.store else {
             let mut live = self.live.lock().expect("session lock poisoned");
-            let held = live.get_mut(hash)?;
+            let Some(held) = live.get_mut(hash) else {
+                return Ok(None);
+            };
             if !within_bounds(&held.session, now_ns) {
                 live.remove(hash);
-                return None;
+                return Ok(None);
             }
             held.session.last_seen_at_ns = now_ns;
-            return Some(held.session.clone());
+            return Ok(Some(held.session.clone()));
         };
         // Held and read recently: answered from memory.
         let due = {
@@ -255,10 +265,10 @@ impl Sessions {
                         live.remove(hash);
                         drop(live);
                         let _ = blocking(|| store.end(hash));
-                        return None;
+                        return Ok(None);
                     }
                     held.session.last_seen_at_ns = now_ns;
-                    return Some(held.session.clone());
+                    return Ok(Some(held.session.clone()));
                 }
                 Some(held) => Some(held.session.last_seen_at_ns),
                 None => None,
@@ -269,16 +279,19 @@ impl Sessions {
             Ok(kept) => kept,
             Err(failed) => {
                 // The table briefly away signs nobody out: what is held is
-                // served until it answers again.
+                // served until it answers again, and what is not is
+                // unavailable, not ended.
                 tracing::warn!("the sessions' table could not be read: {failed}");
                 let mut live = self.live.lock().expect("session lock poisoned");
-                let held = live.get_mut(hash)?;
+                let Some(held) = live.get_mut(hash) else {
+                    return Err(crate::terminal::Unavailable(failed));
+                };
                 if !within_bounds(&held.session, now_ns) {
                     live.remove(hash);
-                    return None;
+                    return Ok(None);
                 }
                 held.session.last_seen_at_ns = now_ns;
-                return Some(held.session.clone());
+                return Ok(Some(held.session.clone()));
             }
         };
         let Some(mut session) = kept else {
@@ -286,7 +299,7 @@ impl Sessions {
                 .lock()
                 .expect("session lock poisoned")
                 .remove(hash);
-            return None;
+            return Ok(None);
         };
         // Its last use as idle counts it: moved on by the dashboard's time
         // away when it was last used before this process (ruling 854).
@@ -299,7 +312,7 @@ impl Sessions {
                 .expect("session lock poisoned")
                 .remove(hash);
             let _ = blocking(|| store.end(hash));
-            return None;
+            return Ok(None);
         }
         session.last_seen_at_ns = now_ns;
         if let Err(failed) = blocking(|| store.touch(hash, now_ns)) {
@@ -313,7 +326,7 @@ impl Sessions {
                 written_seen_ns: now_ns,
             },
         );
-        Some(session)
+        Ok(Some(session))
     }
 
     /// Whether a session is live, without touching it: for a sweep, which

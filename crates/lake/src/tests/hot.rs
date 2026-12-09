@@ -334,10 +334,10 @@ fn askers_of_different_counts_not_held_read_them_one_at_a_time() {
     );
 }
 
-/// The one to read a count waits its turn behind a read of another no
-/// longer than its request's wait (section 10a, overload answered): then it
-/// is refused for load with a retry-after, having read nothing, and the
-/// next to ask reads the count.
+/// The one read of a count waits its turn behind a read of another; its
+/// asker waits no longer than its request's wait (section 10a, overload
+/// answered): then it is refused for load with a retry-after, having read
+/// nothing, and the read its asking began answers the next to ask.
 #[test]
 fn a_count_whose_turn_does_not_come_within_its_askers_wait_is_asked_again() {
     use std::sync::atomic::Ordering;
@@ -412,7 +412,8 @@ fn a_count_held_and_behind_is_answered_while_another_count_is_read() {
     assert_eq!(noted::take(), (true, "catalogue"));
     assert_eq!(reads.load(Ordering::SeqCst), 1, "it read nothing");
 
-    // Held further behind than it may be answered, it waits its turn.
+    // Held further behind than it may be answered, it waits for the read
+    // its asking began, which waits its turn.
     let refused = hot
         .quality_counts_within(
             Some(std::time::Instant::now() + wait),
@@ -428,15 +429,18 @@ fn a_count_held_and_behind_is_answered_while_another_count_is_read() {
 
     go_on.send(()).unwrap();
     reader.join().unwrap().expect("the one read answers");
-    // Its turn free, the next to ask reads them.
+    // Its turn free, the read the first asking began reads them.
     go_on.send(()).unwrap();
-    assert_eq!(in_force(&hot.quality_counts().unwrap()), 2);
+    let landed = hot
+        .quality_counts_within(None, std::time::Duration::ZERO)
+        .expect("read up to date");
+    assert_eq!(in_force(&landed), 2);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
 /// A read of a count that fails is not read again by each asker that
-/// waited for it: they are refused for load with a retry-after, and the
-/// one that read it says why it failed. Each read it, and failed, before.
+/// waited for it: they are refused for load with a retry-after, saying why
+/// it failed. Each read it, and failed, before.
 #[test]
 fn askers_waiting_for_a_count_whose_read_fails_are_told_to_ask_again() {
     const ASKERS: usize = 8;
@@ -450,33 +454,31 @@ fn askers_waiting_for_a_count_whose_read_fails_are_told_to_ask_again() {
         1,
         "read once, by one of them"
     );
-    let mut failed = 0;
-    let mut again = 0;
     for answer in answers {
         let refused = answer.expect_err("none is answered").on_the_bus();
-        match meridian_bus::refusal_retry_after(&refused) {
-            Some(seconds) => {
-                assert!(seconds >= 1, "{refused}");
-                again += 1;
-            }
-            None => {
-                assert!(refused.contains("the count was not read"), "{refused}");
-                failed += 1;
-            }
-        }
+        assert!(
+            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
+            "{refused}"
+        );
+        assert!(refused.contains("the count was not read"), "{refused}");
     }
-    assert_eq!((failed, again), (1, ASKERS - 1));
 
-    // The next to ask reads it, once.
-    hot.quality_counts().expect_err("it fails still");
-    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The next to ask, within the pause after the failure, is refused
+    // saying why, and reads nothing (review finding F10).
+    let refused = hot
+        .quality_counts()
+        .expect_err("it fails still")
+        .on_the_bus();
+    assert!(refused.contains("the count was not read"), "{refused}");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// A batch committed leaves the counts held, behind: while one asker reads
-/// them again, the others are answered what is held, and a batch committed
-/// meanwhile starts no second read -- the answer that read brings is held
-/// behind in its turn, and the next asker reads once more. A commit let
-/// them go before, and every asker until one landed read them itself.
+/// A batch committed leaves the counts held, behind: while one read brings
+/// them up to date, every asker is answered what is held, and a batch
+/// committed meanwhile starts no second read -- the answer that read brings
+/// is held behind in its turn, and the next asking begins one more. A
+/// commit let them go before, and every asker until one landed read them
+/// itself.
 #[test]
 fn a_count_held_and_behind_is_answered_while_one_read_brings_it_up_to_date() {
     use std::sync::atomic::Ordering;
@@ -507,13 +509,14 @@ fn a_count_held_and_behind_is_answered_while_one_read_brings_it_up_to_date() {
             .expect("let go on");
         Ok(())
     });
-    let reader = {
-        let hot = hot.clone();
-        std::thread::spawn(move || hot.quality_counts())
-    };
+    assert_eq!(
+        in_force(&hot.quality_counts().unwrap()),
+        1,
+        "the first asker, answered what is held"
+    );
     has_begun
         .recv_timeout(std::time::Duration::from_secs(20))
-        .expect("the one read begins");
+        .expect("the one read its asking began");
 
     // A batch commits while it reads, and three ask: each is answered what
     // is held, from memory, and none reads.
@@ -528,19 +531,176 @@ fn a_count_held_and_behind_is_answered_while_one_read_brings_it_up_to_date() {
     assert_eq!(
         reads.load(Ordering::SeqCst),
         1,
-        "one read, the first asker's"
+        "one read, the first asking's"
     );
 
+    // What it brings is behind the batch committed while it read: the first
+    // asking to be answered it begins one more read.
     go_on.send(()).unwrap();
-    assert_eq!(in_force(&reader.join().unwrap().unwrap()), 3);
-
-    // What it brought is behind the batch committed while it read: the
-    // next asker reads once more, and then it is held.
+    let landed = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while in_force(&hot.quality_counts().unwrap()) != 3 {
+        assert!(std::time::Instant::now() < landed, "the read never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    has_begun
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("one more read");
     go_on.send(()).unwrap();
-    assert_eq!(in_force(&hot.quality_counts().unwrap()), 3);
+    let landed = hot
+        .quality_counts_within(None, std::time::Duration::ZERO)
+        .expect("the read lands");
+    assert_eq!(in_force(&landed), 3);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert_eq!(in_force(&hot.quality_counts().unwrap()), 3);
     assert_eq!(reads.load(Ordering::SeqCst), 2, "held: no third read");
+}
+
+/// The first to ask after a commit is not the one to read the count again
+/// (dev, 2026-12-09: of the askers after a commit, the one that read the
+/// count waited 5 s on average, 9 s at most, and some were refused): what is
+/// held, no further behind than it may be, is answered from memory at once,
+/// and one read off the asker's path, begun by that asking, brings it up to
+/// date. A commit alone begins no read.
+#[test]
+fn a_count_held_and_behind_within_its_bound_is_answered_from_memory_with_no_read_under_way() {
+    use std::sync::atomic::Ordering;
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    hot.record("quotes", vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(in_force(&hot.quality_counts().unwrap()), 1, "held now");
+    let (reads, has_begun, go_on) = gated_reads(&record);
+    hot.record("quotes", vec![quote_of(BTC, "b", NOW + 1, "101")], NOW)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "a commit reads nothing");
+
+    let (answered, answer) = std::sync::mpsc::channel();
+    let asker = {
+        let hot = hot.clone();
+        std::thread::spawn(move || {
+            noted::begin();
+            let counts = hot.quality_counts().map(|counts| in_force(&counts));
+            answered.send((counts, noted::take())).unwrap();
+        })
+    };
+    let Ok((counts, layer)) = answer.recv_timeout(std::time::Duration::from_secs(5)) else {
+        go_on.send(()).unwrap();
+        asker.join().unwrap();
+        panic!("the asker waited on the record: it read the count itself");
+    };
+    assert_eq!(counts.expect("answered what is held"), 1);
+    assert_eq!(layer, (true, "catalogue"), "from memory");
+    has_begun
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("one read, begun by the asking, off the asker's path");
+    assert_eq!(in_force(&hot.quality_counts().unwrap()), 1, "held, again");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "never a second read");
+
+    go_on.send(()).unwrap();
+    let landed = hot
+        .quality_counts_within(None, std::time::Duration::ZERO)
+        .expect("the read brings it up to date");
+    assert_eq!(in_force(&landed), 2);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    asker.join().unwrap();
+}
+
+/// Review finding F10 (batch n): a count whose read failed is not read
+/// again at every ask: each asker within a pause after the failure is
+/// refused at once for load, saying why it failed, and reads nothing. A
+/// count that could not be read within the serving session's bound was
+/// read again by each ask, back to back, at the record.
+#[test]
+fn a_count_whose_read_failed_is_read_again_only_after_a_pause() {
+    use std::sync::atomic::Ordering;
+    let record = Arc::new(MemoryStore::new());
+    let reads = counted_reads(&record, std::time::Duration::ZERO, true);
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let pause = std::time::Duration::from_millis(300);
+    hot.pausing_counts_first(pause);
+    for _ in 0..20 {
+        let refused = hot
+            .quality_counts()
+            .expect_err("it cannot be read")
+            .on_the_bus();
+        assert!(refused.contains("the count was not read"), "{refused}");
+        assert!(
+            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "read once, and not again within its pause"
+    );
+
+    // Past its pause, the next to ask begins one more read; failed again,
+    // the pause after it is twice as long.
+    std::thread::sleep(pause + std::time::Duration::from_millis(50));
+    hot.quality_counts().expect_err("it cannot be read");
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "read again past its pause");
+    std::thread::sleep(pause + std::time::Duration::from_millis(50));
+    hot.quality_counts().expect_err("it cannot be read");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "the second pause is longer"
+    );
+}
+
+/// The pause after a count's failed reads in a row: the scrub's back-off's
+/// shape, at a count's scale -- ten seconds, doubled each time, at most
+/// [`crate::hot::COUNTS_BEHIND_AT_MOST`].
+#[test]
+fn a_counts_pause_after_failed_reads_doubles_to_its_bound() {
+    use crate::hot::{pause_after, COUNT_PAUSE_FIRST};
+    let seconds = |failed| pause_after(COUNT_PAUSE_FIRST, failed).as_secs();
+    assert_eq!([1, 2, 3, 4, 5, 40].map(seconds), [10, 20, 40, 60, 60, 60]);
+}
+
+/// Review finding F6 (batch n): where no thread can be made for a count's
+/// read, its asker is refused at once, saying so, with a retry-after. It
+/// took its turn's mark after the failed beginning had already ended it, so
+/// it waited for another read that never came: to its request's end, then
+/// refused for having waited, or with no end to its wait, for ever.
+#[test]
+fn a_count_with_no_thread_to_read_it_on_is_refused_at_once_saying_so() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let asked = |until: Option<std::time::Duration>| {
+        let hot = hot.clone();
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            crate::hot::NO_THREAD_FOR_A_COUNT.set(true);
+            let began = std::time::Instant::now();
+            let asked = hot.quality_counts_within(
+                until.map(|until| began + until),
+                crate::hot::COUNTS_BEHIND_AT_MOST,
+            );
+            answered.send((asked.map(|_| ()), began.elapsed())).unwrap();
+        });
+        answer.recv_timeout(std::time::Duration::from_secs(5))
+    };
+    for until in [Some(std::time::Duration::from_secs(2)), None] {
+        let Ok((asked, waited)) = asked(until) else {
+            panic!("{until:?}: the asker waits for ever on a read never begun");
+        };
+        let refused = asked.expect_err("nothing to answer").on_the_bus();
+        assert!(
+            refused.contains("no thread to read it on"),
+            "{until:?}: {refused}"
+        );
+        assert!(
+            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
+            "{refused}"
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "{until:?}: it waited {waited:?}"
+        );
+    }
 }
 
 /// The record's reads of the listing's counts, each waiting once begun to
@@ -578,6 +738,7 @@ fn gated_reads(
 /// again: its asker waits for that read's answer, and reads nothing itself.
 #[test]
 fn a_count_held_further_behind_than_it_may_be_waits_for_the_read_of_it() {
+    let behind_at_all = std::time::Duration::ZERO;
     use std::sync::atomic::Ordering;
     let record = Arc::new(MemoryStore::new());
     let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
@@ -588,17 +749,17 @@ fn a_count_held_further_behind_than_it_may_be_waits_for_the_read_of_it() {
         .unwrap();
 
     let (reads, has_begun, go_on) = gated_reads(&record);
+    // Behind at all is too far behind, for these askers.
     let reader = {
         let hot = hot.clone();
-        std::thread::spawn(move || hot.quality_counts())
+        std::thread::spawn(move || hot.quality_counts_within(None, behind_at_all))
     };
     has_begun
         .recv_timeout(std::time::Duration::from_secs(20))
         .expect("the one read begins");
-    // Behind at all is too far behind, for this asker.
     let asker = {
         let hot = hot.clone();
-        std::thread::spawn(move || hot.quality_counts_within(None, std::time::Duration::ZERO))
+        std::thread::spawn(move || hot.quality_counts_within(None, behind_at_all))
     };
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!asker.is_finished(), "it waits, answered nothing held");
@@ -673,8 +834,8 @@ fn versions(hot: &HotStore, query: &crate::store::Query) -> (Vec<u64>, (bool, &'
     )
 }
 
-/// A restatement of a key held removes it, as only the record can say what
-/// the key answers then; the key is queued for the loader, so the next read
+/// A restatement of a key held that memory cannot apply removes it, as only
+/// the record can say what the key answers then; the key is queued for the loader, so the next read
 /// is answered from memory, with the restated row (dev, 2026-12-08: three
 /// datasets restated the day's close about once a minute each, and the
 /// first read after each went to the record, which did not answer it within
@@ -691,9 +852,11 @@ fn a_held_key_a_restatement_removes_is_loaded_again_off_the_reads_path() {
     hot.load_wanted();
     assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
 
-    let restated = hot
-        .record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 1)
-        .unwrap();
+    // Restated invalid: only the record says which version is the latest
+    // not invalid (a restatement it can say is applied in place).
+    let mut invalid = quote_of(BTC, "a", NOW, "101");
+    invalid.meta_mut().quality = QualityState::Invalid as i32;
+    let restated = hot.record(LIVE, vec![invalid], NOW + 1).unwrap();
     assert_eq!(restated.rows[0].meta().version, 2);
     hot.load_wanted();
     assert_eq!(
@@ -734,8 +897,11 @@ fn a_load_a_restatement_spoils_is_queued_again() {
                 .unwrap();
         }
     });
-    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 1)
-        .unwrap();
+    // An invalid version: evicted, as only the record says which version is
+    // the latest not invalid.
+    let mut invalid = quote_of(BTC, "a", NOW, "101");
+    invalid.meta_mut().quality = QualityState::Invalid as i32;
+    hot.record(LIVE, vec![invalid], NOW + 1).unwrap();
     hot.load_wanted();
     assert!(!armed.load(Ordering::SeqCst), "the loader read the record");
     assert_eq!(
@@ -743,4 +909,333 @@ fn a_load_a_restatement_spoils_is_queued_again() {
         (vec![3], (true, "latest")),
         "loaded again with what spoiled its load"
     );
+}
+
+/// A quote of `row_key` naming each of `subjects`.
+fn quote_on(subjects: &[&str], row_key: &str, at: i64, bid: &str) -> Observation {
+    let mut row = quote_of(subjects[0], row_key, at, bid);
+    for subject in &subjects[1..] {
+        row.meta_mut().subjects.push(SubjectRef {
+            entity_id: (*subject).into(),
+            ..Default::default()
+        });
+    }
+    row
+}
+
+/// A row restated, already held as its conflation key's latest -- the same
+/// row key and subjects, the same valid time, the new version not invalid,
+/// no closed day -- is applied to what each of its keys holds as it
+/// commits, as a new row is: a bar still forming is restated as it fills
+/// (the-lake), and each restatement evicted its keys, so a key restated
+/// about once a minute was read from the record again each time (dev,
+/// 2026-12-09). Any other restatement evicts as before. After every batch
+/// memory's answer is the record's, and every load the batch caused is
+/// counted: one applied in place causes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restated_row_held_as_its_keys_latest_is_applied_in_place_answering_as_the_record() {
+    use meridian_domain::v1::DateCheck;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    thread_local! {
+        static COMPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let h = harness();
+    h.lake.configured(&live_configuration());
+    let (hot_lake, hot) = hot_lake(&h, h.store.clone(), Bounds::DEFAULT);
+    let record = h.store.clone();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let racing: Arc<std::sync::Mutex<Option<Observation>>> = Default::default();
+    {
+        let (loaded, racing, writer) = (loads.clone(), racing.clone(), Arc::downgrade(&hot));
+        let clock = h.clock.clone();
+        record.on_rows_read(move || {
+            if COMPARING.with(|comparing| comparing.get()) {
+                return;
+            }
+            loaded.fetch_add(1, Ordering::SeqCst);
+            // A commit while the loader reads.
+            if let Some(row) = racing.lock().unwrap().take() {
+                let hot = writer.upgrade().expect("the hot layer");
+                hot.record(LIVE, vec![row], clock.now_ns()).unwrap();
+            }
+        });
+    }
+    // A subject's latest as a read answers it: memory's answer the
+    // record's, and whether memory gave it.
+    let answered = |subject: &str| {
+        COMPARING.with(|comparing| comparing.set(true));
+        let (memory, from_memory) = latest(&hot_lake, &[subject]);
+        let (record, _) = latest(&h.lake, &[subject]);
+        let (all, _) = latest(&hot_lake, &SUBJECTS);
+        assert_eq!(all, latest(&h.lake, &SUBJECTS).0, "every subject");
+        COMPARING.with(|comparing| comparing.set(false));
+        assert_eq!(memory, record, "{subject}");
+        from_memory
+    };
+    // The loads the last batch caused, once each is done, and every key held
+    // again.
+    let since = std::cell::Cell::new(0);
+    let loaded = || {
+        hot.load_wanted();
+        for subject in SUBJECTS {
+            if !answered(subject) {
+                hot.load_wanted();
+                assert!(answered(subject), "{subject} held once loaded");
+            }
+        }
+        loads.load(Ordering::SeqCst) - since.get()
+    };
+    // Each batch committed at the lake's clock, which reads cut off at.
+    let commit = |rows: Vec<Observation>| {
+        h.clock.advance(1);
+        since.set(loads.load(Ordering::SeqCst));
+        hot.record(LIVE, rows, h.clock.now_ns()).unwrap();
+    };
+    commit(vec![
+        quote_of(BTC, "a", NOW, "100"),
+        quote_of(USDC, "u", NOW, "1"),
+        quote_on(&[AAPL, USDC], "pair", NOW, "5"),
+    ]);
+    loaded();
+
+    // The forming row restated as it fills: kept in place, every time.
+    for bid in ["101", "102", "103"] {
+        commit(vec![quote_of(BTC, "a", NOW, bid)]);
+        assert!(answered(BTC), "restated in place, at {bid}");
+        assert_eq!(loaded(), 0, "nothing loaded again, at {bid}");
+    }
+    // A row naming two subjects, restated naming both: in place in each.
+    commit(vec![quote_on(&[AAPL, USDC], "pair", NOW, "6")]);
+    assert!(answered(AAPL) && answered(USDC), "in place under both");
+    assert_eq!(loaded(), 0, "nothing loaded again");
+
+    // Restated invalid: "latest not invalid" is the record's to say.
+    let mut bad = quote_of(BTC, "a", NOW, "1");
+    bad.meta_mut().quality = QualityState::Invalid as i32;
+    commit(vec![bad]);
+    answered(BTC);
+    assert!(loaded() > 0, "an invalid version evicts");
+    // Restated valid over that invalid latest: in place.
+    commit(vec![quote_of(BTC, "a", NOW, "104")]);
+    assert!(answered(BTC));
+    assert_eq!(loaded(), 0, "valid over invalid, in place");
+
+    // Restated on a closed day: evicted.
+    let mut closed = quote_of(BTC, "a", NOW, "105");
+    closed.meta_mut().closed_day = Some(DateCheck {
+        reason: meridian_domain::v1::DateCheckReason::Holiday as i32,
+        ..Default::default()
+    });
+    commit(vec![closed]);
+    answered(BTC);
+    assert!(loaded() > 0, "a closed day evicts");
+
+    // A row that is not its key's latest, restated: evicted.
+    commit(vec![quote_of(BTC, "b", NOW + 10, "200")]);
+    assert!(answered(BTC));
+    assert_eq!(loaded(), 0, "a new row, appended");
+    commit(vec![quote_of(BTC, "a", NOW, "106")]);
+    answered(BTC);
+    assert!(loaded() > 0, "not the latest: evicted");
+
+    // Restated naming fewer subjects: evicted under each it names.
+    commit(vec![quote_on(&[AAPL], "pair", NOW, "7")]);
+    for subject in SUBJECTS {
+        answered(subject);
+    }
+    assert!(loaded() > 0, "fewer subjects: evicted");
+
+    // A load raced by a restatement that is applied in place.
+    let mut bad = quote_of(USDC, "u", NOW, "0");
+    bad.meta_mut().quality = QualityState::Invalid as i32;
+    commit(vec![bad]);
+    *racing.lock().unwrap() = Some(quote_of(USDC, "u", NOW, "2"));
+    assert!(loaded() > 0, "loaded, raced");
+    assert!(racing.lock().unwrap().is_none(), "the race ran");
+    for subject in SUBJECTS {
+        assert!(answered(subject), "{subject} held after the race");
+    }
+}
+
+/// A rate of `row_key` on `subject`, published at `published`: in force by
+/// its published time, not its version.
+fn rate_of(subject: &str, row_key: &str, published: i64) -> Observation {
+    use meridian_domain::v1::{RateKind, SourceTime, SourceTimeKind};
+    Observation::Rate(Box::new(meridian_domain::v1::Rate {
+        meta: Some(ObservationMeta {
+            row_key: row_key.into(),
+            subjects: vec![SubjectRef {
+                entity_id: subject.into(),
+                ..Default::default()
+            }],
+            source: Some(Source {
+                instance_id: "coinbase-1".into(),
+                dataset: LIVE.into(),
+                ..Default::default()
+            }),
+            valid_from_ns: NOW,
+            source_times: vec![SourceTime {
+                kind: SourceTimeKind::Published as i32,
+                at_ns: published,
+            }],
+            ..Default::default()
+        }),
+        kind: RateKind::Fixing as i32,
+        ..Default::default()
+    }))
+}
+
+/// What a read answers, as text: memory's and the record's compared.
+fn answer(store: &dyn Store, query: &crate::store::Query) -> String {
+    format!("{:?}", store.read(query).unwrap())
+}
+
+/// The in-place update's own tests (review, batch n): a rate is in force by
+/// its published time, so a rate held and restated is never applied in
+/// place -- restated as published before the version held, the record
+/// keeps the held one in force -- and memory answers as the record does.
+#[test]
+fn a_rate_restated_is_never_applied_in_place_and_answers_as_the_record() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let query = crate::store::Query {
+        data_type: DataType::Rate,
+        ..latest_quote(BTC)
+    };
+    hot.record(LIVE, vec![rate_of(BTC, "fix", NOW)], NOW)
+        .unwrap();
+    versions(&hot, &query);
+    hot.load_wanted();
+    assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+    for (published, at) in [(NOW - 10, NOW + 1), (NOW + 10, NOW + 2)] {
+        hot.record(LIVE, vec![rate_of(BTC, "fix", published)], at)
+            .unwrap();
+        let (_, answered) = versions(&hot, &query);
+        assert_eq!(answered, (false, "record"), "evicted, not applied in place");
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query));
+        hot.load_wanted();
+        assert_eq!(
+            answer(&*hot, &query),
+            answer(&*record, &query),
+            "loaded again"
+        );
+    }
+}
+
+/// The in-place update's own tests: a read cut off before a restatement
+/// applied in place is the record's, and answers the version then in
+/// force; one cut off after it is memory's, with the restated version.
+#[test]
+fn a_read_as_of_before_a_restatement_applied_in_place_answers_as_the_record() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let latest = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    versions(&hot, &latest);
+    hot.load_wanted();
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 10)
+        .unwrap();
+    assert_eq!(
+        versions(&hot, &latest),
+        (vec![2], (true, "latest")),
+        "applied in place"
+    );
+    let before = crate::store::Query {
+        as_of_ns: NOW + 5,
+        ..latest_quote(BTC)
+    };
+    assert_eq!(versions(&hot, &before), (vec![1], (false, "record")));
+    assert_eq!(answer(&*hot, &before), answer(&*record, &before));
+    let after = crate::store::Query {
+        as_of_ns: NOW + 20,
+        ..latest_quote(BTC)
+    };
+    assert_eq!(versions(&hot, &after), (vec![2], (true, "latest")));
+    assert_eq!(answer(&*hot, &after), answer(&*record, &after));
+}
+
+/// The in-place update's own tests: a restatement applied in place that
+/// makes what memory holds larger keeps it within its bound, the least
+/// used key let go, and every read answers as the record does.
+#[test]
+fn a_restatement_applied_in_place_past_the_bound_trims_and_answers_as_the_record() {
+    use meridian_domain::v1::{SourceTime, SourceTimeKind};
+    let record = Arc::new(MemoryStore::new());
+    record
+        .record(
+            LIVE,
+            vec![
+                quote_of(BTC, "a", NOW, "100"),
+                quote_of(USDC, "u", NOW, "1"),
+            ],
+            NOW,
+        )
+        .unwrap();
+    // The bound: both keys as first held, and a little.
+    let measured = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    for subject in [BTC, USDC] {
+        versions(&measured, &latest_quote(subject));
+    }
+    measured.load_wanted();
+    let ((keys, bytes), _) = measured.held();
+    assert_eq!(keys, 2);
+    let bound = Bounds {
+        latest_bytes: bytes + 200,
+        listings_bytes: Bounds::DEFAULT.listings_bytes,
+    };
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, bound);
+    for subject in [BTC, USDC] {
+        versions(&hot, &latest_quote(subject));
+    }
+    hot.load_wanted();
+    assert_eq!(hot.held().0 .0, 2, "both held");
+
+    // Restated in place, larger by far more than the slack.
+    let mut larger = quote_of(BTC, "a", NOW, "101");
+    larger.meta_mut().source_times = (0..60)
+        .map(|at| SourceTime {
+            kind: SourceTimeKind::VendorReceived as i32,
+            at_ns: NOW - at,
+        })
+        .collect();
+    hot.record(LIVE, vec![larger], NOW + 1).unwrap();
+    let ((keys, bytes), _) = hot.held();
+    assert!(bytes <= bound.latest_bytes, "{bytes} held past the bound");
+    assert!(keys < 2, "a key let go");
+    for subject in [BTC, USDC] {
+        let query = latest_quote(subject);
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query), "{subject}");
+        hot.load_wanted();
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query), "{subject}");
+        assert!(hot.held().0 .1 <= bound.latest_bytes);
+    }
+}
+
+/// The in-place update's own tests: after restatements applied in place, a
+/// restarted layer over the same record -- holding nothing -- answers as
+/// the layer before it and as the record, before and once loaded.
+#[test]
+fn a_layer_restarted_after_restatements_applied_in_place_answers_the_same() {
+    let record = Arc::new(MemoryStore::new());
+    let before = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let query = latest_quote(BTC);
+    before
+        .record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    versions(&before, &query);
+    before.load_wanted();
+    for (bid, at) in [("101", NOW + 1), ("102", NOW + 2)] {
+        before
+            .record(LIVE, vec![quote_of(BTC, "a", NOW, bid)], at)
+            .unwrap();
+    }
+    assert_eq!(versions(&before, &query), (vec![3], (true, "latest")));
+
+    let after = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    assert_eq!(versions(&after, &query), (vec![3], (false, "record")));
+    assert_eq!(answer(&*after, &query), answer(&*before, &query));
+    after.load_wanted();
+    assert_eq!(versions(&after, &query), (vec![3], (true, "latest")));
+    assert_eq!(answer(&*after, &query), answer(&*record, &query));
 }

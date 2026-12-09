@@ -43,3 +43,57 @@ fn a_slow_read_of_the_partitions_is_given_up_and_the_session_answers_on() {
     let one: i32 = client.query_one("SELECT 1", &[]).unwrap().get(0);
     assert_eq!(one, 1);
 }
+
+/// Review finding F7 (batch n): a store over several databases (step 3d)
+/// scrubs each, each run kept in its own database; the probe reads every
+/// one and says the oldest "not complete since", naming its database. It
+/// read database 0's alone, so a scrub that stopped completing in another
+/// was never said.
+#[test]
+fn a_late_scrub_in_any_of_a_stores_databases_is_said_naming_its_database() {
+    use meridian_clock::Clock as _;
+    const DAY: i64 = 86_400_000_000_000;
+    let base = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
+    let tag = format!(
+        "probe_scrubs_{}_{}",
+        std::process::id(),
+        meridian_clock::SystemClock.now_ns() % 1_000_000_007
+    );
+    let databases: Vec<meridian_changes::scratch::Scratch> = (0..2)
+        .map(|d| meridian_changes::scratch::Scratch::schema(&base, &format!("{tag}_{d}")))
+        .collect();
+    let now_ns = meridian_clock::SystemClock.now_ns();
+    // Database 0 scrubbed a day ago; database 1 not since nine days ago
+    // (the interval is seven).
+    for (database, finished) in databases.iter().zip([now_ns - DAY, now_ns - 9 * DAY]) {
+        let mut client = postgres::Client::connect(database, postgres::NoTls).unwrap();
+        client
+            .batch_execute(&meridian_changes::integrity::tables_sql("lake"))
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO lake_scrub
+                     (started_at_ns, finished_at_ns, checked, filled, findings, member)
+                 VALUES ($1, $2, 0, 0, 0, 'test')",
+                &[&(finished - 1), &finished],
+            )
+            .unwrap();
+    }
+    let urls: Vec<String> = databases.iter().map(|d| d.to_string()).collect();
+    let said = meridian_member::probe::integrity_across(&urls, "lake").expect("read");
+    assert_eq!(
+        said["not_complete_since_ns"],
+        serde_json::json!(now_ns - 9 * DAY),
+        "{said}"
+    );
+    assert_eq!(
+        said["not_complete_database"],
+        serde_json::json!(1),
+        "{said}"
+    );
+    assert_eq!(
+        said["last_scrub_at_ns"],
+        serde_json::json!(now_ns - DAY),
+        "database 0's own"
+    );
+}

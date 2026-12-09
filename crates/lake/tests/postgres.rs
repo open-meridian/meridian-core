@@ -761,12 +761,15 @@ fn the_rows_carrying_a_value_as_reported_are_counted_per_dataset() {
 /// s against the session's 5 s, every time, where the count itself took 0.2
 /// s. No listing of the datasets was answered.
 ///
-/// Here one month's rows as reported price the plan past the database's own
-/// `jit_above_cost`, no threshold set: a session as the database gives it
+/// Here one month's rows as reported price the plan past a `jit_above_cost`
+/// a database may be given: a session as the database gives it, jit on,
 /// plans to compile it, and the lake's, a serving component's, does not.
 /// Its count is answered within the statement_timeout either way with one
 /// month table to compile for; it is the plan that says what a lake with
-/// its every month would do.
+/// its every month would do. The threshold is the database's default
+/// (100,000) no longer: since the count tests the version in force as a join
+/// (2026-12-09) these rows price it at about 3,000, and the default would
+/// take some 600,000 of them; the plain session's is set below that.
 #[test]
 fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
     const ROWS: usize = 20_000;
@@ -791,9 +794,12 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
     }
 
     let (statement, plan) = store.unconverted_counts_planned().unwrap();
-    // The fixture does what it is for: the database's own session, with no
-    // option of ours, plans to compile this statement.
+    // The fixture does what it is for: a session with jit on, no option of
+    // the lake's, plans to compile this statement.
     let mut plain = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    plain
+        .batch_execute("SET jit = on; SET jit_above_cost = 1000")
+        .unwrap();
     let as_given: Vec<String> = plain
         .query(&format!("EXPLAIN {statement}"), &[])
         .unwrap()
@@ -802,8 +808,8 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
         .collect();
     assert!(
         as_given.iter().any(|line| line.trim() == "JIT:"),
-        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session as \
-         the database gives it, so this test proves nothing: {as_given:#?}"
+        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session \
+         with jit on, so this test proves nothing: {as_given:#?}"
     );
     assert!(
         !plan.iter().any(|line| line.trim() == "JIT:"),
@@ -817,6 +823,114 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
     assert!(
         took < meridian_changes::serving::STATEMENT_TIMEOUT,
         "counted within the session's statement_timeout, not in {took:?}"
+    );
+}
+
+/// The count of rows as reported tests each row against its key's version
+/// in force as a join, never as a subquery run once per row (M4 section 7,
+/// point 5's first row: no SubPlan). Found on the development deployment,
+/// 2026-12-09: written as `NOT NOT EXISTS`, the planner could not turn the
+/// test into a join, and probed `lake_latest` once for each of 495,104
+/// unconverted versions to count 688 rows in force, past the serving
+/// session's 5 s. Written as the `EXISTS` it is, it is a join. It still plans
+/// every month table and reads every unconverted version: it costs less, and
+/// is not bounded (the catalogue's figures are, M4 section 6).
+#[test]
+fn the_count_of_rows_as_reported_tests_the_version_in_force_as_a_join() {
+    let (_url, store) = isolated("count_as_join");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    let mut reported = close(&dataset, "as-reported", &subject, "2026-10-13", 10);
+    reported.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+        scheme: "coinbase".into(),
+        code: "X".into(),
+        text: "a value as reported".into(),
+    }];
+    store.record(&dataset, vec![reported], 1_000).unwrap();
+
+    let (statement, plan) = store.unconverted_counts_planned().unwrap();
+    assert!(
+        statement.contains("lake_latest"),
+        "a new lake's latest holds every key, so the count tests by it: {statement}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("SubPlan")),
+        "the count tests each row by a subquery of its own: {plan:#?}"
+    );
+    assert_eq!(store.unconverted_counts().unwrap().get(&dataset), Some(&1));
+}
+
+/// Review finding F8 (batch n): a lake whose scrub has never completed --
+/// restored, or brought in already past the size a scrub can finish -- is
+/// said not complete since its first record (its first migration), once
+/// that is older than the interval and a margin. It said "not scrubbed yet"
+/// for ever.
+#[test]
+fn a_scrub_that_never_completed_is_said_not_complete_since_the_lakes_first_record() {
+    const DAY: i64 = 86_400_000_000_000;
+    let (url, _store) = isolated("never_scrubbed");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let now_ns = SystemClock.now_ns();
+    let first_record = |client: &mut postgres::Client, at: i64| {
+        client
+            .execute(
+                "UPDATE lake_schema_migration SET applied_at_ns = $1",
+                &[&at],
+            )
+            .unwrap();
+    };
+    first_record(&mut client, now_ns - 9 * DAY);
+    let said = meridian_changes::integrity::last(&mut client, "lake", now_ns).unwrap();
+    assert_eq!(said["last_scrub_at_ns"], serde_json::Value::Null, "{said}");
+    assert_eq!(
+        said["not_complete_since_ns"],
+        serde_json::json!(now_ns - 9 * DAY),
+        "{said}"
+    );
+    // A lake younger than the interval and a margin is not late yet.
+    first_record(&mut client, now_ns - 2 * DAY);
+    let said = meridian_changes::integrity::last(&mut client, "lake", now_ns).unwrap();
+    assert_eq!(
+        said["not_complete_since_ns"],
+        serde_json::Value::Null,
+        "{said}"
+    );
+}
+
+/// Review finding F5 (batch n): the closed-day count tests a flagged row's
+/// version in force as the count of rows as reported does (k2 item 6), a
+/// join, never `NOT NOT EXISTS`, which the planner could not turn into one:
+/// it probed `lake_latest` once for each flagged version kept.
+#[test]
+fn the_closed_day_count_tests_the_version_in_force_as_a_join() {
+    use meridian_domain::v1::{DateCheck, DateCheckReason};
+    let (_url, store) = isolated("closed_day_as_join");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    let mut sat = close(&dataset, "sat", &subject, "2026-10-10", 11);
+    sat.meta_mut().closed_day = Some(DateCheck {
+        date: "2026-10-10".into(),
+        reason: DateCheckReason::Weekend as i32,
+        ..Default::default()
+    });
+    store.record(&dataset, vec![sat], 1_000).unwrap();
+
+    let (statement, plan) = store.closed_day_counts_planned().unwrap();
+    assert!(
+        statement.contains("lake_latest"),
+        "a new lake's latest holds every key, so the count tests by it: {statement}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("SubPlan")),
+        "the count tests each row by a subquery of its own: {plan:#?}"
+    );
+    assert!(
+        !statement.contains("NOT NOT"),
+        "the version in force tested as a double negation: {statement}"
+    );
+    assert_eq!(
+        store.closed_day_counts().unwrap().get(&dataset),
+        Some(&(1, 0))
     );
 }
 
@@ -4126,6 +4240,89 @@ fn the_control_partition_logs_what_is_not_a_row_and_is_fenced() {
 }
 
 // ── Integrity at rest (step 3b) ─────────────────────────────────────────────
+
+/// Rule 1051, batch k2 item 10: a scrub whose statement runs past its
+/// session's bound does not complete -- here a row it must give a digest
+/// is held by another session past the bound, as a lake past a size holds
+/// it with its rows -- and `status` says since when it has not completed:
+/// the end of the last run that did, once that is older than the interval
+/// and a margin.
+#[test]
+fn a_scrub_that_cannot_finish_within_its_bound_is_said_not_complete_since_its_last_run() {
+    const DAY: i64 = 86_400_000_000_000;
+    let store = store();
+    let dataset = unique("integrity-late:daily");
+    let subject = unique("LCL-ETH");
+    store
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &subject, "2026-10-07", 10)],
+            1_000,
+        )
+        .unwrap();
+    let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // The last run that completed, nine days ago (the interval is seven).
+    let now_ns = SystemClock.now_ns();
+    store
+        .record_scrub(
+            &Default::default(),
+            "test",
+            now_ns - 9 * DAY - 1,
+            now_ns - 9 * DAY,
+        )
+        .expect("kept");
+    // A row with no digest, held by another session: made again where a
+    // scrub running beside this test gave it one before it was held.
+    let mut holder = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut tries = 0;
+    let held = loop {
+        client
+            .execute(
+                "UPDATE lake_row SET digest = NULL WHERE dataset = $1",
+                &[&dataset],
+            )
+            .unwrap();
+        let mut held = holder.transaction().unwrap();
+        let unfilled: bool = held
+            .query_one(
+                "SELECT digest IS NULL FROM lake_row WHERE dataset = $1 FOR UPDATE",
+                &[&dataset],
+            )
+            .unwrap()
+            .get(0);
+        if unfilled {
+            break held;
+        }
+        held.rollback().unwrap();
+        tries += 1;
+        assert!(
+            tries < 20,
+            "a scrub beside this test fills the row each time"
+        );
+    };
+    let joined = if url.contains('?') { '&' } else { '?' };
+    let bounded = PostgresStore::connect(
+        &format!("{url}{joined}options=-c%20statement_timeout%3D300"),
+        1,
+    )
+    .unwrap();
+    let failed = bounded.scrub();
+    held.rollback().unwrap();
+    let failed = failed
+        .expect_err("the scrub completed past its bound")
+        .to_string();
+    assert!(failed.contains("statement timeout"), "{failed}");
+
+    let said = meridian_changes::integrity::last(&mut client, "lake", now_ns).unwrap();
+    assert_eq!(
+        said["not_complete_since_ns"].as_i64(),
+        Some(now_ns - 9 * DAY),
+        "status does not say the scrub has not completed: {said}"
+    );
+    let on_time = meridian_changes::integrity::last(&mut client, "lake", now_ns - 2 * DAY).unwrap();
+    assert!(on_time["not_complete_since_ns"].is_null(), "{on_time}");
+}
 
 #[test]
 fn each_row_keeps_its_digest_and_the_scrub_names_one_changed_beneath_the_lake() {

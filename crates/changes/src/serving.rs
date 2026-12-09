@@ -242,6 +242,8 @@ pub fn ensure_logins(
     serving_password: &str,
     database: &str,
 ) -> Result<(), String> {
+    // INTERIM(v32): this Job write waits unbounded on a strict quorum with both standbys down
+    // (R4's standing notice) until v32 item 2's check refuses it by name before it starts.
     let password = format!("'{}'", serving_password.replace('\'', "''"));
     for component in COMPONENTS {
         let login = login_of(component);

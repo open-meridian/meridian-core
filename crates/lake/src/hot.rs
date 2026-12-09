@@ -11,17 +11,19 @@
 //! - **Listings**: a chain's series per underlying and dataset, as of now.
 //! - **The catalogue's counts**, which `list-datasets` answers beside the
 //!   configuration the lake already holds: from memory while no batch has
-//!   changed a dataset since they were read. Once one has, they are read
-//!   from the record again, one read of each count at a time ([`Count`])
-//!   and one read of any of them at a time ([`Turn`]): whoever else asks
-//!   meanwhile is answered what is held, at most [`COUNTS_BEHIND_AT_MOST`]
-//!   behind the batch, and waits for that read where nothing is held or
-//!   what is held is further behind.
+//!   changed a dataset since they were read. Once one has, what is held is
+//!   still answered, at most [`COUNTS_BEHIND_AT_MOST`] behind the batch,
+//!   and the asking begins a read of it from the record off the asker's
+//!   path: one read of each count at a time ([`Count`]) and one read of any
+//!   of them at a time ([`Turn`]). An asker waits for that read only where
+//!   nothing is held or what is held is further behind.
 //!
 //! **The writer holds the copy**, so it is never behind its own commit: every
 //! write passes through this store, and a batch's rows are applied to what
-//! is held as it commits -- a new row key's row added, anything else that
-//! could change what a key answers (a restatement, a rate, an assessment, a
+//! is held as it commits -- a new row key's row added, a restatement of the
+//! row a key holds as its latest replacing it where the record's answer is
+//! known to be that ([`restated_in_place`]), anything else that could
+//! change what a key answers (another restatement, a rate, an assessment, a
 //! closed-day amendment, a removal) evicting what it touches. A key held
 //! that a committed row evicts is queued for the loader, so the next read of
 //! it is not the record's.
@@ -256,13 +258,31 @@ struct Loading {
 }
 
 /// How far behind a committed batch one of the listing's counts may be
-/// answered from memory while one read brings it up to date. A minute: the
-/// counts are figures for a page and for a plugin's read of its licences,
-/// never a record, and each data plugin asks about once a minute, so no
-/// asker is answered figures older than one of its own askings; and it is
-/// several times what one read took on the development deployment (seconds),
-/// so a read under way is nearly always answered around, not waited for.
+/// answered from memory while one read, off the asker's path, brings it up
+/// to date. A minute: the counts are figures for a page and for a plugin's
+/// read of its licences, never a record, and each data plugin asks about
+/// once a minute, so no asker is answered figures older than one of its own
+/// askings; and it is several times what one read took on the development
+/// deployment (seconds), so a read under way is nearly always answered
+/// around, not waited for.
 pub const COUNTS_BEHIND_AT_MOST: Duration = Duration::from_secs(60);
+
+/// The first pause after a count's read failed before another is begun:
+/// what [`pause_after`] doubles.
+pub const COUNT_PAUSE_FIRST: Duration = Duration::from_secs(10);
+
+/// After a count's `failed`th failed read in a row, how long before the
+/// next ask begins another: `first` doubled each time, at most
+/// [`COUNTS_BEHIND_AT_MOST`] -- the shape of the scrub's back-off
+/// (`meridian_member::scrub::next_run_after`), at a count's scale. Without
+/// it a count that could not be read within the serving session's bound was
+/// read again by every ask, back to back, at the record (review finding
+/// F10).
+pub(crate) fn pause_after(first: Duration, failed: u32) -> Duration {
+    first
+        .saturating_mul(1u32 << failed.saturating_sub(1).min(16))
+        .min(COUNTS_BEHIND_AT_MOST)
+}
 
 /// The one read there is at a time of any of the listing's counts: each
 /// count's one read ([`Count`]) waits its turn here, so a lake process has
@@ -280,40 +300,17 @@ struct Turn {
 struct Taken<'a>(&'a Turn);
 
 impl Turn {
-    /// The turn, where no one has it now.
-    fn free(&self) -> Option<Taken<'_>> {
-        let mut taken = self.taken.lock().expect("the counts' turn is poisoned");
-        if *taken {
-            return None;
-        }
-        *taken = true;
-        Some(Taken(self))
-    }
-
-    /// The turn, waited for to `until` where the asker's request has an end
-    /// to its wait: none where it ended first.
-    fn take(&self, until: Option<Instant>) -> Option<Taken<'_>> {
+    /// The turn, waited for: a count's read waits no request's while.
+    fn take(&self) -> Taken<'_> {
         let mut taken = self.taken.lock().expect("the counts' turn is poisoned");
         while *taken {
-            taken = match until {
-                None => self
-                    .freed
-                    .wait(taken)
-                    .expect("the counts' turn is poisoned"),
-                Some(until) => {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return None;
-                    }
-                    self.freed
-                        .wait_timeout(taken, left)
-                        .expect("the counts' turn is poisoned")
-                        .0
-                }
-            };
+            taken = self
+                .freed
+                .wait(taken)
+                .expect("the counts' turn is poisoned");
         }
         *taken = true;
-        Some(Taken(self))
+        Taken(self)
     }
 }
 
@@ -330,16 +327,22 @@ impl Drop for Taken<'_> {
 /// memory a copy; each asker read its own, 2 to 8 at once, since every
 /// committed batch let the held answer go and a failed read kept nothing).
 ///
-/// A commit leaves what is held, behind. The first to ask then reads it
-/// again; whoever asks while it reads is answered what is held, while that
-/// is no further behind than it may be; and whoever finds nothing to be
-/// answered waits for that read's answer, to the end of its request's wait,
-/// then is refused for load with a retry-after, as it is where the read
-/// fails. Never a second read. The one to read it waits its [`Turn`] behind
-/// a read of another count, to the end of its request's wait likewise: the
-/// count is being read meanwhile, to whoever else asks. Where another
-/// count's read has the turn and what is held is no further behind than it
-/// may be, the asker is answered that instead, and no one reads it yet.
+/// A commit leaves what is held, behind, and reads nothing: with commits
+/// every few seconds, a read begun by each would keep a counting statement
+/// at the record without end. The next to ask is answered what is held,
+/// while that is no further behind than it may be, and its asking begins
+/// one read of it on a thread of its own, off the asker's path (dev,
+/// 2026-12-09: the asker that read it itself waited 5 s on average, 9 s at
+/// most, and some were refused). That read waits its [`Turn`] behind a read
+/// of another count, with no request's wait to end it, and runs under the
+/// serving session's statement_timeout. Whoever finds nothing to be
+/// answered -- nothing held, or what is held further behind than it may be
+/// -- begins that read where none is under way, and waits for its answer to
+/// the end of its request's wait, then is refused for load with a
+/// retry-after, as it is where the read fails. Never a second read. A read
+/// that fails keeps what is held, and how far behind it is.
+///
+/// INTERIM(v32): the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 struct Count<T> {
     what: &'static str,
     now: Mutex<Counted<T>>,
@@ -356,40 +359,70 @@ struct Counted<T> {
     changes: u64,
     /// Whether one read of it is under way.
     reading: bool,
-    /// The reads ended, and whether the last failed.
+    /// The reads ended, and why the last failed, where it did.
     ended: u64,
-    failed: bool,
+    failed: Option<String>,
+    /// The reads failed in a row, and until when none is begun again after
+    /// the last of them ([`pause_after`]).
+    failed_in_a_row: u32,
+    paused_until: Option<Instant>,
+    /// The first pause: [`COUNT_PAUSE_FIRST`], shorter for a test.
+    first_pause: Duration,
+}
+
+impl<T> Counted<T> {
+    /// A read ended without an answer: why, and the pause before the next.
+    fn failed(&mut self, why: String) {
+        self.failed = Some(why);
+        self.failed_in_a_row = self.failed_in_a_row.saturating_add(1);
+        self.paused_until =
+            Some(Instant::now() + pause_after(self.first_pause, self.failed_in_a_row));
+    }
+
+    /// Whether a read of it may be begun now: none under way, and no pause
+    /// after a failed one.
+    fn may_begin(&self) -> bool {
+        !self.reading
+            && self
+                .paused_until
+                .is_none_or(|until| Instant::now() >= until)
+    }
 }
 
 /// The one read of a count under way: ended as failed where it is dropped
 /// without an answer (a panic in the store), so no asker waits on for it.
-struct Reading<'a, T> {
-    of: &'a Count<T>,
+struct Reading<T> {
+    of: Arc<Count<T>>,
     changes: u64,
     began: Instant,
     ended: bool,
 }
 
-impl<T> Reading<'_, T> {
-    fn end(&mut self, read: Option<T>) {
+impl<T> Reading<T> {
+    fn end(&mut self, read: std::result::Result<T, String>) {
         self.ended = true;
         let mut now = self.of.now.lock().expect("a count is poisoned");
         now.reading = false;
         now.ended += 1;
-        now.failed = read.is_none();
-        if let Some(read) = read {
-            // Behind already where a batch committed while it was read.
-            now.behind_since = (now.changes != self.changes).then_some(self.began);
-            now.held = Some(read);
+        match read {
+            Ok(read) => {
+                now.failed = None;
+                now.failed_in_a_row = 0;
+                now.paused_until = None;
+                // Behind already where a batch committed while it was read.
+                now.behind_since = (now.changes != self.changes).then_some(self.began);
+                now.held = Some(read);
+            }
+            Err(why) => now.failed(why),
         }
         self.of.landed.notify_all();
     }
 }
 
-impl<T> Drop for Reading<'_, T> {
+impl<T> Drop for Reading<T> {
     fn drop(&mut self) {
         if !self.ended {
-            self.end(None);
+            self.end(Err("its read ended without an answer".into()));
         }
     }
 }
@@ -404,7 +437,10 @@ impl<T: Clone> Count<T> {
                 changes: 0,
                 reading: false,
                 ended: 0,
-                failed: false,
+                failed: None,
+                failed_in_a_row: 0,
+                paused_until: None,
+                first_pause: COUNT_PAUSE_FIRST,
             }),
             landed: Condvar::new(),
         }
@@ -428,93 +464,136 @@ impl<T: Clone> Count<T> {
         ))
     }
 
-    /// The count: what is held, or `read` from the record where this asker
-    /// is the one to read it, in its `turn` among the counts. A wait for
-    /// another's read, or for the turn, ends at `until`, where the asker's
-    /// request has an end to its wait.
+    /// The count: what is held, while no further behind than
+    /// `behind_at_most`, or the answer of the one read of it from the
+    /// record, `read`, begun here where none is under way and run off this
+    /// asker's path, in its `turn` among the counts. A wait for that answer
+    /// ends at `until`, where the asker's request has an end to its wait.
     fn asked(
-        &self,
-        turn: &Turn,
+        self: &Arc<Self>,
+        turn: &Arc<Turn>,
         until: Option<Instant>,
         behind_at_most: Duration,
-        read: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
         let mut now = self.now.lock().expect("a count is poisoned");
-        loop {
-            if let Some(held) = &now.held {
-                let answered = match now.behind_since {
-                    None => true,
-                    Some(since) => now.reading && since.elapsed() <= behind_at_most,
-                };
-                if answered {
-                    noted::memory("catalogue");
-                    return Ok(held.clone());
+        if let Some(held) = &now.held {
+            let behind = now.behind_since;
+            if behind.is_none_or(|since| since.elapsed() <= behind_at_most) {
+                let held = held.clone();
+                if behind.is_some() && now.may_begin() {
+                    self.read_off_the_askers_path(&mut now, turn, read);
                 }
+                noted::memory("catalogue");
+                return Ok(held);
             }
-            if !now.reading {
-                break;
+        }
+        // Nothing to be answered: the one read's answer, never a second read.
+        // Which read's end it waits for is marked before one is begun, so a
+        // read that could not begin -- no thread for it -- has ended it
+        // already, and it is refused at once, saying why.
+        let ended = now.ended;
+        if !now.reading {
+            if !now.may_begin() {
+                // Its last read failed a moment ago: none is begun again
+                // until its pause is over (review finding F10).
+                return Err(self.again(&format!(
+                    "could not be read, and are read again after a pause: {}",
+                    now.failed.as_deref().unwrap_or("its last read failed")
+                )));
             }
-            // One read of it is under way: its answer, never a second read.
-            let ended = now.ended;
-            while now.ended == ended {
-                now = match until {
-                    None => self.landed.wait(now).expect("a count is poisoned"),
-                    Some(until) => {
-                        let left = until.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Err(self.again(
-                                "are being read, and this request waited its while for them",
-                            ));
-                        }
-                        self.landed
-                            .wait_timeout(now, left)
-                            .expect("a count is poisoned")
-                            .0
+            self.read_off_the_askers_path(&mut now, turn, read);
+        }
+        while now.ended == ended {
+            now = match until {
+                None => self.landed.wait(now).expect("a count is poisoned"),
+                Some(until) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(self
+                            .again("are being read, and this request waited its while for them"));
                     }
-                };
-            }
-            if now.failed {
-                return Err(self.again("could not be read by the read this request waited for"));
-            }
-            if let Some(held) = &now.held {
-                noted::record();
-                return Ok(held.clone());
-            }
-        }
-        // Another count's read has the turn: what is held, while that may
-        // be answered, rather than a wait that may outlast the request's.
-        let free = turn.free();
-        if free.is_none() {
-            if let (Some(held), Some(since)) = (&now.held, now.behind_since) {
-                if since.elapsed() <= behind_at_most {
-                    noted::memory("catalogue");
-                    return Ok(held.clone());
+                    self.landed
+                        .wait_timeout(now, left)
+                        .expect("a count is poisoned")
+                        .0
                 }
-            }
+            };
         }
-        now.reading = true;
-        let mut reading = Reading {
-            of: self,
-            changes: now.changes,
-            began: Instant::now(),
-            ended: false,
-        };
-        drop(now);
-        let Some(_turn) = free.or_else(|| turn.take(until)) else {
-            // Ended as failed where `reading` drops: the next to ask reads.
-            return Err(self.again(
-                "wait their turn behind another of its counts being read, and this request \
-                 waited its while for it",
-            ));
-        };
-        // What it reads holds every batch committed before its turn came.
-        reading.changes = self.now.lock().expect("a count is poisoned").changes;
-        reading.began = Instant::now();
-        noted::record();
-        let read = read();
-        reading.end(read.as_ref().ok().cloned());
-        read
+        if let Some(why) = &now.failed {
+            return Err(self.again(&format!(
+                "could not be read by the read this request waited for: {why}"
+            )));
+        }
+        match &now.held {
+            Some(held) => {
+                noted::record();
+                Ok(held.clone())
+            }
+            None => Err(self.again("could not be read by the read this request waited for")),
+        }
     }
+
+    /// Begin the one read of it, on a thread of its own: it waits its `turn`
+    /// with no request's wait to end it, and lands what it read, or why it
+    /// failed, for whoever waits.
+    fn read_off_the_askers_path(
+        self: &Arc<Self>,
+        now: &mut Counted<T>,
+        turn: &Arc<Turn>,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) where
+        T: Send + 'static,
+    {
+        now.reading = true;
+        let (count, turn) = (self.clone(), turn.clone());
+        let begun = begin_thread(
+            std::thread::Builder::new().name(format!("lake-count-{}", self.what)),
+            move || {
+                let mut reading = Reading {
+                    of: count.clone(),
+                    changes: 0,
+                    began: Instant::now(),
+                    ended: false,
+                };
+                let _turn = turn.take();
+                // What it reads holds every batch committed before its turn
+                // came.
+                reading.changes = count.now.lock().expect("a count is poisoned").changes;
+                reading.began = Instant::now();
+                reading.end(read().map_err(|failed| failed.to_string()));
+            },
+        );
+        if let Err(failed) = begun {
+            now.reading = false;
+            now.ended += 1;
+            now.failed(format!("no thread to read it on: {failed}"));
+            self.landed.notify_all();
+        }
+    }
+}
+
+/// A count's read begun on a thread of its own, or why none could be made.
+fn begin_thread(
+    builder: std::thread::Builder,
+    read: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_THREAD_FOR_A_COUNT.get() {
+        return Err(std::io::Error::other("none made, for a test"));
+    }
+    builder.spawn(read).map(drop)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test: no thread can be made for a count's read begun by this
+    /// thread's asking, as in a process at its limit of threads.
+    pub(crate) static NO_THREAD_FOR_A_COUNT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 struct Layer {
@@ -633,6 +712,43 @@ fn appendable(row: &Observation) -> bool {
     row.meta().version == 1 && row.data_type() != DataType::Rate
 }
 
+/// Where a committed restatement can replace, in what a key holds, the row
+/// it restates, without asking the record again: the place of that row.
+///
+/// Only where the record's answer is known to be the held one with the row
+/// replaced: a data type in force by version (not a rate, in force by
+/// published time); the new version not invalid (else the record says
+/// which earlier version is the latest not invalid) and on no closed day;
+/// and the row it restates held as its conflation key's latest, with the
+/// same row key, the same subjects (a key the restatement no longer names
+/// is never visited) and the same valid time (so it stays the latest). A
+/// bar still forming is restated so as it fills (the-lake), and each
+/// restatement evicted its keys (dev, 2026-12-09). Anything else evicts.
+fn restated_in_place(held: &Held, row: &Observation) -> Option<usize> {
+    let meta = row.meta();
+    if meta.version <= 1
+        || row.data_type() == DataType::Rate
+        || invalid(row)
+        || meta.closed_day.is_some()
+    {
+        return None;
+    }
+    let key = conflation(row);
+    let order = |row: &Observation| (row.meta().valid_from_ns, row.meta().sequence);
+    let (at, was) = held
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, was)| conflation(was) == key)
+        .max_by_key(|(_, was)| order(was))?;
+    let restates = was.meta().row_key == meta.row_key
+        && was.data_type() == row.data_type()
+        && was.meta().version < meta.version
+        && was.meta().valid_from_ns == meta.valid_from_ns
+        && was.subjects() == row.subjects();
+    restates.then_some(at)
+}
+
 /// When the wait of the request this thread answers ends, where it answers
 /// one ([`meridian_budget::waiting`]): none for the lake's own work.
 fn waits_until() -> Option<Instant> {
@@ -654,11 +770,17 @@ pub struct HotStore {
     held_at: Mutex<HashMap<String, u64>>,
     /// The listing's counts, each read one at a time ([`Count`]), and one
     /// of them at a time ([`Turn`]).
-    counts_turn: Turn,
-    unconverted: Count<BTreeMap<String, u64>>,
-    closed_day: Count<BTreeMap<String, (u64, u64)>>,
-    quality: Count<BTreeMap<String, (u64, u64, u64)>>,
+    counts_turn: Arc<Turn>,
+    unconverted: Arc<Count<Unconverted>>,
+    closed_day: Arc<Count<ClosedDay>>,
+    quality: Arc<Count<Quality>>,
 }
+
+/// The listing's counts by dataset: rows as reported; rows on a closed day
+/// and those re-checked; rows by quality state.
+type Unconverted = BTreeMap<String, u64>;
+type ClosedDay = BTreeMap<String, (u64, u64)>;
+type Quality = BTreeMap<String, (u64, u64, u64)>;
 
 impl HotStore {
     /// Its member writes for writer group `groups` (step 3d): only its own
@@ -713,10 +835,10 @@ impl HotStore {
             wake: Condvar::new(),
             groups: std::sync::RwLock::new(meridian_changes::groups::Groups::one()),
             held_at: Mutex::new(HashMap::new()),
-            counts_turn: Turn::default(),
-            unconverted: Count::new("unconverted"),
-            closed_day: Count::new("closed-day"),
-            quality: Count::new("quality"),
+            counts_turn: Arc::new(Turn::default()),
+            unconverted: Arc::new(Count::new("unconverted")),
+            closed_day: Arc::new(Count::new("closed-day")),
+            quality: Arc::new(Count::new("quality")),
         });
         let held = Arc::downgrade(&hot);
         std::thread::Builder::new()
@@ -747,10 +869,19 @@ impl HotStore {
         until: Option<Instant>,
         behind_at_most: Duration,
     ) -> Result<BTreeMap<String, (u64, u64, u64)>> {
+        let inner = self.inner.clone();
         self.quality
-            .asked(&self.counts_turn, until, behind_at_most, || {
-                self.inner.quality_counts()
+            .asked(&self.counts_turn, until, behind_at_most, move || {
+                inner.quality_counts()
             })
+    }
+
+    /// The first pause after a count's failed read, for a test of it.
+    #[cfg(test)]
+    pub(crate) fn pausing_counts_first(&self, first: Duration) {
+        self.unconverted.now.lock().unwrap().first_pause = first;
+        self.closed_day.now.lock().unwrap().first_pause = first;
+        self.quality.now.lock().unwrap().first_pause = first;
     }
 
     /// What each layer holds: keys and bytes, for the bench and the tests.
@@ -912,6 +1043,17 @@ impl HotStore {
                     }
                 }
                 if !appendable(row) {
+                    let replaced = layer.latest.get_mut(&key).and_then(|held| {
+                        let at = restated_in_place(held, row)?;
+                        held.rows[at] = row.clone();
+                        held.rows = pruned(std::mem::take(&mut held.rows));
+                        held.newest_ns = held.newest_ns.max(row.meta().recorded_at_ns);
+                        Some(cost_of(&held.rows))
+                    });
+                    if let Some(size) = replaced {
+                        layer.latest.resize(&key, size);
+                        continue;
+                    }
                     // Only the record says what the key answers now: read
                     // again by the loader, off the next read's path.
                     if layer.latest.contains(&key) {
@@ -1328,11 +1470,12 @@ impl Store for HotStore {
     }
 
     fn unconverted_counts(&self) -> Result<BTreeMap<String, u64>> {
+        let inner = self.inner.clone();
         self.unconverted.asked(
             &self.counts_turn,
             waits_until(),
             COUNTS_BEHIND_AT_MOST,
-            || self.inner.unconverted_counts(),
+            move || inner.unconverted_counts(),
         )
     }
 
@@ -1360,20 +1503,22 @@ impl Store for HotStore {
     }
 
     fn closed_day_counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
+        let inner = self.inner.clone();
         self.closed_day.asked(
             &self.counts_turn,
             waits_until(),
             COUNTS_BEHIND_AT_MOST,
-            || self.inner.closed_day_counts(),
+            move || inner.closed_day_counts(),
         )
     }
 
     fn quality_counts(&self) -> Result<BTreeMap<String, (u64, u64, u64)>> {
+        let inner = self.inner.clone();
         self.quality.asked(
             &self.counts_turn,
             waits_until(),
             COUNTS_BEHIND_AT_MOST,
-            || self.inner.quality_counts(),
+            move || inner.quality_counts(),
         )
     }
 
