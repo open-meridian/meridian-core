@@ -92,6 +92,7 @@ nobody gives. No value of a secret, a key or a password is ever printed.
 
 import atexit
 import base64
+import calendar
 import datetime
 import http.client
 import json
@@ -594,6 +595,7 @@ def install(s):
         # The published chart, with the images it was published beside:
         # what a deployment made before this checkout is running.
         chart = published_chart(s)
+        PUBLISHED[:] = chart
     else:
         values += ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
     if PROFILE == "tolerant":
@@ -871,7 +873,7 @@ def patroni_api(path, member=None, method="GET", body=None):
     data = f"-H 'Content-Type: application/json' -d '{body}' " if body is not None else ""
     if TLS:
         name = f"{member or '$POD_NAME'}.{NAMESPACE}.svc.cluster.local"
-        return (f"curl -fsS --cacert /run/meridian-tls/ca.crt -X {method} {auth}{data}"
+        return (f"curl -fsS --cacert /etc/meridian-internal-tls-server/ca.crt -X {method} {auth}{data}"
                 f"https://{name}:8008/{path}")
     return f"curl -fsS -X {method} {auth}{data}http://127.0.0.1:8008/{path}"
 
@@ -899,7 +901,7 @@ def internal_tls(s):
     s.check(code != 0 and "no encryption" in said,
             "the database refuses a plaintext connection from another pod's address "
             f"({said.splitlines()[-1] if said else 'nothing said'})")
-    code, said = connects("sslmode=verify-full sslrootcert=/run/meridian-tls/ca.crt")
+    code, said = connects("sslmode=verify-full sslrootcert=/etc/meridian-internal-tls-server/ca.crt")
     s.check(code == 0 and said == "t",
             "the database serves TLS under the chart's CA, verified by the stores' name for it")
     # Every serving connection from a store over TLS, none in the clear.
@@ -3578,9 +3580,12 @@ def names_of(pods_said):
     return ", ".join(p["metadata"]["name"] for p in pods_said) or "none"
 
 
-def unsettled():
+def unsettled(broker=True):
     """Why the deployment is not settled everywhere: the first clause that
-    does not hold and what it saw, or "" where every one holds."""
+    does not hold and what it saw, or "" where every one holds. Without
+    `broker`, the broker's servers are left out (a rollback that stops
+    the broker's rollout at its first server:
+    rolled_back_and_upgraded_again, which holds its servers itself)."""
     if not all_ready():
         return "not every Deployment of the release is Available"
     for component in STORES:
@@ -3593,6 +3598,8 @@ def unsettled():
     if len(database) != database_members() or not all(ready(p) for p in database):
         return (f"the database: {sum(ready(p) for p in database)} of {len(database)} running member(s) "
                 f"ready, {database_members()} wanted (not ready: {names_of(p for p in database if not ready(p))})")
+    if not broker:
+        return ""
     every = pods("broker")
     servers = [p for p in every if p["metadata"]["labels"].get("meridian.dev/broker-set") == broker_set()]
     want = 3 if SHAPE == "ha" else 1
@@ -3605,8 +3612,8 @@ def unsettled():
     return ""
 
 
-def settled_everywhere():
-    UNSETTLED["why"], UNSETTLED["at"] = unsettled(), time.time()
+def settled_everywhere(broker=True):
+    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker), time.time()
     return not UNSETTLED["why"]
 
 
@@ -3669,14 +3676,28 @@ def upgrade(*sets):
     # upgrade (its partition at its count) and its pin put back after, the
     # roll let go: a template the upgrade changed rolls as the pin places it,
     # one it left as it was rolls nothing.
+    return pins_held("helm", "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
+                     "--timeout", "15m", *helm_takes_counts(), *values)
+
+
+def rollback(to):
+    """`helm rollback` to revision `to`, as `meridian rollback-deployment`
+    runs it, with fifteen minutes for its hooks; under Helm 4 the fields
+    this run's pins took (pins_held) taken back, as an upgrade takes them."""
+    return pins_held("helm", "rollback", RELEASE, str(to), "--namespace", NAMESPACE, "--timeout", "15m",
+                     *helm_takes_counts())
+
+
+def pins_held(*command):
+    """A Helm command that applies a revision, each set this run pinned held
+    from rolling through it and its pin put back after (upgrade, above)."""
     held = {name: int(out("get", "statefulset", name, "-o", "jsonpath={.spec.replicas}") or 0)
             for name in pinned_sets()}
     for name, count in held.items():
         kubectl("patch", "statefulset", name, "--type", "merge", "-p", json.dumps(
             {"spec": {"updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": count}}}}))
     try:
-        return run("helm", "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
-                   "--timeout", "15m", *helm_takes_counts(), *values, check=False)
+        return run(*command, check=False)
     finally:
         for name in held:
             back = pinned()
@@ -4113,10 +4134,71 @@ def write_ahead_last_each():
     return each
 
 
+def write_ahead_held_each():
+    """What each JetStream server says the lake's write-ahead stream holds
+    (/jsz): its first and last sequence and its message count, by server;
+    a server that says none is left out. Never raises."""
+    each = {}
+    for server in jetstream_servers():
+        _, said = monitored(server, ("/jsz?accounts=true&streams=true",))["/jsz?accounts=true&streams=true"]
+        try:
+            for account in json.loads(said).get("account_details") or []:
+                for stream in account.get("stream_detail") or []:
+                    if stream.get("name") == WRITE_AHEAD_STREAM:
+                        state = stream.get("state") or {}
+                        each[server] = tuple(int(state.get(k) or 0) for k in ("first_seq", "last_seq", "messages"))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return each
+
+
 def write_ahead_last():
     """The furthest the lake's write-ahead stream has reached, as any
     JetStream server says it (/jsz): 0 where none says. Never raises."""
     return max(write_ahead_last_each().values(), default=0)
+
+
+def write_ahead_answered(server):
+    """What one broker server says the lake's write-ahead stream holds
+    (/jsz), its first and last sequence and its message count: (0, 0, 0)
+    where it answered and says none, and None where it was not asked --
+    its monitoring port gave no 200 with JSON, which is no server saying
+    it holds none. Never raises."""
+    status, said = monitored(server, ("/jsz?accounts=true&streams=true",))["/jsz?accounts=true&streams=true"]
+    if status != 200:
+        return None
+    try:
+        holds = (0, 0, 0)
+        for account in json.loads(said).get("account_details") or []:
+            for stream in account.get("stream_detail") or []:
+                if stream.get("name") == WRITE_AHEAD_STREAM:
+                    state = stream.get("state") or {}
+                    holds = tuple(int(state.get(k) or 0) for k in ("first_seq", "last_seq", "messages"))
+        return holds
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def mark_of(answered, at_least=2):
+    """The furthest the write-ahead stream has reached, from what each
+    server answered (write_ahead_answered, by server): 0 unless at least
+    `at_least` servers say they hold it. One server's word is not a mark:
+    the one that answered may be the one behind."""
+    lasts = [holds[1] for holds in answered.values() if holds and any(holds)]
+    return max(lasts) if len(lasts) >= at_least else 0
+
+
+def write_ahead_mark(seconds=30):
+    """mark_of what the JetStream servers answer, and the answers, asked
+    again until at least two say they hold the stream, for `seconds`."""
+    answered = {}
+
+    def two_say():
+        answered.clear()
+        answered.update({server: write_ahead_answered(server) for server in jetstream_servers()})
+        return mark_of(answered) > 0
+    happens(two_say, seconds)
+    return mark_of(answered), answered
 
 
 # What the lake's writer says where the stream's identity changed under it
@@ -4858,27 +4940,47 @@ def offline_act(act, database=None, **env):
     return bool(status.get("succeeded")), log
 
 
-def shared_claim(claim):
+def shared_claim(claim, takes_group=False):
     """`claim`, on the directory every node mounts (SHARED_PATH): a volume
     made for it, kept, for an archive every member of the database writes,
-    as NFS or a cloud's file store would hold it."""
+    as NFS or a cloud's file store would hold it.
+
+    A hostPath volume, which the kubelet makes as root and gives no group:
+    what the ha upgrade installs the published chart on, whose root archive
+    makes its directory there. With `takes_group`, a `local` volume each
+    node may hold, the directory made by root and left as made, which the
+    kubelet gives the pod's group as it mounts it (as enforced_ha_install
+    makes one): what this checkout's archive, the database's user, needs to
+    make its directory on a claim nothing has written (the reconfigure run;
+    PR CI 48154522731, "mkdir: can't create directory '/backups/wal-archive':
+    Permission denied" on the hostPath volume)."""
     if not SHARED_PATH:
         raise SystemExit("the archive in ha needs a directory every node mounts: make e2e-cluster-k3d makes one "
                          "for E2E_CLUSTER_TARGET=e2e-cluster-reconfigure and for e2e-cluster-upgrade with PROFILE=ha")
-    volume = f"{NAMESPACE}-{claim}"
+    volume, directory = f"{NAMESPACE}-{claim}", f"{SHARED_PATH}/{NAMESPACE}"
     kubectl("delete", "pv", volume, "--ignore-not-found", "--wait")
-    for made in (
-        {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
-         "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
-                  "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
-                  "claimRef": {"namespace": NAMESPACE, "name": claim},
-                  "hostPath": {"path": f"{SHARED_PATH}/{NAMESPACE}", "type": "DirectoryOrCreate"}}},
-        {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-         "metadata": {"name": claim, "namespace": NAMESPACE},
-         "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
-                  "resources": {"requests": {"storage": "1Gi"}}}},
-    ):
+    if takes_group:
+        run("docker", "exec", server_node(), "mkdir", "-p", directory)
+    for made in (shared_volume(volume, claim, directory, takes_group),
+                 {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                  "metadata": {"name": claim, "namespace": NAMESPACE},
+                  "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
+                           "resources": {"requests": {"storage": "1Gi"}}}}):
         kubectl("apply", "-f", "-", input=json.dumps(made).encode())
+
+
+def shared_volume(volume, claim, directory, takes_group):
+    """The volume shared_claim makes for `claim` on `directory`: a hostPath
+    volume, or with `takes_group` a `local` one any Linux node may hold."""
+    source = {"hostPath": {"path": directory, "type": "DirectoryOrCreate"}}
+    if takes_group:
+        source = {"local": {"path": directory},
+                  "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                      {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}
+    return {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
+            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
+                     "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
+                     "claimRef": {"namespace": NAMESPACE, "name": claim}, **source}}
 
 
 def archived_in_tolerant(s):
@@ -4902,7 +5004,7 @@ def archived_in_tolerant(s):
         raise SystemExit("backups could not be turned on")
     migrated(s, "backups on")
     member = f"{FULL}-database-0"
-    shared_claim(RESTORE_CLAIM)
+    shared_claim(RESTORE_CLAIM, takes_group=True)
     upgraded = upgrade("backup.path=", f"backup.existingClaim={RESTORE_CLAIM}", "backup.walArchive.enabled=true")
     s.check(upgraded.returncode == 0, "restore: the WAL archive turned on by an upgrade, on a claim every member mounts"
             + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
@@ -4926,8 +5028,8 @@ def archived_in_tolerant(s):
     # The base backup the backup Job's archive step takes through the
     # primary's pgBackRest server, taken here in the archive's own container
     # beside it, into the same archive: this run loads no backup image.
-    done = kubectl("exec", member, "-c", "archive", "--", "su-exec", "postgres",
-                   "pgbackrest", "--stanza=meridian", "backup", "--type=full", check=False)
+    done = kubectl("exec", member, "-c", "archive", "--",
+                   *as_postgres("pgbackrest", "--stanza=meridian", "backup", "--type=full"), check=False)
     s.check(done.returncode == 0, "restore: a full base backup taken into the archive, in tolerant"
             + ("" if done.returncode == 0 else f": {done.stdout.decode(errors='replace')[-300:]}"))
     if done.returncode != 0:
@@ -4959,8 +5061,8 @@ def restored_to_a_time(s):
         member = database_pod(component, d)
         wait_for(f"{name}'s stanza of the archive", lambda m=member: "the stanza holds this database" in kubectl(
             "logs", m, "-c", "archive", "--tail=-1", check=False).stdout.decode(errors="replace"), seconds=180)
-        done = kubectl("exec", member, "-c", "archive", "--", "su-exec", "postgres",
-                       "pgbackrest", f"--stanza={stanza}", "backup", "--type=full", check=False)
+        done = kubectl("exec", member, "-c", "archive", "--",
+                       *as_postgres("pgbackrest", f"--stanza={stanza}", "backup", "--type=full"), check=False)
         s.check(done.returncode == 0, f"restore: a full base backup of {name} taken into its stanza, {stanza}"
                 + ("" if done.returncode == 0 else f": {done.stdout.decode(errors='replace')[-300:]}"))
         if done.returncode != 0:
@@ -7524,6 +7626,8 @@ FAILURES = {
 # kept and to writing on it again.
 
 UPGRADE_CLAIM = "upgrade-archive"
+# The published chart and its version, as the install took them.
+PUBLISHED = []
 STANZA_HELD = "the stanza holds this database"
 # The driver's kinds the stores keep (KEPT_SQL).
 KEPT = ("order", "placement", "price")
@@ -7549,10 +7653,19 @@ def upgrade_archive():
             "--set", "backup.walArchive.enabled=true"]
 
 
+def as_postgres(*command):
+    """A command run in a database image's container as the database's
+    user: switching to it by su-exec where the container runs as root (a
+    older chart, or the backup.path interim), as itself where it already
+    runs as that user."""
+    return ["sh", "-c", 'if [ "$(id -u)" = 0 ]; then exec su-exec postgres "$@"; else exec "$@"; fi', "sh",
+            *command]
+
+
 def pgbackrest(pod, *args):
     """pgBackRest in a member's archive container, as the database's user."""
-    return kubectl("exec", pod, "-c", "archive", "--", "su-exec", "postgres", "pgbackrest", "--stanza=meridian",
-                   *args, check=False)
+    return kubectl("exec", pod, "-c", "archive", "--", *as_postgres("pgbackrest", "--stanza=meridian", *args),
+                   check=False)
 
 
 def archive_said(pod, words):
@@ -7603,6 +7716,157 @@ def marks_on(pod):
         return -1
 
 
+def said_in(pod, container, *command):
+    """What `command` printed in a pod's container, or "unread"."""
+    done = kubectl("exec", pod, "-c", container, "--", *command, check=False)
+    return done.stdout.decode(errors="replace").strip() if done.returncode == 0 else "unread"
+
+
+# Each volume pod's container and the user it runs as under this checkout's
+# chart: the published chart's ran as root.
+VOLUME_USERS = {"conductor": ("conductor", "10001"), "database": ("postgres", "70"), "broker": ("broker", "10001")}
+
+
+def users_now():
+    """Each volume pod's user, by pod: (the user it runs as, the one this chart gives it)."""
+    return {p["metadata"]["name"]: (said_in(p["metadata"]["name"], container, "id", "-u"), user)
+            for component, (container, user) in VOLUME_USERS.items() for p in pods(component)}
+
+
+def owned_now(s, when):
+    """The conductor and broker as 10001, the database as 70, each member's
+    PGDATA 0700 and owned by 70, as this checkout's chart runs them."""
+    users = users_now()
+    s.check(bool(users) and all(got == user for got, user in users.values()),
+            f"{when}: the conductor and broker run as 10001, the database as 70 ("
+            + ", ".join(f"{pod}: {got}" for pod, (got, _) in sorted(users.items())) + ")")
+    pgdata = {p["metadata"]["name"]: said_in(p["metadata"]["name"], "postgres", "sh", "-c", 'stat -c "%a %u" "$PGDATA"')
+              for p in pods("database")}
+    s.check(len(pgdata) == 3 and set(pgdata.values()) == {"700 70"},
+            f"{when}: each member's PGDATA is 0700, owned by 70 ({pgdata})")
+
+
+def enforced_ha_install(s):
+    """The enforced ha install: this checkout's chart installed fresh in the ha
+    profile into a namespace of its own labelled enforce=restricted, ahead
+    of the published chart's install: the database's three members under
+    Patroni with the WAL archive on a claim every member mounts, and the
+    broker's three JetStream servers, each pod admitted and its fresh
+    claim written by its own user. The registry is off, its node proxy's
+    host port refused at baseline until v33, as the tolerant enforced
+    install has it (e2e/cluster/run.py). Uninstalled and its namespace and
+    volume deleted after."""
+    namespace, release = f"{NAMESPACE}-restricted", f"{RELEASE}-restricted"
+    print(f"R0: installed fresh in the ha profile in {namespace}, where restricted is enforced", flush=True)
+
+    def there(*args, check=True):
+        return run("kubectl", "--namespace", namespace, *args, check=check)
+
+    run("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait")
+    run("kubectl", "create", "namespace", namespace)
+    run("kubectl", "label", "namespace", namespace, "pod-security.kubernetes.io/enforce=restricted",
+        "pod-security.kubernetes.io/warn=restricted", "pod-security.kubernetes.io/audit=restricted")
+    wait_for(f"the default service account in {namespace}",
+             lambda: there("get", "serviceaccount", "default", check=False).returncode == 0, seconds=120)
+    workdir = tempfile.mkdtemp(prefix="failover-key-")
+    key = os.path.join(workdir, "key.pem")
+    run("openssl", "genpkey", "-algorithm", "ed25519", "-out", key)
+    run("kubectl", "--namespace", namespace, "create", "secret", "generic", "failover-key",
+        f"--from-file=key.pem={key}", quiet=True)
+    os.remove(key)
+    # The archive's claim on the directory every node mounts, as a `local`
+    # volume each node may hold, which the kubelet gives the pod's group as
+    # it mounts it: made by root and left as made, no group set by hand.
+    if not SHARED_PATH:
+        raise SystemExit("the archive in ha needs a directory every node mounts (E2E_SHARED_PATH)")
+    directory, volume, claim = f"{SHARED_PATH}/{namespace}", f"{namespace}-{UPGRADE_CLAIM}", UPGRADE_CLAIM
+    run("docker", "exec", server_node(), "sh", "-c", f"rm -rf {directory} && mkdir -p {directory}")
+    made_as = run("docker", "exec", server_node(), "stat", "-c", "%u %g %a", directory).stdout.decode().strip()
+    run("kubectl", "delete", "pv", volume, "--ignore-not-found", "--wait")
+    for made in (
+        {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
+         "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteMany"],
+                  "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",
+                  "claimRef": {"namespace": namespace, "name": claim},
+                  "local": {"path": directory},
+                  "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                      {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}},
+        {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": claim, "namespace": namespace},
+         "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "", "volumeName": volume,
+                  "resources": {"requests": {"storage": "1Gi"}}}},
+    ):
+        run("kubectl", "apply", "-f", "-", input=json.dumps(made).encode())
+    repository, _, tag = IMAGE.rpartition(":")
+    values = ["--set", "deployment.id=DEP-failover-restricted", "--set", "platform.address=http://127.0.0.1:9",
+              "--set", "pluginStorage.enabled=false", "--set", "registry.enabled=false",
+              "--set", f"image.repository={repository}", "--set", f"image.tag={tag}",
+              "--set", "key.generate=false", "--set", "key.existingSecret=failover-key",
+              "--set", "resilience.profile=ha", "--set", "zones={" + ",".join(ZONES) + "}",
+              "--set", f"database.brought.patroniImage={POSTGRES_IMAGE}",
+              "--set", f"backup.recipient={RESTORE_RECIPIENT}", "--set", f"backup.existingClaim={claim}",
+              "--set", "backup.walArchive.enabled=true"]
+    full = f"{release}-meridian-runtime"
+
+    def refused():
+        said = json.loads(there("get", "events", "-o", "json", check=False).stdout.decode() or "{}")
+        return sorted({e.get("message", "")[:200] for e in said.get("items", [])
+                       if "violates PodSecurity" in e.get("message", "")})
+
+    def component(name):
+        said = json.loads(there("get", "pods", "-l", f"app.kubernetes.io/instance={release},"
+                                f"meridian.dev/component={name}", "-o", "json", check=False).stdout.decode() or "{}")
+        return [p for p in said.get("items", []) if not p["metadata"].get("deletionTimestamp")
+                and p["status"].get("phase") == "Running"]
+
+    def made_and_ready():
+        # Every workload's pods made, which a pod restricted refuses never
+        # is; and the pods holding a volume ready on it.
+        sets = json.loads(there("get", "deployments,statefulsets", "-l", f"app.kubernetes.io/instance={release}",
+                                "-o", "json").stdout.decode())["items"]
+        short = [w["metadata"]["name"] for w in sets
+                 if (w["spec"].get("replicas") or 0) != (w["status"].get("replicas") or 0)]
+        members, conductors = component("database"), component("conductor")
+        brokers = [p for p in component("broker")
+                   if p["metadata"]["labels"].get("meridian.dev/broker-set") == f"{full}-broker-jetstream"]
+        return (not short and not refused() and len(members) == 3 and len(brokers) == 3
+                and all(ready(p) for p in members + brokers) and any(ready(p) for p in conductors))
+
+    try:
+        installed = run("helm", "install", release, CHART, "--namespace", namespace, *values, check=False)
+        s.check(installed.returncode == 0, "restricted: helm install, profile ha, the archive on a claim"
+                + ("" if installed.returncode == 0 else f": {installed.stderr.decode(errors='replace')[-300:]}"))
+        if installed.returncode != 0:
+            return
+        # The database's members, as first run starts them.
+        wait_for("the database's StatefulSet", lambda: there(
+            "get", "statefulset", f"{full}-database", check=False).returncode == 0, seconds=120)
+        there("scale", "statefulset", f"{full}-database", "--replicas=3")
+        settled = happens(made_and_ready, 900, every=5)
+        s.check(settled, "restricted: every pod admitted, and the database's three members, the broker's three "
+                "JetStream servers and a conductor ready, each on its fresh claims"
+                + ("" if settled else f"; refused: {'; '.join(refused()[:4]) or 'none'}"))
+        leader = next((p["metadata"]["name"] for p in component("database")
+                       if p["metadata"].get("labels", {}).get("meridian.dev/database-role") == "primary"), "")
+        held = leader and happens(lambda: STANZA_HELD in there(
+            "logs", leader, "-c", "archive", "--tail=-1", check=False).stdout.decode(errors="replace"), 300)
+        s.check(bool(held), f"restricted: the primary's archive ({leader or 'no primary'}) made its stanza on the claim")
+        given = run("docker", "exec", server_node(), "stat", "-c", "%u %g %a", directory).stdout.decode().strip()
+        s.check(made_as.split()[1:2] == ["0"] and given.split()[1:2] == ["10001"],
+                f"restricted: the archive's directory, made by root ({made_as}), given the database's group "
+                f"by the kubelet ({given})")
+        users = {p["metadata"]["name"]: there("exec", p["metadata"]["name"], "-c", container, "--", "id", "-u",
+                                              check=False).stdout.decode().strip()
+                 for name, (container, _) in VOLUME_USERS.items() for p in component(name)}
+        wanted = {p["metadata"]["name"]: user for name, (_, user) in VOLUME_USERS.items() for p in component(name)}
+        s.check(bool(users) and users == wanted, f"restricted: each runs as its own user ({users})")
+    finally:
+        run("helm", "uninstall", release, "--namespace", namespace, "--wait", "--timeout", "5m", check=False)
+        run("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait", "--timeout=300s",
+            check=False)
+        run("kubectl", "delete", "pv", volume, "--ignore-not-found", "--wait", check=False)
+        run("docker", "exec", server_node(), "sh", "-c", f"rm -rf {directory}", check=False)
+
+
 def upgraded_from_published(s):
     """The published chart's ha deployment written to, upgraded in place to
     this checkout's chart and images, and held to what it kept: the same
@@ -7613,6 +7877,18 @@ def upgraded_from_published(s):
     server, reached again on all three; and every order, placement and price
     the stores acknowledged before kept, the driver acknowledged again."""
     print("U: the published chart's ha deployment, written to on every volume", flush=True)
+    # The revision a rollback returns to (rolled_back_and_upgraded_again):
+    # the published chart rendered again once first run has started the
+    # database's members, as a deployment's revisions after its first run
+    # are. The install's own was rendered before, at no members, and a
+    # rollback to it would apply that.
+    again = pins_held("helm", "upgrade", RELEASE, *PUBLISHED, "--namespace", NAMESPACE, "--reset-then-reuse-values",
+                      "--timeout", "15m", *helm_takes_counts())
+    s.check(again.returncode == 0, "before: the published chart rendered again after first run, nothing changed"
+            + ("" if again.returncode == 0 else f": {again.stderr.decode(errors='replace')[-400:]}"))
+    installed = revision()
+    if not happens(settled_everywhere, 600, every=5):
+        not_settled(s, "the published chart rendered again")
     for component in ("bor", "lake"):
         wait_for(f"{component} settled", lambda c=component: members_settled(c), seconds=300)
     marks_table()
@@ -7674,6 +7950,11 @@ def upgraded_from_published(s):
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
+
+    # The published chart ran these as root and wrote their volumes as root:
+    # this checkout's run each as its own user, the kubelet giving the
+    # volume the pod's group, and Patroni's start leaving PGDATA at 0700.
+    owned_now(s, "after")
 
     print("U: the database after the upgrade", flush=True)
     now = sorted(p["metadata"]["name"] for p in pods("database"))
@@ -7744,6 +8025,533 @@ def upgraded_from_published(s):
     gone = lost()
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
+
+    rolled_back_and_upgraded_again(s, installed, servers)
+
+
+# Each path's mode, user:group, size, time last changed and name, a line each.
+STORE_LISTED = ('test -d /data/jetstream && { find /data/jetstream %s 2>/dev/null | while IFS= read -r f; do '
+                'stat -c "%%a %%u:%%g %%s %%y %%n" "$f" 2>/dev/null || echo "$f"; done; }')
+
+
+def broker_store_listed(server, which):
+    """The files and directories under a JetStream server's store that
+    find's test `which` picks, every one, each with its mode, owner, size
+    and time last changed: "unread" where they cannot be read."""
+    return said_in(server, "broker", "sh", "-c", STORE_LISTED % which)
+
+
+def broker_store_on_node(server, which):
+    """broker_store_listed for a server whose container is stopped: the
+    files and directories find's test `which` picks under its volume's
+    path on its node (a `local` or hostPath volume), read there by docker
+    exec; "unread: <why>" where they cannot be. Never raises."""
+    try:
+        volume = out("get", "pvc", f"jetstream-{server}", "-o", "jsonpath={.spec.volumeName}")
+        spec = json.loads(run("kubectl", "get", "pv", volume, "-o", "json").stdout)["spec"]
+        path = (spec.get("local") or spec.get("hostPath") or {}).get("path", "")
+        if not path:
+            return "unread: its volume names no path on a node"
+        listed = run("docker", "exec", node_of(server), "sh", "-c",
+                     f"find '{path}' {which} 2>/dev/null | while IFS= read -r f; do "
+                     'stat -c "%a %u:%g %s %y %n" "$f" 2>/dev/null || echo "$f"; done', check=False)
+        return listed.stdout.decode(errors="replace").strip() if listed.returncode == 0 else "unread: find failed"
+    except (Exception, SystemExit) as never:
+        return f"unread: {str(never)[-200:]}"
+
+
+def broker_files_another_users_unwritable(server, user):
+    """The files and directories under a JetStream server's store that
+    another user than `user` owns and its group cannot write, every one:
+    "unread" where they cannot be read. What `user` owns is its own to
+    write whatever its group bits (NATS makes its files 0600 and its
+    directories 0700, and the kubelet adds the group's only as it mounts)."""
+    return said_in(server, "broker", "sh", "-c",
+                   f"test -d /data/jetstream && {{ find /data/jetstream ! -user {user} ! -perm -020 2>/dev/null; }}")
+
+
+def broker_set_servers():
+    """The JetStream broker set's pods as the API answers them, those
+    going left out: a server that is not Running is among them."""
+    said = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=broker",
+                          "-o", "json", check=False) or "{}").get("items", [])
+    return [p for p in said if p["metadata"].get("labels", {}).get("meridian.dev/broker-set") == broker_set()
+            and not p["metadata"].get("deletionTimestamp")]
+
+
+def write_ahead_limits():
+    """The write-ahead stream's `created`, in seconds since the epoch, and
+    its age limit in seconds (its own config's max_age, as /jsz says it;
+    none is no limit), from the first broker server that says both: None
+    where none does."""
+    path = "/jsz?streams=true&config=true"
+    for server in broker_servers():
+        status, said = monitored(server, (path,))[path]
+        try:
+            for account in (json.loads(said).get("account_details") or []) if status == 200 else []:
+                for stream in account.get("stream_detail") or []:
+                    created, age = stream.get("created"), (stream.get("config") or {}).get("max_age")
+                    if stream.get("name") == WRITE_AHEAD_STREAM and created and age is not None:
+                        whole, _, fraction = created.rstrip("Z").partition(".")
+                        at = calendar.timegm(time.strptime(whole, "%Y-%m-%dT%H:%M:%S")) + float(f"0.{fraction or 0}")
+                        return at, (int(age) / 1e9 if int(age) > 0 else float("inf"))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return None
+
+
+def owed(readings, at, max_age):
+    """The first message the write-ahead stream's age limit still owes at
+    `at`: `readings` are the harness's own of the stream, (time, last
+    sequence) in order, each time taken before it was asked, the first
+    (the stream's `created`, 0). The earliest one younger than `max_age`
+    at `at` gives it, its last + 1: every message from there on was
+    appended less than `max_age` ago. None where no reading is that young."""
+    young = [last for when, last in readings if at - when < max_age]
+    return young[0] + 1 if young else None
+
+
+def holds_to(held, servers, owed, mark):
+    """Whether each of `servers` holds the write-ahead stream from `owed`
+    (the first message its age limit still owes: owed()) or before it to
+    `mark` or past it, none missing between, as write_ahead_held_each
+    answered (`held`: first, last, count by server). Not where `owed` is
+    None."""
+    return owed is not None and all(
+        server in held and held[server][0] <= owed and held[server][1] >= mark
+        and held[server][2] == held[server][1] - held[server][0] + 1 for server in servers)
+
+
+def past_the_mark(held, servers, mark):
+    """Whether each of `servers` says the write-ahead stream reaches past
+    `mark` (`held`: first, last, count by server): it took writes since."""
+    return bool(servers) and all(held.get(server) and held[server][1] > mark for server in servers)
+
+
+ROLLED_BACK_SAID = ".e2e-said-rolled-back-broker.log"
+ROLLED_BACK_FOLLOWED = ".e2e-said-rolled-back-broker-followed.log"
+
+
+class ServerLog:
+    """One container's log, followed from the moment its pod is there
+    (`was`: the UID of the pod of that name before, which is not it) until
+    stopped, each line kept in `into` as it comes, as HookLog keeps a
+    hook's. The published chart's startup probe ends the broker server a
+    rollback replaced 180 s after each start (36 failures 5 s apart), and
+    `kubectl logs` reads the container running now and the one before it
+    and no further back: its first start, where root opens the store, is
+    read while it runs or never."""
+
+    def __init__(self, pod, container, was, into):
+        self.pod, self.container, self.was, self.into = pod, container, was, into
+        self.following = None
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+
+    def follow(self):
+        last, second, seen = "", "", set()
+        with open(self.into, "a") as kept:
+            while not self.done.is_set():
+                uid = out("get", "pod", self.pod, "-o", "jsonpath={.metadata.uid}", check=False)
+                if not uid or uid == self.was:
+                    self.done.wait(1)
+                    continue
+                # A container that ended is followed again from its last
+                # line's time, which the API takes to the second: the
+                # lines of that second already kept are not kept twice.
+                self.following = subprocess.Popen(
+                    ["kubectl", "--namespace", NAMESPACE, "logs", "-f", self.pod, "-c", self.container,
+                     "--timestamps", f"--since-time={last}" if last else "--tail=-1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                began = False
+                for line in self.following.stdout:
+                    text = line.decode(errors="replace")
+                    stamped = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\S* ", text)
+                    if stamped and (stamped.group(1) < second or (stamped.group(1) == second and text in seen)):
+                        continue
+                    if not began:
+                        kept.write(f"== {self.pod} ({uid}), {self.container}, followed from "
+                                   f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+                        began = True
+                    kept.write(text)
+                    kept.flush()
+                    if stamped:
+                        if stamped.group(1) != second:
+                            second, seen = stamped.group(1), set()
+                        seen.add(text)
+                        last = text.split(" ", 1)[0]
+                self.following.wait()
+                self.done.wait(1)
+
+    def start(self):
+        atexit.register(self.stop)
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.done.set()
+        if self.following and self.following.poll() is None:
+            self.following.terminate()
+        if self.thread.is_alive():
+            self.thread.join(timeout=20)
+
+
+def rolled_back_server_said(server, when, followed=None):
+    """Evidence, never an assertion: the whole log of the broker server a
+    rollback replaced, the log of its container's run before this one, how
+    often it was started again and how the run before ended, and every
+    file and directory under its store that root owns, as it reads them
+    itself. Printed whole, and kept beside the run
+    (.e2e-said-rolled-back-broker.log, which CI keeps as an artifact of
+    the ha upgrade whether it passed or not): the second upgrade replaces
+    the pod, and its log goes with it (PR CI 48154522731, where what the
+    root server wrote in its store was shown by nothing). `followed`, the
+    file its log was followed into from its first start (ServerLog), is
+    printed whole with them where the container has started more than
+    twice, its first run in neither log above."""
+    pod = next((p for p in broker_set_servers() if p["metadata"]["name"] == server), None)
+    log = kubectl("logs", server, "-c", "broker", "--timestamps", "--tail=-1", check=False)
+    previous = kubectl("logs", server, "-c", "broker", "--timestamps", "--tail=-1", "--previous", check=False)
+    parts = [f"== {server}, {when}, {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}: "
+             f"{rollout.restarts_said(pod, 'broker')}",
+             f"== {server}, {when}: its whole log",
+             log.stdout.decode(errors="replace").rstrip() or f"(unread: {log.stderr.decode(errors='replace')[-300:]})",
+             f"== {server}, {when}: the log of its run before this one (--previous)",
+             previous.stdout.decode(errors="replace").rstrip()
+             or f"(none: {previous.stderr.decode(errors='replace').strip()[-300:]})",
+             f"== {server}, {when}: its spec's runAsUser, the pod's then the container's: "
+             f"{(pod or {}).get('spec', {}).get('securityContext', {}).get('runAsUser', 'unset')}, "
+             + str(next((c.get("securityContext", {}).get("runAsUser", "unset")
+                         for c in (pod or {}).get("spec", {}).get("containers", []) if c["name"] == "broker"),
+                        "no container")),
+             f"== {server}, {when}: find /data/jetstream -user 0 (mode, user:group, size, changed, path)",
+             broker_store_listed(server, "-user 0") or "(none)"]
+    if parts[-1] == "unread":
+        # Its container stopped, nothing can be asked in it: its store is
+        # read on its node, where its volume is.
+        parts += [f"== {server}, {when}: the same on its node, under its volume's path",
+                  broker_store_on_node(server, "-user 0") or "(none)"]
+    if followed and rollout.restarted(pod or {}) > 1:
+        try:
+            with open(followed) as kept:
+                parts += [f"== {server}, {when}: its log as followed from its first start", kept.read().rstrip()]
+        except OSError as unread:
+            parts.append(f"== {server}, {when}: its followed log is unread: {unread}")
+    with open(ROLLED_BACK_SAID, "a") as kept:
+        kept.write("\n".join(parts) + "\n")
+    for line in "\n".join(parts).splitlines():
+        print(f"      {line}", flush=True)
+
+
+def not_the_servers_own(when):
+    """Evidence, never an assertion: under each JetStream server's store,
+    every file and directory its user does not own, printed whole and kept
+    with the rolled-back server's log. The published chart's root servers
+    made each store's top directories at install, so the set is never
+    empty on a deployment upgraded from it; what a rolled-back root server
+    made is read by comparing the set before the rollback with the set
+    after the second upgrade."""
+    own = VOLUME_USERS["broker"][1]
+    parts = []
+    for server in sorted(jetstream_servers()):
+        parts += [f"== {server}, {when}: find /data/jetstream ! -user {own} (mode, user:group, size, changed, path)",
+                  broker_store_listed(server, f"! -user {own}") or "(none)"]
+    with open(ROLLED_BACK_SAID, "a") as kept:
+        kept.write("\n".join(parts) + "\n")
+    for line in parts:
+        for one in line.splitlines():
+            print(f"      {one}", flush=True)
+
+
+def broker_looked(replaced, others):
+    """One look at the broker's set while a rollback's rollout is stopped
+    at `replaced`: its pods and the set as the API answers them as the
+    look ends, each pod's `id -u`, what each says the write-ahead stream
+    holds (write_ahead_answered: None where it was not asked), and whether
+    the replaced server's container was stopped between two starts
+    (rollout.between_starts: stopped as the look ends, or started again
+    under it).
+
+    Asked again, not once: an exec or a port-forward that did not run reads
+    as no answer, which is not a server saying so (twice, a second apart).
+    A replaced server stopped as the look begins is not asked: there is no
+    process in it, and it is stopped or started again as the look ends."""
+    then = broker_set_servers()
+
+    def the(listed):
+        return next((p for p in listed if p["metadata"]["name"] == replaced), None)
+    down = rollout.backing_off(the(then), "broker")
+    ask = [p["metadata"]["name"] for p in then if not (down and p["metadata"]["name"] == replaced)]
+    asked = {name: said_in(name, "broker", "id", "-u") for name in ask}
+    answered = {name: write_ahead_answered(name) for name in ask}
+    for _ in range(2):
+        again = [name for name, holds in answered.items() if holds is None or (name in others and not any(holds))]
+        if "unread" not in asked.values() and not again:
+            break
+        time.sleep(1)
+        asked.update({name: said_in(name, "broker", "id", "-u") for name, got in asked.items() if got == "unread"})
+        answered.update({name: write_ahead_answered(name) for name in again})
+    if down:
+        asked[replaced], answered[replaced] = "unread", None
+    said = broker_set_servers()
+    between = rollout.between_starts(the(said), "broker", the(then))
+    the_set = json.loads(out("get", f"statefulset/{broker_set()}", "-o", "json", check=False) or "{}")
+    return said, the_set, asked, answered, between
+
+
+def broker_held_stopped(before, replaced, others, own, readings, max_age, mark, looks=12, apart=10, within=300):
+    """What the broker's set fails of while a rollback's rollout is stopped
+    at `replaced`, by look: first waited for, until the rollout is stopped
+    there once (`within` seconds: the replaced pod can still be starting
+    when everything else has settled), then held at each of `looks` looks
+    `apart` seconds apart.
+
+    - `not_stopped`: rollout.stopped_at's reason. The replaced server's
+      container is stopped between two starts (`between`: those looks),
+      or runs as root;
+    - `touched`: rollout.untouched's, for `others`;
+    - `not_asked`: the looks where the replaced server ran through the
+      whole look and its `id -u` or its monitoring port gave no answer,
+      and `serving`: those where it said it holds the write-ahead stream,
+      with what it said. Never asked is not "says none"; stopped between
+      two starts, there is no process to serve;
+    - `not_holding`: the looks where one of `others` does not hold the
+      stream from the first message its age limit still owes (owed, from
+      `readings` and `max_age`; each look adds its own reading) to `mark`,
+      none missing, and `owed`: what was owed at the last look;
+    - `held`: what each server said at the last look, and `took_writes`:
+      whether each of `others` then said the stream reaches past `mark`."""
+    def the(listed):
+        return next((p for p in listed if p["metadata"]["name"] == replaced), None)
+
+    def stopped():
+        said, the_set, asked, _, between = broker_looked(replaced, others)
+        return not rollout.stopped_at(the_set, the(said), before, asked.get(replaced), between=between)
+    happens(stopped, within, every=5)
+    found = {"not_stopped": [], "touched": [], "not_asked": [], "serving": {}, "not_holding": [], "held": {},
+             "between": [], "owed": None}
+    for look in range(1, looks + 1):
+        began_look = time.time()
+        said, the_set, asked, answered, between = broker_looked(replaced, others)
+        ended_look = time.time()
+        held = {server: holds for server, holds in answered.items() if holds and any(holds)}
+        why = rollout.stopped_at(the_set, the(said), before, asked.get(replaced), between=between)
+        if why:
+            found["not_stopped"].append(f"look {look}: {why}")
+        why = rollout.untouched(said, {name: before[name] for name in others}, asked, own)
+        if why:
+            found["touched"].append(f"look {look}: {why}")
+        if between:
+            found["between"].append(look)
+        elif asked.get(replaced, "unread") == "unread" or answered.get(replaced) is None:
+            found["not_asked"].append(look)
+        if replaced in held:
+            found["serving"][look] = held[replaced]
+        found["owed"] = owed(readings, ended_look, max_age)
+        if not holds_to(held, others, found["owed"], mark):
+            found["not_holding"].append(f"look {look}: owed from {found['owed']}: "
+                                        f"{({k: v for k, v in held.items() if k in others})}")
+        if all(server in held for server in others):
+            readings.append((began_look, max(held[server][1] for server in others)))
+        found["held"] = held
+        if look < looks:
+            time.sleep(max(0.0, apart - (time.time() - began_look)))
+    found["took_writes"] = past_the_mark(found["held"], others, mark)
+    return found
+
+
+def rolled_back_and_upgraded_again(s, installed, servers):
+    """The way back. Rolled back to the published chart's revision, whose
+    pods run as root again: the conductor and the database read what the
+    upgrade's users wrote, the deployment goes on acknowledging writes, and
+    a backup is taken into the archive as root; then upgraded to this
+    checkout's chart again, where every component serves, every broker
+    server's stream holds every message appended before and during the
+    rollback that its age limit still owes and appends past it, and an
+    incremental backup is taken onto root's.
+
+    The broker's JetStream store is the one step that is one way. In the ha
+    profile, the broker's servers write JetStream's files as their own
+    user, and a chart whose broker ran as root can't read them. A rollback
+    to one replaces one of the three servers, which doesn't become ready,
+    so the broker's rollout stops there: the other two stay on this
+    checkout's chart and keep serving the stream. Upgrading again finishes
+    the rollout, and the stream still holds what was written before and
+    during the rollback, up to its age limit (`lake.writeAhead.maxAge`)
+    (PR CI 48154522731: the stream went from 256 to 506 while rolled back,
+    on servers 0 and 1; PR CI 48178530238: the replaced server stopped at
+    each start, and the stream's first message moved on at its age limit).
+
+    So while rolled back every member but the broker's servers is held
+    ready and rolled out, and the broker's set is held to exactly that
+    state, at each of twelve looks ten seconds apart: one server on the
+    rolled-back revision, never ready, stopped between two starts or
+    running as root, not serving the write-ahead stream; the other two the
+    pods from before the rollback, as their own user, ready, never
+    restarted, each holding the stream, none missing, from the first
+    message that its age limit still owes (owed) to at least the last
+    appended before the rollback. The replaced server's whole log and what
+    root owns under its store, read on its node where its container is
+    stopped, are kept (rolled_back_server_said), and what the servers' user
+    does not own under each store is printed before the rollback and after
+    the second upgrade (not_the_servers_own): evidence, not assertions,
+    since a root server running JetStream is expected to make files.
+
+    Not run here: a second broker server replaced while rolled back."""
+    print("U: rolled back to the published chart, written to as root, and upgraded again", flush=True)
+    own = VOLUME_USERS["broker"][1]
+    # What the stream's age limit still owes is read from the harness's own
+    # readings of the stream, the first its `created`, and from its own
+    # config's max_age: each reading's time is taken before it is asked.
+    limits = write_ahead_limits()
+    s.check(bool(limits), "before the rollback: the write-ahead stream says when it was made and its age limit"
+            + (f" (max_age {limits[1]:g} s)" if limits else ""))
+    asked_at = time.time()
+    created, max_age = limits or (asked_at, 0.0)
+    age, readings = f"{max_age:g} s", [(created, 0)]
+    mark, held_before = write_ahead_mark()
+    s.check(mark > 0, f"before the rollback: at least two broker servers say how far the write-ahead stream has "
+            f"reached, {mark} (first, last, count: {held_before})")
+    readings.append((asked_at, mark))
+    before = {p["metadata"]["name"]: p["metadata"].get("uid") for p in broker_set_servers()}
+    replaced = f"{broker_set()}-{servers - 1}"
+    others = sorted(name for name in before if name != replaced)
+    not_the_servers_own("before the rollback")
+    followed = ServerLog(replaced, "broker", before.get(replaced), ROLLED_BACK_FOLLOWED).start()
+    rolled = time.time()
+    back = rollback(installed)
+    s.check(back.returncode == 0, f"rolled back to the published chart's revision {installed}"
+            + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
+    if back.returncode != 0:
+        raise SystemExit("the rollback did not apply")
+    settled = happens(lambda: settled_everywhere(broker=False), 900, every=5)
+    s.check(settled, "rolled back: every member but the broker's servers ready")
+    if not settled:
+        not_settled(s, "the rollback")
+        raise SystemExit("the deployment did not settle after the rollback")
+
+    def left_but_the_broker():
+        return [left for left in rollout_left() if not left.startswith(f"{broker_set()}:")]
+    done = happens(lambda: not left_but_the_broker(), 600, every=5)
+    s.check(done, "the rollback: every workload of the release but the broker's set rolled out after it"
+            + ("" if done else f" ({'; '.join(left_but_the_broker()[:4])})"))
+    happens(lambda: not going_pods(), 300, every=5)
+    users = {p["metadata"]["name"]: said_in(p["metadata"]["name"], container, "id", "-u")
+             for component, (container, _) in VOLUME_USERS.items() if component != "broker"
+             for p in pods(component)}
+    s.check(any("conductor" in pod for pod in users) and any("database" in pod for pod in users)
+            and set(users.values()) == {"0"},
+            "rolled back: the conductor and the database run as root again ("
+            + ", ".join(f"{pod}: {got}" for pod, got in sorted(users.items())) + ")")
+
+    # One way (the docstring): the broker's rollout stopped at one server,
+    # held at each of twelve looks, ten seconds apart.
+    found = broker_held_stopped(before, replaced, others, own, readings, max_age, mark)
+    not_stopped, touched, not_holding, held = (found[k] for k in ("not_stopped", "touched", "not_holding", "held"))
+    serving, not_asked, between = found["serving"], found["not_asked"], found["between"]
+    s.check(not not_stopped, f"rolled back: the broker's rollout stopped at one server, {replaced}, on the rolled-back "
+            f"revision, never ready, stopped between two starts or running as root, at each of 12 looks "
+            f"({'; '.join(not_stopped[:4]) or f'stopped between two starts at {len(between)} of them'})")
+    s.check(len(others) == servers - 1 and not touched,
+            f"rolled back: the other {len(others)} broker servers are the pods from before the rollback, as {own}, "
+            f"ready and never restarted, at each of 12 looks ({'; '.join(touched[:4]) or ', '.join(others)})")
+    s.check(not serving and not not_asked,
+            f"rolled back: {replaced}, the server the rollback replaced, doesn't serve the write-ahead stream, "
+            f"at each of 12 looks (said it holds it: {serving or 'never'}; running and not asked, its user or its "
+            f"monitoring port giving no answer: {('looks ' + ', '.join(map(str, not_asked))) if not_asked else 'never'}"
+            f"; stopped between two starts, no process to serve: "
+            f"{('looks ' + ', '.join(map(str, between))) if between else 'never'})")
+    s.check(len(others) == servers - 1 and not not_holding,
+            f"rolled back: each of the other {len(others)} servers holds the stream, none missing, from the first "
+            f"message its age limit ({age}) still owes ({found['owed']}) to at least {mark}, the last appended "
+            f"before the rollback, at each of 12 looks "
+            f"({'; '.join(not_holding[:4]) or f'first, last, count at the last: {held}'})")
+    s.check(found["took_writes"], f"rolled back: each of the other {len(others)} servers says the stream reaches "
+            f"past {mark} at the last look, written to since the rollback (first, last, count: {held})")
+    broker_health(s, "rolled back, the broker's rollout stopped at its first server")
+    s.check(acks_again(int(time.time() * 1000), seconds=180),
+            "rolled back: the write driver acknowledged by the book and the lake")
+    rolled_back_server_said(replaced, "rolled back, after the looks", ROLLED_BACK_FOLLOWED)
+
+    print("U: written to as root, under the published chart", flush=True)
+    leader = primary()
+    s.check(happens(lambda: archive_said(leader, STANZA_HELD), 300),
+            f"rolled back: {leader}'s archive found its stanza")
+    sets = backup_sets(leader)
+    taken = pgbackrest(leader, "backup", "--type=incr")
+    s.check(taken.returncode == 0 and len(backup_sets(leader)) == len(sets) + 1,
+            "rolled back: an incremental backup taken into the archive by the published chart's archive"
+            + ("" if taken.returncode == 0 else f": {taken.stdout.decode(errors='replace')[-300:]}"))
+    sets = backup_sets(leader)
+    each = {}
+
+    def past(at):
+        def on_every_server():
+            each.update(write_ahead_last_each())
+            return len(each) == servers and all(seq > at for seq in each.values())
+        return on_every_server
+
+    rolled_back_server_said(replaced, "rolled back, just before the second upgrade", ROLLED_BACK_FOLLOWED)
+    followed.stop()
+    made_again_since(s, rolled, "the rollback")
+    asked_at = time.time()
+    mark2, held_rolled_back = write_ahead_mark()
+    readings.append((asked_at, mark2))
+    s.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
+            f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: {held_rolled_back})")
+    print("U: upgraded again to this checkout's chart and images", flush=True)
+    began = time.time()
+    repository, _, tag = IMAGE.rpartition(":")
+    with HookLog("preflight") as preflight:
+        upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
+                           f"database.brought.patroniImage={POSTGRES_IMAGE}")
+    s.check(upgraded.returncode == 0, "upgraded again over what root wrote, its preflight passing first"
+            + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"
+               f"; the preflight said: {preflight.said[-400:]}"))
+    if upgraded.returncode != 0:
+        raise SystemExit("the second upgrade did not apply")
+    migrated(s, "the second upgrade")
+    settled = happens(settled_everywhere, 900, every=5)
+    s.check(settled, "upgraded again: every member ready")
+    if not settled:
+        not_settled(s, "the second upgrade")
+        raise SystemExit("the deployment did not settle after the second upgrade")
+    upgrade_rolled_out(s, "the second upgrade")
+    happens(lambda: not going_pods(), 300, every=5)
+    owned_now(s, "upgraded again")
+    kept, still = {}, {}
+
+    def kept_to_the_mark():
+        asked_at = time.time()
+        kept.clear()
+        kept.update(write_ahead_held_each())
+        still["owed"] = owed(readings, time.time(), max_age)
+        if len(kept) == servers:
+            readings.append((asked_at, max(holds[1] for holds in kept.values())))
+        return len(kept) == servers and holds_to(kept, list(kept), still["owed"], mark2)
+    s.check(happens(kept_to_the_mark, 180, every=3),
+            f"upgraded again: the stream holds every message its age limit ({age}) still owes, from "
+            f"{still.get('owed')} to {mark2}, the last appended before this upgrade, on every server, none missing "
+            f"(first, last, count: {kept})")
+    each.clear()
+    s.check(happens(past(mark2), 180, every=3),
+            f"upgraded again: the stream appended to past {mark2}, the last appended before this upgrade, by the "
+            f"servers running as {own}, on every server ({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
+    s.check(acks_again(int(time.time() * 1000), seconds=180),
+            "upgraded again: the write driver acknowledged by the book and the lake")
+    unwritable = {server: broker_files_another_users_unwritable(server, own) for server in jetstream_servers()}
+    s.check(len(unwritable) == servers and not any(unwritable.values()),
+            f"upgraded again: what another user owns under each JetStream store, the servers' group can write "
+            f"({unwritable})")
+    not_the_servers_own("upgraded again")
+    made_again_since(s, began, "the second upgrade")
+    leader = primary()
+    s.check(happens(lambda: archive_said(leader, STANZA_HELD), 300),
+            f"upgraded again: {leader}'s archive found its stanza")
+    taken = pgbackrest(leader, "backup", "--type=incr")
+    s.check(taken.returncode == 0 and len(backup_sets(leader)) == len(sets) + 1,
+            "upgraded again: an incremental backup taken onto the one the published chart's archive took"
+            + ("" if taken.returncode == 0 else f": {taken.stdout.decode(errors='replace')[-300:]}"))
 
 
 def verdict(s):
@@ -8152,6 +8960,11 @@ def main():
         if len(agents) < 3:
             raise SystemExit("the HA profile needs three agents labelled into zones: "
                              "make e2e-cluster-k3d E2E_K3D_AGENTS=3 E2E_K3D_ZONES='zone-a zone-b zone-c'")
+    if UPGRADE_FROM:
+        try:
+            enforced_ha_install(s)
+        except SystemExit as stopped:
+            s.check(False, f"the fresh ha install where restricted is enforced: {stopped}")
     print(f"A: installed in the {PROFILE} profile", flush=True)
     install(s)
     first_run(s)

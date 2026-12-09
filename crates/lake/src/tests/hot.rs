@@ -644,3 +644,103 @@ fn an_asker_whose_wait_ends_before_the_read_of_a_count_is_told_to_ask_again() {
     hot.quality_counts().expect("held now");
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
+
+/// The dataset the quotes of [`quote_of`] name as theirs.
+const LIVE: &str = "coinbase-1:live";
+
+/// A read of the latest quote of `subject` in it, as a page asks it.
+fn latest_quote(subject: &str) -> crate::store::Query {
+    crate::store::Query {
+        datasets: vec![LIVE.into()],
+        subjects: vec![subject.into()],
+        data_type: DataType::Quote,
+        kinds: Vec::new(),
+        interval_ns: 0,
+        when: crate::store::When::Latest { at_ns: 0 },
+        as_of_ns: 0,
+        published_as_of_ns: 0,
+        latest_only: true,
+    }
+}
+
+/// The versions a read of the latest answers, and whether memory answered.
+fn versions(hot: &HotStore, query: &crate::store::Query) -> (Vec<u64>, (bool, &'static str)) {
+    noted::begin();
+    let rows = hot.read(query).unwrap();
+    (
+        rows.iter().map(|row| row.meta().version).collect(),
+        noted::take(),
+    )
+}
+
+/// A restatement of a key held removes it, as only the record can say what
+/// the key answers then; the key is queued for the loader, so the next read
+/// is answered from memory, with the restated row (dev, 2026-12-08: three
+/// datasets restated the day's close about once a minute each, and the
+/// first read after each went to the record, which did not answer it within
+/// its caller's wait). It was removed and not queued before: the next read
+/// was the record's.
+#[test]
+fn a_held_key_a_restatement_removes_is_loaded_again_off_the_reads_path() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+
+    let restated = hot
+        .record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 1)
+        .unwrap();
+    assert_eq!(restated.rows[0].meta().version, 2);
+    hot.load_wanted();
+    assert_eq!(
+        versions(&hot, &query),
+        (vec![2], (true, "latest")),
+        "loaded again by the loader, not by this read"
+    );
+    assert_eq!(
+        format!("{:?}", hot.read(&query).unwrap()),
+        format!("{:?}", record.read(&query).unwrap()),
+        "the record's answer"
+    );
+}
+
+/// A load a restatement spoils is not installed, and is queued again: the
+/// key is loaded with what spoiled it, off the read's path. It was dropped
+/// before, and the next read was the record's.
+#[test]
+fn a_load_a_restatement_spoils_is_queued_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+
+    // The next read of the record, the loader's, has a second restatement
+    // commit while it reads.
+    let armed = Arc::new(AtomicBool::new(true));
+    let (once, writer) = (armed.clone(), Arc::downgrade(&hot));
+    record.on_rows_read(move || {
+        if once.swap(false, Ordering::SeqCst) {
+            let hot = writer.upgrade().expect("the hot layer");
+            hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "102")], NOW + 2)
+                .unwrap();
+        }
+    });
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "101")], NOW + 1)
+        .unwrap();
+    hot.load_wanted();
+    assert!(!armed.load(Ordering::SeqCst), "the loader read the record");
+    assert_eq!(
+        versions(&hot, &query),
+        (vec![3], (true, "latest")),
+        "loaded again with what spoiled its load"
+    );
+}

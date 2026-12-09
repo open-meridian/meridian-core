@@ -167,8 +167,14 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
+          {{- /* INTERIM(v33): with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
+          {{- /* Otherwise as backup.runAsUser, the conductor's user, in the group of the volumes it shares. */}}
           securityContext:
-            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 12 }}
+            {{- if $b.path }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "root" true) | nindent 12 }}
+            {{- else }}
+            {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.backup.runAsUser "fsGroup" .Values.backup.fsGroup) | nindent 12 }}
+            {{- end }}
           {{- if $generated }}
           # The deployment's key is on a claim the conductor mounts, which may
           # be ReadWriteOnce: read beside it, on its node.
@@ -181,16 +187,32 @@ spec:
                       app.kubernetes.io/instance: {{ .Release.Name }}
                       meridian.dev/component: conductor
           {{- end }}
-          {{- if $archive }}
-          # The WAL archive's full base backup (backup.walArchive), taken
-          # first through the primary's pgBackRest server over TLS, in the
-          # database's own image, as the database's user (files/archive-
-          # backup.sh); a failure fails the run before anything is sealed.
           initContainers:
+          {{- if $archive }}
+            # The WAL archive's full base backup (backup.walArchive), taken
+            # first through the primary's pgBackRest server over TLS, in the
+            # database's own image, as the database's user (files/archive-
+            # backup.sh); a failure fails the run before anything is sealed.
             - name: archive
               image: {{ .Values.database.brought.patroniImage | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               command: ["/bin/sh", "/etc/archive/archive-backup.sh"]
+              {{- if not $b.path }}
+              {{- $user := include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.database.runAsUser) }}
+              securityContext:
+                {{- if eq $user "0" }}
+                {{- /* As root, asked for by the database's user of 0: it steps down to postgres as the published chart did. */}}
+                runAsUser: 0
+                runAsNonRoot: false
+                {{- else }}
+                {{- if and (ne $user "") (not (hasKey (.Values.podSecurityContext | default dict) "runAsUser")) }}
+                runAsUser: {{ $user }}
+                {{- end }}
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+                {{- end }}
+              {{- end }}
               env:
                 - name: MERIDIAN_ARCHIVE_URL_KEY
                   value: {{ .Values.database.key | default "url" | quote }}
@@ -202,6 +224,10 @@ spec:
                 - name: archive-tls
                   mountPath: /etc/archive-tls
                   readOnly: true
+                # Where it copies them, the database's user's alone: the
+                # image's /run is root's.
+                - name: archive-tls-copy
+                  mountPath: /run/archive
                 {{- /* Each database's past the first, by its stanza (step 3d). */}}
                 {{- range $extra := include "meridian-runtime.extraDatabases" . | fromJsonArray }}
                 - name: {{ printf "archive-tls-%s-database-%d" $extra.component (int $extra.d) }}
@@ -229,6 +255,50 @@ spec:
                 limits:
                   memory: 512Mi
           {{- end }}
+            # Each edge plugin's storage, read as its plugins write it:
+            # as user and group pluginStorage.fsGroup, into the work volume,
+            # where the backup's own container, which mounts none of it,
+            # takes it (files/backup-storage.sh). `meridian backup` mounts the
+            # claims here, by this container's name; a scheduled run has none.
+            {{- /* As root where the backup runs as root, backup.runAsUser 0 as the published chart did. */}}
+            {{- $reader := include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.pluginStorage.fsGroup) }}
+            {{- if eq (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.backup.runAsUser)) "0" }}{{- $reader = "0" }}{{- end }}
+            - name: storage
+              image: {{ $b.image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["sh", "-c", {{ .Files.Get "files/backup-storage.sh" | quote }}]
+              securityContext:
+                {{- if and (not $b.path) (ne $reader "0") }}
+                {{- if not (hasKey (.Values.podSecurityContext | default dict) "runAsUser") }}
+                {{- with .Values.pluginStorage.fsGroup }}
+                runAsUser: {{ . }}
+                {{- end }}
+                {{- end }}
+                {{- if not (hasKey (.Values.podSecurityContext | default dict) "fsGroup") }}
+                {{- with .Values.pluginStorage.fsGroup }}
+                runAsGroup: {{ . }}
+                {{- end }}
+                {{- end }}
+                runAsNonRoot: true
+                {{- end }}
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  {{- if or $b.path (eq $reader "0") }}
+                  # As root, as the backup on backup.path (the interim above)
+                  # or where the deployment runs as root: reading every file.
+                  add: [DAC_READ_SEARCH]
+                  {{- end }}
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 512Mi
           containers:
             - name: backup
               image: {{ $b.image | quote }}
@@ -239,8 +309,11 @@ spec:
                 readOnlyRootFilesystem: true
                 capabilities:
                   drop: [ALL]
-                  # To read the key the conductor wrote as its own user.
+                  {{- if or $b.path (eq (include "meridian-runtime.userOf" (dict "base" .Values.podSecurityContext "runAsUser" .Values.backup.runAsUser)) "0") }}
+                  # As root, to read the key the conductor wrote as its own
+                  # user (the interim above, or a backup.runAsUser of 0).
                   add: [DAC_READ_SEARCH]
+                  {{- end }}
               env:
                 - name: MERIDIAN_BACKUP_RELEASE
                   value: {{ .Release.Name | quote }}
@@ -325,6 +398,8 @@ spec:
             - name: archive-tls
               secret:
                 secretName: {{ $full }}-database-tls
+            - name: archive-tls-copy
+              emptyDir: {}
             {{- range $extra := include "meridian-runtime.extraDatabases" . | fromJsonArray }}
             - name: {{ printf "archive-tls-%s-database-%d" $extra.component (int $extra.d) }}
               secret:

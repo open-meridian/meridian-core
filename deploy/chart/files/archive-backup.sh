@@ -14,6 +14,7 @@ if [ ! -s "/in/database/${MERIDIAN_ARCHIVE_URL_KEY:-url}" ]; then
 	exit 0
 fi
 
+# chart-check: the start runs as its pod's user from here (tools/chart_starts.py)
 mkdir -p /run/archive/tls /tmp/pgbackrest
 cp /etc/archive-tls/ca.crt /etc/archive-tls/client.crt /etc/archive-tls/client.key /run/archive/tls/
 # Each database past the first a store's writer groups write to (step 3d):
@@ -32,7 +33,10 @@ if [ "$(id -u)" = 0 ]; then
 else
 	as_postgres() { "$@"; }
 fi
-chmod -R go-rwx /run/archive
+# What it copied, the database's user's alone; /run/archive itself is the
+# pod's volume (emptyDir), its mode the kubelet's.
+chmod -R go-rwx /run/archive/tls*
+# chart-check: the start runs as its pod's user to here (tools/chart_starts.py)
 # Every stanza the archive holds: meridian, and each database's past the
 # first, as the Job's configuration names them.
 stanzas=$(sed -n 's/^\[\(.*\)\]$/\1/p' /etc/pgbackrest/pgbackrest.conf | grep -v '^global$')

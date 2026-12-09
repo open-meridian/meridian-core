@@ -1483,5 +1483,407 @@ class GapNotices(unittest.TestCase):
         self.assertEqual(sorted(found), ["GAP-01A", "GAP-01B"])
         self.assertEqual(found["GAP-01A"], [(10, "local|alice")])
 
+
+class ArchiveClaim(unittest.TestCase):
+    """What core#209's PR CI 48154522731 (reconfigure) met: the WAL archive
+    turned on for the first time on a claim whose volume was a hostPath
+    directory, made by root and given no group, where the archive's
+    container, the database's user, could not make its directory. The
+    reconfigure run's claim is on a `local` volume, which takes the pod's
+    group; the ha upgrade's, where the published chart's root archive makes
+    the directory first, stays a hostPath volume."""
+
+    def test_the_reconfigure_runs_archive_claim_is_on_a_volume_that_takes_the_group(self):
+        hostpath = run.shared_volume("v", "c", "/shared/ns", False)["spec"]
+        local = run.shared_volume("v", "c", "/shared/ns", True)["spec"]
+        self.assertEqual(hostpath["hostPath"], {"path": "/shared/ns", "type": "DirectoryOrCreate"})
+        self.assertNotIn("local", hostpath)
+        self.assertEqual(local["local"], {"path": "/shared/ns"})
+        self.assertNotIn("hostPath", local)
+        self.assertIn("nodeAffinity", local)
+        made = []
+        with mock.patch.object(run, "SHARED_PATH", "/shared"), \
+                mock.patch.object(run, "server_node", lambda: "node-0"), \
+                mock.patch.object(run, "run", lambda *a, **k: made.append(("run", a))), \
+                mock.patch.object(run, "kubectl", lambda *a, **k: made.append(
+                    ("kubectl", a, json.loads(k["input"]) if k.get("input") else None))):
+            run.shared_claim(run.RESTORE_CLAIM, takes_group=True)
+            taken = [m[2]["spec"] for m in made if m[0] == "kubectl" and m[2] and m[2]["kind"] == "PersistentVolume"]
+            self.assertIn(("run", ("docker", "exec", "node-0", "mkdir", "-p", f"/shared/{run.NAMESPACE}")), made)
+            self.assertIn("local", taken[0])
+            made.clear()
+            run.shared_claim(run.UPGRADE_CLAIM)
+            taken = [m[2]["spec"] for m in made if m[0] == "kubectl" and m[2] and m[2]["kind"] == "PersistentVolume"]
+            self.assertIn("hostPath", taken[0])
+            self.assertFalse([m for m in made if m[0] == "run"])
+
+
+class RolledBackBroker(unittest.TestCase):
+    """What core#209's PR CI 48154522731 (upgrade, ha) met: a rollback across
+    the broker's change of user replaced server 2 alone, which ran as root
+    and never turned Ready, and servers 0 and 1 went on serving the
+    write-ahead stream, from 256 to 506. The run held "no broker server
+    serves the stream" and failed on what the deployment does."""
+
+    SERVERS = [f"fo-meridian-runtime-broker-jetstream-{n}" for n in range(3)]
+    # What /jsz said of the stream while rolled back, as the run printed it.
+    ROLLED_BACK = {SERVERS[1]: (1, 506, 506), SERVERS[0]: (1, 506, 506)}
+    # And after the second upgrade.
+    UPGRADED_AGAIN = {SERVERS[1]: (1, 616, 616), SERVERS[0]: (1, 616, 616), SERVERS[2]: (1, 617, 617)}
+
+    def test_the_first_form_fails_on_what_the_run_met(self):
+        served = {k: v for k, v in self.ROLLED_BACK.items() if v}
+        self.assertTrue(served, "'no broker server serves the stream' held, on a state where two did")
+
+    def test_the_replaced_server_serves_nothing_and_the_others_hold_to_the_mark(self):
+        self.assertFalse(any(self.ROLLED_BACK.get(self.SERVERS[2], ())))
+        self.assertTrue(run.holds_to(self.ROLLED_BACK, self.SERVERS[:2], 1, 256))
+
+    def test_a_server_that_says_nothing_or_misses_a_message_does_not_hold(self):
+        self.assertFalse(run.holds_to(self.ROLLED_BACK, self.SERVERS, 1, 256), "server 2 says nothing")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (1, 506, 505)}, self.SERVERS[:1], 1, 256), "one missing")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (1, 200, 200)}, self.SERVERS[:1], 1, 256), "short of the mark")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (9, 506, 498)}, self.SERVERS[:1], 1, 256), "its first gone")
+
+    def test_upgraded_again_every_server_holds_to_the_second_mark(self):
+        self.assertTrue(run.holds_to(self.UPGRADED_AGAIN, self.SERVERS, 1, 506))
+        self.assertFalse(run.holds_to(self.UPGRADED_AGAIN, self.SERVERS, 1, 617), "a mark two servers are short of")
+
+    def test_settled_but_the_broker_never_asks_for_its_servers(self):
+        member = {"metadata": {"name": "m", "labels": {}},
+                  "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+
+        def pods(component):
+            if component == "broker":
+                raise AssertionError("the broker's servers were asked for")
+            return [member] * (run.database_members() if component == "database" else 2)
+        with mock.patch.object(run, "all_ready", lambda: True), \
+                mock.patch.object(run, "members_settled", lambda component: True), \
+                mock.patch.object(run, "pods", pods):
+            self.assertEqual(run.unsettled(broker=False), "")
+            self.assertTrue(run.settled_everywhere(broker=False))
+            with self.assertRaises(AssertionError):
+                run.unsettled()
+
+
+class RolledBackBrokerLooks(unittest.TestCase):
+    """The read-only review of core#209's second round, before its PR CI:
+    what the looks at the broker's stopped rollout would have met on a
+    deployment doing what it should, and what they passed without reading.
+
+    - The replaced server's pod is made after everything else has settled:
+      the first look met it Pending, or not there (R2).
+    - The published chart's startup probe ends its container 180 s after
+      each start, and an exec in a container the kubelet has not started
+      again reads "unread" (R1).
+    - A server whose monitoring port gave no answer was taken as one that
+      says it holds no stream (R3).
+    - A mark no server answered for is 0, which every stream reaches (R4)."""
+
+    SERVERS = RolledBackBroker.SERVERS
+    WAS = dict(zip(SERVERS, ("uid-0", "uid-1", "uid-2")))
+    STUCK = {"status": {"updatedReplicas": 1, "currentRevision": "a", "updateRevision": "b"}}
+    USERS = {SERVERS[0]: "10001", SERVERS[1]: "10001", SERVERS[2]: "0"}
+    HELD = {SERVERS[0]: (1, 506, 506), SERVERS[1]: (1, 506, 506), SERVERS[2]: (0, 0, 0)}
+
+    @staticmethod
+    def pod(name, uid, revision="a", ready=True, phase="Running", restarts=0, state=None):
+        return {"metadata": {"name": name, "uid": uid, "labels": {"controller-revision-hash": revision}},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                           "containerStatuses": [{"name": "broker", "restartCount": restarts,
+                                                  "state": state or {"running": {}}}]}}
+
+    def stage(self, two="stuck", users=None, held=None):
+        """The set and its servers at one read: server 2 `stuck` (replaced,
+        as root, Running and never Ready), `pending`, `missing`, or
+        `backoff` (its container ended, not yet started again)."""
+        rest = [self.pod(name, self.WAS[name]) for name in self.SERVERS[:2]]
+        last = {"stuck": self.pod(self.SERVERS[2], "uid-2-again", "b", ready=False),
+                "pending": self.pod(self.SERVERS[2], "uid-2-again", "b", ready=False, phase="Pending"),
+                "backoff": self.pod(self.SERVERS[2], "uid-2-again", "b", ready=False, restarts=1,
+                                    state={"waiting": {"reason": "CrashLoopBackOff"}}),
+                "missing": None}[two]
+        unread = two != "stuck"
+        return {"pods": rest + ([last] if last else []),
+                "users": {**self.USERS, **({self.SERVERS[2]: "unread"} if unread else {}), **(users or {})},
+                "held": {**self.HELD, **({self.SERVERS[2]: None} if unread else {}), **(held or {})}}
+
+    def looked(self, stages, **limits):
+        """broker_held_stopped over `stages`, one to each read of the set's
+        pods and the last from then on, no second waited."""
+        at = {"read": -1}
+
+        def now():
+            return stages[min(max(at["read"], 0), len(stages) - 1)]
+
+        def servers():
+            at["read"] += 1
+            return now()["pods"]
+        with mock.patch.object(run, "broker_set_servers", servers), \
+                mock.patch.object(run, "said_in", lambda pod, *_: now()["users"].get(pod, "unread")), \
+                mock.patch.object(run, "write_ahead_answered", lambda server: now()["held"].get(server)), \
+                mock.patch.object(run, "out", lambda *_, **__: json.dumps(self.STUCK)), \
+                mock.patch.object(run.time, "sleep", lambda _: None):
+            return run.broker_held_stopped(self.WAS, self.SERVERS[2], self.SERVERS[:2], "10001", [(0.0, 0)],
+                                           float("inf"), 256, **{"looks": 2, "apart": 0, **limits})
+
+    def clean(self, found):
+        self.assertEqual((found["not_stopped"], found["touched"], found["not_asked"], found["serving"],
+                          found["not_holding"]), ([], [], [], {}, []), found)
+        self.assertTrue(found["took_writes"])
+
+    def test_a_rollout_stopped_at_one_server_holds_at_each_look(self):
+        self.clean(self.looked([self.stage()]))
+
+    def test_the_replaced_server_not_yet_made_is_waited_for_before_the_first_look(self):
+        # R2. What the first look met with no wait before it:
+        self.assertTrue(run.rollout.stopped_at(self.STUCK, None, self.WAS, None))
+        self.assertTrue(run.rollout.stopped_at(self.STUCK, self.stage("pending")["pods"][2], self.WAS, "unread"))
+        self.clean(self.looked([self.stage("missing"), self.stage("pending"), self.stage("pending"), self.stage()]))
+
+    def test_a_rollout_that_never_stops_there_fails_every_look(self):
+        found = self.looked([self.stage("pending")], within=0.05)
+        self.assertEqual(len(found["not_stopped"]), 2, found)
+
+    def test_a_container_between_two_runs_is_a_look_that_holds(self):
+        # Stopped between two starts at some looks and running as root at
+        # others: each is the rollout stopped there (PR CI 48178530238 met
+        # the first), and no look waits for the container to run.
+        found = self.looked([self.stage()] + [self.stage("backoff")] * 5 + [self.stage()])
+        self.clean(found)
+        self.assertTrue(found["between"], found)
+
+    def test_a_container_started_again_under_a_look_is_a_look_that_holds(self):
+        # Ended and started again between two reads, never seen waiting:
+        # unread at the read it ended under, one start more at the next.
+        under = self.stage(users={self.SERVERS[2]: "unread"}, held={self.SERVERS[2]: None})
+        again = self.stage()
+        again["pods"][2]["status"]["containerStatuses"][0]["restartCount"] = 1
+        self.clean(self.looked([self.stage(), under, again]))
+
+    def test_a_container_running_through_a_look_and_unread_is_not_asked_and_no_look_passes(self):
+        # "Unread stays red": running through the whole look, started no
+        # more often at its end than at its beginning, and no `id -u`.
+        found = self.looked([self.stage(users={self.SERVERS[2]: "unread"})], within=0.05)
+        self.assertEqual(found["not_asked"], [1, 2], found)
+        self.assertEqual(len(found["not_stopped"]), 2, found)
+        self.assertIn("runs as unread", found["not_stopped"][0])
+        self.assertEqual(found["between"], [])
+
+    def test_a_replaced_server_never_asked_is_not_one_that_says_it_holds_none(self):
+        # R3. Its monitoring port unanswered at every look: the first form
+        # passed on it, printing "it never said it".
+        found = self.looked([self.stage(held={self.SERVERS[2]: None})])
+        self.assertEqual((found["not_asked"], found["serving"]), ([1, 2], {}))
+        found = self.looked([self.stage(held={self.SERVERS[2]: (1, 506, 506)})])
+        self.assertEqual((found["not_asked"], found["serving"]), ([], {1: (1, 506, 506), 2: (1, 506, 506)}))
+        self.assertEqual(self.looked([self.stage()])["not_asked"], [])
+
+    def test_a_mark_is_what_two_servers_say_and_never_none(self):
+        # R4. With no server answering the mark was 0, and every check
+        # against it held:
+        self.assertTrue(run.holds_to(self.HELD, self.SERVERS[:2], 1, 0))
+        self.assertEqual(run.mark_of({}), 0)
+        self.assertEqual(run.mark_of({self.SERVERS[0]: None, self.SERVERS[1]: None, self.SERVERS[2]: (0, 0, 0)}), 0)
+        self.assertEqual(run.mark_of({self.SERVERS[0]: (1, 200, 200), self.SERVERS[1]: None}), 0, "one behind")
+        self.assertEqual(run.mark_of(self.HELD), 506)
+        with mock.patch.object(run, "jetstream_servers", lambda: self.SERVERS), \
+                mock.patch.object(run, "write_ahead_answered", lambda server: None), \
+                mock.patch.object(run.time, "sleep", lambda _: None):
+            self.assertEqual(run.write_ahead_mark(seconds=0.05)[0], 0)
+        answers = iter([None, None, None, (1, 256, 256), (1, 255, 255), (0, 0, 0)])
+        with mock.patch.object(run, "jetstream_servers", lambda: self.SERVERS), \
+                mock.patch.object(run, "write_ahead_answered", lambda server: next(answers)), \
+                mock.patch.object(run.time, "sleep", lambda _: None):
+            self.assertEqual(run.write_ahead_mark()[0], 256)
+
+    def test_the_other_two_take_writes_only_where_each_is_past_the_mark(self):
+        self.assertTrue(run.past_the_mark(self.HELD, self.SERVERS[:2], 256))
+        self.assertFalse(run.past_the_mark(self.HELD, self.SERVERS[:2], 506))
+        self.assertFalse(run.past_the_mark(self.HELD, self.SERVERS, 256), "server 2 holds none")
+        self.assertFalse(run.past_the_mark({}, self.SERVERS[:2], 0))
+        found = self.looked([self.stage(held={self.SERVERS[1]: (1, 256, 256)})])
+        self.assertFalse(found["took_writes"])
+        self.assertEqual(found["not_holding"], [])
+
+    def test_what_one_server_answers_tells_not_asked_from_says_none(self):
+        jsz = "/jsz?accounts=true&streams=true"
+        stream = {"name": run.WRITE_AHEAD_STREAM, "state": {"first_seq": 1, "last_seq": 506, "messages": 506}}
+        for answer, want in (((0, "its monitoring endpoint: no port-forward within 10 s"), None),
+                             ((503, "{}"), None), ((200, "not json"), None), ((200, "[]"), None),
+                             ((200, json.dumps({"disabled": True})), (0, 0, 0)),
+                             ((200, json.dumps({"account_details": [{"stream_detail": [{"name": "OTHER"}]}]})),
+                              (0, 0, 0)),
+                             ((200, json.dumps({"account_details": [{"stream_detail": [stream]}]})), (1, 506, 506))):
+            with mock.patch.object(run, "monitored", lambda server, paths, answer=answer: {jsz: answer}):
+                self.assertEqual(run.write_ahead_answered("s"), want, answer)
+
+    def test_a_servers_log_is_followed_through_each_run_of_its_container_none_twice(self):
+        # R1. `kubectl logs` reads the container running now and the one
+        # before it: followed, each run is kept as it is said. Here a
+        # kubectl that answers as the API does: the first follow ends with
+        # the container, and each later one says again the lines of the
+        # second it is asked from.
+        import tempfile
+        runs = ["2026-12-08T20:53:01.5Z first start\n2026-12-08T20:53:02.25Z opened the store\n"
+                "2026-12-08T20:53:02.750000001Z ended\n",
+                "2026-12-08T20:53:02.25Z opened the store\n2026-12-08T20:53:02.750000001Z ended\n"
+                "2026-12-08T20:56:12.1Z second start\n"]
+        with tempfile.TemporaryDirectory() as work:
+            for n, said in enumerate(runs):
+                with open(os.path.join(work, f"run-{n}"), "w") as kept:
+                    kept.write(said)
+            fake = os.path.join(work, "kubectl")
+            with open(fake, "w") as script:
+                script.write(f"""#!/bin/sh
+case " $* " in
+  *" get pod "*) n=$(cat {work}/asked 2>/dev/null || echo 0); echo $((n + 1)) > {work}/asked
+                 [ "$n" -ge 2 ] && printf uid-2-again; exit 0;;
+  *" logs -f "*) n=$(cat {work}/followed 2>/dev/null || echo 0); echo $((n + 1)) > {work}/followed
+                 echo "$*" >> {work}/asked-for; cat {work}/run-$n 2>/dev/null; exit 0;;
+esac
+""")
+            os.chmod(fake, 0o755)
+            into = os.path.join(work, "followed.log")
+            with mock.patch.dict(os.environ, {"PATH": f"{work}{os.pathsep}{os.environ['PATH']}"}):
+                log = run.ServerLog(self.SERVERS[2], "broker", "uid-2", into)
+                log.thread.start()
+                until = time.time() + 20
+                while time.time() < until and "second start" not in (open(into).read() if os.path.exists(into) else ""):
+                    time.sleep(0.1)
+                log.stop()
+            kept = open(into).read()
+            asked_for = open(os.path.join(work, "asked-for")).read().splitlines()
+        lines = [line for line in kept.splitlines() if not line.startswith("== ")]
+        self.assertEqual(lines, ["2026-12-08T20:53:01.5Z first start", "2026-12-08T20:53:02.25Z opened the store",
+                                 "2026-12-08T20:53:02.750000001Z ended", "2026-12-08T20:56:12.1Z second start"], kept)
+        self.assertIn("--tail=-1", asked_for[0])
+        self.assertIn("--since-time=2026-12-08T20:53:02.750000001Z", asked_for[1])
+        self.assertEqual(sum(line.startswith(f"== {self.SERVERS[2]} (uid-2-again), broker, followed from")
+                             for line in kept.splitlines()), 2, kept)
+
+
+class RolledBackBrokerSecondRound(unittest.TestCase):
+    """What core#209's PR CI 48178530238 (upgrade, ha) met, on a deployment
+    doing what it should.
+
+    - The replaced server stopped within a second of each of eight starts
+      ("Can't start JetStream: storage directory not readable"),
+      CrashLoopBackOff: never a container to ask, so every look read
+      "runs as unread, not 0" and "not asked".
+    - The stream's first message moved on at its age limit, 10 minutes
+      after the stream was made: (106, 1218, 1113) at look 3 and (1251,
+      2399, 1149) after the second upgrade, none missing, against "from 1"."""
+
+    SERVERS = RolledBackBroker.SERVERS
+    looks = RolledBackBrokerLooks
+
+    def looping(self, held=None):
+        """Each read of the set: server 2 replaced and stopped between two
+        starts, restarted 7 times; the others as before."""
+        stage = self.looks().stage("backoff", held=held)
+        stage["pods"][2]["status"]["containerStatuses"][0]["restartCount"] = 7
+        return stage
+
+    def looked(self, stages, readings, max_age, mark, clock=None):
+        asked = []
+        at = {"read": -1}
+
+        def now():
+            return stages[min(max(at["read"], 0), len(stages) - 1)]
+
+        def servers():
+            at["read"] += 1
+            return now()["pods"]
+
+        def said_in(pod, *_):
+            asked.append(pod)
+            return now()["users"].get(pod, "unread")
+        patches = [mock.patch.object(run, "broker_set_servers", servers), mock.patch.object(run, "said_in", said_in),
+                   mock.patch.object(run, "write_ahead_answered", lambda server: now()["held"].get(server)),
+                   mock.patch.object(run, "out", lambda *_, **__: json.dumps(self.looks.STUCK)),
+                   mock.patch.object(run.time, "sleep", lambda _: None)]
+        if clock:
+            patches.append(mock.patch.object(run.time, "time", clock))
+        for patch in patches:
+            patch.start()
+        try:
+            return run.broker_held_stopped(self.looks.WAS, self.SERVERS[2], self.SERVERS[:2], "10001", readings,
+                                           max_age, mark, looks=2, apart=0, within=0.05), asked
+        finally:
+            for patch in patches:
+                patch.stop()
+
+    def test_a_replaced_server_that_stops_at_each_start_is_the_rollout_stopped_and_serves_nothing(self):
+        found, asked = self.looked([self.looping()], [(0.0, 0)], float("inf"), 256)
+        self.assertEqual((found["not_stopped"], found["touched"], found["not_asked"], found["serving"],
+                          found["not_holding"]), ([], [], [], {}, []), found)
+        self.assertEqual(found["between"], [1, 2])
+        self.assertTrue(found["took_writes"])
+        self.assertNotIn(self.SERVERS[2], asked, "a stopped container was asked its user")
+
+    def test_stopped_never_excuses_a_replaced_server_that_is_ready_or_not_replaced(self):
+        ready = self.looping()
+        ready["pods"][2]["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+        found, _ = self.looked([ready], [(0.0, 0)], float("inf"), 256)
+        self.assertEqual(len(found["not_stopped"]), 2, found)
+        same = self.looping()
+        same["pods"][2]["metadata"]["uid"] = self.looks.WAS[self.SERVERS[2]]
+        found, _ = self.looked([same], [(0.0, 0)], float("inf"), 256)
+        self.assertEqual(len(found["not_stopped"]), 2, found)
+
+    def test_what_the_age_limit_still_owes_is_the_earliest_reading_younger_than_it(self):
+        # The run's own times, in seconds from the stream's `created`
+        # (22:53:41Z), its max_age 600 s: the mark, 309, read at about 150 s.
+        readings = [(0.0, 0), (150.0, 309)]
+        self.assertEqual(run.owed(readings, 599.0, 600.0), 1, "inside the limit, everything from 1")
+        self.assertEqual(run.owed(readings, 601.0, 600.0), 310, "past it, what was appended after the mark")
+        self.assertIsNone(run.owed(readings, 751.0, 600.0), "no reading young enough says nothing")
+        self.assertEqual(run.owed(readings + [(590.0, 1100)], 751.0, 600.0), 1101)
+        self.assertEqual(run.owed(readings, 10 ** 9, float("inf")), 1, "a stream with no age limit")
+        # Look 3 of the run, about 605 s after `created`:
+        held = {self.SERVERS[0]: (106, 1218, 1113), self.SERVERS[1]: (106, 1218, 1113)}
+        self.assertFalse(run.holds_to(held, self.SERVERS[:2], 1, 309), "the first form, 'from 1', on a whole stream")
+        self.assertTrue(run.holds_to(held, self.SERVERS[:2], run.owed(readings, 605.0, 600.0), 309))
+        # After the second upgrade, held to the mark read before it:
+        kept = {server: (1251, 2399, 1149) for server in self.SERVERS}
+        self.assertTrue(run.holds_to(kept, self.SERVERS, run.owed(readings + [(1100.0, 1961)], 1250.0, 600.0), 1961))
+        # A front lost inside the limit, a gap, or a server short of the mark still fails.
+        self.assertFalse(run.holds_to(held, self.SERVERS[:2], run.owed(readings, 599.0, 600.0), 309), "its front lost")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (106, 1218, 1112)}, self.SERVERS[:1], 310, 309), "one missing")
+        self.assertFalse(run.holds_to({self.SERVERS[0]: (106, 300, 195)}, self.SERVERS[:1], 310, 309), "short")
+        self.assertFalse(run.holds_to(held, self.SERVERS[:2], None, 309), "nothing known of what is owed")
+
+    def test_each_look_reads_what_is_owed_at_its_end_and_adds_its_own_reading(self):
+        # Two looks, 400 s and 700 s after `created`, max_age 600 s: the
+        # second is past the limit for the first reading and owes from the
+        # mark's; a front that moved on to 106 holds, and one past it does not.
+        ticks = iter([400.0] * 4 + [400.0, 401.0] + [700.0] * 2 + [700.0, 701.0] + [702.0] * 50)
+        moved = self.looping(held={self.SERVERS[0]: (106, 1218, 1113), self.SERVERS[1]: (106, 1218, 1113)})
+        readings = [(0.0, 0), (150.0, 309)]
+        found, _ = self.looked([self.looping()] * 4 + [moved], readings, 600.0, 256, clock=lambda: next(ticks))
+        self.assertEqual(found["not_holding"], [], found)
+        self.assertEqual(found["owed"], 310)
+        self.assertIn((400.0, 506), readings)
+
+    def test_the_streams_age_limit_and_created_are_read_from_its_own_config(self):
+        path = "/jsz?streams=true&config=true"
+        stream = {"name": run.WRITE_AHEAD_STREAM, "created": "2026-12-08T22:53:41.5Z",
+                  "config": {"max_age": 600_000_000_000}}
+        said = json.dumps({"account_details": [{"stream_detail": [{"name": "OTHER"}, stream]}]})
+        with mock.patch.object(run, "broker_servers", lambda: ["a", "b"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: {path: (0, "") if server == "a" else (200, said)}):
+            created, age = run.write_ahead_limits()
+        self.assertEqual((time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created)), created % 1, age),
+                         ("2026-12-08T22:53:41Z", 0.5, 600.0))
+        unlimited = json.dumps({"account_details": [{"stream_detail": [{**stream, "config": {"max_age": 0}}]}]})
+        with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: {path: (200, unlimited)}):
+            self.assertEqual(run.write_ahead_limits()[1], float("inf"))
+        with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: {path: (200, "not json")}):
+            self.assertIsNone(run.write_ahead_limits())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, buffer=True)

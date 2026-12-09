@@ -22,7 +22,9 @@
 //! write passes through this store, and a batch's rows are applied to what
 //! is held as it commits -- a new row key's row added, anything else that
 //! could change what a key answers (a restatement, a rate, an assessment, a
-//! closed-day amendment, a removal) evicting what it touches.
+//! closed-day amendment, a removal) evicting what it touches. A key held
+//! that a committed row evicts is queued for the loader, so the next read of
+//! it is not the record's.
 //!
 //! **Same answer.** Only a read of the latest now (no `as_of_ns`, no valid
 //! time, no published-time cut, not every version) or a listing as of now is
@@ -38,8 +40,8 @@
 //! marked loading, read from the record, and installed with every row the
 //! writer committed for it while it loaded (what is above the record's
 //! watermark, applied again where the record already held it, which changes
-//! nothing). A load something evicted while it ran is not installed. A
-//! restarted lake answers from the record until each key is loaded, then
+//! nothing). A load something evicted while it ran is not installed, and is
+//! queued again. A restarted lake answers from the record until each key is loaded, then
 //! from memory, equally.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -767,10 +769,14 @@ impl HotStore {
             if self.load_one() {
                 continue;
             }
-            // The loader's own thread may hold one still loading.
+            // The loader's own thread may hold one still loading, and a
+            // load it ends spoiled is wanted again.
             let busy = {
                 let layer = self.layer();
-                !layer.loading_latest.is_empty() || !layer.loading_listings.is_empty()
+                !layer.loading_latest.is_empty()
+                    || !layer.loading_listings.is_empty()
+                    || !layer.wanted_latest.is_empty()
+                    || !layer.wanted_listings.is_empty()
             };
             if !busy {
                 return;
@@ -850,6 +856,9 @@ impl HotStore {
             return;
         };
         if loading.spoiled {
+            // What it read may be behind what spoiled it: read again.
+            layer.wanted_latest.insert(key);
+            self.wake.notify_one();
             return;
         }
         // What the writer committed while it loaded, applied again where
@@ -903,7 +912,13 @@ impl HotStore {
                     }
                 }
                 if !appendable(row) {
-                    layer.latest.remove(&key);
+                    // Only the record says what the key answers now: read
+                    // again by the loader, off the next read's path.
+                    if layer.latest.contains(&key) {
+                        layer.latest.remove(&key);
+                        layer.wanted_latest.insert(key);
+                        self.wake.notify_one();
+                    }
                     continue;
                 }
                 let resized = layer.latest.get_mut(&key).map(|held| {
@@ -1004,6 +1019,8 @@ impl HotStore {
     }
 
     /// The latest now, from memory where every key asked is held.
+    ///
+    /// INTERIM(v32): a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
     fn latest_from_memory(&self, query: &Query) -> Option<Vec<Observation>> {
         let code = query.data_type.code();
         let mut layer = self.layer();

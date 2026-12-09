@@ -96,11 +96,22 @@ spec:
   # nobody, and a person signing in is told nobody administers the
   # deployment (task kernel/upgrading-a-deployment-in-place). In an upgrade
   # it is the old binary reading a schema the new one's migration changes.
-  # A rolling update with no surge and one unavailable does it for a single
-  # conductor, and unlike Recreate it can be applied over the rolling update
-  # every earlier chart made: server-side apply (Helm 4) keeps the
-  # rollingUpdate Kubernetes filled in, which Recreate may not carry.
+  # With a key in key.existingSecret, a rolling update with no surge and one
+  # unavailable does it for a single conductor.
+  #
+  # With a generated key it is Recreate: the new pod is made only once
+  # the old one is gone, so it is the key volume's only mount on its node and
+  # the kubelet gives the volume the pod's group. A rolling update makes the
+  # new pod as soon as the old one is told to stop, while it still holds the
+  # volume, and on a `local` volume the group is then never set. The chart
+  # refuses a standby with a generated key (above), so this conductor is
+  # always one.
+  {{- if include "meridian-runtime.generatedKey" . }}
+  strategy:
+    type: Recreate
+  {{- else }}
   {{- include "meridian-runtime.memberStrategy" (dict "top" $ "component" "conductor" "values" .Values.conductor) | nindent 2 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "meridian-runtime.name" . }}
@@ -119,7 +130,7 @@ spec:
       serviceAccountName: {{ $account }}
       {{- include "meridian-runtime.memberPlacement" (dict "top" $ "component" "conductor" "values" $.Values.conductor "account" true) | nindent 6 }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" .Values.podSecurityContext "runAsUser" .Values.conductor.runAsUser "fsGroup" .Values.conductor.fsGroup "fsGroupChangePolicy" "Always") | nindent 8 }}
       containers:
         - name: conductor
           image: "{{ .Values.image.repository }}:{{ .Values.conductor.image.tag | default .Values.image.tag }}"

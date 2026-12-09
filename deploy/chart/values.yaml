@@ -58,6 +58,18 @@ database:
   # runs is verified against the public roots, or the internal CA where
   # tls.internal is on.
   caSecret: ""
+  # The user the database's pods run as, under Patroni or alone: 70, the
+  # postgres user of its images, which owns the database's files.
+  # Emptying it needs the cluster to assign the user, as OpenShift does, or
+  # podSecurityContext.runAsUser, which wins. 0 runs them as root, stepping
+  # down to postgres, for storage that takes no group.
+  runAsUser: 70
+  # The group the database's volume is made writable by. The backup mounts
+  # the WAL archive's volume with the database, so they share it: the chart
+  # refuses two groups on one volume.
+  # Empty where the cluster assigns its own, as OpenShift does;
+  # podSecurityContext.fsGroup, when set, wins.
+  fsGroup: 10001
 
   # A Postgres this chart can bring, for evaluating the product and for a
   # laptop. Rendered at zero replicas: until somebody chooses it in the
@@ -197,18 +209,23 @@ key:
 #
 # Empty by default, and that is the portable answer rather than a lax one. A
 # fixed uid is refused by OpenShift, which assigns each namespace its own
-# range, so a chart that pins one does not install there at all. The analytics
-# image runs as a non-root user of its own (uid 10001, group 0), and its pods
-# are held to runAsNonRoot; the runtime image runs as root today, so its pods
-# are not. Pods that hold no volume of their own take the RuntimeDefault
-# seccomp profile beneath what is set here. A cluster with its own policy
-# applies it here without this chart arguing.
+# range, so a chart that pins one does not install there at all. The runtime
+# and analytics images run as a non-root user of their own (uid 10001, group
+# 0). Beneath what is set here, each pod but the registry's node proxy takes
+# the RuntimeDefault seccomp profile and is held to runAsNonRoot. A pod
+# whose user is 0 is not held to runAsNonRoot, nor are the backup and the
+# database's WAL archive with backup.path set. The database, backup, broker
+# and registry run as their runAsUser, and pods holding a volume take their
+# component's fsGroup. What is set here wins, field by field, runAsNonRoot:
+# false included. A cluster with its own policy applies it here without this
+# chart arguing. A runAsUser set here is every pod's, the database's
+# included, and that user must own each pod's data.
 #
-# Set it if your cluster expects you to:
-#   podSecurityContext:
-#     runAsNonRoot: true
-#     runAsUser: 10001
-#     fsGroup: 10001
+# Plugin pods are held to runAsNonRoot too: a plugin image with no numeric
+# non-root user does not start, and its pod's status says why.
+# runAsNonRoot: false here lets such an image start. It
+# applies to every pod, and a namespace that enforces Pod Security's
+# restricted level refuses it.
 podSecurityContext: {}
 
 # The upgrade preflight (H1): before an upgrade changes anything, the release
@@ -353,6 +370,16 @@ conductor:
   database:
     existingSecret: ""
     key: ""
+  # The user the conductor and the key Job run as. Empty, the image's own
+  # (uid 10001); 0 runs them as root, for a key volume that takes no group.
+  # podSecurityContext.runAsUser, when set, wins.
+  runAsUser: ""
+  # The group the deployment's key volume is made writable by, for the
+  # conductor and the key Job, shared with the backup: the chart refuses two
+  # groups on one volume.
+  # Empty where the cluster assigns its own, as OpenShift does;
+  # podSecurityContext.fsGroup, when set, wins.
+  fsGroup: 10001
 
 street:
   replicaCount: 1
@@ -764,6 +791,20 @@ broker:
   # The bundled broker's own image, pinned exactly: the release
   # CI runs, never another a pull brings. Its version is yours.
   image: nats:2.10.29-alpine
+  # The user the broker runs as: its image has no user of its own.
+  # Emptying it needs the cluster to assign the user, as OpenShift does, or
+  # podSecurityContext.runAsUser, which wins. In the ha profile, the
+  # broker's servers write JetStream's files as their own user. A chart
+  # whose broker ran as root can't read them: a rollback to one replaces
+  # one server, which doesn't become ready, and stops there, the other
+  # two still serving on this chart. Upgrading again finishes the rollout;
+  # the stream still holds what was written before and during the
+  # rollback, up to lake.writeAhead.maxAge.
+  runAsUser: 10001
+  # The group its JetStream volumes are made writable by, at every start.
+  # Empty where the cluster assigns its own, as OpenShift does;
+  # podSecurityContext.fsGroup, when set, wins.
+  fsGroup: 10001
   instrumentKey: instrument
   conductorKey: conductor
   streetKey: street
@@ -835,6 +876,14 @@ sidecars: []
 registry:
   enabled: true
   image: registry:2.8.3
+  # The user the registry runs as: its image has no user of its own.
+  # Emptying it needs the cluster to assign the user, as OpenShift does, or
+  # podSecurityContext.runAsUser, which wins.
+  runAsUser: 10001
+  # The group its volume is made writable by, at every start.
+  # Empty where the cluster assigns its own, as OpenShift does;
+  # podSecurityContext.fsGroup, when set, wins.
+  fsGroup: 10001
   storage: 10Gi
   # Empty is the cluster's default storage class.
   storageClassName: ""
@@ -1005,7 +1054,23 @@ backup:
   # The age public key (`age1...`) each backup is sealed to.
   recipient: ""
   path: ""
+  # With the WAL archive on, the archive's container makes its directory
+  # on the claim as the database's user. Storage that takes no group has
+  # to let that user write already: see database.runAsUser.
   existingClaim: ""
+  # The user the backup runs as: the conductor's (10001, the runtime image's
+  # user), since it reads the deployment's key, which only its owner reads.
+  # Not used with `path` set: a directory on the node takes no group, so the
+  # backup and the archive writing there run as root.
+  # Emptying it needs the cluster to assign the user, as OpenShift does, or
+  # podSecurityContext.runAsUser, which wins.
+  runAsUser: 10001
+  # The group the backup's volume is made writable by, shared with the
+  # conductor and the database, whose volumes the backup mounts: the chart
+  # refuses two groups on one volume.
+  # Empty where the cluster assigns its own, as OpenShift does;
+  # podSecurityContext.fsGroup, when set, wins.
+  fsGroup: 10001
   # The volume made from `path`, requested once.
   size: 20Gi
   # How many of this release's backups to keep; the oldest beyond it are

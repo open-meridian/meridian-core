@@ -61,7 +61,7 @@ spec:
       {{- include "meridian-runtime.spread" (dict "top" $ "component" (printf "analytics-%s" $part)) | nindent 6 }}
       {{- end }}
       securityContext:
-        {{- include "meridian-runtime.restrictedPod" (dict "base" $.Values.podSecurityContext "nonRoot" true) | nindent 8 }}
+        {{- include "meridian-runtime.restrictedPod" (dict "base" $.Values.podSecurityContext) | nindent 8 }}
       containers:
         - name: analytics-{{ $part }}
           image: "{{ $.Values.analytics.image.repository | default (replace "meridian-runtime" "meridian-analytics" $.Values.image.repository) }}:{{ $.Values.analytics.image.tag | default $.Values.image.tag }}"
