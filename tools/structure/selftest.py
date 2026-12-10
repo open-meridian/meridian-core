@@ -506,9 +506,11 @@ def self_test() -> int:
         write("crates/q/Cargo.toml", '[package]\nname = "meridian-q"\n')
         write("crates/q/src/lib.rs", lib_rs.format("needs a server: make runs runs it", "a known gap"))
         write("crates/q/tests/postgres.rs", '#[test]\n#[ignore = "the whole binary: make all-of-it"]\nfn every() {}\n')
-        write("Makefile", "runs: helper\n\t@x run --rm tests run-tests -p meridian-q --lib -- --ignored --exact "
-                          "tests::run_there --nocapture >log 2>&1 \\\n\t\t|| exit 1\nhelper:\n\t@true\n"
-                          "all-of-it: inner\ninner:\n\t@run-tests -p meridian-q --test postgres -- --include-ignored\n")
+        q_make = ("ci-local: stage\nstage:\n\t@$(MAKE) -s all-of-it\n"
+                  "runs: helper\n\t@x run --rm tests run-tests -p meridian-q --lib -- --ignored --exact "
+                  "tests::run_there --nocapture >log 2>&1 \\\n\t\t|| exit 1\nhelper:\n\t@true\n"
+                  "all-of-it: inner\ninner:\n\t@run-tests -p meridian-q --test postgres -- --include-ignored\n")
+        write("Makefile", q_make)
         write("tools/q.tsv", q_head + q_row)
         expect("S7: a test its listed target runs, and one with its row, hold", check_quarantine(root, held) == [])
 
@@ -545,6 +547,12 @@ def self_test() -> int:
         q("a row whose owner is no component fails", "owner nobody is no component")
         q("a listed target that runs no ignored test fails", "names make helper, whose recipe runs no ignored test",
           dict(held, ignored_run_by=["runs", "all-of-it", "helper"]))
+        write("Makefile", q_make.replace("--exact tests::run_there", "run_there"))
+        q("a by-hand target selecting by a filter fails", "make runs is run by hand, never by make ci-local, and "
+                                                          "runs ignored tests by a filter or a whole binary")
+        write("Makefile", q_make.replace("ci-local: stage", "ci-local: other"))
+        q("a by-hand target running a whole binary fails", "make all-of-it is run by hand, never by make ci-local")
+        write("Makefile", q_make)
         write(".config/nextest.toml", "[[profile.ci.overrides]]\nfilter = 'test(=flaky)'\nretries = 3\n")
         q("a per-test retry override with no row fails", "`.config/nextest.toml::test(=flaky)` is held out")
         write(".config/nextest.toml", "[profile.ci]\nretries = 1\n")

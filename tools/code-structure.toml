@@ -49,7 +49,8 @@ blocking_baseline = "tools/blocking-baseline.tsv"
 # out. A target joins ignored_run_by only with a `Baseline-Change:` line
 # naming it.
 quarantine = "tools/quarantine.tsv"
-ignored_run_by = ["bench", "test-broker", "test-jetstream", "e2e-settings-page"]
+ignored_run_by = ["bench", "test-broker", "test-jetstream", "e2e-settings-page", "test-reference-fuzz",
+                  "serve-home-page", "test-by-hand"]
 
 # S10: core is AGPL-3.0-or-later, every crate of it; nothing here ships under
 # Apache-2.0 today, and a crate that comes to is held to its own licence

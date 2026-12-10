@@ -69,7 +69,7 @@ fn a_biased_select_gives_the_same_picks_for_the_same_seed() {
 /// `--cfg tokio_unstable` the same seed gives a different pick sequence
 /// almost every run; with it, one.
 #[test]
-#[ignore = "a probe: cargo test -p meridian-sim -- --ignored --nocapture unbiased"]
+#[ignore = "a probe, its picks printed: make test-by-hand runs it"]
 fn an_unbiased_select_is_seeded_only_under_tokio_unstable() {
     let seen = sequences(7, false);
     eprintln!(

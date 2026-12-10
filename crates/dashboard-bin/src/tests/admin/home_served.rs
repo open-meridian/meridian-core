@@ -515,7 +515,7 @@ fn report(shaped: &Shaped, now: i64) -> Option<PluginReport> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "serves until stopped: for a browser to look at the home page"]
+#[ignore = "serves until stopped, for a browser to look at the home page: make serve-home-page runs it"]
 async fn serve_the_home_for_a_browser() {
     let clock = meridian_clock::SystemClock;
     let bus = Arc::new(Bus::single(

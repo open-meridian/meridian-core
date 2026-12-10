@@ -13,7 +13,11 @@ Detected, not declared: a Rust `#[ignore]`, a per-test retry override in
   fails; where the reason carries INTERIM(vNN), it is that version).
 
 A row whose test is gone, or no longer held out, fails, as does an
-ignored_run_by target whose recipe runs no ignored test."""
+ignored_run_by target whose recipe runs no ignored test. A listed target
+the gate (`make ci-local`) never reaches is run by hand, by nobody obliged
+to: each of its runs names every test it runs exactly (`--exact` and the
+test's whole name), never a filter or a whole binary, so no flaky test
+slides under it."""
 
 from __future__ import annotations
 
@@ -32,6 +36,8 @@ PY_CALL = re.compile(r"\b(?:pytest\.(?:skip|xfail)|self\.skipTest)\(")
 PY_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)")
 TARGET = re.compile(r"\bmake ([A-Za-z0-9][\w.-]*[A-Za-z0-9])")
 NEXTEST = ".config/nextest.toml"
+GATE = "ci-local"
+SUBMAKE = re.compile(r"\$\(MAKE\)(?:\s+-\S+)*\s+([A-Za-z][\w.-]*)")
 # Options of cargo test and run-tests.sh that take a value, so the value is
 # no test filter.
 VALUED = {"-p", "--package", "--test", "--bin", "--example", "--bench", "--features", "-F", "--target",
@@ -150,6 +156,32 @@ def ignored_runs(prereqs: dict[str, list[str]], recipes: dict[str, list[str]], t
     return found
 
 
+def reached(prereqs: dict[str, list[str]], recipes: dict[str, list[str]], target: str) -> set[str]:
+    """Every target `make <target>` runs: its prerequisites and the targets
+    its recipes make, and theirs."""
+    seen, todo = set(), [target]
+    while todo:
+        t = todo.pop()
+        if t in seen:
+            continue
+        seen.add(t)
+        todo.extend(p for p in prereqs.get(t, []) if not p.startswith("$"))
+        for line in recipes.get(t, []):
+            todo.extend(SUBMAKE.findall(line))
+    return seen
+
+
+def named_exactly(command: str) -> bool:
+    """Whether a command running ignored tests names each one exactly:
+    `--exact` and at least one name, no filter, no whole binary."""
+    tokens = command.split()
+    args = tokens[tokens.index("--"):] if "--" in tokens else tokens
+    if "--exact" not in args:
+        return False
+    return any(not t.startswith("-") and t != "--" and args[j - 1] not in ("--skip", "--test-threads")
+               for j, t in enumerate(args) if j)
+
+
 def selects(command: str, package: str, kind: str, binary: str, path: str) -> bool:
     """Whether a command running ignored tests selects the test at `path`."""
     tokens = command.split()
@@ -210,9 +242,17 @@ def check_quarantine(root: Path, cfg: dict) -> list[str]:
     rows, failures = read_rows(text_of(root, name) or "")
     prereqs, recipes = makefile_rules(text_of(root, "Makefile") or "")
     runs = {target: ignored_runs(prereqs, recipes, target) for target in run_by}
+    gate = reached(prereqs, recipes, GATE)
     for target, commands in runs.items():
         if not commands:
             failures.append(f"S7: ignored_run_by names make {target}, whose recipe runs no ignored test")
+        if target in gate:
+            continue
+        for command in commands:
+            if not named_exactly(command):
+                failures.append(f"S7: make {target} is run by hand, never by make {GATE}, and runs ignored tests "
+                                f"by a filter or a whole binary: `{command.strip()}`; name each test exactly "
+                                "(`--exact` and its whole name)")
     held = held_out(root, files)
     quarantined = {}
     for test, (reason, place) in held.items():

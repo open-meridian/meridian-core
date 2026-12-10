@@ -9,7 +9,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -808,20 +808,74 @@ BENCH_LAKE_ROWS ?= 20000,100000,400000
 bench: network
 	@$(COMPOSE) run --rm -T --build -e MERIDIAN_BENCH_LAKE_ROWS=$(BENCH_LAKE_ROWS) tests \
 		run-tests -p meridian-lake --test postgres -p meridian-config --test postgres -p meridian-bor --test postgres \
-		-- --ignored capacity --nocapture >.bench.log 2>&1 \
+		-- --ignored --exact --nocapture capacity_lake_as_a_dataset_grows capacity_lake_steady_hours \
+		capacity_chain_page_reads capacity_relaunch_read_mix capacity_store_at_two_thousand_versions \
+		capacity_book_proposals_at_wealth_scale capacity_book_hand_off capacity_book_partitions >.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@$(COMPOSE) run --rm -T tests run-tests -p meridian-config --lib \
-		-- --ignored capacity --nocapture >>.bench.log 2>&1 \
+		-- --ignored --exact --nocapture plugins::catalogue::tests::capacity_catalogue_at_two_thousand_versions \
+		service::capacity_tests::capacity_access_records_per_person >>.bench.log 2>&1 \
+		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
+	@# The book's replay benchmark, as its doc runs it; its figures go to
+	@# .bench.log alone.
+	@$(COMPOSE) run --rm -T tests run-tests -p meridian-bor --lib \
+		-- --ignored --exact --nocapture tests::replay_benchmark >>.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@# The engine optimised, as BENCHMARK.md measures it: a build of its own,
-	@# in a volume of its own, never the gate's.
+	@# in a volume of its own, never the gate's. Its benchmark and the
+	@# dev-like chain's survey write to .bench.log alone, one at a time.
 	@docker run --rm -v "$(CURDIR)":/w:ro -w /w -v meridian-core-bench-target:/target \
 		-e CARGO_TARGET_DIR=/target rust:1.90-slim-bookworm \
-		cargo test --locked --release -p meridian-analytics-engine bench_a_t1_chain_refresh_on_the_tree \
-		-- --ignored --nocapture >>.bench.log 2>&1 \
+		cargo test --locked --release -p meridian-analytics-engine --lib \
+		-- --ignored --exact --nocapture --test-threads=1 options::tests::bench_a_t1_chain_refresh_on_the_tree \
+		bench::bench dev_chain_tests::report >>.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@grep -E '^CAPACITY |inversions' .bench.log
 	@$(COMPOSE) --profile tests down --remove-orphans >/dev/null 2>&1 || true
+
+# The tests kept for a person to run, each named exactly (CLAUDE.md, "Code
+# structure"): none is the gate's.
+#
+# The engine against the documents the SDK's reference generated and
+# answered, in the directory MERIDIAN_REFERENCE_FUZZ names: run when the
+# engine changes, beside the pinned cases the gate runs.
+test-reference-fuzz: network tests-image
+	@[ -n "$(MERIDIAN_REFERENCE_FUZZ)" ] || { echo "test-reference-fuzz FAILED: MERIDIAN_REFERENCE_FUZZ is unset; set it to the directory of the reference's generated documents" >&2; exit 1; }
+	@$(COMPOSE) run --rm -T --no-deps -v "$(abspath $(MERIDIAN_REFERENCE_FUZZ))":/fuzz:ro -e MERIDIAN_REFERENCE_FUZZ=/fuzz tests \
+		run-tests -p meridian-analytics-engine --lib -- --ignored --exact \
+		tests::generated_documents_are_answered_as_the_reference_answers_them >.test-reference-fuzz.log 2>&1 \
+		|| { echo "test-reference-fuzz FAILED. The last 40 lines, and the whole of it in .test-reference-fuzz.log:" >&2; tail -40 .test-reference-fuzz.log >&2; exit 1; }
+	@grep -q 'generated_documents_are_answered_as_the_reference_answers_them' .test-reference-fuzz.log \
+		|| { echo "test-reference-fuzz FAILED: the test did not run (.test-reference-fuzz.log)" >&2; exit 1; }
+	@echo "test-reference-fuzz OK: the engine answers each generated document as the reference does"
+
+# The home page served for a browser at http://localhost:8080 until stopped
+# (Ctrl-C); the sessions to present as meridian_session are printed first.
+# MERIDIAN_UI_DIR, where set, is the kit's build.
+serve-home-page: network tests-image
+	@$(COMPOSE) run --rm -T --no-deps -p 127.0.0.1:8080:8080 \
+		$(if $(MERIDIAN_UI_DIR),-v "$(abspath $(MERIDIAN_UI_DIR))":/ui:ro -e MERIDIAN_UI_DIR=/ui) tests \
+		run-tests -p meridian-dashboard-bin --lib -- --ignored --exact --nocapture \
+		tests::admin::home_served::serve_the_home_for_a_browser
+
+# The two that end by themselves: the page with a plugin's twelve tabs,
+# written to .by-hand/long-tab-row.html for a browser to check the row fits,
+# and the probe of an unbiased select!'s picks, printed.
+test-by-hand: network tests-image
+	@mkdir -p .by-hand
+	@$(COMPOSE) run --rm -T --no-deps -v "$(CURDIR)/.by-hand":/out -e MERIDIAN_TABS_OUT=/out/long-tab-row.html tests \
+		run-tests -p meridian-dashboard-base --lib -- --ignored --exact html::tests::a_page_with_a_long_tab_row \
+		>.test-by-hand.log 2>&1 \
+		|| { echo "test-by-hand FAILED. The last 40 lines, and the whole of it in .test-by-hand.log:" >&2; tail -40 .test-by-hand.log >&2; exit 1; }
+	@$(COMPOSE) run --rm -T --no-deps tests run-tests -p meridian-sim --lib -- --ignored --exact --nocapture \
+		seeding::an_unbiased_select_is_seeded_only_under_tokio_unstable >>.test-by-hand.log 2>&1 \
+		|| { echo "test-by-hand FAILED. The last 40 lines, and the whole of it in .test-by-hand.log:" >&2; tail -40 .test-by-hand.log >&2; exit 1; }
+	@for t in a_page_with_a_long_tab_row an_unbiased_select_is_seeded_only_under_tokio_unstable; do \
+		grep -q "$$t" .test-by-hand.log || { echo "test-by-hand FAILED: $$t did not run (.test-by-hand.log)" >&2; exit 1; }; \
+	done
+	@[ -s .by-hand/long-tab-row.html ] || { echo "test-by-hand FAILED: no page was written to .by-hand/long-tab-row.html" >&2; exit 1; }
+	@grep -h 'distinct pick sequences' .test-by-hand.log
+	@echo "test-by-hand OK: the long tab row's page is .by-hand/long-tab-row.html"
 
 # The book's bench for one shape, headless (step 3d, checkpoint 2; the PO's
 # ruling of 2026-11-13: decision-grade figures from a dedicated cloud VM):

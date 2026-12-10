@@ -79,3 +79,6 @@ meridian-backup-e2e-*/
 # Written by `make e2e-settings-page SHOTS=.e2e-shots` (CI's settings-page leg):
 # the pages' screenshots, the Launch sheet's kept as the run's artifact.
 .e2e-shots/
+
+# Written by `make test-by-hand`: the page for a browser to check.
+.by-hand/
