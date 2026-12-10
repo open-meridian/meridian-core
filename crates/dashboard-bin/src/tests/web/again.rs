@@ -696,17 +696,20 @@ async fn someone_else_ends_the_session_the_browser_carries_too() {
     // A link, from this page or any other, ends nothing.
     let linked = get_with(&app, "/sign-in/someone-else", &cookies).await;
     assert_eq!(linked.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert!(app.sessions.is_live(&key, T0));
+    assert!(app.sessions.is_live(&key, T0).unwrap());
     // Nor does a post that did not come from her session.
     let forged = someone_else(&app, &cookies, "form_token=not-hers".into()).await;
     assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
-    assert!(app.sessions.is_live(&key, T0));
+    assert!(app.sessions.is_live(&key, T0).unwrap());
 
     // Hers: her session ended, both cookies cleared, today's sign-in.
     let out = someone_else(&app, &cookies, format!("form_token={token}")).await;
     assert_eq!(out.status(), StatusCode::SEE_OTHER);
     assert_eq!(out.headers()[LOCATION], "/sign-in");
-    assert!(!app.sessions.is_live(&key, T0), "her session ended");
+    assert!(
+        !app.sessions.is_live(&key, T0).unwrap(),
+        "her session ended"
+    );
     let set = set_cookies(&out);
     assert!(
         set.iter().any(
@@ -980,20 +983,23 @@ async fn another_replicas_use_is_read_before_a_held_copy_is_answered() {
     );
 }
 
-#[tokio::test]
-async fn a_held_copy_past_the_12_hours_is_said_as_signed_out_with_the_table_away() {
-    use crate::session::ABSOLUTE_NS;
-    const SECOND: i64 = 1_000_000_000;
+/// A held copy of a session signed in `started_before` ago and extended
+/// `extended_before` ago (0: never), used now and kept in a table that then
+/// goes away, read `later` on: the session's facts route's answer.
+async fn held_then_table_away(started_before: i64, extended_before: i64, later: i64) -> Response {
     let store = Arc::new(Away::default());
-    // Signed in 12 hours less a minute ago, and held here from a use now.
     let key = crate::session::token();
     let started = Session {
         subject: ADA.into(),
         display_name: "Ada Park".into(),
         directory_groups: vec![],
-        started_at_ns: T0 - ABSOLUTE_NS + 60 * SECOND,
+        started_at_ns: T0 - started_before,
         last_seen_at_ns: T0,
-        extended_at_ns: 0,
+        extended_at_ns: if extended_before > 0 {
+            T0 - extended_before
+        } else {
+            0
+        },
         form_token: String::new(),
     };
     store
@@ -1002,15 +1008,73 @@ async fn a_held_copy_past_the_12_hours_is_said_as_signed_out_with_the_table_away
     let app = keeping_in(&store, T0);
     let session = format!("__Host-{SESSION_COOKIE}={key}");
     assert!(app.sessions.find(&key, T0).is_some());
-    // Two minutes on: past the 12 hours, and within the idle end.
-    let late = T0 + 2 * 60 * SECOND;
-    let late = reshaped(app, |sign_in| sign_in.clock = Arc::new(super::At(late)));
-    // No table is needed to know the 12 hours have passed, and no other
-    // replica can move them: ended, not unknown.
+    let late = reshaped(app, |sign_in| {
+        sign_in.clock = Arc::new(super::At(T0 + later))
+    });
     store.away.store(true, Ordering::SeqCst);
-    let answer = get_with(&late, SESSION, &session).await;
+    get_with(&late, SESSION, &session).await
+}
+
+#[tokio::test]
+async fn a_held_copy_past_its_12_hours_is_said_as_unavailable_with_the_table_away() {
+    use crate::session::ABSOLUTE_NS;
+    const SECOND: i64 = 1_000_000_000;
+    // Signed in 12 hours less a minute ago; two minutes on, past its 12 hours
+    // as this replica holds it and within the idle end. Another replica may
+    // have extended it: unknown, not ended.
+    let answer = held_then_table_away(ABSOLUTE_NS - 60 * SECOND, 0, 2 * 60 * SECOND).await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(answer.headers().get(SESSION_ENDED_HEADER).is_none());
+}
+
+#[tokio::test]
+async fn a_held_copy_past_the_7_day_cap_is_said_as_signed_out_with_the_table_away() {
+    use crate::session::EXTENSION_CAP_NS;
+    const SECOND: i64 = 1_000_000_000;
+    // Extended an hour ago, so held to the cap a minute from now; past the
+    // cap no extension can have moved it: no table is needed.
+    let answer = held_then_table_away(
+        EXTENSION_CAP_NS - 60 * SECOND,
+        3600 * SECOND,
+        2 * 60 * SECOND,
+    )
+    .await;
     assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(answer.headers()[SESSION_ENDED_HEADER], "true");
+}
+
+#[tokio::test]
+async fn on_openid_connect_the_warning_page_offers_only_signing_in_again() {
+    use crate::session::ABSOLUTE_NS;
+    const SECOND: i64 = 1_000_000_000;
+    let provider = stand_in().await;
+    let (app, store) = through(&provider, "DEP-again").await;
+    // Five minutes from its 12 hours, used just now.
+    let key = crate::session::token();
+    store
+        .keep(
+            &crate::terminal::hashed(&key),
+            &Session {
+                subject: ADA.into(),
+                display_name: "Ada Park".into(),
+                directory_groups: vec![],
+                started_at_ns: T0 - ABSOLUTE_NS + 5 * 60 * SECOND,
+                last_seen_at_ns: T0,
+                extended_at_ns: 0,
+                form_token: String::new(),
+            },
+        )
+        .unwrap();
+    let page = get_with(
+        &app,
+        "/session/warning",
+        &format!("__Host-{SESSION_COOKIE}={key}"),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = body_of(page).await;
+    assert!(!page.contains("/stay-signed-in"), "{page}");
+    assert!(page.contains("Sign in again as Ada Park"), "{page}");
 }
 
 #[tokio::test]

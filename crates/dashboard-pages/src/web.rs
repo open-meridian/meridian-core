@@ -27,7 +27,7 @@ use crate::accounts;
 use crate::admin::App;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
-use crate::session::{Ended, Ending, ABSOLUTE_NS};
+use crate::session::{Ended, Ending, EXTENSION_CAP_NS};
 
 pub mod bar;
 pub mod delegations;
@@ -962,7 +962,15 @@ async fn began(
     let mut response = redirect("/");
     response.headers_mut().append(
         SET_COOKIE,
-        set_cookie(app, SESSION_COOKIE, &key, "/", ABSOLUTE_NS / 1_000_000_000),
+        // As long as the session may last once extended: the server bounds
+        // it, and a cookie that lapsed first would end an extended session.
+        set_cookie(
+            app,
+            SESSION_COOKIE,
+            &key,
+            "/",
+            EXTENSION_CAP_NS / 1_000_000_000,
+        ),
     );
     response
         .headers_mut()
@@ -1128,8 +1136,8 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
         match peeked {
             Ok(Some(session)) => {
                 let mut facts = serde_json::json!({
-                    "idle_ends_at_ms": (session.last_seen_at_ns + crate::session::IDLE_NS) / 1_000_000,
-                    "absolute_ends_at_ms": (session.started_at_ns + ABSOLUTE_NS) / 1_000_000,
+                    "idle_ends_at_ms": session.idle_ends_at_ns() / 1_000_000,
+                    "absolute_ends_at_ms": session.absolute_ends_at_ns() / 1_000_000,
                     "now_ms": now / 1_000_000,
                 });
                 // Without the deployment's ID one person's marker would be

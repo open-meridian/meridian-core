@@ -55,14 +55,54 @@ fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
         assert!(a.touch_through(&key, now).unwrap().is_some());
     }
     assert!(b.find(&key, near).is_some());
-    assert!(a.extend(&key, vec!["desk".into()], near).unwrap());
+    assert!(a
+        .extend(&key, vec!["desk".into()], near, &extension(&key, near))
+        .unwrap());
     let past = T0 + ABSOLUTE_NS + MINUTE_NS;
     let found = b.find(&key, past).expect("the extension stands");
     assert_eq!(found.absolute_ends_at_ns(), near + ABSOLUTE_NS);
     assert_eq!(found.directory_groups, vec!["desk".to_string()]);
     b.sweep(past);
-    assert!(rows(&url).is_empty(), "nothing ended");
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "extended".into(), "local".into(), near)],
+        "the extension recorded, and nothing ended"
+    );
     assert_eq!(count(&url, "dashboard_browser_session"), 1);
+}
+
+/// The record an extension at `at_ns` is kept with.
+fn extension(key: &str, at_ns: i64) -> session::Record {
+    session::Record {
+        session_hash: meridian_dashboard_bin::terminal::hashed(key),
+        subject: "ada".into(),
+        started_at_ns: T0,
+        last_seen_at_ns: at_ns,
+        at_ns,
+        recorded_at_ns: at_ns,
+        kind: "extended".into(),
+        reason: "local".into(),
+        outcome: "extended".into(),
+        by: "ada".into(),
+    }
+}
+
+#[test]
+fn an_extension_whose_row_is_gone_writes_no_record() {
+    let (url, database) = migrated("session_extension_gone");
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    sessions.end(&key, Ending::sign_out("ada", T0));
+    let ended = rows(&url).len();
+    assert!(!sessions
+        .extend(
+            &key,
+            vec![],
+            T0 + MINUTE_NS,
+            &extension(&key, T0 + MINUTE_NS)
+        )
+        .unwrap());
+    assert_eq!(rows(&url).len(), ended, "no extension recorded");
 }
 
 #[test]
@@ -74,7 +114,7 @@ fn a_reset_records_each_session_it_ends_and_the_records_hold_no_token_or_name() 
         .collect();
     assert_eq!(
         sessions.end_person("ada", Ending::new(Ended::PasswordReset, "ada", T0)),
-        3
+        Ok(3)
     );
     let reasons: Vec<String> = rows(&url).into_iter().map(|row| row.2).collect();
     assert_eq!(reasons, vec!["password_reset"; 3]);

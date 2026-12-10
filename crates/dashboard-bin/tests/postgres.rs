@@ -212,7 +212,7 @@ fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
             "ada",
             session::Ending::new(session::Ended::PasswordReset, "", T0)
         ),
-        1
+        Ok(1)
     );
     assert_eq!(count(&url, "dashboard_browser_session"), 0);
     let lapsing = replica();

@@ -245,7 +245,7 @@ async fn reset(
         }
     };
 
-    let browsers = app.sessions.end_person(
+    let ended = app.sessions.end_person(
         &subject,
         crate::session::Ending::new(
             crate::session::Ended::PasswordReset,
@@ -276,6 +276,24 @@ async fn reset(
                 "a password was reset and its delegations could not be revoked"
             );
             0
+        }
+    };
+    // Sessions the old password opened that could not be ended are still
+    // served: the reset is not done, and is not said to be.
+    let browsers = match ended {
+        Ok(browsers) => browsers,
+        Err(unavailable) => {
+            tracing::error!(
+                login,
+                %unavailable,
+                "a password was reset and its sessions could not be ended"
+            );
+            return refused_here(
+                "Your password is set, but this deployment could not end the sessions the old \
+                 password opened. Ask for another code and reset it again.",
+                login,
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     app.sign_in_failures.clear(login);

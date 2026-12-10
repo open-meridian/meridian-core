@@ -82,7 +82,7 @@ use crate::delegation::Delegations;
 use crate::html::{escape, page};
 use crate::in_flight::{kind, InFlightStore, InMemory};
 use crate::session::{cookie, set_cookie};
-use crate::session::{token, Sessions, ABSOLUTE_NS, SESSION_ENDED_HEADER};
+use crate::session::{token, Sessions, EXTENSION_CAP_NS, SESSION_ENDED_HEADER};
 use crate::signing::Signer;
 use crate::terminal::Unavailable;
 
@@ -165,7 +165,7 @@ impl Came {
         now_ns: i64,
     ) -> Result<bool, Unavailable> {
         match self {
-            Came::Browser(hash) => Ok(sessions.is_live_hashed(hash, now_ns)),
+            Came::Browser(hash) => sessions.is_live_hashed(hash, now_ns),
             Came::Delegation(id) => Ok(delegations
                 .delegation(id)
                 .await?
@@ -2362,7 +2362,15 @@ async fn enter(
     let mut response = redirect(&landing(&asked));
     response.headers_mut().insert(
         SET_COOKIE,
-        set_cookie(app, PLUGIN_COOKIE, &key, "/", ABSOLUTE_NS / 1_000_000_000),
+        // No bound of its own: it lasts as long as the session it came from
+        // may, which every request checks.
+        set_cookie(
+            app,
+            PLUGIN_COOKIE,
+            &key,
+            "/",
+            EXTENSION_CAP_NS / 1_000_000_000,
+        ),
     );
     response
 }

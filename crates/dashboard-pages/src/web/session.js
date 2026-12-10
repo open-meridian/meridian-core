@@ -3,43 +3,79 @@
    says so, the person is warned before the nearer end and offered "Stay
    signed in", and an ended session goes to sign-in. One warning per tab, the
    tabs kept in step by a BroadcastChannel; none in a tab while the warning
-   page is open on this origin. */
+   page is open on this origin. The warning page itself never says the person
+   is there: only its press does, so it reads the session's facts instead. A
+   page goes to sign-in only on the server's word, never on its own clock; a
+   touch that fails is sent again, at the server's Retry-After or the last
+   interval. */
 (function () {
   "use strict";
   var token = document.querySelector(
     'form[action="/sign-out"] input[name="form_token"], [data-session-warning] input[name="form_token"]');
   if (!token || !window.fetch) return;
-  var TOUCH = "/.meridian/touch", STAY = "/stay-signed-in", WARNING = "/session/warning";
+  var TOUCH = "/.meridian/touch", STAY = "/stay-signed-in", FACTS = "/session";
   var ABSOLUTE_AHEAD = 10 * 60000, IDLE_AHEAD = 2 * 60000, PAGE_HEARD_FOR = 15000;
+  var ASK_AGAIN = 5000, PAGE_READS_EVERY = 60000;
   var page = document.querySelector("[data-session-warning]");
   var channel = window.BroadcastChannel ? new BroadcastChannel("meridian-session") : null;
   var facts = null, skew = 0, again = null, pageHeard = 0, said = "";
+  var interval = 300000, asking = false, askedAt = 0;
 
   function serverNow() { return Date.now() + skew; }
   function ended() { window.location.assign("/sign-in"); }
+  function endedSaid(response) {
+    return response.status === 401 && response.headers.get("Meridian-Session-Ended");
+  }
   function heard(next, share) {
     if (!next || typeof next.absolute_ends_at_ms !== "number") return;
+    // The facts route says only the ends and the time: what else is known
+    // stays.
+    if (facts) for (var name in facts) if (!(name in next)) next[name] = facts[name];
     facts = next;
     skew = next.now_ms - Date.now();
     if (share && channel) channel.postMessage({ facts: next });
     draw();
   }
   function answered(response) {
-    if (response.status === 401 && response.headers.get("Meridian-Session-Ended")) { ended(); return null; }
+    if (endedSaid(response)) { ended(); return null; }
     if (!response.ok) return null;
     return response.json();
   }
+  function later(ms) { clearTimeout(again); again = setTimeout(touch, ms); }
+  // The server's Retry-After, within the last interval; else the interval.
+  function retryIn(response) {
+    var after = Number(response.headers.get("Retry-After"));
+    return after > 0 ? Math.min(after * 1000, interval) : interval;
+  }
   function touch() {
+    if (page) { ask(); return; }
     if (document.visibilityState !== "visible") return;
     fetch(TOUCH, { method: "POST", credentials: "same-origin", cache: "no-store" })
-      .then(answered)
-      .then(function (body) {
-        if (!body) return;
-        heard(body, true);
-        clearTimeout(again);
-        again = setTimeout(touch, Math.min(body.again_in_ms || 300000, 300000));
+      .then(function (response) {
+        if (endedSaid(response)) { ended(); return; }
+        if (!response.ok) { later(retryIn(response)); return; }
+        return response.json().then(function (body) {
+          heard(body, true);
+          interval = Math.min(body.again_in_ms || 300000, 300000);
+          later(interval);
+        });
       })
-      .catch(function () {});
+      .catch(function () { later(interval); });
+  }
+  // Read the session's facts without touching it: whether it has ended is
+  // the server's to say.
+  function ask() {
+    if (asking || Date.now() - askedAt < ASK_AGAIN) return;
+    asking = true;
+    askedAt = Date.now();
+    fetch(FACTS, { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) {
+        asking = false;
+        if (endedSaid(response)) { ended(); return; }
+        if (!response.ok) return;
+        return response.json().then(function (body) { heard(body, true); });
+      })
+      .catch(function () { asking = false; });
   }
   // Which end is near, if one is: the absolute end 10 minutes ahead, the
   // idle end 2 minutes ahead.
@@ -79,11 +115,12 @@
       var span = page.querySelector("[data-session-minutes]");
       var end = facts && Math.min(facts.absolute_ends_at_ms, facts.idle_ends_at_ms);
       if (span && end) span.textContent = String(minutes(end));
+      if (!facts || serverNow() > end || Date.now() - askedAt >= PAGE_READS_EVERY) ask();
       return;
     }
     var end = near();
     if (!end || Date.now() - pageHeard < PAGE_HEARD_FOR) { if (box) box.hidden = true; return; }
-    if (serverNow() > end.at) { ended(); return; }
+    if (serverNow() > end.at) { ask(); return; }
     var el = overlay();
     var offer = !end.absolute || facts.extends
       ? '<button type="button" class="primary" data-stay>Stay signed in</button>'
@@ -109,7 +146,7 @@
       .then(function (answer) {
         if (!answer) return;
         said = {
-          past_cap: "Sign in again to continue.",
+          past_cap: "A session can be extended for up to 7 days after you sign in. Sign in again to continue.",
           sign_in_again: "Sign in again to continue.",
           unreachable: "The directory could not be checked just now."
         }[answer.outcome] || "";

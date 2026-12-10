@@ -36,7 +36,11 @@ fn local_admins() -> AccessRecords {
 /// Ada's deployment, with a conductor that answers a reset code as `answer`
 /// and counts how often it was asked.
 fn deployment(answer: RedeemClaimCodeReply) -> (Arc<App>, Arc<AtomicUsize>) {
-    let app = app_holding_ada();
+    deployment_with(answer, app_holding_ada())
+}
+
+/// The same, on `app`.
+fn deployment_with(answer: RedeemClaimCodeReply, app: Arc<App>) -> (Arc<App>, Arc<AtomicUsize>) {
     app.records.store(local_admins(), T0);
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
@@ -225,4 +229,65 @@ async fn the_sign_in_page_offers_the_reset_and_warns_the_same_for_every_name() {
             "{name}"
         );
     }
+}
+
+/// The sessions' table, which ends one session but not a person's.
+#[derive(Default)]
+struct Unending {
+    inner: crate::session::InMemory,
+}
+
+impl crate::session::SessionStore for Unending {
+    fn keep(&self, hash: &str, session: &crate::session::Session) -> Result<(), String> {
+        self.inner.keep(hash, session)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<crate::session::Session>, String> {
+        self.inner.kept(hash)
+    }
+    fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
+        self.inner.touch(hash, last_seen_at_ns)
+    }
+    fn end(&self, hash: &str, ending: &crate::session::Ending) -> Result<(), String> {
+        self.inner.end(hash, ending)
+    }
+    fn end_person(&self, _: &str, _: &crate::session::Ending) -> Result<usize, String> {
+        Err("the sessions' table is briefly away".into())
+    }
+    fn sweep(&self, now_ns: i64, resumed: crate::session::Resumed) -> Result<(), String> {
+        self.inner.sweep(now_ns, resumed)
+    }
+    fn latest_use(&self) -> Result<Option<i64>, String> {
+        self.inner.latest_use()
+    }
+}
+
+#[tokio::test]
+async fn a_reset_whose_sessions_could_not_be_ended_says_so_and_is_not_done() {
+    let mut built = Arc::try_unwrap(app_holding_ada())
+        .ok()
+        .expect("one reference");
+    let sign_in = Arc::get_mut(
+        &mut Arc::get_mut(&mut built.admin)
+            .expect("one reference")
+            .sign_in,
+    )
+    .expect("one reference");
+    let store: Arc<dyn crate::session::SessionStore> = Arc::new(Unending::default());
+    sign_in.sessions = Arc::new(crate::session::Sessions::keeping(store, T0));
+    let (app, _) = deployment_with(honoured(), Arc::new(built));
+    let subject = meridian_access::local_login("ada");
+    app.sessions.start(&subject, "Ada Park", vec![], T0);
+
+    let (status, location, body) = post(
+        &app,
+        "/sign-in/reset",
+        &format!("code=7KQ2-MX4P-9RTD&login=ada&password={NEW}&password_again={NEW}"),
+    )
+    .await;
+    assert_ne!(location, "/sign-in?reset=done", "a reset said done");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.contains("could not end the sessions the old password opened"),
+        "{body}"
+    );
 }

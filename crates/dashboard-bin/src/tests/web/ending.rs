@@ -88,6 +88,12 @@ impl Here {
 /// A dashboard holding ada's and ben's accounts, keeping its sessions in a
 /// table, on a clock the test moves.
 fn here() -> Here {
+    let table = Arc::new(InMemory::default());
+    here_over(Arc::clone(&table) as _, table)
+}
+
+/// The same, its sessions kept through `store`, whose rows are `table`'s.
+fn here_over(store: Arc<dyn SessionStore>, table: Arc<InMemory>) -> Here {
     let accounts = Arc::new(Held::default());
     for (name, display) in [("ada", "Ada Park"), ("ben", "Ben Okafor")] {
         accounts
@@ -103,7 +109,6 @@ fn here() -> Here {
             .expect("stored");
     }
     let clock = Arc::new(ManualClock::at(T0));
-    let table = Arc::new(InMemory::default());
     let app = app_with(Some(admins()), T0, T0);
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
     let sign_in = Arc::get_mut(
@@ -114,7 +119,7 @@ fn here() -> Here {
     .expect("one reference");
     sign_in.accounts = Some(Arc::clone(&accounts) as _);
     sign_in.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    sign_in.sessions = Arc::new(Sessions::keeping(Arc::clone(&table) as _, T0));
+    sign_in.sessions = Arc::new(Sessions::keeping(store, T0));
     Here {
         app: Arc::new(built),
         clock,
@@ -354,7 +359,7 @@ async fn a_password_reset_writes_a_record_for_each_session_it_ends() {
         .app
         .sessions
         .end_person(ADA, Ending::new(Ended::PasswordReset, ADA, T0));
-    assert_eq!(ended, 3);
+    assert_eq!(ended, Ok(3));
     assert_eq!(
         h.ended(),
         vec![(ADA.to_string(), "password_reset".to_string()); 3]
@@ -702,4 +707,267 @@ async fn a_scripts_read_does_not_touch_the_session_and_a_navigation_does() {
     let lapsed = T0 + 25 * MINUTE + IDLE_NS + MINUTE;
     h.at(lapsed);
     assert!(h.app.sessions.peek(&key, lapsed).unwrap().is_none());
+}
+
+// ── The browser's own cookie, as it holds it ─────────────────────────────────
+
+/// The session cookie as a browser keeps it: set and cleared by the answers'
+/// `Set-Cookie`, and dropped once its `Max-Age` has passed.
+#[derive(Default)]
+struct Jar {
+    held: Option<(String, i64)>,
+}
+
+impl Jar {
+    fn take(&mut self, response: &Response, now: i64) {
+        let prefix = format!("__Host-{SESSION_COOKIE}=");
+        for set in response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+        {
+            let Some(rest) = set.strip_prefix(&prefix) else {
+                continue;
+            };
+            let value = rest.split(';').next().unwrap_or_default().to_string();
+            let age: i64 = rest
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix("Max-Age="))
+                .expect("a Max-Age")
+                .parse()
+                .expect("seconds");
+            self.held = (age > 0 && !value.is_empty()).then(|| (value, now + age * 1_000_000_000));
+        }
+    }
+
+    /// What the browser sends at `now`, if it still holds it.
+    fn key(&self, now: i64) -> Option<String> {
+        self.held
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(value, _)| value.clone())
+    }
+}
+
+#[tokio::test]
+async fn the_browsers_cookie_outlives_an_extension_past_the_first_12_hours() {
+    let h = here();
+    let mut jar = Jar::default();
+    jar.take(&sign_in(&h, "ada", "correct horse battery", None).await, T0);
+    let near = T0 + ABSOLUTE_NS - 5 * MINUTE;
+    let mut now = T0;
+    while now + 20 * MINUTE < near {
+        now += 20 * MINUTE;
+        h.at(now);
+        let touched = touch(&h, jar.key(now).as_deref(), "same-origin").await;
+        assert_eq!(touched.status(), StatusCode::OK);
+        jar.take(&touched, now);
+    }
+    h.at(near);
+    let pressed = stay(&h, &jar.key(near).expect("held")).await;
+    assert_eq!(said(&pressed), "/session/warning?said=extended");
+    jar.take(&pressed, near);
+    let past = T0 + ABSOLUTE_NS + MINUTE;
+    h.at(past);
+    let key = jar
+        .key(past)
+        .expect("the browser still holds the extended session's cookie");
+    assert_eq!(
+        touch(&h, Some(&key), "same-origin").await.status(),
+        StatusCode::OK
+    );
+}
+
+// ── The session's own facts after an extension ───────────────────────────────
+
+#[tokio::test]
+async fn the_sessions_facts_say_the_extended_end() {
+    let h = here();
+    let key = signed_in(&h, "ada", None).await;
+    let near = T0 + ABSOLUTE_NS - 5 * MINUTE;
+    kept_in_use(&h, &key, near).await;
+    assert_eq!(
+        said(&stay(&h, &key).await),
+        "/session/warning?said=extended"
+    );
+    let answer = send(
+        &h.app,
+        Request::get("/session")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .header(COOKIE, cookie_of(&key))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_of(answer).await).unwrap();
+    assert_eq!(
+        body["absolute_ends_at_ms"],
+        (near + ABSOLUTE_NS) / 1_000_000
+    );
+    assert_eq!(body["idle_ends_at_ms"], (near + IDLE_NS) / 1_000_000);
+}
+
+// ── An extension and its record are one write ────────────────────────────────
+
+/// The sessions' table, whose extension can find its row gone or be
+/// refused, and whose records can be refused.
+#[derive(Default)]
+struct Flaky {
+    inner: Arc<InMemory>,
+    row_gone: AtomicBool,
+    extend_refused: AtomicBool,
+    records_refused: AtomicBool,
+}
+
+impl SessionStore for Flaky {
+    fn keep(&self, hash: &str, session: &crate::session::Session) -> Result<(), String> {
+        self.inner.keep(hash, session)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<crate::session::Session>, String> {
+        self.inner.kept(hash)
+    }
+    fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
+        self.inner.touch(hash, last_seen_at_ns)
+    }
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String> {
+        self.inner.end(hash, ending)
+    }
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String> {
+        self.inner.end_person(subject, ending)
+    }
+    fn extend(
+        &self,
+        hash: &str,
+        at_ns: i64,
+        groups: &[String],
+        record: &Record,
+    ) -> Result<bool, String> {
+        // One write: a record refused refuses the extension with it.
+        if self.extend_refused.load(Ordering::SeqCst) || self.records_refused.load(Ordering::SeqCst)
+        {
+            return Err("the sessions' table is briefly away".into());
+        }
+        if self.row_gone.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.inner.extend(hash, at_ns, groups, record)
+    }
+    fn record(&self, record: &Record) -> Result<(), String> {
+        if self.records_refused.load(Ordering::SeqCst) {
+            return Err("the records' table is briefly away".into());
+        }
+        self.inner.record(record)
+    }
+    fn sweep(&self, now_ns: i64, resumed: crate::session::Resumed) -> Result<(), String> {
+        self.inner.sweep(now_ns, resumed)
+    }
+    fn latest_use(&self) -> Result<Option<i64>, String> {
+        self.inner.latest_use()
+    }
+}
+
+fn flaky() -> (Here, Arc<Flaky>) {
+    let store = Arc::new(Flaky::default());
+    let here = here_over(Arc::clone(&store) as _, Arc::clone(&store.inner));
+    (here, store)
+}
+
+#[tokio::test]
+async fn an_extension_whose_session_is_gone_is_not_recorded_as_a_person_not_found() {
+    let (h, store) = flaky();
+    let key = signed_in(&h, "ada", None).await;
+    kept_in_use(&h, &key, T0 + ABSOLUTE_NS - 5 * MINUTE).await;
+    store.row_gone.store(true, Ordering::SeqCst);
+    stay(&h, &key).await;
+    let outcomes: Vec<String> = h
+        .records()
+        .into_iter()
+        .map(|record| record.outcome)
+        .collect();
+    assert!(
+        !outcomes.iter().any(|outcome| outcome == "person_not_found"),
+        "the directory found the person: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_extension_is_not_made_without_its_record() {
+    let (h, store) = flaky();
+    let key = signed_in(&h, "ada", None).await;
+    let near = T0 + ABSOLUTE_NS - 5 * MINUTE;
+    kept_in_use(&h, &key, near).await;
+    store.records_refused.store(true, Ordering::SeqCst);
+    let pressed = stay(&h, &key).await;
+    let session = h.table.kept(&crate::terminal::hashed(&key)).unwrap();
+    let extended = session.is_some_and(|session| session.extended_at_ns > 0);
+    assert!(
+        !extended,
+        "the session was extended with no record of it ({})",
+        pressed.status()
+    );
+    assert!(pressed
+        .headers()
+        .get(LOCATION)
+        .is_none_or(|to| to != "/session/warning?said=extended"));
+}
+
+#[tokio::test]
+async fn an_extension_the_table_refused_is_not_called_the_directory_unreachable() {
+    let (h, store) = flaky();
+    let key = signed_in(&h, "ada", None).await;
+    kept_in_use(&h, &key, T0 + ABSOLUTE_NS - 5 * MINUTE).await;
+    store.extend_refused.store(true, Ordering::SeqCst);
+    let pressed = stay(&h, &key).await;
+    assert!(
+        pressed
+            .headers()
+            .get(LOCATION)
+            .is_none_or(|to| to != "/session/warning?said=unreachable"),
+        "the directory answered; the sessions' table did not"
+    );
+    assert!(h
+        .records()
+        .iter()
+        .all(|record| record.outcome != "unreachable"));
+}
+
+// ── The warning at the 7-day cap ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn at_the_cap_the_warning_says_so_and_offers_only_signing_in_again() {
+    let h = here();
+    let key = signed_in(&h, "ada", None).await;
+    for _ in 0..20 {
+        let end = h
+            .app
+            .sessions
+            .peek(&key, h.clock.now_ns())
+            .unwrap()
+            .unwrap()
+            .absolute_ends_at_ns();
+        kept_in_use(&h, &key, end - 5 * MINUTE).await;
+        if said(&stay(&h, &key).await).ends_with("past_cap") {
+            break;
+        }
+    }
+    let page = send(
+        &h.app,
+        Request::get("/session/warning?said=past_cap")
+            .header(COOKIE, cookie_of(&key))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = body_of(page).await;
+    assert!(
+        page.contains("A session can be extended for up to 7 days after you sign in."),
+        "{page}"
+    );
+    assert!(!page.contains("did not confirm"), "{page}");
+    assert!(!page.contains("action=\"/stay-signed-in\""), "{page}");
+    assert!(page.contains("Sign in again as Ada Park"), "{page}");
 }

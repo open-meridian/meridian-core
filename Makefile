@@ -163,7 +163,7 @@ ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
 stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
-stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
+stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
 	@$(GATE) end checks
 # The images at once (the CI images job is the run's critical path; step 3b
 # part 5): the release build beside the SDK's image and the harness's, which
@@ -335,7 +335,7 @@ pre-push-run: GATE_BUDGETS_COLD = $(PRE_PUSH_BUDGETS_COLD)
 pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 	@$(GATE) finish
 
-pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
+pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
 	@$(GATE) end rust
@@ -553,6 +553,15 @@ check-one-clock:
 check-test-targets:
 	@$(PY) tools/check_test_targets.py --self-test --repo-root .
 	@$(PY) tools/check_test_targets.py --repo-root .
+
+# The dashboard's own page script for the session (crates/dashboard-pages/src/
+# web/session.js), run against a stand-in page by node's test runner, in the
+# node image the UI kit is built with (Dockerfile's NODE_VERSION).
+SESSION_SCRIPT_NODE := $(shell sed -n 's/^ARG NODE_VERSION=//p' Dockerfile)
+session-script:
+	@$(DOCKER) run --rm -v "$(CURDIR)/crates/dashboard-pages:/w:ro" -w /w \
+		node:$(SESSION_SCRIPT_NODE)-alpine node --test --test-reporter=dot tests/session-script.test.mjs
+	@echo "session-script OK: the session's page script against a stand-in page"
 
 # H1 (ruling 586): no core stack left on the shared `meridian` network
 # before the gate starts, and nothing this checkout's e2e made left after it

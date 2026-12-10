@@ -43,7 +43,7 @@ use crate::admin::Admin;
 use crate::clock::Clock;
 use crate::delegation::Delegations;
 use crate::records::RecordsCache;
-use crate::session::{Sessions, ABSOLUTE_NS};
+use crate::session::{Sessions, EXTENSION_CAP_NS};
 use crate::terminal::Unavailable;
 
 impl Came {
@@ -128,8 +128,9 @@ struct Check {
     level: AccessLevel,
     routed: CallerClaims,
     /// When the dashboard session it came from started, for a browser's:
-    /// its 12 hours end it whatever the sessions' table answers, since no
-    /// table is needed to know them.
+    /// 7 days on, the cap no extension moves, end it whatever the sessions'
+    /// table answers, since no table is needed to know them. Its current
+    /// absolute end, an extension's included, is the table's (a peek).
     started_at_ns: Option<i64>,
 }
 
@@ -245,7 +246,7 @@ impl Check {
         let now = self.clock.now_ns();
         if self
             .started_at_ns
-            .is_some_and(|started| now - started > ABSOLUTE_NS)
+            .is_some_and(|started| now - started > EXTENSION_CAP_NS)
         {
             return Verdict::Ended;
         }

@@ -138,12 +138,20 @@ pub trait SessionStore: Send + Sync {
         }
     }
     /// Extend it at `at_ns`, with the groups the directory answered: its
-    /// 12 hours start again from there, and it is used then. Whether it
-    /// was there to extend.
-    fn extend(&self, _hash: &str, _at_ns: i64, _groups: &[String]) -> Result<bool, String> {
+    /// 12 hours start again from there, and it is used then; and keep
+    /// `record` of it, in the same write, so neither is kept without the
+    /// other. Whether it was there to extend: nothing is written when not.
+    fn extend(
+        &self,
+        _hash: &str,
+        _at_ns: i64,
+        _groups: &[String],
+        _record: &Record,
+    ) -> Result<bool, String> {
         Err("this store keeps no extensions".into())
     }
-    /// Keep a record that is not an end's: an extension's.
+    /// Keep a record that is not an end's and changes nothing: an
+    /// extension refused.
     fn record(&self, _record: &Record) -> Result<(), String> {
         Err("this store keeps no records".into())
     }
@@ -214,6 +222,12 @@ fn form_token(key: &str) -> String {
 
 fn within_bounds(session: &Session, now_ns: i64) -> bool {
     now_ns - session.last_seen_at_ns <= IDLE_NS && now_ns <= session.absolute_ends_at_ns()
+}
+
+/// Past 7 days from its fresh sign-in: ended whatever any replica did since,
+/// as no extension moves the cap, so no table is needed to know it.
+fn past_cap(session: &Session, now_ns: i64) -> bool {
+    now_ns > session.started_at_ns + EXTENSION_CAP_NS
 }
 
 /// Run a store's blocking call: off the async runtime's workers where this
@@ -351,20 +365,25 @@ impl Sessions {
         let kept = match blocking(|| store.kept(hash)) {
             Ok(kept) => kept,
             Err(failed) => {
-                // The table briefly away signs nobody out: what is held is
-                // served until it answers again, and what is not is
-                // unavailable, not ended.
+                // The table briefly away signs nobody out: what is held
+                // within both bounds is served until it answers again. A
+                // copy past a bound may have been used or extended on
+                // another replica since: unavailable, not ended, unless it
+                // is past the cap, which nothing moves.
                 tracing::warn!("the sessions' table could not be read: {failed}");
                 let mut live = self.live.lock().expect("session lock poisoned");
                 let Some(held) = live.get_mut(hash) else {
                     return Err(crate::terminal::Unavailable(failed));
                 };
-                if !within_bounds(&held.session, now_ns) {
+                if within_bounds(&held.session, now_ns) {
+                    held.session.last_seen_at_ns = now_ns;
+                    return Ok(Some(held.session.clone()));
+                }
+                if past_cap(&held.session, now_ns) {
                     live.remove(hash);
                     return Ok(None);
                 }
-                held.session.last_seen_at_ns = now_ns;
-                return Ok(Some(held.session.clone()));
+                return Err(crate::terminal::Unavailable(failed));
             }
         };
         let Some(mut session) = kept else {
@@ -416,12 +435,13 @@ impl Sessions {
     ///
     /// The table is read every time, never answered from a held copy alone:
     /// another replica may have used the session since this one read it, which
-    /// moves its idle end, or ended it. With the table away, a held copy within
-    /// both bounds stands, as for a find, and one past its 12 hours has ended,
-    /// as no other replica can move them; otherwise it is Unavailable, never
-    /// "no session" -- that is the signal to sign in again, and a table briefly
-    /// away is no reason to (terminal's rule). Past only the idle end by the
-    /// held copy is Unavailable too: another replica may have used it since.
+    /// moves its idle end, or extended or ended it. With the table away, a held
+    /// copy within both bounds stands, as for a find, and one past the 7-day
+    /// cap has ended, as no extension moves it; otherwise it is Unavailable,
+    /// never "no session" -- that is the signal to sign in again, and a table
+    /// briefly away is no reason to (terminal's rule). A held copy past either
+    /// bound short of the cap is Unavailable too: another replica may have used
+    /// or extended it since.
     pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
         Ok(self
             .peek_hashed(&crate::terminal::hashed(key), now_ns)?
@@ -455,9 +475,7 @@ impl Sessions {
             Err(failed) => {
                 return match held {
                     Some(session) if within_bounds(&session, now_ns) => Ok(Some(session)),
-                    // Past its 12 hours: no table is needed to know it, and
-                    // no other replica's use moves them.
-                    Some(session) if now_ns - session.started_at_ns > ABSOLUTE_NS => Ok(None),
+                    Some(session) if past_cap(&session, now_ns) => Ok(None),
                     _ => Err(Unavailable(failed)),
                 };
             }
@@ -466,25 +484,46 @@ impl Sessions {
     }
 
     /// Whether a session is live, without touching it: for a sweep, which
-    /// would otherwise keep alive everything it looked at. Answered from
-    /// memory, as the sweep it serves runs often; a session held only in
-    /// the table is read there.
-    pub fn is_live(&self, key: &str, now_ns: i64) -> bool {
+    /// would otherwise keep alive everything it looked at. A copy held
+    /// within both bounds is answered from memory, as the sweep it serves
+    /// runs often; one past a bound, or none held, is read in the table
+    /// first, since another replica may have used or extended it (the two
+    /// replicas' race). With the table away, unavailable, as for a peek.
+    pub fn is_live(&self, key: &str, now_ns: i64) -> Result<bool, Unavailable> {
         self.is_live_hashed(&crate::terminal::hashed(key), now_ns)
     }
 
     /// [`Sessions::is_live`] by the token's hash.
-    pub fn is_live_hashed(&self, hash: &str, now_ns: i64) -> bool {
-        if let Some(held) = self.live.lock().expect("session lock poisoned").get(hash) {
-            return within_bounds(&held.session, now_ns);
+    pub fn is_live_hashed(&self, hash: &str, now_ns: i64) -> Result<bool, Unavailable> {
+        let held = self
+            .live
+            .lock()
+            .expect("session lock poisoned")
+            .get(hash)
+            .map(|held| held.session.clone());
+        if held
+            .as_ref()
+            .is_some_and(|session| within_bounds(session, now_ns))
+        {
+            return Ok(true);
         }
         let Some(store) = &self.store else {
-            return false;
+            return Ok(false);
         };
-        blocking(|| store.kept(hash))
-            .ok()
-            .flatten()
-            .is_some_and(|session| self.resumed.within_bounds(&session, now_ns))
+        match blocking(|| store.kept(hash)) {
+            Ok(Some(mut kept)) => {
+                kept.last_seen_at_ns = self
+                    .resumed
+                    .last_use(kept.last_seen_at_ns)
+                    .max(held.map_or(0, |session| session.last_seen_at_ns));
+                Ok(within_bounds(&kept, now_ns))
+            }
+            Ok(None) => Ok(false),
+            Err(failed) => match held {
+                Some(session) if past_cap(&session, now_ns) => Ok(false),
+                _ => Err(Unavailable(failed)),
+            },
+        }
     }
 
     /// End the session behind a token, as `ending` says: removed here and
@@ -544,12 +583,19 @@ impl Sessions {
     }
 
     /// Extend the session behind a token at `now_ns`, with the groups the
-    /// directory answered: written through at once, so no other replica's
-    /// copy ends it. Whether it was there to extend.
-    pub fn extend(&self, key: &str, groups: Vec<String>, now_ns: i64) -> Result<bool, Unavailable> {
+    /// directory answered, and keep `record` of it in the same write:
+    /// written through at once, so no other replica's copy ends it. Whether
+    /// it was there to extend. Without a table, nothing is recorded.
+    pub fn extend(
+        &self,
+        key: &str,
+        groups: Vec<String>,
+        now_ns: i64,
+        record: &Record,
+    ) -> Result<bool, Unavailable> {
         let hash = crate::terminal::hashed(key);
         if let Some(store) = &self.store {
-            match blocking(|| store.extend(&hash, now_ns, &groups)) {
+            match blocking(|| store.extend(&hash, now_ns, &groups, record)) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.live
@@ -576,8 +622,8 @@ impl Sessions {
         }
     }
 
-    /// Keep a record of a session that is not an end's: an extension's.
-    /// Without a table, nothing is recorded.
+    /// Keep a record of a session that is not an end's and changes nothing:
+    /// an extension refused. Without a table, nothing is recorded.
     pub fn record(&self, record: &Record) {
         if let Some(store) = &self.store {
             if let Err(failed) = blocking(|| store.record(record)) {
@@ -587,8 +633,11 @@ impl Sessions {
     }
 
     /// End every browser session a person holds, and say how many: a
-    /// password reset (W6.16) ends what the old password opened.
-    pub fn end_person(&self, subject: &str, ending: Ending) -> usize {
+    /// password reset (W6.16) ends what the old password opened. A table
+    /// that cannot be written is said, not warned of: the sessions it keeps
+    /// are still served by every replica, so the caller must not report them
+    /// ended.
+    pub fn end_person(&self, subject: &str, ending: Ending) -> Result<usize, Unavailable> {
         let mut live = self.live.lock().expect("session lock poisoned");
         let before = live.len();
         live.retain(|_, held| held.session.subject != subject);
@@ -596,13 +645,13 @@ impl Sessions {
         drop(live);
         match &self.store {
             Some(store) => match blocking(|| store.end_person(subject, &ending)) {
-                Ok(kept) => kept.max(here),
+                Ok(kept) => Ok(kept.max(here)),
                 Err(failed) => {
                     tracing::warn!("a person's sessions were not removed from the table: {failed}");
-                    here
+                    Err(Unavailable(failed))
                 }
             },
-            None => here,
+            None => Ok(here),
         }
     }
 
@@ -719,16 +768,22 @@ impl SessionStore for InMemory {
             None => false,
         })
     }
-    fn extend(&self, hash: &str, at_ns: i64, groups: &[String]) -> Result<bool, String> {
-        Ok(match self.kept.lock().expect("lock").get_mut(hash) {
-            Some(session) => {
-                session.extended_at_ns = at_ns;
-                session.last_seen_at_ns = session.last_seen_at_ns.max(at_ns);
-                session.directory_groups = groups.to_vec();
-                true
-            }
-            None => false,
-        })
+    fn extend(
+        &self,
+        hash: &str,
+        at_ns: i64,
+        groups: &[String],
+        record: &Record,
+    ) -> Result<bool, String> {
+        let mut kept = self.kept.lock().expect("lock");
+        let Some(session) = kept.get_mut(hash) else {
+            return Ok(false);
+        };
+        session.extended_at_ns = at_ns;
+        session.last_seen_at_ns = session.last_seen_at_ns.max(at_ns);
+        session.directory_groups = groups.to_vec();
+        self.records.lock().expect("lock").push(record.clone());
+        Ok(true)
     }
     fn record(&self, record: &Record) -> Result<(), String> {
         self.records.lock().expect("lock").push(record.clone());
@@ -940,16 +995,44 @@ impl SessionStore for InPostgres {
         Ok(self.end_lapsed_where("session_hash = $7", Some(hash), now_ns, resumed)? > 0)
     }
 
-    fn extend(&self, hash: &str, at_ns: i64, groups: &[String]) -> Result<bool, String> {
+    fn extend(
+        &self,
+        hash: &str,
+        at_ns: i64,
+        groups: &[String],
+        record: &Record,
+    ) -> Result<bool, String> {
+        // One statement: the record is written only for a row extended.
         let extended = self
             .database
             .conn()?
             .execute(
-                "UPDATE dashboard_browser_session
-                    SET extended_at_ns = $2, last_seen_at_ns = greatest(last_seen_at_ns, $2),
-                        directory_groups = $3
-                  WHERE session_hash = $1",
-                &[&hash, &at_ns, &groups],
+                &format!(
+                    "WITH extended AS (
+                         UPDATE dashboard_browser_session
+                            SET extended_at_ns = $2, last_seen_at_ns = greatest(last_seen_at_ns, $2),
+                                directory_groups = $3
+                          WHERE session_hash = $1
+                      RETURNING session_hash)
+                     INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
+                     SELECT $4::text, $5::text, $6::bigint, $7::bigint, $8::bigint, $9::bigint,
+                            $10::text, $11::text, $12::text, $13::text FROM extended"
+                ),
+                &[
+                    &hash,
+                    &at_ns,
+                    &groups,
+                    &record.session_hash,
+                    &record.subject,
+                    &record.started_at_ns,
+                    &record.last_seen_at_ns,
+                    &record.at_ns,
+                    &record.recorded_at_ns,
+                    &record.kind,
+                    &record.reason,
+                    &record.outcome,
+                    &record.by,
+                ],
             )
             .map_err(crate::database::said)?;
         Ok(extended > 0)
@@ -1093,252 +1176,4 @@ pub fn set_cookie(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const T0: i64 = 1_790_380_800_000_000_000;
-
-    #[test]
-    fn a_session_ends_after_30_minutes_idle() {
-        let sessions = Sessions::default();
-        let key = sessions.start("ada", "Ada", vec![], T0);
-        assert!(
-            sessions.find(&key, T0 + IDLE_NS).is_some(),
-            "exactly the bound is still in"
-        );
-        assert!(sessions.find(&key, T0 + 2 * IDLE_NS + 1).is_none());
-        assert!(
-            sessions.find(&key, T0 + 2 * IDLE_NS).is_none(),
-            "and once gone it stays gone"
-        );
-    }
-
-    #[test]
-    fn use_keeps_a_session_alive_but_never_past_12_hours() {
-        let sessions = Sessions::default();
-        let key = sessions.start("ada", "Ada", vec![], T0);
-        let mut now = T0;
-        while now + 20 * MINUTE_NS <= T0 + ABSOLUTE_NS {
-            now += 20 * MINUTE_NS;
-            assert!(sessions.find(&key, now).is_some());
-        }
-        assert!(sessions.find(&key, T0 + ABSOLUTE_NS + 1).is_none());
-    }
-
-    #[test]
-    fn tokens_are_unguessable_and_distinct() {
-        let sessions = Sessions::default();
-        let a = sessions.start("ada", "Ada", vec![], T0);
-        let b = sessions.start("ada", "Ada", vec![], T0);
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 43, "32 random bytes");
-        assert_ne!(
-            sessions.find(&a, T0).unwrap().form_token,
-            a,
-            "the form token is not the session token"
-        );
-    }
-
-    #[test]
-    fn a_peek_neither_touches_nor_ends_a_session() {
-        let store = Arc::new(InMemory::default());
-        let sessions = kept_in(&store);
-        let key = sessions.start("ada", "Ada", vec![], T0);
-        let later = T0 + 20 * MINUTE_NS;
-        let peeked = sessions.peek(&key, later).unwrap().expect("live");
-        assert_eq!(peeked.last_seen_at_ns, T0, "its last use is not moved");
-        // Read again past the recheck, from the table: still not moved.
-        assert_eq!(
-            sessions
-                .peek(&key, T0 + 29 * MINUTE_NS)
-                .unwrap()
-                .unwrap()
-                .last_seen_at_ns,
-            T0
-        );
-        sessions.sweep(later);
-        assert_eq!(
-            store.kept.lock().unwrap()[&crate::terminal::hashed(&key)].last_seen_at_ns,
-            T0
-        );
-        // Past the idle bound it says nothing, and leaves the row for the sweep.
-        assert!(sessions.peek(&key, T0 + IDLE_NS + 1).unwrap().is_none());
-        assert_eq!(store.kept.lock().unwrap().len(), 1);
-        // And a use is counted as before.
-        assert!(sessions.find(&key, later).is_some());
-        assert_eq!(
-            sessions.peek(&key, later).unwrap().unwrap().last_seen_at_ns,
-            later
-        );
-        // A session ended on another replica is gone once the table is read.
-        let other = kept_in(&store);
-        other.end(&key, Ending::new(Ended::SignOut, "ada", T0));
-        assert!(sessions.peek(&key, later + RECHECK_NS).unwrap().is_none());
-    }
-
-    #[test]
-    fn a_marker_is_one_persons_in_one_deployment() {
-        let ada = "https://directory.example.org|8812";
-        let a = marker("DEP-1", ada);
-        assert_eq!(a.len(), MARKER_CHARS);
-        assert_eq!(a, marker("DEP-1", ada), "computed the same each time");
-        assert_ne!(a, marker("DEP-1", "https://directory.example.org|8813"));
-        assert_ne!(a, marker("DEP-2", ada), "another deployment");
-        assert_ne!(
-            a,
-            marker("DEP-1", "https://other.example.org|8812"),
-            "another issuer"
-        );
-        assert!(!a.contains("8812"));
-    }
-
-    #[test]
-    fn a_sweep_forgets_only_the_expired() {
-        let sessions = Sessions::default();
-        let stale = sessions.start("old", "Old", vec![], T0);
-        let fresh = sessions.start("new", "New", vec![], T0 + IDLE_NS);
-        sessions.sweep(T0 + IDLE_NS + MINUTE_NS);
-        assert!(sessions.find(&stale, T0 + IDLE_NS + MINUTE_NS).is_none());
-        assert!(sessions.find(&fresh, T0 + IDLE_NS + MINUTE_NS).is_some());
-    }
-
-    fn kept_in(store: &Arc<InMemory>) -> Sessions {
-        kept_at(store, T0)
-    }
-
-    fn kept_at(store: &Arc<InMemory>, now_ns: i64) -> Sessions {
-        Sessions::keeping(Arc::clone(store) as Arc<dyn SessionStore>, now_ns)
-    }
-
-    #[test]
-    fn a_session_survives_a_restart_with_its_form_token_and_its_bounds() {
-        let store = Arc::new(InMemory::default());
-        let before = kept_in(&store);
-        let key = before.start("ada", "Ada", vec!["traders".into()], T0);
-        let form = before.find(&key, T0).unwrap().form_token;
-        // The process goes; a new one over the same table.
-        drop(before);
-        let after = kept_in(&store);
-        let found = after.find(&key, T0 + MINUTE_NS).expect("still signed in");
-        assert_eq!(found.subject, "ada");
-        assert_eq!(found.directory_groups, vec!["traders".to_string()]);
-        assert_eq!(found.form_token, form, "the same form token, kept nowhere");
-        // The bounds count from the sign-in and the last use, as before.
-        assert!(after.find(&key, T0 + MINUTE_NS + IDLE_NS + 1).is_none());
-        assert!(
-            kept_in(&store).find(&key, T0 + 2 * MINUTE_NS).is_none(),
-            "a lapsed session is gone from the table too"
-        );
-    }
-
-    #[test]
-    fn the_table_holds_no_token_and_a_forged_one_finds_nothing() {
-        let store = Arc::new(InMemory::default());
-        let sessions = kept_in(&store);
-        let key = sessions.start("ada", "Ada", vec![], T0);
-        let kept = store.kept.lock().unwrap();
-        assert!(!kept.contains_key(&key), "kept by hash, never the token");
-        assert!(kept.values().all(|s| s.form_token.is_empty()));
-        drop(kept);
-        assert!(kept_in(&store)
-            .find(&crate::terminal::hashed(&key), T0)
-            .is_none());
-    }
-
-    #[test]
-    fn a_sign_out_or_a_reset_on_one_replica_ends_the_session_on_another() {
-        let store = Arc::new(InMemory::default());
-        let a = kept_in(&store);
-        let b = kept_in(&store);
-        let key = a.start("ada", "Ada", vec![], T0);
-        let other = a.start("ada", "Ada", vec![], T0);
-        assert!(b.find(&key, T0).is_some());
-        assert!(b.find(&other, T0).is_some());
-        a.end(&key, Ending::new(Ended::SignOut, "ada", T0));
-        // Within the recheck, b may still serve what it holds; past it, no.
-        assert!(b.find(&key, T0 + RECHECK_NS).is_none());
-        assert_eq!(
-            a.end_person("ada", Ending::new(Ended::PasswordReset, "ada", T0)),
-            1
-        );
-        assert!(b.find(&other, T0 + 2 * RECHECK_NS).is_none());
-    }
-
-    #[test]
-    fn the_dashboards_time_away_is_not_counted_as_idle() {
-        // Ruling 854: two people, one using the dashboard up to the moment
-        // it stops, one idle 20 minutes by then; it is away 45 minutes.
-        let store = Arc::new(InMemory::default());
-        let before = kept_in(&store);
-        let idle = before.start("bo", "Bo", vec![], T0 - 20 * MINUTE_NS);
-        let busy = before.start("ada", "Ada", vec![], T0 - 20 * MINUTE_NS);
-        assert!(before.find(&busy, T0).is_some());
-        before.sweep(T0);
-        drop(before);
-        let back = T0 + 45 * MINUTE_NS;
-        let after = kept_at(&store, back);
-        // Its first sweep keeps both: their idle clocks moved on by the gap.
-        after.sweep(back);
-        assert_eq!(store.kept.lock().unwrap().len(), 2);
-        assert!(
-            after.find(&busy, back + MINUTE_NS).is_some(),
-            "a restart 45 minutes after the last use keeps the person signed in"
-        );
-        // Bo was idle 20 minutes when it stopped: 10 more after it is back.
-        assert!(after.is_live(&idle, back + 9 * MINUTE_NS));
-        assert!(!after.is_live(&idle, back + 11 * MINUTE_NS));
-        assert!(after.find(&idle, back + 11 * MINUTE_NS).is_none());
-        // Idle still counts after the restart, from the last use since.
-        assert!(after.find(&busy, back + MINUTE_NS + IDLE_NS + 1).is_none());
-    }
-
-    #[test]
-    fn the_absolute_bound_counts_from_the_sign_in_whatever_the_time_away() {
-        let store = Arc::new(InMemory::default());
-        let before = kept_in(&store);
-        let key = before.start("ada", "Ada", vec![], T0);
-        let late = T0 + ABSOLUTE_NS - 5 * MINUTE_NS;
-        let mut now = T0;
-        while now + 20 * MINUTE_NS < late {
-            now += 20 * MINUTE_NS;
-            assert!(before.find(&key, now).is_some());
-        }
-        assert!(before.find(&key, late).is_some());
-        before.sweep(late);
-        drop(before);
-        let after = kept_at(&store, late + HOUR_NS);
-        assert!(after.find(&key, late + HOUR_NS).is_none());
-    }
-
-    #[test]
-    fn a_second_replica_starting_beside_a_serving_one_moves_no_idle_clock() {
-        let store = Arc::new(InMemory::default());
-        let serving = kept_in(&store);
-        let idle = serving.start("bo", "Bo", vec![], T0);
-        let busy = serving.start("ada", "Ada", vec![], T0);
-        let now = T0 + 25 * MINUTE_NS;
-        assert!(serving.find(&busy, now).is_some());
-        let beside = kept_at(&store, now);
-        assert!(!beside.is_live(&idle, T0 + IDLE_NS + MINUTE_NS));
-    }
-
-    #[test]
-    fn use_is_written_so_a_restart_counts_idle_from_the_last_use() {
-        let store = Arc::new(InMemory::default());
-        let sessions = kept_in(&store);
-        let key = sessions.start("ada", "Ada", vec![], T0);
-        // Used for an hour, every ten minutes, answered from memory and the
-        // table between.
-        let mut now = T0;
-        for _ in 0..6 {
-            now += 10 * MINUTE_NS;
-            assert!(sessions.find(&key, now).is_some());
-        }
-        sessions.sweep(now);
-        let restarted = kept_in(&store);
-        assert!(
-            restarted.find(&key, now + IDLE_NS - MINUTE_NS).is_some(),
-            "idle is counted from the last use, not the sign-in"
-        );
-    }
-}
+mod tests;

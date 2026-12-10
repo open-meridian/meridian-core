@@ -34,7 +34,9 @@ use crate::clock::{HOUR_NS, MINUTE_NS, SECOND_NS};
 use crate::plugins::Plugins;
 use crate::records::RecordsCache;
 use crate::router::router;
-use crate::session::{InMemory, Resumed, Session, SessionStore, Sessions, ABSOLUTE_NS, IDLE_NS};
+use crate::session::{
+    InMemory, Resumed, Session, SessionStore, Sessions, ABSOLUTE_NS, EXTENSION_CAP_NS, IDLE_NS,
+};
 use crate::signing::Signer;
 
 const INSTANCE: &str = "snaptrade-1";
@@ -370,6 +372,12 @@ impl Harness {
     /// The plugin's host entered from the dashboard, as the frame enters it:
     /// the cookie that host set.
     async fn enter(&self) -> String {
+        let set = self.enter_set().await;
+        set.split(';').next().unwrap().to_string()
+    }
+
+    /// The same, the whole `Set-Cookie` the host answered.
+    async fn enter_set(&self) -> String {
         let dashboard = format!("__Host-{SESSION_COOKIE}={}", self.key);
         let entering = get(
             &self.app,
@@ -383,8 +391,7 @@ impl Harness {
         let path = &location[format!("https://{PLUGIN_HOST}").len()..];
         let entered = get(&self.app, PLUGIN_HOST, path, "").await;
         assert_eq!(entered.status(), StatusCode::SEE_OTHER);
-        let set = entered.headers()[SET_COOKIE].to_str().unwrap();
-        set.split(';').next().unwrap().to_string()
+        entered.headers()[SET_COOKIE].to_str().unwrap().to_string()
     }
 
     async fn open(&self) -> Open {
@@ -492,6 +499,24 @@ async fn an_open_stream_ends_when_the_session_is_signed_out_on_another_replica()
 /// A harness with Ada signed in 12 hours less 10 seconds ago, and used
 /// just now.
 async fn ten_seconds_from_12_hours() -> Harness {
+    near_12_hours(0).await
+}
+
+/// A harness with Ada signed in 12 hours less 10 seconds ago, extended
+/// `extended_ago` before now when not 0, and used just now.
+async fn near_12_hours(extended_ago: i64) -> Harness {
+    signed_in_ago(ABSOLUTE_NS - 10 * SECOND_NS, extended_ago).await
+}
+
+/// A harness with Ada signed in 7 days less 10 seconds ago, extended an
+/// hour ago, and used just now: 10 seconds from the cap.
+async fn ten_seconds_from_the_cap() -> Harness {
+    signed_in_ago(EXTENSION_CAP_NS - 10 * SECOND_NS, HOUR_NS).await
+}
+
+/// A harness with Ada signed in `started_ago`, extended `extended_ago`
+/// before now when not 0, and used just now.
+async fn signed_in_ago(started_ago: i64, extended_ago: i64) -> Harness {
     let clock = Arc::new(ManualClock::at(SystemClock.now_ns()));
     let now = clock.now_ns();
     let key = crate::session::token();
@@ -500,9 +525,13 @@ async fn ten_seconds_from_12_hours() -> Harness {
         subject: ADA.into(),
         display_name: "Ada".into(),
         directory_groups: vec![],
-        started_at_ns: now - ABSOLUTE_NS + 10 * SECOND_NS,
+        started_at_ns: now - started_ago,
         last_seen_at_ns: now,
-        extended_at_ns: 0,
+        extended_at_ns: if extended_ago > 0 {
+            now - extended_ago
+        } else {
+            0
+        },
         form_token: String::new(),
     };
     table
@@ -521,6 +550,34 @@ async fn an_open_stream_ends_at_the_sessions_12_hours() {
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
     assert!(h.let_go().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_outlives_the_first_12_hours_of_a_session_extended() {
+    let h = near_12_hours(5 * MINUTE_NS).await;
+    let mut open = h.open().await;
+    h.read_again(30 * SECOND_NS);
+    h.send("still\n");
+    assert_eq!(open.next().await, Some(Ok("still\n".into())));
+    assert_eq!(h.streams.let_go.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_hosts_cookie_lasts_as_long_as_the_session_it_came_from_may() {
+    let h = signed_in().await;
+    let started = h.clock.now_ns();
+    h.clock.advance(10 * SECOND_NS);
+    let set = h.enter_set().await;
+    let age: i64 = set
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("Max-Age="))
+        .expect("a Max-Age")
+        .parse()
+        .unwrap();
+    assert!(
+        h.clock.now_ns() + age * SECOND_NS >= started + EXTENSION_CAP_NS,
+        "the host's cookie ends before its session can: {set}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -548,7 +605,7 @@ async fn an_open_stream_ends_when_an_admin_ends_the_persons_sessions() {
             ADA,
             crate::session::Ending::new(crate::session::Ended::PasswordReset, "", 0)
         ),
-        1
+        Ok(1)
     );
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
@@ -632,11 +689,24 @@ async fn an_open_stream_stays_open_while_the_sessions_table_is_away() {
     cut_short(open.next().await);
 }
 
-/// The 12 hours end a stream with the sessions' table away: no table is
-/// needed to know them, and no other replica can move them.
+/// Past its 12 hours with the sessions' table away, a stream is not ended:
+/// another replica may have extended the session.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_stream_ends_at_the_sessions_12_hours_while_the_table_is_away() {
+async fn an_open_stream_is_not_ended_at_the_12_hours_while_the_table_is_away() {
     let h = ten_seconds_from_12_hours().await;
+    let mut open = h.open().await;
+    h.table.away.store(true, Ordering::SeqCst);
+    h.read_again(30 * SECOND_NS);
+    h.send("still\n");
+    assert_eq!(open.next().await, Some(Ok("still\n".into())));
+    assert_eq!(h.streams.let_go.load(Ordering::SeqCst), 0);
+}
+
+/// The 7-day cap ends a stream with the sessions' table away: no table is
+/// needed to know it, and no extension moves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_at_the_cap_while_the_table_is_away() {
+    let h = ten_seconds_from_the_cap().await;
     let mut open = h.open().await;
     h.table.away.store(true, Ordering::SeqCst);
     h.read_again(30 * SECOND_NS);
@@ -647,8 +717,8 @@ async fn an_open_stream_ends_at_the_sessions_12_hours_while_the_table_is_away() 
 /// The same, after a sweep has let go of this replica's copy of the
 /// session: the stream still knows when the session started.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_stream_ends_at_the_sessions_12_hours_while_the_table_is_away_after_a_sweep() {
-    let h = ten_seconds_from_12_hours().await;
+async fn an_open_stream_ends_at_the_cap_while_the_table_is_away_after_a_sweep() {
+    let h = ten_seconds_from_the_cap().await;
     let mut open = h.open().await;
     h.table.away.store(true, Ordering::SeqCst);
     h.clock.advance(30 * SECOND_NS);

@@ -13,9 +13,12 @@
 //!   bind. A person no longer found ends the session at once; a directory
 //!   that cannot be reached changes nothing. No password is asked, and the
 //!   session's token and form token stay. Each one asked inside the window
-//!   is recorded, refusals included; one outside it changes nothing and
-//!   writes nothing. Through a provider (OpenID Connect) the warning offers
-//!   signing in again instead, until that branch is built.
+//!   is recorded, refusals included, an extension in the same write as its
+//!   record; one outside it changes nothing and writes nothing, and neither
+//!   does one whose sessions' table is away (a 503) or whose session has
+//!   ended meanwhile. Through a provider (OpenID Connect), or at the 7-day
+//!   cap, the warning offers only signing in again, until that branch is
+//!   built.
 //! - [`WARNING_PATH`]: the warning as a page of its own, for the desktop's one
 //!   small window per deployment. Every dashboard page draws the same
 //!   warning in place unless this page is open on the origin
@@ -83,7 +86,8 @@ enum Outcome {
     Extended,
     /// The absolute end is not yet inside the warning window: nothing done.
     NotYet,
-    /// Seven days since the last fresh sign-in: sign in again.
+    /// The session has reached its 7 days from the fresh sign-in: sign in
+    /// again.
     PastCap,
     /// The directory no longer finds the person: the session has ended.
     PersonNotFound,
@@ -108,8 +112,9 @@ impl Outcome {
     /// What the warning says after it, if anything.
     fn sentence(self) -> &'static str {
         match self {
-            Outcome::Extended | Outcome::NotYet => "",
-            Outcome::PastCap | Outcome::SignInAgain | Outcome::PersonNotFound => {
+            Outcome::Extended | Outcome::NotYet | Outcome::SignInAgain => "",
+            Outcome::PastCap => CAP_SENTENCE,
+            Outcome::PersonNotFound => {
                 "The directory did not confirm you. Sign in again to continue."
             }
             Outcome::Unreachable => {
@@ -119,10 +124,19 @@ impl Outcome {
     }
 }
 
+/// What the warning says at the 7-day cap.
+const CAP_SENTENCE: &str =
+    "A session can be extended for up to 7 days after you sign in. Sign in again to continue.";
+
 /// Whether this deployment can extend a session without the person: its
 /// own accounts or LDAP. Through a provider, not yet.
 pub fn can_extend(app: &App) -> bool {
     app.oidc.is_none() && (app.directory.is_some() || app.accounts.is_some())
+}
+
+/// Whether its absolute end is the cap, which no press moves.
+fn at_cap(session: &Session) -> bool {
+    session.absolute_ends_at_ns() >= session.started_at_ns + EXTENSION_CAP_NS
 }
 
 /// "Stay signed in". A press is the person's use, so it touches the
@@ -152,10 +166,12 @@ async fn stay(
     if session.form_token != pressed.form_token {
         return bad_request("this form did not come from your session");
     }
-    let outcome = extend(&app, &key, &session, now).await;
-    if outcome == Outcome::PersonNotFound {
-        return ended(a_script);
-    }
+    let outcome = match extend(&app, &key, &session, now).await {
+        Ok(Some(outcome)) => outcome,
+        // Ended meanwhile, or the person is gone: nothing is left to stay in.
+        Ok(None) | Err(None) => return ended(a_script),
+        Err(Some(unavailable)) => return session::unavailable(&unavailable),
+    };
     if a_script {
         let session = app
             .sessions
@@ -168,13 +184,22 @@ async fn stay(
     redirect(&format!("{WARNING_PATH}?said={}", outcome.as_str()))
 }
 
-/// Extend the session if it may be, and record what was asked.
-async fn extend(app: &App, key: &str, session: &Session, now: i64) -> Outcome {
+/// Extend the session if it may be, and record what was asked: what it came
+/// to; `None` when the session had ended meanwhile, which writes nothing;
+/// `Err(None)` when the directory no longer finds the person, which ends it;
+/// `Err(Some(_))` when the sessions' table could not be written, which
+/// changes nothing.
+async fn extend(
+    app: &App,
+    key: &str,
+    session: &Session,
+    now: i64,
+) -> Result<Option<Outcome>, Option<crate::terminal::Unavailable>> {
     if now < session.absolute_ends_at_ns() - ABSOLUTE_WARNING_NS {
-        return Outcome::NotYet;
+        return Ok(Some(Outcome::NotYet));
     }
     if !can_extend(app) {
-        return Outcome::SignInAgain;
+        return Ok(Some(Outcome::SignInAgain));
     }
     let branch = present::branch(app);
     let record = |outcome: Outcome| Record {
@@ -190,34 +215,39 @@ async fn extend(app: &App, key: &str, session: &Session, now: i64) -> Outcome {
         by: session.subject.clone(),
     };
     // At the cap already: no press moves the end further.
-    if session.absolute_ends_at_ns() >= session.started_at_ns + EXTENSION_CAP_NS {
+    if at_cap(session) {
         app.sessions.record(&record(Outcome::PastCap));
-        return Outcome::PastCap;
+        return Ok(Some(Outcome::PastCap));
     }
-    let outcome = match present::of(app, &session.subject).await {
-        Present::Found(groups) => match app.sessions.extend(key, groups, now) {
-            Ok(true) => Outcome::Extended,
-            Ok(false) => Outcome::PersonNotFound,
-            Err(unavailable) => {
-                tracing::warn!(%unavailable, "a session could not be extended");
-                Outcome::Unreachable
+    match present::of(app, &session.subject).await {
+        // The extension and its record are one write.
+        Present::Found(groups) => {
+            match app
+                .sessions
+                .extend(key, groups, now, &record(Outcome::Extended))
+            {
+                Ok(true) => Ok(Some(Outcome::Extended)),
+                Ok(false) => Ok(None),
+                Err(unavailable) => {
+                    tracing::warn!(%unavailable, "a session could not be extended");
+                    Err(Some(unavailable))
+                }
             }
-        },
+        }
         Present::Gone(why) => {
             tracing::info!(subject = %session.subject, why, "a session ended: its person is gone");
             app.sessions.record(&record(Outcome::PersonNotFound));
             app.sessions
                 .end(key, Ending::new(Ended::PersonNotFound, "", now));
-            return Outcome::PersonNotFound;
+            Err(None)
         }
         Present::Unreachable(failed) => {
             tracing::warn!(%failed, "a session's directory could not be asked");
-            Outcome::Unreachable
+            app.sessions.record(&record(Outcome::Unreachable));
+            Ok(Some(Outcome::Unreachable))
         }
-        Present::NotAsked => return Outcome::SignInAgain,
-    };
-    app.sessions.record(&record(outcome));
-    outcome
+        Present::NotAsked => Ok(Some(Outcome::SignInAgain)),
+    }
 }
 
 /// What the page's script is told: when to send the next, the session's
@@ -230,7 +260,7 @@ fn facts(app: &App, session: &Session, now: i64, outcome: Option<Outcome>) -> se
         "idle_ends_at_ms": session.idle_ends_at_ns() / 1_000_000,
         "absolute_ends_at_ms": session.absolute_ends_at_ns() / 1_000_000,
         "now_ms": now / 1_000_000,
-        "extends": can_extend(app),
+        "extends": can_extend(app) && !at_cap(session),
         "name": session.display_name,
         "outcome": outcome.map(Outcome::as_str),
     })
@@ -279,6 +309,11 @@ async fn warning(
         Err(unavailable) => return session::unavailable(&unavailable),
     };
     let form_token = session.form_token.clone();
+    // Where the absolute end is the nearer and no press can move it, through
+    // a provider or at the cap, only signing in again is offered.
+    let absolute_nearer = session.absolute_ends_at_ns() <= session.idle_ends_at_ns();
+    let capped = at_cap(&session);
+    let only_again = absolute_nearer && (capped || !can_extend(&app));
     let sentence = [
         Outcome::PastCap,
         Outcome::SignInAgain,
@@ -288,7 +323,12 @@ async fn warning(
     .into_iter()
     .find(|outcome| outcome.as_str() == said.said)
     .map(Outcome::sentence)
-    .unwrap_or_default();
+    .filter(|sentence| !sentence.is_empty())
+    .unwrap_or(if only_again && capped {
+        CAP_SENTENCE
+    } else {
+        ""
+    });
     let told = if sentence.is_empty() {
         String::new()
     } else {
@@ -297,14 +337,28 @@ async fn warning(
     let minutes = ((session.absolute_ends_at_ns().min(session.idle_ends_at_ns()) - now).max(0)
         / (60 * 1_000_000_000))
         .max(1);
+    // The form token is kept on the page either way: the page's script
+    // finds the session by it.
+    let offer = if only_again {
+        format!(
+            "<input type=\"hidden\" name=\"form_token\" value=\"{token}\">\
+             <p><a class=\"button primary\" href=\"/sign-in\">Sign in again as {name}</a></p>",
+            token = escape(&form_token),
+            name = escape(&session.display_name),
+        )
+    } else {
+        format!(
+            "<form method=\"post\" action=\"{STAY_PATH}\">\
+             <input type=\"hidden\" name=\"form_token\" value=\"{token}\">\
+             <button type=\"submit\" class=\"primary\">Stay signed in</button></form>\
+             <p class=\"hint\"><a href=\"/sign-in\">Sign in again</a></p>",
+            token = escape(&form_token),
+        )
+    };
     let body = format!(
         "<section class=\"session-warning-page\" data-session-warning>\
          <h1>Your session ends in <span data-session-minutes>{minutes}</span> minutes.</h1>{told}\
-         <form method=\"post\" action=\"{STAY_PATH}\">\
-         <input type=\"hidden\" name=\"form_token\" value=\"{token}\">\
-         <button type=\"submit\" class=\"primary\">Stay signed in</button></form>\
-         <p class=\"hint\"><a href=\"/sign-in\">Sign in again</a></p></section>",
-        token = escape(&form_token),
+         {offer}</section>"
     );
     let mut response = Html(page("Your session", &body)).into_response();
     *response.status_mut() = StatusCode::OK;
