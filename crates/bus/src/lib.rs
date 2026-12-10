@@ -13,6 +13,44 @@
 //! publisher. Unbounded queueing turns one stuck subscriber into a stuck
 //! deployment, and blocking the publisher does the same thing faster.
 //!
+//! **Who re-sends what a full queue drops** (S11). Only events reach the two
+//! drop sites (`memory.rs`, `nats.rs`): an ask is answered through
+//! [`Bus::serve`] and never queued here. Each drop is counted in the
+//! subscription's [`DropCount`] and the backend's [`Backend::dropped`]. What
+//! each subscribed event loses is recovered by, test first:
+//!
+//! - **a reader's catch-up:** a store's change tail (`member::follow`, a page
+//!   missed read from the writer; member's tests,
+//!   `a_standby_follows_its_writers_tail_and_reads_a_page_it_missed`); and a
+//!   plugin's deliveries, where the sidecar puts a `Lost` in the stream and
+//!   the plugin reads the store since its last (sidecar `receive.rs`;
+//!   `a_bus_drop_is_said_with_no_count_and_no_row_which_is_every_row`);
+//! - **a sweep asking the record:** instrument-replaced at the street
+//!   (`sweep_replacements`; `a_missed_replacement_is_recovered_by_the_sweep`)
+//!   and at the book (`sweep_replacements`;
+//!   `a_replacement_the_event_never_brought_is_followed_by_the_sweep`);
+//! - **the publisher's next send of the whole:** the plugin report and the
+//!   unlinked external accounts, every 30 s (sidecar `report_forever`;
+//!   `a_report_goes_out_again_every_thirty_seconds_with_nothing_changed`);
+//!   the standing wants, every [`REDELIVER_STANDING_NS`] (lake's
+//!   `a_standing_want_is_delivered_again_under_its_id_so_a_restarted_data_plugin_resumes`);
+//!   the reference data the conductor pulls, each round
+//!   (`a_refresh_asks_each_template_after_its_highest_and_never_a_bare_after_version`)
+//!   and calendars daily
+//!   (`a_miss_is_pulled_once_and_handed_on_and_a_refresh_asks_after_the_highest`).
+//!
+//! Held from the latest and written to no store, re-sent by their publishers'
+//! loops, which no test times: component reports (`report_inward_forever`),
+//! the analytics coordinators' liveness, the data configuration (config,
+//! every minute), a plugin's configuration change (the sidecar reads it again
+//! within its refresh), and the missing-calendar asks (the instrument store
+//! asks again at its next miss). An analytics standing job hears its inputs
+//! again at their next change.
+//!
+//! What nothing re-sends, or no test shows re-sent, is listed in
+//! tools/code-structure.toml's `write_path_exceptions`, each with its
+//! `INTERIM(vNN): reason`.
+//!
 //! # Request-reply
 //!
 //! [`Bus::call`] is answered in-process by a handler registered with

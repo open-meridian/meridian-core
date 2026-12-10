@@ -839,6 +839,8 @@ impl NatsBackend {
                 // stream up behind one slow consumer and lost nothing that
                 // anyone could count; dropping loses this message for this
                 // subscriber alone, and says so.
+                // S11: counted in its DropCount and dropped(); re-sent by the event's re-sender
+                // (lib.rs, "Who re-sends what a full queue drops"), but write_path_exceptions.
                 match tx.try_send(Delivery { envelope, sequence }) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
