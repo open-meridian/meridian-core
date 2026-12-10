@@ -13,7 +13,7 @@ DOCKER := DOCKER_BUILDKIT=1 docker
         gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
-        build test test-store check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
+        build test test-store test-database store-suites check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
         interop e2e-book check-reference-cases reference-cases prompt-attacks lint fmt lock contract-diff up down demo network codegen check-codegen check-contract check-breaking advisories e2e-first-run claims-check claims-ledger e2e-harness-check
 
 help:
@@ -218,8 +218,8 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 # The fast gate (accepted 2026-11-07; the pre-push hook runs it): ten minutes
 # or less on a warm cache, because CI on the pull request runs everything and
 # the merge queue decides what reaches main. Every push runs the checks that
-# need no image -- the contract diff, the mirror, the boundaries, the clock,
-# the test targets, the claims ledger -- and RustSec's advisories; the rest
+# need no image -- the contract diff, the mirror, the tiers and the job map, the boundaries,
+# the clock, the test targets, the claims ledger -- and RustSec's advisories; the rest
 # only when a path the branch changed against PRE_PUSH_BASE maps to them here:
 #
 #   rust      cargo fmt --check, clippy and the debug build of the workspace,
@@ -229,6 +229,12 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 #             (Dockerfile.rust's fast). `crate` maps a path to the crate it is
 #             in, or else to the crates whose sources name it; `workspace` to
 #             every crate.
+#   store     the Postgres suites of those crates that have one, by test-store's
+#             own script and settings (tools/store-suites.sh), from the rust
+#             stage's build (Dockerfile.rust's store); none where the crates
+#             a change reaches include two or more stores (a crate with a
+#             suite that depends on no other crate with one), which it leaves
+#             to CI's test-store
 #   codegen   check-contract: the generated domain bindings, transitions,
 #             dictionary and typed operations, and deploy/contract/, against a
 #             fresh generation at the schema pin; core's protos against the
@@ -244,7 +250,11 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 # (tools/gate.py), and prints each stage's peak disk and time at the end.
 PRE_PUSH_BASE ?= origin/main
 PRE_PUSH_ALWAYS := checks
-PRE_PUSH_ORDER := checks rust codegen chart contract image
+PRE_PUSH_ORDER := checks rust store codegen chart contract image
+# store: the `postgres` suite of each crate whose unit tests the rust stage
+# runs and that has one (store-suites, below); none when those crates include
+# two or more stores.
+PRE_PUSH_SUITES := store=postgres
 PRE_PUSH_MAP := \
 	crates/*=crate \
 	deploy/*=crate \
@@ -285,7 +295,7 @@ PRE_PUSH_MAP := \
 	deploy/nats/*=image
 # The fast gate's budgets, GB above the start as GATE_BUDGETS; the rust stage
 # is charged like the compile, and the stages after it above what it left.
-PRE_PUSH_BUDGETS ?= checks=4 rust=9 codegen=4 chart=4 contract=9 image=9
+PRE_PUSH_BUDGETS ?= checks=4 rust=9 store=4 codegen=4 chart=4 contract=9 image=9
 PRE_PUSH_BUDGETS_COLD ?= rust=11 contract=11 image=11
 # The nextest filterset of the crates whose tests run; set by pre-push.
 PRE_PUSH_TESTS ?=
@@ -294,7 +304,7 @@ pre-push:
 	@$(PY) tools/pre_push.py --self-test >/dev/null
 	@mkdir -p .gate
 	@$(PY) tools/pre_push.py plan --base "$(PRE_PUSH_BASE)" --always "$(PRE_PUSH_ALWAYS)" \
-		--order "$(PRE_PUSH_ORDER)" --map "$(PRE_PUSH_MAP)" --out .gate/pre-push.plan
+		--order "$(PRE_PUSH_ORDER)" --map "$(PRE_PUSH_MAP)" --suites "$(PRE_PUSH_SUITES)" --out .gate/pre-push.plan
 	@began=$$(date +%s); \
 	eval "$(MAKE) --no-print-directory pre-push-run $$(cat .gate/pre-push.plan)" \
 		|| { echo "pre-push: FAILED after $$(( $$(date +%s) - began ))s" >&2; exit 1; }; \
@@ -325,10 +335,13 @@ pre-push-run: GATE_BUDGETS_COLD = $(PRE_PUSH_BUDGETS_COLD)
 pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 	@$(GATE) finish
 
-pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
+pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
 	@$(GATE) end rust
+pre-push-store:    gate-begin-store gate-mark-store store-suites
+	@$(GATE) release store
+	@$(GATE) end store
 pre-push-codegen:  gate-begin-codegen check-contract check-breaking
 	@$(GATE) end codegen
 pre-push-chart:    gate-begin-chart chart-check
@@ -346,6 +359,35 @@ fast-rust:
 		       | cut -c1-400 | head -160 >&2; \
 		     echo "-- the last 30 lines:" >&2; tail -n 30 .pre-push-rust.log | cut -c1-400 >&2; exit 1; }
 	@echo "rust OK: formatted, clippy clean, the workspace builds$(if $(PRE_PUSH_TESTS),$(comma) and the unit tests of $(words $(filter package%,$(PRE_PUSH_TESTS))) crate(s) pass,; no crate's tests selected)"
+
+# The fast gate's store stage (v31b item 7, stage 5b): the Postgres suites of
+# the crates a change reaches, when at most one of them is a store,
+# PRE_PUSH_SUITES_store (tools/pre_push.py --suites), by test-store's own
+# script and settings (tools/store-suites.sh),
+# on a fresh test database (test-database), from the rust stage's own build
+# (Dockerfile.rust's store) rather than the tests image. What they left
+# behind fails it, as it fails test-store (PO 65). STORE_BUILD passes the
+# build more, e.g. --no-cache-filter store to run a tree the cache has
+# already answered.
+TEST_DATABASE_URL := postgres://meridian:meridian@127.0.0.1:15434/meridian
+STORE_BUILD ?=
+store-suites: test-database
+	@[ -n "$(PRE_PUSH_SUITES_store)" ] || { echo "store-suites: no suite named (PRE_PUSH_SUITES_store)" >&2; exit 2; }
+	@status=0; \
+	$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target store --allow network.host \
+		--build-arg TEST_DATABASE_URL="$(TEST_DATABASE_URL)" \
+		--build-arg STORE_SUITES="$(PRE_PUSH_SUITES_store)" $(STORE_BUILD) \
+		--progress=plain $(VERDICT) . >.pre-push-store.log 2>&1 || status=$$?; \
+	sed -E 's/^#[0-9]+ [0-9.]+ //' .pre-push-store.log | grep '^store-suites: ' || true; \
+	if [ $$status != 0 ]; then \
+		echo "store FAILED. What failed, and the whole of it in .pre-push-store.log:" >&2; \
+		grep -E -A12 -e 'error(\[E[0-9]+\])?:' -e '---- .* stdout ----' -e ' (FAIL|TIMEOUT) \[' .pre-push-store.log \
+			| cut -c1-400 | head -200 >&2; \
+		echo "-- the last 30 lines:" >&2; tail -n 30 .pre-push-store.log | cut -c1-400 >&2; \
+	fi; \
+	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
+	[ $$status != 0 ] || echo "store OK: the Postgres suites of $(PRE_PUSH_SUITES_store) pass, one after another, as test-store runs them, and left nothing behind"; \
+	exit $$status
 
 gate-start:
 	@$(GATE) start --make-pid $$PPID --floor-start $(GATE_DISK_START) --floor-stop $(GATE_DISK_STOP) \
@@ -380,6 +422,8 @@ gate-mark-tests:
 	@$(GATE) mark tests postgres nats jetstream-a jetstream-b jetstream-c ldap ldap-tls
 gate-mark-stores:
 	@$(GATE) mark stores postgres
+gate-mark-store:
+	@$(GATE) mark store postgres
 
 ci-local-deep: ci-local
 
@@ -623,12 +667,20 @@ build:
 # The run's own output is kept, and on a failure the failing tests' is
 # printed from it: a run on CI is not repeatable at will, and a test that
 # fails once must be named by the run it failed in, not by a second one.
+#
+# UNIT_TESTS, the crates whose unit tests run: `all` (or empty) every crate's,
+# `none` none, else those named; a pull request's CI run passes its plan's
+# (tools/ci_tier.py, from the workspace graph), the merge queue's all.
+UNIT_TESTS ?= all
+UNIT_TESTS_SOME = $(filter-out all,$(or $(strip $(UNIT_TESTS)),all))
+WIRING := run-tests -p meridian-conductor-bin --test it -- wiring::
+UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))),run-tests --workspace --lib && $(WIRING))
 test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
 	if docker run --rm -e NEXTEST_PROFILE=$(NEXTEST_PROFILE) -e MERIDIAN_JUNIT_DIR=/junit -v "$(CURDIR)/.junit:/junit" \
-	    $(TESTS_IMAGE) sh -c 'run-tests --workspace --lib && run-tests -p meridian-conductor-bin --test it -- wiring::' >$$log 2>&1; then \
-		rm -f $$log; echo "test OK: workspace tests pass"; \
+	    $(TESTS_IMAGE) sh -c '$(UNIT_TESTS_RUN)' >$$log 2>&1; then \
+		rm -f $$log; echo "test OK: $(if $(UNIT_TESTS_SOME),the unit tests of $(UNIT_TESTS),workspace tests) pass"; \
 	else \
 		echo "test FAILED; the failing tests and their output:" >&2; \
 		grep -E -e '---- .* stdout ----' -e 'panicked at' -e '^test .* FAILED$$' \
@@ -650,46 +702,43 @@ test: tests-image
 # run's rows, and a suite run over them is slower for it. The compose project
 # is named for the checkout's directory, so another checkout's run can share
 # it; the database is taken down only when nothing else of the project is
-# running, and the run refuses otherwise rather than pull it from under one.
-test-store: network tests-image
+# running, and the run refuses otherwise rather than pull it from under one
+# (test-database, which the fast gate's store stage starts from too).
+#
+# Which suites and how are tools/store-suites.sh's, the one definition the
+# fast gate's store stage runs too (decisions log 2026-12-08): one after
+# another, on the one test database, under the default test groups, every
+# test; here every suite, from the tests image.
+test-store: network tests-image test-database
 	@mkdir -p .junit
+	@status=0; \
+	$(COMPOSE_TEST) run --rm -T tests store-suites >.test-store.log 2>&1 || status=$$?; \
+	grep -h '^store-suites: ' .test-store.log || true; \
+	if [ $$status != 0 ]; then \
+		echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
+		tail -40 .test-store.log >&2; \
+		$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; \
+	fi
+	@$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before
+	@echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
+
+# A fresh test database, and what it held before the run in
+# .test-store-before: test-store's, and the fast gate's store stage's.
+test-database: network
 	@project="$$($(COMPOSE_TEST) config --format json | $(PY) -c 'import json, sys; print(json.load(sys.stdin)["name"])')" \
-		|| { echo "test-store FAILED: compose could not name its project" >&2; exit 1; }; \
+		|| { echo "test-database FAILED: compose could not name its project" >&2; exit 1; }; \
 	running="$$(docker ps --filter "label=com.docker.compose.project=$$project" \
 		--format '{{.Label "com.docker.compose.service"}}{{if eq (.Label "com.docker.compose.oneoff") "True"}} (a run){{end}}' \
 		| grep -vx postgres | sort -u | paste -sd, -)"; \
 	if [ -n "$$running" ]; then \
-		echo "test-store FAILED: compose project $$project has a run in flight ($$running); it starts from a fresh test database, so run it when that has ended" >&2; exit 1; \
+		echo "test-database FAILED: compose project $$project has a run in flight ($$running); a run starts from a fresh test database, so run it when that has ended" >&2; exit 1; \
 	fi; \
 	$(COMPOSE_TEST) down >/dev/null 2>&1 \
-		|| { echo "test-store FAILED: the test database left by an earlier run could not be taken down" >&2; exit 1; }
+		|| { echo "test-database FAILED: the test database left by an earlier run could not be taken down" >&2; exit 1; }
 	@$(COMPOSE_TEST) up -d --wait postgres >/dev/null 2>&1 \
 		&& $(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -Atc "$(STORE_LEFTOVERS)" \
 			>.test-store-before \
-		|| { echo "test-store FAILED: the test database could not be read before the run" >&2; exit 1; }
-	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-instrument --test postgres -p meridian-street --test postgres \
-			-p meridian-bor --test postgres -p meridian-lake --test postgres \
-			-p meridian-config --test postgres -p meridian-dashboard-bin --test postgres \
-		>.test-store.log 2>&1 \
-		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
-		     tail -40 .test-store.log >&2; grep -h 'SPEED lake' .test-store.log >&2; \
-		     $(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; }
-	@# The lake's speed check's figures, on every run, passing or not.
-	@grep -h 'SPEED lake' .test-store.log || echo "test-store: the lake's speed check said nothing"
-	@# The member's Postgres suites and the upgrade preflight's, each one binary
-	@# of modules selected by name, on their own: a filter after -- applies to
-	@# every binary a run selects, and would select none of the store suites'
-	@# tests above.
-	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-member --test postgres -p meridian-conductor-bin --test postgres \
-			-- grants:: waiting:: preflight:: probe:: serving:: scratch:: database_rights:: \
-		>>.test-store.log 2>&1 \
-		|| { echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
-		     tail -40 .test-store.log >&2; \
-		     $(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; }
-	@$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before
-	@echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
+		|| { echo "test-database FAILED: the test database could not be read before the run" >&2; exit 1; }
 
 # PO 65 (2026-11-17): each schema and database a store test makes beside the
 # test database's own is dropped by the test that made it, a failed test's

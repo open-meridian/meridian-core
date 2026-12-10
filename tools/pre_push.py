@@ -20,16 +20,28 @@ and the Rust stage then runs the unit tests of those crates and of every
 crate that depends on them, directly or not, from the workspace's own
 Cargo.toml files. Any other name is a stage of its own (pre-push-<name>).
 
+A stage named by --suites "<stage>=<test target>" runs that integration test
+target of each of those crates that has one (tests/<target>.rs, or
+tests/<target>/main.rs): `store=postgres` runs the Postgres suites of the
+crates a change reaches. A store's suite is one whose crate depends on no
+other crate with one (bor, config, instrument, lake and street today). A
+change whose tested crates include two or more stores runs none of them,
+whether it touched the stores or crates they depend on, such as their
+migrations: the stage is skipped, and names the suites it leaves to CI,
+which runs them all (decisions log 2026-12-08, selection A; 2026-12-10, o1).
+
 What changed is `git diff --name-only <base>...HEAD`, the base origin/main by
 default (PRE_PUSH_BASE). With no base to compare to, every stage is chosen,
 and the run says so.
 
     pre_push.py plan --map "<glob>=<stage> ..." --always "<stage> ..."
-                     [--base REF] [--order "<stage> ..."] --out FILE
+                     [--base REF] [--order "<stage> ..."]
+                     [--suites "<stage>=<test target> ..."] --out FILE
     pre_push.py --self-test
 
 Prints which stages were chosen and why, and writes FILE as make arguments:
-PRE_PUSH_STAGES="..." PRE_PUSH_TESTS="<nextest filterset>".
+PRE_PUSH_STAGES="..." PRE_PUSH_TESTS="<nextest filterset>", and for each
+--suites stage PRE_PUSH_SUITES_<stage>="<package> ...".
 """
 
 from __future__ import annotations
@@ -94,9 +106,11 @@ def parse_toml(path: pathlib.Path) -> dict:
     return data
 
 
-def workspace(root: pathlib.Path) -> tuple[dict[str, str], dict[str, set[str]]]:
+def workspace(root: pathlib.Path, tables: tuple[str, ...] = ("dependencies", "dev-dependencies", "build-dependencies"),
+              ) -> tuple[dict[str, str], dict[str, set[str]]]:
     """The workspace's crates, by directory under crates/ -> package name, and
-    each package's workspace dependencies (normal, dev and build)."""
+    each package's workspace dependencies in tables (normal, dev and build;
+    tools/job_map.py reads the linked ones alone)."""
     members = parse_toml(root / "Cargo.toml").get("workspace", {}).get("members", [])
     if isinstance(members, str):  # the fallback parser's flat value
         members = re.findall(r'"([^"]+)"', members) or [m.strip() for m in members.strip("[]").split(",")]
@@ -111,7 +125,7 @@ def workspace(root: pathlib.Path) -> tuple[dict[str, str], dict[str, set[str]]]:
     deps: dict[str, set[str]] = {}
     for name, manifest in manifests.items():
         found = set()
-        for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+        for table in tables:
             found |= {d for d in manifest.get(table, {}) if d in names}
         deps[name] = found - {name}
     return by_dir, deps
@@ -144,6 +158,34 @@ def naming(root: pathlib.Path, by_dir: dict[str, str], path: str) -> set[str]:
     return found
 
 
+def test_targets(root: pathlib.Path, by_dir: dict[str, str]) -> dict[str, set[str]]:
+    """Each package's integration test targets: tests/<name>.rs and
+    tests/<name>/main.rs, as cargo finds them."""
+    found: dict[str, set[str]] = {}
+    for directory, name in by_dir.items():
+        tests = root / "crates" / directory / "tests"
+        found[name] = {f.stem for f in tests.glob("*.rs")} | {m.parent.name for m in tests.glob("*/main.rs")}
+    return found
+
+
+def stores(deps: dict[str, set[str]], having: set[str]) -> set[str]:
+    """The stores among the crates having a suite: those that depend, directly
+    or not, on no other crate having one (bor, config, instrument, lake and
+    street today, as tools/check_test_targets.py holds them to be). Every
+    other crate with a suite reaches a store's through the graph."""
+    return {c for c in having if not any(c in dependents(deps, {h}) for h in having - {c})}
+
+
+def parse_suites(text: str) -> list[tuple[str, str]]:
+    suites = []
+    for pair in text.split():
+        stage, sep, target = pair.partition("=")
+        if not sep or not stage or not target:
+            sys.exit(f"pre-push: --suites entry '{pair}' is not <stage>=<test target>")
+        suites.append((stage, target))
+    return suites
+
+
 def parse_map(text: str) -> list[tuple[str, list[str]]]:
     rules = []
     for pair in text.split():
@@ -155,15 +197,18 @@ def parse_map(text: str) -> list[tuple[str, list[str]]]:
 
 
 def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[str],
-         order: list[str], paths: list[str] | None) -> tuple[list[str], list[str], list[str]]:
-    """(stages in order, crates whose tests run, lines saying why)."""
+         order: list[str], paths: list[str] | None, suites: list[tuple[str, str]] = (),
+         ) -> tuple[list[str], list[str], list[str], dict[str, list[str]]]:
+    """(stages in order, crates whose tests run, lines saying why, and each
+    suites stage's packages)."""
     # A Cargo workspace's crates only where the map names them: the same
     # tool serves the repositories with no Rust, or one crate.
     uses_crates = any(s in (CRATE, WORKSPACE) for _, ss in rules for s in ss)
     by_dir, deps = workspace(root) if uses_crates else ({}, {})
     every_stage = list(dict.fromkeys(always + [s for _, ss in rules for s in ss
                                                if s not in (CRATE, WORKSPACE)]
-                                     + ([RUST] if uses_crates else [])))
+                                     + ([RUST] if uses_crates else [])
+                                     + ([s for s, _ in suites] if uses_crates else [])))
     why: dict[str, list[str]] = {s: ["every push"] for s in always}
     crates: set[str] = set()
     because: dict[str, str] = {}
@@ -199,6 +244,21 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
                     else:
                         why.setdefault(stage, []).append(path)
     tested = dependents(deps, crates)
+    chosen: dict[str, list[str]] = {}
+    left: dict[str, str] = {}
+    if uses_crates:
+        targets = test_targets(root, by_dir)
+        for stage, target in suites:
+            having = sorted(c for c, ts in targets.items() if target in ts)
+            reached = sorted(c for c in tested if c in having)
+            reaching = sorted(c for c in reached if c in stores(deps, set(having)))
+            if len(reaching) >= 2:
+                why.pop(stage, None)
+                left[stage] = (f"{len(reaching)} stores' {target} suites are reached ({' '.join(reaching)}), "
+                               f"so none runs here: left to CI, which runs them all: {' '.join(reached)}")
+            elif reached:
+                chosen[stage] = reached
+                why.setdefault(stage, []).append(f"the {target} suites of {' '.join(reached)}")
     known = order + [s for s in every_stage if s not in order]
     stages = [s for s in known if s in why]
     for stage in known:
@@ -206,13 +266,15 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
         if reasons:
             shown = reasons if len(reasons) <= 4 else reasons[:4] + [f"and {len(reasons) - 4} more"]
             lines.append(f"pre-push: {stage:<9} RUN   {'; '.join(shown)}")
+        elif stage in left:
+            lines.append(f"pre-push: {stage:<9} skip  {left[stage]}")
         else:
             lines.append(f"pre-push: {stage:<9} skip  no changed path maps to it")
     if tested:
         rdeps = sorted(tested - crates)
         lines.append(f"pre-push: unit tests of {len(tested)} crate(s): {' '.join(sorted(crates))}"
                      + (f"; and, depending on them, {' '.join(rdeps)}" if rdeps else ""))
-    return stages, sorted(tested), lines
+    return stages, sorted(tested), lines, chosen
 
 
 def filterset(crates: list[str]) -> str:
@@ -228,10 +290,12 @@ def run_plan(args: argparse.Namespace) -> int:
     else:
         print(f"pre-push: {len(paths)} path(s) changed against {args.base} "
               f"(git diff --name-only {args.base}...HEAD)")
-    stages, crates, lines = plan(ROOT, rules, args.always.split(), args.order.split(), paths)
+    stages, crates, lines, chosen = plan(ROOT, rules, args.always.split(), args.order.split(), paths,
+                                         parse_suites(args.suites))
     print("\n".join(lines))
+    suites = "".join(f' PRE_PUSH_SUITES_{stage}="{" ".join(packages)}"' for stage, packages in chosen.items())
     pathlib.Path(args.out).write_text(
-        f'PRE_PUSH_STAGES="{" ".join(stages)}" PRE_PUSH_TESTS="{filterset(crates)}"\n')
+        f'PRE_PUSH_STAGES="{" ".join(stages)}" PRE_PUSH_TESTS="{filterset(crates)}"{suites}\n')
     return 0
 
 
@@ -257,31 +321,68 @@ def self_test() -> int:
             (root / "crates" / d / "src" / "lib.rs").write_text("")
         (root / "crates" / "sidecar" / "src" / "lib.rs").write_text(
             'const T: &str = include_str!("../../../deploy/topics.tsv");\n')
+        # Two crates with a Postgres suite, one a file and one a directory of
+        # modules, and a suite of another name.
+        for d, suite in (("sidecar", "postgres.rs"), ("lone", "postgres/main.rs"), ("bus", "nats.rs")):
+            (root / "crates" / d / "tests" / suite).parent.mkdir(parents=True, exist_ok=True)
+            (root / "crates" / d / "tests" / suite).write_text("")
         rules = parse_map("crates/*=crate deploy/*=crate Cargo.lock=workspace "
                           "proto/*=codegen,contract deploy/chart/*=chart")
-        order = ["checks", "rust", "codegen", "chart", "contract"]
+        order = ["checks", "rust", "store", "codegen", "chart", "contract"]
+        suites = parse_suites("store=postgres")
+        everything = ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]
+        # Both crates with a Postgres suite here are stores (neither depends
+        # on the other): a change reaching both runs none, the store stage
+        # skipped, its suites left to CI.
         cases = [
-            (["README.md"], ["checks"], []),
-            (["crates/sidecar/src/lib.rs"], ["checks", "rust"], ["meridian-sidecar", "meridian-sidecar-bin"]),
-            (["crates/bus/src/lib.rs"], ["checks", "rust"],
-             ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]),
-            (["deploy/topics.tsv"], ["checks", "rust"], ["meridian-sidecar", "meridian-sidecar-bin"]),
-            (["deploy/chart/values.yaml"], ["checks", "chart"], []),
-            (["proto/a.proto"], ["checks", "codegen", "contract"], []),
-            (["Cargo.lock"], ["checks", "rust"],
-             ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]),
-            (None, order, ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]),
+            (["README.md"], ["checks"], [], None),
+            (["crates/sidecar/src/lib.rs"], ["checks", "rust", "store"],
+             ["meridian-sidecar", "meridian-sidecar-bin"], ["meridian-sidecar"]),
+            (["crates/sidecar-bin/src/lib.rs"], ["checks", "rust"], ["meridian-sidecar-bin"], None),
+            (["crates/lone/tests/postgres/main.rs"], ["checks", "rust", "store"],
+             ["meridian-lone"], ["meridian-lone"]),
+            (["crates/bus/src/lib.rs"], ["checks", "rust"], everything, None),
+            (["deploy/topics.tsv"], ["checks", "rust", "store"],
+             ["meridian-sidecar", "meridian-sidecar-bin"], ["meridian-sidecar"]),
+            (["deploy/chart/values.yaml"], ["checks", "chart"], [], None),
+            (["proto/a.proto"], ["checks", "codegen", "contract"], [], None),
+            (["Cargo.lock"], ["checks", "rust"], everything, None),
+            (None, [s for s in order if s != "store"], everything, None),
         ]
-        for paths, want_stages, want_crates in cases:
-            stages, tested, _ = plan(root, rules, ["checks"], order, paths)
-            if stages != want_stages or tested != want_crates:
-                problems.append(f"{paths}: got {stages} {tested}, want {want_stages} {want_crates}")
-        stages, tested, _ = plan(root, parse_map("src/*=test docs/*=docs"), ["lint"],
-                                 ["lint", "test", "docs"], ["src/a.py", "README.md"])
+        for paths, want_stages, want_crates, want_suites in cases:
+            stages, tested, lines, chosen = plan(root, rules, ["checks"], order, paths, suites)
+            if stages != want_stages or tested != want_crates or chosen.get("store") != want_suites:
+                problems.append(f"{paths}: got {stages} {tested} {chosen}, "
+                                f"want {want_stages} {want_crates} {want_suites}")
+            if want_crates == everything and not any("left to CI" in line for line in lines):
+                problems.append(f"{paths}: both stores reached, and no line says their suites are left to CI")
+        # This workspace's own graph: a change whose tested crates include
+        # two or more stores runs no suite here, and names those it leaves to
+        # CI; one store's suites run (decisions log 2026-12-10, o1).
+        bor_lake = ["meridian-bor", "meridian-conductor-bin", "meridian-dashboard-bin", "meridian-lake",
+                    "meridian-member"]
+        for touched, want, left in (
+            (["bor", "lake"], None, bor_lake),
+            (["bor-migrations", "lake-migrations"], None, bor_lake),
+            (["bor", "dashboard-sign-in"],
+             ["meridian-bor", "meridian-conductor-bin", "meridian-dashboard-bin", "meridian-member"], None),
+            (["instrument", "street"], None,
+             ["meridian-conductor-bin", "meridian-dashboard-bin", "meridian-instrument", "meridian-member",
+              "meridian-street"]),
+        ):
+            paths = [f"crates/{d}/src/lib.rs" for d in touched]
+            _, _, lines, chosen = plan(ROOT, parse_map("crates/*=crate"), ["checks"], order, paths, suites)
+            said = [line for line in lines if "left to CI" in line]
+            if chosen.get("store") != want:
+                problems.append(f"{' + '.join(touched)}: store runs {chosen.get('store')}, want {want}")
+            if left and not (said and all(s in said[0] for s in left)):
+                problems.append(f"{' + '.join(touched)}: no line names the suites left to CI, {' '.join(left)}")
+        stages, tested, _, _ = plan(root, parse_map("src/*=test docs/*=docs"), ["lint"],
+                                    ["lint", "test", "docs"], ["src/a.py", "README.md"])
         if stages != ["lint", "test"] or tested != []:
             problems.append(f"no crates: got {stages} {tested}")
-        stages, _, _ = plan(root, parse_map("src/*=test docs/*=docs"), ["lint"],
-                            ["lint", "test", "docs"], None)
+        stages, _, _, _ = plan(root, parse_map("src/*=test docs/*=docs"), ["lint"],
+                               ["lint", "test", "docs"], None)
         if stages != ["lint", "test", "docs"]:
             problems.append(f"no crates, no base: got {stages}")
     if filterset(["a", "b"]) != "package(a) | package(b)":
@@ -303,6 +404,7 @@ def main() -> int:
     p.add_argument("--always", default="")
     p.add_argument("--order", default="")
     p.add_argument("--base", default="origin/main")
+    p.add_argument("--suites", default="")
     p.add_argument("--out", required=True)
     args = parser.parse_args()
     return run_plan(args)

@@ -31,6 +31,7 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 # `rebuilding`), not a mutex of one process.
 [test-groups]
 lake-speed = { max-threads = 1 }
+config-speed = { max-threads = 1 }
 
 # The lake's speed check (crates/lake/tests/postgres.rs,
 # a_chains_latest_loads_one_row_per_series) runs alone: in its own group, and
@@ -42,6 +43,18 @@ lake-speed = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(meridian-lake) & binary(postgres) & test(=a_chains_latest_loads_one_row_per_series)'
 test-group = 'lake-speed'
+threads-required = 'num-test-threads'
+success-output = 'immediate'
+junit = { store-success-output = true }
+
+# The config store's capacity guard (crates/config/tests/postgres.rs,
+# the_store_keeps_two_thousand_versions_and_launches), a throughput floor as
+# the lake's is, runs alone the same way, in both places the suites run
+# (tools/store-suites.sh; decisions log 2026-12-08, "one definition"), its
+# bounds untouched; its figures printed on every run.
+[[profile.default.overrides]]
+filter = 'package(meridian-config) & binary(postgres) & test(=the_store_keeps_two_thousand_versions_and_launches)'
+test-group = 'config-speed'
 threads-required = 'num-test-threads'
 success-output = 'immediate'
 junit = { store-success-output = true }

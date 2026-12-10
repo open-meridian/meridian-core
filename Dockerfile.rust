@@ -144,6 +144,9 @@ FROM check AS compile
 COPY --from=nextest /usr/local/bin/cargo-nextest /usr/local/bin/cargo-nextest
 COPY .config/ .config/
 COPY tools/run-tests.sh /usr/local/bin/run-tests
+# The stores' Postgres suites as test-store runs them, and the fast gate's
+# store stage below (tools/store-suites.sh).
+COPY tools/store-suites.sh /usr/local/bin/store-suites
 RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=meridian-core-target,target=/w/target \
@@ -203,8 +206,11 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
 # compiled for the whole workspace, as `cargo test --workspace --lib` would,
 # so a selection never changes the features a dependency is built with, and
 # only the selection's run. Each step a layer of its own: a tree already
-# checked is answered from the build cache.
-FROM base AS fast
+# checked is answered from the build cache. The build is a stage of its own,
+# fast-build, which the store stage below starts from too: the gate frees
+# the build cache between its stages, and a store stage built on the unit
+# tests' layer ran them a second time.
+FROM base AS fast-build
 RUN rustup component add clippy rustfmt
 COPY --from=nextest /usr/local/bin/cargo-nextest /usr/local/bin/cargo-nextest
 COPY .config/ .config/
@@ -217,6 +223,8 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=meridian-core-target,target=/w/target \
     fresh-sources cargo build --workspace --locked
+
+FROM fast-build AS fast
 ARG FAST_TESTS=
 RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
@@ -224,6 +232,42 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     if [ -n "$FAST_TESTS" ]; then \
       fresh-sources cargo nextest run --workspace --locked --lib --no-tests=pass -E "$FAST_TESTS"; \
     fi
+
+# The fast gate's store stage (make pre-push-store; v31b item 7, stage 5b):
+# the Postgres suites of the stores a change reaches, by the script and the
+# settings test-store runs them with (tools/store-suites.sh: one after
+# another, on the one test database, every test), from the rust stage's own
+# build rather than the tests image: the suites' binaries compiled over its
+# cargo caches, as the whole workspace's tests are, so no dependency is built
+# with other features, and run where cargo built them (run-tests' list, in
+# place). On the build host's network, where compose publishes the test
+# database; the make target starts it fresh first and reads what the suites
+# left after. A tree already checked is answered from the build cache, as
+# the rust stage's tests are.
+FROM fast-build AS store
+COPY tools/run-tests.sh /usr/local/bin/run-tests
+COPY tools/store-suites.sh /usr/local/bin/store-suites
+ARG TEST_DATABASE_URL=
+ARG STORE_SUITES=
+RUN --network=host \
+    --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=meridian-core-target,target=/w/target \
+    [ -n "$STORE_SUITES" ] || { echo "store: no suite named (STORE_SUITES)" >&2; exit 2; }; \
+    export MERIDIAN_TESTS_DIR=/tmp/store MERIDIAN_TESTS_IN_PLACE=1 \
+           MERIDIAN_TEST_DATABASE_URL="$TEST_DATABASE_URL"; \
+    began=$(date +%s) \
+ && mkdir -p "$MERIDIAN_TESTS_DIR" \
+ && fresh-sources sh -c 'cargo test --workspace --locked --no-run --test postgres \
+      --message-format=json-render-diagnostics >/tmp/compiled.json \
+      && cargo nextest list --workspace --locked --test postgres --list-type binaries-only \
+           --message-format json >"$MERIDIAN_TESTS_DIR/binaries.json"' \
+ && run-tests collect </tmp/compiled.json \
+ && cargo metadata --format-version 1 --locked \
+      --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" >"$MERIDIAN_TESTS_DIR/cargo-metadata.json" \
+ && echo "store-suites: the Postgres suites compiled in $(( $(date +%s) - began ))s" \
+ && store-suites $STORE_SUITES \
+ && rm -rf /tmp/store /tmp/compiled.json
 
 # Published vulnerabilities in anything the workspace links, from the RustSec
 # advisory database, read fresh on every run. A prebuilt cargo-deny at a pinned
