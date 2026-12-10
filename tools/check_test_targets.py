@@ -36,7 +36,8 @@ a suite (tools/pre_push.py's `stores`, from the workspace graph): the fast
 gate's store stage runs no suite for a change reaching two or more of them.
 That derived set must be the design's five stores (book, lake, street,
 instrument and configuration), so a new edge between crates that changes it
-fails here by name (decisions log 2026-12-10, o1).
+fails here by name, so the change is seen and decided rather than made
+quietly by a new dependency.
 """
 
 import argparse
