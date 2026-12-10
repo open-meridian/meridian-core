@@ -695,7 +695,7 @@ async fn a_plugins_host_serves_none_of_the_dashboards_pages() {
         &[dashboard_cookie(&h)],
     )
     .await;
-    assert_eq!(posted.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(posted.status, StatusCode::SEE_OTHER, "back to sign in");
     for host in [
         "Bad_Name.plugins.meridian.test",
         "plugins.meridian.test",
@@ -2810,8 +2810,8 @@ async fn the_dashboard_and_a_plugins_host_mark_an_ended_session_with_one_header(
 /// said and not `navigate` -- is told its session ended with the host's
 /// marked 401 whatever its method, a page's `fetch` POST as much as its
 /// GET: it was given an unmarked page of HTML, which the kit could not tell
-/// from a plugin's own 401. A POST that says no mode, or a form's POST
-/// navigation, is answered the page as before, unmarked.
+/// from a plugin's own 401. A request that says no mode, or a navigation,
+/// of any method, gets the sign-in redirect, as a GET does (access spec).
 #[tokio::test]
 async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
     let h = harness(&[INSTANCE]).await;
@@ -2851,13 +2851,14 @@ async fn a_scripts_request_of_any_method_after_its_session_ended_is_told_so() {
             assert_eq!(said, serde_json::json!({"error": "not signed in"}));
         }
     }
-    for mode in [None, Some("navigate")] {
-        let answer = asked(Method::POST, mode).await;
-        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{mode:?}");
-        assert!(
-            answer.headers().get(SESSION_ENDED_HEADER).is_none(),
-            "{mode:?}"
-        );
+    let back = format!("https://{DASHBOARD}/plugins/{INSTANCE}/enter");
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
+        for mode in [None, Some("navigate")] {
+            let answer = asked(method.clone(), mode).await;
+            assert_eq!(answer.status(), StatusCode::SEE_OTHER, "{method} {mode:?}");
+            assert_eq!(answer.headers()[LOCATION], back.as_str(), "no path");
+            assert!(answer.headers().get(SESSION_ENDED_HEADER).is_none());
+        }
     }
     assert!(
         h.reached.lock().unwrap().is_empty(),
@@ -2958,9 +2959,8 @@ async fn the_icon_is_served_on_the_plugins_host_and_the_dashboards_to_anybody_an
         "the plugin never saw it"
     );
     // A page the dashboard draws on the plugin's host links it: here, the
-    // one telling somebody posting with no session to open the plugin from
-    // the dashboard again.
-    let drawn = send(&h.app, PLUGIN_HOST, Method::POST, "/", &[]).await;
+    // one telling somebody whose link was used to open the plugin again.
+    let drawn = get(&h.app, PLUGIN_HOST, "/.meridian/enter?code=x", &[]).await;
     assert_eq!(drawn.status, StatusCode::UNAUTHORIZED);
     assert!(
         drawn.body.contains(crate::brand::LINKS),
@@ -4065,7 +4065,7 @@ async fn a_plugin_pages_session_outlives_a_dashboard_restart_and_its_form_posts(
         &[plugin_session],
     )
     .await;
-    assert_eq!(after.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(after.status, StatusCode::SEE_OTHER, "back to sign in");
 }
 
 #[tokio::test]
@@ -4089,5 +4089,5 @@ async fn without_a_table_a_restart_still_ends_a_plugin_pages_session() {
         &[plugin_session],
     )
     .await;
-    assert_eq!(posted.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(posted.status, StatusCode::SEE_OTHER, "back to sign in");
 }

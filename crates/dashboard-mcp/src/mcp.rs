@@ -137,7 +137,7 @@ fn unavailable(unavailable: Unavailable) -> Response {
     tracing::error!(%unavailable, "a delegation could not be read for /mcp");
     answered(
         StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error": "temporarily_unavailable", "error_description": unavailable.to_string()}),
+        json!({"error": "temporarily_unavailable", "error_description": Unavailable::SENTENCE}),
     )
 }
 

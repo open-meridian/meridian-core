@@ -34,6 +34,10 @@ pub enum Stale {
 #[derive(Default)]
 pub struct RecordsCache {
     held: Mutex<Option<(AccessRecords, i64)>>,
+    /// How many reads have been tried, answered or not: what a response
+    /// still open through a plugin's host is checked again on, every 30
+    /// seconds as the reads are, with no timer of its own.
+    tried: tokio::sync::watch::Sender<u64>,
 }
 
 impl RecordsCache {
@@ -49,10 +53,28 @@ impl RecordsCache {
             Some((records, _)) => Ok(records.clone()),
         }
     }
+
+    /// A read was tried, whether or not it was answered.
+    pub fn tried(&self) {
+        self.tried
+            .send_modify(|reads| *reads = reads.wrapping_add(1));
+    }
+
+    /// Each read tried from now on, as it is.
+    pub fn reads(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tried.subscribe()
+    }
 }
 
-/// Ask the conductor once, and keep the answer when there is one.
+/// Ask the conductor once, and keep the answer when there is one; said as
+/// tried either way.
 pub async fn refresh(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), String> {
+    let read = read(bus, cache, clock).await;
+    cache.tried();
+    read
+}
+
+async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), String> {
     let (_, bytes) = bus
         .call(
             ACCESS_RECORDS,
@@ -108,6 +130,40 @@ mod tests {
             cache.current(T0 + CEILING_NS + 1).is_ok(),
             "a fresh read restores it"
         );
+    }
+
+    /// What a response still open through a plugin's host is checked again
+    /// on: every read tried, a refused one too, since records unread for
+    /// 10 minutes are a reason to end it.
+    #[tokio::test]
+    async fn a_read_is_said_as_tried_whether_or_not_it_is_answered() {
+        let clock = meridian_clock::ManualClock::at(T0);
+        let bus = Bus::single(
+            "dashboard-1",
+            Arc::new(meridian_bus::MemoryBackend::new()),
+            Arc::new(meridian_clock::ManualClock::at(T0)),
+        );
+        let cache = RecordsCache::default();
+        let mut reads = cache.reads();
+        assert!(!reads.has_changed().unwrap());
+        assert!(
+            refresh(&bus, &cache, &clock).await.is_err(),
+            "nobody serves it"
+        );
+        assert!(
+            reads.has_changed().unwrap(),
+            "a refused read is a read tried"
+        );
+        reads.mark_unchanged();
+        bus.serve(ACCESS_RECORDS, |_| {
+            Ok((
+                "meridian.v1.AccessRecords".into(),
+                AccessRecords::default().encode_to_vec(),
+            ))
+        });
+        refresh(&bus, &cache, &clock).await.unwrap();
+        assert!(reads.has_changed().unwrap());
+        assert!(cache.current(T0).is_ok());
     }
 
     #[test]

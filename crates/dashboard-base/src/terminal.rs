@@ -57,6 +57,13 @@ pub fn hashed(token: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unavailable(pub String);
 
+impl Unavailable {
+    /// What a reader is told: a fixed sentence, since what the store's
+    /// driver said is the log's, not a reader's (batch o, o3).
+    pub const SENTENCE: &'static str =
+        "the dashboard's store could not be read just now; try again shortly";
+}
+
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "the dashboard's store could not be read: {}", self.0)

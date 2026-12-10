@@ -146,31 +146,14 @@ impl Came {
     /// The person, if the session is still live; touched, since this is
     /// them using it. An error only when a terminal's could not be asked
     /// about, which is not the same as its having ended.
-    async fn who(&self, app: &Admin, now_ns: i64) -> Result<Option<Who>, Unavailable> {
-        Ok(match self {
-            Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns)?.map(|s| Who {
-                subject: s.subject,
-                display_name: s.display_name,
-                directory_groups: s.directory_groups,
-                covers: None,
-                delegation: None,
-            }),
-            Came::Delegation(id) => app
-                .delegations
-                .delegation(id)
-                .await?
-                .filter(|d| d.refusal(now_ns, crate::admin::groups_bound(app)).is_none())
-                .map(|d| Who {
-                    subject: d.subject,
-                    display_name: d.display_name,
-                    directory_groups: d.directory_groups,
-                    covers: Some(d.covers),
-                    delegation: Some(Delegated {
-                        id: d.id,
-                        client_name: d.client_name,
-                    }),
-                }),
-        })
+    async fn who(
+        &self,
+        app: &Admin,
+        now_ns: i64,
+    ) -> Result<Option<(Who, Option<i64>)>, Unavailable> {
+        let bound = crate::admin::groups_bound(app);
+        self.named(&app.sessions, &app.delegations, bound, now_ns, true)
+            .await
     }
 
     async fn is_live(
@@ -2095,18 +2078,21 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     let key = cookie(app, request.headers(), PLUGIN_COOKIE);
     let came = match key.as_deref().map(|key| plugins.entered(key, instance)) {
         Some(Ok(came)) => came,
-        Some(Err(unavailable)) => return not_now(&unavailable.to_string()),
+        Some(Err(unavailable)) => return not_now(&unavailable),
         None => None,
     };
-    let level = came.as_ref().map(|(_, level)| *level);
-    let session = match came {
-        Some((came, _)) => match came.who(app, now).await {
+    let (came, level) = (
+        came.as_ref().map(|(came, _)| came.clone()),
+        came.map(|(_, l)| l),
+    );
+    let session = match &came {
+        Some(came) => match came.who(app, now).await {
             Ok(who) => who,
-            Err(unavailable) => return not_now(&unavailable.to_string()),
+            Err(unavailable) => return not_now(&unavailable),
         },
         None => None,
     };
-    let (Some(session), Some(level)) = (session, level) else {
+    let (Some((session, started_at_ns)), Some(level), Some(came)) = (session, level, came) else {
         if let Some(key) = &key {
             plugins.leave(key);
         }
@@ -2132,6 +2118,15 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     };
     let opened_level = opened.level;
     let mut claims = opened.claims(&session, instance, now);
+    // Every answer relayed is checked again while it is open (decisions/015).
+    let mut still = recheck::Recheck::of(
+        app,
+        came,
+        instance,
+        level,
+        recheck::routed(claims.clone()),
+        started_at_ns,
+    );
     // The person's own values (W6.31), under Open and View, never Manage.
     if matches!(opened_level, AccessLevel::Write | AccessLevel::Read) {
         claims.own_settings =
@@ -2192,7 +2187,7 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
             ));
         }
     };
-    match prepared {
+    let answered = match prepared {
         // The person's request to the act's own route from the page opened
         // from it settles it on the plugin's answer (W6.27).
         Some(kept) => {
@@ -2201,8 +2196,12 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
             )
             .await
         }
-        None => forward(plugins, instance, request, assertion).await,
-    }
+        None => match still.forward(plugins, instance, request, assertion).await {
+            Ok(answered) => answered,
+            Err(ended) => return ended,
+        },
+    };
+    still.over(answered)
 }
 
 /// Somebody on a plugin's host with no session there, or one whose dashboard
@@ -2215,9 +2214,10 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
 /// A script's request -- `Sec-Fetch-Mode` said and not `navigate`, of any
 /// method -- is told so ([`signed_out`]) rather than sent a page's redirect
 /// it cannot follow, or a page of HTML it cannot tell from a plugin's own
-/// 401 (batch k1 item 1, batch n); anything else that is not a GET or HEAD
-/// is refused as a page, unmarked, and a GET or HEAD that does not say its
-/// mode is sent back as a page is, as before.
+/// 401 (batch k1 item 1, batch n). A navigation, or a request that does not
+/// say its mode, of any method, gets the sign-in redirect (the access spec,
+/// "When a session ends"): a form's POST comes back at the plugin's first
+/// page, since the address it posted to is not a page it was on.
 fn again(
     plugins: &Plugins,
     instance: &str,
@@ -2227,14 +2227,7 @@ fn again(
     if by_a_script(request.headers()) {
         return signed_out();
     }
-    let method = request.method();
-    if method != Method::GET && method != Method::HEAD {
-        return said(
-            StatusCode::UNAUTHORIZED,
-            "Signed out",
-            "Open this plugin from the dashboard again.",
-        );
-    }
+    let a_page = matches!(*request.method(), Method::GET | Method::HEAD);
     let in_a_window = request
         .headers()
         .get("sec-fetch-dest")
@@ -2243,7 +2236,7 @@ fn again(
         .uri()
         .path_and_query()
         .map(|p| p.as_str())
-        .filter(|path| page_path(path).is_ok())
+        .filter(|path| a_page && page_path(path).is_ok())
         .unwrap_or("/");
     let back = if in_a_window {
         format!("{}/plugins/{instance}", plugins.dashboard_origin())
@@ -2266,9 +2259,11 @@ fn again(
 
 /// A session that could not be read, its table briefly away: refused for
 /// now, 503 with a retry-after and kept by no cache -- never the host's
-/// marker of an ended session, since nobody's has ended (batch n).
-fn not_now(sentence: &str) -> Response {
-    let mut response = refused(sentence);
+/// marker of an ended session, since nobody's has ended (batch n). Said in
+/// a fixed sentence; what the store's driver said is the log's.
+fn not_now(unavailable: &Unavailable) -> Response {
+    tracing::warn!(%unavailable, "a session on a plugin's host could not be read");
+    let mut response = refused(Unavailable::SENTENCE);
     let headers = response.headers_mut();
     headers.insert(RETRY_AFTER, HeaderValue::from_static(SESSIONS_AGAIN_AFTER));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2326,7 +2321,10 @@ async fn enter(
             match came.is_live(&app.sessions, &app.delegations, now).await {
                 Ok(true) => Some((came, level, prepared)),
                 Ok(false) => None,
-                Err(unavailable) => return refused(&unavailable.to_string()),
+                Err(unavailable) => {
+                    tracing::warn!(%unavailable, "a plugin page's way in could not be checked");
+                    return refused(Unavailable::SENTENCE);
+                }
             }
         }
         None => None,
@@ -2456,3 +2454,4 @@ pub(crate) async fn forward(
 }
 
 pub mod kept;
+mod recheck;

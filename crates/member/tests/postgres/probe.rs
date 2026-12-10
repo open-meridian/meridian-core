@@ -97,3 +97,36 @@ fn a_late_scrub_in_any_of_a_stores_databases_is_said_naming_its_database() {
         "database 0's own"
     );
 }
+
+/// Review finding F7, folded in: a database past the first that does not
+/// answer a session is said, as the database path says it of the first --
+/// its address and why, never its credentials. It was passed over, and the
+/// oldest "not complete since" was taken from the others alone.
+#[test]
+fn a_database_past_the_first_that_does_not_answer_is_said() {
+    use meridian_clock::Clock as _;
+    let base = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
+    let tag = format!(
+        "probe_unread_{}_{}",
+        std::process::id(),
+        meridian_clock::SystemClock.now_ns() % 1_000_000_007
+    );
+    let first = meridian_changes::scratch::Scratch::schema(&base, &tag);
+    let mut client = postgres::Client::connect(&first, postgres::NoTls).unwrap();
+    client
+        .batch_execute(&meridian_changes::integrity::tables_sql("lake"))
+        .unwrap();
+    // Nothing listens on port 1.
+    let urls = vec![
+        first.to_string(),
+        "postgres://meridian:not-to-be-said@127.0.0.1:1/meridian".to_string(),
+    ];
+    let (said, unread) = meridian_member::probe::integrity_and_unread(&urls, "lake");
+    assert!(said.is_some(), "database 0's own is said");
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert!(
+        unread[0].starts_with("database 1: 127.0.0.1:1 "),
+        "{unread:?}"
+    );
+    assert!(!unread[0].contains("not-to-be-said"), "{unread:?}");
+}

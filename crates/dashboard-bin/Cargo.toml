@@ -57,4 +57,6 @@ meridian-changes = { path = "../changes", features = ["scratch"] }
 meridian-sidecar = { path = "../sidecar" }
 tonic.workspace = true
 tower = { version = "0.5", features = ["util"] }
+# A stand-in plugin's stream, open until it is let go of.
+futures-util.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

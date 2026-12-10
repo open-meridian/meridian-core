@@ -51,7 +51,13 @@ pub struct Paths {
 }
 
 /// `host:port` of a URL, nothing else of it: never a user or a password.
+/// A database given in libpq's key=value form is read for its `host` (or
+/// `hostaddr`) and `port` alone, and one naming neither is said in a fixed
+/// phrase, never as the string it was given in.
 pub fn address_of(url: &str, default_port: u16) -> Option<String> {
+    if !url.contains("://") && url.contains('=') {
+        return Some(key_value_address(url, default_port));
+    }
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
     let host_port = rest.split(['/', '?', ',']).next()?.trim();
@@ -66,6 +72,36 @@ pub fn address_of(url: &str, default_port: u16) -> Option<String> {
             Some(format!("{host}:{port}"))
         }
         _ => Some(format!("{host_port}:{default_port}")),
+    }
+}
+
+/// [`address_of`] for libpq's key=value form: the first host and port.
+fn key_value_address(given: &str, default_port: u16) -> String {
+    let joined = given
+        .split('=')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("=");
+    let value = |key: &str| {
+        joined
+            .split_whitespace()
+            .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+            .map(|value| {
+                value
+                    .trim_matches('\'')
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|value| !value.is_empty())
+    };
+    match value("host").or_else(|| value("hostaddr")) {
+        Some(host) => {
+            let port = value("port").unwrap_or_else(|| default_port.to_string());
+            format!("{host}:{port}")
+        }
+        None => "an address in a form the probe cannot read".into(),
     }
 }
 
@@ -228,31 +264,63 @@ fn session(
 /// loop and its run kept in that database: database 0's, with the oldest
 /// "not complete since" of all of them in its place, and, with several,
 /// `not_complete_database` naming the database it is in (review finding
-/// F7). Each read at once, in a session of its own; one that cannot be
-/// read says nothing; none where database 0 cannot be.
+/// F7). Each read at once, in a session of its own; none where database 0
+/// cannot be.
 #[doc(hidden)]
 pub fn integrity_across(urls: &[String], record: &str) -> Option<Value> {
-    let read: Vec<Option<Value>> = std::thread::scope(|scope| {
+    integrity_and_unread(urls, record).0
+}
+
+/// [`integrity_across`], and why each database past the first that did
+/// not answer a session did not, as the database path says it of the
+/// first (fold-in of review finding F7): one that is not read is said,
+/// never passed over.
+#[doc(hidden)]
+pub fn integrity_and_unread(urls: &[String], record: &str) -> (Option<Value>, Vec<String>) {
+    let read: Vec<Result<Option<Value>, String>> = std::thread::scope(|scope| {
         let reading: Vec<_> = urls
             .iter()
             .map(|url| scope.spawn(move || last_scrub(url, record)))
             .collect();
         reading
             .into_iter()
-            .map(|thread| thread.join().ok().flatten())
+            // A reader that stopped before it answered has not read its
+            // database: said as unread, never passed over as answered.
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err("its reader stopped before it answered".into()))
+            })
             .collect()
     });
-    let mut said = read.first()?.clone()?;
+    let unread = read
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(d, said)| {
+            said.as_ref()
+                .err()
+                .map(|why| format!("database {d}: {why}"))
+        })
+        .collect();
+    let Some(Ok(Some(mut said))) = read.first().cloned() else {
+        return (None, unread);
+    };
     if urls.len() > 1 {
         let oldest = read
             .iter()
             .enumerate()
-            .filter_map(|(d, said)| Some((d, said.as_ref()?["not_complete_since_ns"].as_i64()?)))
+            .filter_map(|(d, said)| {
+                Some((
+                    d,
+                    said.as_ref().ok()?.as_ref()?["not_complete_since_ns"].as_i64()?,
+                ))
+            })
             .min_by_key(|(_, since)| *since);
         said["not_complete_since_ns"] = json!(oldest.map(|(_, since)| since));
         said["not_complete_database"] = json!(oldest.map(|(d, _)| d));
     }
-    Some(said)
+    (Some(said), unread)
 }
 
 /// A store's databases past the first (step 3d): the integrity its
@@ -264,25 +332,47 @@ fn across_databases(found: &mut Value, store: &str, url: &str, record: &str) {
     if !databases.several() || found.get("integrity").is_none() {
         return;
     }
-    if let Some(said) = integrity_across(databases.urls(), record) {
+    let (said, unread) = integrity_and_unread(databases.urls(), record);
+    if let Some(said) = said {
         found["integrity"] = said;
+    }
+    if !unread.is_empty() {
+        found["ok"] = json!(false);
+        found["why"] = json!(unread.join("; "));
     }
 }
 
 /// The record's last scrub in the database at `url`, read in a session of
-/// its own within twice [`WITHIN`]: none where it cannot be read.
-fn last_scrub(url: &str, record: &str) -> Option<Value> {
+/// its own within twice [`WITHIN`]: none where the database answers and
+/// does not say, and why not, by its address alone, where it does not
+/// answer a session -- as the database path says it.
+fn last_scrub(url: &str, record: &str) -> Result<Option<Value>, String> {
+    let address = address_of(url, 5432).unwrap_or_else(|| "its address".into());
     let (url, record) = (url.to_string(), record.to_string());
-    within(WITHIN * 2, move || {
-        let mut config: postgres::Config = url.parse().ok()?;
+    let read = within(WITHIN * 2, move || {
+        let mut config: postgres::Config = url
+            .parse()
+            .map_err(|failed| format!("its URL did not read: {failed}"))?;
         config.connect_timeout(WITHIN);
         let named = meridian_changes::tls::names_ssl_mode(&url);
-        let (config, tls) = meridian_changes::tls::secured(config, named).ok()?;
-        let mut client = config.connect(tls).ok()?;
+        let (config, tls) = meridian_changes::tls::secured(config, named)
+            .map_err(|failed| format!("its TLS: {failed}"))?;
+        let mut client = config.connect(tls).map_err(|failed| {
+            failed
+                .as_db_error()
+                .map_or(failed.to_string(), |e| e.message().to_string())
+        })?;
         let now_ns = meridian_clock::Clock::now_ns(&*crate::clock());
-        meridian_changes::integrity::last(&mut client, &record, now_ns).ok()
-    })
-    .flatten()
+        Ok::<_, String>(meridian_changes::integrity::last(&mut client, &record, now_ns).ok())
+    });
+    match read {
+        Some(Ok(said)) => Ok(said),
+        Some(Err(failed)) => Err(format!("{address} refused a session: {failed}")),
+        None => Err(format!(
+            "{address} did not answer a session within {} s",
+            (WITHIN * 2).as_secs()
+        )),
+    }
 }
 
 /// How long the read of a member's partitions may take, within the
@@ -618,5 +708,20 @@ mod tests {
             Some("n1:4222")
         );
         assert_eq!(address_of("", 1), None);
+    }
+
+    /// A database given in libpq's key=value form: its address alone, and a
+    /// store's database past the first in that form that is not read is
+    /// said without its password or the string it was given in.
+    #[test]
+    fn a_key_value_address_carries_neither_its_password_nor_its_string() {
+        let given = "host=127.0.0.1 port=1 user=app password=s3cret dbname=meridian";
+        assert_eq!(address_of(given, 5432).as_deref(), Some("127.0.0.1:1"));
+        let (_, unread) = integrity_and_unread(&[given.to_string(), given.to_string()], "lake");
+        let why = unread.join("; ");
+        assert!(why.starts_with("database 1: 127.0.0.1:1 "), "{why}");
+        assert!(!why.contains("s3cret"), "{why}");
+        assert!(!why.contains(given), "{why}");
+        assert!(!why.contains("user=app"), "{why}");
     }
 }

@@ -136,7 +136,7 @@ fn unavailable(unavailable: Unavailable) -> Box<Response> {
     tracing::error!(%unavailable, "a terminal credential could not be read");
     Box::new(json(
         StatusCode::SERVICE_UNAVAILABLE,
-        serde_json::json!({"error": "temporarily_unavailable", "error_description": unavailable.to_string()}),
+        serde_json::json!({"error": "temporarily_unavailable", "error_description": Unavailable::SENTENCE}),
     ))
 }
 
