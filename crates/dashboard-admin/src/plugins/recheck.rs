@@ -40,14 +40,15 @@ use crate::admin::Admin;
 use crate::clock::Clock;
 use crate::delegation::Delegations;
 use crate::records::RecordsCache;
-use crate::session::Sessions;
+use crate::session::{Sessions, ABSOLUTE_NS};
 use crate::terminal::Unavailable;
 
 impl Came {
-    /// The person, if the session is still live: touched where `touching`,
-    /// since that is them using it, and otherwise only read. An error only
-    /// when a table could not be asked, which is not the same as its having
-    /// ended.
+    /// The person, if the session is still live, and when the dashboard
+    /// session it came from started, for a browser's: touched where
+    /// `touching`, since that is them using it, and otherwise only read. An
+    /// error only when a table could not be asked, which is not the same as
+    /// its having ended.
     pub(super) async fn named(
         &self,
         sessions: &Sessions,
@@ -55,7 +56,7 @@ impl Came {
         groups_bound: Option<i64>,
         now_ns: i64,
         touching: bool,
-    ) -> Result<Option<Who>, Unavailable> {
+    ) -> Result<Option<(Who, Option<i64>)>, Unavailable> {
         Ok(match self {
             Came::Browser(hash) => {
                 let session = if touching {
@@ -63,27 +64,33 @@ impl Came {
                 } else {
                     sessions.peek_hashed(hash, now_ns)?
                 };
-                session.map(|s| Who {
-                    subject: s.subject,
-                    display_name: s.display_name,
-                    directory_groups: s.directory_groups,
-                    covers: None,
-                    delegation: None,
+                session.map(|s| {
+                    let who = Who {
+                        subject: s.subject,
+                        display_name: s.display_name,
+                        directory_groups: s.directory_groups,
+                        covers: None,
+                        delegation: None,
+                    };
+                    (who, Some(s.started_at_ns))
                 })
             }
             Came::Delegation(id) => delegations
                 .delegation(id)
                 .await?
                 .filter(|d| d.refusal(now_ns, groups_bound).is_none())
-                .map(|d| Who {
-                    subject: d.subject,
-                    display_name: d.display_name,
-                    directory_groups: d.directory_groups,
-                    covers: Some(d.covers),
-                    delegation: Some(Delegated {
-                        id: d.id,
-                        client_name: d.client_name,
-                    }),
+                .map(|d| {
+                    let who = Who {
+                        subject: d.subject,
+                        display_name: d.display_name,
+                        directory_groups: d.directory_groups,
+                        covers: Some(d.covers),
+                        delegation: Some(Delegated {
+                            id: d.id,
+                            client_name: d.client_name,
+                        }),
+                    };
+                    (who, None)
                 }),
         })
     }
@@ -117,6 +124,10 @@ struct Check {
     instance: String,
     level: AccessLevel,
     routed: CallerClaims,
+    /// When the dashboard session it came from started, for a browser's:
+    /// its 12 hours end it whatever the sessions' table answers, since no
+    /// table is needed to know them.
+    started_at_ns: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,13 +140,15 @@ enum Verdict {
 
 impl Recheck {
     /// For a response opened now, from `came`, at `level`, under the claims
-    /// `routed` gives.
+    /// `routed` gives, its dashboard session started at `started_at_ns`
+    /// where it came from a browser.
     pub(super) fn of(
         app: &Admin,
         came: Came,
         instance: &str,
         level: AccessLevel,
         routed: CallerClaims,
+        started_at_ns: Option<i64>,
     ) -> Recheck {
         Recheck {
             reads: app.records.reads(),
@@ -149,6 +162,7 @@ impl Recheck {
                 instance: instance.to_string(),
                 level,
                 routed,
+                started_at_ns,
             },
         }
     }
@@ -216,6 +230,12 @@ impl Check {
 
     async fn verdict(&self) -> Verdict {
         let now = self.clock.now_ns();
+        if self
+            .started_at_ns
+            .is_some_and(|started| now - started > ABSOLUTE_NS)
+        {
+            return Verdict::Ended;
+        }
         let Ok(records) = self.records.current(now) else {
             return Verdict::Ended;
         };
@@ -230,7 +250,7 @@ impl Check {
             )
             .await
         {
-            Ok(Some(who)) => who,
+            Ok(Some((who, _))) => who,
             Ok(None) => return Verdict::Ended,
             Err(_) => return Verdict::Unknown,
         };

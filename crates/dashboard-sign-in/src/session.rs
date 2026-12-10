@@ -341,9 +341,11 @@ impl Sessions {
     /// The table is read every time, never answered from a held copy alone:
     /// another replica may have used the session since this one read it, which
     /// moves its idle end, or ended it. With the table away, a held copy within
-    /// both bounds stands, as for a find; otherwise it is Unavailable, never
+    /// both bounds stands, as for a find, and one past its 12 hours has ended,
+    /// as no other replica can move them; otherwise it is Unavailable, never
     /// "no session" -- that is the signal to sign in again, and a table briefly
-    /// away is no reason to (terminal's rule).
+    /// away is no reason to (terminal's rule). Past only the idle end by the
+    /// held copy is Unavailable too: another replica may have used it since.
     pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
         self.peek_hashed(&crate::terminal::hashed(key), now_ns)
     }
@@ -372,8 +374,11 @@ impl Sessions {
             Err(failed) => {
                 return match held {
                     Some(session) if within_bounds(&session, now_ns) => Ok(Some(session)),
+                    // Past its 12 hours: no table is needed to know it, and
+                    // no other replica's use moves them.
+                    Some(session) if now_ns - session.started_at_ns > ABSOLUTE_NS => Ok(None),
                     _ => Err(Unavailable(failed)),
-                }
+                };
             }
         };
         Ok(within_bounds(&session, now_ns).then_some(session))

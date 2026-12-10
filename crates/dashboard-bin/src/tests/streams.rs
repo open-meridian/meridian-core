@@ -489,11 +489,11 @@ async fn an_open_stream_ends_when_the_session_is_signed_out_on_another_replica()
     assert!(h.let_go().await, "the plugin's stream was never let go of");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_open_stream_ends_at_the_sessions_12_hours() {
+/// A harness with Ada signed in 12 hours less 10 seconds ago, and used
+/// just now.
+async fn ten_seconds_from_12_hours() -> Harness {
     let clock = Arc::new(ManualClock::at(SystemClock.now_ns()));
     let now = clock.now_ns();
-    // Signed in 12 hours less 10 seconds ago, and used just now.
     let key = crate::session::token();
     let table = Arc::new(Table::default());
     let session = Session {
@@ -507,7 +507,12 @@ async fn an_open_stream_ends_at_the_sessions_12_hours() {
     table
         .keep(&crate::terminal::hashed(&key), &session)
         .unwrap();
-    let h = harness(table, clock, Some(key)).await;
+    harness(table, clock, Some(key)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_at_the_sessions_12_hours() {
+    let h = ten_seconds_from_12_hours().await;
     let mut open = h.open().await;
     h.read_again(5 * SECOND_NS);
     h.send("still\n");
@@ -616,6 +621,32 @@ async fn an_open_stream_stays_open_while_the_sessions_table_is_away() {
     h.app.sessions.end(&h.key);
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
+}
+
+/// The 12 hours end a stream with the sessions' table away: no table is
+/// needed to know them, and no other replica can move them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_at_the_sessions_12_hours_while_the_table_is_away() {
+    let h = ten_seconds_from_12_hours().await;
+    let mut open = h.open().await;
+    h.table.away.store(true, Ordering::SeqCst);
+    h.read_again(30 * SECOND_NS);
+    cut_short(open.next().await);
+    assert!(h.let_go().await);
+}
+
+/// The same, after a sweep has let go of this replica's copy of the
+/// session: the stream still knows when the session started.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_at_the_sessions_12_hours_while_the_table_is_away_after_a_sweep() {
+    let h = ten_seconds_from_12_hours().await;
+    let mut open = h.open().await;
+    h.table.away.store(true, Ordering::SeqCst);
+    h.clock.advance(30 * SECOND_NS);
+    h.app.sessions.sweep(h.clock.now_ns());
+    h.read_again(0);
+    cut_short(open.next().await);
+    assert!(h.let_go().await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

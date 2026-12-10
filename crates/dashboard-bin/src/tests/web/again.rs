@@ -969,6 +969,38 @@ async fn another_replicas_use_is_read_before_a_held_copy_is_answered() {
 }
 
 #[tokio::test]
+async fn a_held_copy_past_the_12_hours_is_said_as_signed_out_with_the_table_away() {
+    use crate::session::ABSOLUTE_NS;
+    const SECOND: i64 = 1_000_000_000;
+    let store = Arc::new(Away::default());
+    // Signed in 12 hours less a minute ago, and held here from a use now.
+    let key = crate::session::token();
+    let started = Session {
+        subject: ADA.into(),
+        display_name: "Ada Park".into(),
+        directory_groups: vec![],
+        started_at_ns: T0 - ABSOLUTE_NS + 60 * SECOND,
+        last_seen_at_ns: T0,
+        form_token: String::new(),
+    };
+    store
+        .keep(&crate::terminal::hashed(&key), &started)
+        .unwrap();
+    let app = keeping_in(&store, T0);
+    let session = format!("__Host-{SESSION_COOKIE}={key}");
+    assert!(app.sessions.find(&key, T0).is_some());
+    // Two minutes on: past the 12 hours, and within the idle end.
+    let late = T0 + 2 * 60 * SECOND;
+    let late = reshaped(app, |sign_in| sign_in.clock = Arc::new(super::At(late)));
+    // No table is needed to know the 12 hours have passed, and no other
+    // replica can move them: ended, not unknown.
+    store.away.store(true, Ordering::SeqCst);
+    let answer = get_with(&late, SESSION, &session).await;
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(answer.headers()[SESSION_ENDED_HEADER], "true");
+}
+
+#[tokio::test]
 async fn the_marker_is_never_answered_to_a_navigation() {
     let app = app_with(Some(admins()), T0, T0);
     let key = app.sessions.start(ADA, "Ada Park", vec![], T0);

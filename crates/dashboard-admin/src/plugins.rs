@@ -146,7 +146,11 @@ impl Came {
     /// The person, if the session is still live; touched, since this is
     /// them using it. An error only when a terminal's could not be asked
     /// about, which is not the same as its having ended.
-    async fn who(&self, app: &Admin, now_ns: i64) -> Result<Option<Who>, Unavailable> {
+    async fn who(
+        &self,
+        app: &Admin,
+        now_ns: i64,
+    ) -> Result<Option<(Who, Option<i64>)>, Unavailable> {
         let bound = crate::admin::groups_bound(app);
         self.named(&app.sessions, &app.delegations, bound, now_ns, true)
             .await
@@ -2088,7 +2092,7 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
         },
         None => None,
     };
-    let (Some(session), Some(level), Some(came)) = (session, level, came) else {
+    let (Some((session, started_at_ns)), Some(level), Some(came)) = (session, level, came) else {
         if let Some(key) = &key {
             plugins.leave(key);
         }
@@ -2115,8 +2119,14 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     let opened_level = opened.level;
     let mut claims = opened.claims(&session, instance, now);
     // Every answer relayed is checked again while it is open (decisions/015).
-    let mut still =
-        recheck::Recheck::of(app, came, instance, level, recheck::routed(claims.clone()));
+    let mut still = recheck::Recheck::of(
+        app,
+        came,
+        instance,
+        level,
+        recheck::routed(claims.clone()),
+        started_at_ns,
+    );
     // The person's own values (W6.31), under Open and View, never Manage.
     if matches!(opened_level, AccessLevel::Write | AccessLevel::Read) {
         claims.own_settings =
