@@ -919,6 +919,9 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
     assert_eq!(answer.headers()["cache-control"], "no-store");
     let body: serde_json::Value = serde_json::from_str(&body_of(answer).await).unwrap();
     assert_eq!(body["error"], "temporarily_unavailable");
+    // A fixed sentence, never the store's own words (batch o, o3).
+    let said = "the sessions could not be read just now; try again shortly";
+    assert_eq!(body["error_description"], said, "{body}");
     assert!(body.get("person_marker").is_none());
 
     // The table back: answered.

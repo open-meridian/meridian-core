@@ -1044,6 +1044,9 @@ async fn sign_out(
 /// be read, in seconds.
 const UNAVAILABLE_RETRY_AFTER_S: &str = "5";
 
+/// What the session's own facts say when its table could not be read.
+const UNAVAILABLE_SENTENCE: &str = "the sessions could not be read just now; try again shortly";
+
 /// The session's own facts: `person_marker`, a value only the person signed in
 /// has in this deployment, for the desktop to tell whether whoever signs in
 /// again is the person whose windows it closed; `idle_ends_at_ms` and
@@ -1112,9 +1115,11 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
                         axum::http::header::RETRY_AFTER,
                         HeaderValue::from_static(UNAVAILABLE_RETRY_AFTER_S),
                     )],
+                    // A fixed sentence: what the store's driver said is the
+                    // log's, not a reader's (batch o, o3).
                     axum::Json(serde_json::json!({
                         "error": "temporarily_unavailable",
-                        "error_description": unavailable.to_string(),
+                        "error_description": UNAVAILABLE_SENTENCE,
                     })),
                 )
                     .into_response()
