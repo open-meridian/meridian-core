@@ -51,7 +51,13 @@ pub struct Paths {
 }
 
 /// `host:port` of a URL, nothing else of it: never a user or a password.
+/// A database given in libpq's key=value form is read for its `host` (or
+/// `hostaddr`) and `port` alone, and one naming neither is said in a fixed
+/// phrase, never as the string it was given in.
 pub fn address_of(url: &str, default_port: u16) -> Option<String> {
+    if !url.contains("://") && url.contains('=') {
+        return Some(key_value_address(url, default_port));
+    }
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
     let host_port = rest.split(['/', '?', ',']).next()?.trim();
@@ -66,6 +72,36 @@ pub fn address_of(url: &str, default_port: u16) -> Option<String> {
             Some(format!("{host}:{port}"))
         }
         _ => Some(format!("{host_port}:{default_port}")),
+    }
+}
+
+/// [`address_of`] for libpq's key=value form: the first host and port.
+fn key_value_address(given: &str, default_port: u16) -> String {
+    let joined = given
+        .split('=')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("=");
+    let value = |key: &str| {
+        joined
+            .split_whitespace()
+            .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+            .map(|value| {
+                value
+                    .trim_matches('\'')
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|value| !value.is_empty())
+    };
+    match value("host").or_else(|| value("hostaddr")) {
+        Some(host) => {
+            let port = value("port").unwrap_or_else(|| default_port.to_string());
+            format!("{host}:{port}")
+        }
+        None => "an address in a form the probe cannot read".into(),
     }
 }
 
@@ -672,5 +708,20 @@ mod tests {
             Some("n1:4222")
         );
         assert_eq!(address_of("", 1), None);
+    }
+
+    /// A database given in libpq's key=value form: its address alone, and a
+    /// store's database past the first in that form that is not read is
+    /// said without its password or the string it was given in.
+    #[test]
+    fn a_key_value_address_carries_neither_its_password_nor_its_string() {
+        let given = "host=127.0.0.1 port=1 user=app password=s3cret dbname=meridian";
+        assert_eq!(address_of(given, 5432).as_deref(), Some("127.0.0.1:1"));
+        let (_, unread) = integrity_and_unread(&[given.to_string(), given.to_string()], "lake");
+        let why = unread.join("; ");
+        assert!(why.starts_with("database 1: 127.0.0.1:1 "), "{why}");
+        assert!(!why.contains("s3cret"), "{why}");
+        assert!(!why.contains(given), "{why}");
+        assert!(!why.contains("user=app"), "{why}");
     }
 }
