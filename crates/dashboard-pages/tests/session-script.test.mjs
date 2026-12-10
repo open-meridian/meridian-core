@@ -315,6 +315,25 @@ test("a_refusal_from_the_providers_window_offers_signing_in_again", async () => 
   assert.deepEqual(shown.went, [], "a refusal ended nothing");
 });
 
+test("a_refusal_is_said_for_the_end_it_was_refused_at_not_for_the_next_session", async () => {
+  // Five minutes from the 12 hours, until another tab signs in again.
+  let end = START + 5 * MINUTE;
+  const shown = page({
+    respond: (path, method, now) =>
+      answer(200, { ...facts(now, 30 * MINUTE, end - now), opens_directory: true }),
+  });
+  await shown.settle();
+  await shown.hear({ facts: throughProvider(shown.now()), stayed: "not_confirmed" });
+  assert.ok(!shown.overlay().innerHTML.includes("data-stay"), shown.overlay().innerHTML);
+  // Signed in again in another tab: the same cookie, a new session's end.
+  end = shown.now() + 12 * 60 * MINUTE;
+  await shown.advance(12 * 60 * MINUTE - 10 * MINUTE);
+  const box = shown.overlay();
+  assert.ok(box && !box.hidden, "no warning drawn before the new end");
+  assert.ok(box.innerHTML.includes("data-stay"), box.innerHTML);
+  assert.ok(!box.innerHTML.includes("did not confirm"), box.innerHTML);
+});
+
 test("a_warning_page_says_what_the_providers_window_came_to", async () => {
   const shown = page({
     warningPage: true,

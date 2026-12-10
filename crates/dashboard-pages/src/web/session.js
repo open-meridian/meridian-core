@@ -63,6 +63,9 @@
     // The facts route says only the ends and the time: what else is known
     // stays.
     if (facts) for (var name in facts) if (!(name in next)) next[name] = facts[name];
+    // A refusal, and what was said of it, belong to the end it was pressed
+    // at: an end that moved is an extension or another session.
+    if (facts && next.absolute_ends_at_ms !== facts.absolute_ends_at_ms) { refused = false; said = ""; }
     facts = next;
     skew = next.now_ms - Date.now();
     if (share && channel) channel.postMessage({ facts: next });
