@@ -1,7 +1,7 @@
 //! A browser session's own record (decisions/031): how it ended, by whom
 //! and when, and each "Stay signed in" asked for.
 
-use super::{Resumed, Session, IDLE_NS};
+use super::{Resumed, Session};
 
 /// How a browser session ended, as its record says (decisions/031; the
 /// session-end record of 2026-12-10).
@@ -63,8 +63,8 @@ impl Ending {
     /// A clock's end of `session`, found at `now_ns`: which bound passed
     /// first, dated at that bound (its valid time), by nobody.
     pub fn lapsed(session: &Session, resumed: Resumed, now_ns: i64) -> Self {
-        let idle = resumed.last_use(session.last_seen_at_ns) + IDLE_NS;
-        let absolute = session.absolute_ends_at_ns();
+        let idle = resumed.last_use(session.last_seen_at_ns) + resumed.bounds.idle_ns;
+        let absolute = resumed.bounds.absolute_end(session);
         let (how, at_ns) = if absolute <= idle {
             (Ended::Absolute, absolute)
         } else {

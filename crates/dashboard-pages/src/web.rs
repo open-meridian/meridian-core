@@ -27,7 +27,7 @@ use crate::accounts;
 use crate::admin::App;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
-use crate::session::{Ended, Ending, EXTENSION_CAP_NS};
+use crate::session::{Ended, Ending};
 
 pub mod bar;
 pub mod delegations;
@@ -969,7 +969,7 @@ async fn began(
             SESSION_COOKIE,
             &key,
             "/",
-            EXTENSION_CAP_NS / 1_000_000_000,
+            app.sessions.bounds().cookie_max_age_s(),
         ),
     );
     response
@@ -1149,9 +1149,10 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
         };
         match peeked {
             Ok(Some(session)) => {
+                let bounds = app.sessions.bounds();
                 let mut facts = serde_json::json!({
-                    "idle_ends_at_ms": session.idle_ends_at_ns() / 1_000_000,
-                    "absolute_ends_at_ms": session.absolute_ends_at_ns() / 1_000_000,
+                    "idle_ends_at_ms": bounds.idle_end(&session) / 1_000_000,
+                    "absolute_ends_at_ms": bounds.absolute_end(&session) / 1_000_000,
                     "now_ms": now / 1_000_000,
                 });
                 // Without the deployment's ID one person's marker would be

@@ -82,7 +82,7 @@ use crate::delegation::Delegations;
 use crate::html::{escape, page};
 use crate::in_flight::{kind, InFlightStore, InMemory};
 use crate::session::{cookie, set_cookie};
-use crate::session::{token, Sessions, EXTENSION_CAP_NS, SESSION_ENDED_HEADER};
+use crate::session::{token, Sessions, SESSION_ENDED_HEADER};
 use crate::signing::Signer;
 use crate::terminal::Unavailable;
 
@@ -2369,7 +2369,7 @@ async fn enter(
             PLUGIN_COOKIE,
             &key,
             "/",
-            EXTENSION_CAP_NS / 1_000_000_000,
+            app.sessions.bounds().cookie_max_age_s(),
         ),
     );
     response

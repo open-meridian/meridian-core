@@ -48,9 +48,7 @@ use axum::Router;
 use super::{bad_request, cookie, redirect, set_cookie, App, SESSION_COOKIE, SIGN_IN_COOKIE};
 use crate::html::{escape, page};
 use crate::present::{self, Present};
-use crate::session::{
-    self, Ended, Ending, Record, Session, ABSOLUTE_WARNING_NS, EXTENSION_CAP_NS, TOUCH_PATH,
-};
+use crate::session::{self, Ended, Ending, Record, Session, TOUCH_PATH};
 use meridian_dashboard_sign_in::oidc::{self, Answered, Extending, Oidc};
 
 /// Where "Stay signed in" is pressed for the absolute end.
@@ -180,8 +178,14 @@ fn through_provider(app: &App) -> Option<&Arc<Oidc>> {
 pub const STAY_WINDOW: &str = "meridian-stay-signed-in";
 
 /// Whether its absolute end is the cap, which no press moves.
-fn at_cap(session: &Session) -> bool {
-    session.absolute_ends_at_ns() >= session.started_at_ns + EXTENSION_CAP_NS
+fn at_cap(app: &App, session: &Session) -> bool {
+    app.sessions.bounds().at_cap(session)
+}
+
+/// Whether its absolute end's warning window has yet to open at `now`.
+fn before_the_warning(app: &App, session: &Session, now: i64) -> bool {
+    let bounds = app.sessions.bounds();
+    now < bounds.absolute_end(session) - bounds.absolute_warning_ns
 }
 
 /// "Stay signed in". A press is the person's use, so it touches the
@@ -248,7 +252,7 @@ async fn extend(
     session: &Session,
     now: i64,
 ) -> Result<Option<Outcome>, Option<crate::terminal::Unavailable>> {
-    if now < session.absolute_ends_at_ns() - ABSOLUTE_WARNING_NS {
+    if before_the_warning(app, session, now) {
         return Ok(Some(Outcome::NotYet));
     }
     if !can_extend(app) {
@@ -256,7 +260,7 @@ async fn extend(
     }
     let record = |outcome: Outcome| record_of(app, key, session, now, outcome);
     // At the cap already: no press moves the end further.
-    if at_cap(session) {
+    if at_cap(app, session) {
         app.sessions.record(&record(Outcome::PastCap));
         return Ok(Some(Outcome::PastCap));
     }
@@ -320,20 +324,20 @@ fn ask_provider(
     session: &Session,
     now: i64,
 ) -> Response {
-    if now < session.absolute_ends_at_ns() - ABSOLUTE_WARNING_NS {
-        return told(session, now, Outcome::NotYet);
+    if before_the_warning(app, session, now) {
+        return told(app, session, now, Outcome::NotYet);
     }
-    if at_cap(session) {
+    if at_cap(app, session) {
         app.sessions
             .record(&record_of(app, key, session, now, Outcome::PastCap));
-        return told(session, now, Outcome::PastCap);
+        return told(app, session, now, Outcome::PastCap);
     }
     let hint = crate::hint::of(app, headers);
     let (url, state) = oidc.begin_extension(
         now,
         hint.as_deref(),
         &crate::terminal::hashed(key),
-        Duration::from_secs((EXTENSION_CAP_NS / 1_000_000_000) as u64),
+        Duration::from_secs(app.sessions.bounds().cookie_max_age_s() as u64),
     );
     let mut response = redirect(&url);
     response.headers_mut().insert(
@@ -394,7 +398,7 @@ async fn answered(
         .ok()
         .flatten()
         .unwrap_or(session);
-    told(&session, now, outcome)
+    told(app, &session, now, outcome)
 }
 
 /// What the provider's answer comes to, recorded as an extension asked for
@@ -409,7 +413,7 @@ async fn judged(
     query: &HashMap<String, String>,
     now: i64,
 ) -> Result<Outcome, Option<crate::terminal::Unavailable>> {
-    if now < session.absolute_ends_at_ns() - ABSOLUTE_WARNING_NS {
+    if before_the_warning(app, session, now) {
         return Ok(Outcome::NotYet);
     }
     let refused = |outcome: Outcome, why: &str| {
@@ -419,7 +423,7 @@ async fn judged(
             .record(&record_of(app, key, session, now, outcome));
         Ok(outcome)
     };
-    if at_cap(session) {
+    if at_cap(app, session) {
         return refused(Outcome::PastCap, "at the cap");
     }
     if let Some(error) = query.get("error") {
@@ -472,12 +476,12 @@ fn accepted(session: &Session, answer: &Answered) -> Result<(), Outcome> {
 /// The window's page: what the press came to, for the window that asked the
 /// provider. Its script tells the origin's pages and closes the window; a
 /// window it cannot close shows it, and the way to sign in again.
-fn told(session: &Session, now: i64, outcome: Outcome) -> Response {
+fn told(app: &App, session: &Session, now: i64, outcome: Outcome) -> Response {
     let heading = match outcome {
         Outcome::Extended => "Your session is extended.".to_string(),
         _ => format!(
             "Your session ends in {} minutes.",
-            minutes_left(session, now)
+            minutes_left(app, session, now)
         ),
     };
     let sentence = outcome.sentence();
@@ -501,8 +505,9 @@ fn told(session: &Session, now: i64, outcome: Outcome) -> Response {
 }
 
 /// Minutes to the nearer end, at least one.
-fn minutes_left(session: &Session, now: i64) -> i64 {
-    ((session.absolute_ends_at_ns().min(session.idle_ends_at_ns()) - now).max(0)
+fn minutes_left(app: &App, session: &Session, now: i64) -> i64 {
+    let bounds = app.sessions.bounds();
+    ((bounds.absolute_end(session).min(bounds.idle_end(session)) - now).max(0)
         / (60 * 1_000_000_000))
         .max(1)
 }
@@ -512,12 +517,13 @@ fn minutes_left(session: &Session, now: i64) -> i64 {
 /// the name the warning offers to sign in again as, and what a press came
 /// to.
 fn facts(app: &App, session: &Session, now: i64, outcome: Option<Outcome>) -> serde_json::Value {
+    let bounds = app.sessions.bounds();
     serde_json::json!({
         "again_in_ms": session::TOUCH_AGAIN_NS / 1_000_000,
-        "idle_ends_at_ms": session.idle_ends_at_ns() / 1_000_000,
-        "absolute_ends_at_ms": session.absolute_ends_at_ns() / 1_000_000,
+        "idle_ends_at_ms": bounds.idle_end(session) / 1_000_000,
+        "absolute_ends_at_ms": bounds.absolute_end(session) / 1_000_000,
         "now_ms": now / 1_000_000,
-        "extends": can_extend(app) && !at_cap(session),
+        "extends": can_extend(app) && !at_cap(app, session),
         "opens_directory": through_provider(app).is_some(),
         "name": session.display_name,
         "outcome": outcome.map(Outcome::as_str),
@@ -569,8 +575,9 @@ async fn warning(
     let form_token = session.form_token.clone();
     // Where the absolute end is the nearer and no press can move it, through
     // a provider or at the cap, only signing in again is offered.
-    let absolute_nearer = session.absolute_ends_at_ns() <= session.idle_ends_at_ns();
-    let capped = at_cap(&session);
+    let bounds = app.sessions.bounds();
+    let absolute_nearer = bounds.absolute_end(&session) <= bounds.idle_end(&session);
+    let capped = at_cap(&app, &session);
     // A provider that has just not confirmed the person would not confirm
     // them on a second press either.
     let refused = [
@@ -604,7 +611,7 @@ async fn warning(
     } else {
         format!("<p class=\"refused\">{}</p>", escape(sentence))
     };
-    let minutes = minutes_left(&session, now);
+    let minutes = minutes_left(&app, &session, now);
     // The form token is kept on the page either way: the page's script
     // finds the session by it.
     let offer = if only_again {
