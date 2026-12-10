@@ -459,6 +459,25 @@ esac
         self.assertIn('ready "every node Ready, its container running and not restarting', recipe)
 
 
+class TestDatabaseDown(unittest.TestCase):
+    """test-store and the fast gate's store stage take their test database
+    down after the run, passed or failed: left up, it holds its port, and
+    another checkout's run is refused its own."""
+
+    def test_each_store_run_takes_its_test_database_down_passed_or_failed(self):
+        with open(os.path.join(TOOLS, "..", "Makefile")) as f:
+            make = f.read()
+        for target, ran in (("test-store", "run --rm -T tests store-suites"),
+                            ("store-suites", "--target store")):
+            recipe = make[make.index(f"\n{target}:"):]
+            recipe = recipe[:recipe.index("\n\n")]
+            after = recipe[recipe.index(ran):]
+            self.assertIn("$(COMPOSE_TEST) down", after, f"{target} leaves its test database up")
+            between = after[:after.index("$(COMPOSE_TEST) down")]
+            self.assertNotRegex(between, r"\bexit\b", f"{target} ends a failed run before its test database is down")
+            self.assertNotIn(" -v", after[after.index("$(COMPOSE_TEST) down"):].split("\n")[0])
+
+
 class ImageLoad(unittest.TestCase):
     """image-load.sh with k3d and docker stood in for: the import exits 0
     and agent-1's containerd never holds the image."""

@@ -386,6 +386,8 @@ store-suites: test-database
 		echo "-- the last 30 lines:" >&2; tail -n 30 .pre-push-store.log | cut -c1-400 >&2; \
 	fi; \
 	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
+	$(COMPOSE_TEST) down >/dev/null 2>&1 \
+		|| { echo "store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
 	[ $$status != 0 ] || echo "store OK: the Postgres suites of $(PRE_PUSH_SUITES_store) pass, one after another, as test-store runs them, and left nothing behind"; \
 	exit $$status
 
@@ -729,7 +731,9 @@ test: tests-image
 # is named for the checkout's directory, so another checkout's run can share
 # it; the database is taken down only when nothing else of the project is
 # running, and the run refuses otherwise rather than pull it from under one
-# (test-database, which the fast gate's store stage starts from too).
+# (test-database, which the fast gate's store stage starts from too). After
+# the run, passed or failed, it is taken down again, so it holds no port
+# (15434) that another checkout's run would be refused.
 #
 # Which suites and how are tools/store-suites.sh's, the one definition the
 # fast gate's store stage runs too (decisions log 2026-12-08): one after
@@ -743,9 +747,11 @@ test-store: network tests-image test-database
 	if [ $$status != 0 ]; then \
 		echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		tail -40 .test-store.log >&2; \
-		$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; \
-	fi
-	@$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before
+	fi; \
+	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
+	$(COMPOSE_TEST) down >/dev/null 2>&1 \
+		|| { echo "test-store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
+	exit $$status
 	@echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
 
 # A fresh test database, and what it held before the run in
