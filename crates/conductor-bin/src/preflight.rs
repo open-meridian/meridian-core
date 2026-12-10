@@ -29,8 +29,9 @@
 //!   carrying fields this release does not know, or naming a model its
 //!   engine does not have.
 //! - **Migrations:** each pending migration additive (`CREATE`, `ADD`), or
-//!   named as not: a rollback to the release before cannot read what it
-//!   leaves.
+//!   named as not, and the stores they migrate: the release before does not
+//!   start on a store once it is migrated, additive or not, so the way back
+//!   is upgrading again or restoring a backup taken before the upgrade.
 //! - **Plugins:** the launched instances, each keeping the sidecar it runs
 //!   until relaunched: one launched before per-credential inboxes is
 //!   blocked, since this release's broker refuses its inboxes (INTERIM(v33)).
@@ -452,8 +453,18 @@ pub fn not_additive(sql: &str) -> Option<&'static str> {
     }
 }
 
-/// The pending migrations of every store, each additive or named.
+/// The pending migrations of every store, each additive or named, with the
+/// stores they migrate and the way back: every store's start refuses a
+/// schema newer than its binary, so the release before does not start on a
+/// store once any migration is applied to it.
 pub fn judge_additive(pending: &[(String, i64, &str, &str)]) -> Finding {
+    let mut stores: Vec<&str> = Vec::new();
+    for (store, ..) in pending {
+        if !stores.contains(&store.as_str()) {
+            stores.push(store);
+        }
+    }
+    let stores = stores.join(", ");
     let named: Vec<String> = pending
         .iter()
         .filter_map(|(store, version, name, sql)| {
@@ -470,14 +481,21 @@ pub fn judge_additive(pending: &[(String, i64, &str, &str)]) -> Finding {
         finding(
             "migrations_additive",
             Verdict::Ready,
-            format!("{} pending migration(s), each additive", pending.len()),
+            format!(
+                "{} pending migration(s), each additive, in: {stores}. Once they are applied, the release before \
+                 does not start on those stores; the way back is upgrading again, or restoring a backup taken \
+                 before the upgrade",
+                pending.len()
+            ),
         )
     } else {
         finding(
             "migrations_additive",
             Verdict::Warning,
             format!(
-                "not additive: {}; a rollback to the release before cannot read what they leave, so take a backup first",
+                "not additive: {}. Once the pending migrations are applied, the release before does not start \
+                 on: {stores}; the way back is upgrading again, or restoring a backup taken before the upgrade, \
+                 so take a backup first",
                 named.join("; ")
             ),
         )

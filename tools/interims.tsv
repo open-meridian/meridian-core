@@ -121,6 +121,7 @@ v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its
 v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v33	e2e/cluster/rollout.py	the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration
 v33	tools/chart_restricted.py	backup.path's survivor: the backup and its archive init container run as root, their images' user, on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
 v33	tools/chart_restricted.py	backup.path's survivor: the database's archive container keeps the WAL archive on that directory as root, its image's user, switching to the database's; gone by v33 items 9 and 10
 v33	tools/chart_restricted.py	the registry's node proxy holds a host port on 127.0.0.1 (registry spec, decision 1), refused at baseline; its placement is re-ruled before v33's plan (items 9, 10)

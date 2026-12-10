@@ -31,7 +31,9 @@ cluster.
 """
 
 import json
+import subprocess
 import sys
+import time
 
 
 def unfinished(deployments, statefulsets):
@@ -60,6 +62,184 @@ def unfinished(deployments, statefulsets):
 def pod_ready(pod):
     return any(c.get("type") == "Ready" and c.get("status") == "True"
                for c in pod.get("status", {}).get("conditions", []))
+
+
+# A rollback across a migration. Every store's start refuses a schema ahead
+# of its binary and exits 1 (each store's verify()), so the release before
+# does not serve a store the upgrade migrated; "after an expand migration, a
+# rollback to N-1 serves" is v33 item 2's. Until then the rollback arms hold
+# the dashboard's workload, and no other, to that refusal by name.
+# INTERIM(v33): the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration
+# Each ruled store, by its migration table's prefix, and the component whose
+# Deployment runs its binary. A store not here fails its arm (not_ruled).
+RULED_AHEAD = {"dashboard": "dashboard"}
+# What a component says as it refuses a schema ahead of it.
+SCHEMA_AHEAD = "newer than this binary understands"
+# Each store's schema version, `store|version` a line: the newest row of
+# every <store>_schema_migration table in the database's public schema.
+SCHEMAS_SQL = (
+    "select replace(c.relname, '_schema_migration', '') || '|' || (xpath('/row/v/text()', query_to_xml(format("
+    "'select coalesce(max(version), 0) as v from public.%I', c.relname), false, true, '')))[1]::text "
+    "from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' "
+    "and c.relname like '%\\_schema\\_migration' order by 1"
+)
+
+
+def schemas_read(said):
+    """Each store's schema version, from SCHEMAS_SQL's answer; a line that
+    is not `store|version` is not read."""
+    read = {}
+    for line in said.splitlines():
+        store, _, at = line.partition("|")
+        if store.strip() and at.strip().isdigit():
+            read[store.strip()] = int(at)
+    return read
+
+
+def schemas_moved(before, after):
+    """The stores whose schema an upgrade moved, from each store's version
+    read before it and after: those read both times, now at a later one."""
+    return sorted(store for store, at in after.items() if store in before and at > before[store])
+
+
+def not_ruled(moved):
+    """Those of the stores an upgrade moved whose rollback is not ruled."""
+    return sorted(set(moved) - set(RULED_AHEAD))
+
+
+def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said):
+    """Why a release rolled back across the migrations of `moved` (stores,
+    each in RULED_AHEAD) is not in the state ruled for it; nothing when it
+    is. From its Deployments, StatefulSets and pods as the API answers them,
+    `ours` (this checkout's image, which the upgraded release's pods run)
+    and `said` (by pod, what its container said before it last ended):
+
+    - every workload but a moved store's rolled out (`unfinished`);
+    - a moved store's Deployment with exactly one pod on the rolled-back
+      release, not ready, restarted, ended with exit 1 and saying
+      SCHEMA_AHEAD;
+    - its other copies, all but that one, still the upgraded release's and
+      ready: with two copies one serves, and with one the store's component
+      does not serve.
+
+    With nothing moved it is `unfinished`."""
+    if not_ruled(moved):
+        raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved))} is not ruled")
+    excused = {RULED_AHEAD[store] for store in moved}
+
+    def component(item):
+        return item["metadata"].get("labels", {}).get("meridian.dev/component")
+    left = unfinished([d for d in deployments if component(d) not in excused], statefulsets)
+    for workload in sorted(excused):
+        own = [d for d in deployments if component(d) == workload]
+        if len(own) != 1:
+            left.append(f"{workload}: {len(own)} Deployments of it, one wanted")
+            continue
+        name, status = own[0]["metadata"]["name"], own[0].get("status", {})
+        wanted = own[0].get("spec", {}).get("replicas", 1)
+        if own[0]["metadata"].get("generation", 0) > status.get("observedGeneration", 0):
+            left.append(f"{name}: its rolled-back template not yet seen")
+            continue
+        live = [p for p in pods if component(p) == workload and not p["metadata"].get("deletionTimestamp")
+                and p.get("status", {}).get("phase") not in ("Succeeded", "Failed")]
+        kept = [p for p in live if ours in [c.get("image") for c in p.get("spec", {}).get("containers", [])]]
+        back = [p for p in live if p not in kept]
+        if len(back) != 1 or len(kept) != wanted - 1:
+            left.append(f"{name}: {len(back)} of its pods on the rolled-back release and {len(kept)} on the "
+                        f"upgraded one; 1 and {wanted - 1} wanted")
+            continue
+        if status.get("readyReplicas", 0) != wanted - 1 or not all(pod_ready(p) for p in kept):
+            left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {wanted - 1} wanted, each copy still on "
+                        f"the upgraded release and no other")
+        pod = back[0]["metadata"]["name"]
+        containers = back[0].get("status", {}).get("containerStatuses") or []
+        ended = [c[state]["terminated"].get("exitCode") for c in containers for state in ("state", "lastState")
+                 if "terminated" in (c.get(state) or {})]
+        restarts = sum(c.get("restartCount", 0) for c in containers)
+        if pod_ready(back[0]) or restarts < 1 or set(ended) != {1}:
+            left.append(f"{pod}: not refused: {'ready' if pod_ready(back[0]) else 'not ready'}, restarted "
+                        f"{restarts} times, ended with {ended or 'no exit'}; not ready and exit 1 after a restart "
+                        f"wanted")
+        elif SCHEMA_AHEAD not in said.get(pod, ""):
+            left.append(f"{pod}: ended with exit 1, not saying its schema is \"{SCHEMA_AHEAD}\"")
+    return left
+
+
+def migrations_sql(store):
+    """A store's migration rows, as one line that changes if a migration is
+    applied or recorded again: how many, the newest, and when the last was."""
+    return (f"select count(*) || ' rows, newest ' || coalesce(max(version), 0) || ', last applied at ' || "
+            f"coalesce(max(applied_at_ns), 0) from {store}_schema_migration")
+
+
+def rollback_read(namespace, release, moved, ours):
+    """A rolled-back release as its cluster holds it now: what of it has not
+    rolled out (`unfinished`), why it is not refused as ruled across the
+    migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
+    store's workload on the rolled-back release said, by pod, before it last
+    ended and since. RuntimeError where the cluster does not answer."""
+    def asked(*args):
+        done = subprocess.run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
+                              errors="replace")
+        if done.returncode != 0:
+            raise RuntimeError(f"kubectl {' '.join(args[:3])}: {done.stderr.strip()[-200:]}")
+        return done.stdout
+    items = {kind: json.loads(asked("get", kind, "-l", f"app.kubernetes.io/instance={release}", "-o", "json"))["items"]
+             for kind in ("deployments", "statefulsets", "pods")}
+    excused = {RULED_AHEAD[store] for store in moved}
+    said = {}
+    for pod in items["pods"]:
+        if (pod["metadata"].get("labels", {}).get("meridian.dev/component") in excused
+                and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]):
+            name = pod["metadata"]["name"]
+            said[name] = "".join(subprocess.run(
+                ["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=40", *which],
+                capture_output=True, text=True, errors="replace").stdout for which in (["--previous"], []))
+    return (unfinished(items["deployments"], items["statefulsets"]),
+            refused_as_ruled(moved, items["deployments"], items["statefulsets"], items["pods"], ours, said), said)
+
+
+def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep):
+    """A rollback waited for, within `seconds`, until every workload of the
+    release has rolled out or, across the migrations of `moved`, it is
+    refused as ruled; read once where `seconds` is 0. Answers which
+    ("rolled out", "refused as ruled", or "" for neither), what was left at
+    the last look, and what the refused pods said."""
+    left, said = ["not read"], {}
+    for look in range(max(1, seconds // every)):
+        if look:
+            sleep(every)
+        try:
+            whole, ruled, said = read(namespace, release, moved, ours)
+        except (RuntimeError, ValueError, KeyError) as failed:
+            left = [str(failed)[:200]]
+            continue
+        if not whole:
+            return "rolled out", [], said
+        if moved and not ruled:
+            return "refused as ruled", whole, said
+        left = ruled if moved else whole
+    return "", left, said
+
+
+def refusal_said(said):
+    """Each refused pod's line saying SCHEMA_AHEAD, `pod: line`, once."""
+    return sorted({f"{pod}: {line.strip()[:300]}" for pod, lines in said.items() for line in lines.splitlines()
+                   if SCHEMA_AHEAD in line})
+
+
+def waited_only_for(told, names):
+    """Whether `meridian rollback-deployment`, by what it printed as it gave
+    up (`told`), was still waiting for the Deployments `names` and nothing
+    else: each `- kind/name: why` line under its "still waiting for:"."""
+    lines = told.splitlines()
+    at = next((n for n, line in enumerate(lines) if line.rstrip().endswith("still waiting for:")), None)
+    waited = []
+    for line in lines[at + 1:] if at is not None else []:
+        if not line.strip().startswith("- "):
+            break
+        waited.append(line.strip()[2:].split(":", 1)[0])
+    return bool(waited) and set(waited) <= {f"deployment/{name}" for name in names}
 
 
 def every_pod_ready(pods, components=()):
@@ -425,6 +605,136 @@ def self_test():
         for before, n in zip([0] + applied, applied):
             holds(any("images_on_every_node(" in line for line in lines[before:n]), True,
                   f"{arm}: {lines[n].strip()[:80]} preceded by images_on_every_node")
+    # A rollback across a migration, as PR CI 48633212230 met it in three
+    # arms: the upgrade applied the dashboard's migration 18, and the
+    # published release's dashboard, at 17, refuses the schema and exits 1.
+    def ruled(want, what, moved=("dashboard",), **state):
+        why = refused_as_ruled(list(moved), **{**refused, **state})
+        if bool(why) == want:
+            failed.append(f"a rollback across a migration, {what}: {'as ruled' if want else 'not as ruled'} was "
+                          f"wanted, it said {why or 'as ruled'}")
+
+    def labelled(item, component):
+        item["metadata"]["labels"] = {"meridian.dev/component": component}
+        return item
+
+    def copy(name, image, ready, restarts=0, exits=(), waiting=True):
+        state = {"waiting": {"reason": "CrashLoopBackOff"}} if waiting else {"running": {}}
+        status = {"name": "dashboard", "restartCount": restarts, "state": state}
+        if exits:
+            status["lastState"] = {"terminated": {"exitCode": exits[-1]}}
+        return {"metadata": {"name": name, "labels": {"meridian.dev/component": "dashboard"}},
+                "spec": {"containers": [{"name": "dashboard", "image": image}]},
+                "status": {"phase": "Running", "containerStatuses": [status],
+                           "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+    ours, theirs = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:46c1fbc"
+    sentence = ("ERROR meridian_dashboard: the dashboard's tables are at schema version 18, which is newer than "
+                "this binary understands (17). Run the release that migrated them, or restore a database at 17.")
+    others = [labelled(deployment("conductor", 2, 2, 2), "conductor"), labelled(deployment("lake", 2, 2, 2), "lake")]
+    one_of_two = labelled(deployment("dashboard", 2, 1, 1), "dashboard")
+    crashed = copy("dashboard-old-wpsmt", theirs, False, restarts=3, exits=(1,))
+    serving = copy("dashboard-new-qshcv", ours, True, waiting=False)
+    refused = {"deployments": others + [one_of_two], "statefulsets": [], "pods": [crashed, serving], "ours": ours,
+               "said": {"dashboard-old-wpsmt": sentence}}
+    ruled(True, "two copies: one refused with exit 1 and the sentence, the other serving on the upgraded release")
+    ruled(False, "a workload that is not the dashboard's unfinished",
+          deployments=[labelled(deployment("conductor", 2, 1, 1), "conductor"), one_of_two])
+    ruled(False, "a StatefulSet's update unfinished", statefulsets=[set_rolling])
+    ruled(False, "the refused copy has not said the sentence",
+          said={"dashboard-old-wpsmt": "the key could not be read"})
+    ruled(False, "the refused copy's log not read", said={})
+    ruled(False, "the copy on the rolled-back release ended with another exit",
+          pods=[copy("dashboard-old-wpsmt", theirs, False, restarts=3, exits=(137,)), serving])
+    ruled(False, "the copy on the rolled-back release has ended once and not started again",
+          pods=[copy("dashboard-old-wpsmt", theirs, False, restarts=0, exits=(1,)), serving])
+    ruled(False, "the copy on the rolled-back release still starting, never ended",
+          pods=[copy("dashboard-old-wpsmt", theirs, False, waiting=False), serving])
+    ruled(False, "the copy on the upgraded release not ready",
+          pods=[crashed, copy("dashboard-new-qshcv", ours, False, waiting=False)])
+    ruled(False, "the copy on the upgraded release gone", pods=[crashed],
+          deployments=others + [labelled(deployment("dashboard", 2, 1, 0), "dashboard")])
+    ruled(False, "both copies on the rolled-back release, refused",
+          pods=[crashed, copy("dashboard-old-b", theirs, False, restarts=2, exits=(1,))],
+          deployments=others + [labelled(deployment("dashboard", 2, 2, 0), "dashboard")],
+          said={"dashboard-old-wpsmt": sentence, "dashboard-old-b": sentence})
+    ruled(False, "the rolled-back template not yet seen by its controller",
+          deployments=others + [labelled(deployment("dashboard", 2, 1, 1, generation=2, observed=1), "dashboard")])
+    going = copy("dashboard-new-going", ours, True, waiting=False)
+    going["metadata"]["deletionTimestamp"] = "2026-12-10T20:07:00Z"
+    ruled(True, "a copy of the upgraded release still going beside them", pods=[crashed, serving, going])
+    # One copy, as the plain arm and host paths run it (Recreate): the
+    # dashboard does not serve, and everything else rolled out.
+    alone = labelled(deployment("dashboard", 1, 1, 0), "dashboard")
+    ruled(True, "one copy: refused with exit 1 and the sentence, the dashboard not serving",
+          deployments=others + [alone], pods=[crashed])
+    ruled(False, "one copy, and a copy of the upgraded release still there",
+          deployments=others + [alone], pods=[crashed, serving])
+    ruled(False, "one copy, ready on a schema ahead of it, its log a restart's",
+          deployments=others + [labelled(deployment("dashboard", 1, 1, 1), "dashboard")],
+          pods=[copy("dashboard-old-wpsmt", theirs, True, restarts=1, exits=(1,), waiting=False)])
+    ruled(False, "no pod of the dashboard's at all", deployments=others + [alone], pods=[])
+    # Only the dashboard's migration is ruled: no other store's workload is
+    # excused, and a store that is not ruled is named.
+    ruled(False, "nothing moved, the dashboard unfinished", moved=())
+    ruled(True, "nothing moved, everything rolled out", moved=(),
+          deployments=others + [labelled(deployment("dashboard", 2, 2, 2), "dashboard")], pods=[serving])
+    holds(not_ruled(["dashboard"]), False, "the dashboard's migration is ruled")
+    holds(not_ruled(["config", "dashboard", "lake"]) == ["config", "lake"], True,
+          "the configuration store's and the lake's are not, and are named")
+    try:
+        refused_as_ruled(["lake"], **refused)
+        failed.append("a rollback across the lake's migration was judged as if it were ruled")
+    except ValueError:
+        pass
+    # Which stores an upgrade moved, from each store's schema version read
+    # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
+    before = schemas_read("book|17\nconfig|35\ndashboard|17\nlake|32\nstreet|14")
+    holds(before == {"book": 17, "config": 35, "dashboard": 17, "lake": 32, "street": 14}, True,
+          "each store's version read")
+    holds(schemas_moved(before, {**before, "dashboard": 18}) == ["dashboard"], True, "the dashboard moved, alone")
+    holds(schemas_moved(before, before), False, "nothing moved")
+    holds(schemas_moved(before, {**before, "config": 36, "dashboard": 18}) == ["config", "dashboard"], True,
+          "two stores moved")
+    holds(schemas_moved({}, before), False, "nothing read before the upgrade is nothing known to have moved")
+    holds(schemas_moved(before, schemas_read("")), False, "nothing read after it, the same")
+    holds(schemas_read("psql: error: connection refused\ndashboard|x\n|3"), False, "what is not a version is not read")
+    # `meridian rollback-deployment`, as host paths ran it there: exit 1
+    # after its limit, still waiting for the dashboard and nothing else.
+    gave_up = ("  waiting: deployment/trial-hostpath-meridian-runtime-lake: 0 of 1 ready\n"
+               "meridian rollback-deployment: after 10m, still waiting for:\n"
+               "  - deployment/trial-hostpath-meridian-runtime-dashboard: 0 of 1 ready; "
+               "pod/trial-hostpath-meridian-runtime-dashboard-6c8fb6cf48-j8kfk dashboard CrashLoopBackOff\n"
+               "Revision 4 is applied. `meridian status -n meridian-e2e-hostpath` says where each component is.\n")
+    dashboards = ["trial-hostpath-meridian-runtime-dashboard"]
+    holds(waited_only_for(gave_up, dashboards), True, "the CLI gave up waiting for the dashboard alone")
+    holds(waited_only_for(gave_up.replace(
+        "Revision 4", "  - statefulset/trial-hostpath-meridian-runtime-broker: 0 of 1 ready\nRevision 4"), dashboards),
+        False, "it was waiting for the broker too")
+    holds(waited_only_for(gave_up.replace("-dashboard:", "-conductor:"), dashboards), False,
+          "it was waiting for the conductor")
+    holds(waited_only_for("Rolled back to revision 2.\n", dashboards), False, "it gave up on nothing")
+    holds(waited_only_for(gave_up, []), False, "no workload is excused")
+    # The wait: rolled out is rolled out; refused as ruled ends the wait
+    # where a migration moved, and never where none did; neither, at the
+    # limit, says what was left. No look sleeps before it, and none after
+    # the limit.
+    def waited(looks, moved, seconds=600):
+        slept, reads = [], iter(looks)
+        return rollback_settled("ns", "trial", moved, ours, seconds, read=lambda *_: next(reads),
+                                sleep=slept.append) + (slept,)
+    half = ["dashboard: 1 of 2 on the new template"]
+    holds(waited([(half, ["not yet"], {}), ([], [], {})], ["dashboard"])[:2] == ("rolled out", []), True,
+          "rolled out at the second look")
+    state, left, told, slept = waited([(half, ["x: not refused"], {}), (half, [], {"x": sentence})], ["dashboard"])
+    holds((state, left, slept) == ("refused as ruled", half, [5]), True, "refused as ruled at the second look")
+    holds(refusal_said(told) == [f"x: {sentence}"], True, "and the pod's sentence is kept to be said")
+    state, left, _, slept = waited([(half, half, {})] * 120, [])
+    holds((state, left, len(slept)) == ("", half, 119), True, "nothing moved: never excused, 600 s and no longer")
+    state, left, _, slept = waited([(half, ["x: ended with exit 1, not saying"], {})] * 120, ["dashboard"])
+    holds(state == "" and left == ["x: ended with exit 1, not saying"] and len(slept) == 119, True,
+          "a crash that is not the refusal is waited for to the limit and fails")
+    holds(waited([(half, [], {})], ["dashboard"], seconds=0)[:2] + (waited([(half, half, {})], [], seconds=0)[3],)
+          == ("refused as ruled", half, []), True, "read once, with no wait, where the limit is 0")
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

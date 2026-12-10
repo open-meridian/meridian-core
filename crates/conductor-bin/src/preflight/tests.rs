@@ -250,6 +250,37 @@ fn a_migration_that_drops_renames_or_deletes_is_not_additive() {
 }
 
 #[test]
+fn pending_migrations_name_their_stores_and_the_way_back() {
+    // Each additive: still ready, and it says which stores the release
+    // before will not start on, and how to go back.
+    let judged = judge_additive(&[
+        ("dashboard".into(), 18, "a", "CREATE TABLE s (a int);"),
+        ("lake".into(), 33, "b", "ALTER TABLE t ADD COLUMN b int;"),
+        ("lake".into(), 34, "c", "CREATE INDEX i ON t (b);"),
+    ]);
+    assert_eq!(judged.verdict, Verdict::Ready);
+    assert_eq!(
+        judged.why,
+        "3 pending migration(s), each additive, in: dashboard, lake. Once they are applied, the release before \
+         does not start on those stores; the way back is upgrading again, or restoring a backup taken before \
+         the upgrade"
+    );
+    // Not additive: the warning and its backup advice stay, with the same.
+    let judged = judge_additive(&[
+        ("config".into(), 36, "a", "CREATE TABLE t (a int);"),
+        ("bor".into(), 18, "b", "DROP TABLE old;"),
+    ]);
+    assert_eq!(judged.verdict, Verdict::Warning);
+    assert_eq!(
+        judged.why,
+        "not additive: bor 18 b drops a table. Once the pending migrations are applied, the release before does \
+         not start on: config, bor; the way back is upgrading again, or restoring a backup taken before the \
+         upgrade, so take a backup first"
+    );
+    assert_eq!(judge_additive(&[]).why, "no migration pending");
+}
+
+#[test]
 fn every_migration_this_release_carries_is_judged() {
     // What this release itself would run against a database a release
     // behind: each named, none failing to read.

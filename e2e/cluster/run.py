@@ -665,6 +665,74 @@ def rolled_out(s, what, seconds=600):
     return not said
 
 
+def schemas_now(ask=psql):
+    """Each store's schema version, as its migration table holds it now."""
+    return rollout.schemas_read(ask(rollout.SCHEMAS_SQL))
+
+
+def moved_by_the_upgrade(s, before, ask=psql, what=""):
+    """The stores whose schema the upgrade moved since `before`
+    (schemas_now, read before it), which a rollback to the release before
+    does not serve: those the rollback arms are ruled for (rollout.py,
+    RULED_AHEAD), and each one's migration rows as the upgrade left them. A
+    store moved that is not ruled fails here, by name, and the arm then
+    holds the rollback to every workload rolled out, as it does where
+    nothing moved."""
+    now = schemas_now(ask)
+    if not before or not now:
+        s.note(f"{what}the stores' schema versions were not read (before the upgrade: {before or 'none'}; "
+               f"now: {now or 'none'}): the rollback is held to every workload rolled out")
+    moved = rollout.schemas_moved(before, now)
+    for store in rollout.not_ruled(moved):
+        s.check(False, f"{what}the upgrade moved the {store} store's schema ({before[store]} to {now[store]}), and "
+                f"a rollback across a {store} migration is not ruled yet: only the "
+                f"{', '.join(rollout.RULED_AHEAD)} store's is (e2e/cluster/rollout.py, RULED_AHEAD; v33 item 2). "
+                f"It is ruled before its change goes to CI")
+    if not moved or rollout.not_ruled(moved):
+        return {}
+    s.note(f"{what}the upgrade moved: " + ", ".join(f"{store} {before[store]} to {now[store]}" for store in moved)
+           + "; the release before refuses to start on it, so the rollback is held to that (rollout.py)")
+    return {store: (now[store], ask(rollout.migrations_sql(store))) for store in moved}
+
+
+def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=600):
+    """After a rollback: every workload of the release rolled out
+    (rolled_out), or, where the upgrade moved a ruled store's schema
+    (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
+    everything rolled out but that store's workload, whose pod on the
+    rolled-back release is refused -- restarted, exit 1, saying its schema is
+    newer than its binary understands -- its other copies still the upgraded
+    release's and serving (rollout.refused_as_ruled). Waited for within the
+    limit `rolled_out` has, no longer; what the refused pod said is printed,
+    so the run's log keeps it."""
+    state, left, said = rollout.rollback_settled(namespace or NAMESPACE, release or RELEASE, sorted(moved), IMAGE,
+                                                 seconds)
+    for pod, lines in sorted(said.items()):
+        print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
+    if state == "refused as ruled":
+        s.check(True, f"{what}: every workload of the release rolled out but the "
+                f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, refused on a schema ahead "
+                f"of it with exit 1, its other copies serving, as ruled until v33 item 2 ({'; '.join(left[:2])}; "
+                f"{'; '.join(rollout.refusal_said(said)[:2])})")
+    else:
+        s.check(state == "rolled out", f"{what}: every workload of the release rolled out"
+                + (f"; not: {'; '.join(left[:4])}" if left else ""))
+    return state
+
+
+def migrated_nothing(s, what, moved, ask=psql):
+    """After the upgrade made again over a rollback across `moved`
+    (moved_by_the_upgrade): each store's schema where the first upgrade left
+    it, its migration rows the same ones, so the migration Job applied
+    nothing."""
+    now = schemas_now(ask)
+    for store, (at, rows) in sorted(moved.items()):
+        again = ask(rollout.migrations_sql(store))
+        s.check(now.get(store) == at and bool(rows) and again == rows,
+                f"{what}: the {store} store's schema is where the first upgrade left it, at {at}, and its "
+                f"migration applied nothing again ({rows or 'not read'}; now {again or 'not read'})")
+
+
 def published_chart(s):
     """The published chart, as `helm` is given it, at E2E_UPGRADE_VERSION
     or its latest: kept in PUBLISHED."""
@@ -997,6 +1065,7 @@ spec:
         backed = backed_up_before(s) if UPGRADE_BACKUPS else None
         stored = stored_before(s) if IMAGE else None
         pushed_before(s)
+        schemas = schemas_now()
         upgraded(s)
         kept_by_the_first_upgrade(s, held)
         owned_after_the_upgrade(s, owned)
@@ -1030,7 +1099,7 @@ spec:
         )
         rolled_back(s)
         not_walked_again(s)
-        rolled_back_to_published(s, settled, owned)
+        rolled_back_to_published(s, settled, owned, schemas, session)
         return verdict(s)
 
     if WAY_IN["by"] == "password":
@@ -3079,15 +3148,22 @@ def not_walked_again(s):
             f"the upgrade, {first and first['seconds']}s, within one readiness period ({second and second['period']}s)")
 
 
-def rolled_back_to_published(s, settled, before):
+def rolled_back_to_published(s, settled, before, schemas, session):
     """The way back, and up again. Rolled
     back over this checkout's chart to the published chart's revision, as
     `meridian rollback-deployment` runs it: its pods run as the published
     chart runs them (PUBLISHED_USERS), reading the key, the database and the
     registry the upgrade wrote, and the registry and a backup written
     again; then upgraded again, where each reads what was written while
-    rolled back."""
+    rolled back.
+
+    Where the upgrade moved the dashboard's schema (`schemas`, each store's
+    before it), the published release's dashboard refuses it and does not
+    serve (rolled_back_as_ruled), and upgraded again the schema is as it
+    was, its migration applied nothing, and `session`, made before the
+    rollback, is still read."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
+    moved = moved_by_the_upgrade(s, schemas)
     images_on_every_node(s, "before the rollback")
     back = subprocess.run([HELM, "rollback", RELEASE, str(settled), "--namespace", NAMESPACE, "--timeout", "10m"],
                           capture_output=True, text=True, errors="replace")
@@ -3095,7 +3171,7 @@ def rolled_back_to_published(s, settled, before):
             + ("" if back.returncode == 0 else f": {back.stderr.strip()[-300:]}"))
     if back.returncode != 0:
         return
-    rolled_out(s, "rolled back to the published chart")
+    rolled_back_as_ruled(s, "rolled back to the published chart", moved)
     owned = wait_for("the conductor as the published chart runs it",
                      lambda: (o := volume_owners())["conductor"] == PUBLISHED_USERS["conductor"] and o)
     s.check(bool(owned) and owned["key"] == before["key"],
@@ -3135,6 +3211,11 @@ def rolled_back_to_published(s, settled, before):
     if again.returncode != 0:
         return
     rolled_out(s, "upgraded again")
+    if moved:
+        migrated_nothing(s, "upgraded again", moved)
+        s.check(ADMIN_HOME in get("/", session),
+                "upgraded again: the session made before the rollback is still read, and its person still a "
+                "deployment admin")
     owned = wait_for("the conductor as 10001", lambda: (o := volume_owners())["conductor"] == "10001" and o)
     s.check(owned["key"] == before["key"], f"upgraded again: the conductor runs as 10001 and reads the same key ({owned})")
     if ROUTE == "brought":
@@ -3378,6 +3459,11 @@ volumeBindingMode: WaitForFirstConsumer
                 f"({rooted}; {sets})")
 
         print("H1: upgraded to this chart: the conductor can't read the key root wrote, and says so", flush=True)
+
+        def asked(sql):
+            return there("exec", f"{full}-database-0", "-c", "postgres", "--", "psql", "-U", "postgres", "-d",
+                         "meridian", "-Atc", sql).stdout.strip()
+        schemas = schemas_now(asked)
         images_on_every_node(s, "host paths: before the upgrade")
         up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
                   *helm_conflicts(release, namespace), *ours)
@@ -3416,6 +3502,7 @@ volumeBindingMode: WaitForFirstConsumer
                 "(pgBackRest's check)" + ("" if checked.returncode == 0 else f": {(checked.stdout + checked.stderr)[-300:]}"))
 
         print("H2: rolled back by `meridian rollback-deployment`", flush=True)
+        moved = moved_by_the_upgrade(s, schemas, asked, "host paths: ")
         kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
         images_on_every_node(s, "host paths: before the rollback")
         back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
@@ -3424,7 +3511,19 @@ volumeBindingMode: WaitForFirstConsumer
                               capture_output=True, text=True, errors="replace")
         for line in (back.stdout + back.stderr).splitlines():
             print(f"    | {line[:300]}", flush=True)
-        s.check(back.returncode == 0, f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
+        if moved:
+            # The published release's dashboard refuses the schema the
+            # upgrade left, so the CLI waits its whole limit for it and for
+            # nothing else, and says the rollback is not done.
+            waited = [f"{full}-{rollout.RULED_AHEAD[store]}" for store in moved]
+            s.check(back.returncode == 1 and rollout.waited_only_for(back.stdout + back.stderr, waited),
+                    f"host paths: meridian rollback-deployment waited its limit for the workload the published "
+                    f"release refuses to start ({', '.join(waited)}) and no other, and did not call the rollback "
+                    f"done: exit {back.returncode}")
+            rolled_back_as_ruled(s, "host paths: rolled back", moved, release, namespace, seconds=0)
+        else:
+            s.check(back.returncode == 0,
+                    f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
         settled()
         after = wait_for("the conductor as root", lambda: (h := held())[0].startswith("0\n") and h, seconds=300)
         s.check(after == before, f"host paths: rolled back, root reads the same key and rows ({after})")
@@ -3445,6 +3544,7 @@ volumeBindingMode: WaitForFirstConsumer
                         and (h := held())[0].startswith("0\n") and h, seconds=300)
         s.check(last == before, f"host paths: kept as root, this chart's conductor reads the same key and its "
                 f"database the same rows ({last})")
+        migrated_nothing(s, "host paths: upgraded again", moved, asked)
         started = wait_for("the edge plugin started", lambda: (p := plugin()).get("state") == "running" and p,
                            seconds=300)
         s.check(started.get("image", "").endswith(rootless),

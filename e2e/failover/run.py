@@ -829,12 +829,13 @@ def first_run(s):
         # memory (failover-repeat 43071322484, PR CI 43070882389).
         "local-accounts": base64.b64encode(b"on").decode(),
     }
-    if REBALANCED:
+    if REBALANCED or UPGRADE_FROM:
         # Her account's name and password (step 3d): the rebalance class
         # signs her in, as a deployment admin does, to move partitions by the
-        # dashboard's own tools and dialog. The password is drawn here and
-        # kept in this process alone, its Argon2id hash as the wizard's Job
-        # writes it; neither is ever printed.
+        # dashboard's own tools and dialog; the upgrade run signs her in
+        # before its rollback, and reads her session after it. The password
+        # is drawn here and kept in this process alone, its Argon2id hash as
+        # the wizard's Job writes it; neither is ever printed.
         addresses["data"]["local-account-name"] = base64.b64encode(ADMIN.split("|", 1)[1].encode()).decode()
         addresses["data"]["administrator-password-hash"] = base64.b64encode(
             admin_password_hash().encode()).decode()
@@ -7933,6 +7934,97 @@ def enforced_ha_install(s):
         run("docker", "exec", server_node(), "sh", "-c", f"rm -rf {directory}", check=False)
 
 
+def schemas_now():
+    """Each store's schema version, as its migration table holds it now;
+    none where the database does not answer."""
+    try:
+        return rollout.schemas_read(psql(rollout.SCHEMAS_SQL))
+    except SystemExit:
+        return {}
+
+
+def moved_by_the_upgrade(s, before):
+    """The stores whose schema the upgrade moved since `before`
+    (schemas_now, read before it), which a rollback to the release before
+    does not serve: those the rollback arms are ruled for (rollout.py,
+    RULED_AHEAD), and each one's migration rows as the upgrade left them. A
+    store moved that is not ruled fails here, by name, and the rollback is
+    then held to every workload rolled out, as it is where nothing moved."""
+    now = schemas_now()
+    if not before or not now:
+        s.note(f"the stores' schema versions were not read (before the upgrade: {before or 'none'}; now: "
+               f"{now or 'none'}): the rollback is held to every workload rolled out")
+    moved = rollout.schemas_moved(before, now)
+    for store in rollout.not_ruled(moved):
+        s.check(False, f"the upgrade moved the {store} store's schema ({before[store]} to {now[store]}), and a "
+                f"rollback across a {store} migration is not ruled yet: only the "
+                f"{', '.join(rollout.RULED_AHEAD)} store's is (e2e/cluster/rollout.py, RULED_AHEAD; v33 item 2). "
+                f"It is ruled before its change goes to CI")
+    if not moved or rollout.not_ruled(moved):
+        return {}
+    s.note("the upgrade moved: " + ", ".join(f"{store} {before[store]} to {now[store]}" for store in moved)
+           + "; the release before refuses to start on it, so the rollback is held to that (rollout.py)")
+    return {store: (now[store], psql(rollout.migrations_sql(store))) for store in moved}
+
+
+# A page the dashboard gives a deployment admin signed in, and nobody else.
+SIGNED_IN_PAGE = "/admin/resilience"
+
+
+def signed_in_before_the_rollback(s):
+    """The deployment admin signed in at the upgraded dashboard, a page
+    only she is given read (SIGNED_IN_PAGE): the session the rollback across
+    a dashboard migration is held to keeping. None, said, where she could
+    not be."""
+    try:
+        dash = Dashboard()
+        dash.sign_in()
+        status, _, _ = dash.send("GET", SIGNED_IN_PAGE)
+    except SystemExit as stopped:
+        s.check(False, f"after: the deployment admin signs in at the upgraded dashboard: {str(stopped)[-200:]}")
+        return None
+    s.check(status == 200, f"after: the deployment admin signs in at the upgraded dashboard, and "
+            f"{SIGNED_IN_PAGE} is hers to read ({status})")
+    return dash
+
+
+def session_read(s, dash, when):
+    """Her session, made before the rollback, read over a forward made
+    anew: the dashboard answers, and SIGNED_IN_PAGE is hers still (signed
+    out, it is a redirect to sign-in)."""
+    try:
+        answers = dash.forwarded()
+        status = dash.send("GET", SIGNED_IN_PAGE)[0] if answers else None
+    except SystemExit as stopped:
+        answers, status = False, str(stopped)[-200:]
+    s.check(bool(answers) and status == 200,
+            f"{when}: the dashboard answers, and the session made before the rollback is still read ({status})")
+
+
+def rolled_back_as_ruled(s, what, moved, seconds=600):
+    """After a rollback: every workload of the release rolled out
+    (upgrade_rolled_out), or, where the upgrade moved a ruled store's schema
+    (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
+    everything rolled out but that store's workload, exactly one pod of it
+    on the rolled-back release and refused -- restarted, exit 1, saying its
+    schema is newer than its binary understands -- its other copy still the
+    upgraded release's and ready (rollout.refused_as_ruled). Waited for
+    within upgrade_rolled_out's limit, no longer; what the refused pod said
+    is printed, so the run's log keeps it."""
+    state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds)
+    for pod, lines in sorted(said.items()):
+        print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
+    if state == "refused as ruled":
+        s.check(True, f"{what}: every workload of the release rolled out but the "
+                f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, one copy refused on a "
+                f"schema ahead of it with exit 1 and the other serving, as ruled until v33 item 2 "
+                f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
+    else:
+        s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade"
+                + (f" ({'; '.join(left[:4])})" if left else ""))
+    return state
+
+
 def upgraded_from_published(s):
     """The published chart's ha deployment written to, upgraded in place to
     this checkout's chart and images, and held to what it kept: the same
@@ -7988,6 +8080,7 @@ def upgraded_from_published(s):
             f"checkout's does ({base_users})")
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
+    schemas = schemas_now()
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
@@ -8097,7 +8190,7 @@ def upgraded_from_published(s):
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
 
-    rolled_back_and_upgraded_again(s, installed, servers, base_users)
+    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas)
 
 
 # Each path's mode, user:group, size, time last changed and name, a line each.
@@ -8169,7 +8262,7 @@ def volume_users():
             for component, (container, _) in VOLUME_USERS.items()}
 
 
-def rolled_back_and_upgraded_again(s, installed, servers, base_users):
+def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
     """The way back. Rolled back to the published chart's revision, whose
     pods run as they ran before the upgrade (`base_users`, by component):
     every member ready and every workload of the release rolled out, the
@@ -8185,8 +8278,17 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users):
     The published chart's broker runs as its own user, as this checkout's
     does, so a rollback to it rolls every broker server: the step a
     rollback could not cross, from a chart whose broker ran as root, is
-    behind every deployment the published chart makes."""
+    behind every deployment the published chart makes.
+
+    Where the upgrade moved the dashboard's schema (`schemas`, each store's
+    before it), the published release's dashboard refuses it: one of its two
+    copies is replaced and refused, the other, the upgraded release's,
+    serves (rolled_back_as_ruled), and a session made before the rollback is
+    read while rolled back and after the second upgrade, whose migration
+    applies nothing."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
+    moved = moved_by_the_upgrade(s, schemas)
+    dash = signed_in_before_the_rollback(s) if moved else None
     own = VOLUME_USERS["broker"][1]
     # What the stream's age limit still owes is read from the harness's own
     # readings of the stream, the first its `created`, and from its own
@@ -8213,7 +8315,9 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users):
     if not settled:
         not_settled(s, "the rollback")
         raise SystemExit("the deployment did not settle after the rollback")
-    upgrade_rolled_out(s, "the rollback")
+    rolled_back_as_ruled(s, "the rollback", moved)
+    if dash:
+        session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
     users = volume_users()
     s.check(users == base_users, f"rolled back: the conductor, broker and database run as the published chart ran "
@@ -8284,6 +8388,15 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users):
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
     happens(lambda: not going_pods(), 300, every=5)
+    now = schemas_now()
+    for store, (at, rows) in sorted(moved.items()):
+        again = psql(rollout.migrations_sql(store))
+        s.check(now.get(store) == at and bool(rows) and again == rows,
+                f"upgraded again: the {store} store's schema is where the first upgrade left it, at {at}, and its "
+                f"migration applied nothing again ({rows or 'not read'}; now {again or 'not read'})")
+    if dash:
+        session_read(s, dash, "upgraded again")
+        dash.close()
     owned_now(s, "upgraded again")
     s.check(happens(kept_to(mark2), 180, every=3),
             f"upgraded again: the stream holds every message its age limit ({age}) still owes, from "
