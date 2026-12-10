@@ -46,9 +46,10 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use super::{bad_request, cookie, redirect, set_cookie, App, SESSION_COOKIE, SIGN_IN_COOKIE};
+use crate::delegation::DAY_NS;
 use crate::html::{escape, page};
 use crate::present::{self, Present};
-use crate::session::{self, Ended, Ending, Record, Session, TOUCH_PATH};
+use crate::session::{self, Ended, Ending, Record, Session, SessionBounds, TOUCH_PATH};
 use meridian_dashboard_sign_in::oidc::{self, Answered, Extending, Oidc};
 
 /// Where "Stay signed in" is pressed for the absolute end.
@@ -134,17 +135,17 @@ impl Outcome {
         }
     }
 
-    /// What the warning says after it, if anything.
-    fn sentence(self) -> &'static str {
+    /// What the warning says after it, if anything, under `bounds`.
+    fn sentence(self, bounds: &SessionBounds) -> String {
         match self {
-            Outcome::Extended | Outcome::NotYet | Outcome::SignInAgain => "",
-            Outcome::PastCap => CAP_SENTENCE,
+            Outcome::Extended | Outcome::NotYet | Outcome::SignInAgain => String::new(),
+            Outcome::PastCap => cap_sentence(bounds),
             Outcome::PersonNotFound
             | Outcome::NotConfirmed
             | Outcome::AnotherPerson
-            | Outcome::BeforeSignIn => NOT_CONFIRMED_SENTENCE,
+            | Outcome::BeforeSignIn => NOT_CONFIRMED_SENTENCE.into(),
             Outcome::Unreachable => {
-                "The directory could not be checked just now. Your session ends at its time."
+                "The directory could not be checked just now. Your session ends at its time.".into()
             }
         }
     }
@@ -154,9 +155,18 @@ impl Outcome {
 const NOT_CONFIRMED_SENTENCE: &str =
     "The directory did not confirm you. Sign in again to continue.";
 
-/// What the warning says at the 7-day cap.
-const CAP_SENTENCE: &str =
-    "A session can be extended for up to 7 days after you sign in. Sign in again to continue.";
+/// What the warning says at the cap, by the bounds in force: how long after
+/// the sign-in a session can be extended, or, where the cap is the absolute
+/// end and no press extends a session (sessions until sign-out), only to
+/// sign in again.
+fn cap_sentence(bounds: &SessionBounds) -> String {
+    const SIGN_IN_AGAIN: &str = "Sign in again to continue.";
+    if bounds.cap_ns <= bounds.absolute_ns {
+        return SIGN_IN_AGAIN.into();
+    }
+    let days = bounds.cap_ns / DAY_NS;
+    format!("A session can be extended for up to {days} days after you sign in. {SIGN_IN_AGAIN}")
+}
 
 /// Whether this deployment can extend a session without a password: its
 /// own accounts or LDAP, asked by the dashboard; or a provider, asked in a
@@ -484,14 +494,14 @@ fn told(app: &App, session: &Session, now: i64, outcome: Outcome) -> Response {
             minutes_left(app, session, now)
         ),
     };
-    let sentence = outcome.sentence();
+    let sentence = outcome.sentence(&app.sessions.bounds());
     let told = if sentence.is_empty() {
         String::new()
     } else {
         format!(
             "<p class=\"refused\">{}</p>\
              <p><a class=\"button primary\" href=\"/sign-in\">Sign in again as {}</a></p>",
-            escape(sentence),
+            escape(&sentence),
             escape(&session.display_name),
         )
     };
@@ -599,17 +609,19 @@ async fn warning(
     ]
     .into_iter()
     .find(|outcome| outcome.as_str() == said.said)
-    .map(Outcome::sentence)
+    .map(|outcome| outcome.sentence(&bounds))
     .filter(|sentence| !sentence.is_empty())
-    .unwrap_or(if only_again && capped {
-        CAP_SENTENCE
-    } else {
-        ""
+    .unwrap_or_else(|| {
+        if only_again && capped {
+            cap_sentence(&bounds)
+        } else {
+            String::new()
+        }
     });
     let told = if sentence.is_empty() {
         String::new()
     } else {
-        format!("<p class=\"refused\">{}</p>", escape(sentence))
+        format!("<p class=\"refused\">{}</p>", escape(&sentence))
     };
     let minutes = minutes_left(&app, &session, now);
     // The form token is kept on the page either way: the page's script

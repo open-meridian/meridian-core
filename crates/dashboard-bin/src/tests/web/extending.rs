@@ -29,7 +29,7 @@ use crate::oidc::{Oidc, OidcConfig};
 use crate::router::router;
 use crate::session::{
     InMemory, Session, SessionBounds, SessionStore, Sessions, ABSOLUTE_NS, EXTENSION_CAP_NS,
-    SESSION_ENDED_HEADER, TOUCH_PATH,
+    SESSION_ENDED_HEADER, TOUCH_PATH, UNTIL_SIGN_OUT_NS,
 };
 use crate::web::{PERSON_SIGNED_IN, SESSION_COOKIE, SIGN_IN_COOKIE};
 
@@ -523,6 +523,21 @@ async fn at_the_cap_no_provider_is_asked() {
     assert_eq!(stayed(&page).as_deref(), Some("past_cap"));
     assert!(page.contains("up to 7 days"), "{page}");
     assert_eq!(h.session(&key).absolute_ends_at_ns(), T0 + 5 * MINUTE);
+    assert_eq!(outcomes(&h), one("past_cap"));
+}
+
+/// Sessions until sign-out (decisions/015, amended 2026-12-10): the cap is
+/// the 400 days, so the press at it names no 7 days.
+#[tokio::test]
+async fn until_sign_out_the_press_at_the_cap_names_no_7_days() {
+    let h = here_by(SessionBounds::UNTIL_SIGN_OUT).await;
+    let key = h.kept(T0 - UNTIL_SIGN_OUT_NS + 5 * MINUTE, 0);
+    let pressed = press(&h, &key, "navigate", "").await;
+    assert_eq!(pressed.status(), StatusCode::OK);
+    let page = body_of(pressed).await;
+    assert_eq!(stayed(&page).as_deref(), Some("past_cap"));
+    assert!(!page.contains("7 days"), "{page}");
+    assert!(page.contains("Sign in again as Ada Park"), "{page}");
     assert_eq!(outcomes(&h), one("past_cap"));
 }
 

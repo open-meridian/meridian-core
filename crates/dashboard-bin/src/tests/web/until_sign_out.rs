@@ -290,6 +290,41 @@ async fn the_session_cookie_carries_400_days_with_the_value_on_and_the_ruled_cap
     assert_eq!(age, 7 * 24 * 60 * 60);
 }
 
+async fn warning_page(h: &Here, path: &str, key: &str) -> String {
+    let request = Request::get(path).header(COOKIE, cookie_of(key));
+    let response = send(&h.app, request.body(Body::empty()).unwrap()).await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    body_of(response).await
+}
+
+/// The cap is the absolute end with the value on: no sentence names the
+/// ruled 7 days, opened with no press or after one at the 400 days.
+#[tokio::test]
+async fn with_the_value_on_the_warning_names_no_7_day_cap() {
+    let h = here(SessionBounds::UNTIL_SIGN_OUT);
+    let (key, _) = signed_in(&h, "ada", None).await;
+    let opened = warning_page(&h, "/session/warning", &key).await;
+    assert!(!opened.contains("7 days"), "{opened}");
+    assert!(opened.contains("Sign in again as Ada Park"), "{opened}");
+
+    // Pressed five minutes from the 400 days: at the cap.
+    h.at(T0 + UNTIL_SIGN_OUT_NS - 5 * MINUTE_NS);
+    let token = h.form_token(&key);
+    let pressed = post(
+        &h.app,
+        "/stay-signed-in",
+        Some(&key),
+        &format!("form_token={token}"),
+    )
+    .await;
+    assert_eq!(pressed.status(), StatusCode::SEE_OTHER);
+    let to = pressed.headers()["location"].to_str().unwrap().to_string();
+    assert_eq!(to, "/session/warning?said=past_cap");
+    let said = warning_page(&h, &to, &key).await;
+    assert!(!said.contains("7 days"), "{said}");
+    assert!(said.contains("Sign in again to continue."), "{said}");
+}
+
 /// What the dashboard's start reads from its environment: refused with the
 /// value on outside development, or neither true nor false, before it
 /// serves anything.
