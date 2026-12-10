@@ -194,6 +194,25 @@ async fn a_report_goes_out_at_start_and_again_at_once_when_the_plugin_registers(
     assert!(second.registered);
 }
 
+/// A report the bus dropped is re-sent by the next, `EVERY` later, with
+/// nothing changed: what config keeps from a plugin's report, and the
+/// dashboard shows, is the latest report's, whole.
+#[tokio::test(start_paused = true)]
+async fn a_report_goes_out_again_every_thirty_seconds_with_nothing_changed() {
+    let bus = memory();
+    let mut reports = bus.subscribe_every(PLUGIN_REPORT);
+    let sidecar = sidecar(Arc::clone(&bus));
+    tokio::spawn(report_forever(Arc::clone(&sidecar)));
+    next(&mut reports).await;
+
+    let began = tokio::time::Instant::now();
+    tokio::time::timeout(EVERY + Duration::from_secs(1), reports.recv())
+        .await
+        .expect("the next report, within EVERY")
+        .expect("the bus is open");
+    assert!(began.elapsed() >= EVERY, "{:?}", began.elapsed());
+}
+
 /// SnapTrade's figures, as the plugin-report fixture carries them.
 fn snaptrade() -> Vec<PluginFigure> {
     vec![
