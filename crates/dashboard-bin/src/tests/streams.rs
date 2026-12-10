@@ -740,3 +740,96 @@ async fn a_table_away_is_said_on_a_plugins_host_in_a_fixed_sentence() {
     assert!(!said.contains("table is away"), "{said}");
     assert!(said.contains("try again shortly"), "{said}");
 }
+
+/// Ada's delegation to a client, covering `read` on the instance and the
+/// accounts the records give her, made as the OAuth flow makes one: its id.
+async fn delegated(app: &App) -> String {
+    use crate::delegation::{check_asked, Consent, Covers, Registration, Resource};
+    const BACK: &str = "http://127.0.0.1:53682/callback";
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let now = app.clock.now_ns();
+    let registered = Registration {
+        name: "Claude".into(),
+        redirect_uris: vec![BACK.into()],
+        software_id: String::new(),
+    };
+    let client = app
+        .delegations
+        .register(registered, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let asked = check_asked(
+        client.clone(),
+        BACK,
+        "code",
+        CHALLENGE,
+        "S256",
+        "st",
+        Resource::Mcp,
+    )
+    .unwrap();
+    let id = app.delegations.open(asked, now);
+    let person = crate::terminal::Person {
+        subject: ADA.into(),
+        display_name: "Ada".into(),
+        directory_groups: vec![],
+        signed_in_at_ns: now,
+    };
+    let (_, confirm) = app.delegations.signed_in(&id, person, now).unwrap();
+    let covers = Covers {
+        prepare_only: Default::default(),
+        everything: false,
+        deployment_admin: false,
+        plugins: [(INSTANCE.to_string(), String::new(), "read".to_string())].into(),
+        unmatched: Default::default(),
+        account_groups: ["AcG-1".to_string()].into(),
+        acting: None,
+    };
+    let consent = Some(Consent { covers, days: 30 });
+    let (_, code) = app
+        .delegations
+        .decide(&id, &confirm, consent, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let (delegation, _) = app
+        .delegations
+        .redeem(&code.unwrap(), VERIFIER, BACK, &client.client_id, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    delegation.id
+}
+
+/// A stream opened through a delegation ends when the delegation is
+/// withdrawn, as one opened from a session ends with the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_when_its_delegation_is_withdrawn() {
+    let h = signed_in().await;
+    let id = delegated(&h.app).await;
+    let now = h.clock.now_ns();
+    let plugins = h.app.plugins.as_ref().expect("plugins");
+    let came = crate::plugins::Came::Delegation(id.clone());
+    let code = plugins.mint(came, INSTANCE, meridian_access::AccessLevel::Read, now);
+    let path = format!("{}?code={code}", crate::plugins::ENTER_PATH);
+    let entered = get(&h.app, PLUGIN_HOST, &path, "").await;
+    assert_eq!(entered.status(), StatusCode::SEE_OTHER);
+    let set = entered.headers()[SET_COOKIE].to_str().unwrap();
+    let plugin = set.split(';').next().unwrap().to_string();
+    let answer = get(&h.app, PLUGIN_HOST, "/events", &plugin).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let mut open = Open {
+        body: answer.into_body().into_data_stream(),
+    };
+    assert_eq!(open.next().await, Some(Ok("open\n".into())));
+    h.read_again(30 * SECOND_NS);
+    h.send("still\n");
+    assert_eq!(open.next().await, Some(Ok("still\n".into())));
+    let withdrawn = h.app.delegations.revoke(&id, ADA, "withdrawn", now).await;
+    assert_eq!(withdrawn, Ok(true));
+    h.read_again(30 * SECOND_NS);
+    cut_short(open.next().await);
+    assert!(h.let_go().await);
+}
