@@ -2200,9 +2200,10 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
 /// A script's request -- `Sec-Fetch-Mode` said and not `navigate`, of any
 /// method -- is told so ([`signed_out`]) rather than sent a page's redirect
 /// it cannot follow, or a page of HTML it cannot tell from a plugin's own
-/// 401 (batch k1 item 1, batch n); anything else that is not a GET or HEAD
-/// is refused as a page, unmarked, and a GET or HEAD that does not say its
-/// mode is sent back as a page is, as before.
+/// 401 (batch k1 item 1, batch n). A navigation, or a request that does not
+/// say its mode, of any method, gets the sign-in redirect (the access spec,
+/// "When a session ends"): a form's POST comes back at the plugin's first
+/// page, since the address it posted to is not a page it was on.
 fn again(
     plugins: &Plugins,
     instance: &str,
@@ -2212,14 +2213,7 @@ fn again(
     if by_a_script(request.headers()) {
         return signed_out();
     }
-    let method = request.method();
-    if method != Method::GET && method != Method::HEAD {
-        return said(
-            StatusCode::UNAUTHORIZED,
-            "Signed out",
-            "Open this plugin from the dashboard again.",
-        );
-    }
+    let a_page = matches!(*request.method(), Method::GET | Method::HEAD);
     let in_a_window = request
         .headers()
         .get("sec-fetch-dest")
@@ -2228,7 +2222,7 @@ fn again(
         .uri()
         .path_and_query()
         .map(|p| p.as_str())
-        .filter(|path| page_path(path).is_ok())
+        .filter(|path| a_page && page_path(path).is_ok())
         .unwrap_or("/");
     let back = if in_a_window {
         format!("{}/plugins/{instance}", plugins.dashboard_origin())
