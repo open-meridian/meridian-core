@@ -43,6 +43,12 @@ clock_baseline = "tools/clock-baseline.tsv"
 store_crates = ["meridian-bor", "meridian-lake", "meridian-street", "meridian-instrument", "meridian-config"]
 blocking_baseline = "tools/blocking-baseline.tsv"
 
+# S11: the write paths, where a non-blocking send or acquire names where its
+# loss is counted and who re-sends it (`// S11: counted <where>; re-sent by
+# <who>`). A module leaves the list only with a `Baseline-Change:` line naming
+# it. The bus's two queues carry every event a subscriber hears.
+write_paths = ["crates/bus/src/nats.rs", "crates/bus/src/memory.rs"]
+
 # S7: the tests held out of the runs, each with its owner and its end; and
 # the make targets whose recipes run ignored tests, so a test whose reason
 # names one, and which that recipe selects, is run elsewhere and not held

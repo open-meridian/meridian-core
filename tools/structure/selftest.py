@@ -18,6 +18,7 @@ from .pins import check_pins
 from .quarantine import check_quarantine
 from .shellouts import check_shellouts
 from .size import check_size
+from .write_paths import check_write_paths
 
 
 def self_test() -> int:
@@ -633,6 +634,78 @@ def self_test() -> int:
                         "no stores\n\nBaseline-Change: meridian-x is no store now"], check=True)
         expect("S13: a crate leaving store_crates named in a trailer holds",
                not any("store_crates" in f for f in check_baselines(root, dict(stores, **cut), "HEAD~1")))
+
+        # S11: a non-blocking send on a write path names where its loss is
+        # counted and who re-sends it; what nothing re-sends is listed.
+        paths = dict(cfg, write_paths=["crates/w/src/w.rs"])
+        send = "        match tx.try_send(m) {\n            _ => {}\n        }\n"
+        site = "fn f() {\n    {\n" + send + "    }\n}\n"
+        said = "        // S11: counted in the subscription's drops; re-sent by the publisher's next beat\n"
+        change({"crates/w/src/w.rs": site, "crates/w/src/v.rs": site}, "a site")
+        expect("S11: a try_send on a write path with no comment fails",
+               any("crates/w/src/w.rs:3: `try_send`" in f for f in check_write_paths(root, paths)))
+        expect("S11: a module not listed is not a write path", check_write_paths(root, cfg) == [])
+        write("crates/w/src/w.rs", site.replace(send, said + send))
+        expect("S11: the comment over its statement holds", check_write_paths(root, paths) == [])
+        write("crates/w/src/w.rs", site.replace("try_send(m) {", "try_send(m) { // S11: counted in drops; "
+                                                "re-sent by the sweep"))
+        expect("S11: the comment on its line holds", check_write_paths(root, paths) == [])
+        write("crates/w/src/w.rs", site.replace(send, "        // S11: counted in drops\n" + send))
+        expect("S11: a comment not in S11's form does not hold",
+               any("crates/w/src/w.rs:4: `try_send`" in f for f in check_write_paths(root, paths)))
+        write("crates/w/src/w.rs", site.replace(send, said + "        let x = 1;\n" + send))
+        expect("S11: a comment over another statement does not hold",
+               any("crates/w/src/w.rs:5: `try_send`" in f for f in check_write_paths(root, paths)))
+        for token in ("try_reserve", "try_acquire", "try_acquire_owned", "try_lock"):
+            write("crates/w/src/w.rs", site.replace("try_send", token))
+            expect(f"S11: a {token} on a write path with no comment fails",
+                   any(f"crates/w/src/w.rs:3: `{token}`" in f for f in check_write_paths(root, paths)))
+        write("crates/w/src/w.rs", "// a tx.try_send(m) said only here\n#[cfg(test)]\nmod tests {\n"
+                                   "    fn t() { tx.try_send(m); }\n}\n")
+        expect("S11: a token in a comment, or in a test module, is not a site",
+               check_write_paths(root, paths) == [])
+        expect("S11: a write path that names no file here fails",
+               any("names crates/w/src/gone.rs" in f
+                   for f in check_write_paths(root, dict(cfg, write_paths=["crates/w/src/gone.rs"]))))
+        listed = dict(paths, write_path_exceptions=[{"topic": "t.signed-in", "subscriber": "crates/w/src/v.rs",
+                                                     "why": "INTERIM(v40): asked again from v40"}])
+        expect("S11: an exception with its subscriber and its marker holds", check_write_paths(root, listed) == [])
+        expect("S11: an exception with no marker fails",
+               any("carries no `INTERIM(vNN): reason`" in f for f in check_write_paths(
+                   root, dict(paths, write_path_exceptions=[{"topic": "t.x", "subscriber": "crates/w/src/v.rs",
+                                                              "why": "later"}]))))
+        expect("S11: an exception whose subscriber is not a file fails",
+               any("is not a file here" in f for f in check_write_paths(
+                   root, dict(paths, write_path_exceptions=[{"topic": "t.x", "subscriber": "crates/w/src/no.rs",
+                                                              "why": "INTERIM(v40): asked"}]))))
+        two = 'write_paths = ["crates/w/src/w.rs", "crates/w/src/v.rs"]\n'
+        configured(two, "listed\n\nBaseline-Change: crates/w/src/v.rs writes")
+        one = configured('write_paths = ["crates/w/src/w.rs"]\n', "drop one")
+        expect("S11: a write path removed with no trailer naming it fails",
+               any("no longer lists crates/w/src/v.rs" in f for f in check_baselines(root, dict(cfg, **one), "HEAD~1")))
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-q", "--amend", "-m",
+                        "drop one\n\nBaseline-Change: crates/w/src/v.rs writes nothing now"], check=True)
+        expect("S11: a write path removed with its trailer holds",
+               not any("no longer lists" in f for f in check_baselines(root, dict(cfg, **one), "HEAD~1")))
+        excepted = two + ('write_path_exceptions = [\n  { topic = "t.signed-in", subscriber = "crates/w/src/v.rs", '
+                          'why = "INTERIM(v40): asked again from v40" },\n]\n')
+        held_s11 = configured(excepted, "an exception")
+        expect("S11: an exception added with no trailer fails",
+               any("write_path_exceptions changed with no `Baseline-Change:`" in f
+                   for f in check_baselines(root, dict(cfg, **held_s11), "HEAD~1")))
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-q", "--amend", "-m",
+                        "an exception\n\nBaseline-Change: the sign-ins, until v40"], check=True)
+        expect("S11: an exception added with a trailer not naming its topic fails",
+               any("t.signed-in is new in tools/code-structure.toml's write_path_exceptions" in f
+                   for f in check_baselines(root, dict(cfg, **held_s11), "HEAD~1")))
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-q", "--amend", "-m",
+                        "an exception\n\nBaseline-Change: t.signed-in, nothing re-sends it until v40"], check=True)
+        expect("S11: an exception added with its trailer naming it holds",
+               not any("S11" in f for f in check_baselines(root, dict(cfg, **held_s11), "HEAD~1")))
+        gone = configured(two, "the exception goes")
+        expect("S11: an exception removed with no trailer fails",
+               any("write_path_exceptions changed with no `Baseline-Change:`" in f
+                   for f in check_baselines(root, dict(cfg, **gone), "HEAD~1")))
 
     for name in failed:
         print(f"FAIL  {name}", file=sys.stderr)

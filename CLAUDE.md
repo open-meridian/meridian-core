@@ -86,6 +86,12 @@ tools/code-structure.toml and the files it names.
   row in tools/quarantine.tsv with its owner (a crate) and its end (a
   version). A failing cluster job's last line names its assertion
   (tools/ci-watchdog.sh verdict).
+- **S11 no silent loss on a write path:** `make check-write-paths`. In a
+  module `write_paths` lists, a `try_send`, `try_reserve`, `try_acquire(_owned)`
+  or `try_lock` carries `// S11: counted <where>; re-sent by <who>`. What such
+  a site carries that nothing re-sends is a `write_path_exceptions` entry
+  whose `why` is its `INTERIM(vNN): reason`. A module leaves `write_paths`,
+  and an exception changes, only with a `Baseline-Change:` line naming it.
 - **S12 one clock:** `make check-one-clock`. Time sites outside crates/clock
   are counted per file in tools/clock-baseline.tsv.
 - **S13 no blocking in a store:** `make check-blocking`. In `store_crates`,

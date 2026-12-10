@@ -16,6 +16,7 @@ by hand. Standard library only.
     python3 tools/code_structure.py failing-first --base <ref> [--branch <name>]
     python3 tools/code_structure.py queue-branch <queue ref>
     python3 tools/code_structure.py quarantine
+    python3 tools/code_structure.py write-paths
     python3 tools/code_structure.py --self-test
 
 Each reads its settings from tools/code-structure.toml:
@@ -42,6 +43,10 @@ Each reads its settings from tools/code-structure.toml:
     quarantine        S7: the tests held out of the runs, a row each (test,
                       since, owner, reason, ends)
     ignored_run_by    S7: the make targets whose recipes run ignored tests
+    write_paths       S11: the modules that are write paths (globs)
+    write_path_exceptions  S11: what a write path's site carries that nothing
+                      re-sends: its topic, subscriber and `why`, an
+                      INTERIM(vNN): reason
 
 S4  INTERIM(vNN): reason. A marker is `INTERIM(` then a version (v31a, v32),
     `):` and a reason. A marker whose version is the roadmap version or
@@ -102,6 +107,13 @@ S13 A store crate's shipped code (store_crates) blocks no async worker: each
     `block_in_place` is counted per file against blocking_baseline. A file
     not listed may have none, and no row rises; a crate leaves store_crates
     only with a `Baseline-Change:` line naming it.
+S11 In a module write_paths lists, a non-blocking send or acquire in shipped
+    code (try_send, try_reserve, try_acquire(_owned), try_lock) carries
+    `// S11: counted <where>; re-sent by <who>` on its line or in the comment
+    over its statement. What such a site carries that nothing re-sends is a
+    write_path_exceptions entry whose `why` is an INTERIM(vNN): reason. A
+    module leaves write_paths, and an exception is added or changed, only
+    with a `Baseline-Change:` line naming it.
     Baselines and allowlists change only in a commit with a
     `Baseline-Change:` trailer saying why, and a ratchet's baseline only goes
     down.
@@ -125,6 +137,7 @@ from structure.quarantine import check_quarantine
 from structure.selftest import self_test
 from structure.shellouts import check_shellouts
 from structure.size import check_size
+from structure.write_paths import check_write_paths
 
 
 def main(argv: list[str]) -> int:
@@ -174,6 +187,8 @@ def main(argv: list[str]) -> int:
         return 0
     elif command == "quarantine":
         found = check_quarantine(root, cfg)
+    elif command == "write-paths":
+        found = check_write_paths(root, cfg)
     elif command == "baselines":
         if "--base" not in argv:
             return 2
