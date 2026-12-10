@@ -248,7 +248,13 @@ pub fn integrity_and_unread(urls: &[String], record: &str) -> (Option<Value>, Ve
             .collect();
         reading
             .into_iter()
-            .map(|thread| thread.join().unwrap_or(Ok(None)))
+            // A reader that stopped before it answered has not read its
+            // database: said as unread, never passed over as answered.
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err("its reader stopped before it answered".into()))
+            })
             .collect()
     });
     let unread = read
