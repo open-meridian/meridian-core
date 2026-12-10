@@ -1529,62 +1529,29 @@ async fn fresh(
             Ok::<_, Response>(Err(Refusal::Revoked))
         }
     };
-    if let Some(directory) = &app.directory {
-        let prefix = format!("{}|", directory.issuer());
-        let Some(dn) = delegation.subject.strip_prefix(&prefix).map(str::to_string) else {
-            return gone("the person is not one this directory knows").await;
-        };
-        match directory.groups_of(&dn).await {
-            Ok(Some(groups)) => {
+    match crate::present::of(app, &delegation.subject).await {
+        crate::present::Present::Found(groups) => {
+            if groups != delegation.directory_groups || app.directory.is_some() {
                 app.delegations
                     .groups_read(&id, groups.clone(), now)
                     .await
                     .map_err(unavailable)?;
-                delegation.directory_groups = groups;
-                delegation.groups_read_at_ns = now;
-            }
-            Ok(None) => return gone("the directory no longer finds this person").await,
-            Err(failed) => {
-                tracing::warn!(%failed, "a delegation's groups could not be read again");
-                return Err(oauth_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "temporarily_unavailable",
-                    &format!("the directory could not be asked about the person: {failed}"),
-                ));
-            }
-        }
-    } else if let Some(accounts) = &app.accounts {
-        let Some(name) = delegation
-            .subject
-            .strip_prefix("local|")
-            .map(str::to_string)
-        else {
-            return gone("the person is not an account this deployment holds").await;
-        };
-        let store = Arc::clone(accounts);
-        let found = tokio::task::spawn_blocking(move || store.by_name(&name))
-            .await
-            .map_err(|failed| failed.to_string())
-            .and_then(|found| found);
-        match found {
-            Ok(Some(account)) => {
-                if account.groups != delegation.directory_groups {
-                    app.delegations
-                        .groups_read(&id, account.groups.clone(), now)
-                        .await
-                        .map_err(unavailable)?;
-                    delegation.directory_groups = account.groups;
+                if app.directory.is_some() {
+                    delegation.groups_read_at_ns = now;
                 }
-            }
-            Ok(None) => return gone("the account was removed").await,
-            Err(failed) => {
-                return Err(oauth_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "temporarily_unavailable",
-                    &failed,
-                ))
+                delegation.directory_groups = groups;
             }
         }
+        crate::present::Present::Gone(why) => return gone(why).await,
+        crate::present::Present::Unreachable(failed) => {
+            tracing::warn!(%failed, "a delegation's groups could not be read again");
+            return Err(oauth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                &failed,
+            ));
+        }
+        crate::present::Present::NotAsked => {}
     }
     Ok(match delegation.refusal(now, groups_bound(app)) {
         Some(refusal) => Err(refusal),

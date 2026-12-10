@@ -31,6 +31,8 @@ use crate::plugins::*;
 use crate::records::RecordsCache;
 use crate::router::router;
 use crate::session::{token, Sessions, SESSION_ENDED_HEADER};
+
+mod touch;
 use crate::signing::Signer;
 use crate::Clock;
 use axum::http::header::SET_COOKIE;
@@ -148,13 +150,13 @@ impl crate::session::SessionStore for Away<crate::session::InMemory> {
         self.up()?;
         self.table.touch(hash, last_seen_at_ns)
     }
-    fn end(&self, hash: &str) -> Result<(), String> {
+    fn end(&self, hash: &str, e: &crate::session::Ending) -> Result<(), String> {
         self.up()?;
-        self.table.end(hash)
+        self.table.end(hash, e)
     }
-    fn end_person(&self, subject: &str) -> Result<usize, String> {
+    fn end_person(&self, subject: &str, e: &crate::session::Ending) -> Result<usize, String> {
         self.up()?;
-        self.table.end_person(subject)
+        self.table.end_person(subject, e)
     }
     fn sweep(&self, now_ns: i64, resumed: crate::session::Resumed) -> Result<(), String> {
         self.up()?;
@@ -714,7 +716,9 @@ async fn a_plugins_host_serves_none_of_the_dashboards_pages() {
 async fn a_plugin_session_ends_with_the_dashboard_session_it_came_from() {
     let h = harness(&[INSTANCE]).await;
     let plugin_session = entered(&h).await;
-    h.app.sessions.end(&h.session);
+    h.app
+        .sessions
+        .end(&h.session, crate::session::Ending::sign_out("", 0));
     let answer = get(
         &h.app,
         PLUGIN_HOST,
@@ -885,7 +889,9 @@ fn plugin_pages_need_a_name_to_go_below() {
 async fn a_code_minted_before_signing_out_opens_nothing_after() {
     let h = harness(&[INSTANCE]).await;
     let path = opened(&h, INSTANCE).await;
-    h.app.sessions.end(&h.session);
+    h.app
+        .sessions
+        .end(&h.session, crate::session::Ending::sign_out("", 0));
     let answer = get(&h.app, PLUGIN_HOST, &path, &[]).await;
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
     assert!(answer.headers.get(SET_COOKIE).is_none());
@@ -918,7 +924,9 @@ async fn a_sweep_forgets_spent_codes_and_sessions_whose_dashboard_session_ended(
         .unwrap()
         .is_some());
 
-    h.app.sessions.end(&h.session);
+    h.app
+        .sessions
+        .end(&h.session, crate::session::Ending::sign_out("", 0));
     plugins
         .sweep(&h.app.sessions, &h.app.delegations, now + CODE_NS + 1)
         .await;
@@ -4051,7 +4059,8 @@ async fn a_plugin_pages_session_outlives_a_dashboard_restart_and_its_form_posts(
     assert_eq!(h.reached.lock().unwrap().len(), before + 2);
 
     // It ends with the browser session it came from, across the restart.
-    app.sessions.end(&h.session);
+    app.sessions
+        .end(&h.session, crate::session::Ending::sign_out("", 0));
     let plugins = app.plugins.as_ref().unwrap();
     plugins
         .sweep(&app.sessions, &app.delegations, app.clock.now_ns())

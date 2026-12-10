@@ -1,0 +1,358 @@
+//! The sessions' own tests: [`Sessions`] over each store, and the replicas'
+//! races.
+
+use super::*;
+
+const T0: i64 = 1_790_380_800_000_000_000;
+
+#[test]
+fn a_session_ends_after_30_minutes_idle() {
+    let sessions = Sessions::default();
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    assert!(
+        sessions.find(&key, T0 + IDLE_NS).is_some(),
+        "exactly the bound is still in"
+    );
+    assert!(sessions.find(&key, T0 + 2 * IDLE_NS + 1).is_none());
+    assert!(
+        sessions.find(&key, T0 + 2 * IDLE_NS).is_none(),
+        "and once gone it stays gone"
+    );
+}
+
+#[test]
+fn use_keeps_a_session_alive_but_never_past_12_hours() {
+    let sessions = Sessions::default();
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    let mut now = T0;
+    while now + 20 * MINUTE_NS <= T0 + ABSOLUTE_NS {
+        now += 20 * MINUTE_NS;
+        assert!(sessions.find(&key, now).is_some());
+    }
+    assert!(sessions.find(&key, T0 + ABSOLUTE_NS + 1).is_none());
+}
+
+#[test]
+fn tokens_are_unguessable_and_distinct() {
+    let sessions = Sessions::default();
+    let a = sessions.start("ada", "Ada", vec![], T0);
+    let b = sessions.start("ada", "Ada", vec![], T0);
+    assert_ne!(a, b);
+    assert_eq!(a.len(), 43, "32 random bytes");
+    assert_ne!(
+        sessions.find(&a, T0).unwrap().form_token,
+        a,
+        "the form token is not the session token"
+    );
+}
+
+#[test]
+fn a_peek_neither_touches_nor_ends_a_session() {
+    let store = Arc::new(InMemory::default());
+    let sessions = kept_in(&store);
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    let later = T0 + 20 * MINUTE_NS;
+    let peeked = sessions.peek(&key, later).unwrap().expect("live");
+    assert_eq!(peeked.last_seen_at_ns, T0, "its last use is not moved");
+    // Read again past the recheck, from the table: still not moved.
+    assert_eq!(
+        sessions
+            .peek(&key, T0 + 29 * MINUTE_NS)
+            .unwrap()
+            .unwrap()
+            .last_seen_at_ns,
+        T0
+    );
+    sessions.sweep(later);
+    assert_eq!(
+        store.kept.lock().unwrap()[&crate::terminal::hashed(&key)].last_seen_at_ns,
+        T0
+    );
+    // Past the idle bound it says nothing, and leaves the row for the sweep.
+    assert!(sessions.peek(&key, T0 + IDLE_NS + 1).unwrap().is_none());
+    assert_eq!(store.kept.lock().unwrap().len(), 1);
+    // And a use is counted as before.
+    assert!(sessions.find(&key, later).is_some());
+    assert_eq!(
+        sessions.peek(&key, later).unwrap().unwrap().last_seen_at_ns,
+        later
+    );
+    // A session ended on another replica is gone once the table is read.
+    let other = kept_in(&store);
+    other.end(&key, Ending::new(Ended::SignOut, "ada", T0));
+    assert!(sessions.peek(&key, later + RECHECK_NS).unwrap().is_none());
+}
+
+#[test]
+fn a_marker_is_one_persons_in_one_deployment() {
+    let ada = "https://directory.example.org|8812";
+    let a = marker("DEP-1", ada);
+    assert_eq!(a.len(), MARKER_CHARS);
+    assert_eq!(a, marker("DEP-1", ada), "computed the same each time");
+    assert_ne!(a, marker("DEP-1", "https://directory.example.org|8813"));
+    assert_ne!(a, marker("DEP-2", ada), "another deployment");
+    assert_ne!(
+        a,
+        marker("DEP-1", "https://other.example.org|8812"),
+        "another issuer"
+    );
+    assert!(!a.contains("8812"));
+}
+
+#[test]
+fn a_sweep_forgets_only_the_expired() {
+    let sessions = Sessions::default();
+    let stale = sessions.start("old", "Old", vec![], T0);
+    let fresh = sessions.start("new", "New", vec![], T0 + IDLE_NS);
+    sessions.sweep(T0 + IDLE_NS + MINUTE_NS);
+    assert!(sessions.find(&stale, T0 + IDLE_NS + MINUTE_NS).is_none());
+    assert!(sessions.find(&fresh, T0 + IDLE_NS + MINUTE_NS).is_some());
+}
+
+fn kept_in(store: &Arc<InMemory>) -> Sessions {
+    kept_at(store, T0)
+}
+
+fn kept_at(store: &Arc<InMemory>, now_ns: i64) -> Sessions {
+    Sessions::keeping(Arc::clone(store) as Arc<dyn SessionStore>, now_ns)
+}
+
+#[test]
+fn a_session_survives_a_restart_with_its_form_token_and_its_bounds() {
+    let store = Arc::new(InMemory::default());
+    let before = kept_in(&store);
+    let key = before.start("ada", "Ada", vec!["traders".into()], T0);
+    let form = before.find(&key, T0).unwrap().form_token;
+    // The process goes; a new one over the same table.
+    drop(before);
+    let after = kept_in(&store);
+    let found = after.find(&key, T0 + MINUTE_NS).expect("still signed in");
+    assert_eq!(found.subject, "ada");
+    assert_eq!(found.directory_groups, vec!["traders".to_string()]);
+    assert_eq!(found.form_token, form, "the same form token, kept nowhere");
+    // The bounds count from the sign-in and the last use, as before.
+    assert!(after.find(&key, T0 + MINUTE_NS + IDLE_NS + 1).is_none());
+    assert!(
+        kept_in(&store).find(&key, T0 + 2 * MINUTE_NS).is_none(),
+        "a lapsed session is gone from the table too"
+    );
+}
+
+#[test]
+fn the_table_holds_no_token_and_a_forged_one_finds_nothing() {
+    let store = Arc::new(InMemory::default());
+    let sessions = kept_in(&store);
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    let kept = store.kept.lock().unwrap();
+    assert!(!kept.contains_key(&key), "kept by hash, never the token");
+    assert!(kept.values().all(|s| s.form_token.is_empty()));
+    drop(kept);
+    assert!(kept_in(&store)
+        .find(&crate::terminal::hashed(&key), T0)
+        .is_none());
+}
+
+#[test]
+fn a_sign_out_or_a_reset_on_one_replica_ends_the_session_on_another() {
+    let store = Arc::new(InMemory::default());
+    let a = kept_in(&store);
+    let b = kept_in(&store);
+    let key = a.start("ada", "Ada", vec![], T0);
+    let other = a.start("ada", "Ada", vec![], T0);
+    assert!(b.find(&key, T0).is_some());
+    assert!(b.find(&other, T0).is_some());
+    a.end(&key, Ending::new(Ended::SignOut, "ada", T0));
+    // Within the recheck, b may still serve what it holds; past it, no.
+    assert!(b.find(&key, T0 + RECHECK_NS).is_none());
+    assert_eq!(
+        a.end_person("ada", Ending::new(Ended::PasswordReset, "ada", T0)),
+        Ok(1)
+    );
+    assert!(b.find(&other, T0 + 2 * RECHECK_NS).is_none());
+}
+
+#[test]
+fn the_dashboards_time_away_is_not_counted_as_idle() {
+    // Ruling 854: two people, one using the dashboard up to the moment
+    // it stops, one idle 20 minutes by then; it is away 45 minutes.
+    let store = Arc::new(InMemory::default());
+    let before = kept_in(&store);
+    let idle = before.start("bo", "Bo", vec![], T0 - 20 * MINUTE_NS);
+    let busy = before.start("ada", "Ada", vec![], T0 - 20 * MINUTE_NS);
+    assert!(before.find(&busy, T0).is_some());
+    before.sweep(T0);
+    drop(before);
+    let back = T0 + 45 * MINUTE_NS;
+    let after = kept_at(&store, back);
+    // Its first sweep keeps both: their idle clocks moved on by the gap.
+    after.sweep(back);
+    assert_eq!(store.kept.lock().unwrap().len(), 2);
+    assert!(
+        after.find(&busy, back + MINUTE_NS).is_some(),
+        "a restart 45 minutes after the last use keeps the person signed in"
+    );
+    // Bo was idle 20 minutes when it stopped: 10 more after it is back.
+    assert!(after.is_live(&idle, back + 9 * MINUTE_NS).unwrap());
+    assert!(!after.is_live(&idle, back + 11 * MINUTE_NS).unwrap());
+    assert!(after.find(&idle, back + 11 * MINUTE_NS).is_none());
+    // Idle still counts after the restart, from the last use since.
+    assert!(after.find(&busy, back + MINUTE_NS + IDLE_NS + 1).is_none());
+}
+
+#[test]
+fn the_absolute_bound_counts_from_the_sign_in_whatever_the_time_away() {
+    let store = Arc::new(InMemory::default());
+    let before = kept_in(&store);
+    let key = before.start("ada", "Ada", vec![], T0);
+    let late = T0 + ABSOLUTE_NS - 5 * MINUTE_NS;
+    let mut now = T0;
+    while now + 20 * MINUTE_NS < late {
+        now += 20 * MINUTE_NS;
+        assert!(before.find(&key, now).is_some());
+    }
+    assert!(before.find(&key, late).is_some());
+    before.sweep(late);
+    drop(before);
+    let after = kept_at(&store, late + HOUR_NS);
+    assert!(after.find(&key, late + HOUR_NS).is_none());
+}
+
+#[test]
+fn a_second_replica_starting_beside_a_serving_one_moves_no_idle_clock() {
+    let store = Arc::new(InMemory::default());
+    let serving = kept_in(&store);
+    let idle = serving.start("bo", "Bo", vec![], T0);
+    let busy = serving.start("ada", "Ada", vec![], T0);
+    let now = T0 + 25 * MINUTE_NS;
+    assert!(serving.find(&busy, now).is_some());
+    let beside = kept_at(&store, now);
+    assert!(!beside.is_live(&idle, T0 + IDLE_NS + MINUTE_NS).unwrap());
+}
+
+/// The sessions' table, briefly away while `away` is set.
+#[derive(Default)]
+struct Away {
+    inner: InMemory,
+    away: std::sync::atomic::AtomicBool,
+}
+
+impl Away {
+    fn answers(&self) -> Result<(), String> {
+        if self.away.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("the sessions' table is away".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Another replica extends the session at `at_ns`, and uses it then.
+    fn extended_elsewhere(&self, hash: &str, at_ns: i64) {
+        let mut kept = self.inner.kept.lock().unwrap();
+        let session = kept.get_mut(hash).expect("kept");
+        session.extended_at_ns = at_ns;
+        session.last_seen_at_ns = at_ns;
+    }
+}
+
+impl SessionStore for Away {
+    fn keep(&self, hash: &str, session: &Session) -> Result<(), String> {
+        self.answers()?;
+        self.inner.keep(hash, session)
+    }
+    fn kept(&self, hash: &str) -> Result<Option<Session>, String> {
+        self.answers()?;
+        self.inner.kept(hash)
+    }
+    fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
+        self.answers()?;
+        self.inner.touch(hash, last_seen_at_ns)
+    }
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String> {
+        self.answers()?;
+        self.inner.end(hash, ending)
+    }
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String> {
+        self.answers()?;
+        self.inner.end_person(subject, ending)
+    }
+    fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
+        self.answers()?;
+        self.inner.sweep(now_ns, resumed)
+    }
+    fn latest_use(&self) -> Result<Option<i64>, String> {
+        self.answers()?;
+        self.inner.latest_use()
+    }
+}
+
+fn over(store: &Arc<Away>) -> Sessions {
+    Sessions::keeping(Arc::clone(store) as Arc<dyn SessionStore>, T0)
+}
+
+#[test]
+fn with_the_table_away_a_copy_held_past_its_12_hours_is_unavailable_not_ended() {
+    let store = Arc::new(Away::default());
+    let (a, b) = (over(&store), over(&store));
+    let key = a.start("ada", "Ada", vec![], T0);
+    let hash = crate::terminal::hashed(&key);
+    // B holds a copy read five minutes before the 12 hours; A then
+    // extends it, and the table goes away.
+    let near = T0 + ABSOLUTE_NS - 5 * MINUTE_NS;
+    store.inner.touch(&hash, near).unwrap();
+    assert!(b.find(&key, near).is_some());
+    store.extended_elsewhere(&hash, near + MINUTE_NS);
+    store.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    let later = T0 + ABSOLUTE_NS + 6 * MINUTE_NS;
+    assert!(b.peek_hashed(&hash, later).is_err(), "peek");
+    assert!(b.find_hashed(&hash, later).is_err(), "find");
+    // Past the cap no extension can have moved it.
+    let capped = T0 + EXTENSION_CAP_NS + 1;
+    assert!(
+        matches!(b.peek_hashed(&hash, capped), Ok(None)),
+        "peek at the cap"
+    );
+    assert!(
+        matches!(b.find_hashed(&hash, capped), Ok(None)),
+        "find at the cap"
+    );
+}
+
+#[test]
+fn a_copy_held_past_its_12_hours_is_read_again_before_it_is_called_ended() {
+    let store = Arc::new(InMemory::default());
+    let (a, b) = (kept_in(&store), kept_in(&store));
+    let key = a.start("ada", "Ada", vec![], T0);
+    let hash = crate::terminal::hashed(&key);
+    let near = T0 + ABSOLUTE_NS - 5 * MINUTE_NS;
+    store.touch(&hash, near).unwrap();
+    assert!(b.find(&key, near).is_some());
+    {
+        let mut kept = store.kept.lock().unwrap();
+        let session = kept.get_mut(&hash).unwrap();
+        session.extended_at_ns = near + MINUTE_NS;
+        session.last_seen_at_ns = near + MINUTE_NS;
+    }
+    assert!(b
+        .is_live_hashed(&hash, T0 + ABSOLUTE_NS + MINUTE_NS)
+        .unwrap());
+}
+
+#[test]
+fn use_is_written_so_a_restart_counts_idle_from_the_last_use() {
+    let store = Arc::new(InMemory::default());
+    let sessions = kept_in(&store);
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    // Used for an hour, every ten minutes, answered from memory and the
+    // table between.
+    let mut now = T0;
+    for _ in 0..6 {
+        now += 10 * MINUTE_NS;
+        assert!(sessions.find(&key, now).is_some());
+    }
+    sessions.sweep(now);
+    let restarted = kept_in(&store);
+    assert!(
+        restarted.find(&key, now + IDLE_NS - MINUTE_NS).is_some(),
+        "idle is counted from the last use, not the sign-in"
+    );
+}

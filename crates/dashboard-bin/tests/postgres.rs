@@ -169,6 +169,9 @@ fn the_terminal_sessions_from_before_delegations_leave_no_table() {
 
 // ── Browsers' sessions (ruling 811) ─────────────────────────────────────────
 
+#[path = "postgres_parts/session_records.rs"]
+mod session_records;
+
 #[test]
 fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
     use meridian_dashboard_bin::session::{self, Sessions, IDLE_NS, RECHECK_NS};
@@ -201,10 +204,16 @@ fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
     // Signed out on one replica, ended on another past its recheck.
     let elsewhere = replica();
     assert!(elsewhere.find(&key, T0 + MINUTE_NS).is_some());
-    restarted.end(&key);
+    restarted.end(&key, session::Ending::sign_out("", T0));
     assert!(elsewhere.find(&key, T0 + MINUTE_NS + RECHECK_NS).is_none());
     // A reset ends the rest; the sweep removes the lapsed.
-    assert_eq!(restarted.end_person("ada"), 1);
+    assert_eq!(
+        restarted.end_person(
+            "ada",
+            session::Ending::new(session::Ended::PasswordReset, "", T0)
+        ),
+        Ok(1)
+    );
     assert_eq!(count(&url, "dashboard_browser_session"), 0);
     let lapsing = replica();
     lapsing.start("bo", "Bo", vec![], T0);
@@ -288,7 +297,7 @@ fn a_plugin_pages_session_is_kept_by_hash_and_ends_with_the_browsers() {
         "a level by its button's name"
     );
     assert_eq!(count(&url, "dashboard_plugin_session"), 2);
-    sessions.end(&key);
+    sessions.end(&key, session::Ending::sign_out("", T0));
     assert_eq!(
         count(&url, "dashboard_plugin_session"),
         1,
@@ -2321,7 +2330,13 @@ fn migration_17_and_a_settle_of_the_release_before_never_deadlock() {
         .query_one("SELECT max(version) FROM dashboard_schema_migration", &[])
         .unwrap()
         .get(0);
-    assert_eq!(at, 17);
+    assert_eq!(
+        at,
+        meridian_dashboard_bin::database::migrations()
+            .last()
+            .unwrap()
+            .0
+    );
     assert_eq!(count(&url, "dashboard_prepared_call_change"), 2);
 }
 
@@ -2805,7 +2820,7 @@ fn migration_16s_records_meeting_the_release_before_are_tried_again() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(versions, [16, 17]);
+    assert_eq!(versions[..2], [16, 17], "and every later one: {versions:?}");
     let made: i64 = raw
         .query_one(
             "SELECT count(*) FROM dashboard_delegation_change WHERE kind = 'made' AND backfilled",

@@ -186,7 +186,8 @@ async fn a_deployment_admin_lists_a_persons_delegations_and_revokes_them_all() {
     assert!(!acts(&app, first["access_token"].as_str().unwrap()).await);
     assert!(
         app.sessions
-            .is_live(cookie.split('=').nth(1).unwrap(), app.clock.now_ns()),
+            .is_live(cookie.split('=').nth(1).unwrap(), app.clock.now_ns())
+            .unwrap(),
         "their browser session is untouched"
     );
 }

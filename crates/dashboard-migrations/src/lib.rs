@@ -102,4 +102,9 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "append_only_records",
         sql: include_str!("../migrations/0017_append_only_records.sql"),
     },
+    Migration {
+        version: 18,
+        name: "a_sessions_own_record",
+        sql: include_str!("../migrations/0018_a_sessions_own_record.sql"),
+    },
 ];

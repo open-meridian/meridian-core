@@ -82,7 +82,7 @@ use crate::delegation::Delegations;
 use crate::html::{escape, page};
 use crate::in_flight::{kind, InFlightStore, InMemory};
 use crate::session::{cookie, set_cookie};
-use crate::session::{token, Sessions, ABSOLUTE_NS, SESSION_ENDED_HEADER};
+use crate::session::{token, Sessions, EXTENSION_CAP_NS, SESSION_ENDED_HEADER};
 use crate::signing::Signer;
 use crate::terminal::Unavailable;
 
@@ -143,16 +143,18 @@ impl Who {
 }
 
 impl Came {
-    /// The person, if the session is still live; touched, since this is
-    /// them using it. An error only when a terminal's could not be asked
-    /// about, which is not the same as its having ended.
+    /// The person, if the session is still live; touched when `touching`,
+    /// the request being them using it rather than a script's read. An
+    /// error only when a terminal's could not be asked about, which is not
+    /// the same as its having ended.
     async fn who(
         &self,
         app: &Admin,
         now_ns: i64,
+        touching: bool,
     ) -> Result<Option<(Who, Option<i64>)>, Unavailable> {
         let bound = crate::admin::groups_bound(app);
-        self.named(&app.sessions, &app.delegations, bound, now_ns, true)
+        self.named(&app.sessions, &app.delegations, bound, now_ns, touching)
             .await
     }
 
@@ -163,7 +165,7 @@ impl Came {
         now_ns: i64,
     ) -> Result<bool, Unavailable> {
         match self {
-            Came::Browser(hash) => Ok(sessions.is_live_hashed(hash, now_ns)),
+            Came::Browser(hash) => sessions.is_live_hashed(hash, now_ns),
             Came::Delegation(id) => Ok(delegations
                 .delegation(id)
                 .await?
@@ -2085,8 +2087,25 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
         came.as_ref().map(|(came, _)| came.clone()),
         came.map(|(_, l)| l),
     );
+    if let Some(touched) = touch::answer(
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+        came.as_ref(),
+        &app.sessions,
+        now,
+    ) {
+        return touched;
+    }
     let session = match &came {
-        Some(came) => match came.who(app, now).await {
+        Some(came) => match came
+            .who(
+                app,
+                now,
+                crate::session::touches(request.method(), request.headers()),
+            )
+            .await
+        {
             Ok(who) => who,
             Err(unavailable) => return not_now(&unavailable),
         },
@@ -2343,7 +2362,15 @@ async fn enter(
     let mut response = redirect(&landing(&asked));
     response.headers_mut().insert(
         SET_COOKIE,
-        set_cookie(app, PLUGIN_COOKIE, &key, "/", ABSOLUTE_NS / 1_000_000_000),
+        // No bound of its own: it lasts as long as the session it came from
+        // may, which every request checks.
+        set_cookie(
+            app,
+            PLUGIN_COOKIE,
+            &key,
+            "/",
+            EXTENSION_CAP_NS / 1_000_000_000,
+        ),
     );
     response
 }
@@ -2455,3 +2482,4 @@ pub(crate) async fn forward(
 
 pub mod kept;
 mod recheck;
+mod touch;
