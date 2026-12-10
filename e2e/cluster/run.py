@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 
 import rollout
+import staying
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import chart_restricted  # noqa: E402
@@ -1050,6 +1051,8 @@ spec:
             not administers(get("/", session), published),
             f"and is not an administrator, being outside the group the wizard named",
         )
+    if SIGN_IN == "oidc" and not UPGRADE_FROM:
+        staying.stays_signed_in(s, fetch, psql, WIZARD)
 
     if UPGRADE_FROM:
         # A plugin as the launcher leaves one, made before the upgrade so the

@@ -7,9 +7,41 @@
    is there: only its press does, so it reads the session's facts instead. A
    page goes to sign-in only on the server's word, never on its own clock; a
    touch that fails is sent again, at the server's Retry-After or the last
-   interval. */
+   interval. Through a provider, "Stay signed in" asks it in a small window
+   of its own, never a hidden frame; that window's page tells this origin's
+   pages what came of it, and closes. */
 (function () {
   "use strict";
+  var WINDOW = "meridian-stay-signed-in", WINDOW_FEATURES = "popup,width=520,height=640";
+  var SAID = {
+    past_cap: "A session can be extended for up to 7 days after you sign in. Sign in again to continue.",
+    sign_in_again: "Sign in again to continue.",
+    unreachable: "The directory could not be checked just now.",
+    not_confirmed: "The directory did not confirm you. Sign in again to continue.",
+    another_person: "The directory did not confirm you. Sign in again to continue.",
+    before_sign_in: "The directory did not confirm you. Sign in again to continue."
+  };
+  var stayed = document.querySelector("[data-session-stayed]");
+  if (stayed) { tell(stayed.getAttribute("data-session-stayed")); return; }
+  // The window the provider was asked in: tell the origin's pages what came
+  // of it, with the session's facts now, and close. A window this script
+  // did not open stays, and says it.
+  function tell(outcome) {
+    var channel = window.BroadcastChannel ? new BroadcastChannel("meridian-session") : null;
+    function told(facts) {
+      if (channel) channel.postMessage(facts ? { facts: facts, stayed: outcome } : { stayed: outcome });
+      window.close();
+    }
+    if (!window.fetch) { told(null); return; }
+    fetch("/session", { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(told, function () { told(null); });
+  }
+  // Open the small window the provider is asked in, from the person's own
+  // press: a blocked one leaves the form's target to open a tab instead.
+  function openWindow() { return window.open("", WINDOW, WINDOW_FEATURES); }
+  var windowed = document.querySelector("form[data-session-window]");
+  if (windowed) windowed.addEventListener("submit", openWindow);
   var token = document.querySelector(
     'form[action="/sign-out"] input[name="form_token"], [data-session-warning] input[name="form_token"]');
   if (!token || !window.fetch) return;
@@ -18,7 +50,7 @@
   var ASK_AGAIN = 5000, PAGE_READS_EVERY = 60000;
   var page = document.querySelector("[data-session-warning]");
   var channel = window.BroadcastChannel ? new BroadcastChannel("meridian-session") : null;
-  var facts = null, skew = 0, again = null, pageHeard = 0, said = "";
+  var facts = null, skew = 0, again = null, pageHeard = 0, said = "", refused = false;
   var interval = 300000, asking = false, askedAt = 0;
 
   function serverNow() { return Date.now() + skew; }
@@ -122,7 +154,7 @@
     if (!end || Date.now() - pageHeard < PAGE_HEARD_FOR) { if (box) box.hidden = true; return; }
     if (serverNow() > end.at) { ask(); return; }
     var el = overlay();
-    var offer = !end.absolute || facts.extends
+    var offer = !end.absolute || (facts.extends && !refused)
       ? '<button type="button" class="primary" data-stay>Stay signed in</button>'
       : '<a class="button primary" href="/sign-in">Sign in again as ' + escapeText(facts.name || "you") + "</a>";
     var text = "Your session ends in " + minutes(end.at) + " minute" + (minutes(end.at) === 1 ? "" : "s") + ".";
@@ -139,26 +171,47 @@
   }
   function stay(absolute) {
     if (!absolute) { touch(); return; }
+    if (facts.opens_directory) { askInWindow(); return; }
     var body = new URLSearchParams();
     body.set("form_token", token.value);
     fetch(STAY, { method: "POST", credentials: "same-origin", cache: "no-store", body: body })
       .then(answered)
       .then(function (answer) {
         if (!answer) return;
-        said = {
-          past_cap: "A session can be extended for up to 7 days after you sign in. Sign in again to continue.",
-          sign_in_again: "Sign in again to continue.",
-          unreachable: "The directory could not be checked just now."
-        }[answer.outcome] || "";
+        said = SAID[answer.outcome] || "";
         heard(answer, true);
       })
       .catch(function () {});
+  }
+  // The press posted into the small window, where the provider is asked.
+  function askInWindow() {
+    var form = document.createElement("form");
+    form.method = "post";
+    form.action = STAY;
+    form.target = openWindow() ? WINDOW : "_blank";
+    form.hidden = true;
+    var input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "form_token";
+    input.value = token.value;
+    form.appendChild(input);
+    document.body.appendChild(form);
+    form.submit();
+    document.body.removeChild(form);
   }
 
   if (channel) {
     channel.onmessage = function (event) {
       var message = event.data || {};
       if (message.facts) { said = ""; heard(message.facts, false); }
+      if (message.stayed) {
+        // What the provider's window came to. The warning page says it as
+        // its own press would have.
+        if (page) { window.location.replace("/session/warning?said=" + encodeURIComponent(message.stayed)); return; }
+        refused = message.stayed !== "extended" && message.stayed !== "not_yet";
+        said = SAID[message.stayed] || "";
+        draw();
+      }
       if (message.warningPage) { pageHeard = Date.now(); draw(); }
     };
   }

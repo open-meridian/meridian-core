@@ -1019,6 +1019,20 @@ async fn callback(
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
     };
+    // "Stay signed in" asked of the provider comes back here too, under a
+    // state of the extension's own kind, its "no" included: it extends the
+    // session it was begun for, and signs nobody in.
+    if let Some(state) = query.get("state") {
+        if cookie(&app, &headers, SIGN_IN_COOKIE).as_deref() == Some(state.as_str()) {
+            match oidc.take_extension(state, now) {
+                Ok(Some(extending)) => {
+                    return staying::returned(&app, &headers, oidc, extending, &query, now).await
+                }
+                Ok(None) => {}
+                Err(failed) => tracing::warn!("{failed}"),
+            }
+        }
+    }
     if let Some(error) = query.get("error") {
         return bad_request(&format!("the directory declined the sign-in: {error}"));
     }

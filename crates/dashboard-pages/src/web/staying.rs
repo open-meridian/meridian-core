@@ -16,28 +16,42 @@
 //!   is recorded, refusals included, an extension in the same write as its
 //!   record; one outside it changes nothing and writes nothing, and neither
 //!   does one whose sessions' table is away (a 503) or whose session has
-//!   ended meanwhile. Through a provider (OpenID Connect), or at the 7-day
-//!   cap, the warning offers only signing in again, until that branch is
-//!   built.
+//!   ended meanwhile. At the 7-day cap the warning offers only signing in
+//!   again.
+//! - Through a provider (OpenID Connect) the press is a navigation in a small
+//!   top-level window the page opens, never a hidden frame: [`STAY_PATH`]
+//!   sends it to the provider with `prompt=none` ([`Oidc::begin_extension`]),
+//!   and the answer comes back to `/callback`, which hands it to
+//!   [`returned`]. It extends only when the issuer and subject are the
+//!   session's and the provider's `auth_time` is no earlier than the
+//!   session's own fresh sign-in, less the skew. Its groups replace the
+//!   session's. Any refusal or failure leaves the session as it was, and the
+//!   warning offers signing in again. An extension is not a sign-in: no
+//!   sign-in record, no delegation's groups refreshed. The window's page
+//!   tells the origin's pages what came of it, and closes.
 //! - [`WARNING_PATH`]: the warning as a page of its own, for the desktop's one
 //!   small window per deployment. Every dashboard page draws the same
 //!   warning in place unless this page is open on the origin
 //!   ([`SESSION_SCRIPT`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Form, Query, State};
+use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 
-use super::{bad_request, cookie, redirect, App, SESSION_COOKIE};
+use super::{bad_request, cookie, redirect, set_cookie, App, SESSION_COOKIE, SIGN_IN_COOKIE};
 use crate::html::{escape, page};
 use crate::present::{self, Present};
 use crate::session::{
     self, Ended, Ending, Record, Session, ABSOLUTE_WARNING_NS, EXTENSION_CAP_NS, TOUCH_PATH,
 };
+use meridian_dashboard_sign_in::oidc::{self, Answered, Extending, Oidc};
 
 /// Where "Stay signed in" is pressed for the absolute end.
 pub const STAY_PATH: &str = "/stay-signed-in";
@@ -93,8 +107,18 @@ enum Outcome {
     PersonNotFound,
     /// The directory could not be asked: nothing changed.
     Unreachable,
-    /// This deployment signs people in through a provider: sign in again.
+    /// This deployment signs nobody in without them: sign in again.
     SignInAgain,
+    /// The provider did not confirm the person: it would have asked them
+    /// (`login_required`, `interaction_required`, `consent_required`), it
+    /// said another error, or its answer did not verify. Nothing changed.
+    NotConfirmed,
+    /// The provider answered for somebody other than the session's person.
+    /// Nothing changed, the groups included.
+    AnotherPerson,
+    /// The provider's authentication predates the session's own fresh
+    /// sign-in, beyond the skew. Nothing changed.
+    BeforeSignIn,
 }
 
 impl Outcome {
@@ -106,6 +130,9 @@ impl Outcome {
             Outcome::PersonNotFound => "person_not_found",
             Outcome::Unreachable => "unreachable",
             Outcome::SignInAgain => "sign_in_again",
+            Outcome::NotConfirmed => "not_confirmed",
+            Outcome::AnotherPerson => "another_person",
+            Outcome::BeforeSignIn => "before_sign_in",
         }
     }
 
@@ -114,9 +141,10 @@ impl Outcome {
         match self {
             Outcome::Extended | Outcome::NotYet | Outcome::SignInAgain => "",
             Outcome::PastCap => CAP_SENTENCE,
-            Outcome::PersonNotFound => {
-                "The directory did not confirm you. Sign in again to continue."
-            }
+            Outcome::PersonNotFound
+            | Outcome::NotConfirmed
+            | Outcome::AnotherPerson
+            | Outcome::BeforeSignIn => NOT_CONFIRMED_SENTENCE,
             Outcome::Unreachable => {
                 "The directory could not be checked just now. Your session ends at its time."
             }
@@ -124,15 +152,32 @@ impl Outcome {
     }
 }
 
+/// What the warning says when the directory did not confirm the person.
+const NOT_CONFIRMED_SENTENCE: &str =
+    "The directory did not confirm you. Sign in again to continue.";
+
 /// What the warning says at the 7-day cap.
 const CAP_SENTENCE: &str =
     "A session can be extended for up to 7 days after you sign in. Sign in again to continue.";
 
-/// Whether this deployment can extend a session without the person: its
-/// own accounts or LDAP. Through a provider, not yet.
+/// Whether this deployment can extend a session without a password: its
+/// own accounts or LDAP, asked by the dashboard; or a provider, asked in a
+/// window of its own.
 pub fn can_extend(app: &App) -> bool {
-    app.oidc.is_none() && (app.directory.is_some() || app.accounts.is_some())
+    app.directory.is_some() || app.accounts.is_some() || app.oidc.is_some()
 }
+
+/// The provider this deployment signs people in through, if that is its way
+/// in: then "Stay signed in" asks it, in a window of its own.
+fn through_provider(app: &App) -> Option<&Arc<Oidc>> {
+    if app.directory.is_some() || app.accounts.is_some() {
+        return None;
+    }
+    app.oidc.as_ref()
+}
+
+/// The name of the window "Stay signed in" opens to ask a provider.
+pub const STAY_WINDOW: &str = "meridian-stay-signed-in";
 
 /// Whether its absolute end is the cap, which no press moves.
 fn at_cap(session: &Session) -> bool {
@@ -165,6 +210,14 @@ async fn stay(
     };
     if session.form_token != pressed.form_token {
         return bad_request("this form did not come from your session");
+    }
+    if let Some(oidc) = through_provider(&app) {
+        // The provider is asked by a navigation the person's press opened,
+        // which a script cannot make.
+        if a_script {
+            return bad_request("this deployment's directory is asked in a window of its own");
+        }
+        return ask_provider(&app, &headers, oidc, &key, &session, now);
     }
     let outcome = match extend(&app, &key, &session, now).await {
         Ok(Some(outcome)) => outcome,
@@ -201,19 +254,7 @@ async fn extend(
     if !can_extend(app) {
         return Ok(Some(Outcome::SignInAgain));
     }
-    let branch = present::branch(app);
-    let record = |outcome: Outcome| Record {
-        session_hash: crate::terminal::hashed(key),
-        subject: session.subject.clone(),
-        started_at_ns: session.started_at_ns,
-        last_seen_at_ns: session.last_seen_at_ns,
-        at_ns: now,
-        recorded_at_ns: now,
-        kind: "extended".into(),
-        reason: branch.into(),
-        outcome: outcome.as_str().into(),
-        by: session.subject.clone(),
-    };
+    let record = |outcome: Outcome| record_of(app, key, session, now, outcome);
     // At the cap already: no press moves the end further.
     if at_cap(session) {
         app.sessions.record(&record(Outcome::PastCap));
@@ -250,6 +291,222 @@ async fn extend(
     }
 }
 
+/// An extension's own record (decisions/031): who, when, which branch and
+/// what it came to.
+fn record_of(app: &App, key: &str, session: &Session, now: i64, outcome: Outcome) -> Record {
+    Record {
+        session_hash: crate::terminal::hashed(key),
+        subject: session.subject.clone(),
+        started_at_ns: session.started_at_ns,
+        last_seen_at_ns: session.last_seen_at_ns,
+        at_ns: now,
+        recorded_at_ns: now,
+        kind: "extended".into(),
+        reason: present::branch(app).into(),
+        outcome: outcome.as_str().into(),
+        by: session.subject.clone(),
+    }
+}
+
+/// "Stay signed in" through a provider: outside the warning window, or at
+/// the cap, said in the window at once; otherwise the window is sent to the
+/// provider with `prompt=none`, the hint as `login_hint`, `max_age` the
+/// cap, its state bound to this browser as a sign-in's is.
+fn ask_provider(
+    app: &App,
+    headers: &HeaderMap,
+    oidc: &Oidc,
+    key: &str,
+    session: &Session,
+    now: i64,
+) -> Response {
+    if now < session.absolute_ends_at_ns() - ABSOLUTE_WARNING_NS {
+        return told(session, now, Outcome::NotYet);
+    }
+    if at_cap(session) {
+        app.sessions
+            .record(&record_of(app, key, session, now, Outcome::PastCap));
+        return told(session, now, Outcome::PastCap);
+    }
+    let hint = crate::hint::of(app, headers);
+    let (url, state) = oidc.begin_extension(
+        now,
+        hint.as_deref(),
+        &crate::terminal::hashed(key),
+        Duration::from_secs((EXTENSION_CAP_NS / 1_000_000_000) as u64),
+    );
+    let mut response = redirect(&url);
+    response.headers_mut().insert(
+        SET_COOKIE,
+        set_cookie(app, SIGN_IN_COOKIE, &state, "/callback", 600),
+    );
+    no_store(response)
+}
+
+/// The provider's answer to "Stay signed in", at `/callback` under a state
+/// of the extension's own kind: judged against the session it was begun
+/// for, and said in the window's page, which tells the origin's pages and
+/// closes. A browser that no longer carries that session goes to sign-in.
+pub(crate) async fn returned(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    oidc: &Oidc,
+    extending: Extending,
+    query: &HashMap<String, String>,
+    now: i64,
+) -> Response {
+    let mut response = answered(app, headers, oidc, extending, query, now).await;
+    // The state has done its work, as a sign-in's does.
+    response.headers_mut().append(
+        SET_COOKIE,
+        set_cookie(app, SIGN_IN_COOKIE, "", "/callback", 0),
+    );
+    response
+}
+
+async fn answered(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    oidc: &Oidc,
+    extending: Extending,
+    query: &HashMap<String, String>,
+    now: i64,
+) -> Response {
+    let Some(key) = cookie(app, headers, SESSION_COOKIE)
+        .filter(|key| crate::terminal::hashed(key) == extending.session)
+    else {
+        return redirect("/sign-in");
+    };
+    // Coming back is the person's press, as the press was.
+    let session = match app.sessions.touch_through(&key, now) {
+        Ok(Some(session)) => session,
+        Ok(None) => return redirect("/sign-in"),
+        Err(unavailable) => return session::unavailable(&unavailable),
+    };
+    let outcome = match judged(app, oidc, &key, &session, extending, query, now).await {
+        Ok(outcome) => outcome,
+        Err(None) => return redirect("/sign-in"),
+        Err(Some(unavailable)) => return session::unavailable(&unavailable),
+    };
+    let session = app
+        .sessions
+        .peek(&key, now)
+        .ok()
+        .flatten()
+        .unwrap_or(session);
+    told(&session, now, outcome)
+}
+
+/// What the provider's answer comes to, recorded as an extension asked for
+/// is; `Err(None)` where the session ended meanwhile, `Err(Some(_))` where
+/// its table could not be written. A refusal of any kind changes nothing.
+async fn judged(
+    app: &App,
+    oidc: &Oidc,
+    key: &str,
+    session: &Session,
+    extending: Extending,
+    query: &HashMap<String, String>,
+    now: i64,
+) -> Result<Outcome, Option<crate::terminal::Unavailable>> {
+    if now < session.absolute_ends_at_ns() - ABSOLUTE_WARNING_NS {
+        return Ok(Outcome::NotYet);
+    }
+    let refused = |outcome: Outcome, why: &str| {
+        tracing::info!(subject = %session.subject, outcome = outcome.as_str(), why,
+            "a session was not extended");
+        app.sessions
+            .record(&record_of(app, key, session, now, outcome));
+        Ok(outcome)
+    };
+    if at_cap(session) {
+        return refused(Outcome::PastCap, "at the cap");
+    }
+    if let Some(error) = query.get("error") {
+        let error: String = error.chars().take(64).collect();
+        return refused(Outcome::NotConfirmed, &format!("the provider said {error}"));
+    }
+    let Some(code) = query.get("code") else {
+        return refused(
+            Outcome::NotConfirmed,
+            "the provider's reply carried no code",
+        );
+    };
+    let answer = match oidc.finish_extension(extending, code).await {
+        Ok(answer) => answer,
+        Err(failed) => return refused(Outcome::NotConfirmed, &failed),
+    };
+    if let Err(outcome) = accepted(session, &answer) {
+        return refused(outcome, "the provider's answer was not this session's");
+    }
+    // The extension and its record are one write; the groups replace the
+    // session's.
+    match app.sessions.extend(
+        key,
+        answer.identity.groups,
+        now,
+        &record_of(app, key, session, now, Outcome::Extended),
+    ) {
+        Ok(true) => Ok(Outcome::Extended),
+        Ok(false) => Err(None),
+        Err(unavailable) => {
+            tracing::warn!(%unavailable, "a session could not be extended");
+            Err(Some(unavailable))
+        }
+    }
+}
+
+/// Whether a provider's verified answer may extend `session`: the same
+/// issuer and subject, and an authentication no earlier than the session's
+/// own fresh sign-in, less the skew (decisions/015, amended 2026-12-09).
+fn accepted(session: &Session, answer: &Answered) -> Result<(), Outcome> {
+    if answer.identity.subject != session.subject {
+        return Err(Outcome::AnotherPerson);
+    }
+    let Some(authenticated_at_ns) = answer.authenticated_at_ns else {
+        return Err(Outcome::NotConfirmed);
+    };
+    oidc::fresh(authenticated_at_ns, session.started_at_ns).map_err(|_| Outcome::BeforeSignIn)
+}
+
+/// The window's page: what the press came to, for the window that asked the
+/// provider. Its script tells the origin's pages and closes the window; a
+/// window it cannot close shows it, and the way to sign in again.
+fn told(session: &Session, now: i64, outcome: Outcome) -> Response {
+    let heading = match outcome {
+        Outcome::Extended => "Your session is extended.".to_string(),
+        _ => format!(
+            "Your session ends in {} minutes.",
+            minutes_left(session, now)
+        ),
+    };
+    let sentence = outcome.sentence();
+    let told = if sentence.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"refused\">{}</p>\
+             <p><a class=\"button primary\" href=\"/sign-in\">Sign in again as {}</a></p>",
+            escape(sentence),
+            escape(&session.display_name),
+        )
+    };
+    let body = format!(
+        "<section class=\"session-warning-page\" data-session-stayed=\"{said}\">\
+         <h1>{heading}</h1>{told}</section>",
+        said = outcome.as_str(),
+        heading = escape(&heading),
+    );
+    no_store(Html(page("Your session", &body)).into_response())
+}
+
+/// Minutes to the nearer end, at least one.
+fn minutes_left(session: &Session, now: i64) -> i64 {
+    ((session.absolute_ends_at_ns().min(session.idle_ends_at_ns()) - now).max(0)
+        / (60 * 1_000_000_000))
+        .max(1)
+}
+
 /// What the page's script is told: when to send the next, the session's
 /// two ends, the server's time, whether "Stay signed in" can extend it here,
 /// the name the warning offers to sign in again as, and what a press came
@@ -261,6 +518,7 @@ fn facts(app: &App, session: &Session, now: i64, outcome: Option<Outcome>) -> se
         "absolute_ends_at_ms": session.absolute_ends_at_ns() / 1_000_000,
         "now_ms": now / 1_000_000,
         "extends": can_extend(app) && !at_cap(session),
+        "opens_directory": through_provider(app).is_some(),
         "name": session.display_name,
         "outcome": outcome.map(Outcome::as_str),
     })
@@ -313,12 +571,24 @@ async fn warning(
     // a provider or at the cap, only signing in again is offered.
     let absolute_nearer = session.absolute_ends_at_ns() <= session.idle_ends_at_ns();
     let capped = at_cap(&session);
-    let only_again = absolute_nearer && (capped || !can_extend(&app));
+    // A provider that has just not confirmed the person would not confirm
+    // them on a second press either.
+    let refused = [
+        Outcome::NotConfirmed,
+        Outcome::AnotherPerson,
+        Outcome::BeforeSignIn,
+    ]
+    .iter()
+    .any(|outcome| outcome.as_str() == said.said);
+    let only_again = absolute_nearer && (capped || refused || !can_extend(&app));
     let sentence = [
         Outcome::PastCap,
         Outcome::SignInAgain,
         Outcome::PersonNotFound,
         Outcome::Unreachable,
+        Outcome::NotConfirmed,
+        Outcome::AnotherPerson,
+        Outcome::BeforeSignIn,
     ]
     .into_iter()
     .find(|outcome| outcome.as_str() == said.said)
@@ -334,9 +604,7 @@ async fn warning(
     } else {
         format!("<p class=\"refused\">{}</p>", escape(sentence))
     };
-    let minutes = ((session.absolute_ends_at_ns().min(session.idle_ends_at_ns()) - now).max(0)
-        / (60 * 1_000_000_000))
-        .max(1);
+    let minutes = minutes_left(&session, now);
     // The form token is kept on the page either way: the page's script
     // finds the session by it.
     let offer = if only_again {
@@ -347,8 +615,14 @@ async fn warning(
             name = escape(&session.display_name),
         )
     } else {
+        // Through a provider, the press opens a window of its own to ask it.
+        let window = if through_provider(&app).is_some() {
+            format!(" target=\"{STAY_WINDOW}\" data-session-window")
+        } else {
+            String::new()
+        };
         format!(
-            "<form method=\"post\" action=\"{STAY_PATH}\">\
+            "<form method=\"post\" action=\"{STAY_PATH}\"{window}>\
              <input type=\"hidden\" name=\"form_token\" value=\"{token}\">\
              <button type=\"submit\" class=\"primary\">Stay signed in</button></form>\
              <p class=\"hint\"><a href=\"/sign-in\">Sign in again</a></p>",

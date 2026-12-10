@@ -157,3 +157,27 @@ fn a_reset_records_each_session_it_ends_and_the_records_hold_no_token_or_name() 
     sessions.sweep(T0 + RECORDS_KEPT_NS + MINUTE_NS);
     assert_eq!(count(&url, "dashboard_session_record"), 0);
 }
+
+/// "Stay signed in" through a provider holds its state, nonce and verifier
+/// in flight under a kind of its own, which the table takes, and which one
+/// copy puts and another spends once, as a sign-in's.
+#[test]
+fn an_extension_in_flight_is_held_and_spent_once_across_copies() {
+    use meridian_dashboard_bin::in_flight::{InFlightStore, InPostgres};
+    use serde_json::json;
+    const EXTENSION: &str = "extension";
+    let (_url, database) = migrated("extension_in_flight");
+    let (one, other) = (
+        InPostgres::on(database.clone()),
+        InPostgres::on(database.clone()),
+    );
+    let held = json!({"verifier": "v", "nonce": "n", "session": "hash"});
+    one.put(EXTENSION, "the-state", &held, T0 + MINUTE_NS, 10)
+        .expect("the table takes an extension's kind");
+    assert_eq!(other.take(EXTENSION, "the-state", T0).unwrap(), Some(held));
+    assert_eq!(
+        one.take(EXTENSION, "the-state", T0).unwrap(),
+        None,
+        "spent once"
+    );
+}

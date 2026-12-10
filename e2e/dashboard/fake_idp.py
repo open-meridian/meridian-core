@@ -18,6 +18,8 @@ Endpoints beyond the protocol's, all under /e2e:
   POST /e2e/fresh      undo that
   POST /e2e/rotate     sign with a second key, and publish only the new one
   POST /e2e/type       who the person types at the next login page (person=ben)
+  POST /e2e/authenticated  when a person last authenticated here
+                       (person=8812&ago=<seconds>), for a silent answer
   GET  /e2e/issued     what was handed out, and what each sign-in was asked
                        with, for a runner to assert on
 
@@ -25,6 +27,10 @@ Its own session, as a provider keeps one: the browser it answered carries
 a cookie naming who signed in there. It honours `prompt=login` by asking
 again, and the person may then type somebody else's name (/e2e/type). That
 is the stand-in's reading of the parameter; each real provider has its own.
+It honours `prompt=none` from that session alone: the browser's session names
+the person, answered with when they last authenticated here, and no session,
+or one older than `max_age`, is `login_required`, as OpenID Connect Core 3.1.2.6
+says. Nobody is asked anything.
 """
 import base64
 import hashlib
@@ -56,7 +62,7 @@ PEOPLE = {
 }
 
 STATE = {"stale": False, "rotated": False, "issued": [], "pending": {}, "asked": [],
-         "typing": None}
+         "typing": None, "authenticated": {}}
 LOCK = threading.Lock()
 
 
@@ -160,6 +166,9 @@ class Handler(BaseHTTPRequestHandler):
                 "e": to_b64u_int(KEY["e"]),
             }]})
 
+        if path == "/authorize" and fields.get("prompt") == ["none"]:
+            return self.silently(fields)
+
         if path == "/authorize":
             code = base64.urlsafe_b64encode(os.urandom(12)).rstrip(b"=").decode()
             hint = (fields.get("login_hint") or [""])[0]
@@ -203,6 +212,45 @@ class Handler(BaseHTTPRequestHandler):
 
         return self.reply(404, {"error": "not found"})
 
+    def silently(self, fields):
+        """`prompt=none`: answer from this browser's session here, or say
+        `login_required`, without a page of any kind."""
+        cookies = dict(
+            part.strip().split("=", 1)
+            for part in (self.headers.get("Cookie") or "").split(";")
+            if "=" in part
+        )
+        held = cookies.get("fake_idp_session")
+        max_age = (fields.get("max_age") or [""])[0]
+        now = int(time.time())
+        with LOCK:
+            STATE["asked"].append({
+                "login_hint": fields.get("login_hint"),
+                "prompt": fields.get("prompt"),
+                "max_age": fields.get("max_age"),
+                "session": held,
+            })
+            authenticated = STATE["authenticated"].get(held)
+            too_old = authenticated is not None and max_age.isdigit() \
+                and now - authenticated > int(max_age)
+            code = None
+            if authenticated is not None and not too_old:
+                code = base64.urlsafe_b64encode(os.urandom(12)).rstrip(b"=").decode()
+                person = next((p for p in PEOPLE.values() if p["sub"] == held),
+                              {"sub": SUBJECT, "name": NAME, "groups": GROUPS})
+                STATE["pending"][code] = {
+                    "nonce": (fields.get("nonce") or [""])[0],
+                    "stale": False,
+                    "person": person,
+                    "authenticated_at": authenticated,
+                }
+        back = (fields.get("redirect_uri") or [""])[0]
+        state = urllib.parse.quote((fields.get("state") or [""])[0])
+        said = f"code={urllib.parse.quote(code)}" if code else "error=login_required"
+        self.send_response(302)
+        self.send_header("Location", f"{back}?{said}&state={state}")
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode()
@@ -224,6 +272,13 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["typing"] = (fields.get("person") or [None])[0]
             return self.reply(200, {"typing": STATE["typing"]})
 
+        if path == "/e2e/authenticated":
+            person = (fields.get("person") or [SUBJECT])[0]
+            ago = int((fields.get("ago") or ["0"])[0])
+            with LOCK:
+                STATE["authenticated"][person] = int(time.time()) - ago
+            return self.reply(200, {"person": person, "ago": ago})
+
         if path == "/e2e/rotate":
             # From here on, tokens carry the second kid and /jwks offers only
             # it. A dashboard holding the first must read again or refuse.
@@ -243,7 +298,8 @@ class Handler(BaseHTTPRequestHandler):
             # authenticated, as against when the token was minted. A provider
             # with its own session re-issues a token without asking anybody
             # anything, and `auth_time` is what says so.
-            authenticated_at = now - 3600 if pending["stale"] else now
+            authenticated_at = pending.get("authenticated_at") or (
+                now - 3600 if pending["stale"] else now)
             claims = {
                 "iss": ISSUER,
                 "sub": pending["person"]["sub"],
@@ -258,6 +314,9 @@ class Handler(BaseHTTPRequestHandler):
             }
             with LOCK:
                 STATE["issued"].append({"auth_time": authenticated_at, "iat": now})
+                # The provider's own session in that browser, as of now.
+                if "authenticated_at" not in pending:
+                    STATE["authenticated"][pending["person"]["sub"]] = authenticated_at
             return self.reply(200, {
                 "access_token": "e2e-access-token",
                 "token_type": "Bearer",

@@ -25,6 +25,7 @@ mod again;
 mod bar;
 mod delegations;
 mod ending;
+mod extending;
 mod oauth;
 mod reset;
 

@@ -2213,6 +2213,7 @@ e2e-dashboard-ldap: network runtime-image
 # this is the branch where nothing of ours signs anybody in.
 E2E_OIDC := MERIDIAN_DEPLOYMENT_ID=DEP-e2e MERIDIAN_PLATFORM_ADDRESS=http://fake-platform:8000 \
 	MERIDIAN_CONFIG_DATABASE_URL=postgres://meridian:meridian@core-postgres:5432/meridian \
+	MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL=postgres://meridian:meridian@core-postgres:5432/meridian \
 	MERIDIAN_DASHBOARD_URL=http://dashboard:8080 \
 	MERIDIAN_OIDC_ISSUER=http://fake-idp:8100 \
 	MERIDIAN_OIDC_CLIENT_ID=meridian-dashboard \
@@ -2230,10 +2231,21 @@ e2e-dashboard-oidc: network runtime-image
 	@set -e; teardown() { $(E2E_OIDC) down -v --remove-orphans >>.e2e-dashboard-oidc.log 2>&1 || true; }; trap teardown EXIT; \
 	$(E2E_OIDC) up -d postgres nats fake-platform fake-idp >>.e2e-dashboard-oidc.log 2>&1; \
 	$(E2E_OIDC) run --rm -T conductor meridian-conductor migrate >>.e2e-dashboard-oidc.log 2>&1; \
+	$(E2E_OIDC) run --rm -T dashboard meridian-dashboard migrate >>.e2e-dashboard-oidc.log 2>&1; \
 	$(E2E_OIDC) up -d conductor dashboard >>.e2e-dashboard-oidc.log 2>&1; \
-	$(E2E_OIDC) run --rm -T oidc-runner
+	$(E2E_OIDC) run --rm -T oidc-runner; \
+	$(E2E_OIDC) run --rm -T oidc-runner stay-begin; \
+	$(E2E_OIDC) stop dashboard >>.e2e-dashboard-oidc.log 2>&1; \
+	echo "UPDATE dashboard_browser_session SET signed_in_at_ns = signed_in_at_ns - 42900000000000;" \
+		| $(E2E_OIDC) exec -T postgres psql -v ON_ERROR_STOP=1 -U meridian -d meridian >>.e2e-dashboard-oidc.log 2>&1; \
+	$(E2E_OIDC) start dashboard >>.e2e-dashboard-oidc.log 2>&1; \
+	$(E2E_OIDC) run --rm -T oidc-runner stay; \
+	said="$$(echo "SELECT string_agg(outcome, ',' ORDER BY at_ns) FROM dashboard_session_record WHERE kind = 'extended';" \
+		| $(E2E_OIDC) exec -T postgres psql -v ON_ERROR_STOP=1 -U meridian -d meridian -At)"; \
+	[ "$$said" = "not_confirmed,another_person,before_sign_in,extended" ] \
+		|| { echo "e2e-dashboard-oidc FAILED: each press's own record, in order: $$said" >&2; exit 1; }
 	@$(E2E_OIDC) down -v --remove-orphans >>.e2e-dashboard-oidc.log 2>&1
-	@echo "e2e-dashboard-oidc OK: the firm's own provider signs people in, and a stale or misdirected callback does not"
+	@echo "e2e-dashboard-oidc OK: the firm's own provider signs people in, and a stale or misdirected callback does not; Stay signed in asks it silently in a window of its own and extends only its own person's session, each press recorded"
 
 # Branch three: a firm with no directory at all, so the deployment holds the
 # account. The hash below is what first run writes -- Argon2id at this crate's

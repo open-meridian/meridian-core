@@ -3,9 +3,9 @@
 //! configuration section 4: "the dashboard, once its remaining in-memory
 //! state is found and moved"): a sign-in begun with the directory and
 //! finished at its callback, a plugin page's one-time code minted on one
-//! page and presented on the plugin's host, and an agent's authorisation
-//! from its asking through the person's sign-in and consent to the code its
-//! client trades for a token.
+//! page and presented on the plugin's host, an agent's authorisation from
+//! its asking through the person's sign-in and consent to the code its
+//! client trades for a token, and "Stay signed in" asked of a provider.
 //!
 //! Each is short-lived and spent once, and kept in the dashboard's own
 //! table (migration 14) where it has one, so any copy answers any step, and
@@ -32,6 +32,9 @@ pub mod kind {
     pub const PROVIDER_STATE: &str = "provider-state";
     /// An authorisation code issued to an agent's client.
     pub const AGENT_CODE: &str = "agent-code";
+    /// "Stay signed in" asked of a provider (`prompt=none`): its PKCE
+    /// verifier, nonce and the session it extends, by its state.
+    pub const EXTENSION: &str = "extension";
 }
 
 /// A mark's outcome.

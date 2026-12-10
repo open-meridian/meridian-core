@@ -33,9 +33,9 @@ use crate::web::{PERSON_SIGNED_IN, SESSION_COOKIE, SIGN_IN_COOKIE};
 
 const HINT: &str = "__Host-meridian_signin_hint";
 const SESSION: &str = "/session";
-const SECRET: &str = "stand-in-secret-for-tests";
+pub(super) const SECRET: &str = "stand-in-secret-for-tests";
 
-fn hint_for(name: &str) -> String {
+pub(super) fn hint_for(name: &str) -> String {
     format!("{HINT}={}", URL_SAFE_NO_PAD.encode(name))
 }
 
@@ -46,7 +46,7 @@ async fn send(app: &Arc<App>, request: Request<Body>) -> Response {
         .expect("a response")
 }
 
-async fn get_with(app: &Arc<App>, path: &str, cookie: &str) -> Response {
+pub(super) async fn get_with(app: &Arc<App>, path: &str, cookie: &str) -> Response {
     let mut request = Request::get(path);
     if !cookie.is_empty() {
         request = request.header(COOKIE, cookie);
@@ -54,7 +54,7 @@ async fn get_with(app: &Arc<App>, path: &str, cookie: &str) -> Response {
     send(app, request.body(Body::empty()).unwrap()).await
 }
 
-fn set_cookies(response: &Response) -> Vec<String> {
+pub(super) fn set_cookies(response: &Response) -> Vec<String> {
     response
         .headers()
         .get_all(SET_COOKIE)
@@ -69,7 +69,7 @@ fn hint_set(response: &Response) -> Option<String> {
         .find(|cookie| cookie.starts_with(&format!("{HINT}=")))
 }
 
-fn cookie_pair(set: &str) -> String {
+pub(super) fn cookie_pair(set: &str) -> String {
     set.split(';').next().expect("a pair").to_string()
 }
 
@@ -77,25 +77,25 @@ fn cookie_pair(set: &str) -> String {
 
 /// What the stand-in answers the next token request with.
 #[derive(Clone)]
-struct Answer {
-    claims: serde_json::Value,
-    auth_time_s: i64,
-    nonce: String,
+pub(super) struct Answer {
+    pub(super) claims: serde_json::Value,
+    pub(super) auth_time_s: i64,
+    pub(super) nonce: String,
 }
 
-struct Provider {
-    issuer: String,
-    answer: Arc<Mutex<Answer>>,
+pub(super) struct Provider {
+    pub(super) issuer: String,
+    pub(super) answer: Arc<Mutex<Answer>>,
 }
 
-fn ada_claims() -> serde_json::Value {
+pub(super) fn ada_claims() -> serde_json::Value {
     serde_json::json!({
         "sub": "8812", "name": "Ada Park", "preferred_username": "apark-login-7",
         "email": "ada@example.org", "groups": ["Admins"],
     })
 }
 
-fn ben_claims() -> serde_json::Value {
+pub(super) fn ben_claims() -> serde_json::Value {
     serde_json::json!({
         "sub": "8813", "name": "Ben Okafor", "preferred_username": "bokafor",
         "email": "ben@example.org", "groups": ["staff"],
@@ -118,7 +118,7 @@ fn hs256(input: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-async fn stand_in() -> Provider {
+pub(super) async fn stand_in() -> Provider {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let answer = Arc::new(Mutex::new(Answer {
@@ -274,7 +274,10 @@ fn keeping_in(store: &Arc<Away>, now: i64) -> Arc<App> {
     })
 }
 
-fn reshaped(app: Arc<App>, change: impl FnOnce(&mut crate::sign_in::SignIn)) -> Arc<App> {
+pub(super) fn reshaped(
+    app: Arc<App>,
+    change: impl FnOnce(&mut crate::sign_in::SignIn),
+) -> Arc<App> {
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
     let sign_in = Arc::get_mut(
         &mut Arc::get_mut(&mut built.admin)
@@ -322,7 +325,7 @@ async fn authorize_url(app: &Arc<App>, path: &str, cookie: &str) -> (reqwest::Ur
     (reqwest::Url::parse(&location).expect("a URL"), state)
 }
 
-fn param(url: &reqwest::Url, name: &str) -> Option<String> {
+pub(super) fn param(url: &reqwest::Url, name: &str) -> Option<String> {
     url.query_pairs()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())
@@ -330,7 +333,12 @@ fn param(url: &reqwest::Url, name: &str) -> Option<String> {
 
 /// A whole sign-in through the stand-in, started at `path`: the callback's
 /// answer.
-async fn signed_in(app: &Arc<App>, provider: &Provider, path: &str, cookie: &str) -> Response {
+pub(super) async fn signed_in(
+    app: &Arc<App>,
+    provider: &Provider,
+    path: &str,
+    cookie: &str,
+) -> Response {
     let (url, state_cookie) = authorize_url(app, path, cookie).await;
     provider.answer.lock().unwrap().nonce = param(&url, "nonce").expect("a nonce");
     let state = param(&url, "state").expect("a state");
@@ -342,7 +350,7 @@ async fn signed_in(app: &Arc<App>, provider: &Provider, path: &str, cookie: &str
     get_with(app, &format!("/callback?state={state}&code=c-1"), &cookies).await
 }
 
-fn session_cookie(response: &Response) -> String {
+pub(super) fn session_cookie(response: &Response) -> String {
     set_cookies(response)
         .into_iter()
         .find(|c| c.starts_with(&format!("__Host-{SESSION_COOKIE}=")))
@@ -1044,7 +1052,7 @@ async fn a_held_copy_past_the_7_day_cap_is_said_as_signed_out_with_the_table_awa
 }
 
 #[tokio::test]
-async fn on_openid_connect_the_warning_page_offers_only_signing_in_again() {
+async fn on_openid_connect_the_warning_page_offers_stay_signed_in_in_a_window_of_its_own() {
     use crate::session::ABSOLUTE_NS;
     const SECOND: i64 = 1_000_000_000;
     let provider = stand_in().await;
@@ -1073,8 +1081,15 @@ async fn on_openid_connect_the_warning_page_offers_only_signing_in_again() {
     .await;
     assert_eq!(page.status(), StatusCode::OK);
     let page = body_of(page).await;
-    assert!(!page.contains("/stay-signed-in"), "{page}");
-    assert!(page.contains("Sign in again as Ada Park"), "{page}");
+    // The press is a navigation in a small window, never a hidden frame:
+    // the provider is asked there (decisions/015, amended 2026-12-09).
+    assert!(
+        page.contains(
+            "action=\"/stay-signed-in\" target=\"meridian-stay-signed-in\" data-session-window"
+        ),
+        "{page}"
+    );
+    assert!(page.contains("Stay signed in"), "{page}");
 }
 
 #[tokio::test]
