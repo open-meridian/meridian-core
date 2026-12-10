@@ -661,3 +661,45 @@ async fn the_warning_page_offers_stay_signed_in_without_touching_the_session() {
             <= seen
     );
 }
+
+// ── A script's read is not the person's use ──────────────────────────────────
+
+async fn read(h: &Here, key: &str, mode: Option<&str>) -> StatusCode {
+    let mut request = Request::get("/").header(COOKIE, cookie_of(key));
+    if let Some(mode) = mode {
+        request = request.header("sec-fetch-mode", mode);
+    }
+    send(&h.app, request.body(Body::empty()).unwrap())
+        .await
+        .status()
+}
+
+fn held_use(h: &Here, key: &str) -> i64 {
+    h.app
+        .sessions
+        .peek(key, h.clock.now_ns())
+        .unwrap()
+        .expect("live")
+        .last_seen_at_ns
+}
+
+#[tokio::test]
+async fn a_scripts_read_does_not_touch_the_session_and_a_navigation_does() {
+    let h = here();
+    let key = signed_in(&h, "ada", None).await;
+    h.at(T0 + 10 * MINUTE);
+    read(&h, &key, Some("cors")).await;
+    assert_eq!(held_use(&h, &key), T0, "a script's GET");
+    h.at(T0 + 20 * MINUTE);
+    read(&h, &key, Some("navigate")).await;
+    assert_eq!(held_use(&h, &key), T0 + 20 * MINUTE, "a navigation");
+    h.at(T0 + 25 * MINUTE);
+    read(&h, &key, None).await;
+    assert_eq!(held_use(&h, &key), T0 + 25 * MINUTE, "no Fetch Metadata");
+    // So a page left open with only its scripts reading ends at its idle.
+    h.at(T0 + 40 * MINUTE);
+    read(&h, &key, Some("cors")).await;
+    let lapsed = T0 + 25 * MINUTE + IDLE_NS + MINUTE;
+    h.at(lapsed);
+    assert!(h.app.sessions.peek(&key, lapsed).unwrap().is_none());
+}

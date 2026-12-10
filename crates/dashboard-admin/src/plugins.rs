@@ -143,16 +143,18 @@ impl Who {
 }
 
 impl Came {
-    /// The person, if the session is still live; touched, since this is
-    /// them using it. An error only when a terminal's could not be asked
-    /// about, which is not the same as its having ended.
+    /// The person, if the session is still live; touched when `touching`,
+    /// the request being them using it rather than a script's read. An
+    /// error only when a terminal's could not be asked about, which is not
+    /// the same as its having ended.
     async fn who(
         &self,
         app: &Admin,
         now_ns: i64,
+        touching: bool,
     ) -> Result<Option<(Who, Option<i64>)>, Unavailable> {
         let bound = crate::admin::groups_bound(app);
-        self.named(&app.sessions, &app.delegations, bound, now_ns, true)
+        self.named(&app.sessions, &app.delegations, bound, now_ns, touching)
             .await
     }
 
@@ -2096,7 +2098,14 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
         return touched;
     }
     let session = match &came {
-        Some(came) => match came.who(app, now).await {
+        Some(came) => match came
+            .who(
+                app,
+                now,
+                crate::session::touches(request.method(), request.headers()),
+            )
+            .await
+        {
             Ok(who) => who,
             Err(unavailable) => return not_now(&unavailable),
         },

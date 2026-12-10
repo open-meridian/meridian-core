@@ -79,7 +79,11 @@ impl Turns {
 /// Whose turn a request waits in: the person whose session it carries, the
 /// terminal token it presents, or nobody's.
 pub fn caller_of(app: &App, headers: &HeaderMap) -> String {
-    if let Some(session) = crate::admin::session_of(app, headers) {
+    // Touched: [`in_turn`] keys a request by this only when it is the
+    // person's use, a script's write included.
+    let touched = crate::session::cookie(app, headers, crate::admin::SESSION_COOKIE)
+        .and_then(|key| app.sessions.find(&key, app.clock.now_ns()));
+    if let Some(session) = touched {
         return format!("p:{}", session.subject);
     }
     match crate::admin::terminal::bearer(headers) {
@@ -117,9 +121,10 @@ pub async fn in_turn(State(app): State<Arc<App>>, request: Request, next: Next) 
         return next.run(request).await;
     }
     // The session's own facts and its warning page are read without
-    // counting as the person's use, and the visible page's request touches
-    // in its own handler, same-origin only: so their turn is keyed by a
-    // session left untouched.
+    // counting as the person's use, the visible page's request touches in
+    // its own handler, same-origin only, and a script's read is not the
+    // person's use (decisions/015, amended 2026-12-09): so their turn is
+    // keyed by a session left untouched. Every other request touches here.
     let path = request.uri().path();
     let caller = if [
         crate::session::SESSION_PATH,
@@ -127,6 +132,7 @@ pub async fn in_turn(State(app): State<Arc<App>>, request: Request, next: Next) 
         crate::session::WARNING_PATH,
     ]
     .contains(&path)
+        || !crate::session::touches(request.method(), request.headers())
     {
         untouched_caller(&app, request.headers())
     } else {

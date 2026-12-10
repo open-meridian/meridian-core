@@ -75,3 +75,35 @@ async fn a_plugin_hosts_touch_with_no_session_is_the_marked_401() {
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
     assert_eq!(answer.headers[SESSION_ENDED_HEADER], "true");
 }
+
+fn held_use(h: &Harness) -> i64 {
+    h.app
+        .sessions
+        .peek(&h.session, h.app.clock.now_ns())
+        .unwrap()
+        .expect("live")
+        .last_seen_at_ns
+}
+
+async fn page(h: &Harness, plugin_session: &str, mode: &str) -> StatusCode {
+    let request = HttpRequest::get("/holdings")
+        .header(HOST, PLUGIN_HOST)
+        .header("sec-fetch-mode", mode)
+        .header(COOKIE, plugin_session);
+    router(Arc::clone(&h.app))
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn a_scripts_read_on_a_plugin_host_does_not_touch_the_dashboard_session() {
+    let h = harness(&[INSTANCE]).await;
+    let plugin_session = entered(&h).await;
+    let before = held_use(&h);
+    assert_eq!(page(&h, &plugin_session, "cors").await, StatusCode::OK);
+    assert_eq!(held_use(&h), before, "a script's GET");
+    assert_eq!(page(&h, &plugin_session, "navigate").await, StatusCode::OK);
+    assert!(held_use(&h) > before, "a navigation");
+}

@@ -119,7 +119,16 @@ pub fn mode_of(app: &Admin, headers: &HeaderMap) -> &'static str {
 /// The session a request carries, if it carries a live one.
 pub fn session_of(app: &Admin, headers: &HeaderMap) -> Option<Session> {
     let key = cookie(app, headers, SESSION_COOKIE)?;
-    app.sessions.find(&key, app.clock.now_ns())
+    let now = app.clock.now_ns();
+    // A script's request is not the person's use here: the turn's layer,
+    // which knows its method, has touched it already if it is a write.
+    if headers
+        .get("sec-fetch-mode")
+        .is_some_and(|mode| mode != "navigate")
+    {
+        return app.sessions.peek(&key, now).ok().flatten();
+    }
+    app.sessions.find(&key, now)
 }
 
 pub fn redirect(to: &str) -> Response {
