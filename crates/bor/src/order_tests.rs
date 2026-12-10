@@ -1313,12 +1313,12 @@ async fn a_fill_with_no_settlement_date_is_malformed_and_a_bust_reverses_the_pos
 
 // ── Child orders (the split link) ───────────────────────────────────────────
 
-/// Roadmap v31a item 7.2 (review G, 2026-11-20): a fill's security and cash
-/// pend to its settlement date, and nothing the book runs by itself -- no
-/// sweep, no read -- moves them to settled once that date has passed: only
-/// an adjustment does. Kept failing, for the proposal.
+/// A fill's security and cash pend to its settlement date, and nothing the
+/// book runs by itself -- no sweep, no read -- moves them to settled once
+/// that date has passed: only an adjustment does. Kept failing until the
+/// book settles them itself.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "v31a item 7.2: settlement promotion, proposal"]
+#[ignore = "not built yet: the book settling a fill pending to its settlement date once the date has passed"]
 async fn a_fill_pending_to_its_settlement_date_is_settled_once_the_date_has_passed() {
     let w = wired();
     let order = released(&w, "10").await;
