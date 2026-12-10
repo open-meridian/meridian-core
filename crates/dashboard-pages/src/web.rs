@@ -642,8 +642,9 @@ async fn someone_else(
 /// The same form signs somebody in for a client's authorisation (W6.17),
 /// carrying it so the sign-in ends in consent rather than a browser session.
 ///
-/// With a sign-in hint, the name is filled in and shown as whose sign-in
-/// this is; that is presentation only, and the name is read from the form.
+/// With a sign-in hint, the name is shown as plain text, whose sign-in this
+/// is, and carried in a hidden field; that is presentation only, and the
+/// name is read from the form.
 pub(crate) fn password_page(
     app: &App,
     refusal: &str,
@@ -685,21 +686,33 @@ pub(crate) fn password_page(
             None => ("Sign in".to_string(), String::new()),
         },
     };
+    // A remembered name is shown as plain text, never a greyed box, and
+    // given to password managers by a hidden field; without one, the field
+    // is the person's to fill in.
     let (name, password, someone_else) = match (purpose, again) {
         (For::Browser, Some(again)) => (
-            format!(" value=\"{}\" readonly", escape(&again.name)),
+            format!(
+                "<p class=\"signing-in-as\">Username <strong>{shown}</strong></p>\
+                 <input type=\"hidden\" id=\"name\" name=\"name\" autocomplete=\"username\" \
+                 value=\"{shown}\">",
+                shown = escape(&again.name)
+            ),
             " autofocus",
             someone_else_form(again),
         ),
-        _ => (String::new(), "", String::new()),
+        _ => (
+            "<label>Username<input id=\"name\" name=\"name\" autocomplete=\"username\" \
+             required></label>"
+                .to_string(),
+            "",
+            String::new(),
+        ),
     };
     page(
         "Sign in",
         &format!(
             "<h1>{heading}</h1>{told}\
-             <form method=\"post\" action=\"/sign-in\">{carried}\
-             <label>Username<input id=\"name\" name=\"name\" autocomplete=\"username\"{name} \
-             required></label>\
+             <form method=\"post\" action=\"/sign-in\">{carried}{name}\
              <label>Password<input id=\"password\" name=\"password\" type=\"password\" \
              autocomplete=\"current-password\"{password} required></label>\
              <button type=\"submit\" class=\"primary\">Sign in</button>\

@@ -559,7 +559,16 @@ async fn the_direct_form_prefills_the_name_and_reads_it_from_the_form() {
 
     let page = body_of(get_with(&app, "/sign-in", &cookie_pair(&set)).await).await;
     assert!(page.contains("Sign in again as ada"), "{page}");
-    assert!(page.contains("value=\"ada\" readonly"), "{page}");
+    // The remembered name as plain text, for password managers in a hidden
+    // field, and no greyed box.
+    assert!(page.contains("<strong>ada</strong>"), "{page}");
+    assert!(
+        page.contains(
+            "type=\"hidden\" id=\"name\" name=\"name\" autocomplete=\"username\" value=\"ada\""
+        ),
+        "{page}"
+    );
+    assert!(!page.contains("readonly"), "{page}");
     assert!(page.contains("action=\"/sign-in/someone-else\""), "{page}");
 
     // Presentation only: the server reads the name from the form.
@@ -576,7 +585,8 @@ async fn the_direct_form_prefills_the_name_and_reads_it_from_the_form() {
     )
     .await;
     let refused = body_of(refused).await;
-    assert!(refused.contains("value=\"ada\" readonly"), "{refused}");
+    assert!(refused.contains("<strong>ada</strong>"), "{refused}");
+    assert!(!refused.contains("readonly"), "{refused}");
 }
 
 #[tokio::test]
@@ -1116,6 +1126,9 @@ async fn after_a_password_reset_the_form_is_the_plain_one() {
     assert!(page.contains("Your password is set"), "{page}");
     assert!(!page.contains("readonly"), "{page}");
     assert!(!page.contains("value=\"ben\""), "{page}");
+    // The editable field, and no way to someone else.
+    assert!(page.contains("<label>Username<input id=\"name\""), "{page}");
+    assert!(!page.contains("/sign-in/someone-else"), "{page}");
     assert!(!page.contains("Sign in again as"), "{page}");
 }
 
