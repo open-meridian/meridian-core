@@ -23,9 +23,12 @@ Cargo.toml files. Any other name is a stage of its own (pre-push-<name>).
 A stage named by --suites "<stage>=<test target>" runs that integration test
 target of each of those crates that has one (tests/<target>.rs, or
 tests/<target>/main.rs): `store=postgres` runs the Postgres suites of the
-stores a change reaches. A change that reaches every crate with one runs
-none of them: the stage is skipped, and says the suites are left to CI,
-which runs them all (decisions log 2026-12-08, selection A).
+crates a change reaches. A store's suite is one whose crate depends on no
+other crate with one (bor, config, instrument, lake and street today). A
+change whose tested crates include two or more stores runs none of them,
+whether it touched the stores or crates they depend on, such as their
+migrations: the stage is skipped, and names the suites it leaves to CI,
+which runs them all (decisions log 2026-12-08, selection A; 2026-12-10, o1).
 
 What changed is `git diff --name-only <base>...HEAD`, the base origin/main by
 default (PRE_PUSH_BASE). With no base to compare to, every stage is chosen,
@@ -165,6 +168,14 @@ def test_targets(root: pathlib.Path, by_dir: dict[str, str]) -> dict[str, set[st
     return found
 
 
+def stores(deps: dict[str, set[str]], having: set[str]) -> set[str]:
+    """The stores among the crates having a suite: those that depend, directly
+    or not, on no other crate having one (bor, config, instrument, lake and
+    street today, as tools/check_test_targets.py holds them to be). Every
+    other crate with a suite reaches a store's through the graph."""
+    return {c for c in having if not any(c in dependents(deps, {h}) for h in having - {c})}
+
+
 def parse_suites(text: str) -> list[tuple[str, str]]:
     suites = []
     for pair in text.split():
@@ -240,10 +251,11 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
         for stage, target in suites:
             having = sorted(c for c, ts in targets.items() if target in ts)
             reached = sorted(c for c in tested if c in having)
-            if reached and reached == having:
+            reaching = sorted(c for c in reached if c in stores(deps, set(having)))
+            if len(reaching) >= 2:
                 why.pop(stage, None)
-                left[stage] = (f"every {target} suite is reached ({len(having)}), so none runs here: "
-                               f"left to CI, which runs them all: {' '.join(having)}")
+                left[stage] = (f"{len(reaching)} stores' {target} suites are reached ({' '.join(reaching)}), "
+                               f"so none runs here: left to CI, which runs them all: {' '.join(reached)}")
             elif reached:
                 chosen[stage] = reached
                 why.setdefault(stage, []).append(f"the {target} suites of {' '.join(reached)}")
@@ -319,8 +331,9 @@ def self_test() -> int:
         order = ["checks", "rust", "store", "codegen", "chart", "contract"]
         suites = parse_suites("store=postgres")
         everything = ["meridian-bus", "meridian-lone", "meridian-sidecar", "meridian-sidecar-bin"]
-        # A change reaching every crate with a Postgres suite runs none: the
-        # store stage is skipped, its suites left to CI.
+        # Both crates with a Postgres suite here are stores (neither depends
+        # on the other): a change reaching both runs none, the store stage
+        # skipped, its suites left to CI.
         cases = [
             (["README.md"], ["checks"], [], None),
             (["crates/sidecar/src/lib.rs"], ["checks", "rust", "store"],
@@ -342,7 +355,28 @@ def self_test() -> int:
                 problems.append(f"{paths}: got {stages} {tested} {chosen}, "
                                 f"want {want_stages} {want_crates} {want_suites}")
             if want_crates == everything and not any("left to CI" in line for line in lines):
-                problems.append(f"{paths}: every suite reached, and no line says they are left to CI")
+                problems.append(f"{paths}: both stores reached, and no line says their suites are left to CI")
+        # This workspace's own graph: a change whose tested crates include
+        # two or more stores runs no suite here, and names those it leaves to
+        # CI; one store's suites run (decisions log 2026-12-10, o1).
+        bor_lake = ["meridian-bor", "meridian-conductor-bin", "meridian-dashboard-bin", "meridian-lake",
+                    "meridian-member"]
+        for touched, want, left in (
+            (["bor", "lake"], None, bor_lake),
+            (["bor-migrations", "lake-migrations"], None, bor_lake),
+            (["bor", "dashboard-sign-in"],
+             ["meridian-bor", "meridian-conductor-bin", "meridian-dashboard-bin", "meridian-member"], None),
+            (["instrument", "street"], None,
+             ["meridian-conductor-bin", "meridian-dashboard-bin", "meridian-instrument", "meridian-member",
+              "meridian-street"]),
+        ):
+            paths = [f"crates/{d}/src/lib.rs" for d in touched]
+            _, _, lines, chosen = plan(ROOT, parse_map("crates/*=crate"), ["checks"], order, paths, suites)
+            said = [line for line in lines if "left to CI" in line]
+            if chosen.get("store") != want:
+                problems.append(f"{' + '.join(touched)}: store runs {chosen.get('store')}, want {want}")
+            if left and not (said and all(s in said[0] for s in left)):
+                problems.append(f"{' + '.join(touched)}: no line names the suites left to CI, {' '.join(left)}")
         stages, tested, _, _ = plan(root, parse_map("src/*=test docs/*=docs"), ["lint"],
                                     ["lint", "test", "docs"], ["src/a.py", "README.md"])
         if stages != ["lint", "test"] or tested != []:

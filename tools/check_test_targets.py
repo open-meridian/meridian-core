@@ -30,6 +30,13 @@ compiled by the store stage and run by neither; one the list names with no
 such target would fail only when run. So the crates with a `postgres` test
 target must be exactly the script's list (decisions log 2026-12-08, "one
 definition").
+
+Of those, the stores' are the ones whose crate depends on no other crate with
+a suite (tools/pre_push.py's `stores`, from the workspace graph): the fast
+gate's store stage runs no suite for a change reaching two or more of them.
+That derived set must be the design's five stores (book, lake, street,
+instrument and configuration), so a new edge between crates that changes it
+fails here by name (decisions log 2026-12-10, o1).
 """
 
 import argparse
@@ -39,6 +46,10 @@ import subprocess
 import sys
 
 STORE_SUITES = "tools/store-suites.sh"
+STORES = {"meridian-bor", "meridian-config", "meridian-instrument", "meridian-lake", "meridian-street"}
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import pre_push  # noqa: E402  (tools/, beside this file)
 
 
 def reachable(root: pathlib.Path) -> tuple[set[str], set[str], list[str]]:
@@ -84,6 +95,18 @@ def suites_differ(having: set[str], listed: list[str]) -> list[str]:
     return problems
 
 
+def stores_differ(derived: set[str], design: set[str]) -> list[str]:
+    """What keeps the stores taken from the graph from being the design's."""
+    problems = []
+    if derived - design:
+        problems.append(f"{', '.join(sorted(derived - design))} depends on no other crate with a postgres suite, "
+                        "so the store stage counts it as a store, and the design has no such store")
+    if design - derived:
+        problems.append(f"{', '.join(sorted(design - derived))} depends on another crate with a postgres suite "
+                        "(or has none), so the store stage does not count it as a store")
+    return problems
+
+
 def modules(main: str) -> set[str]:
     """The modules a `tests/<name>/main.rs` binary's text declares."""
     return set(re.findall(r"^\s*mod\s+([A-Za-z0-9_]+)\s*;", main, re.M))
@@ -115,8 +138,11 @@ def main() -> int:
         assert not suites_differ({"meridian-a", "meridian-b"}, listed)
         assert suites_differ({"meridian-a", "meridian-b", "meridian-new"}, listed), "an unlisted suite passed"
         assert suites_differ({"meridian-a"}, listed), "a listed crate with no suite passed"
-        print("check-test-targets self-test OK: an unreached test, and a store suite the script's list "
-              "leaves out or names wrongly, would be caught")
+        assert not stores_differ(set(STORES), STORES)
+        assert stores_differ(STORES | {"meridian-member"}, STORES), "a sixth store passed"
+        assert stores_differ(STORES - {"meridian-street"}, STORES), "a store the graph lost passed"
+        print("check-test-targets self-test OK: an unreached test, a store suite the script's list "
+              "leaves out or names wrongly, and stores from the graph other than the design's, would be caught")
         return 0
 
     if not present:
@@ -152,11 +178,17 @@ def main() -> int:
     differ = suites_differ(having, listed)
     if differ:
         sys.exit("check-test-targets FAILED: " + "; ".join(differ) + ".")
+    by_dir, deps = pre_push.workspace(root)
+    derived = pre_push.stores(deps, having)
+    differ = stores_differ(derived, STORES)
+    if differ:
+        sys.exit("check-test-targets FAILED: " + "; ".join(differ) + ".")
 
     print(
         f"check-test-targets OK: {len(present)} integration test(s), "
         f"each named by a target that runs it; the {len(having)} crates with a postgres "
-        f"test target are {STORE_SUITES}'s list"
+        f"test target are {STORE_SUITES}'s list, and the {len(derived)} of them depending on no other "
+        f"are the design's stores"
     )
     return 0
 

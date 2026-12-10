@@ -119,8 +119,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 EVERY_BINARY = ["meridian-analytics", "meridian-bor", "meridian-broker-config", "meridian-conductor",
                 "meridian-dashboard", "meridian-first-run", "meridian-instrument", "meridian-lake",
                 "meridian-launcher", "meridian-sidecar", "meridian-street"]
-STORES = ["meridian-bor", "meridian-conductor", "meridian-dashboard", "meridian-instrument", "meridian-lake",
-          "meridian-street"]
+STORES_BINARIES = ["meridian-bor", "meridian-conductor", "meridian-dashboard", "meridian-instrument",
+                   "meridian-lake", "meridian-street"]
 
 # ci-local's stage legs after the images and compile jobs (ci.yaml `stages`).
 # A leg's limit in minutes is ci.yaml's 45 where none is given. The stores
@@ -137,7 +137,7 @@ STAGE_LEGS = [
      "binaries": ["meridian-dashboard"]},
     {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
-    {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES},
+    {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
     {"stage": "sdk first-run image", "artifacts": "images", "images": "runtime interop version-check",
      "binaries": EVERY_BINARY},
 ]

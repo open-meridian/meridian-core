@@ -231,8 +231,10 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 #             every crate.
 #   store     the Postgres suites of those crates that have one, by test-store's
 #             own script and settings (tools/store-suites.sh), from the rust
-#             stage's build (Dockerfile.rust's store); none where a change
-#             reaches every suite, which it leaves to CI's test-store
+#             stage's build (Dockerfile.rust's store); none where the crates
+#             a change reaches include two or more stores (a crate with a
+#             suite that depends on no other crate with one), which it leaves
+#             to CI's test-store
 #   codegen   check-contract: the generated domain bindings, transitions,
 #             dictionary and typed operations, and deploy/contract/, against a
 #             fresh generation at the schema pin; core's protos against the
@@ -250,7 +252,8 @@ PRE_PUSH_BASE ?= origin/main
 PRE_PUSH_ALWAYS := checks
 PRE_PUSH_ORDER := checks rust store codegen chart contract image
 # store: the `postgres` suite of each crate whose unit tests the rust stage
-# runs and that has one (store-suites, below).
+# runs and that has one (store-suites, below); none when those crates include
+# two or more stores.
 PRE_PUSH_SUITES := store=postgres
 PRE_PUSH_MAP := \
 	crates/*=crate \
@@ -358,20 +361,21 @@ fast-rust:
 	@echo "rust OK: formatted, clippy clean, the workspace builds$(if $(PRE_PUSH_TESTS),$(comma) and the unit tests of $(words $(filter package%,$(PRE_PUSH_TESTS))) crate(s) pass,; no crate's tests selected)"
 
 # The fast gate's store stage (v31b item 7, stage 5b): the Postgres suites of
-# the stores a change reaches, PRE_PUSH_SUITES_store (tools/pre_push.py
-# --suites), by test-store's own script and settings (tools/store-suites.sh),
+# the crates a change reaches, when at most one of them is a store,
+# PRE_PUSH_SUITES_store (tools/pre_push.py --suites), by test-store's own
+# script and settings (tools/store-suites.sh),
 # on a fresh test database (test-database), from the rust stage's own build
 # (Dockerfile.rust's store) rather than the tests image. What they left
 # behind fails it, as it fails test-store (PO 65). STORE_BUILD passes the
 # build more, e.g. --no-cache-filter store to run a tree the cache has
 # already answered.
-STORE_DATABASE_URL := postgres://meridian:meridian@127.0.0.1:15434/meridian
+TEST_DATABASE_URL := postgres://meridian:meridian@127.0.0.1:15434/meridian
 STORE_BUILD ?=
 store-suites: test-database
 	@[ -n "$(PRE_PUSH_SUITES_store)" ] || { echo "store-suites: no suite named (PRE_PUSH_SUITES_store)" >&2; exit 2; }
 	@status=0; \
 	$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target store --allow network.host \
-		--build-arg STORE_DATABASE_URL="$(STORE_DATABASE_URL)" \
+		--build-arg TEST_DATABASE_URL="$(TEST_DATABASE_URL)" \
 		--build-arg STORE_SUITES="$(PRE_PUSH_SUITES_store)" $(STORE_BUILD) \
 		--progress=plain $(VERDICT) . >.pre-push-store.log 2>&1 || status=$$?; \
 	sed -E 's/^#[0-9]+ [0-9.]+ //' .pre-push-store.log | grep '^store-suites: ' || true; \
