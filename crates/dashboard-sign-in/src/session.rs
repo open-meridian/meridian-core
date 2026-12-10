@@ -49,7 +49,7 @@ mod bounds;
 mod record;
 
 pub use answers::*;
-pub use bounds::SessionBounds;
+pub use bounds::{SessionBounds, UNTIL_SIGN_OUT_NS, UNTIL_SIGN_OUT_VAR};
 pub use record::{Ended, Ending, Record};
 
 /// Decisions/015. Changing either amends that decision. The dashboard reads
@@ -184,6 +184,13 @@ impl Resumed {
         } else {
             kept_ns
         }
+    }
+
+    /// The latest use the table held at this process's start: a bound
+    /// that fell before it fell while some process was serving under its
+    /// own bounds, which may not have been these.
+    pub fn last_served_ns(self) -> i64 {
+        self.started_at_ns - self.gap_ns
     }
 
     fn within_bounds(self, session: &Session, now_ns: i64) -> bool {
@@ -857,7 +864,8 @@ impl InPostgres {
 /// A row's absolute end and its idle clock's last use, in SQL, as
 /// [`Session::absolute_ends_at_ns`] and [`Resumed::last_use`] count them:
 /// `$2` the absolute bound, `$3` the cap, `$4` the process's start and `$5`
-/// its time away.
+/// its time away. `$7` is the latest use the table held at the start
+/// ([`Resumed::last_served_ns`]): a bound before it is dated when found.
 const ABSOLUTE_END_SQL: &str = "(CASE WHEN extended_at_ns > 0 \
      THEN least(extended_at_ns + $2::bigint, signed_in_at_ns + $3::bigint) \
      ELSE signed_in_at_ns + $2::bigint END)";
@@ -872,7 +880,11 @@ impl InPostgres {
     /// Remove the rows `which` picks (`$1` now, `$6` the idle bound, and the
     /// parameters [`ABSOLUTE_END_SQL`] names) past a bound, each recorded as
     /// the bound that passed first, at its time, in one statement: a row is
-    /// recorded exactly when it went, whichever replica removed it.
+    /// recorded exactly when it went, whichever replica removed it. A bound
+    /// that fell before the latest use the table held at the start (`$7`)
+    /// fell under bounds that may not have been these, as when sessions
+    /// until sign-out are turned off: it is dated when found, never
+    /// back-dated.
     fn end_lapsed_where(
         &self,
         which: &str,
@@ -889,18 +901,22 @@ impl InPostgres {
                         {LAST_USE_SQL} + $6::bigint AS idle_end, {ABSOLUTE_END_SQL} AS absolute_end)
              INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
              SELECT session_hash, subject, signed_in_at_ns, last_seen_at_ns,
-                    least(idle_end, absolute_end, $1::bigint), $1::bigint, 'ended',
+                    CASE WHEN least(idle_end, absolute_end) < $7::bigint THEN $1::bigint
+                         ELSE least(idle_end, absolute_end, $1::bigint) END,
+                    $1::bigint, 'ended',
                     CASE WHEN absolute_end <= idle_end THEN 'absolute' ELSE 'idle' END, '', ''
                FROM gone"
         );
         let mut conn = self.database.conn()?;
-        let params: [&(dyn postgres::types::ToSql + Sync); 6] = [
+        let last_served = resumed.last_served_ns();
+        let params: [&(dyn postgres::types::ToSql + Sync); 7] = [
             &now_ns,
             &resumed.bounds.absolute_ns,
             &resumed.bounds.cap_ns,
             &resumed.started_at_ns,
             &resumed.gap_ns,
             &resumed.bounds.idle_ns,
+            &last_served,
         ];
         let ended = match extra {
             Some(hash) => {
@@ -1011,7 +1027,7 @@ impl SessionStore for InPostgres {
     }
 
     fn end_lapsed(&self, hash: &str, now_ns: i64, resumed: Resumed) -> Result<bool, String> {
-        Ok(self.end_lapsed_where("session_hash = $7", Some(hash), now_ns, resumed)? > 0)
+        Ok(self.end_lapsed_where("session_hash = $8", Some(hash), now_ns, resumed)? > 0)
     }
 
     fn extend(

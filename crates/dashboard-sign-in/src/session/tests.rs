@@ -356,3 +356,92 @@ fn use_is_written_so_a_restart_counts_idle_from_the_last_use() {
         "idle is counted from the last use, not the sign-in"
     );
 }
+
+// ── Sessions until sign-out, in a development deployment ─────────────────────
+// Decisions/015, amended 2026-12-10: long bounds, not absent ones.
+
+const DAY_NS: i64 = 24 * HOUR_NS;
+
+fn until_sign_out(store: &Arc<InMemory>, now_ns: i64) -> Sessions {
+    Sessions::keeping_by(
+        Arc::clone(store) as Arc<dyn SessionStore>,
+        now_ns,
+        SessionBounds::UNTIL_SIGN_OUT,
+    )
+}
+
+#[test]
+fn until_sign_out_a_session_outlives_30_minutes_idle_and_12_hours_and_ends_at_400_days() {
+    let store = Arc::new(InMemory::default());
+    let sessions = until_sign_out(&store, T0);
+    let key = sessions.start("ada", "Ada", vec![], T0);
+    // Unused for 13 hours: past both ruled bounds.
+    assert!(sessions.find(&key, T0 + 13 * HOUR_NS).is_some());
+    sessions.sweep(T0 + 2 * DAY_NS);
+    assert!(
+        sessions.find(&key, T0 + 2 * DAY_NS).is_some(),
+        "a sweep leaves it"
+    );
+    // 400 days after the sign-in it ends, as the absolute end.
+    let past = T0 + UNTIL_SIGN_OUT_NS + MINUTE_NS;
+    sessions.sweep(past);
+    assert!(sessions.find(&key, past).is_none());
+    let records = store.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        (records[0].reason.as_str(), records[0].at_ns),
+        ("absolute", T0 + UNTIL_SIGN_OUT_NS)
+    );
+}
+
+#[test]
+fn turning_it_off_ends_at_the_next_start_the_sessions_past_the_ruled_bounds_dated_when_found() {
+    let store = Arc::new(InMemory::default());
+    let long = until_sign_out(&store, T0);
+    // Ada signed in 3 days ago and used it just now; Ben 20 minutes ago.
+    let old = long.start("ada", "Ada", vec![], T0);
+    let now = T0 + 3 * DAY_NS;
+    assert!(long.touch_through(&old, now).unwrap().is_some());
+    let recent = long.start("ben", "Ben", vec![], now - 20 * MINUTE_NS);
+    long.sweep(now);
+    // Turned off: the next start counts by the ruled bounds.
+    let restarted = now + MINUTE_NS;
+    let ruled = kept_at(&store, restarted);
+    ruled.sweep(restarted);
+    assert!(ruled.find(&old, restarted).is_none(), "past its 12 hours");
+    assert!(
+        ruled.find(&recent, restarted).is_some(),
+        "within the ruled bounds, so it stays"
+    );
+    let records = store.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].subject, "ada");
+    assert_eq!(records[0].reason, "absolute");
+    assert_eq!(
+        records[0].at_ns, restarted,
+        "recorded when found, never at a bound that was not in force then"
+    );
+    assert_eq!(records[0].recorded_at_ns, restarted);
+}
+
+#[test]
+fn two_replicas_on_different_bounds_over_one_table_end_a_session_once_and_the_ruled_one_first() {
+    let store = Arc::new(InMemory::default());
+    let (long, ruled) = (until_sign_out(&store, T0), kept_in(&store));
+    let key = long.start("ada", "Ada", vec![], T0);
+    let later = T0 + 13 * HOUR_NS;
+    assert!(long.find(&key, later).is_some(), "live on the long bounds");
+    // A replica still on the ruled bounds, while the value is turned on,
+    // ends it earlier: harmless, and recorded once.
+    assert!(ruled.find(&key, later).is_none());
+    assert!(
+        long.find(&key, later + RECHECK_NS + 1).is_none(),
+        "the long replica reads the table again and finds it gone"
+    );
+    let records = store.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        (records[0].reason.as_str(), records[0].at_ns),
+        ("absolute", T0 + ABSOLUTE_NS)
+    );
+}

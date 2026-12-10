@@ -97,9 +97,11 @@ function page({ warningPage = false, stayedPage = null, respond }) {
     },
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
   };
+  // As a browser runs them: a delay past 2^31-1 ms runs at once.
   const later = (fn, ms, every) => {
     const id = nextId++;
-    timers.set(id, { at: now + Math.max(0, ms || 0), fn, every });
+    const delay = ms > 2147483647 ? 0 : Math.max(0, ms || 0);
+    timers.set(id, { at: now + delay, fn, every: every > 2147483647 ? 1 : every });
     return id;
   };
   const context = {
@@ -322,3 +324,24 @@ test("a_warning_page_says_what_the_providers_window_came_to", async () => {
   await shown.hear({ stayed: "another_person" });
   assert.deepEqual(shown.went, ["/session/warning?said=another_person"]);
 });
+
+// ── Sessions until sign-out, in a development deployment ─────────────────────
+// Decisions/015, amended 2026-12-10: both ends 400 days away, far past what a
+// browser's timer holds.
+
+test("an_end_400_days_away_draws_no_warning_and_sends_nobody_to_sign_in", async () => {
+  const DAY = 24 * 60 * MINUTE;
+  for (const warningPage of [false, true]) {
+    const shown = page({
+      warningPage,
+      respond: (path, method, now) => answer(200, facts(now, 400 * DAY, 400 * DAY)),
+    });
+    await shown.settle();
+    await shown.advance(6 * 60 * MINUTE);
+    assert.deepEqual(shown.went, [], "sent to sign-in with 400 days to go");
+    const overlay = shown.overlay();
+    assert.ok(!overlay || overlay.hidden, "a warning drawn with 400 days to go");
+    if (!warningPage) assert.ok(shown.touches() >= 72, `the touches stopped: ${shown.touches()}`);
+  }
+});
+

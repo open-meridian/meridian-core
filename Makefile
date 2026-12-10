@@ -3678,6 +3678,18 @@ chart-check:
 		|| { echo "chart-check FAILED: a deployment nobody installed for development is told it is one" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set development=true 2>/dev/null | grep -A1 MERIDIAN_DEVELOPMENT | grep -q '"true"' \
 		|| { echo "chart-check FAILED: a deployment installed for development does not tell its dashboard" >&2; exit 1; }
+	@# Sessions until sign-out (decisions/015, amended 2026-12-10): off by
+	@# default and with development alone; on without development, refused
+	@# saying how to fix it; on with it, told to the dashboard.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	! $(HELM_TEMPLATE) check deploy/chart $$base --set development=true 2>/dev/null | grep -q MERIDIAN_SESSIONS_UNTIL_SIGN_OUT \
+		|| { echo "chart-check FAILED: a development deployment keeps sessions until sign-out nobody turned on" >&2; exit 1; }; \
+	refused="$$($(HELM_TEMPLATE) check deploy/chart $$base --set dashboard.sessionsUntilSignOut=true 2>&1)"; \
+	[ $$? -ne 0 ] && echo "$$refused" | grep -q 'dashboard.sessionsUntilSignOut is on and development is not' \
+		|| { echo "chart-check FAILED: sessions until sign-out rendered outside development, or were refused without saying how to fix it:" >&2; echo "$$refused" | tail -3 >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set development=true --set dashboard.sessionsUntilSignOut=true 2>/dev/null \
+		| grep -A1 MERIDIAN_SESSIONS_UNTIL_SIGN_OUT | grep -q '"true"' \
+		|| { echo "chart-check FAILED: a development deployment with sessions until sign-out does not tell its dashboard" >&2; exit 1; }
 	@# The live shape (spec/live-plugin-development): the launcher's second
 	@# template on a development deployment alone, with the shared folder, the
 	@# shared group, the step seeding it group-writable and the dev runner; the
@@ -4666,7 +4678,7 @@ chart-check:
 		echo "$$said" | grep -q "backup.walArchive" \
 			|| { echo "chart-check FAILED: backup.walArchive was refused without saying why ($$refused): $$said" >&2; exit 1; }; \
 	done; true
-	@echo "chart-check OK: one writer per store (ruling 1060), a warm standby by value with its lease, budget and spread, none by default, 30 s node tolerations; resilience.profile tolerant by default and ha in one value, each count overridable, refused without the key in a Secret (1074), the database under Patroni and the broker at three only there; the lake's whole answers at once, 2 by default and 1 to 8 alone, and its mmap threshold, 128 KiB by default and whole bytes alone; the platform's keys on the conductor alone, as files, only where the chart carries some, its current key by default; four components, the dashboard and the three ways it signs people in, the key and the settings key on the conductor alone, both key paths, refusals, migrations, no pinned uid, a plugin held to its side of the pod, its front door open to the dashboard alone, an Ingress only when asked for and HTTPS alone unless plain HTTP is, development only when asked for, the live shape there alone, a backup only when sealed and placed, its WAL archive only when asked for and refused where it cannot stand, the offline CronJob suspended, telemetry off until set and /metrics on a port of its own that no Service or Ingress names, and nothing an upgrade leaves behind"
+	@echo "chart-check OK: one writer per store (ruling 1060), a warm standby by value with its lease, budget and spread, none by default, 30 s node tolerations; resilience.profile tolerant by default and ha in one value, each count overridable, refused without the key in a Secret (1074), the database under Patroni and the broker at three only there; the lake's whole answers at once, 2 by default and 1 to 8 alone, and its mmap threshold, 128 KiB by default and whole bytes alone; the platform's keys on the conductor alone, as files, only where the chart carries some, its current key by default; four components, the dashboard and the three ways it signs people in, the key and the settings key on the conductor alone, both key paths, refusals, migrations, no pinned uid, a plugin held to its side of the pod, its front door open to the dashboard alone, an Ingress only when asked for and HTTPS alone unless plain HTTP is, development only when asked for, the live shape and sessions until sign-out there alone (the latter refused elsewhere), a backup only when sealed and placed, its WAL archive only when asked for and refused where it cannot stand, the offline CronJob suspended, telemetry off until set and /metrics on a port of its own that no Service or Ingress names, and nothing an upgrade leaves behind"
 
 lint:
 	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target lint $(VERDICT) . >/dev/null 2>&1 \

@@ -761,6 +761,14 @@ dashboard:
   # back to. Empty until the wizard asks for it; a deployment with a directory
   # and no address refuses to serve rather than guessing one.
   url: ""
+  # Sessions that last until sign-out, or 400 days after sign-in, the longest
+  # a browser keeps a cookie (decisions/015, amended 2026-12-10). Accepted only
+  # with `development: true`: the chart refuses to render it otherwise, and the
+  # dashboard refuses to start with it outside development. Off, a session
+  # ends 30 minutes idle and 12 hours after sign-in, extended for up to 7 days.
+  # Read once at start; turned off, the sessions past those bounds end at the
+  # next start. Every page says so while it is on.
+  sessionsUntilSignOut: false
   # Its identity on the broker, launched with the admin role's grants. The key
   # in the broker secret defaults to the instance identifier, as a sidecar's does.
   instanceId: dashboard-1

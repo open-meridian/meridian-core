@@ -105,6 +105,23 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    // Installed for development (spec/live-plugin-development, ruling 2):
+    // every page says so from the first.
+    let development = var("MERIDIAN_DEVELOPMENT").as_deref() == Some("true");
+    if development {
+        meridian_dashboard_bin::html::mark_development();
+        tracing::info!("a development deployment: every page says so");
+    }
+    // Every session counted by one set of bounds, built here (decisions/015):
+    // the ruled ones, or in a development deployment that asks, sessions
+    // until sign-out. Asked outside development, the start is refused: the
+    // chart refuses to render it, and this is the backstop.
+    let bounds = meridian_dashboard_bin::session_bounds_at_start(var)?;
+    if bounds != meridian_dashboard_bin::session::SessionBounds::RULED {
+        meridian_dashboard_bin::html::mark_sessions_until_sign_out();
+        tracing::info!("sessions here last until sign-out, for up to 400 days");
+    }
+
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "dashboard-1".into());
     let listen: SocketAddr = var("MERIDIAN_DASHBOARD_LISTEN")
         .unwrap_or_else(|| "0.0.0.0:8080".into())
@@ -135,12 +152,6 @@ fn run() -> Result<(), String> {
                     it is where people are sent back to after signing in"
                 .into(),
         );
-    }
-    // Installed for development (spec/live-plugin-development, ruling 2):
-    // every page says so from the first.
-    if var("MERIDIAN_DEVELOPMENT").as_deref() == Some("true") {
-        meridian_dashboard_bin::html::mark_development();
-        tracing::info!("a development deployment: every page says so");
     }
     // Plugins' pages, each on a host of its own below this dashboard's
     // (decisions/021), so both its address and where each instance's sidecar
@@ -333,13 +344,14 @@ fn run() -> Result<(), String> {
     // upgrade signs nobody out, the time it was away not counted as anyone's
     // idleness (ruling 854); in memory without one.
     let sessions = match &database {
-        Some(database) => Sessions::keeping(
+        Some(database) => Sessions::keeping_by(
             Arc::new(meridian_dashboard_bin::session::InPostgres::on(
                 database.clone(),
             )),
             now_ns(),
+            bounds,
         ),
-        None => Sessions::default(),
+        None => Sessions::default().bounded_by(bounds),
     };
     // What is in flight between two requests -- a directory sign-in, a
     // plugin page's one-time code, an agent's authorisation -- beside them

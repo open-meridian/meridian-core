@@ -48,3 +48,17 @@ pub use first_run::WizardSession;
 pub use records::{refresh, refresh_forever, RecordsCache, Stale};
 pub use router::router;
 pub use session::{Session, Sessions};
+
+/// The bounds this dashboard counts every session by, from its environment
+/// as `var` reads it, built once at start (decisions/015, amended
+/// 2026-12-10): the ruled ones, or in a development deployment that asks,
+/// sessions until sign-out. Asked outside development, refused: the chart
+/// refuses to render it, and this is the backstop.
+pub fn session_bounds_at_start(
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<session::SessionBounds, String> {
+    session::SessionBounds::at_start(
+        var("MERIDIAN_DEVELOPMENT").as_deref() == Some("true"),
+        var(session::UNTIL_SIGN_OUT_VAR).as_deref(),
+    )
+}

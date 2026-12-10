@@ -70,10 +70,18 @@ impl Ending {
         } else {
             (Ended::Idle, idle)
         };
+        // A bound before the latest use the table held at the start fell
+        // under bounds that may not have been these (sessions until
+        // sign-out turned off): dated when found, never back-dated.
+        let at_ns = if at_ns < resumed.last_served_ns() {
+            now_ns
+        } else {
+            at_ns.min(now_ns)
+        };
         Self {
             how,
             by: String::new(),
-            at_ns: at_ns.min(now_ns),
+            at_ns,
         }
     }
 }

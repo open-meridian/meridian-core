@@ -28,8 +28,8 @@ use crate::delegation::{self, Client, Covers, DelegationStore, Delegations, Gran
 use crate::oidc::{Oidc, OidcConfig};
 use crate::router::router;
 use crate::session::{
-    InMemory, Session, SessionStore, Sessions, ABSOLUTE_NS, EXTENSION_CAP_NS, SESSION_ENDED_HEADER,
-    TOUCH_PATH,
+    InMemory, Session, SessionBounds, SessionStore, Sessions, ABSOLUTE_NS, EXTENSION_CAP_NS,
+    SESSION_ENDED_HEADER, TOUCH_PATH,
 };
 use crate::web::{PERSON_SIGNED_IN, SESSION_COOKIE, SIGN_IN_COOKIE};
 
@@ -70,6 +70,11 @@ struct Here {
 /// A dashboard signing people in through the stand-in, its sessions and
 /// delegations kept in tables a test can read, its clock at T0.
 async fn here() -> Here {
+    here_by(SessionBounds::RULED).await
+}
+
+/// The same, its sessions counted by `bounds`.
+async fn here_by(bounds: SessionBounds) -> Here {
     let provider = stand_in().await;
     let oidc = Oidc::discover(&OidcConfig {
         issuer: provider.issuer.clone(),
@@ -86,7 +91,11 @@ async fn here() -> Here {
     let (kept, held) = (Arc::clone(&table), Arc::clone(&delegations));
     let app = reshaped(app_with(Some(records()), T0, T0), move |sign_in| {
         sign_in.oidc = Some(Arc::new(oidc));
-        sign_in.sessions = Arc::new(Sessions::keeping(kept as Arc<dyn SessionStore>, T0));
+        sign_in.sessions = Arc::new(Sessions::keeping_by(
+            kept as Arc<dyn SessionStore>,
+            T0,
+            bounds,
+        ));
         sign_in.delegations = Arc::new(Delegations::keeping(held as Arc<dyn DelegationStore>));
     });
     Here {
@@ -564,4 +573,54 @@ async fn the_12_hours_still_end_a_session_nobody_extended() {
     .await;
     assert_eq!(touched.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(touched.headers()[SESSION_ENDED_HEADER], "true");
+}
+
+/// Sessions until sign-out, in a development deployment (decisions/015,
+/// amended 2026-12-10): on a provider a person's delegations still end 7
+/// days after the sign-in (decisions/029), while the browser's session
+/// goes on.
+#[tokio::test]
+async fn until_sign_out_a_delegation_on_a_provider_is_still_refused_7_days_after_the_sign_in() {
+    let h = here_by(SessionBounds::UNTIL_SIGN_OUT).await;
+    let signed_in = T0 - 8 * 24 * HOUR;
+    h.delegations
+        .register(
+            &Client {
+                client_id: "cli".into(),
+                name: "meridian".into(),
+                redirect_uris: vec!["http://127.0.0.1/callback".into()],
+                software_id: String::new(),
+                registered_at_ns: signed_in,
+                consented: false,
+            },
+            10,
+        )
+        .unwrap();
+    let made = h
+        .delegations
+        .grant(
+            &Grant {
+                subject: h.ada(),
+                display_name: "Ada Park".into(),
+                client_id: "cli".into(),
+                covers: Covers::everything(),
+                directory_groups: vec!["Admins".into()],
+                expires_at_ns: signed_in + 90 * 24 * HOUR,
+            },
+            signed_in,
+        )
+        .unwrap();
+    let key = h.kept(signed_in, 0);
+    assert!(
+        h.app.sessions.peek(&key, T0).unwrap().is_some(),
+        "the browser's session goes on"
+    );
+    let bound = crate::admin::groups_bound(&h.app.admin);
+    let held = h.delegations.delegation(&made.id).unwrap().unwrap();
+    assert_eq!(held.refusal(signed_in + 7 * 24 * HOUR, bound), None);
+    assert_eq!(
+        held.refusal(T0, bound),
+        Some(delegation::Refusal::Groups),
+        "the delegation's groups are older than 7 days"
+    );
 }

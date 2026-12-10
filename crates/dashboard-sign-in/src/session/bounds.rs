@@ -2,12 +2,23 @@
 //! [`super::Sessions`]: what the session's ends, the removal of lapsed rows,
 //! the check of a response still open, the warning, the session's facts and
 //! both session cookies read, so no part of the dashboard counts a session
-//! by numbers of its own (decisions/015). By default the ruled numbers.
+//! by numbers of its own (decisions/015). By default the ruled numbers; in a
+//! development deployment that keeps sessions until sign-out, 400 days
+//! (decisions/015, amended 2026-12-10).
 
 use super::{
     Session, ABSOLUTE_NS, ABSOLUTE_WARNING_NS, EXTENSION_CAP_NS, IDLE_NS, IDLE_WARNING_NS,
 };
-use crate::clock::SECOND_NS;
+use crate::clock::{HOUR_NS, SECOND_NS};
+
+/// The longest a browser keeps a cookie, 400 days (the cookie RFC's current
+/// revision, and Chromium's cap): sessions until sign-out end then at the
+/// latest, whatever the server does.
+pub const UNTIL_SIGN_OUT_NS: i64 = 400 * 24 * HOUR_NS;
+
+/// The chart's value as the dashboard is told it (decisions/015, amended
+/// 2026-12-10): `dashboard.sessionsUntilSignOut`, rendered only when on.
+pub const UNTIL_SIGN_OUT_VAR: &str = "MERIDIAN_SESSIONS_UNTIL_SIGN_OUT";
 
 /// The bounds a session is counted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +46,39 @@ impl SessionBounds {
         absolute_warning_ns: ABSOLUTE_WARNING_NS,
         idle_warning_ns: IDLE_WARNING_NS,
     };
+
+    /// Sessions until sign-out, in a development deployment (decisions/015,
+    /// amended 2026-12-10): idle, absolute and the cap each 400 days, so a
+    /// session ends at sign-out or 400 days after sign-in; the warnings as
+    /// ruled. Long bounds, not absent ones: nothing learns a session without
+    /// an end, and the table stays bounded.
+    pub const UNTIL_SIGN_OUT: Self = Self {
+        idle_ns: UNTIL_SIGN_OUT_NS,
+        absolute_ns: UNTIL_SIGN_OUT_NS,
+        cap_ns: UNTIL_SIGN_OUT_NS,
+        absolute_warning_ns: ABSOLUTE_WARNING_NS,
+        idle_warning_ns: IDLE_WARNING_NS,
+    };
+
+    /// The bounds a dashboard starts with, from whether it was installed for
+    /// development and the value of [`UNTIL_SIGN_OUT_VAR`], if any. The value
+    /// on outside development refuses the start: the chart refuses to render
+    /// it, and this is the backstop. Anything but `true` or `false` refuses
+    /// too, rather than being read as either.
+    pub fn at_start(development: bool, until_sign_out: Option<&str>) -> Result<Self, String> {
+        match until_sign_out.unwrap_or("") {
+            "" | "false" => Ok(Self::RULED),
+            "true" if development => Ok(Self::UNTIL_SIGN_OUT),
+            "true" => Err(format!(
+                "{UNTIL_SIGN_OUT_VAR} is on and this deployment is not for development: \
+                 sessions that last until sign-out are for a development deployment alone \
+                 (turn dashboard.sessionsUntilSignOut off, or install for development)"
+            )),
+            other => Err(format!(
+                "{UNTIL_SIGN_OUT_VAR} is {other:?}: it is \"true\" or \"false\""
+            )),
+        }
+    }
 
     /// When `session`'s absolute end is: from the sign-in, or from the last
     /// extension but never past the cap.
@@ -97,5 +141,44 @@ mod tests {
         assert_eq!(ruled.absolute_warning_ns, 10 * MINUTE_NS);
         assert_eq!(ruled.idle_warning_ns, 2 * MINUTE_NS);
         assert_eq!(ruled.cookie_max_age_s(), 7 * 24 * 60 * 60);
+    }
+
+    #[test]
+    fn until_sign_out_idle_absolute_and_the_cap_are_each_400_days_and_the_warnings_as_ruled() {
+        let long = SessionBounds::UNTIL_SIGN_OUT;
+        let days_400 = 400 * 24 * HOUR_NS;
+        assert_eq!(
+            (long.idle_ns, long.absolute_ns, long.cap_ns),
+            (days_400, days_400, days_400)
+        );
+        assert_eq!(long.absolute_warning_ns, 10 * MINUTE_NS);
+        assert_eq!(long.idle_warning_ns, 2 * MINUTE_NS);
+        assert_eq!(long.cookie_max_age_s(), 400 * 24 * 60 * 60);
+    }
+
+    #[test]
+    fn a_dashboard_starts_on_the_ruled_bounds_unless_the_value_is_on_in_development() {
+        let ruled = Ok(SessionBounds::RULED);
+        assert_eq!(SessionBounds::at_start(false, None), ruled);
+        assert_eq!(
+            SessionBounds::at_start(true, None),
+            ruled,
+            "development alone changes no bound"
+        );
+        assert_eq!(SessionBounds::at_start(true, Some("false")), ruled);
+        assert_eq!(
+            SessionBounds::at_start(true, Some("true")),
+            Ok(SessionBounds::UNTIL_SIGN_OUT)
+        );
+    }
+
+    #[test]
+    fn the_value_on_outside_development_refuses_the_start() {
+        let refused = SessionBounds::at_start(false, Some("true")).unwrap_err();
+        assert!(refused.contains(UNTIL_SIGN_OUT_VAR), "{refused}");
+        assert!(refused.contains("development"), "{refused}");
+        // Neither on nor off: refused, not read as either.
+        let unclear = SessionBounds::at_start(true, Some("yes")).unwrap_err();
+        assert!(unclear.contains("\"yes\""), "{unclear}");
     }
 }

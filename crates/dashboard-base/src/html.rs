@@ -551,6 +551,20 @@ pub fn is_development() -> bool {
     DEVELOPMENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether this development deployment keeps sessions until sign-out
+/// (decisions/015, amended 2026-12-10): set once at start, with
+/// [`mark_development`], and said in the development banner.
+static SESSIONS_UNTIL_SIGN_OUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_sessions_until_sign_out() {
+    SESSIONS_UNTIL_SIGN_OUT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sessions_until_sign_out() -> bool {
+    SESSIONS_UNTIL_SIGN_OUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the kit is on this dashboard's origin, `/.meridian/ui/<version>/`,
 /// once it is known to be served (set once at start, from
 /// [`crate::kit::Kit::base`]). Unset, a page is its layout alone, as it is
@@ -675,6 +689,16 @@ pub fn crumb_link(href: &str, name: &str) -> String {
 const DEVELOPMENT_BANNER: &str = "<p class=\"development\"><strong>Development \
      deployment.</strong> It runs plugin code as it is being written, which nobody \
      has reviewed. Nothing here is for real use.</p>";
+
+/// The development banner, with its line on sessions while they last until
+/// sign-out.
+fn development_banner(sessions_until_sign_out: bool) -> String {
+    if !sessions_until_sign_out {
+        return DEVELOPMENT_BANNER.to_string();
+    }
+    let open = DEVELOPMENT_BANNER.trim_end_matches("</p>");
+    format!("{open} Sessions here last until sign-out, for up to 400 days.</p>")
+}
 
 /// The mode cookie: `light` or `dark`, or absent for the system's. Written by
 /// the header's menu, read by the script in every page's head and by the
@@ -1667,7 +1691,11 @@ pub fn shell(current: &str, body: &str) -> String {
 }
 
 fn document(title: &str, body: &str, chrome: &Chrome, development: bool) -> String {
-    let banner = if development { DEVELOPMENT_BANNER } else { "" };
+    let banner = if development {
+        development_banner(sessions_until_sign_out())
+    } else {
+        String::new()
+    };
     // The settings' sidebar beside the page where the chrome asks for it.
     let shelled;
     let body = match chrome.sidebar {
@@ -1769,6 +1797,16 @@ mod tests {
         assert!(marked.find("Development").unwrap() < marked.find("<h1>").unwrap());
         assert!(!document("Home", "<h1>Meridian</h1>", &chrome, false)
             .contains("class=\"development\""));
+    }
+
+    #[test]
+    fn a_development_deployment_keeping_sessions_until_sign_out_says_so_in_its_banner() {
+        let line = "Sessions here last until sign-out, for up to 400 days.";
+        let on = development_banner(true);
+        assert!(on.starts_with("<p class=\"development\">"), "{on}");
+        assert!(on.contains(line), "{on}");
+        assert!(on.ends_with("</p>"), "one banner: {on}");
+        assert!(!development_banner(false).contains("Sessions here"));
     }
 
     /// Every page fits one screen (the product owner, 2026-10-04): a seamless

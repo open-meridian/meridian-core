@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use meridian_dashboard_bin::session::{
-    self, Ended, Ending, Sessions, ABSOLUTE_NS, IDLE_NS, RECORDS_KEPT_NS,
+    self, Ended, Ending, SessionBounds, Sessions, ABSOLUTE_NS, IDLE_NS, RECORDS_KEPT_NS,
 };
 
 use super::{count, migrated, MINUTE_NS, T0};
@@ -38,6 +38,30 @@ fn a_lapse_swept_by_two_replicas_is_recorded_once_dated_at_its_bound() {
     assert_eq!(
         rows(&url),
         vec![("ada".into(), "ended".into(), "idle".into(), T0 + IDLE_NS)]
+    );
+}
+
+/// Sessions until sign-out turned off (decisions/015, amended 2026-12-10):
+/// the next start ends in one statement the sessions past the ruled bounds,
+/// each recorded when found, never at a bound that was not in force then;
+/// one within them stays.
+#[test]
+fn turned_off_sessions_past_the_ruled_bounds_end_at_the_next_start_dated_when_found() {
+    let (url, database) = migrated("session_until_sign_out_off");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT);
+    let old = long.start("ada", "Ada", vec![], T0);
+    let now = T0 + 3 * 24 * 60 * MINUTE_NS;
+    assert!(long.touch_through(&old, now).unwrap().is_some());
+    let recent = long.start("ben", "Ben", vec![], now - 20 * MINUTE_NS);
+    let restarted = now + MINUTE_NS;
+    let ruled = Sessions::keeping(store(), restarted);
+    ruled.sweep(restarted);
+    assert!(ruled.find(&old, restarted).is_none());
+    assert!(ruled.find(&recent, restarted).is_some());
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "absolute".into(), restarted)]
     );
 }
 
