@@ -2197,7 +2197,7 @@ async fn different_identifiers_open_a_new_unrecognized_security_break() {
 /// go, holding every entry's body as v25's did and holding none as v26's
 /// store does (W9.10, ruling 165).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "the replay benchmark, never the gate's: make bench runs it"]
 async fn replay_benchmark() {
     use crate::book::Book;
     use crate::journal::Entry;

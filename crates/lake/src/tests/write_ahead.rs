@@ -95,7 +95,7 @@ fn a_reply_to_outside_its_senders_inboxes_is_refused() {
 /// --ignored`. Connected as the runtime connects, so a credential in the URL
 /// is presented.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_write_naming_another_instances_inbox_is_recorded_and_answered_to_nobody() {
     use crate::write_ahead::{stream_config, write_forever, Bounds};
     use async_nats::jetstream;
@@ -187,7 +187,7 @@ async fn a_write_naming_another_instances_inbox_is_recorded_and_answered_to_nobo
 /// `a_write_naming_another_instances_inbox_is_recorded_and_answered_to_nobody`
 /// is run.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_write_refused_at_the_writer_is_never_recorded_once_its_dataset_is_declared_or_the_writer_starts_again(
 ) {
     use crate::write_ahead::{stream_config, write_forever, Bounds};
@@ -1204,7 +1204,7 @@ async fn group_zero_with_no_place_in_a_stream_counts_a_run_aged_out_before_its_f
 /// a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker --
 /// --ignored`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker() {
     use crate::write_ahead::{stream_config, write_forever, Bounds};
     use async_nats::jetstream;
@@ -1212,7 +1212,7 @@ async fn a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker() 
     use meridian_bus::write_ahead::{subject, AFTER_HEADER, REPLY_HEADER, STREAM, TOPIC_HEADER};
     use std::time::Duration;
     let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
-    let client = async_nats::connect(&url).await.unwrap();
+    let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
     let context = jetstream::new(client.clone());
     let _ = context.delete_stream(STREAM).await;
     let bounds = Bounds {
@@ -1569,7 +1569,7 @@ fn a_stream_is_gone_only_once_the_broker_has_said_so_for_the_whole_bound() {
 ///
 /// INTERIM(v32): v32 takes the stream off the write path.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked(
 ) {
     use crate::write_ahead::{identity, stream_config, write_forever, Bounds};
@@ -1785,7 +1785,7 @@ async fn a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound
 /// answered_to_nobody` above; this test empties the broker of the lake's
 /// stream.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts() {
     use crate::write_ahead::{guard::STUCK_FULL, stream_config, write_forever, Bounds};
     use async_nats::jetstream;
@@ -1859,7 +1859,7 @@ async fn a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_ch
 /// answered_to_nobody` above; this test empties the broker of the lake's
 /// stream.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes() {
     use crate::write_ahead::{stream_config, write_forever, Bounds};
     use async_nats::jetstream;
@@ -2000,7 +2000,7 @@ async fn the_lowest_place_among_the_writer_groups_is_the_one_the_age_bound_is_he
 /// By hand, as the tests above; this test empties the broker of the
 /// lake's stream.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest(
 ) {
     use crate::write_ahead::{group_key, place, stream_config, stream_key, write_forever, Bounds};

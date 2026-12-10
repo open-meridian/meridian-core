@@ -173,7 +173,7 @@ fn value(f: &Figure) -> f64 {
 ///
 ///     cargo test -p meridian-analytics-engine --release dev_chain_tests::report -- --ignored --nocapture
 #[test]
-#[ignore]
+#[ignore = "the survey on the dev-like chain, printed and never asserted: make bench runs it"]
 fn report() {
     let doc = inputs(
         vec![chain(8, 35, 100, 200)],

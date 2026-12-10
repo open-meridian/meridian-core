@@ -1317,7 +1317,7 @@ mod tests {
     ///
     ///     cargo test -p meridian-analytics-engine --release options::tests::bench -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "the tree's benchmark, optimised: make bench runs it"]
     fn bench_a_t1_chain_refresh_on_the_tree() {
         // A large single-name chain: 12 expiries by 80 strikes, calls and
         // puts, each inverted at bid, mid and ask (5,760 inversions) on a

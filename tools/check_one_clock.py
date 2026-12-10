@@ -21,7 +21,18 @@ usually have to, to name a scratch database):
 Test code is a file named tests.rs, anything under a tests/, examples/ or
 benches/ directory, and a `#[cfg(test)] mod name { ... }` block.
 
-Usage:  python3 tools/check_one_clock.py [--repo-root .] [--self-test]
+S12 (CLAUDE.md, "Code structure"): every other read of time in shipped code
+outside crates/clock is a site, counted per file against
+tools/clock-baseline.tsv: a file not listed may have none, and no file's count
+rises. A site is a path, called or passed, to `Instant::now` (std's or
+tokio's), tokio's timers (`sleep`, `sleep_until`, `interval`, `interval_at`,
+`timeout`, `timeout_at`), `std::thread::sleep`, anything of `SystemTime::`, or
+`UNIX_EPOCH`, followed through the file's `use` aliases and groups. Here test
+code is also a file a `#[cfg(test)] mod name;` declares, and what that file
+declares (tools/structure/rust.py).
+
+Usage:  python3 tools/check_one_clock.py [--repo-root .] [--self-test | --write]
+        --write lowers the baseline to today's counts; it never raises or adds a row
 Exit:   0 one clock, 1 a second source of time
 """
 
@@ -31,39 +42,23 @@ import argparse
 import pathlib
 import re
 import sys
+import tempfile
+
+from structure.rust import is_test_file, shipped, shipped_files, sites
 
 CLOCK_CRATE = "crates/clock"
 COMPOSITION_ROOT = "crates/member"
+BASELINE = "tools/clock-baseline.tsv"
+SITES = (
+    "std::time::Instant::now", "tokio::time::Instant::now",
+    "tokio::time::sleep", "tokio::time::sleep_until", "tokio::time::interval",
+    "tokio::time::interval_at", "tokio::time::timeout", "tokio::time::timeout_at",
+    "std::thread::sleep", "std::time::SystemTime::", "std::time::UNIX_EPOCH",
+)
 
 WALL_CLOCK = re.compile(r"\bSystemTime::now\b")
 TRAIT = re.compile(r"\btrait\s+Clock\b")
 SYSTEM_CLOCK = re.compile(r"\bSystemClock\b")
-TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
-LINE_COMMENT = re.compile(r"//[^\n]*")
-
-
-def is_test_file(relative: pathlib.PurePosixPath) -> bool:
-    parts = relative.parts
-    return relative.name == "tests.rs" or any(p in ("tests", "examples", "benches") for p in parts)
-
-
-def shipped(text: str) -> str:
-    """The text with every inline test module blanked, line numbers kept."""
-    text = LINE_COMMENT.sub(lambda m: " " * len(m.group(0)), text)
-    out = list(text)
-    for match in TEST_MODULE.finditer(text):
-        depth = 1
-        at = match.end()
-        while at < len(text) and depth:
-            if text[at] == "{":
-                depth += 1
-            elif text[at] == "}":
-                depth -= 1
-            at += 1
-        for i in range(match.start(), at):
-            if out[i] != "\n":
-                out[i] = " "
-    return "".join(out)
 
 
 def findings(relative: pathlib.PurePosixPath, text: str) -> list[str]:
@@ -95,7 +90,93 @@ def scan(root: pathlib.Path) -> tuple[int, list[str]]:
     return len(files), found
 
 
+def counts(root: pathlib.Path) -> dict[str, int]:
+    """Each shipped file's time sites outside the clock crate, where it has any."""
+    crates = [d.relative_to(root).as_posix() for d in sorted((root / "crates").iterdir())
+              if d.is_dir() and d.relative_to(root).as_posix() != CLOCK_CRATE]
+    found = {path: len(sites(code, SITES)) for path, code in shipped_files(root, crates).items()}
+    return {path: n for path, n in found.items() if n}
+
+
+def read_baseline(root: pathlib.Path) -> dict[str, int]:
+    held = {}
+    for line in (root / BASELINE).read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            path, n = line.split("\t")
+            held[path] = int(n)
+    return held
+
+
+HEADER = ("# S12: each file's count of time sites outside crates/clock (tools/check_one_clock.py).\n"
+          "# Lowered as each moves; never raised, and a file not listed has none (CLAUDE.md, "
+          "\"Code structure\").\n")
+
+
+def check_counts(root: pathlib.Path) -> list[str]:
+    held = read_baseline(root)
+    failures = []
+    found = counts(root)
+    for path, n in sorted(found.items()):
+        if n > held.get(path, 0):
+            failures.append(f"S12: {path} has {n} time sites, above its {held.get(path, 0)} in {BASELINE}: "
+                            "time comes from the deployment's Clock")
+    for path, n in sorted(held.items()):
+        if found.get(path, 0) < n:
+            failures.append(f"S12: {path} has {found.get(path, 0)} time sites, below its {n}: lower "
+                            f"{BASELINE} (`python3 tools/check_one_clock.py --write`) with a "
+                            "`Baseline-Change:` trailer")
+    return failures
+
+
+def write(root: pathlib.Path) -> None:
+    """The baseline lowered to today's counts; never a row raised or added.
+    With no baseline yet, today's counts are it."""
+    held = read_baseline(root) if (root / BASELINE).exists() else None
+    found = counts(root)
+    rows = found if held is None else {p: min(n, held[p]) for p, n in found.items() if p in held}
+    (root / BASELINE).write_text(HEADER + "".join(f"{p}\t{n}\n" for p, n in sorted(rows.items())),
+                                 encoding="utf-8")
+
+
+def self_test_counts() -> None:
+    timers = ("use tokio::time::{self, sleep as nap, Instant as At};\nuse std::thread;\n"
+              "async fn f() { At::now(); nap(d).await; time::timeout(d, g()).await; thread::sleep(d);\n"
+              "    let _ = std::time::SystemTime::UNIX_EPOCH; tokio::time::interval(d); }\n")
+    assert len(sites(timers, SITES)) == 6, "an aliased, grouped or qualified time site was missed"
+    assert not sites("fn sleep(d: u64) {}\nfn g() { sleep(1); x.sleep(); Instant(); }\n", SITES), (
+        "a name that is not time's was counted")
+    assert not sites(shipped("// Instant::now()\n#[cfg(test)]\nmod tests { fn t() { Instant::now(); } }\n"),
+                     SITES), "a comment or an inline test module was counted"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+
+        def put(path: str, text: str) -> None:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text, encoding="utf-8")
+
+        put("crates/clock/src/lib.rs", "fn now() { std::time::Instant::now(); }\n")
+        put("crates/a/src/lib.rs", "use std::time::Instant;\nfn f() { Instant::now(); }\n"
+            "#[cfg(test)]\nmod a_tests;\n")
+        put("crates/a/src/a_tests.rs", "#[path = \"more.rs\"]\nmod more;\nfn t() { Instant::now(); }\n")
+        put("crates/a/src/more.rs", "fn t() { Instant::now(); }\n")
+        put(BASELINE, "crates/a/src/lib.rs\t1\n")
+        assert check_counts(root) == [], "the counts at their baseline failed (the clock crate, or a test module)"
+        put("crates/b/src/lib.rs", "fn f() { std::time::Instant::now(); }\n")
+        assert any("crates/b/src/lib.rs has 1" in f for f in check_counts(root)), (
+            "an Instant::now in a file not listed passed")
+        put("crates/b/src/lib.rs", "")
+        put("crates/a/src/lib.rs", "use std::time::Instant;\nfn f() { Instant::now(); Instant::now(); }\n")
+        assert any("above its 1" in f for f in check_counts(root)), "a listed file's count above its row passed"
+        put("crates/a/src/lib.rs", "")
+        assert any("below its 1" in f for f in check_counts(root)), "a count below its row was not asked lowered"
+        put("crates/a/src/lib.rs", "fn f() { Instant::now(); tokio::time::sleep(d); }\n")
+        put("crates/b/src/lib.rs", "fn f() { Instant::now(); }\n")
+        write(root)
+        assert read_baseline(root) == {"crates/a/src/lib.rs": 1}, "--write raised or added a row"
+
+
 def self_test() -> None:
+    self_test_counts()
     p = pathlib.PurePosixPath
     reads = "fn now() -> i64 { std::time::SystemTime::now(); 0 }\n"
     assert findings(p("crates/street/src/service.rs"), reads), "a component's wall-clock read passed"
@@ -123,6 +204,7 @@ def self_test() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", default=".", type=pathlib.Path)
+    parser.add_argument("--write", action="store_true", help=f"lower {BASELINE} to today's counts")
     parser.add_argument(
         "--self-test",
         action="store_true",
@@ -132,21 +214,29 @@ def main() -> int:
 
     if args.self_test:
         self_test()
-        print("check-one-clock self-test OK: a second source of time would be caught")
+        print("check-one-clock self-test OK: a second source of time, or a new time site, would be caught")
         return 0
 
     root = args.repo_root.resolve()
     if not (root / CLOCK_CRATE / "src" / "lib.rs").exists():
         sys.exit(f"check-one-clock FAILED: no {CLOCK_CRATE}; has the layout moved?")
 
+    if args.write:
+        write(root)
+        print(f"check-one-clock: {BASELINE} written")
+        return 0
+
     scanned, found = scan(root)
+    found += check_counts(root)
     if found:
         print("check-one-clock FAILED: time read from somewhere other than the deployment's clock", file=sys.stderr)
         for line in found:
             print(f"  {line}", file=sys.stderr)
         return 1
 
-    print(f"check-one-clock OK: {scanned} source files, one clock, chosen by the member crate")
+    held = read_baseline(root)
+    print(f"check-one-clock OK: {scanned} source files, one clock, chosen by the member crate; "
+          f"{sum(held.values())} time sites in {len(held)} files, none new")
     return 0
 
 

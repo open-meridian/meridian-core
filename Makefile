@@ -9,7 +9,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-baselines bench-book ci-tier-check migrate test-broker test-jetstream nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -24,7 +24,7 @@ help:
 	@echo "  make check-codegen  fail if a generated file or deploy/contract/ is stale against the schema pin"
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
-	@echo "  make check-structure  the code-structure rules: S1, S3, S4, S5, S10, and S2 as a warning"
+	@echo "  make check-structure  the code-structure rules: S1, S2, S3, S4, S5, S7, S10, S13"
 	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
@@ -34,7 +34,7 @@ help:
 	@echo "  make chart-check    lint the Helm chart, and check that it refuses bad values"
 	@echo "  make check-image-version  an image built with a version reports it from every binary"
 	@echo "  make check-crate-boundaries  nothing links against another component's store"
-	@echo "  make check-one-clock         every component reads the deployment's one clock, and nothing reads the wall clock"
+	@echo "  make check-one-clock         every component reads the deployment's one clock, nothing reads the wall clock, and no file's time sites rise (S12)"
 	@echo "  make check-test-targets      every integration test is named by a target that runs it"
 	@echo "  make e2e-harness-check       the cluster harnesses' own tests, no cluster: rollouts, the dashboard's forward"
 	@echo "  make licence-check-test      the suggestion-licence action decides as it should (no network)"
@@ -386,6 +386,8 @@ store-suites: test-database
 		echo "-- the last 30 lines:" >&2; tail -n 30 .pre-push-store.log | cut -c1-400 >&2; \
 	fi; \
 	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
+	$(COMPOSE_TEST) down >/dev/null 2>&1 \
+		|| { echo "store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
 	[ $$status != 0 ] || echo "store OK: the Postgres suites of $(PRE_PUSH_SUITES_store) pass, one after another, as test-store runs them, and left nothing behind"; \
 	exit $$status
 
@@ -459,15 +461,30 @@ licence-check-test:
 #   S10 check-licences: no GPL or AGPL text in, or AGPL crate under, a crate
 #       of another licence, and each published image ships its licence and
 #       notice files and those of what it bundles;
-#   S2  check-size: a warning until v31b, for a hand-written file over 1,500
-#       lines that is new or has grown past tools/size-baseline.tsv;
+#   S2  check-size: per change against the base, a hand-written file over
+#       1,500 lines in tools/size-baseline.tsv grows only where a line
+#       `Size-Exception: <path>: <reason>` names it; a new one, or one
+#       crossing the limit, is split; a file size_interim holds stays at its
+#       lines;
+#   S7  check-failing-first: every `Failing-First: <file>::<test name>`
+#       line names a test in a file the change touches, and a `fix-` branch
+#       carries one (a merge queue's run is given its pull request's branch:
+#       FAILING_FIRST_BRANCH, from CI);
+#   S7  check-quarantine: every test held out of the runs (an #[ignore], a
+#       per-test retry override in .config/nextest.toml, a pytest skip or
+#       xfail) is run by a target in ignored_run_by whose recipe selects it,
+#       or has a row in tools/quarantine.tsv with its owner and its end;
+#   S13 check-blocking: each store crate file's thread::sleep and
+#       block_in_place, counted against tools/blocking-baseline.tsv; none
+#       new, no row rises (S12's count is check-one-clock's);
 #   and check-baselines: a baseline or allowlist changed only with a
 #       `Baseline-Change:` trailer, a ratchet only lowered, and an INTERIM
 #       marker moved to a later version only with a trailer naming it.
 # CI's checks job gives the pull request's or merge group's base as
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
-# tools/code_structure.py is the same in every repository that runs it.
-check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-baselines
+# Core's checks are in tools/structure/, one module per rule; a check the
+# SDK's or the CLI's tools/code_structure.py also holds is kept the same by hand.
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
@@ -483,12 +500,20 @@ check-licences:
 	@$(PY) tools/code_structure.py licences
 
 check-size:
-	@$(PY) tools/code_structure.py size
+	@$(PY) tools/code_structure.py size --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
+
+check-failing-first:
+	@$(PY) tools/code_structure.py failing-first --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))" \
+		$${FAILING_FIRST_BRANCH:+--branch "$$FAILING_FIRST_BRANCH"}
+
+check-quarantine:
+	@$(PY) tools/code_structure.py quarantine
+
+check-blocking:
+	@$(PY) tools/code_structure.py blocking
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
-	@$(PY) tools/crate_split.py --self-test
-	@$(PY) tools/crate_split.py check --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 	@$(PY) tools/check_layers.py --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
 
 # S1: each crate's edges are the ones tools/crate-layers.toml lists, in its
@@ -509,6 +534,9 @@ check-crate-boundaries:
 # each and the bus and the sidecar read the wall clock, so one journal's times
 # came from as many sources as there were components and none could be
 # replayed. A sixth arrives as one convenient SystemTime::now(); this refuses it.
+# S12: every other time site in shipped code (Instant::now, tokio's timers,
+# thread::sleep, SystemTime::, UNIX_EPOCH) is counted per file against
+# tools/clock-baseline.tsv: none new, no row rises.
 check-one-clock:
 	@$(PY) tools/check_one_clock.py --self-test
 	@$(PY) tools/check_one_clock.py --repo-root .
@@ -703,7 +731,9 @@ test: tests-image
 # is named for the checkout's directory, so another checkout's run can share
 # it; the database is taken down only when nothing else of the project is
 # running, and the run refuses otherwise rather than pull it from under one
-# (test-database, which the fast gate's store stage starts from too).
+# (test-database, which the fast gate's store stage starts from too). After
+# the run, passed or failed, it is taken down again, so it holds no port
+# (15434) that another checkout's run would be refused.
 #
 # Which suites and how are tools/store-suites.sh's, the one definition the
 # fast gate's store stage runs too (decisions log 2026-12-08): one after
@@ -717,9 +747,11 @@ test-store: network tests-image test-database
 	if [ $$status != 0 ]; then \
 		echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
 		tail -40 .test-store.log >&2; \
-		$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before; exit 1; \
-	fi
-	@$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before
+	fi; \
+	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
+	$(COMPOSE_TEST) down >/dev/null 2>&1 \
+		|| { echo "test-store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
+	exit $$status
 	@echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
 
 # A fresh test database, and what it held before the run in
@@ -782,20 +814,74 @@ BENCH_LAKE_ROWS ?= 20000,100000,400000
 bench: network
 	@$(COMPOSE) run --rm -T --build -e MERIDIAN_BENCH_LAKE_ROWS=$(BENCH_LAKE_ROWS) tests \
 		run-tests -p meridian-lake --test postgres -p meridian-config --test postgres -p meridian-bor --test postgres \
-		-- --ignored capacity --nocapture >.bench.log 2>&1 \
+		-- --ignored --exact --nocapture capacity_lake_as_a_dataset_grows capacity_lake_steady_hours \
+		capacity_chain_page_reads capacity_relaunch_read_mix capacity_store_at_two_thousand_versions \
+		capacity_book_proposals_at_wealth_scale capacity_book_hand_off capacity_book_partitions >.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@$(COMPOSE) run --rm -T tests run-tests -p meridian-config --lib \
-		-- --ignored capacity --nocapture >>.bench.log 2>&1 \
+		-- --ignored --exact --nocapture plugins::catalogue::tests::capacity_catalogue_at_two_thousand_versions \
+		service::capacity_tests::capacity_access_records_per_person >>.bench.log 2>&1 \
+		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
+	@# The book's replay benchmark, as its doc runs it; its figures go to
+	@# .bench.log alone.
+	@$(COMPOSE) run --rm -T tests run-tests -p meridian-bor --lib \
+		-- --ignored --exact --nocapture tests::replay_benchmark >>.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@# The engine optimised, as BENCHMARK.md measures it: a build of its own,
-	@# in a volume of its own, never the gate's.
+	@# in a volume of its own, never the gate's. Its benchmark and the
+	@# dev-like chain's survey write to .bench.log alone, one at a time.
 	@docker run --rm -v "$(CURDIR)":/w:ro -w /w -v meridian-core-bench-target:/target \
 		-e CARGO_TARGET_DIR=/target rust:1.90-slim-bookworm \
-		cargo test --locked --release -p meridian-analytics-engine bench_a_t1_chain_refresh_on_the_tree \
-		-- --ignored --nocapture >>.bench.log 2>&1 \
+		cargo test --locked --release -p meridian-analytics-engine --lib \
+		-- --ignored --exact --nocapture --test-threads=1 options::tests::bench_a_t1_chain_refresh_on_the_tree \
+		bench::bench dev_chain_tests::report >>.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@grep -E '^CAPACITY |inversions' .bench.log
 	@$(COMPOSE) --profile tests down --remove-orphans >/dev/null 2>&1 || true
+
+# The tests kept for a person to run, each named exactly (CLAUDE.md, "Code
+# structure"): none is the gate's.
+#
+# The engine against the documents the SDK's reference generated and
+# answered, in the directory MERIDIAN_REFERENCE_FUZZ names: run when the
+# engine changes, beside the pinned cases the gate runs.
+test-reference-fuzz: network tests-image
+	@[ -n "$(MERIDIAN_REFERENCE_FUZZ)" ] || { echo "test-reference-fuzz FAILED: MERIDIAN_REFERENCE_FUZZ is unset; set it to the directory of the reference's generated documents" >&2; exit 1; }
+	@$(COMPOSE) run --rm -T --no-deps -v "$(abspath $(MERIDIAN_REFERENCE_FUZZ))":/fuzz:ro -e MERIDIAN_REFERENCE_FUZZ=/fuzz tests \
+		run-tests -p meridian-analytics-engine --lib -- --ignored --exact \
+		tests::generated_documents_are_answered_as_the_reference_answers_them >.test-reference-fuzz.log 2>&1 \
+		|| { echo "test-reference-fuzz FAILED. The last 40 lines, and the whole of it in .test-reference-fuzz.log:" >&2; tail -40 .test-reference-fuzz.log >&2; exit 1; }
+	@grep -q 'generated_documents_are_answered_as_the_reference_answers_them' .test-reference-fuzz.log \
+		|| { echo "test-reference-fuzz FAILED: the test did not run (.test-reference-fuzz.log)" >&2; exit 1; }
+	@echo "test-reference-fuzz OK: the engine answers each generated document as the reference does"
+
+# The home page served for a browser at http://localhost:8080 until stopped
+# (Ctrl-C); the sessions to present as meridian_session are printed first.
+# MERIDIAN_UI_DIR, where set, is the kit's build.
+serve-home-page: network tests-image
+	@$(COMPOSE) run --rm -T --no-deps -p 127.0.0.1:8080:8080 \
+		$(if $(MERIDIAN_UI_DIR),-v "$(abspath $(MERIDIAN_UI_DIR))":/ui:ro -e MERIDIAN_UI_DIR=/ui) tests \
+		run-tests -p meridian-dashboard-bin --lib -- --ignored --exact --nocapture \
+		tests::admin::home_served::serve_the_home_for_a_browser
+
+# The two that end by themselves: the page with a plugin's twelve tabs,
+# written to .by-hand/long-tab-row.html for a browser to check the row fits,
+# and the probe of an unbiased select!'s picks, printed.
+test-by-hand: network tests-image
+	@mkdir -p .by-hand
+	@$(COMPOSE) run --rm -T --no-deps -v "$(CURDIR)/.by-hand":/out -e MERIDIAN_TABS_OUT=/out/long-tab-row.html tests \
+		run-tests -p meridian-dashboard-base --lib -- --ignored --exact html::tests::a_page_with_a_long_tab_row \
+		>.test-by-hand.log 2>&1 \
+		|| { echo "test-by-hand FAILED. The last 40 lines, and the whole of it in .test-by-hand.log:" >&2; tail -40 .test-by-hand.log >&2; exit 1; }
+	@$(COMPOSE) run --rm -T --no-deps tests run-tests -p meridian-sim --lib -- --ignored --exact --nocapture \
+		seeding::an_unbiased_select_is_seeded_only_under_tokio_unstable >>.test-by-hand.log 2>&1 \
+		|| { echo "test-by-hand FAILED. The last 40 lines, and the whole of it in .test-by-hand.log:" >&2; tail -40 .test-by-hand.log >&2; exit 1; }
+	@for t in a_page_with_a_long_tab_row an_unbiased_select_is_seeded_only_under_tokio_unstable; do \
+		grep -q "$$t" .test-by-hand.log || { echo "test-by-hand FAILED: $$t did not run (.test-by-hand.log)" >&2; exit 1; }; \
+	done
+	@[ -s .by-hand/long-tab-row.html ] || { echo "test-by-hand FAILED: no page was written to .by-hand/long-tab-row.html" >&2; exit 1; }
+	@grep -h 'distinct pick sequences' .test-by-hand.log
+	@echo "test-by-hand OK: the long tab row's page is .by-hand/long-tab-row.html"
 
 # The book's bench for one shape, headless (step 3d, checkpoint 2; the PO's
 # ruling of 2026-11-13: decision-grade figures from a dedicated cloud VM):
@@ -1938,6 +2024,9 @@ test-broker: network runtime-image tests-image
 # what it holds, no leader named, no write taken -- are said refused after
 # the guard's bound. Last because it leaves two servers stopped; the next run
 # makes all three afresh.
+# A step of test-jetstream that failed: the last 40 lines of its log.
+JETSTREAM_FAILED = { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+	tail -40 .test-jetstream.log >&2; exit 1; }
 test-jetstream: network runtime-image tests-image
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
@@ -1984,6 +2073,51 @@ test-jetstream: network runtime-image tests-image
 		     tail -40 .test-jetstream.log >&2; exit 1; }
 	@grep -q 'a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the lake's lost-stream test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@# The lake's write-ahead stream on the three servers, one test at a
+	@# time: the first six make the lake's own stream again under its name,
+	@# so they run before the leader-named test, which leaves it standing for
+	@# the lost-quorum test; the readers' two use streams of their own, the
+	@# second kept on all three servers.
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-made-again tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-room-under-bound tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-held tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-lower-age tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-ages tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-one-server-leader tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_one_server_names_its_leader \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_look_at_a_stream_on_one_server_names_its_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_look_at_a_stream_on_one_server_names_its_leader did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-order tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::the_reader_delivers_a_real_stream_from_its_position_in_order \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'the_reader_delivers_a_real_stream_from_its_position_in_order' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the_reader_delivers_a_real_stream_from_its_position_in_order did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-placed tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::the_reader_is_placed_on_the_streams_leader \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'the_reader_is_placed_on_the_streams_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the_reader_is_placed_on_the_streams_leader did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-leader-named tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_three_servers_names_its_leader \
 		>>.test-jetstream.log 2>&1 \
@@ -2000,7 +2134,7 @@ test-jetstream: network runtime-image tests-image
 		     tail -40 .test-jetstream.log >&2; exit 1; }
 	@grep -q 'a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the guard's lost-quorum test did not run (.test-jetstream.log)" >&2; exit 1; }
-	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, and a stream left on one server of three is said refused after the guard's bound"
+	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, the lake's stream and its reader hold on three servers, and a stream left on one server of three is said refused after the guard's bound"
 
 # Signing in against a real directory. Its own target rather than part of
 # `test`, for the reason `test-broker` is: it needs a server standing up, and
@@ -2270,7 +2404,8 @@ e2e-settings-page: runtime-image settings-binary-image
 	for pass in all fit; do \
 		development=0; [ "$$pass" = fit ] && development=1; \
 		docker run -d --name settings-page --network $(SETTINGS_NET) -e MERIDIAN_SETTINGS_DEVELOPMENT=$$development \
-			$(SETTINGS_PAGE_IMAGE) >/dev/null; \
+			$(SETTINGS_PAGE_IMAGE) --ignored --exact tests::admin::served::serve_a_plugins_settings_pages_for_a_browser \
+			--nocapture >/dev/null; \
 		session=""; \
 		for i in $$(seq 1 60); do \
 			session="$$(docker logs settings-page 2>/dev/null | sed -n 's/^SESSION=//p')"; \

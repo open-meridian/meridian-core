@@ -2553,14 +2553,14 @@ mod tests {
         assert!(waited.is_err(), "a quiet stream's reader kept reading");
     }
 
-    /// The reader against a real JetStream (by hand: a broker with
-    /// JetStream at MERIDIAN_TEST_JETSTREAM_URL): made from a position, it
+    /// The reader against a real JetStream (`make test-jetstream`; by hand,
+    /// one at MERIDIAN_TEST_JETSTREAM_URL): made from a position, it
     /// delivers the writes after it in the stream's order.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+    #[ignore = "needs a JetStream broker: make test-jetstream runs it"]
     async fn the_reader_delivers_a_real_stream_from_its_position_in_order() {
         let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
-        let client = async_nats::connect(&url).await.unwrap();
+        let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
         let context = jetstream::new(client);
         let name = format!("FOLLOW_TEST_{}", std::process::id());
         let mut stream = context
@@ -2601,15 +2601,15 @@ mod tests {
         context.delete_stream(&name).await.unwrap();
     }
 
-    /// The reader on a stream of three replicas (by hand: a JetStream
-    /// cluster of three at MERIDIAN_TEST_JETSTREAM_CLUSTER_URL): placed on
-    /// the stream's leader each time it is made, never on a follower that
-    /// may be left behind.
+    /// The reader on a stream of three replicas (`make test-jetstream`, or
+    /// by hand: a JetStream cluster of three at
+    /// MERIDIAN_TEST_JETSTREAM_CLUSTER_URL): placed on the stream's leader
+    /// each time it is made, never on a follower that may be left behind.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a JetStream cluster of three: MERIDIAN_TEST_JETSTREAM_CLUSTER_URL"]
+    #[ignore = "needs a JetStream cluster of three: make test-jetstream runs it"]
     async fn the_reader_is_placed_on_the_streams_leader() {
         let url = std::env::var("MERIDIAN_TEST_JETSTREAM_CLUSTER_URL").unwrap();
-        let client = async_nats::connect(&url).await.unwrap();
+        let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
         let context = jetstream::new(client);
         let name = format!("PLACED_TEST_{}", std::process::id());
         let mut stream = context

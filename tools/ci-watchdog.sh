@@ -85,7 +85,8 @@
 #                                 up, else the step that failed (STEPS, the
 #                                 steps context as JSON): one before the
 #                                 make, the make's own innermost target, a
-#                                 make cancelled by the job's limit, or one
+#                                 make cancelled by the job's limit, a make
+#                                 that failed naming no target, or one
 #                                 after it. File reads alone
 #   ci-watchdog.sh kernel-again <make-log>
 #                                 the kernel's log read again for the
@@ -699,6 +700,9 @@ case $cmd in
       line="FAILED: the make's step ${target:-?} died before any check failed ($(printf '%s' "$died" | sed 's/.*\] //')); its last line: ${last:-none}"
     elif [ "$make_outcome" = cancelled ]; then
       line="FAILED: the make was cancelled (the job's time limit) before any check failed; its last line: ${last:-none}"
+    elif [ "$make_outcome" = failure ]; then
+      # Killed before make could say which step died: the make's own.
+      line="FAILED: the make failed before any check failed, naming no step; its last line: ${last:-none}"
     elif [ -n "$failed_step" ]; then
       line="FAILED: the step $failed_step, after the make"
     else

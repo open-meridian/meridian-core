@@ -200,7 +200,7 @@ fn ms(d: Duration) -> String {
 }
 
 #[test]
-#[ignore = "the benchmark: run optimised, by hand (see the module)"]
+#[ignore = "the benchmark, optimised: make bench runs it"]
 fn bench() {
     let interactive = [
         ("market_value", &[] as &[&str]),

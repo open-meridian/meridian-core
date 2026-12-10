@@ -1,7 +1,5 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31a.
 # version	place	reason
-v31b	tools/crate-split.toml	the crate split's map, deleted with tools/crate_split.py by the change that ends the split.
-v31b	tools/crate_split.py	this script and its map are deleted by the change that ends the crate split.
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the backup run's CLI (ci.yaml) and its kept e2e image (cargo-cache.yaml) read meridian-cli's main; pinned to a CLI release in a file the two read, as tools/ci-sdk.txt pins the SDK
 v31b	tools/pins-allowlist.txt	the platform runs read meridian-platform's main, as design's gates read their siblings; pinned to a platform commit with the bundle
@@ -54,7 +52,7 @@ v32	crates/dashboard-admin/src/component_health.rs	both notices go when v32 take
 v32	crates/domain/src/declaration.rs	an upload's agent is not read, so its version is kept
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
 v32	crates/lake/src/hot.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
-v32	crates/lake/src/hot.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
+v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
@@ -105,6 +103,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
+v32	tools/code-structure.toml	split move-only in the contract's next revision, as its first change to core, before anything is added to the file
 v33	Makefile	the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once

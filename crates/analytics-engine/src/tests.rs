@@ -367,7 +367,7 @@ fn a_units_market_objects_price_to_the_built_in_value() {
 /// null where the reference refuses the document): run by hand when the
 /// engine changes, beside the pinned cases the gate runs.
 #[test]
-#[ignore = "reads generated documents from MERIDIAN_REFERENCE_FUZZ"]
+#[ignore = "reads generated documents from MERIDIAN_REFERENCE_FUZZ: make test-reference-fuzz runs it"]
 fn generated_documents_are_answered_as_the_reference_answers_them() {
     let dir = std::env::var("MERIDIAN_REFERENCE_FUZZ")
         .expect("MERIDIAN_REFERENCE_FUZZ names a directory");

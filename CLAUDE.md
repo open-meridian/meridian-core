@@ -71,10 +71,26 @@ tools/code-structure.toml and the files it names.
   a crate under another licence holds no GPL or AGPL text and depends on no
   AGPL crate. Each published image ships core's LICENSE and NOTICE, and the
   licence and notice of what it bundles (the UI kit's).
-- **S2 file size:** `make check-size` reports a hand-written file over 1,500
-  lines that is new, or has grown past tools/size-baseline.tsv (a warning now,
-  failing from v31b; growth then needs a `Size-Exception:` trailer). Generated
-  files are exempt.
+- **S1 layering:** `make check-layers`. Each crate's edges follow
+  tools/crate-layers.toml, nothing depends on a binary crate, and the binaries
+  that link a store are the ones its row names.
+- **S2 file size:** `make check-size`. Per change: a listed file grows only
+  with `Size-Exception: <path>: <reason>`; a new file over 1,500 lines, or one
+  crossing it, is split. A file `size_interim` holds stays at its lines.
+  Generated files are exempt.
+- **S7 tests carry their weight:** `make check-failing-first`. A `fix-` branch
+  carries `Failing-First: <file>::<test name>`; a merge queue's run reads its
+  pull request's branch. `make check-quarantine`: a test held out of the runs
+  (`#[ignore]`, a per-test retry override, a pytest skip or xfail) names in
+  its reason a make target in `ignored_run_by` whose recipe runs it, or has a
+  row in tools/quarantine.tsv with its owner (a crate) and its end (a
+  version). A failing cluster job's last line names its assertion
+  (tools/ci-watchdog.sh verdict).
+- **S12 one clock:** `make check-one-clock`. Time sites outside crates/clock
+  are counted per file in tools/clock-baseline.tsv.
+- **S13 no blocking in a store:** `make check-blocking`. In `store_crates`,
+  `thread::sleep` and `block_in_place` are counted per file in
+  tools/blocking-baseline.tsv.
 - A baseline or allowlist changes only in a commit with a `Baseline-Change:`
   trailer saying why (`make check-baselines`); baselines only go down.
 

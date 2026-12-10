@@ -1,0 +1,10 @@
+# S13: each store crate file's blocking calls, thread::sleep and block_in_place (tools/code_structure.py blocking).
+# Lowered as each moves; never raised, and a file not listed has none (CLAUDE.md, "Code structure").
+crates/bor/src/moves.rs	2
+crates/bor/src/partition_moves.rs	3
+crates/bor/src/spread.rs	1
+crates/lake/src/hot.rs	1
+crates/lake/src/partition_moves.rs	3
+crates/lake/src/postgres.rs	2
+crates/lake/src/service.rs	4
+crates/lake/src/write_ahead.rs	14

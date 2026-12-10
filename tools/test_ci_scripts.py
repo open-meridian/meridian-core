@@ -278,6 +278,14 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(line, "FAILED: the make was cancelled (the job's time limit) before any check failed; "
                                "its last line: e2e-cluster-failover: the driver writes")
 
+    def test_the_last_line_names_a_make_that_failed_with_no_check_and_no_step_named(self):
+        # A make killed before it could say which step died (no "make: ***"
+        # line) is the make's failure, not a step after it.
+        line = self.last_line(log="e2e-cluster-failover: the driver writes\n",
+                              steps={"make": {"outcome": "failure"}})
+        self.assertEqual(line, "FAILED: the make failed before any check failed, naming no step; "
+                               "its last line: e2e-cluster-failover: the driver writes")
+
     def test_the_last_line_names_a_step_after_the_make(self):
         line = self.last_line(log=self.READY.format(system="none", host="x:1"),
                               steps={"make": {"outcome": "success"}, "pulls": {"outcome": "failure"}})
@@ -449,6 +457,25 @@ esac
         first = recipe.index("e2e/cluster/nodes-steady.sh")
         self.assertLess(first, recipe.index('ready "the API server'))
         self.assertIn('ready "every node Ready, its container running and not restarting', recipe)
+
+
+class TestDatabaseDown(unittest.TestCase):
+    """test-store and the fast gate's store stage take their test database
+    down after the run, passed or failed: left up, it holds its port, and
+    another checkout's run is refused its own."""
+
+    def test_each_store_run_takes_its_test_database_down_passed_or_failed(self):
+        with open(os.path.join(TOOLS, "..", "Makefile")) as f:
+            make = f.read()
+        for target, ran in (("test-store", "run --rm -T tests store-suites"),
+                            ("store-suites", "--target store")):
+            recipe = make[make.index(f"\n{target}:"):]
+            recipe = recipe[:recipe.index("\n\n")]
+            after = recipe[recipe.index(ran):]
+            self.assertIn("$(COMPOSE_TEST) down", after, f"{target} leaves its test database up")
+            between = after[:after.index("$(COMPOSE_TEST) down")]
+            self.assertNotRegex(between, r"\bexit\b", f"{target} ends a failed run before its test database is down")
+            self.assertNotIn(" -v", after[after.index("$(COMPOSE_TEST) down"):].split("\n")[0])
 
 
 class ImageLoad(unittest.TestCase):

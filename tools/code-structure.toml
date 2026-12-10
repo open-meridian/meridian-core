@@ -14,7 +14,8 @@ interims_register_lines = false
 # S5: exceptions, each with its INTERIM(vNN) marker.
 pins_allowlist = "tools/pins-allowlist.txt"
 
-# S2: files over 1,500 lines today, and what is generated or vendored: here
+# S2: files over 1,500 lines when the rule was adopted, at their lowest since,
+# and what is generated or vendored: here
 # (make codegen, make nats-permissions), from meridian-schema at the pin
 # (the sidecar's typed operations, the broker's tables and the bus's tables;
 # deploy/contract/, every file of which make check-contract holds to the
@@ -31,6 +32,25 @@ size_exempt = [
   "deploy/prompt-attacks.json", "crates/dashboard-admin/src/tickets/screen-rules.json",
   "crates/analytics-engine/reference_cases/*", "crates/analytics-engine/oracle_cases/*",
 ]
+
+# S12: each shipped file's count of time sites outside crates/clock
+# (tools/check_one_clock.py), a ratchet: no row rises, and no file joins it.
+clock_baseline = "tools/clock-baseline.tsv"
+
+# S13: the store crates, by package name, whose shipped code blocks no async
+# worker; each file's thread::sleep and block_in_place counted in
+# blocking_baseline, a ratchet as clock_baseline is.
+store_crates = ["meridian-bor", "meridian-lake", "meridian-street", "meridian-instrument", "meridian-config"]
+blocking_baseline = "tools/blocking-baseline.tsv"
+
+# S7: the tests held out of the runs, each with its owner and its end; and
+# the make targets whose recipes run ignored tests, so a test whose reason
+# names one, and which that recipe selects, is run elsewhere and not held
+# out. A target joins ignored_run_by only with a `Baseline-Change:` line
+# naming it.
+quarantine = "tools/quarantine.tsv"
+ignored_run_by = ["bench", "test-broker", "test-jetstream", "e2e-settings-page", "test-reference-fuzz",
+                  "serve-home-page", "test-by-hand"]
 
 # S10: core is AGPL-3.0-or-later, every crate of it; nothing here ships under
 # Apache-2.0 today, and a crate that comes to is held to its own licence
@@ -56,3 +76,14 @@ files = ["LICENSE", "NOTICE", "ui:/ui/LICENSE", "ui:/ui/NOTICE"]
 dockerfile = "Dockerfile"
 stage = "analytics"
 files = ["LICENSE", "NOTICE"]
+
+# S2: a file held over the limit until a stop-gap ends, at its lines: it
+# cannot grow, with or without a `Size-Exception:` line, its figure follows
+# it down, and its `why` names its INTERIM(vNN): reason. A change to
+# size_exempt or size_interim carries a `Baseline-Change:` trailer naming it.
+# config.proto is hashed by name in the contract's manifest, so it is split
+# with a contract revision.
+[[size_interim]]
+path = "proto/meridian/v1/config.proto"
+lines = 1687
+why = "INTERIM(v32): split move-only in the contract's next revision, as its first change to core, before anything is added to the file"

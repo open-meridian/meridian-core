@@ -1,4 +1,4 @@
-# S2: hand-written files over 1,500 lines today, with their lines. Lowered as each is split;
+# S2: hand-written files over 1,500 lines when the rule was adopted, at their lowest since. Lowered as each is split;
 # never raised (CLAUDE.md, "Code structure").
 .github/workflows/ci.yaml	1664
 Makefile	4264
@@ -22,7 +22,7 @@ crates/bus/src/router.rs	2123
 crates/bus/tests/nats.rs	2640
 crates/conductor/src/platform.rs	3672
 crates/config/src/memory.rs	1703
-crates/config/src/plugins.rs	1882
+crates/config/src/plugins.rs	1862
 crates/config/src/plugins/tests.rs	1806
 crates/config/src/postgres.rs	3725
 crates/config/src/service.rs	3490
@@ -43,13 +43,13 @@ crates/dashboard-bin/src/tests/catalogue.rs	1556
 crates/dashboard-bin/src/tests/mcp.rs	3456
 crates/dashboard-admin/src/plugins.rs	2382
 crates/dashboard-bin/src/tests/plugins.rs	3627
-crates/dashboard-admin/src/prepared.rs	1652
+crates/dashboard-admin/src/prepared.rs	1615
 crates/dashboard-admin/src/registry/packs.rs	1540
 crates/dashboard-admin/src/tickets.rs	2127
-crates/dashboard-admin/src/tools/book.rs	1820
-crates/dashboard-admin/src/tools/instruments.rs	2445
-crates/dashboard-admin/src/tools/plugin_area.rs	3733
-crates/dashboard-pages/src/web/oauth.rs	1803
+crates/dashboard-admin/src/tools/book.rs	1777
+crates/dashboard-admin/src/tools/instruments.rs	2416
+crates/dashboard-admin/src/tools/plugin_area.rs	3673
+crates/dashboard-pages/src/web/oauth.rs	1780
 crates/dashboard-bin/src/tests/web/oauth.rs	1536
 crates/dashboard-bin/tests/postgres.rs	2848
 crates/domain/src/lake.rs	1855
@@ -59,16 +59,16 @@ crates/instrument/src/postgres.rs	1796
 crates/instrument/src/resolve.rs	2242
 crates/instrument/src/service.rs	3826
 crates/lake/src/chain_tests.rs	2074
-crates/lake/src/postgres.rs	6754
+crates/lake/src/postgres.rs	6747
 crates/lake/src/read.rs	1737
 crates/lake/src/service.rs	8911
 crates/lake/src/spread.rs	1598
-crates/lake/src/store.rs	1505
+crates/lake/src/store.rs	1502
 crates/lake/src/tests.rs	2982
 crates/lake/src/tests/write_ahead.rs	1695
 crates/lake/src/write_ahead.rs	2421
 crates/lake/tests/postgres.rs	15688
-crates/launcher-bin/src/launcher.rs	1779
+crates/launcher-bin/src/launcher.rs	1778
 crates/launcher-bin/src/launcher/tests.rs	2581
 crates/member/src/lib.rs	2306
 crates/member/src/member.rs	3078
@@ -79,7 +79,7 @@ crates/sidecar/src/service.rs	1635
 crates/sidecar/src/typed.rs	1681
 crates/sidecar/src/typed/tests.rs	2964
 crates/street/src/postgres.rs	2837
-crates/street/src/record.rs	2121
+crates/street/src/record.rs	2087
 crates/street/src/service.rs	1579
 crates/street/tests/postgres.rs	2501
 deploy/chart/templates/_helpers.tpl	2100

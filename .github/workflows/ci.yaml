@@ -259,6 +259,11 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # pull-requests: read, for the queue's run to read its pull request's
+    # branch (S7, below), and nothing else.
+    permissions:
+      contents: read
+      pull-requests: read
     env:
       RUN_STAGE: ${{ matrix.stage == 'checks' || needs.tier.outputs.reuse != 'true' }}
     strategy:
@@ -300,6 +305,28 @@ jobs:
             base="$(git rev-parse HEAD)"
           fi
           echo "CONTRACT_DIFF_BASE=$base" >> "$GITHUB_ENV"
+
+      # S7: a fix names the test that failed first, read from its branch's
+      # name. A queue's run carries no head ref, so its pull request's branch
+      # is read from the queue's ref (gh-readonly-queue/main/pr-<N>-<sha>),
+      # read-only with the job's token, and the queue answers as the pull
+      # request's run did. One that cannot be read fails the run rather than
+      # passing it unread.
+      - name: The queue's pull request's branch
+        if: env.RUN_STAGE == 'true' && matrix.stage == 'checks' && github.event_name == 'merge_group'
+        working-directory: workspace/meridian-core
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          for try in 1 2 3; do
+            branch=$(python3 tools/code_structure.py queue-branch "$QUEUE_REF") && break
+            [ "$try" = 3 ] && { echo "::error title=S7::the queue's pull request's branch could not be read from $QUEUE_REF"; exit 1; }
+            sleep 5
+          done
+          echo "S7: $QUEUE_REF is pull request branch $branch"
+          echo "FAILING_FIRST_BRANCH=$branch" >> "$GITHUB_ENV"
 
       - name: Free the runner's disk
         if: env.RUN_STAGE == 'true'

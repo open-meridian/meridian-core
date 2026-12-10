@@ -1089,13 +1089,13 @@ async fn a_stream_at_its_byte_bound_whose_every_write_the_lake_recorded_is_not_s
 /// a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out
 /// -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out() {
     use async_nats::jetstream::{self, consumer};
     use futures_util::StreamExt as _;
     use meridian_bus::write_ahead::{subject, STREAM};
     let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
-    let client = async_nats::connect(&url).await.unwrap();
+    let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
     let context = jetstream::new(client.clone());
     let _ = context.delete_stream(STREAM).await;
     let made = Bounds {
@@ -1288,7 +1288,7 @@ async fn a_look_at_a_stream_made_on(replicas: usize) -> async_nats::jetstream::C
 /// nats://localhost:14333 cargo test -p meridian-lake --lib
 /// a_look_at_a_stream_on_one_server_names_its_leader -- --ignored`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream broker: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream broker: make test-jetstream runs it"]
 async fn a_look_at_a_stream_on_one_server_names_its_leader() {
     let context = a_look_at_a_stream_made_on(1).await;
     context
@@ -1305,7 +1305,7 @@ async fn a_look_at_a_stream_on_one_server_names_its_leader() {
 /// stream standing for the test after it, which the target runs once it
 /// has stopped two of the servers.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream cluster of three: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream cluster of three: make test-jetstream runs it"]
 async fn a_look_at_a_stream_on_three_servers_names_its_leader() {
     let context = a_look_at_a_stream_made_on(3).await;
     let mut stream = context
@@ -1331,7 +1331,7 @@ async fn a_look_at_a_stream_on_three_servers_names_its_leader() {
 /// stream and the target has stopped two of the three servers, the one at
 /// MERIDIAN_TEST_JETSTREAM_URL left running.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a JetStream cluster of three, two stopped: MERIDIAN_TEST_JETSTREAM_URL"]
+#[ignore = "needs a JetStream cluster of three, two stopped: make test-jetstream runs it"]
 async fn a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound() {
     use meridian_bus::write_ahead::subject;
     let context = real_broker().await;
