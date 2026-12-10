@@ -2196,21 +2196,10 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
             )
             .await
         }
-        // A read found no longer to hold before the plugin answers lets the
-        // plugin go, and is answered as a request arriving after the end is.
-        // Anything else may be an act under way, and is let finish: its
-        // answer is cut short when it comes.
-        None if matches!(*request.method(), Method::GET | Method::HEAD) => {
-            let ended = again(plugins, instance, Some(level), &request);
-            match still
-                .awaiting(forward(plugins, instance, request, assertion))
-                .await
-            {
-                Some(answered) => answered,
-                None => return ended,
-            }
-        }
-        None => forward(plugins, instance, request, assertion).await,
+        None => match still.forward(plugins, instance, request, assertion).await {
+            Ok(answered) => answered,
+            Err(ended) => return ended,
+        },
     };
     still.over(answered)
 }

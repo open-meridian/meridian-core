@@ -35,7 +35,10 @@ use futures_util::StreamExt as _;
 use meridian_access::AccessLevel;
 use meridian_pb::v1::CallerClaims;
 
-use super::{opening, Came, Delegated, Who};
+use axum::extract::Request;
+use axum::http::Method;
+
+use super::{again, forward, opening, Came, Delegated, Plugins, Who};
 use crate::admin::Admin;
 use crate::clock::Clock;
 use crate::delegation::Delegations;
@@ -167,13 +170,23 @@ impl Recheck {
         }
     }
 
-    /// The plugin's answer, or none when the response was found no longer
-    /// to hold before the answer came: the request to the plugin is then
-    /// dropped, which lets it go.
-    pub(super) async fn awaiting(
+    /// `request` forwarded to the plugin, and its answer. A page's read
+    /// (GET or HEAD) found no longer to hold before the answer comes is
+    /// dropped, which lets the plugin go, and is answered, as the error, as
+    /// a request arriving after the end is. Anything else may be an act
+    /// under way, and is let finish: its answer is cut short when it comes.
+    pub(super) async fn forward(
         &mut self,
-        answering: impl std::future::Future<Output = Response>,
-    ) -> Option<Response> {
+        plugins: &Plugins,
+        instance: &str,
+        request: Request,
+        assertion: String,
+    ) -> Result<Response, Response> {
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return Ok(forward(plugins, instance, request, assertion).await);
+        }
+        let ended = again(plugins, instance, Some(self.check.level), &request);
+        let answering = forward(plugins, instance, request, assertion);
         tokio::pin!(answering);
         loop {
             tokio::select! {
@@ -181,10 +194,10 @@ impl Recheck {
                 Ok(()) = self.reads.changed() => {
                     if !self.check.holds().await {
                         self.check.ended("its answer was awaited");
-                        return None;
+                        return Err(ended);
                     }
                 }
-                answer = &mut answering => return Some(answer),
+                answer = &mut answering => return Ok(answer),
             }
         }
     }
