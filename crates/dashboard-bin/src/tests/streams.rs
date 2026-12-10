@@ -714,3 +714,29 @@ async fn a_page_found_ended_before_its_answer_comes_lets_the_plugin_go() {
     assert_eq!(answer.status(), StatusCode::SEE_OTHER);
     drop(release);
 }
+
+/// The plugin's host with the dashboard's sessions' table away, and nothing
+/// of the session held, as just after a restart: refused for now, in a
+/// fixed sentence, never the store's own words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_away_is_said_on_a_plugins_host_in_a_fixed_sentence() {
+    let h = signed_in().await;
+    let plugin = h.enter().await;
+    let Harness {
+        app, table, clock, ..
+    } = h;
+    let mut built = Arc::try_unwrap(app).ok().expect("one reference");
+    let admin = Arc::get_mut(&mut built.admin).expect("one reference");
+    let sign_in = Arc::get_mut(&mut admin.sign_in).expect("one reference");
+    sign_in.sessions = Arc::new(Sessions::keeping(Arc::clone(&table) as _, clock.now_ns()));
+    let restarted = Arc::new(built);
+    table.away.store(true, Ordering::SeqCst);
+    let answer = get(&restarted, PLUGIN_HOST, "/events", &plugin).await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let said = String::from_utf8_lossy(&body);
+    assert!(!said.contains("table is away"), "{said}");
+    assert!(said.contains("try again shortly"), "{said}");
+}

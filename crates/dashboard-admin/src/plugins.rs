@@ -2078,7 +2078,7 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     let key = cookie(app, request.headers(), PLUGIN_COOKIE);
     let came = match key.as_deref().map(|key| plugins.entered(key, instance)) {
         Some(Ok(came)) => came,
-        Some(Err(unavailable)) => return not_now(&unavailable.to_string()),
+        Some(Err(unavailable)) => return not_now(&unavailable),
         None => None,
     };
     let (came, level) = (
@@ -2088,7 +2088,7 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     let session = match &came {
         Some(came) => match came.who(app, now).await {
             Ok(who) => who,
-            Err(unavailable) => return not_now(&unavailable.to_string()),
+            Err(unavailable) => return not_now(&unavailable),
         },
         None => None,
     };
@@ -2259,9 +2259,11 @@ fn again(
 
 /// A session that could not be read, its table briefly away: refused for
 /// now, 503 with a retry-after and kept by no cache -- never the host's
-/// marker of an ended session, since nobody's has ended (batch n).
-fn not_now(sentence: &str) -> Response {
-    let mut response = refused(sentence);
+/// marker of an ended session, since nobody's has ended (batch n). Said in
+/// a fixed sentence; what the store's driver said is the log's.
+fn not_now(unavailable: &Unavailable) -> Response {
+    tracing::warn!(%unavailable, "a session on a plugin's host could not be read");
+    let mut response = refused(Unavailable::SENTENCE);
     let headers = response.headers_mut();
     headers.insert(RETRY_AFTER, HeaderValue::from_static(SESSIONS_AGAIN_AFTER));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2319,7 +2321,10 @@ async fn enter(
             match came.is_live(&app.sessions, &app.delegations, now).await {
                 Ok(true) => Some((came, level, prepared)),
                 Ok(false) => None,
-                Err(unavailable) => return refused(&unavailable.to_string()),
+                Err(unavailable) => {
+                    tracing::warn!(%unavailable, "a plugin page's way in could not be checked");
+                    return refused(Unavailable::SENTENCE);
+                }
             }
         }
         None => None,
