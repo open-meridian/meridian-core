@@ -1212,7 +1212,7 @@ async fn a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker() 
     use meridian_bus::write_ahead::{subject, AFTER_HEADER, REPLY_HEADER, STREAM, TOPIC_HEADER};
     use std::time::Duration;
     let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
-    let client = async_nats::connect(&url).await.unwrap();
+    let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
     let context = jetstream::new(client.clone());
     let _ = context.delete_stream(STREAM).await;
     let bounds = Bounds {

@@ -1095,7 +1095,7 @@ async fn a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until
     use futures_util::StreamExt as _;
     use meridian_bus::write_ahead::{subject, STREAM};
     let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
-    let client = async_nats::connect(&url).await.unwrap();
+    let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
     let context = jetstream::new(client.clone());
     let _ = context.delete_stream(STREAM).await;
     let made = Bounds {

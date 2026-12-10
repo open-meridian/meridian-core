@@ -2560,7 +2560,7 @@ mod tests {
     #[ignore = "needs a JetStream broker: make test-jetstream runs it"]
     async fn the_reader_delivers_a_real_stream_from_its_position_in_order() {
         let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
-        let client = async_nats::connect(&url).await.unwrap();
+        let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
         let context = jetstream::new(client);
         let name = format!("FOLLOW_TEST_{}", std::process::id());
         let mut stream = context
@@ -2609,7 +2609,7 @@ mod tests {
     #[ignore = "needs a JetStream cluster of three: make test-jetstream runs it"]
     async fn the_reader_is_placed_on_the_streams_leader() {
         let url = std::env::var("MERIDIAN_TEST_JETSTREAM_CLUSTER_URL").unwrap();
-        let client = async_nats::connect(&url).await.unwrap();
+        let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
         let context = jetstream::new(client);
         let name = format!("PLACED_TEST_{}", std::process::id());
         let mut stream = context
