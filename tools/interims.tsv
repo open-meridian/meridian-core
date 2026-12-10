@@ -103,7 +103,17 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
+v32	tools/code-structure.toml	a plugin reports a miss once, and only a later miss of its own reports it again; until a re-sender a test shows
+v32	tools/code-structure.toml	a plugin reports it when it chooses, and neither core nor the SDK reports it again; joins the sign-ins' change at contract 32
+v32	tools/code-structure.toml	held in config's memory from a plugin's report, which neither core nor the SDK sends again; joins the sign-ins' change at contract 32
+v32	tools/code-structure.toml	kept by the street from a plugin's report, which neither core nor the SDK sends again; until a re-sender a test shows
+v32	tools/code-structure.toml	kept from the conductor's answer to an ask; the store asks again at the licence list's pace (ask_again_forever), which no test shows for a pull it lost
+v32	tools/code-structure.toml	published once per sign-in and re-sent by nobody; a sign-in becomes an ask to config, asked again from the dashboard's session rows, at contract 32
 v32	tools/code-structure.toml	split move-only in the contract's next revision, as its first change to core, before anything is added to the file
+v32	tools/code-structure.toml	the lake keeps the replaced ID's alias from the event alone, with no sweep as the street and the book have; until a re-sender a test shows
+v32	tools/code-structure.toml	the lake re-checks a dataset's closed days on a calendar's new version, heard once and sent once; until a re-sender a test shows
+v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
+v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
 v33	Makefile	the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once

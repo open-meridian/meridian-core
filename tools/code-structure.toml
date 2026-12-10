@@ -43,6 +43,11 @@ clock_baseline = "tools/clock-baseline.tsv"
 store_crates = ["meridian-bor", "meridian-lake", "meridian-street", "meridian-instrument", "meridian-config"]
 blocking_baseline = "tools/blocking-baseline.tsv"
 
+# S11: the write paths, where a non-blocking send or acquire names where its
+# loss is counted and who re-sends it (`// S11: counted <where>; re-sent by
+# <who>`). A module leaves the list only with a `Baseline-Change:` line naming
+# it. The bus's two queues carry every event a subscriber hears.
+write_paths = ["crates/bus/src/nats.rs", "crates/bus/src/memory.rs"]
 # S7: the tests held out of the runs, each with its owner and its end; and
 # the make targets whose recipes run ignored tests, so a test whose reason
 # names one, and which that recipe selects, is run elsewhere and not held
@@ -87,3 +92,57 @@ files = ["LICENSE", "NOTICE"]
 path = "proto/meridian/v1/config.proto"
 lines = 1687
 why = "INTERIM(v32): split move-only in the contract's next revision, as its first change to core, before anything is added to the file"
+
+# S11: What the bus's queues carry to a subscriber that writes from it, which nothing
+# re-sends, or no test shows re-sent: each topic and subscriber, and `why`, its
+# INTERIM(vNN): reason (crates/bus/src/lib.rs says who re-sends the rest). A
+# change here carries a `Baseline-Change:` line naming the topic.
+[[write_path_exceptions]]
+topic = "platform.config.event.person-signed-in"
+subscriber = "crates/config/src/service.rs"
+why = "INTERIM(v32): published once per sign-in and re-sent by nobody; a sign-in becomes an ask to config, asked again from the dashboard's session rows, at contract 32"
+
+[[write_path_exceptions]]
+topic = "platform.config.event.venue-catalogue-reported"
+subscriber = "crates/config/src/service.rs"
+why = "INTERIM(v32): a plugin reports it when it chooses, and neither core nor the SDK reports it again; joins the sign-ins' change at contract 32"
+
+[[write_path_exceptions]]
+topic = "platform.custody.*.event.external-accounts-reported"
+subscriber = "crates/config/src/service.rs"
+why = "INTERIM(v32): held in config's memory from a plugin's report, which neither core nor the SDK sends again; joins the sign-ins' change at contract 32"
+
+[[write_path_exceptions]]
+topic = "platform.custody.*.event.sync-status-reported"
+subscriber = "crates/street/src/service.rs"
+why = "INTERIM(v32): kept by the street from a plugin's report, which neither core nor the SDK sends again; until a re-sender a test shows"
+
+[[write_path_exceptions]]
+topic = "platform.reference.event.missing-instrument-detected"
+subscriber = "crates/instrument/src/lib.rs"
+why = "INTERIM(v32): a plugin reports a miss once, and only a later miss of its own reports it again; until a re-sender a test shows"
+
+[[write_path_exceptions]]
+topic = "platform.reference.event.missing-instrument-detected"
+subscriber = "crates/lake/src/service.rs"
+why = "INTERIM(v32): the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows"
+
+[[write_path_exceptions]]
+topic = "platform.reference.event.missing-venue-detected"
+subscriber = "crates/lake/src/service.rs"
+why = "INTERIM(v32): the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows"
+
+[[write_path_exceptions]]
+topic = "platform.reference.event.instrument-replaced"
+subscriber = "crates/lake/src/service.rs"
+why = "INTERIM(v32): the lake keeps the replaced ID's alias from the event alone, with no sweep as the street and the book have; until a re-sender a test shows"
+
+[[write_path_exceptions]]
+topic = "platform.reference.event.instrument-pulled"
+subscriber = "crates/instrument/src/lib.rs"
+why = "INTERIM(v32): kept from the conductor's answer to an ask; the store asks again at the licence list's pace (ask_again_forever), which no test shows for a pull it lost"
+
+[[write_path_exceptions]]
+topic = "platform.reference.event.calendar-applied"
+subscriber = "crates/lake/src/service.rs"
+why = "INTERIM(v32): the lake re-checks a dataset's closed days on a calendar's new version, heard once and sent once; until a re-sender a test shows"

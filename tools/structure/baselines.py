@@ -74,10 +74,12 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     was_cfg = git(root, "show", f"{base}:{CONFIG}")
     if was_cfg:
         then = tomllib.loads(was_cfg)
-        # S7's run-elsewhere targets likewise: a target joins in the open.
+        # S7's run-elsewhere targets likewise: a target joins in the open; and
+        # S11's exceptions, each new one named.
         for rule, key, name in (("S2", "size_exempt", lambda e: e),
                                 ("S2", "size_interim", lambda e: e.get("path", "")),
-                                ("S7", "ignored_run_by", lambda e: e)):
+                                ("S7", "ignored_run_by", lambda e: e),
+                                ("S11", "write_path_exceptions", lambda e: e.get("topic", ""))):
             before, after = then.get(key, []), cfg.get(key, [])
             if before == after:
                 continue
@@ -92,6 +94,11 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
             if not any(crate in line for line in trailers):
                 failures.append(f"S13: {crate} left {CONFIG}'s store_crates with no `{TRAILER}` "
                                 "trailer line naming it")
+        # S11's write paths: one leaves the list in the open, as a store crate does.
+        for glob in sorted(set(then.get("write_paths", [])) - set(cfg.get("write_paths", []))):
+            if not any(glob in line for line in trailers):
+                failures.append(f"S11: write_paths no longer lists {glob}, with no `{TRAILER}` trailer "
+                                "line naming it; a write path stays listed while it writes")
         held = {e.get("path"): e.get("lines") for e in then.get("size_interim", [])}
         for entry in cfg.get("size_interim", []):
             was = held.get(entry.get("path"))

@@ -1795,6 +1795,79 @@ async fn a_merged_record_is_followed_its_lots_keeping_their_identifiers() {
     ));
 }
 
+/// The bus drops a replacement a full queue cannot take (at most once); the
+/// sweep asks the instrument store what each record held became, and moves
+/// what the event would have. A second sweep finds nothing left to move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_the_event_never_brought_is_followed_by_the_sweep() {
+    let (bus, store) = wired_alone();
+    let store: Arc<dyn Store> = store;
+    let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answering = Arc::clone(&merged);
+    bus.serve(RESOLVE_INSTRUMENT, move |envelope| {
+        let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
+        let became = match asked.instrument_id.as_str() {
+            ZZTP_LOCAL if answering.load(std::sync::atomic::Ordering::SeqCst) => Some(ZZTP_KEPT),
+            ZZTP_LOCAL | ZZTP_KEPT | AAPL | USD => Some(asked.instrument_id.as_str()),
+            _ => None,
+        };
+        let instrument = became.map(|id| InstrumentRecord {
+            instrument_id: id.into(),
+            asset_class: if id == USD {
+                AssetClass::Cash as i32
+            } else {
+                AssetClass::Equity as i32
+            },
+            currency: "USD".into(),
+            version: 1,
+            ..Default::default()
+        });
+        Ok((
+            "meridian.v1.ResolveInstrumentReply".into(),
+            ResolveInstrumentReply {
+                found: instrument.is_some(),
+                instrument,
+            }
+            .encode_to_vec(),
+        ))
+    });
+    let mut request = opening();
+    request.positions[0].instrument_id = ZZTP_LOCAL.into();
+    send(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        "meridian.v1.RecordOpeningBalanceRequest",
+        &request,
+        Some(PERSON),
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .instruments_held()
+        .unwrap()
+        .contains(&ZZTP_LOCAL.to_string()));
+
+    // Merged at the instrument store; the event announcing it never arrives.
+    merged.store(true, std::sync::atomic::Ordering::SeqCst);
+    let moved = sweep_replacements(&bus, &store).await.unwrap();
+
+    assert!(
+        moved > 0,
+        "the sweep moved the account holding the placeholder"
+    );
+    let held = store.instruments_held().unwrap();
+    assert!(!held.contains(&ZZTP_LOCAL.to_string()), "{held:?}");
+    assert!(held.contains(&ZZTP_KEPT.to_string()), "{held:?}");
+    let positions = store.positions(&everything()).unwrap();
+    let kept = positions
+        .records
+        .iter()
+        .find(|position| position.instrument_id == ZZTP_KEPT)
+        .expect("the position stands under the record it became");
+    assert_eq!(read(&kept.trade_date_quantity), "12.5");
+    assert_eq!(sweep_replacements(&bus, &store).await.unwrap(), 0);
+}
+
 // ── The sample operations plugin's build: Q12's conflicts, a stated cost, an
 // undated pending line ───────────────────────────────────────────────────────
 

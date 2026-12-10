@@ -127,6 +127,8 @@ impl Backend for MemoryBackend {
                         continue;
                     }
                 }
+                // S11: counted in its DropCount and dropped(); re-sent by the event's re-sender
+                // (lib.rs, "Who re-sends what a full queue drops"), but write_path_exceptions.
                 match subscriber.tx.try_send(delivery.clone()) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
