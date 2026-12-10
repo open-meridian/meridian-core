@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::header::{COOKIE, HOST, LOCATION, SET_COOKIE};
-use axum::http::{Request, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use ed25519_dalek::SigningKey;
 use futures_util::StreamExt as _;
@@ -26,7 +26,7 @@ use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{InterfaceDeclaration, RegisterRequest};
 use meridian_sidecar::front_door::{self, FrontDoor, Verifier};
 use meridian_sidecar::{Contract, Identity, Sidecar};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
 
 use crate::admin::{App, SESSION_COOKIE};
@@ -149,12 +149,15 @@ impl SessionStore for Table {
     }
 }
 
-/// A stand-in plugin's open streams: what the test sends down each, and how
-/// many the plugin has been let go of.
+/// A stand-in plugin's open streams: what the test sends down each, how
+/// many requests it has been asked, how many it has been let go of, and the
+/// answer it holds back until it is released.
 #[derive(Clone, Default)]
 struct Streams {
     feeds: Arc<Mutex<Vec<mpsc::UnboundedSender<Bytes>>>>,
+    asked: Arc<AtomicUsize>,
     let_go: Arc<AtomicUsize>,
+    held_until: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
 /// Counts the stream it is held by as let go of when it is dropped.
@@ -186,10 +189,20 @@ async fn harness(table: Arc<Table>, clock: Arc<ManualClock>, key: Option<String>
     let plugin = Router::new().fallback(move || {
         let serving = serving.clone();
         async move {
-            let (feed, fed) = mpsc::unbounded_channel::<Bytes>();
-            feed.send(Bytes::from_static(b"open\n")).unwrap();
-            serving.feeds.lock().unwrap().push(feed);
+            serving.asked.fetch_add(1, Ordering::SeqCst);
             let held = Held(Arc::clone(&serving.let_go));
+            // An answer held back starts once released, with what came late.
+            let held_until = serving.held_until.lock().unwrap().take();
+            let first: &'static [u8] = match held_until {
+                Some(released) => {
+                    let _ = released.await;
+                    b"late\n"
+                }
+                None => b"open\n",
+            };
+            let (feed, fed) = mpsc::unbounded_channel::<Bytes>();
+            feed.send(Bytes::from_static(first)).unwrap();
+            serving.feeds.lock().unwrap().push(feed);
             Body::from_stream(futures_util::stream::unfold(
                 (fed, held),
                 |(mut fed, held)| async move {
@@ -310,7 +323,20 @@ async fn signed_in() -> Harness {
 }
 
 async fn get(app: &Arc<App>, host: &str, path: &str, cookie: &str) -> axum::response::Response {
-    let mut request = Request::get(path).header(HOST, host);
+    call(app, Method::GET, host, path, cookie).await
+}
+
+async fn call(
+    app: &Arc<App>,
+    method: Method,
+    host: &str,
+    path: &str,
+    cookie: &str,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, host);
     if !cookie.is_empty() {
         request = request.header(COOKIE, cookie);
     }
@@ -341,7 +367,9 @@ impl Open {
 }
 
 impl Harness {
-    async fn open(&self) -> Open {
+    /// The plugin's host entered from the dashboard, as the frame enters it:
+    /// the cookie that host set.
+    async fn enter(&self) -> String {
         let dashboard = format!("__Host-{SESSION_COOKIE}={}", self.key);
         let entering = get(
             &self.app,
@@ -356,7 +384,11 @@ impl Harness {
         let entered = get(&self.app, PLUGIN_HOST, path, "").await;
         assert_eq!(entered.status(), StatusCode::SEE_OTHER);
         let set = entered.headers()[SET_COOKIE].to_str().unwrap();
-        let plugin = set.split(';').next().unwrap().to_string();
+        set.split(';').next().unwrap().to_string()
+    }
+
+    async fn open(&self) -> Open {
+        let plugin = self.enter().await;
         let answer = get(&self.app, PLUGIN_HOST, "/events", &plugin).await;
         assert_eq!(answer.status(), StatusCode::OK);
         let mut open = Open {
@@ -396,15 +428,45 @@ impl Harness {
 
     /// Whether the plugin was let go of within [`WITHIN`].
     async fn let_go(&self) -> bool {
-        let until = tokio::time::Instant::now() + WITHIN;
-        while self.streams.let_go.load(Ordering::SeqCst) == 0 {
-            if tokio::time::Instant::now() > until {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        true
+        within(&self.streams.let_go).await
     }
+
+    /// Whether the plugin was asked within [`WITHIN`].
+    async fn asked(&self) -> bool {
+        within(&self.streams.asked).await
+    }
+
+    /// The plugin's answer to the next request it is asked, held back until
+    /// the sender is used or dropped.
+    fn hold(&self) -> oneshot::Sender<()> {
+        let (release, released) = oneshot::channel();
+        *self.streams.held_until.lock().unwrap() = Some(released);
+        release
+    }
+
+    /// A request sent to the plugin's host with its cookie `plugin`, as a
+    /// task the test can go on beside.
+    fn send_request(
+        &self,
+        method: Method,
+        path: &'static str,
+        plugin: String,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
+        let app = Arc::clone(&self.app);
+        tokio::spawn(async move { call(&app, method, PLUGIN_HOST, path, &plugin).await })
+    }
+}
+
+/// Whether `count` is above none within [`WITHIN`].
+async fn within(count: &AtomicUsize) -> bool {
+    let until = tokio::time::Instant::now() + WITHIN;
+    while count.load(Ordering::SeqCst) == 0 {
+        if tokio::time::Instant::now() > until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
 }
 
 /// The response ended as cut short, not as complete.
@@ -572,4 +634,52 @@ async fn an_end_is_read_again_before_it_is_made() {
 fn the_check_is_every_read_of_the_records_which_is_every_30_seconds() {
     assert_eq!(crate::records::REFRESH_NS, 30 * SECOND_NS);
     assert_eq!(ABSOLUTE_NS, 12 * HOUR_NS);
+}
+
+/// A read of the records while the plugin's answer to an act is still
+/// awaited is seen when the answer comes: the act is let finish, and its
+/// answer is cut short before anything of it is relayed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_while_an_acts_answer_is_awaited_ends_the_answer_when_it_comes() {
+    let h = signed_in().await;
+    let plugin = h.enter().await;
+    let release = h.hold();
+    let answering = h.send_request(Method::POST, "/act", plugin);
+    assert!(h.asked().await, "the plugin was never asked");
+    Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns()).end(&h.key);
+    h.read_again(30 * SECOND_NS);
+    release.send(()).unwrap();
+    let answer = tokio::time::timeout(WITHIN, answering)
+        .await
+        .expect("an answer")
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let mut open = Open {
+        body: answer.into_body().into_data_stream(),
+    };
+    cut_short(open.next().await);
+}
+
+/// A page's request whose session is found ended while its answer is still
+/// awaited lets the plugin go at once, and is answered as a request arriving
+/// after the end is: sent back to sign in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_found_ended_before_its_answer_comes_lets_the_plugin_go() {
+    let h = signed_in().await;
+    let plugin = h.enter().await;
+    let release = h.hold();
+    let answering = h.send_request(Method::GET, "/events", plugin);
+    assert!(h.asked().await, "the plugin was never asked");
+    Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns()).end(&h.key);
+    h.read_again(30 * SECOND_NS);
+    assert!(
+        h.let_go().await,
+        "the plugin was still asked for a page whose session ended"
+    );
+    let answer = tokio::time::timeout(WITHIN, answering)
+        .await
+        .expect("an answer")
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+    drop(release);
 }

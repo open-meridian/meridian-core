@@ -99,8 +99,15 @@ pub(super) fn routed(mut claims: CallerClaims) -> CallerClaims {
 }
 
 /// What a forwarded response was opened under, and what it is checked
-/// against while it is open.
+/// against while it is open: on every read of the records from the moment
+/// it was opened, so a read while the plugin's answer is awaited is seen at
+/// once.
 pub(super) struct Recheck {
+    check: Check,
+    reads: tokio::sync::watch::Receiver<u64>,
+}
+
+struct Check {
     sessions: Arc<Sessions>,
     delegations: Arc<Delegations>,
     records: Arc<RecordsCache>,
@@ -131,16 +138,80 @@ impl Recheck {
         routed: CallerClaims,
     ) -> Recheck {
         Recheck {
-            sessions: Arc::clone(&app.sessions),
-            delegations: Arc::clone(&app.delegations),
-            records: Arc::clone(&app.records),
-            clock: Arc::clone(&app.clock),
-            groups_bound: crate::admin::groups_bound(app),
-            came,
-            instance: instance.to_string(),
-            level,
-            routed,
+            reads: app.records.reads(),
+            check: Check {
+                sessions: Arc::clone(&app.sessions),
+                delegations: Arc::clone(&app.delegations),
+                records: Arc::clone(&app.records),
+                clock: Arc::clone(&app.clock),
+                groups_bound: crate::admin::groups_bound(app),
+                came,
+                instance: instance.to_string(),
+                level,
+                routed,
+            },
         }
+    }
+
+    /// The plugin's answer, or none when the response was found no longer
+    /// to hold before the answer came: the request to the plugin is then
+    /// dropped, which lets it go.
+    pub(super) async fn awaiting(
+        &mut self,
+        answering: impl std::future::Future<Output = Response>,
+    ) -> Option<Response> {
+        tokio::pin!(answering);
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = self.reads.changed() => {
+                    if !self.check.holds().await {
+                        self.check.ended("its answer was awaited");
+                        return None;
+                    }
+                }
+                answer = &mut answering => return Some(answer),
+            }
+        }
+    }
+
+    /// `response`, its body checked again on every read of the records
+    /// while it is open, and cut short the first time it no longer holds.
+    pub(super) fn over(self, response: Response) -> Response {
+        let (parts, body) = response.into_parts();
+        let Recheck { check, reads } = self;
+        let open = Some((body.into_data_stream(), reads, check));
+        let body = futures_util::stream::unfold(open, |open| async move {
+            let (mut body, mut reads, check) = open?;
+            loop {
+                tokio::select! {
+                    biased;
+                    Ok(()) = reads.changed() => {
+                        if !check.holds().await {
+                            check.ended("it was open");
+                            drop(body);
+                            let ended = std::io::Error::other("its session or its access ended");
+                            return Some((Err(ended), None));
+                        }
+                    }
+                    chunk = body.next() => {
+                        return chunk.map(|chunk| {
+                            (chunk.map_err(std::io::Error::other), Some((body, reads, check)))
+                        });
+                    }
+                }
+            }
+        });
+        Response::from_parts(parts, Body::from_stream(body))
+    }
+}
+
+impl Check {
+    fn ended(&self, when: &str) {
+        tracing::info!(
+            instance = %self.instance,
+            "a response was ended while {when}: its session or its access no longer holds"
+        );
     }
 
     async fn verdict(&self) -> Verdict {
@@ -183,39 +254,5 @@ impl Recheck {
     /// Whether it may stay open: ended only when read so twice.
     async fn holds(&self) -> bool {
         self.verdict().await != Verdict::Ended || self.verdict().await != Verdict::Ended
-    }
-
-    /// `response`, its body checked again on every read of the records
-    /// while it is open, and cut short the first time it no longer holds.
-    pub(super) fn over(self, response: Response) -> Response {
-        let (parts, body) = response.into_parts();
-        let reads = self.records.reads();
-        let open = Some((body.into_data_stream(), reads, self));
-        let body = futures_util::stream::unfold(open, |open| async move {
-            let (mut body, mut reads, held) = open?;
-            loop {
-                tokio::select! {
-                    biased;
-                    Ok(()) = reads.changed() => {
-                        if !held.holds().await {
-                            tracing::info!(
-                                instance = %held.instance,
-                                "a response still open was ended: its session or its access \
-                                 no longer holds"
-                            );
-                            drop(body);
-                            let ended = std::io::Error::other("its session or its access ended");
-                            return Some((Err(ended), None));
-                        }
-                    }
-                    chunk = body.next() => {
-                        return chunk.map(|chunk| {
-                            (chunk.map_err(std::io::Error::other), Some((body, reads, held)))
-                        });
-                    }
-                }
-            }
-        });
-        Response::from_parts(parts, Body::from_stream(body))
     }
 }
