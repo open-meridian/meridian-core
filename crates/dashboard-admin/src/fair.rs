@@ -116,9 +116,18 @@ pub async fn in_turn(State(app): State<Arc<App>>, request: Request, next: Next) 
     if untimed(request.uri().path()) {
         return next.run(request).await;
     }
-    // The session's own facts are read without counting as the person's
-    // use, so their turn is keyed by a session left untouched.
-    let caller = if request.uri().path() == crate::session::SESSION_PATH {
+    // The session's own facts and its warning page are read without
+    // counting as the person's use, and the visible page's request touches
+    // in its own handler, same-origin only: so their turn is keyed by a
+    // session left untouched.
+    let path = request.uri().path();
+    let caller = if [
+        crate::session::SESSION_PATH,
+        crate::session::TOUCH_PATH,
+        crate::session::WARNING_PATH,
+    ]
+    .contains(&path)
+    {
         untouched_caller(&app, request.headers())
     } else {
         caller_of(&app, request.headers())

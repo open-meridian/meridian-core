@@ -44,22 +44,68 @@ use crate::clock::{HOUR_NS, MINUTE_NS};
 use crate::sign_in::SignIn;
 use crate::terminal::Unavailable;
 
+mod answers;
+mod record;
+
+pub use answers::*;
+pub use record::{Ended, Ending, Record};
+
 /// Decisions/015. Changing either amends that decision.
 pub const IDLE_NS: i64 = 30 * MINUTE_NS;
 pub const ABSOLUTE_NS: i64 = 12 * HOUR_NS;
+
+/// How long after the last fresh sign-in a session may still be extended
+/// (decisions/015, amended 2026-12-09): decisions/029's bound on how old a
+/// fresh sign-in's groups may be, not a new number.
+pub const EXTENSION_CAP_NS: i64 = 7 * 24 * HOUR_NS;
+
+/// When the warning starts before each end (decisions/015, amended
+/// 2026-12-09); v33's session-length setting may change both.
+pub const ABSOLUTE_WARNING_NS: i64 = 10 * MINUTE_NS;
+pub const IDLE_WARNING_NS: i64 = 2 * MINUTE_NS;
+
+/// How often a visible page says so, as the touch route's answer tells it
+/// (at most 5 minutes, decisions/015 as amended 2026-12-09).
+pub const TOUCH_AGAIN_NS: i64 = 5 * MINUTE_NS;
+
+/// How long a session's records are kept: the call record's 90 days.
+pub const RECORDS_KEPT_NS: i64 = 90 * 24 * HOUR_NS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     /// Deployment-local: the directory's issuer and subject.
     pub subject: String,
     pub display_name: String,
-    /// As presented at this sign-in. Never refreshed: a new sign-in is.
+    /// As presented at this sign-in, or as the directory answered at the
+    /// last extension. A new sign-in or an extension replaces them.
     pub directory_groups: Vec<String>,
+    /// The last fresh sign-in: an extension never moves it.
     pub started_at_ns: i64,
     pub last_seen_at_ns: i64,
+    /// When "Stay signed in" last extended it; 0 if never. Its 12 hours
+    /// count from here once it is set, never past [`EXTENSION_CAP_NS`]
+    /// from the fresh sign-in.
+    pub extended_at_ns: i64,
     /// Every form this session posts carries it, so a page on another site
     /// cannot post as this person.
     pub form_token: String,
+}
+
+impl Session {
+    /// When its 12 hours end: from the sign-in, or from the last extension
+    /// but never past the cap.
+    pub fn absolute_ends_at_ns(&self) -> i64 {
+        if self.extended_at_ns > 0 {
+            (self.extended_at_ns + ABSOLUTE_NS).min(self.started_at_ns + EXTENSION_CAP_NS)
+        } else {
+            self.started_at_ns + ABSOLUTE_NS
+        }
+    }
+
+    /// When its 30 minutes idle end, from the last use it holds.
+    pub fn idle_ends_at_ns(&self) -> i64 {
+        self.last_seen_at_ns + IDLE_NS
+    }
 }
 
 /// How long a session held in memory is served before the table is read
@@ -75,11 +121,35 @@ pub trait SessionStore: Send + Sync {
     fn kept(&self, hash: &str) -> Result<Option<Session>, String>;
     /// Its last use, never moved back.
     fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String>;
-    fn end(&self, hash: &str) -> Result<(), String>;
-    /// End every session of a person; how many.
-    fn end_person(&self, subject: &str) -> Result<usize, String>;
+    /// Remove it, and record how it ended where the row went.
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String>;
+    /// End every session of a person, each recorded; how many.
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String>;
+    /// Remove it only if its row is past a bound as it stands in the table,
+    /// so a row another replica has just used or extended stays; recorded
+    /// as the bound that passed. Whether it went.
+    fn end_lapsed(&self, hash: &str, now_ns: i64, resumed: Resumed) -> Result<bool, String> {
+        match self.kept(hash)? {
+            Some(session) if !resumed.within_bounds(&session, now_ns) => {
+                self.end(hash, &Ending::lapsed(&session, resumed, now_ns))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    /// Extend it at `at_ns`, with the groups the directory answered: its
+    /// 12 hours start again from there, and it is used then. Whether it
+    /// was there to extend.
+    fn extend(&self, _hash: &str, _at_ns: i64, _groups: &[String]) -> Result<bool, String> {
+        Err("this store keeps no extensions".into())
+    }
+    /// Keep a record that is not an end's: an extension's.
+    fn record(&self, _record: &Record) -> Result<(), String> {
+        Err("this store keeps no records".into())
+    }
     /// Remove every session past either bound, its idle counted as
-    /// `resumed` says.
+    /// `resumed` says, each recorded as the bound that passed; and the
+    /// records older than [`RECORDS_KEPT_NS`].
     fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String>;
     /// The latest use any kept session's row holds, if any is kept.
     fn latest_use(&self) -> Result<Option<i64>, String>;
@@ -107,7 +177,7 @@ impl Resumed {
 
     fn within_bounds(self, session: &Session, now_ns: i64) -> bool {
         now_ns - self.last_use(session.last_seen_at_ns) <= IDLE_NS
-            && now_ns - session.started_at_ns <= ABSOLUTE_NS
+            && now_ns <= session.absolute_ends_at_ns()
     }
 }
 
@@ -143,7 +213,7 @@ fn form_token(key: &str) -> String {
 }
 
 fn within_bounds(session: &Session, now_ns: i64) -> bool {
-    now_ns - session.last_seen_at_ns <= IDLE_NS && now_ns - session.started_at_ns <= ABSOLUTE_NS
+    now_ns - session.last_seen_at_ns <= IDLE_NS && now_ns <= session.absolute_ends_at_ns()
 }
 
 /// Run a store's blocking call: off the async runtime's workers where this
@@ -204,6 +274,7 @@ impl Sessions {
             directory_groups,
             started_at_ns: now_ns,
             last_seen_at_ns: now_ns,
+            extended_at_ns: 0,
             form_token: String::new(),
         };
         if let Some(store) = &self.store {
@@ -257,17 +328,18 @@ impl Sessions {
             held.session.last_seen_at_ns = now_ns;
             return Ok(Some(held.session.clone()));
         };
-        // Held and read recently: answered from memory.
+        // Held and read recently, and within both bounds as held: answered
+        // from memory. Held past a bound, it is read again before anything
+        // ends it: another replica may have used or extended it since this
+        // one read it, and ending it from the copy would lose that (the two
+        // replicas' race, decisions/015 as amended 2026-12-09).
         let due = {
             let mut live = self.live.lock().expect("session lock poisoned");
             match live.get_mut(hash) {
-                Some(held) if now_ns - held.checked_at_ns < RECHECK_NS => {
-                    if !within_bounds(&held.session, now_ns) {
-                        live.remove(hash);
-                        drop(live);
-                        let _ = blocking(|| store.end(hash));
-                        return Ok(None);
-                    }
+                Some(held)
+                    if now_ns - held.checked_at_ns < RECHECK_NS
+                        && within_bounds(&held.session, now_ns) =>
+                {
                     held.session.last_seen_at_ns = now_ns;
                     return Ok(Some(held.session.clone()));
                 }
@@ -312,7 +384,11 @@ impl Sessions {
                 .lock()
                 .expect("session lock poisoned")
                 .remove(hash);
-            let _ = blocking(|| store.end(hash));
+            // Removed only if the row is still past a bound as the table
+            // holds it, in the one statement that records how it ended.
+            if let Err(failed) = blocking(|| store.end_lapsed(hash, now_ns, resumed)) {
+                tracing::warn!("a lapsed session was not removed from the table: {failed}");
+            }
             return Ok(None);
         }
         session.last_seen_at_ns = now_ns;
@@ -347,7 +423,12 @@ impl Sessions {
     /// away is no reason to (terminal's rule). Past only the idle end by the
     /// held copy is Unavailable too: another replica may have used it since.
     pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
-        self.peek_hashed(&crate::terminal::hashed(key), now_ns)
+        Ok(self
+            .peek_hashed(&crate::terminal::hashed(key), now_ns)?
+            .map(|mut session| {
+                session.form_token = form_token(key);
+                session
+            }))
     }
 
     /// [`Sessions::peek`] by the token's hash, as a plugin page's session
@@ -406,29 +487,115 @@ impl Sessions {
             .is_some_and(|session| self.resumed.within_bounds(&session, now_ns))
     }
 
-    pub fn end(&self, key: &str) {
+    /// End the session behind a token, as `ending` says: removed here and
+    /// from the table, with its record.
+    ///
+    /// A table that cannot be written only warns: this replica has
+    /// forgotten the session, and another may serve it until a clock ends
+    /// it (a known gap, left as it stands).
+    pub fn end(&self, key: &str, ending: Ending) {
         let hash = crate::terminal::hashed(key);
         self.live
             .lock()
             .expect("session lock poisoned")
             .remove(&hash);
         if let Some(store) = &self.store {
-            if let Err(failed) = blocking(|| store.end(&hash)) {
+            if let Err(failed) = blocking(|| store.end(&hash, &ending)) {
                 tracing::warn!("a session ended here was not removed from the table: {failed}");
+            }
+        }
+    }
+
+    /// The session behind a token, touched and its use written to the table
+    /// at once: the visible page's request and the idle warning's press,
+    /// which another replica must see when it next reads (decisions/015,
+    /// amended 2026-12-09).
+    pub fn touch_through(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
+        Ok(self
+            .touch_through_hashed(&crate::terminal::hashed(key), now_ns)?
+            .map(|mut session| {
+                session.form_token = form_token(key);
+                session
+            }))
+    }
+
+    /// [`Sessions::touch_through`] by the token's hash, as a plugin's host
+    /// holds it: no form token, which only the token makes.
+    pub fn touch_through_hashed(
+        &self,
+        hash: &str,
+        now_ns: i64,
+    ) -> Result<Option<Session>, Unavailable> {
+        let hash = hash.to_string();
+        let found = self.find_hashed(&hash, now_ns)?;
+        if let (Some(_), Some(store)) = (&found, &self.store) {
+            if let Err(failed) = blocking(|| store.touch(&hash, now_ns)) {
+                tracing::warn!("a session's last use was not written: {failed}");
+            } else if let Some(held) = self
+                .live
+                .lock()
+                .expect("session lock poisoned")
+                .get_mut(&hash)
+            {
+                held.written_seen_ns = held.written_seen_ns.max(now_ns);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Extend the session behind a token at `now_ns`, with the groups the
+    /// directory answered: written through at once, so no other replica's
+    /// copy ends it. Whether it was there to extend.
+    pub fn extend(&self, key: &str, groups: Vec<String>, now_ns: i64) -> Result<bool, Unavailable> {
+        let hash = crate::terminal::hashed(key);
+        if let Some(store) = &self.store {
+            match blocking(|| store.extend(&hash, now_ns, &groups)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.live
+                        .lock()
+                        .expect("session lock poisoned")
+                        .remove(&hash);
+                    return Ok(false);
+                }
+                Err(failed) => return Err(Unavailable(failed)),
+            }
+        }
+        let mut live = self.live.lock().expect("session lock poisoned");
+        match live.get_mut(&hash) {
+            Some(held) => {
+                held.session.extended_at_ns = now_ns;
+                held.session.last_seen_at_ns = now_ns;
+                held.session.directory_groups = groups;
+                held.checked_at_ns = now_ns;
+                held.written_seen_ns = now_ns;
+                Ok(true)
+            }
+            // Kept and not held here: read again at its next use.
+            None => Ok(self.store.is_some()),
+        }
+    }
+
+    /// Keep a record of a session that is not an end's: an extension's.
+    /// Without a table, nothing is recorded.
+    pub fn record(&self, record: &Record) {
+        if let Some(store) = &self.store {
+            if let Err(failed) = blocking(|| store.record(record)) {
+                tracing::warn!("a session's record was not kept: {failed}");
             }
         }
     }
 
     /// End every browser session a person holds, and say how many: a
     /// password reset (W6.16) ends what the old password opened.
-    pub fn end_person(&self, subject: &str) -> usize {
+    pub fn end_person(&self, subject: &str, ending: Ending) -> usize {
         let mut live = self.live.lock().expect("session lock poisoned");
         let before = live.len();
         live.retain(|_, held| held.session.subject != subject);
         let here = before - live.len();
         drop(live);
         match &self.store {
-            Some(store) => match blocking(|| store.end_person(subject)) {
+            Some(store) => match blocking(|| store.end_person(subject, &ending)) {
                 Ok(kept) => kept.max(here),
                 Err(failed) => {
                     tracing::warn!("a person's sessions were not removed from the table: {failed}");
@@ -475,6 +642,21 @@ impl Sessions {
 #[derive(Default)]
 pub struct InMemory {
     kept: Mutex<HashMap<String, Session>>,
+    records: Mutex<Vec<Record>>,
+}
+
+impl InMemory {
+    /// Every record kept, in the order written.
+    pub fn records(&self) -> Vec<Record> {
+        self.records.lock().expect("lock").clone()
+    }
+
+    fn ended(&self, hash: &str, session: &Session, ending: &Ending, now_ns: i64) {
+        self.records
+            .lock()
+            .expect("lock")
+            .push(Record::ended(hash, session, ending, now_ns));
+    }
 }
 
 impl SessionStore for InMemory {
@@ -496,21 +678,83 @@ impl SessionStore for InMemory {
         }
         Ok(())
     }
-    fn end(&self, hash: &str) -> Result<(), String> {
-        self.kept.lock().expect("lock").remove(hash);
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String> {
+        let gone = self.kept.lock().expect("lock").remove(hash);
+        if let Some(session) = gone {
+            self.ended(hash, &session, ending, ending.at_ns);
+        }
         Ok(())
     }
-    fn end_person(&self, subject: &str) -> Result<usize, String> {
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String> {
         let mut kept = self.kept.lock().expect("lock");
-        let before = kept.len();
+        let gone: Vec<(String, Session)> = kept
+            .iter()
+            .filter(|(_, s)| s.subject == subject)
+            .map(|(hash, s)| (hash.clone(), s.clone()))
+            .collect();
         kept.retain(|_, s| s.subject != subject);
-        Ok(before - kept.len())
+        drop(kept);
+        for (hash, session) in &gone {
+            self.ended(hash, session, ending, ending.at_ns);
+        }
+        Ok(gone.len())
+    }
+    fn end_lapsed(&self, hash: &str, now_ns: i64, resumed: Resumed) -> Result<bool, String> {
+        let mut kept = self.kept.lock().expect("lock");
+        let lapsed = kept
+            .get(hash)
+            .is_some_and(|session| !resumed.within_bounds(session, now_ns));
+        let gone = if lapsed { kept.remove(hash) } else { None };
+        drop(kept);
+        Ok(match gone {
+            Some(session) => {
+                self.ended(
+                    hash,
+                    &session,
+                    &Ending::lapsed(&session, resumed, now_ns),
+                    now_ns,
+                );
+                true
+            }
+            None => false,
+        })
+    }
+    fn extend(&self, hash: &str, at_ns: i64, groups: &[String]) -> Result<bool, String> {
+        Ok(match self.kept.lock().expect("lock").get_mut(hash) {
+            Some(session) => {
+                session.extended_at_ns = at_ns;
+                session.last_seen_at_ns = session.last_seen_at_ns.max(at_ns);
+                session.directory_groups = groups.to_vec();
+                true
+            }
+            None => false,
+        })
+    }
+    fn record(&self, record: &Record) -> Result<(), String> {
+        self.records.lock().expect("lock").push(record.clone());
+        Ok(())
     }
     fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
-        self.kept
+        let mut kept = self.kept.lock().expect("lock");
+        let gone: Vec<(String, Session)> = kept
+            .iter()
+            .filter(|(_, s)| !resumed.within_bounds(s, now_ns))
+            .map(|(hash, s)| (hash.clone(), s.clone()))
+            .collect();
+        kept.retain(|_, s| resumed.within_bounds(s, now_ns));
+        drop(kept);
+        for (hash, session) in &gone {
+            self.ended(
+                hash,
+                session,
+                &Ending::lapsed(session, resumed, now_ns),
+                now_ns,
+            );
+        }
+        self.records
             .lock()
             .expect("lock")
-            .retain(|_, s| resumed.within_bounds(s, now_ns));
+            .retain(|record| record.recorded_at_ns + RECORDS_KEPT_NS >= now_ns);
         Ok(())
     }
     fn latest_use(&self) -> Result<Option<i64>, String> {
@@ -536,6 +780,66 @@ impl InPostgres {
     }
 }
 
+/// A row's absolute end and its idle clock's last use, in SQL, as
+/// [`Session::absolute_ends_at_ns`] and [`Resumed::last_use`] count them:
+/// `$2` the absolute bound, `$3` the cap, `$4` the process's start and `$5`
+/// its time away.
+const ABSOLUTE_END_SQL: &str = "(CASE WHEN extended_at_ns > 0 \
+     THEN least(extended_at_ns + $2::bigint, signed_in_at_ns + $3::bigint) \
+     ELSE signed_in_at_ns + $2::bigint END)";
+const LAST_USE_SQL: &str = "(CASE WHEN last_seen_at_ns < $4::bigint \
+     THEN last_seen_at_ns + $5::bigint ELSE last_seen_at_ns END)";
+
+/// The columns a record is written with, in this order.
+const RECORD_COLUMNS: &str = "session_hash, subject, started_at_ns, last_seen_at_ns, at_ns, \
+     recorded_at_ns, kind, reason, outcome, by_subject";
+
+impl InPostgres {
+    /// Remove the rows `which` picks (`$1` now, `$6` the idle bound, and the
+    /// parameters [`ABSOLUTE_END_SQL`] names) past a bound, each recorded as
+    /// the bound that passed first, at its time, in one statement: a row is
+    /// recorded exactly when it went, whichever replica removed it.
+    fn end_lapsed_where(
+        &self,
+        which: &str,
+        extra: Option<&str>,
+        now_ns: i64,
+        resumed: Resumed,
+    ) -> Result<u64, String> {
+        let sql = format!(
+            "WITH gone AS (
+                 DELETE FROM dashboard_browser_session
+                  WHERE {which}
+                    AND ($1::bigint - {LAST_USE_SQL} > $6::bigint OR $1::bigint > {ABSOLUTE_END_SQL})
+              RETURNING session_hash, subject, signed_in_at_ns, last_seen_at_ns,
+                        {LAST_USE_SQL} + $6::bigint AS idle_end, {ABSOLUTE_END_SQL} AS absolute_end)
+             INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
+             SELECT session_hash, subject, signed_in_at_ns, last_seen_at_ns,
+                    least(idle_end, absolute_end, $1::bigint), $1::bigint, 'ended',
+                    CASE WHEN absolute_end <= idle_end THEN 'absolute' ELSE 'idle' END, '', ''
+               FROM gone"
+        );
+        let mut conn = self.database.conn()?;
+        let params: [&(dyn postgres::types::ToSql + Sync); 6] = [
+            &now_ns,
+            &ABSOLUTE_NS,
+            &EXTENSION_CAP_NS,
+            &resumed.started_at_ns,
+            &resumed.gap_ns,
+            &IDLE_NS,
+        ];
+        let ended = match extra {
+            Some(hash) => {
+                let mut with: Vec<&(dyn postgres::types::ToSql + Sync)> = params.to_vec();
+                with.push(&hash);
+                conn.execute(sql.as_str(), &with)
+            }
+            None => conn.execute(sql.as_str(), &params),
+        };
+        ended.map_err(crate::database::said)
+    }
+}
+
 impl SessionStore for InPostgres {
     fn keep(&self, hash: &str, session: &Session) -> Result<(), String> {
         self.database
@@ -543,8 +847,8 @@ impl SessionStore for InPostgres {
             .execute(
                 "INSERT INTO dashboard_browser_session
                      (session_hash, subject, display_name, directory_groups,
-                      signed_in_at_ns, last_seen_at_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                      signed_in_at_ns, last_seen_at_ns, extended_at_ns)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (session_hash) DO NOTHING",
                 &[
                     &hash,
@@ -553,6 +857,7 @@ impl SessionStore for InPostgres {
                     &session.directory_groups,
                     &session.started_at_ns,
                     &session.last_seen_at_ns,
+                    &session.extended_at_ns,
                 ],
             )
             .map_err(crate::database::said)?;
@@ -564,7 +869,8 @@ impl SessionStore for InPostgres {
             .database
             .conn()?
             .query_opt(
-                "SELECT subject, display_name, directory_groups, signed_in_at_ns, last_seen_at_ns
+                "SELECT subject, display_name, directory_groups, signed_in_at_ns, last_seen_at_ns,
+                        extended_at_ns
                    FROM dashboard_browser_session WHERE session_hash = $1",
                 &[&hash],
             )
@@ -575,6 +881,7 @@ impl SessionStore for InPostgres {
             directory_groups: row.get(2),
             started_at_ns: row.get(3),
             last_seen_at_ns: row.get(4),
+            extended_at_ns: row.get(5),
             form_token: String::new(),
         }))
     }
@@ -592,45 +899,95 @@ impl SessionStore for InPostgres {
         Ok(())
     }
 
-    fn end(&self, hash: &str) -> Result<(), String> {
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String> {
         self.database
             .conn()?
             .execute(
-                "DELETE FROM dashboard_browser_session WHERE session_hash = $1",
-                &[&hash],
+                &format!(
+                    "WITH gone AS (DELETE FROM dashboard_browser_session WHERE session_hash = $1
+                                   RETURNING session_hash, subject, signed_in_at_ns, last_seen_at_ns)
+                     INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
+                     SELECT session_hash, subject, signed_in_at_ns, last_seen_at_ns, $2, $2,
+                            'ended', $3, '', $4
+                       FROM gone"
+                ),
+                &[&hash, &ending.at_ns, &ending.how.as_str(), &ending.by],
             )
             .map_err(crate::database::said)?;
         Ok(())
     }
 
-    fn end_person(&self, subject: &str) -> Result<usize, String> {
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String> {
         let ended = self
             .database
             .conn()?
             .execute(
-                "DELETE FROM dashboard_browser_session WHERE subject = $1",
-                &[&subject],
+                &format!(
+                    "WITH gone AS (DELETE FROM dashboard_browser_session WHERE subject = $1
+                                   RETURNING session_hash, subject, signed_in_at_ns, last_seen_at_ns)
+                     INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
+                     SELECT session_hash, subject, signed_in_at_ns, last_seen_at_ns, $2, $2,
+                            'ended', $3, '', $4
+                       FROM gone"
+                ),
+                &[&subject, &ending.at_ns, &ending.how.as_str(), &ending.by],
             )
             .map_err(crate::database::said)?;
         Ok(ended as usize)
     }
 
-    fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
-        // Idle counted as [`Resumed::last_use`] counts it (ruling 854).
+    fn end_lapsed(&self, hash: &str, now_ns: i64, resumed: Resumed) -> Result<bool, String> {
+        Ok(self.end_lapsed_where("session_hash = $7", Some(hash), now_ns, resumed)? > 0)
+    }
+
+    fn extend(&self, hash: &str, at_ns: i64, groups: &[String]) -> Result<bool, String> {
+        let extended = self
+            .database
+            .conn()?
+            .execute(
+                "UPDATE dashboard_browser_session
+                    SET extended_at_ns = $2, last_seen_at_ns = greatest(last_seen_at_ns, $2),
+                        directory_groups = $3
+                  WHERE session_hash = $1",
+                &[&hash, &at_ns, &groups],
+            )
+            .map_err(crate::database::said)?;
+        Ok(extended > 0)
+    }
+
+    fn record(&self, record: &Record) -> Result<(), String> {
         self.database
             .conn()?
             .execute(
-                "DELETE FROM dashboard_browser_session
-                  WHERE $1 - (CASE WHEN last_seen_at_ns < $4 THEN last_seen_at_ns + $5
-                                   ELSE last_seen_at_ns END) > $2
-                     OR $1 - signed_in_at_ns > $3",
+                &format!(
+                    "INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+                ),
                 &[
-                    &now_ns,
-                    &IDLE_NS,
-                    &ABSOLUTE_NS,
-                    &resumed.started_at_ns,
-                    &resumed.gap_ns,
+                    &record.session_hash,
+                    &record.subject,
+                    &record.started_at_ns,
+                    &record.last_seen_at_ns,
+                    &record.at_ns,
+                    &record.recorded_at_ns,
+                    &record.kind,
+                    &record.reason,
+                    &record.outcome,
+                    &record.by,
                 ],
+            )
+            .map_err(crate::database::said)?;
+        Ok(())
+    }
+
+    fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
+        // Idle counted as [`Resumed::last_use`] counts it (ruling 854).
+        self.end_lapsed_where("true", None, now_ns, resumed)?;
+        self.database
+            .conn()?
+            .execute(
+                "DELETE FROM dashboard_session_record WHERE recorded_at_ns + $2::bigint < $1::bigint",
+                &[&now_ns, &RECORDS_KEPT_NS],
             )
             .map_err(crate::database::said)?;
         Ok(())
@@ -815,7 +1172,7 @@ mod tests {
         );
         // A session ended on another replica is gone once the table is read.
         let other = kept_in(&store);
-        other.end(&key);
+        other.end(&key, Ending::new(Ended::SignOut, "ada", T0));
         assert!(sessions.peek(&key, later + RECHECK_NS).unwrap().is_none());
     }
 
@@ -897,10 +1254,13 @@ mod tests {
         let other = a.start("ada", "Ada", vec![], T0);
         assert!(b.find(&key, T0).is_some());
         assert!(b.find(&other, T0).is_some());
-        a.end(&key);
+        a.end(&key, Ending::new(Ended::SignOut, "ada", T0));
         // Within the recheck, b may still serve what it holds; past it, no.
         assert!(b.find(&key, T0 + RECHECK_NS).is_none());
-        assert_eq!(a.end_person("ada"), 1);
+        assert_eq!(
+            a.end_person("ada", Ending::new(Ended::PasswordReset, "ada", T0)),
+            1
+        );
         assert!(b.find(&other, T0 + 2 * RECHECK_NS).is_none());
     }
 

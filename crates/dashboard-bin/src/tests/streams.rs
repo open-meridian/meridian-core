@@ -131,13 +131,13 @@ impl SessionStore for Table {
         self.answers()?;
         self.inner.touch(hash, last_seen_at_ns)
     }
-    fn end(&self, hash: &str) -> Result<(), String> {
+    fn end(&self, hash: &str, e: &crate::session::Ending) -> Result<(), String> {
         self.answers()?;
-        self.inner.end(hash)
+        self.inner.end(hash, e)
     }
-    fn end_person(&self, subject: &str) -> Result<usize, String> {
+    fn end_person(&self, subject: &str, e: &crate::session::Ending) -> Result<usize, String> {
         self.answers()?;
-        self.inner.end_person(subject)
+        self.inner.end_person(subject, e)
     }
     fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
         self.answers()?;
@@ -483,7 +483,7 @@ async fn an_open_stream_ends_when_the_session_is_signed_out_on_another_replica()
     let mut open = h.open().await;
     // Signed out on another replica, over the same table.
     let other = Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns());
-    other.end(&h.key);
+    other.end(&h.key, crate::session::Ending::sign_out("", 0));
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
     assert!(h.let_go().await, "the plugin's stream was never let go of");
@@ -502,6 +502,7 @@ async fn ten_seconds_from_12_hours() -> Harness {
         directory_groups: vec![],
         started_at_ns: now - ABSOLUTE_NS + 10 * SECOND_NS,
         last_seen_at_ns: now,
+        extended_at_ns: 0,
         form_token: String::new(),
     };
     table
@@ -542,7 +543,13 @@ async fn an_open_stream_ends_when_its_session_goes_idle() {
 async fn an_open_stream_ends_when_an_admin_ends_the_persons_sessions() {
     let h = signed_in().await;
     let mut open = h.open().await;
-    assert_eq!(h.app.sessions.end_person(ADA), 1);
+    assert_eq!(
+        h.app.sessions.end_person(
+            ADA,
+            crate::session::Ending::new(crate::session::Ended::PasswordReset, "", 0)
+        ),
+        1
+    );
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
     assert!(h.let_go().await);
@@ -618,7 +625,9 @@ async fn an_open_stream_stays_open_while_the_sessions_table_is_away() {
     assert_eq!(open.next().await, Some(Ok("still\n".into())));
     h.table.away.store(false, Ordering::SeqCst);
     // Back, and the session signed out meanwhile: ended at the next read.
-    h.app.sessions.end(&h.key);
+    h.app
+        .sessions
+        .end(&h.key, crate::session::Ending::sign_out("", 0));
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
 }
@@ -677,7 +686,8 @@ async fn a_read_while_an_acts_answer_is_awaited_ends_the_answer_when_it_comes() 
     let release = h.hold();
     let answering = h.send_request(Method::POST, "/act", plugin);
     assert!(h.asked().await, "the plugin was never asked");
-    Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns()).end(&h.key);
+    Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns())
+        .end(&h.key, crate::session::Ending::sign_out("", 0));
     h.read_again(30 * SECOND_NS);
     release.send(()).unwrap();
     let answer = tokio::time::timeout(WITHIN, answering)
@@ -701,7 +711,8 @@ async fn a_page_found_ended_before_its_answer_comes_lets_the_plugin_go() {
     let release = h.hold();
     let answering = h.send_request(Method::GET, "/events", plugin);
     assert!(h.asked().await, "the plugin was never asked");
-    Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns()).end(&h.key);
+    Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns())
+        .end(&h.key, crate::session::Ending::sign_out("", 0));
     h.read_again(30 * SECOND_NS);
     assert!(
         h.let_go().await,

@@ -1,0 +1,119 @@
+//! A browser session's own record in the dashboard's table (decisions/031):
+//! written in the statement that removes the row, so an end is recorded
+//! once whichever replica made it; and an extension written through, so no
+//! other replica's older copy ends it.
+
+use std::sync::Arc;
+
+use meridian_dashboard_bin::session::{
+    self, Ended, Ending, Sessions, ABSOLUTE_NS, IDLE_NS, RECORDS_KEPT_NS,
+};
+
+use super::{count, migrated, MINUTE_NS, T0};
+
+fn rows(url: &str) -> Vec<(String, String, String, i64)> {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT subject, kind, reason, at_ns FROM dashboard_session_record ORDER BY at_ns",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+#[test]
+fn a_lapse_swept_by_two_replicas_is_recorded_once_dated_at_its_bound() {
+    let (url, database) = migrated("session_lapse_once");
+    let replica = || Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let (a, b) = (replica(), replica());
+    let key = a.start("ada", "Ada", vec![], T0);
+    assert!(b.find(&key, T0).is_some());
+    let past = T0 + IDLE_NS + MINUTE_NS;
+    a.sweep(past);
+    b.sweep(past);
+    assert!(b.find(&key, past).is_none());
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "idle".into(), T0 + IDLE_NS)]
+    );
+}
+
+#[test]
+fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
+    let (url, database) = migrated("session_extension");
+    let replica = || Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let (a, b) = (replica(), replica());
+    let key = a.start("ada", "Ada", vec!["traders".into()], T0);
+    let near = T0 + ABSOLUTE_NS - 5 * MINUTE_NS;
+    // Both kept in use; the other replica holds a copy from just before.
+    let mut now = T0;
+    while now < near - MINUTE_NS {
+        now = (now + 20 * MINUTE_NS).min(near - MINUTE_NS);
+        assert!(a.touch_through(&key, now).unwrap().is_some());
+    }
+    assert!(b.find(&key, near).is_some());
+    assert!(a.extend(&key, vec!["desk".into()], near).unwrap());
+    let past = T0 + ABSOLUTE_NS + MINUTE_NS;
+    let found = b.find(&key, past).expect("the extension stands");
+    assert_eq!(found.absolute_ends_at_ns(), near + ABSOLUTE_NS);
+    assert_eq!(found.directory_groups, vec!["desk".to_string()]);
+    b.sweep(past);
+    assert!(rows(&url).is_empty(), "nothing ended");
+    assert_eq!(count(&url, "dashboard_browser_session"), 1);
+}
+
+#[test]
+fn a_reset_records_each_session_it_ends_and_the_records_hold_no_token_or_name() {
+    let (url, database) = migrated("session_records_kept");
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let keys: Vec<String> = (0..3)
+        .map(|_| sessions.start("ada", "Ada Park", vec!["traders".into()], T0))
+        .collect();
+    assert_eq!(
+        sessions.end_person("ada", Ending::new(Ended::PasswordReset, "ada", T0)),
+        3
+    );
+    let reasons: Vec<String> = rows(&url).into_iter().map(|row| row.2).collect();
+    assert_eq!(reasons, vec!["password_reset"; 3]);
+
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let columns: Vec<String> = client
+        .query(
+            "SELECT column_name FROM information_schema.columns
+              WHERE table_schema = current_schema() AND table_name = 'dashboard_session_record'",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    for absent in ["display_name", "directory_groups", "address", "user_agent"] {
+        assert!(!columns.iter().any(|c| c == absent), "{columns:?}");
+    }
+    let written: Vec<String> = client
+        .query(
+            "SELECT concat_ws('|', session_hash, subject, kind, reason, outcome, by_subject)
+               FROM dashboard_session_record",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    for row in &written {
+        assert!(keys.iter().all(|key| !row.contains(key.as_str())), "{row}");
+        assert!(
+            !row.contains("Ada Park") && !row.contains("traders"),
+            "{row}"
+        );
+    }
+
+    // Kept 90 days, then removed by the sweep.
+    sessions.sweep(T0 + RECORDS_KEPT_NS);
+    assert_eq!(count(&url, "dashboard_session_record"), 3);
+    sessions.sweep(T0 + RECORDS_KEPT_NS + MINUTE_NS);
+    assert_eq!(count(&url, "dashboard_session_record"), 0);
+}

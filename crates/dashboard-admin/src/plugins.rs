@@ -2085,6 +2085,16 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
         came.as_ref().map(|(came, _)| came.clone()),
         came.map(|(_, l)| l),
     );
+    if let Some(touched) = touch::answer(
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+        came.as_ref(),
+        &app.sessions,
+        now,
+    ) {
+        return touched;
+    }
     let session = match &came {
         Some(came) => match came.who(app, now).await {
             Ok(who) => who,
@@ -2455,3 +2465,4 @@ pub(crate) async fn forward(
 
 pub mod kept;
 mod recheck;
+mod touch;

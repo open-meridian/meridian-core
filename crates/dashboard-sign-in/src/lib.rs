@@ -12,6 +12,7 @@ pub mod first_run;
 pub mod hint;
 pub mod in_flight;
 pub mod oidc;
+pub mod present;
 pub mod session;
 pub mod sign_in;
 

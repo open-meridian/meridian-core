@@ -27,12 +27,13 @@ use crate::accounts;
 use crate::admin::App;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
-use crate::session::ABSOLUTE_NS;
+use crate::session::{Ended, Ending, ABSOLUTE_NS};
 
 pub mod bar;
 pub mod delegations;
 pub mod oauth;
 pub mod reset;
+pub mod staying;
 pub use crate::admin::terminal::{caller_of, Caller, Through};
 pub(crate) use crate::admin::{monogram, redirect};
 pub use crate::admin::{refused, session_of, SESSION_COOKIE};
@@ -77,6 +78,7 @@ pub fn routes(app: &App) -> Router<Arc<App>> {
         .merge(bar::routes())
         .merge(delegations::routes())
         .merge(reset::routes())
+        .merge(staying::routes())
         .merge(crate::catalogue::routes().with_state(Arc::clone(&app.admin)))
         .merge(crate::admin::routes().with_state(Arc::clone(&app.admin)))
         .merge(crate::documentation::routes().with_state(Arc::clone(&app.admin)))
@@ -114,7 +116,7 @@ async fn acts() -> Response {
             ),
             (axum::http::header::CACHE_CONTROL, "public, max-age=300"),
         ],
-        crate::html::ACTS_SCRIPT,
+        [crate::html::ACTS_SCRIPT, staying::SESSION_SCRIPT].concat(),
     )
         .into_response()
 }
@@ -618,7 +620,8 @@ async fn someone_else(
         if session.form_token != posted.form_token {
             return bad_request("this form did not come from your session");
         }
-        app.sessions.end(&key);
+        let ending = Ending::new(Ended::SomeoneElse, &session.subject, app.clock.now_ns());
+        app.sessions.end(&key, ending);
     }
     let mut response = redirect("/sign-in");
     response
@@ -731,6 +734,23 @@ impl Credentials {
     }
 }
 
+/// The browser a sign-in is completed in: the login name it was made with,
+/// for the sign-in hint, and the session its cookie names, which the new
+/// one replaces.
+struct Browser<'a> {
+    login_name: Option<&'a str>,
+    replacing: Option<String>,
+}
+
+impl<'a> Browser<'a> {
+    fn of(app: &App, headers: &HeaderMap, login_name: Option<&'a str>) -> Self {
+        Self {
+            login_name,
+            replacing: cookie(app, headers, SESSION_COOKIE),
+        }
+    }
+}
+
 /// Where a sign-in goes once the directory has vouched for somebody.
 async fn signed_in_for(
     app: &Arc<App>,
@@ -739,10 +759,10 @@ async fn signed_in_for(
     display_name: &str,
     groups: Vec<String>,
     now: i64,
-    login_name: Option<&str>,
+    browser: Browser<'_>,
 ) -> Response {
     match purpose {
-        For::Browser => began(app, subject, display_name, groups, now, login_name).await,
+        For::Browser => began(app, subject, display_name, groups, now, browser).await,
         For::Client(id) => oauth::signed_in(app, id, subject, display_name, groups, now).await,
     }
 }
@@ -797,7 +817,7 @@ async fn sign_in_with_password(
                     &person.name,
                     person.groups,
                     now,
-                    Some(&credentials.name),
+                    Browser::of(&app, &headers, Some(&credentials.name)),
                 )
                 .await
             }
@@ -855,7 +875,7 @@ async fn sign_in_with_password(
                 &display_name,
                 groups,
                 now,
-                Some(&credentials.name),
+                Browser::of(&app, &headers, Some(&credentials.name)),
             )
             .await
         }
@@ -885,7 +905,10 @@ async fn sign_in_with_password(
 }
 
 /// Start the session, record who it was, and hand back the cookie, and
-/// the sign-in hint: the login name used, kept in this browser alone.
+/// the sign-in hint: the login name used, kept in this browser alone. The
+/// live session the browser's cookie named, whoever's, is ended: a sign-in
+/// replaces it, and the person's other browsers, delegations and terminal
+/// sessions stand.
 ///
 /// One place, because both ways in owe the same things afterwards and a
 /// second copy is where they would drift: a person signed in through one
@@ -896,7 +919,7 @@ async fn began(
     display_name: &str,
     groups: Vec<String>,
     now: i64,
-    login_name: Option<&str>,
+    browser: Browser<'_>,
 ) -> Response {
     // The access records read again, so a person lands holding what they
     // hold now rather than what they held at the last 30-second read. First
@@ -911,6 +934,14 @@ async fn began(
     let key = app
         .sessions
         .start(subject, display_name, groups.clone(), now);
+    // Only a session still live: one past a bound is left for its clock's
+    // end to remove and record.
+    if let Some(replaced) = browser.replacing.filter(|old| *old != key) {
+        if matches!(app.sessions.peek(&replaced, now), Ok(Some(_))) {
+            app.sessions
+                .end(&replaced, Ending::new(Ended::Replaced, subject, now));
+        }
+    }
     record_sign_in(app, subject, display_name, groups.clone(), now);
     afresh(app, subject, groups, now).await;
     tracing::info!(subject, "signed in");
@@ -922,7 +953,7 @@ async fn began(
     );
     response
         .headers_mut()
-        .append(SET_COOKIE, crate::hint::set(app, login_name));
+        .append(SET_COOKIE, crate::hint::set(app, browser.login_name));
     response
 }
 
@@ -997,7 +1028,7 @@ async fn callback(
         &identity.display_name,
         identity.groups,
         now,
-        identity.login_name.as_deref(),
+        Browser::of(&app, &headers, identity.login_name.as_deref()),
     )
     .await;
     // And the one cookie only this route sets: the state it was matched
@@ -1026,7 +1057,8 @@ async fn sign_out(
         if session.form_token != posted.form_token {
             return bad_request("this form did not come from your session");
         }
-        app.sessions.end(&key);
+        let ending = Ending::new(Ended::SignOut, &session.subject, app.clock.now_ns());
+        app.sessions.end(&key, ending);
     }
     // The person's own Sign out: the name this browser offered goes too, so
     // the next sign-in here, perhaps somebody else's, starts fresh.

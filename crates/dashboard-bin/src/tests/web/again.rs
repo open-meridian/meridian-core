@@ -26,7 +26,9 @@ use super::{admins, app_holding_ada, app_with, body_of, ADA, T0};
 use crate::admin::App;
 use crate::oidc::{Oidc, OidcConfig};
 use crate::router::router;
-use crate::session::{InMemory, Resumed, Session, SessionStore, Sessions, SESSION_ENDED_HEADER};
+use crate::session::{
+    Ending, InMemory, Resumed, Session, SessionStore, Sessions, SESSION_ENDED_HEADER,
+};
 use crate::web::{PERSON_SIGNED_IN, SESSION_COOKIE, SIGN_IN_COOKIE};
 
 const HINT: &str = "__Host-meridian_signin_hint";
@@ -201,11 +203,11 @@ impl SessionStore for Recorded {
     fn touch(&self, hash: &str, last_seen_at_ns: i64) -> Result<(), String> {
         self.inner.touch(hash, last_seen_at_ns)
     }
-    fn end(&self, hash: &str) -> Result<(), String> {
-        self.inner.end(hash)
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String> {
+        self.inner.end(hash, ending)
     }
-    fn end_person(&self, subject: &str) -> Result<usize, String> {
-        self.inner.end_person(subject)
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String> {
+        self.inner.end_person(subject, ending)
     }
     fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
         self.inner.sweep(now_ns, resumed)
@@ -246,13 +248,13 @@ impl SessionStore for Away {
         self.answers()?;
         self.inner.touch(hash, last_seen_at_ns)
     }
-    fn end(&self, hash: &str) -> Result<(), String> {
+    fn end(&self, hash: &str, ending: &Ending) -> Result<(), String> {
         self.answers()?;
-        self.inner.end(hash)
+        self.inner.end(hash, ending)
     }
-    fn end_person(&self, subject: &str) -> Result<usize, String> {
+    fn end_person(&self, subject: &str, ending: &Ending) -> Result<usize, String> {
         self.answers()?;
-        self.inner.end_person(subject)
+        self.inner.end_person(subject, ending)
     }
     fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
         self.answers()?;
@@ -981,6 +983,7 @@ async fn a_held_copy_past_the_12_hours_is_said_as_signed_out_with_the_table_away
         directory_groups: vec![],
         started_at_ns: T0 - ABSOLUTE_NS + 60 * SECOND,
         last_seen_at_ns: T0,
+        extended_at_ns: 0,
         form_token: String::new(),
     };
     store

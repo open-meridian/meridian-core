@@ -245,7 +245,14 @@ async fn reset(
         }
     };
 
-    let browsers = app.sessions.end_person(&subject);
+    let browsers = app.sessions.end_person(
+        &subject,
+        crate::session::Ending::new(
+            crate::session::Ended::PasswordReset,
+            &subject,
+            app.clock.now_ns(),
+        ),
+    );
     // The password is set by now, and what it opened is ended as far as it
     // can be: every browser session above, and every delegation below.
     // And every delegation the old password made (requirement 7 of
