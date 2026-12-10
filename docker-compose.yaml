@@ -596,6 +596,8 @@ services:
       # The same servers under the tests credential, for the lake's writer
       # against a real write-ahead stream (`make test-jetstream`).
       MERIDIAN_TEST_JETSTREAM_URL: nats://tests:tests-dev-only@core-test-jetstream-a:4222
+      # The same, for a test that wants the three as one cluster.
+      MERIDIAN_TEST_JETSTREAM_CLUSTER_URL: nats://tests:tests-dev-only@core-test-jetstream-a:4222
       # The firm's directory, which the dashboard now binds to itself rather
       # than having an identity server broker for it (decisions/018).
       MERIDIAN_TEST_LDAP_URL: ldap://ldap:1389

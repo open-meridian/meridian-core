@@ -1964,6 +1964,9 @@ test-broker: network runtime-image tests-image
 # what it holds, no leader named, no write taken -- are said refused after
 # the guard's bound. Last because it leaves two servers stopped; the next run
 # makes all three afresh.
+# A step of test-jetstream that failed: the last 40 lines of its log.
+JETSTREAM_FAILED = { echo "test-jetstream FAILED. The last 40 lines, and the whole of it in .test-jetstream.log:" >&2; \
+	tail -40 .test-jetstream.log >&2; exit 1; }
 test-jetstream: network runtime-image tests-image
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
@@ -2010,6 +2013,51 @@ test-jetstream: network runtime-image tests-image
 		     tail -40 .test-jetstream.log >&2; exit 1; }
 	@grep -q 'a_stream_deleted_under_a_following_writer_is_made_again_after_the_bound_and_its_loss_marked' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the lake's lost-stream test did not run (.test-jetstream.log)" >&2; exit 1; }
+	@# The lake's write-ahead stream on the three servers, one test at a
+	@# time: the first six make the lake's own stream again under its name,
+	@# so they run before the leader-named test, which leaves it standing for
+	@# the lost-quorum test; the readers' two use streams of their own, the
+	@# second kept on all three servers.
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-made-again tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-room-under-bound tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_stream_with_room_under_its_own_bound_is_not_said_stuck_full_by_the_charts did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-held tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_byte_bound_under_what_the_stream_holds_is_not_applied_and_the_stream_takes_writes did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-lower-age tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-ages tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-one-server-leader tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_one_server_names_its_leader \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_look_at_a_stream_on_one_server_names_its_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_look_at_a_stream_on_one_server_names_its_leader did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-order tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::the_reader_delivers_a_real_stream_from_its_position_in_order \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'the_reader_delivers_a_real_stream_from_its_position_in_order' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the_reader_delivers_a_real_stream_from_its_position_in_order did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-placed tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::the_reader_is_placed_on_the_streams_leader \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'the_reader_is_placed_on_the_streams_leader' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: the_reader_is_placed_on_the_streams_leader did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-leader-named tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_look_at_a_stream_on_three_servers_names_its_leader \
 		>>.test-jetstream.log 2>&1 \
@@ -2026,7 +2074,7 @@ test-jetstream: network runtime-image tests-image
 		     tail -40 .test-jetstream.log >&2; exit 1; }
 	@grep -q 'a_stream_whose_servers_lost_their_quorum_is_said_refused_after_the_bound' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the guard's lost-quorum test did not run (.test-jetstream.log)" >&2; exit 1; }
-	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, and a stream left on one server of three is said refused after the guard's bound"
+	@echo "test-jetstream OK: the units' queue runs on three JetStream servers under the analytics credential, the lake answers a write on its sender's inboxes alone, a write refused at the writer is never recorded later, a stream deleted under the writer is made again after its bound with its loss marked, the lake's stream and its reader hold on three servers, and a stream left on one server of three is said refused after the guard's bound"
 
 # Signing in against a real directory. Its own target rather than part of
 # `test`, for the reason `test-broker` is: it needs a server standing up, and
