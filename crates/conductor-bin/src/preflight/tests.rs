@@ -261,8 +261,8 @@ fn pending_migrations_name_their_stores_and_the_way_back() {
     assert_eq!(judged.verdict, Verdict::Ready);
     assert_eq!(
         judged.why,
-        "3 pending migration(s), each additive, in: dashboard, lake. Once they are applied, the release before \
-         does not start on those stores; the way back is upgrading again, or restoring a backup taken before \
+        "3 pending migration(s), each additive, in: dashboard, lake. Once they are applied, an earlier release \
+         does not start on those stores: after a rollback, upgrade again, or restore a backup taken before \
          the upgrade"
     );
     // Not additive: the warning and its backup advice stay, with the same.
@@ -273,8 +273,8 @@ fn pending_migrations_name_their_stores_and_the_way_back() {
     assert_eq!(judged.verdict, Verdict::Warning);
     assert_eq!(
         judged.why,
-        "not additive: bor 18 b drops a table. Once the pending migrations are applied, the release before does \
-         not start on: config, bor; the way back is upgrading again, or restoring a backup taken before the \
+        "not additive: bor 18 b drops a table. Once the pending migrations are applied, an earlier release does \
+         not start on: config, bor; after a rollback, upgrade again, or restore a backup taken before the \
          upgrade, so take a backup first"
     );
     assert_eq!(judge_additive(&[]).why, "no migration pending");
