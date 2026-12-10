@@ -10,6 +10,7 @@ mod data_use;
 mod plugins;
 mod prepared;
 mod service_accounts;
+mod streams;
 mod tickets;
 mod tools;
 

@@ -345,17 +345,22 @@ impl Sessions {
     /// "no session" -- that is the signal to sign in again, and a table briefly
     /// away is no reason to (terminal's rule).
     pub fn peek(&self, key: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
-        let hash = crate::terminal::hashed(key);
+        self.peek_hashed(&crate::terminal::hashed(key), now_ns)
+    }
+
+    /// [`Sessions::peek`] by the token's hash, as a plugin page's session
+    /// names the one it came from.
+    pub fn peek_hashed(&self, hash: &str, now_ns: i64) -> Result<Option<Session>, Unavailable> {
         let held = self
             .live
             .lock()
             .expect("session lock poisoned")
-            .get(&hash)
+            .get(hash)
             .map(|held| held.session.clone());
         let Some(store) = &self.store else {
             return Ok(held.filter(|session| within_bounds(session, now_ns)));
         };
-        let session = match blocking(|| store.kept(&hash)) {
+        let session = match blocking(|| store.kept(hash)) {
             Ok(Some(mut kept)) => {
                 kept.last_seen_at_ns = self
                     .resumed

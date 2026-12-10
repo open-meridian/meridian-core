@@ -147,30 +147,9 @@ impl Came {
     /// them using it. An error only when a terminal's could not be asked
     /// about, which is not the same as its having ended.
     async fn who(&self, app: &Admin, now_ns: i64) -> Result<Option<Who>, Unavailable> {
-        Ok(match self {
-            Came::Browser(hash) => app.sessions.find_hashed(hash, now_ns)?.map(|s| Who {
-                subject: s.subject,
-                display_name: s.display_name,
-                directory_groups: s.directory_groups,
-                covers: None,
-                delegation: None,
-            }),
-            Came::Delegation(id) => app
-                .delegations
-                .delegation(id)
-                .await?
-                .filter(|d| d.refusal(now_ns, crate::admin::groups_bound(app)).is_none())
-                .map(|d| Who {
-                    subject: d.subject,
-                    display_name: d.display_name,
-                    directory_groups: d.directory_groups,
-                    covers: Some(d.covers),
-                    delegation: Some(Delegated {
-                        id: d.id,
-                        client_name: d.client_name,
-                    }),
-                }),
-        })
+        let bound = crate::admin::groups_bound(app);
+        self.named(&app.sessions, &app.delegations, bound, now_ns, true)
+            .await
     }
 
     async fn is_live(
@@ -2098,15 +2077,18 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
         Some(Err(unavailable)) => return not_now(&unavailable.to_string()),
         None => None,
     };
-    let level = came.as_ref().map(|(_, level)| *level);
-    let session = match came {
-        Some((came, _)) => match came.who(app, now).await {
+    let (came, level) = (
+        came.as_ref().map(|(came, _)| came.clone()),
+        came.map(|(_, l)| l),
+    );
+    let session = match &came {
+        Some(came) => match came.who(app, now).await {
             Ok(who) => who,
             Err(unavailable) => return not_now(&unavailable.to_string()),
         },
         None => None,
     };
-    let (Some(session), Some(level)) = (session, level) else {
+    let (Some(session), Some(level), Some(came)) = (session, level, came) else {
         if let Some(key) = &key {
             plugins.leave(key);
         }
@@ -2132,6 +2114,8 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
     };
     let opened_level = opened.level;
     let mut claims = opened.claims(&session, instance, now);
+    // Every answer relayed is checked again while it is open (decisions/015).
+    let still = recheck::Recheck::of(app, came, instance, level, recheck::routed(claims.clone()));
     // The person's own values (W6.31), under Open and View, never Manage.
     if matches!(opened_level, AccessLevel::Write | AccessLevel::Read) {
         claims.own_settings =
@@ -2192,7 +2176,7 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
             ));
         }
     };
-    match prepared {
+    let answered = match prepared {
         // The person's request to the act's own route from the page opened
         // from it settles it on the plugin's answer (W6.27).
         Some(kept) => {
@@ -2202,7 +2186,8 @@ async fn serve(app: &Admin, plugins: &Plugins, instance: &str, request: Request)
             .await
         }
         None => forward(plugins, instance, request, assertion).await,
-    }
+    };
+    still.over(answered)
 }
 
 /// Somebody on a plugin's host with no session there, or one whose dashboard
@@ -2456,3 +2441,4 @@ pub(crate) async fn forward(
 }
 
 pub mod kept;
+mod recheck;
