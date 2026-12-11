@@ -506,6 +506,21 @@ jobs:
           echo "runtime=$(tools/release-candidate.sh pushed meridian-runtime:local "$REGISTRY/meridian-runtime")" >> "$GITHUB_OUTPUT"
           echo "analytics=$(tools/release-candidate.sh pushed meridian-analytics:local "$REGISTRY/meridian-analytics")" >> "$GITHUB_OUTPUT"
 
+      # The runtime image's whole build log (--progress=plain), its layers'
+      # times among it, so the build's 4 to 10 minutes can be split before its
+      # cache changes (v32 CI-5); kept whether the build passed or not.
+      - name: Keep the runtime image's build log
+        if: always()
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-image-log
+          path: workspace/meridian-core/.runtime-image.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: make backup-cli-image
         if: steps.cli-image.outputs.cache-hit != 'true'
         working-directory: workspace/meridian-core
