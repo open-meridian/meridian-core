@@ -1,0 +1,6 @@
+# The meridian-cli release core's CI runs: the backup run's `meridian backup`
+# and `meridian restore`, and the CLI's e2e image cargo-cache keeps for it. A
+# tag of meridian-cli, so a commit to the CLI's main never changes what core's
+# CI passes or fails. ci's tier job and cargo-cache read it; a change moves it
+# to a newer release in its own diff.
+v0.1.68

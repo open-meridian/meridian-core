@@ -135,6 +135,110 @@ pub fn redirect(to: &str) -> Response {
     (StatusCode::SEE_OTHER, [(LOCATION, to.to_string())]).into_response()
 }
 
+/// What a sign-in carries as the page it returns to: the form's field, and
+/// the sign-in page's query.
+pub const RETURN_TO: &str = "return_to";
+
+/// The longest page a sign-in carries back to.
+const RETURN_TO_MOST: usize = 2048;
+
+/// The sign-in's own steps, and the session's: never a page to return to.
+const NOT_RETURNED_TO: [&str; 6] = [
+    "/sign-in",
+    "/sign-out",
+    "/callback",
+    "/session",
+    "/stay-signed-in",
+    "/.meridian",
+];
+
+/// A page a sign-in may return to (the access spec, "Where a sign-in
+/// lands"): a path on this dashboard, with its query and fragment, and
+/// nothing a browser could read as another site's address -- no scheme, no
+/// `//` or `/\` at its start, no backslash, space or control character
+/// anywhere -- nor one of the sign-in's own steps. Anything else returns to
+/// the home.
+pub fn returnable(asked: &str) -> Option<&str> {
+    let bytes = asked.as_bytes();
+    let a_path = bytes.first() == Some(&b'/')
+        && !matches!(bytes.get(1), Some(b'/' | b'\\'))
+        && asked.len() <= RETURN_TO_MOST
+        && bytes
+            .iter()
+            .all(|b| (0x21..=0x7e).contains(b) && *b != b'\\');
+    let path = asked.split(['?', '#']).next().unwrap_or_default();
+    let a_step = NOT_RETURNED_TO.iter().any(|step| {
+        path == *step
+            || path
+                .strip_prefix(step)
+                .is_some_and(|rest| rest.starts_with('/'))
+    });
+    (a_path && !a_step).then_some(asked)
+}
+
+/// `value` as one value of a URL's query: escaped as a path segment is,
+/// `/`, `?`, `&` and `#` among what is escaped.
+pub fn query_value(value: &str) -> String {
+    path_segment(value)
+}
+
+/// The sign-in's address, returning to `page` afterwards where it is one a
+/// sign-in may return to ([`returnable`]) other than the home; the plain
+/// sign-in otherwise.
+pub fn sign_in_address(page: &str) -> String {
+    match returnable(page).filter(|page| *page != "/") {
+        Some(page) => format!("/sign-in?{RETURN_TO}={}", query_value(page)),
+        None => "/sign-in".to_string(),
+    }
+}
+
+/// To sign in, returning to `page` afterwards ([`sign_in_address`]).
+pub fn to_sign_in_from(page: &str) -> Response {
+    redirect(&sign_in_address(page))
+}
+
+/// Marks the answer [`gate`] gives a request with no session, which knows
+/// nothing of the page asked for, so [`sign_in_first_from_here`] can link
+/// the sign-in back to it.
+#[derive(Clone, Copy)]
+struct SignInFirst;
+
+/// "Sign in first", linked to the sign-in, and on to `from` afterwards.
+fn sign_in_first(from: &str) -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Html(page(
+            "Sign in first",
+            &format!(
+                "<h1>Sign in first</h1><p class=\"refused\">this page needs you signed in</p>\
+                 <p><a class=\"button primary\" href=\"{}\">Sign in</a></p>",
+                escape(&sign_in_address(from))
+            ),
+        )),
+    )
+        .into_response();
+    response.extensions_mut().insert(SignInFirst);
+    response
+}
+
+/// A layer over the dashboard's pages: a page that answered "Sign in
+/// first" ([`gate`]) links the sign-in back to itself, where it was asked
+/// for by a page's GET; a form's POST returns to the home.
+pub async fn sign_in_first_from_here(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let from = (request.method() == axum::http::Method::GET)
+        .then(|| request.uri().path_and_query().map(|at| at.to_string()))
+        .flatten()
+        .unwrap_or_else(|| "/".to_string());
+    let response = next.run(request).await;
+    if response.extensions().get::<SignInFirst>().is_some() {
+        return sign_in_first(&from);
+    }
+    response
+}
+
 /// A mark's initials: the first letters of a name's first two
 /// hyphen-separated words, or of a one-word name ("fed-board" FB, "alpaca"
 /// A); upper-cased by the kit.
@@ -345,13 +449,7 @@ pub fn gate(
         .records
         .current(app.clock.now_ns())
         .map_err(|stale| Box::new(refused(&stale.to_string())))?;
-    let session = session_of(app, headers).ok_or_else(|| {
-        status_page(
-            StatusCode::UNAUTHORIZED,
-            "Sign in first",
-            "this page needs you signed in",
-        )
-    })?;
+    let session = session_of(app, headers).ok_or_else(|| Box::new(sign_in_first("/")))?;
     if need_admin
         && !person_access(&records, &session.subject, &session.directory_groups).deployment_admin
     {

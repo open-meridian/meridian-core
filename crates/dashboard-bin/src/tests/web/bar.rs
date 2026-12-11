@@ -238,7 +238,7 @@ async fn nobody_signed_in_is_sent_to_sign_in() {
     let app = app(&["alpaca-1"], "");
     let (status, _, location) = get(&app, DASHBOARD, "/bar", None).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(location.as_deref(), Some("/sign-in"));
+    assert_eq!(location.as_deref(), Some("/sign-in?return_to=%2Fbar"));
 }
 
 /// Test 6, 7 and 8: a reader sees the plugin they read, at read, linked to

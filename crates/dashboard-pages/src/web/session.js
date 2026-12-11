@@ -54,7 +54,12 @@
   var interval = 300000, asking = false, askedAt = 0;
 
   function serverNow() { return Date.now() + skew; }
-  function ended() { window.location.assign("/sign-in"); }
+  // To sign in, saying which page this was, so the sign-in returns to it
+  // (the dashboard checks that it is one of its own).
+  function ended() {
+    var here = window.location.pathname + window.location.search + window.location.hash;
+    window.location.assign(here && here !== "/" ? "/sign-in?return_to=" + encodeURIComponent(here) : "/sign-in");
+  }
   function endedSaid(response) {
     return response.status === 401 && response.headers.get("Meridian-Session-Ended");
   }
@@ -174,7 +179,7 @@
   }
   function stay(absolute) {
     if (!absolute) { touch(); return; }
-    if (facts.opens_directory) { askInWindow(); return; }
+    if (facts.extends_in_window) { askInWindow(); return; }
     var body = new URLSearchParams();
     body.set("form_token", token.value);
     fetch(STAY, { method: "POST", credentials: "same-origin", cache: "no-store", body: body })

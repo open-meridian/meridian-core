@@ -4,7 +4,7 @@
 # 504s) costs no run its verdict. A Dockerfile that fetches one copies it
 # from the `fetched` build context where CI gives it, and fetches it itself
 # otherwise; its digest is checked either way. The digest is the release's
-# published one where it publishes one (sccache, nextest, cargo-deny, k3d),
+# published one where it publishes one (sccache, nextest, cargo-deny, cargo-about, k3d),
 # and the one first fetched where it does not (protoc, elle-cli's as the
 # step 3b part 5 brief gives it).
 #
@@ -15,6 +15,8 @@ nextest       x86_64   https://github.com/nextest-rs/nextest/releases/download/c
 nextest       aarch64  https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.149/cargo-nextest-0.9.149-aarch64-unknown-linux-musl.tar.gz  533c9b431c2bb1dcb216e02e474263db0cdcd556373b72cc34830fb417058a6b
 cargo-deny    x86_64   https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz    9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
 cargo-deny    aarch64  https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz   995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
+cargo-about   x86_64   https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz  3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+cargo-about   aarch64  https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-aarch64-unknown-linux-musl.tar.gz eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e
 protoc        x86_64   https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip                            3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
 protoc        aarch64  https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-aarch_64.zip                          6427349140e01f06e049e707a58709a4f221ae73ab9a0425bc4a00c8d0e1ab32
 k3d           x86_64   https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64                                                    06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0

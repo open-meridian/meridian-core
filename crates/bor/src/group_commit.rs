@@ -34,6 +34,7 @@ use crate::store::{with_bodies, Acted, Decide, Decided, Result, StoreError};
 pub const BATCH_MOST_BYTES: usize = meridian_changes::PAGE_MOST;
 
 /// One command as it was asked of the store.
+// INTERIM(v32): a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
 #[derive(Debug, Clone)]
 pub struct Command {
     pub account_id: String,

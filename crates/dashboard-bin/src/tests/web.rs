@@ -26,8 +26,10 @@ mod bar;
 mod delegations;
 mod ending;
 mod extending;
+mod from_elsewhere;
 mod oauth;
 mod reset;
+mod returning;
 mod until_sign_out;
 
 pub(in crate::tests::web) struct At(pub i64);

@@ -71,7 +71,7 @@ struct Here {
 /// A dashboard signing people in through the stand-in, its sessions and
 /// delegations kept in tables a test can read, its clock at T0.
 async fn here() -> Here {
-    here_by(SessionBounds::RULED).await
+    here_by(SessionBounds::DEFAULT).await
 }
 
 /// The same, its sessions counted by `bounds`.
@@ -97,11 +97,10 @@ async fn here_by(bounds: SessionBounds) -> Here {
     );
     let app = reshaped(app_with(Some(records()), T0, T0), move |sign_in| {
         sign_in.oidc = Some(asks);
-        sign_in.sessions = Arc::new(Sessions::keeping_by(
-            kept as Arc<dyn SessionStore>,
-            T0,
-            bounds,
-        ));
+        sign_in.sessions = Arc::new(
+            Sessions::keeping_by(kept as Arc<dyn SessionStore>, T0, bounds)
+                .expect("the sessions' latest use is read"),
+        );
         sign_in.delegations = Arc::new(Delegations::keeping(held as Arc<dyn DelegationStore>));
     });
     Here {
@@ -150,7 +149,10 @@ impl Here {
             let (asks, kept) = (Arc::clone(&self.oidc), Arc::clone(&self.table));
             reshaped(app_with(Some(records()), T0, now), move |sign_in| {
                 sign_in.oidc = Some(asks);
-                sign_in.sessions = Arc::new(Sessions::keeping(kept as Arc<dyn SessionStore>, T0));
+                sign_in.sessions = Arc::new(
+                    Sessions::keeping(kept as Arc<dyn SessionStore>, T0)
+                        .expect("the sessions' latest use is read"),
+                );
             })
         };
         let (url, state_cookie) = authorize_url(&at_clock(began), "/sign-in", "").await;
@@ -332,7 +334,7 @@ async fn on_a_provider_the_page_is_told_to_open_a_window_and_a_script_cannot_pre
     assert_eq!(touched.status(), StatusCode::OK);
     let facts: serde_json::Value = serde_json::from_str(&body_of(touched).await).unwrap();
     assert_eq!(facts["extends"], true, "{facts}");
-    assert_eq!(facts["opens_directory"], true, "{facts}");
+    assert_eq!(facts["extends_in_window"], true, "{facts}");
     // The provider is asked by a navigation the press opened, never a script.
     let scripted = press(&h, &key, "cors", "").await;
     assert_eq!(scripted.status(), StatusCode::BAD_REQUEST);
@@ -367,7 +369,10 @@ async fn the_same_persons_answer_extends_the_session_and_replaces_its_groups() {
     assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
 
     let after = h.session(&key);
-    assert_eq!(SessionBounds::RULED.absolute_end(&after), T0 + ABSOLUTE_NS);
+    assert_eq!(
+        SessionBounds::DEFAULT.absolute_end(&after),
+        T0 + ABSOLUTE_NS
+    );
     assert_eq!(after.extended_at_ns, T0);
     assert_eq!(
         after.started_at_ns, before.started_at_ns,
@@ -442,8 +447,8 @@ async fn another_subjects_silent_answer_extends_nothing_and_changes_no_groups() 
     assert!(page.contains("Sign in again as Ada Park"), "{page}");
     let after = h.session(&key);
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&after),
-        SessionBounds::RULED.absolute_end(&before)
+        SessionBounds::DEFAULT.absolute_end(&after),
+        SessionBounds::DEFAULT.absolute_end(&before)
     );
     assert_eq!(after.directory_groups, ["Admins"]);
     assert_eq!(after.subject, h.ada());
@@ -464,8 +469,8 @@ async fn an_answer_authenticated_before_the_sessions_sign_in_is_refused() {
         Some("before_sign_in")
     );
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
-        SessionBounds::RULED.absolute_end(&before)
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&before)
     );
     assert_eq!(outcomes(&h), one("before_sign_in"));
 }
@@ -486,7 +491,7 @@ async fn an_answer_the_sign_in_accepted_extends_however_long_the_sign_in_took() 
     let back = answered(&h, &key, "code=c-1").await;
     assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
         T0 + ABSOLUTE_NS
     );
 }
@@ -507,8 +512,8 @@ async fn an_answer_before_the_sign_in_began_less_the_skew_is_refused() {
         Some("before_sign_in")
     );
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
-        SessionBounds::RULED.absolute_end(&before)
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&before)
     );
 }
 
@@ -521,7 +526,7 @@ async fn an_answer_within_the_skew_of_the_sign_in_is_accepted() {
     let back = answered(&h, &key, "code=c-1").await;
     assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
         T0 + ABSOLUTE_NS
     );
 }
@@ -541,8 +546,8 @@ async fn login_required_leaves_the_sessions_end_where_it_was() {
     }
     let after = h.session(&key);
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&after),
-        SessionBounds::RULED.absolute_end(&before)
+        SessionBounds::DEFAULT.absolute_end(&after),
+        SessionBounds::DEFAULT.absolute_end(&before)
     );
     assert_eq!(after.directory_groups, ["Admins"]);
     assert_eq!(
@@ -571,8 +576,8 @@ async fn an_answer_that_does_not_verify_extends_nothing() {
         Some("not_confirmed")
     );
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
-        SessionBounds::RULED.absolute_end(&before)
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&before)
     );
     assert_eq!(outcomes(&h), one("not_confirmed"));
 }
@@ -633,7 +638,7 @@ async fn a_press_outside_the_warning_window_asks_no_provider_and_writes_nothing(
         .any(|c| c.starts_with(&format!("__Host-{SIGN_IN_COOKIE}="))));
     assert_eq!(stayed(&body_of(pressed).await).as_deref(), Some("not_yet"));
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
         T0 - HOUR + ABSOLUTE_NS
     );
     assert!(outcomes(&h).is_empty());
@@ -646,7 +651,7 @@ async fn at_the_cap_no_provider_is_asked() {
     // the cap is the nearer end.
     let key = h.kept(T0 - EXTENSION_CAP_NS + 5 * MINUTE, T0 - ABSOLUTE_NS + HOUR);
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
         T0 + 5 * MINUTE
     );
     let pressed = press(&h, &key, "navigate", "").await;
@@ -656,7 +661,7 @@ async fn at_the_cap_no_provider_is_asked() {
     assert_eq!(stayed(&page).as_deref(), Some("past_cap"));
     assert!(page.contains("up to 7 days"), "{page}");
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::DEFAULT.absolute_end(&h.session(&key)),
         T0 + 5 * MINUTE
     );
     assert_eq!(outcomes(&h), one("past_cap"));

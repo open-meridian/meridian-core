@@ -359,7 +359,8 @@ fn dashboard(
                 away: Arc::clone(&stores.sessions_away),
             }) as _,
             clock.now_ns(),
-        ),
+        )
+        .expect("the sessions' latest use is read"),
         None => Sessions::default(),
     });
     let session = match signed_in {
@@ -667,7 +668,11 @@ async fn nobody_signed_in_is_sent_to_sign_in() {
     let h = harness(&[INSTANCE]).await;
     let answer = get(&h.app, DASHBOARD, &format!("/plugins/{INSTANCE}"), &[]).await;
     assert_eq!(answer.status, StatusCode::SEE_OTHER);
-    assert_eq!(answer.headers[LOCATION], "/sign-in");
+    // Back to this plugin's page once signed in.
+    assert_eq!(
+        answer.headers[LOCATION],
+        format!("/sign-in?return_to=%2Fplugins%2F{INSTANCE}")
+    );
 }
 
 #[tokio::test]
@@ -718,7 +723,8 @@ async fn a_plugin_session_ends_with_the_dashboard_session_it_came_from() {
     let plugin_session = entered(&h).await;
     h.app
         .sessions
-        .end(&h.session, crate::session::Ending::sign_out("", 0));
+        .end(&h.session, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     let answer = get(
         &h.app,
         PLUGIN_HOST,
@@ -891,7 +897,8 @@ async fn a_code_minted_before_signing_out_opens_nothing_after() {
     let path = opened(&h, INSTANCE).await;
     h.app
         .sessions
-        .end(&h.session, crate::session::Ending::sign_out("", 0));
+        .end(&h.session, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     let answer = get(&h.app, PLUGIN_HOST, &path, &[]).await;
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
     assert!(answer.headers.get(SET_COOKIE).is_none());
@@ -926,7 +933,8 @@ async fn a_sweep_forgets_spent_codes_and_sessions_whose_dashboard_session_ended(
 
     h.app
         .sessions
-        .end(&h.session, crate::session::Ending::sign_out("", 0));
+        .end(&h.session, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     plugins
         .sweep(&h.app.sessions, &h.app.delegations, now + CODE_NS + 1)
         .await;
@@ -4060,7 +4068,8 @@ async fn a_plugin_pages_session_outlives_a_dashboard_restart_and_its_form_posts(
 
     // It ends with the browser session it came from, across the restart.
     app.sessions
-        .end(&h.session, crate::session::Ending::sign_out("", 0));
+        .end(&h.session, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     let plugins = app.plugins.as_ref().unwrap();
     plugins
         .sweep(&app.sessions, &app.delegations, app.clock.now_ns())

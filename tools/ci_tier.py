@@ -27,11 +27,12 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       the jobs this run leaves to the merge queue, by name, as Markdown for
       the run's summary: each still shows as a passed check (a required
       check must), so a green pull request does not mean they ran.
-  ci_tier.py inputs --cli C --platform P --sdk S --sdk-ref R --chart V
+  ci_tier.py inputs --cli C --platform P --sdk S --sdk-ref R --chart V [--cli-ref L]
       the run's outside inputs, as the tier job read them, for
       $GITHUB_OUTPUT: each a full SHA (the chart, a version) or empty where
-      it was not read, and `sdk_ref`, the SDK's commit where it was read and
-      its ref R where not, which the jobs check out.
+      it was not read, and `sdk_ref` and `cli_ref`, the SDK's and the CLI's
+      commits where they were read and their refs R and L where not, which
+      the jobs check out.
   ci_tier.py proof --event E --attempt A --same-repo B --full F --needs J
                    --tree T --run R --repository O --cli C ... --chart V
       the proof of this run's tree, as `key=value` lines for the release
@@ -138,8 +139,8 @@ STAGE_LEGS = [
     {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
     {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
-    {"stage": "sdk first-run image", "artifacts": "images", "images": "runtime interop version-check",
-     "binaries": EVERY_BINARY},
+    {"stage": "sdk first-run image", "artifacts": "images cluster-images",
+     "images": "runtime interop version-check analytics", "binaries": EVERY_BINARY},
 ]
 # The stages the static, images and compile jobs run, every run.
 STAGES_ALWAYS = ["checks", "lint", "images", "compile"]
@@ -195,7 +196,11 @@ CLUSTERS = [
     # archive's stanza twice, two backup Jobs and the database's rollout,
     # 3 minutes; the plugin's three states, 1 minute: 15.6, rounded up to
     # five. Re-set by the rule below, down as well as up, once it has green
-    # runs.
+    # runs. The rollback is held while the dashboard's schema is ahead of
+    # the published release's: the CLI waits its whole limit for the
+    # dashboard, 3 minutes (run.py, H2). At 10 the job took 18.7 to 19.0
+    # minutes of this limit and PR run 48732811513 was cancelled by it,
+    # within seconds of `e2e-cluster OK`.
     {"target": "e2e-cluster-host-paths", "timeout": 20, "binaries": EVERY_BINARY},
     {"target": "e2e-cluster", "k3s": "v1.33.13-k3s2", "binaries": []},
     {"target": "e2e-cluster", "k3s": "v1.34.12-k3s1", "binaries": []},
@@ -285,6 +290,11 @@ RULES: list[tuple[list[str], dict]] = [
      {"clusters": FAILOVER + ["e2e-cluster-k3d (e2e-cluster-upgrade)", "e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["e2e/backup/*"],
      {"clusters": ["e2e-cluster-k3d (e2e-cluster-backup)"]}),
+    # The images' third-party notices (S10): the image stage's check of the
+    # runtime's and analytics', and the backup run, which builds the backup
+    # and database images and so their notices.
+    (["tools/notices/*", "tools/notices-check.sh"],
+     {"stages": ["sdk first-run image"], "clusters": ["e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["e2e/first-run/*"], {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:7]}),
     # The dashboard's settings pages, its ways in, the harness's suites.
     (["e2e/settings-page/*", "e2e/dashboard/*", "e2e/plugin-page/*"],
@@ -447,9 +457,10 @@ def left(out: dict[str, str]) -> str:
 # ── The run's outside inputs ───────────────────────────────────────────────
 
 # What a run reads from outside its own tree, read once by the tier job and
-# by every job from there: the CLI's and the platform's commits at their
-# main, the SDK's at the ref tools/ci-sdk.sh chose, and the version of the
-# chart published last, which the upgrade run starts from.
+# by every job from there: the CLI's commit at the release tools/ci-cli.txt
+# pins, the platform's commit tools/ci-platform.txt pins, the SDK's at the
+# ref tools/ci-sdk.sh chose, and the version of the chart published last,
+# which the upgrade run starts from.
 INPUTS = ("cli", "platform", "sdk", "chart")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CHART_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$")
@@ -459,13 +470,15 @@ def valid_input(name: str, value: str) -> bool:
     return bool((CHART_VERSION if name == "chart" else SHA).match(value or ""))
 
 
-def inputs(read: dict[str, str], sdk_ref: str) -> dict[str, str]:
+def inputs(read: dict[str, str], sdk_ref: str, cli_ref: str = "") -> dict[str, str]:
     """The tier job's outputs for what it read: each input as read, or
-    empty where it was not read or is not what it should be; and the ref
-    the jobs check the SDK out at, its commit where read."""
+    empty where it was not read or is not what it should be; and the refs
+    the jobs check the SDK and the CLI out at, each its commit where read
+    and its pinned ref where not, never the repository's default branch."""
     out = {name: (read.get(name, "").strip() if valid_input(name, read.get(name, "").strip()) else "")
            for name in INPUTS}
     out["sdk_ref"] = out["sdk"] or sdk_ref
+    out["cli_ref"] = out["cli"] or cli_ref
     out["unread"] = " ".join(name for name in INPUTS if not out[name])
     return out
 
@@ -753,7 +766,7 @@ def job_needs(block: str) -> list[str]:
 
 # Where each job reads the run's outside inputs from the tier job.
 READS_INPUTS = [
-    ("images", "ref: ${{ needs.tier.outputs.cli }}"),
+    ("images", "ref: ${{ needs.tier.outputs.cli_ref }}"),
     ("images", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
     ("stages", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
     ("e2e-harness", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
@@ -849,10 +862,79 @@ def abbrev_check(stamp: str, publish: str) -> list[str]:
     return missed
 
 
+def stage_images(makefile: str) -> dict[str, set[str]]:
+    """The images each stage leg's stages run, by their names in the
+    Makefile's IMAGE_TARGETS (`make ci-images`): each image target a leg's
+    stage targets reach, through prerequisites and the targets a recipe
+    hands to $(MAKE). Read from the Makefile's text, with a prerequisite
+    inside a condition counted, and no make run: a dry run still runs the
+    recipe lines that name $(MAKE)."""
+    makefile = makefile.replace("\\\n", " ")
+    rules: dict[str, set[str]] = {}
+    targets: list[str] = []
+    for line in makefile.splitlines():
+        rule = re.match(r"([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*:(?!=)(.*)$", line)
+        if rule:
+            targets, named = rule.group(1).split(), rule.group(2)
+        elif line.startswith("\t") and "$(MAKE)" in line:
+            named = line.split("$(MAKE)", 1)[1]
+        else:
+            if line.strip() and not line.startswith(("\t", "#")):
+                targets = []
+            continue
+        for target in targets:
+            rules.setdefault(target, set()).update(re.findall(r"[A-Za-z0-9_.-]+", named))
+    images = re.search(r"^IMAGE_TARGETS := (.*)$", makefile, re.M)
+    images = set(images.group(1).split()) if images else set()
+
+    def reached(target: str, seen: set[str]) -> set[str]:
+        if target in rules and target not in seen:
+            seen.add(target)
+            for named in () if target in images else rules[target]:
+                reached(named, seen)
+        return seen
+    return {leg["stage"]: {t.removesuffix("-image") for s in leg["stage"].split()
+                           for t in reached(f"stage-{s}", set()) & images}
+            for leg in STAGE_LEGS}
+
+
+def legs_check(text: str, needed: dict[str, set[str]]) -> list[str]:
+    """Each stage leg loads the images its stages run, and no other, from
+    the artifacts the images and compile jobs saved them in; and ci.yaml's
+    legs are this file's, each with its artifacts and its images. A stage
+    given a target that runs an image its leg does not load passes the
+    local gate, which has every image, and fails in CI alone (PR run
+    48732811513: check-image-notices read the analytics image in a leg
+    that loaded the runtime's, the SDK's and the version check's)."""
+    missed = []
+    saved = {name: artifact
+             for artifact, names in re.findall(r'ci-images\.sh save "\$RUNNER_TEMP/([\w-]+)" ([\w -]+)', text)
+             for name in names.split()}
+    legs = re.search(r"^  stages:\n(.*?)\n    steps:", text, re.S | re.M)
+    written = [dict(re.findall(r"^\s+(?:- )?(stage|artifacts|images): (.+?)\s*$", block, re.M))
+               for block in re.split(r"(?m)^(?=\s+- stage: )", legs.group(1) if legs else "")[1:]]
+    for leg in STAGE_LEGS:
+        stage, images, artifacts = leg["stage"], set(leg["images"].split()), set(leg["artifacts"].split())
+        if {k: leg[k] for k in ("stage", "artifacts", "images")} not in written:
+            missed.append(f"ci.yaml's stage leg {stage} does not load this file's artifacts and images for it: "
+                          f"{leg['artifacts']}; {leg['images']}")
+        if images != needed.get(stage):
+            missed.append(f"the stage leg {stage} loads {sorted(images)}, and its stages run "
+                          f"{sorted(needed.get(stage, []))} (the Makefile's image targets they reach)")
+        unsaved = sorted(images - set(saved))
+        if unsaved:
+            missed.append(f"the stage leg {stage} loads {unsaved}, which ci.yaml saves in no artifact")
+        elif artifacts != {saved[name] for name in images}:
+            missed.append(f"the stage leg {stage} downloads {sorted(artifacts)}, and its images are saved in "
+                          f"{sorted({saved[name] for name in images})}")
+    return missed
+
+
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     import job_map
     root = makefile.resolve().parent
     return (check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile)) + job_map.check(root, declared())
+            + legs_check(workflow.read_text(encoding="utf-8"), stage_images(makefile.read_text(encoding="utf-8")))
             + abbrev_check((root / "tools/release-candidate.sh").read_text(encoding="utf-8"),
                            (root / ".github/workflows/publish.yaml").read_text(encoding="utf-8")))
 
@@ -1021,6 +1103,7 @@ def main() -> int:
     for name in INPUTS:
         ip.add_argument(f"--{name}", default="")
     ip.add_argument("--sdk-ref", required=True)
+    ip.add_argument("--cli-ref", default="")
     pp = sub.add_parser("proof")
     for flag in ("--event", "--attempt", "--same-repo", "--full", "--needs", "--tree", "--run", "--repository"):
         pp.add_argument(flag, required=True)
@@ -1042,7 +1125,7 @@ def main() -> int:
         print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
         return 0
     if asked.command == "inputs":
-        out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref)
+        out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref, asked.cli_ref)
         for key, value in out.items():
             print(f"{key}={value}")
         if out["unread"]:

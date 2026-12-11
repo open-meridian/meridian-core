@@ -91,6 +91,9 @@ pub struct Identity {
     /// When the sign-in it answers began, by this dashboard's clock; 0 for
     /// an extension's answer.
     pub sign_in_began_at_ns: i64,
+    /// The page the sign-in was begun from, to return to: as it was asked
+    /// at the beginning, and checked again by whoever redirects to it.
+    pub returning_to: Option<String>,
 }
 
 type Provider = CoreClient<
@@ -108,6 +111,8 @@ struct Pending {
     started_at_ns: i64,
     /// For an extension: the hash of the session it was begun for.
     session: Option<String>,
+    /// For a sign-in: the page it returns to, if it was begun from one.
+    returning_to: Option<String>,
 }
 
 /// An extension begun and come back: the session it was begun for, by its
@@ -140,6 +145,12 @@ pub struct Oidc {
     pending: Arc<dyn InFlightStore>,
 }
 
+/// What a sign-in or an extension is begun for, kept with it in flight.
+struct Begun {
+    session: Option<String>,
+    returning_to: Option<String>,
+}
+
 /// Most sign-ins in flight at once, as the map before the table kept.
 const MOST_PENDING: usize = 4_096;
 
@@ -153,6 +164,9 @@ impl Pending {
         if let Some(session) = &self.session {
             held["session"] = serde_json::json!(session);
         }
+        if let Some(page) = &self.returning_to {
+            held["returning_to"] = serde_json::json!(page);
+        }
         held
     }
 
@@ -162,6 +176,7 @@ impl Pending {
             nonce: Nonce::new(held["nonce"].as_str()?.to_string()),
             started_at_ns: held["started_at_ns"].as_i64()?,
             session: held["session"].as_str().map(str::to_string),
+            returning_to: held["returning_to"].as_str().map(str::to_string),
         })
     }
 }
@@ -240,13 +255,24 @@ impl Oidc {
     /// ask only for what it asks of that person. A suggestion: the
     /// directory may answer as anybody, and whoever it answers as is who
     /// signs in. Every sign-in still asks afresh, hint or none.
-    pub fn begin(&self, now_ns: i64, hint: Option<&str>) -> (String, String) {
+    ///
+    /// `returning_to` is the page it was begun from, kept with it and given
+    /// back with who signed in ([`Identity::returning_to`]).
+    pub fn begin(
+        &self,
+        now_ns: i64,
+        hint: Option<&str>,
+        returning_to: Option<&str>,
+    ) -> (String, String) {
         self.start(
             kind::SIGN_IN,
             CoreAuthPrompt::Login,
             Duration::ZERO,
             hint,
-            None,
+            Begun {
+                session: None,
+                returning_to: returning_to.map(str::to_string),
+            },
             now_ns,
         )
     }
@@ -269,7 +295,10 @@ impl Oidc {
             CoreAuthPrompt::None,
             cap,
             hint,
-            Some(session.to_string()),
+            Begun {
+                session: Some(session.to_string()),
+                returning_to: None,
+            },
             now_ns,
         )
     }
@@ -280,7 +309,7 @@ impl Oidc {
         prompt: CoreAuthPrompt,
         max_age: Duration,
         hint: Option<&str>,
-        session: Option<String>,
+        begun: Begun,
         now_ns: i64,
     ) -> (String, String) {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -304,7 +333,8 @@ impl Oidc {
             verifier,
             nonce,
             started_at_ns: now_ns,
-            session,
+            session: begun.session,
+            returning_to: begun.returning_to,
         };
         let kept = crate::session::blocking(|| {
             self.pending.put(
@@ -335,6 +365,7 @@ impl Oidc {
             return Err("this sign-in took too long; start again".into());
         }
         let started_at_ns = pending.started_at_ns;
+        let returning_to = pending.returning_to.clone();
         let answered = self.exchanged(pending, code).await?;
         let authenticated_at = answered
             .authenticated_at_ns
@@ -342,6 +373,7 @@ impl Oidc {
         fresh(authenticated_at, started_at_ns)?;
         Ok(Identity {
             sign_in_began_at_ns: started_at_ns,
+            returning_to,
             ..answered.identity
         })
     }
@@ -428,6 +460,7 @@ impl Oidc {
                 groups: groups(&payload, &self.groups_claim),
                 login_name: crate::hint::login_name(&payload),
                 sign_in_began_at_ns: 0,
+                returning_to: None,
             },
             authenticated_at_ns,
         })

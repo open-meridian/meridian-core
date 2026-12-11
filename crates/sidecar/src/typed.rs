@@ -1651,6 +1651,7 @@ pub(crate) fn refused(failed: BusError) -> Status {
             // checkpoint 5, item 32): FAILED_PRECONDITION to the plugin,
             // and this sidecar ends its serving, as on a lost Lease, and
             // stands by again (item 49).
+            // INTERIM(v32): relayed to the plugin for a write that may already be recorded, its first answer lost: a wrong answer to a plugin being stood down, nothing lost or doubled (M5 5.4), until v32 item 2's sidecar answers its plugin only with the owner's answer (M4 3.2)
             Some((RefusalReason::ShardFenced, words)) => {
                 crate::shards::say_fenced(words);
                 refused_naming(

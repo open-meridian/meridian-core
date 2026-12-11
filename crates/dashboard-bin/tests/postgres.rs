@@ -177,7 +177,10 @@ fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
     use meridian_dashboard_bin::session::{self, Sessions, IDLE_NS, RECHECK_NS};
     use std::sync::Arc;
     let (url, database) = migrated("browser_sessions");
-    let replica = || Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let replica = || {
+        Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+            .expect("the sessions' latest use is read")
+    };
     let first = replica();
     let key = first.start("ada", "Ada", vec!["traders".into()], T0);
     let other = first.start("ada", "Ada", vec![], T0);
@@ -204,7 +207,9 @@ fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
     // Signed out on one replica, ended on another past its recheck.
     let elsewhere = replica();
     assert!(elsewhere.find(&key, T0 + MINUTE_NS).is_some());
-    restarted.end(&key, session::Ending::sign_out("", T0));
+    restarted
+        .end(&key, session::Ending::sign_out("", T0))
+        .expect("the end is made");
     assert!(elsewhere.find(&key, T0 + MINUTE_NS + RECHECK_NS).is_none());
     // A reset ends the rest; the sweep removes the lapsed.
     assert_eq!(
@@ -227,7 +232,10 @@ fn a_restart_more_than_30_minutes_after_the_last_use_keeps_a_browser_signed_in()
     use meridian_dashboard_bin::session::{self, Sessions, IDLE_NS};
     use std::sync::Arc;
     let (url, database) = migrated("browser_sessions_away");
-    let at = |now: i64| Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), now);
+    let at = |now: i64| {
+        Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), now)
+            .expect("the sessions' latest use is read")
+    };
     let before = at(T0);
     let key = before.start("ada", "Ada", vec![], T0);
     let idle = before.start("bo", "Bo", vec![], T0 - 20 * MINUTE_NS);
@@ -254,7 +262,8 @@ fn a_plugin_pages_session_is_kept_by_hash_and_ends_with_the_browsers() {
     use meridian_dashboard_bin::session::{self, Sessions};
     use std::sync::Arc;
     let (url, database) = migrated("plugin_sessions");
-    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+        .expect("the sessions' latest use is read");
     let key = sessions.start("ada", "Ada", vec![], T0);
     let browser = meridian_dashboard_bin::terminal::hashed(&key);
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -297,7 +306,9 @@ fn a_plugin_pages_session_is_kept_by_hash_and_ends_with_the_browsers() {
         "a level by its button's name"
     );
     assert_eq!(count(&url, "dashboard_plugin_session"), 2);
-    sessions.end(&key, session::Ending::sign_out("", T0));
+    sessions
+        .end(&key, session::Ending::sign_out("", T0))
+        .expect("the end is made");
     assert_eq!(
         count(&url, "dashboard_plugin_session"),
         1,

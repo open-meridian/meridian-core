@@ -117,6 +117,8 @@ pub struct Stamp {
     pub deadline_ns: i64,
     pub shard_generation: u32,
     pub routed_tokens: Vec<meridian_pb::v1::RoutedToken>,
+    /// Carried, and read by no store yet.
+    // INTERIM(v32): a lake write that committed and was never acknowledged, sent again on a new incarnation's chain, leaves a second version of the same values, until v32 item 5's sameness (decision 8) leaves one version for each kind it covers (M4 3.2)
     pub publisher_sequence: u64,
     pub previous_sequence: u64,
     pub acting_for_assertion: Vec<u8>,
@@ -300,6 +302,7 @@ pub(crate) fn cancelled_for_load(topic: &str, answered: HandlerReply) -> Handler
         // The database's lock table full under the statements beside this
         // one (SQLSTATE 53200, out of shared memory): the same refusal for
         // load, the statement tried again once theirs commit (v31a.17).
+        // INTERIM(v32): past the history depth and reader count at which the commit-curve bench first met the lock shortage, a caller is answered overloaded here and a retry can't succeed, until v32 item 2's stage 2 closes the lake's recorded statement gaps (M4 section 2, row e)
         Err(said) if said.contains(OUT_OF_LOCKS) => {
             tracing::warn!(
                 topic,

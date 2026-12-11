@@ -27,7 +27,10 @@ fn rows(url: &str) -> Vec<(String, String, String, i64)> {
 #[test]
 fn a_lapse_swept_by_two_replicas_is_recorded_once_dated_at_its_bound() {
     let (url, database) = migrated("session_lapse_once");
-    let replica = || Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let replica = || {
+        Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+            .expect("the sessions' latest use is read")
+    };
     let (a, b) = (replica(), replica());
     let key = a.start("ada", "Ada", vec![], T0);
     assert!(b.find(&key, T0).is_some());
@@ -49,13 +52,14 @@ fn a_lapse_swept_by_two_replicas_is_recorded_once_dated_at_its_bound() {
 fn turned_off_sessions_past_the_ruled_bounds_end_at_the_next_start_dated_when_found() {
     let (url, database) = migrated("session_until_sign_out_off");
     let store = || Arc::new(session::InPostgres::on(database.clone()));
-    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT);
+    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT)
+        .expect("the sessions' latest use is read");
     let old = long.start("ada", "Ada", vec![], T0);
     let now = T0 + 3 * 24 * 60 * MINUTE_NS;
     assert!(long.touch_through(&old, now).unwrap().is_some());
     let recent = long.start("ben", "Ben", vec![], now - 20 * MINUTE_NS);
     let restarted = now + MINUTE_NS;
-    let ruled = Sessions::keeping(store(), restarted);
+    let ruled = Sessions::keeping(store(), restarted).expect("the sessions' latest use is read");
     ruled.sweep(restarted);
     assert!(ruled.find(&old, restarted).is_none());
     assert!(ruled.find(&recent, restarted).is_some());
@@ -82,13 +86,16 @@ fn used_until(sessions: &Sessions, key: &str, from: i64, until: i64) {
 fn turned_off_a_bound_between_the_last_use_and_the_restart_is_dated_when_found() {
     let (url, database) = migrated("session_counted_off");
     let store = || Arc::new(session::InPostgres::on(database.clone()));
-    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT);
+    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT)
+        .expect("the sessions' latest use is read");
     let ada = long.start("ada", "Ada", vec![], T0);
     let used = T0 + 8 * HOUR_NS;
     assert!(long.touch_through(&ada, used).unwrap().is_some());
     long.sweep(used);
     let restarted = T0 + 13 * HOUR_NS;
-    Sessions::keeping(store(), restarted).sweep(restarted);
+    Sessions::keeping(store(), restarted)
+        .expect("the sessions' latest use is read")
+        .sweep(restarted);
     assert_eq!(
         rows(&url),
         vec![("ada".into(), "ended".into(), "absolute".into(), restarted)]
@@ -101,11 +108,15 @@ fn turned_off_a_bound_between_the_last_use_and_the_restart_is_dated_when_found()
 fn turned_on_and_off_again_a_row_kept_under_the_ruled_bounds_is_dated_when_found() {
     let (url, database) = migrated("session_counted_on_off");
     let store = || Arc::new(session::InPostgres::on(database.clone()));
-    let ada = Sessions::keeping(store(), T0).start("ada", "Ada", vec![], T0);
+    let ada = Sessions::keeping(store(), T0)
+        .expect("the sessions' latest use is read")
+        .start("ada", "Ada", vec![], T0);
     let on = T0 + HOUR_NS;
-    Sessions::keeping_by(store(), on, SessionBounds::UNTIL_SIGN_OUT).sweep(on);
+    Sessions::keeping_by(store(), on, SessionBounds::UNTIL_SIGN_OUT)
+        .expect("the sessions' latest use is read")
+        .sweep(on);
     let off = T0 + 48 * HOUR_NS;
-    let ruled = Sessions::keeping(store(), off);
+    let ruled = Sessions::keeping(store(), off).expect("the sessions' latest use is read");
     ruled.sweep(off);
     assert!(ruled.find(&ada, off).is_none());
     assert_eq!(
@@ -120,7 +131,7 @@ fn turned_on_and_off_again_a_row_kept_under_the_ruled_bounds_is_dated_when_found
 fn with_the_bounds_unchanged_a_bound_before_another_sessions_use_is_dated_at_the_bound() {
     let (url, database) = migrated("session_counted_unchanged");
     let store = || Arc::new(session::InPostgres::on(database.clone()));
-    let a = Sessions::keeping(store(), T0);
+    let a = Sessions::keeping(store(), T0).expect("the sessions' latest use is read");
     let ada = a.start("ada", "Ada", vec![], T0);
     used_until(&a, &ada, T0, T0 + ABSOLUTE_NS - MINUTE_NS);
     let ben = a.start("ben", "Ben", vec![], T0 + ABSOLUTE_NS);
@@ -129,7 +140,9 @@ fn with_the_bounds_unchanged_a_bound_before_another_sessions_use_is_dated_at_the
         .unwrap()
         .is_some());
     let later = T0 + ABSOLUTE_NS + 31 * MINUTE_NS;
-    Sessions::keeping(store(), later).sweep(later);
+    Sessions::keeping(store(), later)
+        .expect("the sessions' latest use is read")
+        .sweep(later);
     assert_eq!(
         rows(&url),
         vec![(
@@ -162,7 +175,10 @@ fn a_row_kept_before_migration_20_reads_as_counted_by_the_ruled_bounds_and_begun
         .kept("h")
         .unwrap()
         .expect("kept");
-    assert_eq!(kept.counted, session::Counted::by(&SessionBounds::RULED, 0));
+    assert_eq!(
+        kept.counted,
+        session::Counted::by(&SessionBounds::DEFAULT, 0)
+    );
     assert_eq!(
         (kept.sign_in_began_at_ns, kept.sign_in_began_ns()),
         (0, T0),
@@ -170,7 +186,8 @@ fn a_row_kept_before_migration_20_reads_as_counted_by_the_ruled_bounds_and_begun
     );
 
     // One through a provider keeps when its sign-in began.
-    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+        .expect("the sessions' latest use is read");
     let key = sessions.start_begun_at("ada", "Ada", vec![], T0, T0 - 3 * MINUTE_NS / 2);
     let kept = session::InPostgres::on(database.clone())
         .kept(&meridian_dashboard_bin::terminal::hashed(&key))
@@ -182,7 +199,10 @@ fn a_row_kept_before_migration_20_reads_as_counted_by_the_ruled_bounds_and_begun
 #[test]
 fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
     let (url, database) = migrated("session_extension");
-    let replica = || Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let replica = || {
+        Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+            .expect("the sessions' latest use is read")
+    };
     let (a, b) = (replica(), replica());
     let key = a.start("ada", "Ada", vec!["traders".into()], T0);
     let near = T0 + ABSOLUTE_NS - 5 * MINUTE_NS;
@@ -199,7 +219,7 @@ fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
     let past = T0 + ABSOLUTE_NS + MINUTE_NS;
     let found = b.find(&key, past).expect("the extension stands");
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&found),
+        SessionBounds::DEFAULT.absolute_end(&found),
         near + ABSOLUTE_NS
     );
     assert_eq!(found.directory_groups, vec!["desk".to_string()]);
@@ -231,9 +251,12 @@ fn extension(key: &str, at_ns: i64) -> session::Record {
 #[test]
 fn an_extension_whose_row_is_gone_writes_no_record() {
     let (url, database) = migrated("session_extension_gone");
-    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+        .expect("the sessions' latest use is read");
     let key = sessions.start("ada", "Ada", vec![], T0);
-    sessions.end(&key, Ending::sign_out("ada", T0));
+    sessions
+        .end(&key, Ending::sign_out("ada", T0))
+        .expect("the end is made");
     let ended = rows(&url).len();
     assert!(!sessions
         .extend(
@@ -249,7 +272,8 @@ fn an_extension_whose_row_is_gone_writes_no_record() {
 #[test]
 fn a_reset_records_each_session_it_ends_and_the_records_hold_no_token_or_name() {
     let (url, database) = migrated("session_records_kept");
-    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0)
+        .expect("the sessions' latest use is read");
     let keys: Vec<String> = (0..3)
         .map(|_| sessions.start("ada", "Ada Park", vec!["traders".into()], T0))
         .collect();

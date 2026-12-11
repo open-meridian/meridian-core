@@ -31,4 +31,4 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: open-meridian/meridian-core/.github/actions/licence-check@main
+      - uses: open-meridian/meridian-core/.github/actions/licence-check@04ffb51c54e4585fe173a64634e6b69884f8c5f3 # core main 2026-12-08

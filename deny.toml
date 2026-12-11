@@ -1,7 +1,7 @@
-# What `make advisories` checks, and every exception to it with its reason.
-#
-# Only advisories: licences and bans are other questions. An exception here is
-# a decision, so each one names the advisory, why it does not reach us, and
+# What `make advisories` checks, and every exception to it with its reason:
+# published vulnerabilities, and since 2026-12-11 the licences crates may carry
+# ([licenses], below). Bans are another question. An exception here is a
+# decision, so each one names the advisory, why it does not reach us, and
 # what would change that.
 
 # One crate entered for the kernel by a ruling rather than as a convenience
@@ -42,4 +42,29 @@ ignore = [
     # openidconnect moves to elliptic-curve 0.14, or if core ever signs with
     # an EC key.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 is reached only through openidconnect's ECDSA signature verification with public keys; no secret integer is reachable" },
+]
+
+# The licences the workspace's crates may carry (S10; decisions log
+# 2026-12-11, Q64): the ones its dependency graph carries today. A crate that
+# enters under any other licence, or whose choice of licences leaves none of
+# these, fails the gate until the licence is read and added here with its
+# reason. A crate offering several licences needs only one of them here.
+# tools/notices/about.toml's `accepted` is this list (S10 checks the two
+# agree).
+[licenses]
+allow = [
+    # Most crates: MIT, or MIT OR Apache-2.0.
+    "MIT",
+    "Apache-2.0",
+    # aws-lc-rs and aws-lc-sys (AWS-LC), ring, rustls-webpki, untrusted.
+    "ISC",
+    # aws-lc-sys (the Jitter Entropy library AWS-LC bundles), subtle, the dalek
+    # crates, encoding_rs and matchit in part.
+    "BSD-3-Clause",
+    # The ICU crates, zerovec, yoke, tinystr, litemap, unicode-ident in part.
+    "Unicode-3.0",
+    # webpki-roots and webpki-root-certs: Mozilla's root certificates, as data.
+    "CDLA-Permissive-2.0",
+    # This workspace's own crates.
+    "AGPL-3.0-or-later",
 ]

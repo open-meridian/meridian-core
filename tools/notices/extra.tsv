@@ -1,0 +1,11 @@
+# Files tools/notices/generate.sh adds to a crate's notices where no rule of
+# its own finds them: a file the crate's package carries below its top
+# directory (crate:<path>), or one its upstream publishes and its package
+# omits, kept here verbatim (tools/notices/upstream/, each from the commit
+# its crate's version was published from). A row names the crate's exact
+# version in Cargo.lock, and S10 fails once the lock moves it, so the file is
+# read again for the new version rather than carried over unread.
+#
+# crate	version	file	what it is
+aws-lc-rs	1.18.1	tools/notices/upstream/aws-lc-rs-1.18.1.NOTICE	NOTICE (aws/aws-lc-rs at 22e629d5c46276497a24ee3e575be4315940e7cb, the commit aws-lc-rs 1.18.1 was published from)
+aws-lc-sys	0.45.0	tools/notices/upstream/aws-lc-sys-0.45.0.NOTICE	aws-lc/NOTICE (aws/aws-lc at 02561621ffa4cf17c0c4f70bc11a82df36b42ae9, the AWS-LC commit aws-lc-sys 0.45.0 bundles)

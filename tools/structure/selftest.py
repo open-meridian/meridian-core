@@ -230,7 +230,62 @@ def self_test() -> int:
         write("Dockerfile", "FROM debian\n")
         expect("S10: a stage that is not there fails",
                any("no stage 'runtime'" in f for f in check_licences(root, cfg_img)))
-        write("Dockerfile", "")
+
+        # Every published image listed, each with notices generated in its build.
+        write("publish.yaml", "IMAGE: ghcr.io/open-meridian/meridian-runtime\n"
+                              "  BACKUP: ghcr.io/open-meridian/meridian-backup\n")
+        write("gen.sh", "")
+        made = "COPY --from=notices /n/NOTICES /doc/\n"
+        write("Dockerfile", "FROM debian AS build\nFROM build AS notices\nCOPY gen.sh /\nRUN /gen.sh /n/NOTICES\n"
+                            "FROM debian AS runtime\nCOPY LICENSE NOTICE /doc/\n" + made
+                            + "FROM scratch AS harness\nCOPY LICENSE NOTICE /doc/\n")
+        entry = {"image": "meridian-runtime", "dockerfile": "Dockerfile", "stage": "runtime",
+                 "files": ["LICENSE", "NOTICE", "notices:/n/NOTICES"], "generated": "notices:/n/NOTICES"}
+        cfg_pub = dict(cfg, notices=[entry], notices_published="publish.yaml",
+                       notices_generators=["gen.sh"])
+        expect("S10: an image publish names with no notices entry fails",
+               any("publishes meridian-backup, and no [[notices]] entry" in f for f in check_licences(root, cfg_pub)))
+        harness = {"image": "meridian-backup", "dockerfile": "Dockerfile", "stage": "harness",
+                   "files": ["LICENSE", "NOTICE"]}
+        cfg_pub["notices"] = [entry, harness]
+        expect("S10: every published image with generated notices holds", check_licences(root, cfg_pub) == [])
+        cfg_pub["notices"] = [dict(entry, generated=None), harness]
+        expect("S10: an image on a base with no generated notices fails",
+               any("built on debian, and its entry names no generated" in f for f in check_licences(root, cfg_pub)))
+        cfg_pub["notices"] = [entry, harness]
+        write("Dockerfile", "FROM debian AS notices\nCOPY n /n/\n"
+                            "FROM debian AS runtime\nCOPY LICENSE NOTICE /doc/\n" + made)
+        expect("S10: notices from a stage that runs no generator fail",
+               any("runs no generator" in f for f in check_licences(root, cfg_pub)))
+        write("NOTICES", "written by hand\n")
+        expect("S10: a notices file kept in the repository fails",
+               any("NOTICES is in the repository" in f for f in check_licences(root, cfg_pub)))
+        write("NOTICES", "")
+        subprocess.run(["git", "-C", str(root), "rm", "-q", "--cached", "NOTICES"], check=True)
+
+        # The extra files' crate versions, the chart's copies, the one licence list.
+        write("Cargo.lock", '[[package]]\nname = "aws-lc-rs"\nversion = "1.18.1"\n')
+        write("extra.tsv", "# crate\tversion\tfile\twhat\naws-lc-rs\t1.18.0\tgen.sh\tits NOTICE\n")
+        write("chart/LICENSE", "l\n")
+        write("chart/NOTICE", "an old notice\n")
+        write("deny.toml", '[licenses]\nallow = ["MIT", "ISC"]\n')
+        write("about.toml", 'accepted = ["MIT"]\n')
+        cfg_more = dict(cfg, notices_extra="extra.tsv", notices_chart="chart",
+                        licence_lists=["deny.toml:licenses.allow", "about.toml:accepted"])
+        found = check_licences(root, cfg_more)
+        expect("S10: an extra file for a crate version the lock does not hold fails",
+               any("names aws-lc-rs 1.18.0, which Cargo.lock does not hold" in f for f in found))
+        expect("S10: a chart NOTICE that is not the repository's fails",
+               any("chart/NOTICE is not the repository's NOTICE" in f for f in found))
+        expect("S10: an allow-list and an accepted list that differ fail",
+               any("about.toml:accepted (ISC differ)" in f for f in found))
+        write("extra.tsv", "aws-lc-rs\t1.18.1\tgen.sh\tits NOTICE\n")
+        write("chart/NOTICE", "n\n")
+        write("about.toml", 'accepted = ["ISC", "MIT"]\n')
+        expect("S10: extra files, the chart's copies and one licence list hold",
+               check_licences(root, cfg_more) == [])
+        for path in ("Dockerfile", "publish.yaml", "Cargo.lock", "extra.tsv", "deny.toml", "about.toml"):
+            write(path, "")
 
         env = ["-c", "user.name=t", "-c", "user.email=t@t"]
         write("tools/kinds.tsv", "kubectl get pods\tthe pods' state\nhelm list\t\n")

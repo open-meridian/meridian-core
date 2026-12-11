@@ -79,7 +79,9 @@ fn a_peek_neither_touches_nor_ends_a_session() {
     );
     // A session ended on another replica is gone once the table is read.
     let other = kept_in(&store);
-    other.end(&key, Ending::new(Ended::SignOut, "ada", T0));
+    other
+        .end(&key, Ending::new(Ended::SignOut, "ada", T0))
+        .expect("the end is made");
     assert!(sessions.peek(&key, later + RECHECK_NS).unwrap().is_none());
 }
 
@@ -115,6 +117,7 @@ fn kept_in(store: &Arc<InMemory>) -> Sessions {
 
 fn kept_at(store: &Arc<InMemory>, now_ns: i64) -> Sessions {
     Sessions::keeping(Arc::clone(store) as Arc<dyn SessionStore>, now_ns)
+        .expect("the sessions' latest use is read")
 }
 
 #[test]
@@ -161,7 +164,8 @@ fn a_sign_out_or_a_reset_on_one_replica_ends_the_session_on_another() {
     let other = a.start("ada", "Ada", vec![], T0);
     assert!(b.find(&key, T0).is_some());
     assert!(b.find(&other, T0).is_some());
-    a.end(&key, Ending::new(Ended::SignOut, "ada", T0));
+    a.end(&key, Ending::new(Ended::SignOut, "ada", T0))
+        .expect("the end is made");
     // Within the recheck, b may still serve what it holds; past it, no.
     assert!(b.find(&key, T0 + RECHECK_NS).is_none());
     assert_eq!(
@@ -287,6 +291,65 @@ impl SessionStore for Away {
 
 fn over(store: &Arc<Away>) -> Sessions {
     Sessions::keeping(Arc::clone(store) as Arc<dyn SessionStore>, T0)
+        .expect("the sessions' latest use is read")
+}
+
+#[test]
+fn a_start_that_cannot_read_the_latest_use_counts_no_time_away_as_idle() {
+    // Bo last used it 20 minutes before it stopped; it is away 45 minutes,
+    // and its table is away at the moment it starts again.
+    let store = Arc::new(Away::default());
+    let before = over(&store);
+    before.start("bo", "Bo", vec![], T0 - 20 * MINUTE_NS);
+    drop(before);
+    let back = T0 + 45 * MINUTE_NS;
+    store.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Unavailable, never a start that counts no time away: nothing serves
+    // or sweeps until it is read.
+    assert!(Sessions::keeping(Arc::clone(&store) as Arc<dyn SessionStore>, back).is_err());
+    store.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    let started = Sessions::keeping(Arc::clone(&store) as Arc<dyn SessionStore>, back)
+        .expect("read once the table answers");
+    started.sweep(back);
+    assert_eq!(
+        store.inner.kept.lock().unwrap().len(),
+        1,
+        "the time away was counted as Bo's idleness"
+    );
+}
+
+#[test]
+fn an_end_the_table_did_not_make_is_unavailable_and_another_replica_serves_on() {
+    let store = Arc::new(Away::default());
+    let (a, b) = (over(&store), over(&store));
+    let key = a.start("ada", "Ada", vec![], T0);
+    assert!(b.find(&key, T0).is_some());
+    store.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.end(&key, Ending::new(Ended::SignOut, "ada", T0)).is_err());
+    store.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        store.inner.records().is_empty(),
+        "no record of an end not made"
+    );
+    assert!(b.find(&key, T0 + RECHECK_NS).is_some());
+    assert!(a.find(&key, T0 + RECHECK_NS).is_some());
+}
+
+#[test]
+fn an_end_the_table_did_not_make_leaves_this_replicas_copy_serving() {
+    // Access spec, "a copy this replica holds within both bounds stands"
+    // while the table is away: an end that was not made takes nothing from
+    // this replica either, so it does not answer the person as signed out
+    // while the others serve on.
+    let store = Arc::new(Away::default());
+    let a = over(&store);
+    let key = a.start("ada", "Ada", vec![], T0);
+    store.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.end(&key, Ending::new(Ended::SignOut, "ada", T0)).is_err());
+    assert!(
+        a.find(&key, T0 + crate::clock::SECOND_NS).is_some(),
+        "the copy held here stands while the table is away"
+    );
 }
 
 #[test]
@@ -368,6 +431,7 @@ fn until_sign_out(store: &Arc<InMemory>, now_ns: i64) -> Sessions {
         now_ns,
         SessionBounds::UNTIL_SIGN_OUT,
     )
+    .expect("the sessions' latest use is read")
 }
 
 #[test]
@@ -590,7 +654,7 @@ fn a_row_kept_before_the_bounds_were_stored_is_counted_by_the_ruled_bounds() {
             .parse()
             .unwrap()
     };
-    let ruled = Counted::by(&SessionBounds::RULED, 0);
+    let ruled = Counted::by(&SessionBounds::DEFAULT, 0);
     assert_eq!(
         Counted {
             idle_ns: default("counted_idle_ns"),

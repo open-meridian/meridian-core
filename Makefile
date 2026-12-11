@@ -25,7 +25,7 @@ help:
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
 	@echo "  make check-structure  the code-structure rules: S1, S2, S3, S4, S5, S7, S10, S13"
-	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
+	@echo "  make report-build   what a one-line change to each crate rebuilds and costs, and the sizes (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
 	@echo "  make test-store     run the Postgres store's tests against Postgres"
@@ -210,7 +210,7 @@ e2e-harness: $(E2E_HARNESS_TARGET)
 		|| { echo "e2e-harness FAILED: $$not is no harness suite; they are $(HARNESS_SUITES)" >&2; exit 1; }
 stage-first-run:  gate-begin-first-run e2e-first-run e2e-first-run-brought e2e-first-run-oidc
 	@$(GATE) end first-run
-stage-image:      gate-begin-image check-nats-permissions check-image-version
+stage-image:      gate-begin-image check-nats-permissions check-image-version check-image-notices
 	@$(GATE) end image
 stage-lint:       gate-begin-lint lint check-leftovers-end
 	@$(GATE) end lint
@@ -292,6 +292,8 @@ PRE_PUSH_MAP := \
 	deploy/chart/*=chart \
 	tools/check_kubernetes_rights.py=chart \
 	Dockerfile=image \
+	tools/notices/*=image \
+	tools/notices-check.sh=image \
 	deploy/nats/*=image
 # The fast gate's budgets, GB above the start as GATE_BUDGETS; the rust stage
 # is charged like the compile, and the stages after it above what it left.
@@ -316,11 +318,15 @@ pre-push:
 # REPORT_BUILD_RUNS times in the gate's profile over the gate's cargo caches,
 # and the binaries linked again, the time compiling and the time linking, and
 # the peak disk, as medians (tools/report_build.py, which also reads what a
-# proto file's change would rebuild: `report_build.py protos`). Its figures
-# are private: run it with nothing else building, and keep them out of CI's
-# output; they are written under .gate/report-build/.
+# proto file's change would rebuild: `report_build.py protos`), and each
+# binary's text, each library's rlib and each member's source lines. Its
+# figures are private: run it with nothing else building, and keep them out
+# of CI's output; they are written under .gate/report-build/. The build
+# host's nightly runs the same under the build lock and compares the figures
+# with their baselines (tools/report-build-nightly.sh; `report_build.py
+# compare`).
 REPORT_BUILD_LABEL ?= report
-REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config dashboard sidecar
+REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config member sidecar dashboard-base dashboard-pages
 REPORT_BUILD_RUNS ?= 3
 report-build:
 	@$(PY) tools/report_build.py --self-test >/dev/null
@@ -348,7 +354,7 @@ pre-push-chart:    gate-begin-chart chart-check
 	@$(GATE) end chart
 pre-push-contract: gate-begin-contract check-leftovers check-reference-cases interop e2e-book
 	@$(GATE) end contract
-pre-push-image:    gate-begin-image check-nats-permissions check-image-version
+pre-push-image:    gate-begin-image check-nats-permissions check-image-version check-image-notices
 	@$(GATE) end image
 
 fast-rust:
@@ -677,15 +683,20 @@ check-breaking:
 VERDICT := --output type=cacheonly
 
 # Published vulnerabilities in anything the workspace links, from RustSec,
-# read fresh each run. Every exception is in deny.toml with its reason.
+# read fresh each run, and the licences its crates carry (S10: deny.toml's
+# [licenses] allow-list). Every exception is in deny.toml with its reason.
 # A failure says which it is: a finding names its advisory (cargo-deny's
 # error[vulnerability], [unsound], [unmaintained] or [yanked], with its
-# RUSTSEC id), and anything else -- a download that failed, the database
+# RUSTSEC id) or the crate whose licence is not allowed (error[rejected] or
+# [unlicensed]), and anything else -- a download that failed, the database
 # not fetched -- is said as that, never as a vulnerability.
 advisories:
 	@out=$$($(DOCKER) build -f Dockerfile.rust $(FETCHED) --target advisories --progress=plain $(VERDICT) . 2>&1) \
-		&& { echo "advisories OK: no published vulnerability reaches the workspace unexplained"; exit 0; }; \
-	if printf '%s\n' "$$out" | grep -qE 'error\[(vulnerability|unsound|unmaintained|yanked|notice)\]'; then \
+		&& { echo "advisories OK: no published vulnerability reaches the workspace unexplained, and every crate's licence is on deny.toml's list"; exit 0; }; \
+	if printf '%s\n' "$$out" | grep -qE 'error\[(rejected|unlicensed)\]'; then \
+		echo "advisories FAILED: a crate's licence is not on deny.toml's [licenses] allow-list (S10); read it, then add it there with its reason:" >&2; \
+		printf '%s\n' "$$out" | grep -A3 -E 'error\[(rejected|unlicensed)\]' | grep -oE 'error\[[a-z]+\]: .*|[^ /]+/Cargo.toml|license = .*' | sort -u | cut -c1-200 >&2; \
+	elif printf '%s\n' "$$out" | grep -qE 'error\[(vulnerability|unsound|unmaintained|yanked|notice)\]'; then \
 		echo "advisories FAILED: a published vulnerability reaches this workspace:" >&2; \
 		printf '%s\n' "$$out" | grep -oE 'error\[[a-z]+\]: .*|RUSTSEC-[0-9]{4}-[0-9]{4}' | sort -u | cut -c1-200 >&2; \
 	else \
@@ -1268,7 +1279,7 @@ e2e-cluster-upgrade:
 # Its base is the last published chart whose pods ran as root and wrote
 # those volumes as root, the crossing it tests, whatever E2E_UPGRADE_VERSION
 # the other upgrade runs are given.
-# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
+# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
 E2E_HOST_PATHS_BASE = 0.1.852
@@ -1299,7 +1310,12 @@ e2e-cluster-host-paths:
 # CoreDNS is restarted once it is made. k3d adds the name after CoreDNS has
 # started, and CoreDNS reads that file through a mount that never updates:
 # without the restart the name resolves to nothing on a runner, and to the
-# desktop's own answer on a laptop, which hides the defect.
+# desktop's own answer on a laptop, which hides the defect. With the airgap
+# tarball (E2E_K3S_AIRGAP), CoreDNS's image is handed to every node first, as
+# the chart's are (e2e/cluster/image-load.sh, from the host's Docker, where
+# tools/ci-k3s-images.sh loaded it from the tarball): the restarted pod,
+# placed on any node, pulls nothing, where before one placed on a node whose
+# own import had not ended pulled it from Docker Hub.
 #
 # The cluster is never put in this machine's kubeconfig, and the current
 # context is never switched to it (on 2026-10-28 a run left a person's
@@ -1495,7 +1511,9 @@ e2e-cluster-k3d:
 	&& ready "kube-system's deployments to exist: $(E2E_K3D_SYSTEM)" kubectl -n kube-system get deployment $(E2E_K3D_SYSTEM) \
 	&& ready "kube-system's deployments to be available" kubectl -n kube-system wait --for=condition=Available --timeout=10s deployment $(E2E_K3D_SYSTEM) \
 	&& ready "every API group to be discoverable" kubectl api-resources \
-	&& kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
+	&& $(if $(E2E_K3S_AIRGAP),coredns=$$(kubectl -n kube-system get deployment coredns -o jsonpath='{.spec.template.spec.containers[0].image}') \
+		&& e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER) "$$coredns" &&) \
+	kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
 	&& ready "CoreDNS to come back from its restart" kubectl -n kube-system rollout status deploy/coredns --timeout=10s \
 	&& ready "every node Ready, its container running and not restarting for $(E2E_K3D_STEADY_SECONDS)s" \
 		env E2E_K3D_STEADY_SECONDS=$(E2E_K3D_STEADY_SECONDS) e2e/cluster/nodes-steady.sh $(E2E_K3D_CLUSTER) "$$steady" \
@@ -1560,8 +1578,8 @@ e2e-cluster-backup: backup-cli-image $(if $(E2E_BACKUP_RUNTIME),,runtime-image a
 	case "$$ctx" in k3d-*|kind-*) ;; \
 	*) echo "e2e-cluster-backup: the kube context is '$$ctx', which is not a k3d or kind cluster's. It installs, wipes and restores: run it on a cluster made for it, make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-backup" >&2; exit 1;; esac
 	@echo "e2e-cluster-backup: building the backup image, and the database's with pgBackRest for its WAL archive"
-	@$(DOCKER) build -q -t $(E2E_BACKUP_IMAGE) deploy/backup >/dev/null
-	@$(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null
+	@$(DOCKER) build -q -t $(E2E_BACKUP_IMAGE) -f deploy/backup/Dockerfile . >/dev/null
+	@$(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) -f deploy/database/Dockerfile . >/dev/null
 	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_BACKUP_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_BACKUP_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_BACKUP_IMAGE) $(E2E_POSTGRES_IMAGE) $(E2E_CHART_IMAGES),:)
 	@kubectl delete namespace $(E2E_BACKUP_NAMESPACE) --ignore-not-found --wait >/dev/null 2>&1
 	@rm -f .e2e-backup-claims.jsonl .e2e-backup-figures.jsonl
@@ -1699,7 +1717,7 @@ e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-imag
 	@ctx="$$(kubectl config current-context 2>/dev/null)"; \
 	case "$$ctx" in k3d-*|kind-*) ;; \
 	*) echo "e2e-cluster-failover: the kube context is '$$ctx', which is not a k3d or kind cluster's. It stops, pauses and cuts nodes: run it on a cluster made for it, make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-failover" >&2; exit 1;; esac
-	@$(if $(filter tolerant,$(PROFILE)),:,echo "e2e-cluster-failover: building the database's image under Patroni" && $(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) deploy/database >/dev/null)
+	@$(if $(filter tolerant,$(PROFILE)),:,echo "e2e-cluster-failover: building the database's image under Patroni" && $(DOCKER) build -q -t $(E2E_POSTGRES_IMAGE) -f deploy/database/Dockerfile . >/dev/null)
 	@$(if $(E2E_FAILOVER_DRIVEN),printf 'FROM %s\nUSER 10001:0\n' "$(INTEROP_IMAGE)" | $(DOCKER) build -q -t $(E2E_DRIVER_IMAGE) - >/dev/null \
 		|| { echo "e2e-cluster-failover: the write driver's image did not build on $(INTEROP_IMAGE)" >&2; exit 1; },:)
 	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE)) $(E2E_CHART_IMAGES) $(if $(filter tolerant,$(PROFILE)),,$(E2E_POSTGRES_IMAGE)) $(if $(E2E_FAILOVER_DRIVEN),$(E2E_DRIVER_IMAGE)),:)
@@ -1775,10 +1793,13 @@ IMAGES ?= build
 MERIDIAN_VERSION ?=
 VERSION_ARG = $(if $(MERIDIAN_VERSION),--build-arg MERIDIAN_VERSION=$(MERIDIAN_VERSION))
 # Where CI's images jobs push the release candidate (ruling 1071), on a
-# builder that pushes: the build that loads the runtime and analytics images
-# for the run's jobs to test also pushes them there, by digest and untagged,
-# and says what it pushed in .candidate-<image>.json
-# (tools/release-candidate.sh). Empty, as everywhere but CI, it only loads.
+# builder that pushes: the build pushes the runtime and analytics images
+# there, by digest and untagged, with their bills of materials (below), and
+# says what it pushed in .candidate-<image>.json (tools/release-candidate.sh);
+# the run's jobs test that image, pulled back by its digest
+# (candidate_load). Pushed first because BuildKit's docker exporter, which
+# loads an image, exports no attestation. Empty, as everywhere but CI, the
+# build only loads.
 CANDIDATE_REGISTRY ?=
 comma := ,
 # GitHub's cache, for sccache in Dockerfile.rust's compiles (ruling 1104;
@@ -1799,9 +1820,17 @@ FETCHED = $(if $(CI_TOOLS),--build-context fetched=$(CI_TOOLS))
 # nextest's profile for the test runs (tools/run-tests.sh): CI sets ci, which
 # retries a failed test once and names one that then passes flaky.
 NEXTEST_PROFILE ?= default
-candidate = $(if $(CANDIDATE_REGISTRY),--output type=docker$(comma)name=$(1) \
+# The SBOM scanner BuildKit runs for each image core publishes (ruling
+# 1102), at a pinned release by its digest: the release candidate's below,
+# and publish's for the images it builds, which read it from here.
+SBOM_GENERATOR := docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+candidate = $(if $(CANDIDATE_REGISTRY),\
 	--output type=image$(comma)name=$(CANDIDATE_REGISTRY)/$(2)$(comma)push-by-digest=true$(comma)name-canonical=true$(comma)push=true \
+	--attest type=sbom$(comma)generator=$(SBOM_GENERATOR) \
 	--metadata-file .candidate-$(2).json,-t $(1))
+candidate_load = $(if $(CANDIDATE_REGISTRY),pushed="$(CANDIDATE_REGISTRY)/$(2)@$$(jq -r '."containerimage.digest"' .candidate-$(2).json)" \
+	&& $(DOCKER) pull -q "$$pushed" >/dev/null && $(DOCKER) tag "$$pushed" $(1) \
+	|| { echo "$(2) FAILED: the release candidate pushed to $(CANDIDATE_REGISTRY) could not be pulled back to test" >&2; exit 1; },true)
 ifeq ($(filter build pulled built,$(IMAGES)),)
 $(error IMAGES is build, pulled or built, not "$(IMAGES)")
 endif
@@ -1845,11 +1874,13 @@ runtime-image:
 	@began=$$(date +%s); $(DOCKER) build --progress=plain $(VERSION_ARG) $(FETCHED) $(SCCACHE_SECRETS) $(call candidate,$(RUNTIME_IMAGE),meridian-runtime) . >.runtime-image.log 2>&1 \
 		|| { echo "runtime-image FAILED: the runtime image did not build. The last 40 lines, and the whole of it in .runtime-image.log:" >&2; \
 		     tail -n 40 .runtime-image.log | cut -c1-400 >&2; exit 1; }; \
+		$(call candidate_load,$(RUNTIME_IMAGE),meridian-runtime); \
 		cached="$$(grep -oE 'Cache (hits|misses) +[0-9]+' .runtime-image.log | head -n 2 | tr -s ' ' | paste -sd ',' -)"; \
 		echo "runtime-image: built in $$(( $$(date +%s) - began ))s$${cached:+ (sccache: $$cached)}"
 
 analytics-image:
 	@began=$$(date +%s); $(DOCKER) build -q $(VERSION_ARG) $(FETCHED) $(SCCACHE_SECRETS) --target analytics $(call candidate,$(ANALYTICS_IMAGE),meridian-analytics) . >/dev/null \
+		&& { $(call candidate_load,$(ANALYTICS_IMAGE),meridian-analytics); } \
 		&& echo "analytics-image: built in $$(( $$(date +%s) - began ))s"
 
 harness-image:
@@ -2857,6 +2888,32 @@ check-image-version: version-check-image
 		|| { echo "check-image-version FAILED: the image's label says '$$label', built as $(IMAGE_VERSION_CHECK)" >&2; docker rmi -f $(IMAGE_VERSION_TAG) >/dev/null; exit 1; }; \
 	docker rmi -f $(IMAGE_VERSION_TAG) >/dev/null; \
 	echo "check-image-version OK: every binary in an image built as $(IMAGE_VERSION_CHECK) says so, and so does its label"
+
+# The third-party notices the runtime and analytics images ship (S10), read
+# from the built images as they run: core's LICENSE and NOTICE, the notices
+# Dockerfile's `notices` stage generated for exactly the binaries each
+# holds (tools/notices/generate.sh), with AWS-LC's and aws-lc-rs's NOTICE
+# texts, which their packages omit (tools/notices/extra.tsv), and the Rust
+# standard library's. The Alpine images' are checked where they are built
+# and published (tools/notices-check.sh in publish).
+check-image-notices: runtime-image analytics-image
+	@tools/notices-check.sh $(RUNTIME_IMAGE) meridian-runtime
+	@tools/notices-check.sh $(ANALYTICS_IMAGE) meridian-analytics
+	@for image in $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE); do \
+		docker run --rm --entrypoint sh $$image -c '\
+			grep -q "^aws-lc-rs 1\.[0-9.]*: NOTICE" /usr/share/doc/meridian/THIRD_PARTY_NOTICES \
+			&& grep -q "^AWS-LC$$" /usr/share/doc/meridian/THIRD_PARTY_NOTICES \
+			&& grep -q "Copyright notices for The Rust Standard Library" /usr/share/doc/meridian/rust-std/COPYRIGHT-library.html' \
+			|| { echo "check-image-notices FAILED: $$image's notices lack AWS-LC's or aws-lc-rs's NOTICE, or the Rust standard library's" >&2; exit 1; }; \
+	done
+	@bins="$$(docker run --rm --entrypoint sh $(RUNTIME_IMAGE) -c 'cd /usr/local/bin && ls meridian-*')"; \
+	line="$$(docker run --rm --entrypoint sh $(RUNTIME_IMAGE) -c 'grep -m1 "^Generated by" /usr/share/doc/meridian/THIRD_PARTY_NOTICES')"; \
+	[ -n "$$bins" ] || { echo "check-image-notices FAILED: the runtime image holds no binaries, so the check would prove nothing" >&2; exit 1; }; \
+	for bin in $$bins; do \
+		case " $$line " in *" $$bin "*) ;; \
+		*) echo "check-image-notices FAILED: the runtime's notices were not generated for $$bin, which it ships: $$line" >&2; exit 1;; esac; \
+	done
+	@echo "check-image-notices OK: the runtime and analytics images ship core's LICENSE and NOTICE, notices generated for every binary they ship with AWS-LC's, and the standard library's"
 
 chart-check:
 	# A key written twice is not an error to YAML or to Helm: the second wins

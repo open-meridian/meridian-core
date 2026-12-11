@@ -292,9 +292,15 @@ async fn extend(
         Present::Gone(why) => {
             tracing::info!(subject = %session.subject, why, "a session ended: its person is gone");
             app.sessions.record(&record(Outcome::PersonNotFound));
-            app.sessions
-                .end(key, Ending::new(Ended::PersonNotFound, "", now));
-            Err(None)
+            // Ended only once the table has removed it: otherwise said as
+            // unavailable, not as ended (S25).
+            match app
+                .sessions
+                .end(key, Ending::new(Ended::PersonNotFound, "", now))
+            {
+                Ok(()) => Err(None),
+                Err(unavailable) => Err(Some(unavailable)),
+            }
         }
         Present::Unreachable(failed) => {
             tracing::warn!(%failed, "a session's directory could not be asked");
@@ -535,7 +541,7 @@ fn facts(app: &App, session: &Session, now: i64, outcome: Option<Outcome>) -> se
         "absolute_ends_at_ms": bounds.absolute_end(session) / 1_000_000,
         "now_ms": now / 1_000_000,
         "extends": can_extend(app) && !at_cap(app, session),
-        "opens_directory": through_provider(app).is_some(),
+        "extends_in_window": through_provider(app).is_some(),
         "name": session.display_name,
         "outcome": outcome.map(Outcome::as_str),
     })

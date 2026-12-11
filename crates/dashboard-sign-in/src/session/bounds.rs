@@ -2,7 +2,7 @@
 //! [`super::Sessions`]: what the session's ends, the removal of lapsed rows,
 //! the check of a response still open, the warning, the session's facts and
 //! both session cookies read, so no part of the dashboard counts a session
-//! by numbers of its own (decisions/015). By default the ruled numbers; in a
+//! by numbers of its own (decisions/015). By default its numbers; in a
 //! development deployment that keeps sessions until sign-out, 400 days
 //! (decisions/015, amended 2026-12-10).
 
@@ -39,7 +39,7 @@ pub struct SessionBounds {
 impl SessionBounds {
     /// Decisions/015's numbers: 30 minutes idle, 12 hours absolute, the
     /// 7-day cap, the warnings 10 and 2 minutes ahead.
-    pub const RULED: Self = Self {
+    pub const DEFAULT: Self = Self {
         idle_ns: IDLE_NS,
         absolute_ns: ABSOLUTE_NS,
         cap_ns: EXTENSION_CAP_NS,
@@ -49,9 +49,9 @@ impl SessionBounds {
 
     /// Sessions until sign-out, in a development deployment (decisions/015,
     /// amended 2026-12-10): idle, absolute and the cap each 400 days, so a
-    /// session ends at sign-out or 400 days after sign-in; the warnings as
-    /// ruled. Long bounds, not absent ones: nothing learns a session without
-    /// an end, and the table stays bounded.
+    /// session ends at sign-out or 400 days after sign-in; the warnings
+    /// unchanged. Long bounds, not absent ones: nothing learns a session
+    /// without an end, and the table stays bounded.
     pub const UNTIL_SIGN_OUT: Self = Self {
         idle_ns: UNTIL_SIGN_OUT_NS,
         absolute_ns: UNTIL_SIGN_OUT_NS,
@@ -67,7 +67,7 @@ impl SessionBounds {
     /// too, rather than being read as either.
     pub fn at_start(development: bool, until_sign_out: Option<&str>) -> Result<Self, String> {
         match until_sign_out.unwrap_or("") {
-            "" | "false" => Ok(Self::RULED),
+            "" | "false" => Ok(Self::DEFAULT),
             "true" if development => Ok(Self::UNTIL_SIGN_OUT),
             "true" => Err(format!(
                 "{UNTIL_SIGN_OUT_VAR} is on and this deployment is not for development: \
@@ -122,7 +122,7 @@ impl SessionBounds {
 
 impl Default for SessionBounds {
     fn default() -> Self {
-        Self::RULED
+        Self::DEFAULT
     }
 }
 
@@ -168,7 +168,7 @@ impl Counted {
 /// release before it counted by anything else.
 impl Default for Counted {
     fn default() -> Self {
-        Self::by(&SessionBounds::RULED, 0)
+        Self::by(&SessionBounds::DEFAULT, 0)
     }
 }
 
@@ -178,19 +178,19 @@ mod tests {
     use crate::clock::{HOUR_NS, MINUTE_NS};
 
     #[test]
-    fn the_default_bounds_are_the_ruled_numbers() {
-        let ruled = SessionBounds::default();
-        assert_eq!(ruled, SessionBounds::RULED);
-        assert_eq!(ruled.idle_ns, 30 * MINUTE_NS);
-        assert_eq!(ruled.absolute_ns, 12 * HOUR_NS);
-        assert_eq!(ruled.cap_ns, 7 * 24 * HOUR_NS);
-        assert_eq!(ruled.absolute_warning_ns, 10 * MINUTE_NS);
-        assert_eq!(ruled.idle_warning_ns, 2 * MINUTE_NS);
-        assert_eq!(ruled.cookie_max_age_s(), 7 * 24 * 60 * 60);
+    fn the_default_bounds_are_decisions_015s_numbers() {
+        let default_bounds = SessionBounds::default();
+        assert_eq!(default_bounds, SessionBounds::DEFAULT);
+        assert_eq!(default_bounds.idle_ns, 30 * MINUTE_NS);
+        assert_eq!(default_bounds.absolute_ns, 12 * HOUR_NS);
+        assert_eq!(default_bounds.cap_ns, 7 * 24 * HOUR_NS);
+        assert_eq!(default_bounds.absolute_warning_ns, 10 * MINUTE_NS);
+        assert_eq!(default_bounds.idle_warning_ns, 2 * MINUTE_NS);
+        assert_eq!(default_bounds.cookie_max_age_s(), 7 * 24 * 60 * 60);
     }
 
     #[test]
-    fn until_sign_out_idle_absolute_and_the_cap_are_each_400_days_and_the_warnings_as_ruled() {
+    fn until_sign_out_idle_absolute_and_the_cap_are_each_400_days_and_the_warnings_unchanged() {
         let long = SessionBounds::UNTIL_SIGN_OUT;
         let days_400 = 400 * 24 * HOUR_NS;
         assert_eq!(
@@ -203,15 +203,15 @@ mod tests {
     }
 
     #[test]
-    fn a_dashboard_starts_on_the_ruled_bounds_unless_the_value_is_on_in_development() {
-        let ruled = Ok(SessionBounds::RULED);
-        assert_eq!(SessionBounds::at_start(false, None), ruled);
+    fn a_dashboard_starts_on_the_default_bounds_unless_the_value_is_on_in_development() {
+        let default_bounds = Ok(SessionBounds::DEFAULT);
+        assert_eq!(SessionBounds::at_start(false, None), default_bounds);
         assert_eq!(
             SessionBounds::at_start(true, None),
-            ruled,
+            default_bounds,
             "development alone changes no bound"
         );
-        assert_eq!(SessionBounds::at_start(true, Some("false")), ruled);
+        assert_eq!(SessionBounds::at_start(true, Some("false")), default_bounds);
         assert_eq!(
             SessionBounds::at_start(true, Some("true")),
             Ok(SessionBounds::UNTIL_SIGN_OUT)

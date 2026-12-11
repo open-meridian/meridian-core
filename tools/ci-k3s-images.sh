@@ -24,7 +24,8 @@
 #   ci-k3s-images.sh fetch DIR TAG   each in DIR, fetched where missing or
 #                                    not matching its digest
 #   ci-k3s-images.sh load DIR TAG    the node image and k3d's into Docker,
-#                                    the tarball checked; prints its path
+#                                    the tarball checked, and k3s's system
+#                                    images from it; prints its path
 #   ci-k3s-images.sh rows            the Makefile's k3s's rows, one per
 #                                    architecture, as a JSON matrix for main's
 #                                    cargo-cache workflow, which keeps each
@@ -150,6 +151,15 @@ load)
 		docker load -q -i "$dir/$(saved_as "$image")" >&2
 		docker image inspect "$image" >/dev/null
 	done
+	# k3s's system images too, from the tarball every node imports, so the
+	# bring-up hands CoreDNS to every node itself before it restarts it:
+	# a restarted CoreDNS placed on a node whose own import had not ended
+	# pulled it from Docker Hub (4 of 52 three-agent jobs, 2026-11-24).
+	if command -v zstd >/dev/null 2>&1; then
+		zstd -dc "$file" | docker load -q >&2
+	else
+		docker load -q -i "$file" >&2
+	fi
 	echo "$file"
 	;;
 rows)

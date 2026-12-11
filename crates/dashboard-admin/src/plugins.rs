@@ -870,6 +870,7 @@ pub(crate) fn level_to_open(
 async fn may_open<'a>(
     app: &'a Admin,
     instance: &str,
+    asked: &axum::http::Uri,
     headers: &HeaderMap,
     named: Option<&str>,
     stopped_too: bool,
@@ -893,7 +894,9 @@ async fn may_open<'a>(
         cookie(app, headers, SESSION_COOKIE),
         crate::admin::session_of(app, headers),
     ) else {
-        return Err(Box::new(redirect("/sign-in")));
+        // Back to the page asked for once signed in: its level, tab and
+        // path kept.
+        return Err(Box::new(crate::admin::to_sign_in_from(&asked.to_string())));
     };
     let Some(plugins) = app.plugins.as_deref() else {
         return Err(Box::new(refused(
@@ -942,11 +945,12 @@ pub async fn frame(
     State(app): State<Arc<Admin>>,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
     let named = asked.get("level").map(String::as_str);
     let (_, session, access, level, plugins, running) =
-        match may_open(&app, &instance, &headers, named, true).await {
+        match may_open(&app, &instance, &uri, &headers, named, true).await {
             Ok(allowed) => allowed,
             Err(refusal) => return *refusal,
         };
@@ -1403,11 +1407,12 @@ pub async fn open(
     State(app): State<Arc<Admin>>,
     Path(instance): Path<String>,
     Query(asked): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
     let named = asked.get("level").map(String::as_str);
     let (key, _, _, level, plugins, _) =
-        match may_open(&app, &instance, &headers, named, false).await {
+        match may_open(&app, &instance, &uri, &headers, named, false).await {
             Ok(allowed) => allowed,
             Err(refusal) => return *refusal,
         };
