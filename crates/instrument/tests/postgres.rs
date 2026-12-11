@@ -1065,3 +1065,6 @@ fn every_company_version_is_kept_once_and_an_identifier_it_carried_finds_it() {
 
 #[path = "postgres/change_log.rs"]
 mod change_log;
+
+#[path = "postgres/transaction.rs"]
+mod transaction;
