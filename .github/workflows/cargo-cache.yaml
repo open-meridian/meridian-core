@@ -9,7 +9,8 @@
 # current: on every merge, the runtime image built as runtime-image builds it
 # over the newest caches, and the caches it leaves saved under the lock's key.
 # And the CLI's e2e image, which ci's backup run restores with, built once
-# per commit of meridian-cli's main and kept here for the same reason.
+# per commit of the release tools/ci-cli.txt pins and kept here for the same
+# reason.
 # It checks nothing and gates nothing: ci's images job builds the same.
 name: cargo-cache
 
@@ -78,9 +79,15 @@ jobs:
         with:
           path: workspace/meridian-core
 
+      # The CLI's release ci's backup run reads (tools/ci-cli.txt).
+      - name: The CLI's release
+        id: cli-pin
+        run: echo "ref=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' tools/ci-cli.txt | sed '/^$/d' | head -n 1)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/meridian-cli
+          ref: ${{ steps.cli-pin.outputs.ref }}
           persist-credentials: false
           path: workspace/meridian-cli
 

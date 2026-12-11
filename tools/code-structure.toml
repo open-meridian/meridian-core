@@ -69,6 +69,9 @@ licence_scan = []
 [pins_refs]
 "steps.sdk.outputs.ref" = "tools/ci-sdk.txt"
 "needs.tier.outputs.sdk_ref" = "tools/ci-sdk.txt"
+"needs.tier.outputs.cli_ref" = "tools/ci-cli.txt"
+"steps.cli-pin.outputs.ref" = "tools/ci-cli.txt"
+"needs.tier.outputs.platform" = "tools/ci-platform.txt"
 
 # S10: what each image core publishes ships beside its binaries: core's
 # LICENSE and NOTICE, and the bundled UI kit's own (meridian-ui, Apache-2.0).

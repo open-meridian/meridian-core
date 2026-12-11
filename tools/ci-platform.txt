@@ -1,0 +1,5 @@
+# The meridian-platform commit core's cluster runs start the real platform
+# from: a full SHA, so a commit to the platform's main never changes what
+# core's CI passes or fails. ci's tier job reads it; a change moves it to a
+# newer commit of the platform's main in its own diff.
+13d6a1ac4b0d508e624dad9792d936bde5e057b9

@@ -453,8 +453,8 @@ def main():
     os.chmod(workdir, 0o777)
 
     # Whether this CLI backs up plugins' storage (ruling 828), which core's
-    # CI meets at meridian-cli's main: until that lands there, the store is
-    # left out of this run, and said so.
+    # CI meets at the release tools/ci-cli.txt pins: until that release
+    # carries it, the store is left out of this run, and said so.
     stores = "plugin's storage" in cli(workdir, "backup", "--help").stdout
     if not stores:
         print("    skipped: this meridian does not back up plugins' storage yet", flush=True)

@@ -87,11 +87,9 @@ jobs:
     name: ci-tier
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    env:
-      # A pull request from a fork gets no secret, so it reads no platform.
-      PLATFORM_APP: ${{ secrets.MERIDIAN_PLATFORM_APP_ID != '' && secrets.MERIDIAN_PLATFORM_APP_KEY != '' }}
     outputs:
       cli: ${{ steps.inputs.outputs.cli }}
+      cli_ref: ${{ steps.inputs.outputs.cli_ref }}
       platform: ${{ steps.inputs.outputs.platform }}
       sdk: ${{ steps.inputs.outputs.sdk }}
       sdk_ref: ${{ steps.inputs.outputs.sdk_ref }}
@@ -153,53 +151,34 @@ jobs:
           SDK_REF: ${{ inputs.sdk_ref }}
         run: tools/ci-sdk.sh "$SDK_REF"
 
-      # A token for meridian-platform alone, read only, as the cluster jobs
-      # mint theirs; one that cannot be had leaves the platform unread.
-      - id: app-token
-        if: env.PLATFORM_APP == 'true'
-        continue-on-error: true
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.MERIDIAN_PLATFORM_APP_ID }}
-          private-key: ${{ secrets.MERIDIAN_PLATFORM_APP_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: meridian-platform
-          # Revoked by our own bounded step after its last use, not by the
-          # action's post step, which waits out the job's limit on a runner
-          # whose network died.
-          skip-token-revoke: true
-
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.2
 
       # Each read bounded, and none fails the run: an input not read is
-      # said, empty, and read by the jobs as before.
+      # said, empty, and the jobs read its pin. The CLI is the release
+      # tools/ci-cli.txt pins and the platform the commit tools/ci-platform.txt
+      # pins, as the SDK is tools/ci-sdk.txt's, so a commit to either's main
+      # never changes what this run passes or fails.
       - name: The run's outside inputs
         id: inputs
         working-directory: workspace/meridian-core
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
-          PLATFORM_TOKEN: ${{ steps.app-token.outputs.token }}
           OWNER: ${{ github.repository_owner }}
           SDK_REF: ${{ steps.sdk.outputs.ref }}
         run: |
           read_sha() { timeout 20 gh api "repos/$OWNER/$1/commits/$2" --jq .sha 2>/dev/null || true; }
-          cli=$(read_sha meridian-cli main)
-          platform=""
-          [ -z "$PLATFORM_TOKEN" ] || platform=$(GH_TOKEN="$PLATFORM_TOKEN" read_sha meridian-platform main)
-          # The platform's token is read by nothing after this: revoked
-          # here, bounded inside this step's limit, never failing the run.
-          revoke() { timeout 10 curl -fsS -o /dev/null -X DELETE -H @- -H 'Accept: application/vnd.github+json' \
-            "$GITHUB_API_URL/installation/token" <<< "Authorization: Bearer $1"; }
-          [ -z "$PLATFORM_TOKEN" ] || revoke "$PLATFORM_TOKEN" \
-            || echo "::warning::the platform's token was not revoked; it expires within the hour"
+          pinned() { sed -e 's/#.*//' -e 's/[[:space:]]//g' "tools/$1" | sed '/^$/d' | head -n 1; }
+          cli_ref=$(pinned ci-cli.txt)
+          cli=$(read_sha meridian-cli "$cli_ref")
+          platform=$(pinned ci-platform.txt)
           sdk=$(read_sha meridian-python "$SDK_REF")
           published=$(sed -n 's/^E2E_PUBLISHED_CHART ?= *//p' Makefile)
           chart=$(timeout 40 helm show chart "$published" 2>/dev/null | sed -n 's/^version: *//p' || true)
-          python3 tools/ci_tier.py inputs --cli "$cli" --platform "$platform" --sdk "$sdk" --sdk-ref "$SDK_REF" \
-            --chart "$chart" | tee -a "$GITHUB_OUTPUT"
+          python3 tools/ci_tier.py inputs --cli "$cli" --cli-ref "$cli_ref" --platform "$platform" --sdk "$sdk" \
+            --sdk-ref "$SDK_REF" --chart "$chart" | tee -a "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
         if: github.event_name == 'merge_group'
@@ -433,19 +412,19 @@ jobs:
           ref: ${{ needs.tier.outputs.sdk_ref }}
           path: workspace/meridian-python
 
-      # The CLI, public, at its main as the tier job read it, for the backup
-      # run's `meridian backup` and `meridian restore` (task kernel/a-
-      # deployment-is-backed-up-and-restored): the commands a person
-      # restores with, not a stand-in.
+      # The CLI, public, at the release tools/ci-cli.txt pins, as the tier
+      # job read it, for the backup run's `meridian backup` and `meridian
+      # restore` (task kernel/a-deployment-is-backed-up-and-restored): the
+      # commands a person restores with, not a stand-in.
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/meridian-cli
-          ref: ${{ needs.tier.outputs.cli }}
+          ref: ${{ needs.tier.outputs.cli_ref }}
           persist-credentials: false
           path: workspace/meridian-cli
 
       # Its e2e image depends on nothing but that commit, so it is built
-      # once per commit of meridian-cli's main and kept (cargo-cache.yaml
+      # once per commit of that release and kept (cargo-cache.yaml
       # keeps it where every pull request reads it), rather than compiled
       # on every run's longest path.
       - name: The CLI's commit
@@ -1106,8 +1085,8 @@ jobs:
           # whose network died.
           skip-token-revoke: true
 
-      # The real platform, at its main as the tier job read it, as design's
-      # gates read siblings. The token is not left behind for any later step.
+      # The real platform, at the commit tools/ci-platform.txt pins, as the
+      # tier job read it. The token is not left behind for any later step.
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/meridian-platform
@@ -1131,7 +1110,7 @@ jobs:
             || echo "::warning::the platform's token was not revoked; it expires within the hour"
 
       # The runtime and analytics images this run built, and for the backup
-      # run the CLI's, which the images job built from meridian-cli's main.
+      # run the CLI's, which the images job built from tools/ci-cli.txt's release.
       - uses: ./workspace/meridian-core/.github/actions/gate-images
         id: gate-images
         with:

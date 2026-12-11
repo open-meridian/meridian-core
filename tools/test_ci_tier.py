@@ -113,8 +113,8 @@ def planted_reuses() -> list[tuple[str, str]]:
             **candidate()["annotations"], PROOF_PREFIX + "format": "2"}))[0]),
         ("8: a proof for a different tree, under this tree's tag", reused(both(tree=T2))[0]),
         ("8: a proof naming another commit than the one the branch carried", reused(both(commit=OTHER_SHA))[0]),
-        ("9: the CLI's main moved", reused(current={**READ, "cli": "9" * 40})[0]),
-        ("9: the platform's main moved", reused(current={**READ, "platform": "9" * 40})[0]),
+        ("9: the CLI's pinned release moved", reused(current={**READ, "cli": "9" * 40})[0]),
+        ("9: the platform's pinned commit moved", reused(current={**READ, "platform": "9" * 40})[0]),
         ("9: the SDK's branch moved", reused(current={**READ, "sdk": "9" * 40})[0]),
         ("9: a chart was published since", reused(current={**READ, "chart": "0.1.513"})[0]),
         ("9: this run did not read its chart", reused(current={**READ, "chart": ""})[0]),
@@ -343,11 +343,13 @@ def self_test() -> int:
     # The outside inputs: each a full SHA (the chart, a version) or empty;
     # the SDK checked out at its commit where read, at its ref where not.
     sha = "0123456789abcdef0123456789abcdef01234567"
-    read = inputs({"cli": sha, "platform": sha, "sdk": sha, "chart": "0.1.512"}, "v0.43.0")
-    assert (read["sdk_ref"], read["chart"], read["unread"]) == (sha, "0.1.512", ""), read
-    unread = inputs({"cli": "", "platform": "main", "sdk": sha[:12], "chart": "latest"}, "v0.43.0")
+    read = inputs({"cli": sha, "platform": sha, "sdk": sha, "chart": "0.1.512"}, "v0.43.0", "v0.1.68")
+    assert (read["sdk_ref"], read["cli_ref"], read["chart"], read["unread"]) == (sha, sha, "0.1.512", ""), read
+    unread = inputs({"cli": "", "platform": "main", "sdk": sha[:12], "chart": "latest"}, "v0.43.0", "v0.1.68")
     assert [unread[name] for name in INPUTS] == ["", "", "", ""], unread
     assert (unread["sdk_ref"], unread["unread"]) == ("v0.43.0", "cli platform sdk chart"), unread
+    # The CLI unread is checked out at its pinned release, never its main.
+    assert unread["cli_ref"] == "v0.1.68", unread
     # The proof: written by a full, green, first-attempt run, and by no other.
     record, _ = written()
     assert record is not None and record[PROOF_PREFIX + "tree"] == T1 and record[PROOF_PREFIX + "commit"] == HEAD_SHA
