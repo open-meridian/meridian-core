@@ -23,8 +23,8 @@
 //! Bound as a sign-in is (state, nonce, PKCE), under an in-flight kind of its
 //! own and to the session it was begun for; `max_age` set to the 7-day cap.
 //! Whether its answer is accepted -- the same person, authenticated no
-//! earlier than the session's own fresh sign-in -- is the caller's to judge
-//! against that session. Every sign-in is still fresh.
+//! earlier than the moment the session's own fresh sign-in began -- is the
+//! caller's to judge against that session. Every sign-in is still fresh.
 //!
 //! # What is kept
 //!
@@ -88,6 +88,9 @@ pub struct Identity {
     /// The name the directory knows the person by, for the sign-in hint in
     /// their browser: never kept here, and deciding nothing.
     pub login_name: Option<String>,
+    /// When the sign-in it answers began, by this dashboard's clock; 0 for
+    /// an extension's answer.
+    pub sign_in_began_at_ns: i64,
 }
 
 type Provider = CoreClient<
@@ -337,7 +340,10 @@ impl Oidc {
             .authenticated_at_ns
             .ok_or("the directory did not say when this person authenticated")?;
         fresh(authenticated_at, started_at_ns)?;
-        Ok(answered.identity)
+        Ok(Identity {
+            sign_in_began_at_ns: started_at_ns,
+            ..answered.identity
+        })
     }
 
     /// The extension a state was begun for, spent: used once, whatever
@@ -421,6 +427,7 @@ impl Oidc {
                 display_name: display_name(&payload, &subject),
                 groups: groups(&payload, &self.groups_claim),
                 login_name: crate::hint::login_name(&payload),
+                sign_in_began_at_ns: 0,
             },
             authenticated_at_ns,
         })

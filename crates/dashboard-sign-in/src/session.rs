@@ -94,6 +94,21 @@ pub struct Session {
     pub form_token: String,
     /// The bounds its row is counted by, and since when.
     pub counted: Counted,
+    /// When its fresh sign-in began, at a provider; 0 where it was not
+    /// through one. See [`Session::sign_in_began_ns`].
+    pub sign_in_began_at_ns: i64,
+}
+
+impl Session {
+    /// The moment its fresh sign-in began: a provider's answer to "Stay
+    /// signed in" is accepted from no earlier than this, less the skew, as
+    /// the sign-in's own was. The session's start where none is kept.
+    pub fn sign_in_began_ns(&self) -> i64 {
+        match self.sign_in_began_at_ns {
+            0 => self.started_at_ns,
+            began => began,
+        }
+    }
 }
 
 /// How long a session held in memory is served before the table is read
@@ -286,6 +301,19 @@ impl Sessions {
         directory_groups: Vec<String>,
         now_ns: i64,
     ) -> String {
+        self.start_begun_at(subject, display_name, directory_groups, now_ns, 0)
+    }
+
+    /// [`Sessions::start`] for a sign-in through a provider, begun at
+    /// `began_at_ns` ([`Session::sign_in_began_ns`]).
+    pub fn start_begun_at(
+        &self,
+        subject: &str,
+        display_name: &str,
+        directory_groups: Vec<String>,
+        now_ns: i64,
+        began_at_ns: i64,
+    ) -> String {
         let key = token();
         let hash = crate::terminal::hashed(&key);
         let session = Session {
@@ -297,6 +325,7 @@ impl Sessions {
             extended_at_ns: 0,
             form_token: String::new(),
             counted: Counted::by(&self.resumed.bounds, now_ns),
+            sign_in_began_at_ns: began_at_ns,
         };
         if let Some(store) = &self.store {
             if let Err(failed) = blocking(|| store.keep(&hash, &session)) {
@@ -924,8 +953,9 @@ impl SessionStore for InPostgres {
                 "INSERT INTO dashboard_browser_session
                      (session_hash, subject, display_name, directory_groups,
                       signed_in_at_ns, last_seen_at_ns, extended_at_ns,
-                      counted_idle_ns, counted_absolute_ns, counted_cap_ns, counted_since_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                      counted_idle_ns, counted_absolute_ns, counted_cap_ns, counted_since_ns,
+                      sign_in_began_at_ns)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                  ON CONFLICT (session_hash) DO NOTHING",
                 &[
                     &hash,
@@ -939,6 +969,7 @@ impl SessionStore for InPostgres {
                     &session.counted.absolute_ns,
                     &session.counted.cap_ns,
                     &session.counted.since_ns,
+                    &session.sign_in_began_at_ns,
                 ],
             )
             .map_err(crate::database::said)?;
@@ -952,7 +983,7 @@ impl SessionStore for InPostgres {
             .query_opt(
                 "SELECT subject, display_name, directory_groups, signed_in_at_ns, last_seen_at_ns,
                         extended_at_ns, counted_idle_ns, counted_absolute_ns, counted_cap_ns,
-                        counted_since_ns
+                        counted_since_ns, sign_in_began_at_ns
                    FROM dashboard_browser_session WHERE session_hash = $1",
                 &[&hash],
             )
@@ -971,6 +1002,7 @@ impl SessionStore for InPostgres {
                 cap_ns: row.get(8),
                 since_ns: row.get(9),
             },
+            sign_in_began_at_ns: row.get(10),
         }))
     }
 

@@ -2236,7 +2236,7 @@ e2e-dashboard-oidc: network runtime-image
 	$(E2E_OIDC) run --rm -T oidc-runner; \
 	$(E2E_OIDC) run --rm -T oidc-runner stay-begin; \
 	$(E2E_OIDC) stop dashboard >>.e2e-dashboard-oidc.log 2>&1; \
-	echo "UPDATE dashboard_browser_session SET signed_in_at_ns = signed_in_at_ns - 42900000000000;" \
+	echo "UPDATE dashboard_browser_session SET signed_in_at_ns = signed_in_at_ns - 42900000000000, sign_in_began_at_ns = sign_in_began_at_ns - 42900000000000;" \
 		| $(E2E_OIDC) exec -T postgres psql -v ON_ERROR_STOP=1 -U meridian -d meridian >>.e2e-dashboard-oidc.log 2>&1; \
 	$(E2E_OIDC) start dashboard >>.e2e-dashboard-oidc.log 2>&1; \
 	$(E2E_OIDC) run --rm -T oidc-runner stay; \

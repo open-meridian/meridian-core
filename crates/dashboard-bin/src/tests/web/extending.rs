@@ -1,8 +1,8 @@
 //! "Stay signed in" through a firm's provider (decisions/015, amended
 //! 2026-12-09): the press sends a window of its own to the provider with
 //! `prompt=none`, and the answer extends the session only when it is the
-//! session's own person, authenticated no earlier than the session's own
-//! fresh sign-in. Any refusal leaves the session as it was. An extension is
+//! session's own person, authenticated no earlier than the moment the
+//! session's own fresh sign-in began. Any refusal leaves the session as it was. An extension is
 //! not a sign-in.
 //!
 //! The provider is the stand-in of [`super::again`]; its answer is given
@@ -19,8 +19,8 @@ use meridian_domain::v1::{AccessRecords, Permission, UserGroup};
 use tower::ServiceExt;
 
 use super::again::{
-    ben_claims, cookie_pair, get_with, hint_for, param, reshaped, set_cookies, stand_in, Provider,
-    SECRET,
+    authorize_url, ben_claims, cookie_pair, get_with, hint_for, param, reshaped, session_cookie,
+    set_cookies, stand_in, Provider, SECRET,
 };
 use super::{app_with, body_of, T0};
 use crate::admin::App;
@@ -63,6 +63,7 @@ fn records() -> AccessRecords {
 struct Here {
     app: Arc<App>,
     provider: Provider,
+    oidc: Arc<Oidc>,
     table: Arc<InMemory>,
     delegations: Arc<delegation::InMemory>,
 }
@@ -86,11 +87,16 @@ async fn here_by(bounds: SessionBounds) -> Here {
     })
     .await
     .expect("the stand-in is discovered");
+    let oidc = Arc::new(oidc);
     let table = Arc::new(InMemory::default());
     let delegations = Arc::new(delegation::InMemory::default());
-    let (kept, held) = (Arc::clone(&table), Arc::clone(&delegations));
+    let (kept, held, asks) = (
+        Arc::clone(&table),
+        Arc::clone(&delegations),
+        Arc::clone(&oidc),
+    );
     let app = reshaped(app_with(Some(records()), T0, T0), move |sign_in| {
-        sign_in.oidc = Some(Arc::new(oidc));
+        sign_in.oidc = Some(asks);
         sign_in.sessions = Arc::new(Sessions::keeping_by(
             kept as Arc<dyn SessionStore>,
             T0,
@@ -101,6 +107,7 @@ async fn here_by(bounds: SessionBounds) -> Here {
     Here {
         app,
         provider,
+        oidc,
         table,
         delegations,
     }
@@ -128,8 +135,37 @@ impl Here {
                     extended_at_ns: extended,
                     form_token: String::new(),
                     counted: Default::default(),
+                    sign_in_began_at_ns: 0,
                 },
             )
+            .unwrap();
+        key
+    }
+
+    /// Ada signed in through the provider, the sign-in begun at `began` and
+    /// finished at `at`, on this dashboard's sessions and provider, then
+    /// used at T0: her session's token.
+    async fn signed_in_begun(&self, began: i64, at: i64) -> String {
+        let at_clock = |now: i64| {
+            let (asks, kept) = (Arc::clone(&self.oidc), Arc::clone(&self.table));
+            reshaped(app_with(Some(records()), T0, now), move |sign_in| {
+                sign_in.oidc = Some(asks);
+                sign_in.sessions = Arc::new(Sessions::keeping(kept as Arc<dyn SessionStore>, T0));
+            })
+        };
+        let (url, state_cookie) = authorize_url(&at_clock(began), "/sign-in", "").await;
+        self.provider.asked_at(&url);
+        let state = param(&url, "state").expect("a state");
+        let done = get_with(
+            &at_clock(at),
+            &format!("/callback?state={state}&code=c-1"),
+            &state_cookie,
+        )
+        .await;
+        let pair = session_cookie(&done);
+        let key = pair.split_once('=').expect("a cookie").1.to_string();
+        self.table
+            .touch(&crate::terminal::hashed(&key), T0)
             .unwrap();
         key
     }
@@ -432,6 +468,48 @@ async fn an_answer_authenticated_before_the_sessions_sign_in_is_refused() {
         SessionBounds::RULED.absolute_end(&before)
     );
     assert_eq!(outcomes(&h), one("before_sign_in"));
+}
+
+/// Finding 3: the sign-in's own check passed an authentication 60 seconds
+/// before the callback, begun 90 seconds before it; so does the extension.
+#[tokio::test]
+async fn an_answer_the_sign_in_accepted_extends_however_long_the_sign_in_took() {
+    let h = here().await;
+    let signed_in = T0 - ABSOLUTE_NS + 5 * MINUTE;
+    h.provider.answer.lock().unwrap().auth_time_s = (signed_in - 60 * SECOND) / SECOND;
+    let key = h.signed_in_begun(signed_in - 90 * SECOND, signed_in).await;
+    assert_eq!(
+        h.session(&key).started_at_ns,
+        signed_in,
+        "its start unmoved"
+    );
+    let back = answered(&h, &key, "code=c-1").await;
+    assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        T0 + ABSOLUTE_NS
+    );
+}
+
+#[tokio::test]
+async fn an_answer_before_the_sign_in_began_less_the_skew_is_refused() {
+    let h = here().await;
+    let signed_in = T0 - ABSOLUTE_NS + 5 * MINUTE;
+    let began = signed_in - 90 * SECOND;
+    h.provider.answer.lock().unwrap().auth_time_s = (signed_in - 60 * SECOND) / SECOND;
+    let key = h.signed_in_begun(began, signed_in).await;
+    let before = h.session(&key);
+    // An authentication 31 seconds before the begin: past the skew.
+    h.provider.answer.lock().unwrap().auth_time_s = (began - 31 * SECOND) / SECOND;
+    let back = answered(&h, &key, "code=c-1").await;
+    assert_eq!(
+        stayed(&body_of(back).await).as_deref(),
+        Some("before_sign_in")
+    );
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::RULED.absolute_end(&before)
+    );
 }
 
 #[tokio::test]

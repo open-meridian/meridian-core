@@ -753,6 +753,8 @@ impl Credentials {
 struct Browser<'a> {
     login_name: Option<&'a str>,
     replacing: Option<String>,
+    /// When a sign-in through a provider began; 0 for one by password.
+    began_at_ns: i64,
 }
 
 impl<'a> Browser<'a> {
@@ -760,6 +762,7 @@ impl<'a> Browser<'a> {
         Self {
             login_name,
             replacing: cookie(app, headers, SESSION_COOKIE),
+            began_at_ns: 0,
         }
     }
 }
@@ -944,9 +947,13 @@ async fn began(
     if let Err(failed) = refresh(&app.bus, &app.records, app.clock.as_ref()).await {
         tracing::warn!("the access records could not be read at sign-in: {failed}");
     }
-    let key = app
-        .sessions
-        .start(subject, display_name, groups.clone(), now);
+    let key = app.sessions.start_begun_at(
+        subject,
+        display_name,
+        groups.clone(),
+        now,
+        browser.began_at_ns,
+    );
     // Only a session still live: one past a bound is left for its clock's
     // end to remove and record.
     if let Some(replaced) = browser.replacing.filter(|old| *old != key) {
@@ -1063,7 +1070,10 @@ async fn callback(
         &identity.display_name,
         identity.groups,
         now,
-        Browser::of(&app, &headers, identity.login_name.as_deref()),
+        Browser {
+            began_at_ns: identity.sign_in_began_at_ns,
+            ..Browser::of(&app, &headers, identity.login_name.as_deref())
+        },
     )
     .await;
     // And the one cookie only this route sets: the state it was matched

@@ -23,9 +23,9 @@
 //!   sends it to the provider with `prompt=none` ([`Oidc::begin_extension`]),
 //!   and the answer comes back to `/callback`, which hands it to
 //!   [`returned`]. It extends only when the issuer and subject are the
-//!   session's and the provider's `auth_time` is no earlier than the
-//!   session's own fresh sign-in, less the skew. Its groups replace the
-//!   session's. Any refusal or failure leaves the session as it was, and the
+//!   session's and the provider's `auth_time` is no earlier than the moment
+//!   the session's own fresh sign-in began, less the skew. Its groups
+//!   replace the session's. Any refusal or failure leaves the session as it was, and the
 //!   warning offers signing in again. An extension is not a sign-in: no
 //!   sign-in record, no delegation's groups refreshed. The window's page
 //!   tells the origin's pages what came of it, and closes.
@@ -115,8 +115,8 @@ enum Outcome {
     /// The provider answered for somebody other than the session's person.
     /// Nothing changed, the groups included.
     AnotherPerson,
-    /// The provider's authentication predates the session's own fresh
-    /// sign-in, beyond the skew. Nothing changed.
+    /// The provider's authentication predates the moment the session's own
+    /// fresh sign-in began, beyond the skew. Nothing changed.
     BeforeSignIn,
 }
 
@@ -471,8 +471,9 @@ async fn judged(
 }
 
 /// Whether a provider's verified answer may extend `session`: the same
-/// issuer and subject, and an authentication no earlier than the session's
-/// own fresh sign-in, less the skew (decisions/015, amended 2026-12-09).
+/// issuer and subject, and an authentication no earlier than the moment the
+/// session's own fresh sign-in began, less the skew (decisions/015, amended
+/// 2026-12-09): any answer that passed the sign-in passes this.
 fn accepted(session: &Session, answer: &Answered) -> Result<(), Outcome> {
     if answer.identity.subject != session.subject {
         return Err(Outcome::AnotherPerson);
@@ -480,7 +481,7 @@ fn accepted(session: &Session, answer: &Answered) -> Result<(), Outcome> {
     let Some(authenticated_at_ns) = answer.authenticated_at_ns else {
         return Err(Outcome::NotConfirmed);
     };
-    oidc::fresh(authenticated_at_ns, session.started_at_ns).map_err(|_| Outcome::BeforeSignIn)
+    oidc::fresh(authenticated_at_ns, session.sign_in_began_ns()).map_err(|_| Outcome::BeforeSignIn)
 }
 
 /// The window's page: what the press came to, for the window that asked the

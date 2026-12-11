@@ -341,7 +341,11 @@ async fn through(provider: &Provider, deployment: &str) -> (Arc<App>, Arc<Record
 }
 
 /// The directory's address a sign-in started at `path` goes to.
-async fn authorize_url(app: &Arc<App>, path: &str, cookie: &str) -> (reqwest::Url, String) {
+pub(super) async fn authorize_url(
+    app: &Arc<App>,
+    path: &str,
+    cookie: &str,
+) -> (reqwest::Url, String) {
     let started = get_with(app, path, cookie).await;
     assert_eq!(started.status(), StatusCode::SEE_OTHER, "{path}");
     let location = started.headers()[LOCATION].to_str().unwrap().to_string();
@@ -1038,6 +1042,7 @@ async fn held_then_table_away(started_before: i64, extended_before: i64, later: 
         },
         form_token: String::new(),
         counted: Default::default(),
+        sign_in_began_at_ns: 0,
     };
     store
         .keep(&crate::terminal::hashed(&key), &started)
@@ -1100,6 +1105,7 @@ async fn on_openid_connect_the_warning_page_offers_stay_signed_in_in_a_window_of
                 extended_at_ns: 0,
                 form_token: String::new(),
                 counted: Default::default(),
+                sign_in_began_at_ns: 0,
             },
         )
         .unwrap();

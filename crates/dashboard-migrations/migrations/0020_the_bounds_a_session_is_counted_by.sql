@@ -14,10 +14,17 @@
 -- beside it during an upgrade, never reads the columns and keeps rows with
 -- the defaults, which is what it counts by.
 --
+-- And when the session's fresh sign-in began, at a provider (OpenID
+-- Connect): "Stay signed in" through it accepts an authentication no earlier
+-- than that, less the skew, as the sign-in itself did. 0 reads as the
+-- session's start, the stricter check: a sign-in by password never sets it,
+-- and a provider's session kept before this lives 7 days at most.
+--
 -- Written to be run again harmlessly, as every migration here is.
 
 ALTER TABLE dashboard_browser_session
     ADD COLUMN IF NOT EXISTS counted_idle_ns     bigint NOT NULL DEFAULT 1800000000000,
     ADD COLUMN IF NOT EXISTS counted_absolute_ns bigint NOT NULL DEFAULT 43200000000000,
     ADD COLUMN IF NOT EXISTS counted_cap_ns      bigint NOT NULL DEFAULT 604800000000000,
-    ADD COLUMN IF NOT EXISTS counted_since_ns    bigint NOT NULL DEFAULT 0;
+    ADD COLUMN IF NOT EXISTS counted_since_ns    bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS sign_in_began_at_ns bigint NOT NULL DEFAULT 0;

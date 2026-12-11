@@ -141,10 +141,11 @@ fn with_the_bounds_unchanged_a_bound_before_another_sessions_use_is_dated_at_the
     );
 }
 
-/// A row a release before kept, without the bounds: read as counted by the
-/// ruled bounds, which is all it counted by.
+/// A row a release before kept, without the bounds or a sign-in's begin:
+/// read as counted by the ruled bounds, which is all it counted by, and as
+/// begun at its start, the stricter check.
 #[test]
-fn a_row_kept_before_the_bounds_were_stored_reads_as_counted_by_the_ruled_bounds() {
+fn a_row_kept_before_migration_20_reads_as_counted_by_the_ruled_bounds_and_begun_at_its_start() {
     use session::SessionStore;
     let (url, database) = migrated("session_counted_default");
     postgres::Client::connect(&url, postgres::NoTls)
@@ -162,6 +163,20 @@ fn a_row_kept_before_the_bounds_were_stored_reads_as_counted_by_the_ruled_bounds
         .unwrap()
         .expect("kept");
     assert_eq!(kept.counted, session::Counted::by(&SessionBounds::RULED, 0));
+    assert_eq!(
+        (kept.sign_in_began_at_ns, kept.sign_in_began_ns()),
+        (0, T0),
+        "and its sign-in as begun at its start"
+    );
+
+    // One through a provider keeps when its sign-in began.
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let key = sessions.start_begun_at("ada", "Ada", vec![], T0, T0 - 3 * MINUTE_NS / 2);
+    let kept = session::InPostgres::on(database.clone())
+        .kept(&meridian_dashboard_bin::terminal::hashed(&key))
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.sign_in_began_ns(), T0 - 3 * MINUTE_NS / 2);
 }
 
 #[test]

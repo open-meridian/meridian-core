@@ -550,6 +550,7 @@ async fn signed_in_ago_by(started_ago: i64, extended_ago: i64, bounds: SessionBo
         },
         form_token: String::new(),
         counted: crate::session::Counted::by(&bounds, now - started_ago),
+        sign_in_began_at_ns: 0,
     };
     table
         .keep(&crate::terminal::hashed(&key), &session)
