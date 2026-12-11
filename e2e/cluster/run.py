@@ -3512,14 +3512,14 @@ volumeBindingMode: WaitForFirstConsumer
         images_on_every_node(s, "host paths: before the rollback")
         back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
                                "-e", "KUBECONFIG=/kube/config", CLI_IMAGE, "rollback-deployment",
-                               "--release", release, "-n", namespace, "--timeout", "10m", "--yes"],
+                               "--release", release, "-n", namespace, "--timeout", "3m" if moved else "10m", "--yes"],
                               capture_output=True, text=True, errors="replace")
         for line in (back.stdout + back.stderr).splitlines():
             print(f"    | {line[:300]}", flush=True)
         if moved:
-            # The published release's dashboard refuses the schema the
-            # upgrade left, so the CLI waits its whole limit for it and for
-            # nothing else, and says the rollback is not done.
+            # The published release's dashboard refuses the schema the upgrade
+            # left, so the CLI waits its whole limit for it and nothing else, and
+            # says the rollback is not done: 3m, the rest ready in under one.
             waited = [f"{full}-{rollout.RULED_AHEAD[store]}" for store in moved]
             s.check(back.returncode == 1 and rollout.waited_only_for(back.stdout + back.stderr, waited),
                     f"host paths: meridian rollback-deployment waited its limit for the workload the published "

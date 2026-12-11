@@ -196,7 +196,11 @@ CLUSTERS = [
     # archive's stanza twice, two backup Jobs and the database's rollout,
     # 3 minutes; the plugin's three states, 1 minute: 15.6, rounded up to
     # five. Re-set by the rule below, down as well as up, once it has green
-    # runs.
+    # runs. The rollback is held while the dashboard's schema is ahead of
+    # the published release's: the CLI waits its whole limit for the
+    # dashboard, 3 minutes (run.py, H2). At 10 the job took 18.7 to 19.0
+    # minutes of this limit and PR run 48732811513 was cancelled by it,
+    # within seconds of `e2e-cluster OK`.
     {"target": "e2e-cluster-host-paths", "timeout": 20, "binaries": EVERY_BINARY},
     {"target": "e2e-cluster", "k3s": "v1.33.13-k3s2", "binaries": []},
     {"target": "e2e-cluster", "k3s": "v1.34.12-k3s1", "binaries": []},
