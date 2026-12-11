@@ -364,7 +364,9 @@ which never lists the server's own peer, so a member knows the size less
 one others. /healthz alone does not say it: CI 43539633884 had a server
 current with the leader, /healthz 200, that the leader had never added, so
 the group was two and no stream at three could be placed (and, by the same
-signature, CI 43955282180, for fifteen minutes).
+signature, CI 43955282180, for fifteen minutes). On NATS 2.14.10, `known`
+is false only for the peer of a membership change not yet committed, and
+the server's own listing holds members only.
 A server that does not pass it within its startup probe's bound, or that
 fails it past its liveness probe's once started, is started again: the same
 pod name, so the same Raft peer, on the same volume, with the JetStream state

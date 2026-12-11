@@ -1307,15 +1307,19 @@ pub async fn taken_past_a_switch(
 /// How long the broker must have said, at every look, that it holds no
 /// write-ahead stream before a writer that was following one makes it
 /// again: longer than the broker's own cleanup of a stream its servers
-/// still hold the files of (30 s after a server starts, NATS 2.14.10).
+/// still hold the files of. In NATS 2.14.10 that is 30 s after a server
+/// has recovered JetStream's metadata; a server that catches up from the
+/// metadata leader's snapshot instead removes such a stream at once, and
+/// says nothing (jetstream_cluster.go, `checkForOrphans` and
+/// `applyMetaSnapshot`).
 ///
 /// A margin, not a guarantee (the review's finding 4): it is counted from
 /// the broker's first "stream not found", which its metadata leader can
-/// say once two servers are up. A third server that starts more than
-/// about 30 s after that still holds the old stream's files when the
-/// lake makes the stream. What NATS 2.14.10 then does is not shown: the
-/// three-server test that restarts them with such a stagger is not built
-/// yet. Counting from when every peer of the metadata group is current
+/// say once two servers are up. A third server whose metadata recovers
+/// more than about 30 s after that still holds the old stream's files
+/// when the lake makes the stream. What NATS 2.14.10 then does is not
+/// shown: the three-server test that restarts them with such a stagger is
+/// not built yet. Counting from when every peer of the metadata group is current
 /// is not built either: no JetStream request the lake already makes says
 /// it while the broker holds no stream. Whatever the broker does there,
 /// the gap is marked first, and a write taken again is recorded once, by
