@@ -9,8 +9,11 @@ extends the dashboard's session and a browser holding no session at the
 provider is answered `login_required`, which changes nothing.
 
 The session is moved to within its warning window by rewriting when it was
-signed in, in the deployment's own database; the dashboard's copies read it
-again within their recheck.
+signed in, in the deployment's own database. The press reads the session as
+the visible page's request does, from the copy a dashboard holds, which it
+reads from the table again once its recheck has passed: the run waits until
+that request says the session is within its warning, and until every
+dashboard's copy is due to be read again.
 """
 import json
 import re
@@ -34,14 +37,25 @@ def stays_signed_in(s, fetch, psql, wizard):
         status, _, body = fetch("GET", f"{wizard}/session", session)
         return json.loads(body) if status == 200 else {}
 
+    def touched():
+        # What the press reads: the visible page's request, answered from
+        # the copy the dashboard holds.
+        status, _, body = fetch("POST", f"{wizard}/.meridian/touch", session, {},
+                                {"Sec-Fetch-Site": "same-origin"})
+        return json.loads(body) if status == 200 else {}
+
     def left_ms(said):
         return said.get("absolute_ends_at_ms", 0) - said.get("now_ms", 0)
 
     psql("UPDATE dashboard_browser_session SET signed_in_at_ns = signed_in_at_ns - "
          f"{MOVED_BACK_NS} WHERE signed_in_at_ns = "
          "(SELECT max(signed_in_at_ns) FROM dashboard_browser_session)")
-    deadline = time.time() + 3 * RECHECK_S
-    while time.time() < deadline and not 0 < left_ms(facts()) < 10 * 60_000:
+    moved = time.time()
+    deadline = moved + 3 * RECHECK_S
+    # Every replica's copy is read again on its next use once its recheck
+    # has passed since the move; the one this run reaches says so.
+    while time.time() < deadline and not (
+            time.time() - moved > RECHECK_S and 0 < left_ms(touched()) < 10 * 60_000):
         time.sleep(5)
     before = facts()
     s.check(0 < left_ms(before) < 10 * 60_000,
