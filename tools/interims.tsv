@@ -1,4 +1,4 @@
-# Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31a.
+# Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31b.
 # version	place	reason
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
 v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until

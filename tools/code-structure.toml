@@ -5,7 +5,7 @@ repository = "open-meridian/meridian-core"
 
 # S4: the version this repository is building. A marker INTERIM(vNN) at or
 # before it fails.
-roadmap_version = "v31a"
+roadmap_version = "v31b"
 interims_register = "tools/interims.tsv"
 # A marker's place in the register is its file, not its line: many branches
 # edit the files that hold markers, and a line number would move with each.
