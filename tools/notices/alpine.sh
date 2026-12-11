@@ -8,7 +8,7 @@
 # image's, before anything is added for this. Into the file go
 #
 #   - every installed package: its version, its licence as Alpine records it,
-#     and the aports origin and commit it was built from, where its source is;
+#     and the aports origin and commit it was built from;
 #   - the licence files Alpine's -doc subpackages of those packages carry
 #     (few do: Alpine records a package's licence by its SPDX identifier);
 #   - each <file> given, under <what it is>: a notice of something the image
