@@ -1268,7 +1268,7 @@ e2e-cluster-upgrade:
 # Its base is the last published chart whose pods ran as root and wrote
 # those volumes as root, the crossing it tests, whatever E2E_UPGRADE_VERSION
 # the other upgrade runs are given.
-# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
+# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
 E2E_HOST_PATHS_BASE = 0.1.852
