@@ -1299,7 +1299,12 @@ e2e-cluster-host-paths:
 # CoreDNS is restarted once it is made. k3d adds the name after CoreDNS has
 # started, and CoreDNS reads that file through a mount that never updates:
 # without the restart the name resolves to nothing on a runner, and to the
-# desktop's own answer on a laptop, which hides the defect.
+# desktop's own answer on a laptop, which hides the defect. With the airgap
+# tarball (E2E_K3S_AIRGAP), CoreDNS's image is handed to every node first, as
+# the chart's are (e2e/cluster/image-load.sh, from the host's Docker, where
+# tools/ci-k3s-images.sh loaded it from the tarball): the restarted pod,
+# placed on any node, pulls nothing, where before one placed on a node whose
+# own import had not ended pulled it from Docker Hub.
 #
 # The cluster is never put in this machine's kubeconfig, and the current
 # context is never switched to it (on 2026-10-28 a run left a person's
@@ -1495,7 +1500,9 @@ e2e-cluster-k3d:
 	&& ready "kube-system's deployments to exist: $(E2E_K3D_SYSTEM)" kubectl -n kube-system get deployment $(E2E_K3D_SYSTEM) \
 	&& ready "kube-system's deployments to be available" kubectl -n kube-system wait --for=condition=Available --timeout=10s deployment $(E2E_K3D_SYSTEM) \
 	&& ready "every API group to be discoverable" kubectl api-resources \
-	&& kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
+	&& $(if $(E2E_K3S_AIRGAP),coredns=$$(kubectl -n kube-system get deployment coredns -o jsonpath='{.spec.template.spec.containers[0].image}') \
+		&& e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER) "$$coredns" &&) \
+	kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
 	&& ready "CoreDNS to come back from its restart" kubectl -n kube-system rollout status deploy/coredns --timeout=10s \
 	&& ready "every node Ready, its container running and not restarting for $(E2E_K3D_STEADY_SECONDS)s" \
 		env E2E_K3D_STEADY_SECONDS=$(E2E_K3D_STEADY_SECONDS) e2e/cluster/nodes-steady.sh $(E2E_K3D_CLUSTER) "$$steady" \

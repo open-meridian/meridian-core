@@ -2,7 +2,9 @@
 of `make e2e-harness-check`.
 
 - tools/ci-k3s-images.sh: k3d's own images are fetched, saved and loaded
-  beside the node image, and the airgap tarball's fetch backs off between
+  beside the node image, k3s's system images loaded from the airgap tarball
+  alone, which the bring-up hands CoreDNS to every node from before it
+  restarts it, and the airgap tarball's fetch backs off between
   tries, a bounded number of them, within the 300 s that bounded it before
   (queue run 45307348738: a 403 on all seven tries inside one minute).
 - tools/ci-watchdog.sh proof pulls: the host pulled nothing while the
@@ -135,11 +137,25 @@ esac
         self.assertEqual([c.split()[-1] for c in self.said("docker") if c.startswith("pull")], want)
         loaded = self.run_script("load", images, "v1.0.0-k3s1")
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
-        self.assertEqual(len([c for c in self.said("docker") if c.startswith("load")]), 3)
+        # Three saved images, and k3s's system images from the airgap tarball.
+        self.assertEqual(len([c for c in self.said("docker") if c.startswith("load")]), 4)
         self.assertEqual([c.split()[-1] for c in self.said("docker") if c.startswith("image inspect")], want)
         # A second fetch finds all three kept, and pulls nothing more.
         again = self.run_script("fetch", images, "v1.0.0-k3s1")
         self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(len([c for c in self.said("docker") if c.startswith("pull")]), 3)
+
+    def test_load_puts_k3s_s_system_images_in_docker_from_the_airgap_tarball_alone(self):
+        # So the bring-up can hand CoreDNS to every node before it restarts
+        # it, the host pulling nothing (the Makefile's e2e-cluster-k3d).
+        images = os.path.join(self.root, "images")
+        self.assertEqual(self.run_script("fetch", images, "v1.0.0-k3s1").returncode, 0)
+        stub(self.bin, "zstd", f'echo "zstd $*" >>{self.calls}\ncat "$2"\n')
+        loaded = self.run_script("load", images, "v1.0.0-k3s1")
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        tarball = os.path.join(images, "k3s-airgap-images-" + ("arm64" if os.uname().machine in ("arm64", "aarch64")
+                                                               else "amd64") + ".tar.zst")
+        self.assertEqual(self.said("zstd"), [f"-dc {tarball}"])
         self.assertEqual(len([c for c in self.said("docker") if c.startswith("pull")]), 3)
 
     def test_the_cache_key_names_k3d_s_version(self):
@@ -448,6 +464,23 @@ esac
         done = self.ask()
         self.assertEqual(done.returncode, 1)
         self.assertIn("no node container", done.stdout)
+
+    def test_the_bring_up_hands_coredns_to_every_node_before_it_restarts_it(self):
+        # With the airgap tarball, every node imports k3s's system images
+        # itself, and a restarted CoreDNS placed on a node whose import had
+        # not ended pulled its image from Docker Hub (4 of 52 three-agent
+        # jobs): handed over first, as the chart's images are, it is pulled
+        # by none.
+        with open(os.path.join(TOOLS, "..", "Makefile")) as f:
+            make = f.read()
+        recipe = make[make.index("\ne2e-cluster-k3d:"):]
+        recipe = recipe[:recipe.index("the cluster is ready, ")]
+        handed = recipe.index("e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER)")
+        self.assertLess(recipe.index('ready "kube-system\'s deployments to exist'), handed)
+        self.assertLess(handed, recipe.index("rollout restart deploy/coredns"))
+        # Only with the tarball: without it, k3s pulls its images as before.
+        self.assertGreater(recipe.rindex("$(if $(E2E_K3S_AIRGAP),", 0, handed),
+                           recipe.index("every API group to be discoverable"))
 
     def test_the_bring_up_asks_it_as_the_cluster_is_made_and_in_its_last_wait(self):
         with open(os.path.join(TOOLS, "..", "Makefile")) as f:
