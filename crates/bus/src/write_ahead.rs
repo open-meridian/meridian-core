@@ -252,8 +252,9 @@ pub const TIMEOUT_HEADER: &str = crate::nats::TIMEOUT_HEADER;
 /// is held once.
 const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
 
-/// How long a plugin refused because the stream is full is told to wait:
-/// the writer drains it a batch at a time, so a few seconds.
+/// How long a plugin refused because the stream is full, or at its ingest
+/// limit, is told to wait: the writer drains it a batch at a time, so a
+/// few seconds.
 pub const FULL_RETRY_AFTER_SECONDS: u32 = 5;
 
 /// The lake's topics whose rows a data plugin records (W10.4), each a
@@ -762,9 +763,9 @@ impl WriteAhead {
     }
 }
 
-/// The stream's refusal of a write, as the bus says it: full, refused for
-/// load with a retry-after; no stream yet, nothing serving; out of time, a
-/// timeout.
+/// The stream's refusal of a write, as the bus says it: full, or at its
+/// ingest limit, refused for load with a retry-after; no stream yet,
+/// nothing serving; out of time, a timeout.
 fn refused(
     topic: &str,
     kind: jetstream::context::PublishErrorKind,
@@ -772,7 +773,7 @@ fn refused(
     timed_out: impl Fn() -> BusError,
 ) -> BusError {
     use jetstream::context::PublishErrorKind;
-    let words = full_words(failed);
+    let words = full_words(failed).or_else(|| too_many_words(failed));
     match kind {
         PublishErrorKind::StreamNotFound => BusError::NoHandler(topic.to_string()),
         PublishErrorKind::TimedOut => timed_out(),
@@ -808,6 +809,28 @@ fn full_words(failed: &(dyn std::error::Error + 'static)) -> Option<String> {
         || said.contains("insufficient resources")
         || said.contains("resource limits exceeded");
     full.then(|| FULL.to_string())
+}
+
+/// JetStream's ingest limit (NATS 2.11 and later): a stream whose queue of
+/// writes not yet stored is at its bound answers 429, "too many requests"
+/// (the review of nats-2.14, F7). The plugin's words.
+const TOO_MANY: &str = "overloaded: the lake's write-ahead stream is taking writes faster than it \
+                        stores them";
+
+/// Where the stream refused a write at its ingest limit -- JetStream's
+/// 429 -- the plugin's words.
+fn too_many_words(failed: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cause = Some(failed);
+    while let Some(said) = cause {
+        if said
+            .downcast_ref::<jetstream::Error>()
+            .is_some_and(|said| said.code() == 429)
+        {
+            return Some(TOO_MANY.to_string());
+        }
+        cause = said.source();
+    }
+    None
 }
 
 /// The writer's answer, as the broker's request path reads one: a refusal
@@ -1257,6 +1280,40 @@ mod tests {
             }),
             BusError::NoHandler(_)
         ));
+    }
+
+    /// The review of nats-2.14, F7: JetStream's ingest limit (NATS 2.11 and
+    /// later) answers a write past a stream's queue of writes not yet
+    /// stored with 429, "too many requests": a refusal for load with a
+    /// retry-after, as a full stream's is.
+    #[test]
+    fn a_stream_answering_too_many_requests_is_a_refusal_for_load_with_a_retry_after() {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        let topic = "platform.lake.command.record-prices";
+        // JetStream's own answer (nats-server 2.14.10, errors.json,
+        // JSStreamTooManyRequests), as async-nats gives a PubAck's error.
+        let said: jetstream::Error = serde_json::from_str(
+            r#"{"code":429,"err_code":10167,"description":"too many requests"}"#,
+        )
+        .unwrap();
+        let failed = PublishError::with_source(PublishErrorKind::Other, said);
+        let BusError::HandlerFailed { detail, .. } =
+            refused(topic, PublishErrorKind::Other, &failed, || {
+                BusError::ShuttingDown
+            })
+        else {
+            panic!("refused for load")
+        };
+        assert_eq!(
+            crate::read_refusal(&detail).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::Overloaded as i32),
+            "{detail}"
+        );
+        assert_eq!(
+            crate::refusal_retry_after(&detail),
+            Some(FULL_RETRY_AFTER_SECONDS),
+            "{detail}"
+        );
     }
 
     #[test]
