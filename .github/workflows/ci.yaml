@@ -1508,6 +1508,18 @@ jobs:
             echo "FAILED: the job's first steps: core was not checked out"
           fi
 
+      # A runner the proof found stalled ends its job here, last: its worker
+      # killed, the job failed now. Otherwise the job hung in its first post
+      # step (actions/checkout's cleanup), which no step limit bounds, until
+      # the job's own limit (13 to 75 minutes, 2026-12-05 to 12-11). It has
+      # uploaded nothing since the proof, and its evidence has left as a
+      # check run, so nothing is lost; no step is run again.
+      - name: End a stalled runner's job
+        if: always() && steps.answers.outputs.stalled == 'true'
+        timeout-minutes: 1
+        working-directory: workspace/meridian-core
+        run: timeout 10 tools/ci-watchdog.sh end "$RUNNER_TEMP/make.log"
+
   # CI-1 (v32): a full run wants 25 of GitHub's 20 slots as the images job
   # ends, which cost a median 6.1 minutes a run (2026-12-09 to 12-11), and
   # GitHub starts queued jobs only loosely in the order it made them. So
@@ -1947,6 +1959,18 @@ jobs:
           else
             echo "FAILED: the job's first steps: core was not checked out"
           fi
+
+      # A runner the proof found stalled ends its job here, last: its worker
+      # killed, the job failed now. Otherwise the job hung in its first post
+      # step (actions/checkout's cleanup), which no step limit bounds, until
+      # the job's own limit (13 to 75 minutes, 2026-12-05 to 12-11). It has
+      # uploaded nothing since the proof, and its evidence has left as a
+      # check run, so nothing is lost; no step is run again.
+      - name: End a stalled runner's job
+        if: always() && steps.answers.outputs.stalled == 'true'
+        timeout-minutes: 1
+        working-directory: workspace/meridian-core
+        run: timeout 10 tools/ci-watchdog.sh end "$RUNNER_TEMP/make.log"
 
   # The release candidate, tagged once the run is green (ruling 1071): the
   # amd64 and arm64 images every check above ran, as one manifest list per

@@ -110,6 +110,20 @@
 #                                 the step summary too. The steps are not
 #                                 continue-on-error, so the API shows each
 #                                 as passed, failed or timed out
+#   ci-watchdog.sh end <make-log>
+#                                 the job of a runner the proof found
+#                                 stalled, ended at its last step: the
+#                                 Runner.Worker above this step is killed,
+#                                 so the job fails now and no post step
+#                                 runs. Each of those deaths from 2026-12-05
+#                                 to 12-11 hung in the first post step
+#                                 (actions/checkout's cleanup, which no step
+#                                 or job setting bounds) until the job's
+#                                 limit, 13 to 75 minutes. Nothing is lost:
+#                                 a stalled runner uploads nothing, and what
+#                                 it knew has left as the evidence's check
+#                                 run. No Runner.Worker above it: a warning,
+#                                 and the job ends at its limit as before
 #
 # Each sample: the time and load; `free -m`; `df -h` of / and of Docker's
 # root; the five processes holding the most memory; `docker stats
@@ -127,9 +141,9 @@
 
 set -euo pipefail
 
-usage() { echo "usage: $0 start|tail <file> | make-tail <make-log> <out> | evidence <make-log> <file> | proof|probe <which> <make-log> | verdict <make-log> | kernel-again <make-log>" >&2; exit 2; }
+usage() { echo "usage: $0 start|tail <file> | make-tail <make-log> <out> | evidence <make-log> <file> | proof|probe <which> <make-log> | verdict|kernel-again|end <make-log>" >&2; exit 2; }
 case ${1:-}:$# in
-  start:2|loop:2|tail:2|make-tail:3|evidence:3|beacon:3|proof:3|probe:3|probe-one:3|verdict:2|kernel-again:2) ;;
+  start:2|loop:2|tail:2|make-tail:3|evidence:3|beacon:3|proof:3|probe:3|probe-one:3|verdict:2|kernel-again:2|end:2) ;;
   *) usage ;;
 esac
 cmd=$1 file=$2
@@ -741,6 +755,27 @@ case $cmd in
       subnet) rc=0; overlaps || rc=$?; [ "$rc" -eq 1 ] ;;
       *) usage ;;
     esac
+    ;;
+  end)
+    # Up from this script to the runner's worker, by each process's own name
+    # (argv[0]), three at most: its `timeout`, the step's shell, the worker.
+    # No further, so a test of this run inside a job never reaches that
+    # job's worker. ps alone, which reads no interface and nothing a stalled
+    # kernel holds.
+    pid=$PPID
+    for _ in 1 2 3; do
+      name=$(ps -o args= -p "$pid" 2>/dev/null | awk '{print $1}') || break
+      if [ "${name##*/}" = Runner.Worker ]; then
+        echo "== $(date -u +%H:%M:%SZ) the runner is stalled: its job ends here, Runner.Worker $pid killed" \
+          >>"$(dirname "$file")/proof.log" 2>/dev/null || true
+        echo "::error title=The job ends here::the runner is stalled (the proof above): Runner.Worker $pid is killed, so the job fails now rather than hang in a post step to its limit"
+        kill -KILL "$pid"
+        exit 0
+      fi
+      pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
+      [ -n "$pid" ] && [ "$pid" -gt 1 ] || break
+    done
+    echo "::warning title=The job ends at its limit::no Runner.Worker above this step, so the job ends at its limit as before"
     ;;
   *) usage ;;
 esac
