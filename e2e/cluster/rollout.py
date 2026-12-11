@@ -172,12 +172,20 @@ def migrations_sql(store):
             f"coalesce(max(applied_at_ns), 0) from {store}_schema_migration")
 
 
-def rollback_read(namespace, release, moved, ours):
+def excusing(statefulsets, excused):
+    """The StatefulSets given, those named in `excused` left out: a set whose
+    rollout a rollback is not held to (e2e/failover/run.py's ha arm, while
+    rolled back across a broker version NATS does not downgrade across)."""
+    return [item for item in statefulsets if item["metadata"]["name"] not in excused]
+
+
+def rollback_read(namespace, release, moved, ours, excused=()):
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
     store's workload on the rolled-back release said, by pod, before it last
-    ended and since. RuntimeError where the cluster does not answer."""
+    ended and since. The StatefulSets named in `excused` are not read
+    (`excusing`). RuntimeError where the cluster does not answer."""
     def asked(*args):
         done = subprocess.run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
                               errors="replace")
@@ -195,22 +203,25 @@ def rollback_read(namespace, release, moved, ours):
             said[name] = "".join(subprocess.run(
                 ["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=40", *which],
                 capture_output=True, text=True, errors="replace").stdout for which in (["--previous"], []))
-    return (unfinished(items["deployments"], items["statefulsets"]),
-            refused_as_ruled(moved, items["deployments"], items["statefulsets"], items["pods"], ours, said), said)
+    statefulsets = excusing(items["statefulsets"], excused)
+    return (unfinished(items["deployments"], statefulsets),
+            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said), said)
 
 
-def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep):
+def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
+                     excused=()):
     """A rollback waited for, within `seconds`, until every workload of the
     release has rolled out or, across the migrations of `moved`, it is
-    refused as ruled; read once where `seconds` is 0. Answers which
-    ("rolled out", "refused as ruled", or "" for neither), what was left at
-    the last look, and what the refused pods said."""
+    refused as ruled; read once where `seconds` is 0. The StatefulSets
+    named in `excused` are not waited for. Answers which ("rolled out",
+    "refused as ruled", or "" for neither), what was left at the last look,
+    and what the refused pods said."""
     left, said = ["not read"], {}
     for look in range(max(1, seconds // every)):
         if look:
             sleep(every)
         try:
-            whole, ruled, said = read(namespace, release, moved, ours)
+            whole, ruled, said = read(namespace, release, moved, ours, excused)
         except (RuntimeError, ValueError, KeyError) as failed:
             left = [str(failed)[:200]]
             continue
@@ -735,6 +746,22 @@ def self_test():
           "a crash that is not the refusal is waited for to the limit and fails")
     holds(waited([(half, [], {})], ["dashboard"], seconds=0)[:2] + (waited([(half, half, {})], [], seconds=0)[3],)
           == ("refused as ruled", half, []), True, "read once, with no wait, where the limit is 0")
+    # The ha arm's rollback across NATS's one-way step: the broker's
+    # JetStream set is not waited for, every other set is, and nothing is
+    # excused unless named.
+    broker = {"metadata": {"name": "fo-meridian-runtime-broker-jetstream"},
+              "spec": {"replicas": 3, "updateStrategy": {"type": "RollingUpdate"}},
+              "status": {"replicas": 3, "updatedReplicas": 1, "readyReplicas": 2,
+                         "currentRevision": "a", "updateRevision": "b"}}
+    database = {**broker, "metadata": {"name": "fo-meridian-runtime-database"}}
+    excused = ["fo-meridian-runtime-broker-jetstream"]
+    holds(unfinished([], excusing([broker], excused)), False, "the broker's set excused: not waited for")
+    holds(bool(unfinished([], excusing([broker, database], excused))), True, "the database's set still is")
+    holds(bool(unfinished([], excusing([broker], ()))), True, "nothing excused: the broker's set is waited for")
+    asked = []
+    rollback_settled("ns", "trial", [], ours, 0, read=lambda *args: asked.append(args[4]) or ([], [], {}),
+                     excused=excused)
+    holds(asked == [excused], True, "the wait passes the excused sets to each read")
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

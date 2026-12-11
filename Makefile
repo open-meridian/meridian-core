@@ -1470,7 +1470,7 @@ E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message
 # registry's was refused, 429, for five minutes, no broker server started,
 # and the run ended in its wait for the servers to form. Held to the chart's
 # values by tools/test_ci_scripts.py.
-E2E_CHART_IMAGES := postgres:16-alpine nats:2.10.29-alpine registry:2.8.3
+E2E_CHART_IMAGES := postgres:16-alpine nats:2.14.10-alpine registry:2.8.3
 
 E2E_K3D_PULLS_END = kill $$(cat .e2e-k3d-pulls.pid 2>/dev/null) 2>/dev/null; rm -f .e2e-k3d-pulls.pid
 
@@ -2122,8 +2122,8 @@ test-jetstream: network runtime-image tests-image
 	@# The lake's write-ahead stream on the three servers, one test at a
 	@# time: the first six make the lake's own stream again under its name,
 	@# so they run before the leader-named test, which leaves it standing for
-	@# the lost-quorum test; the readers' two use streams of their own, the
-	@# second kept on all three servers.
+	@# the lost-quorum test; the readers' three use streams of their own,
+	@# the last kept on all three servers.
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-made-again tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
@@ -2159,6 +2159,11 @@ test-jetstream: network runtime-image tests-image
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
 	@grep -q 'the_reader_delivers_a_real_stream_from_its_position_in_order' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the_reader_delivers_a_real_stream_from_its_position_in_order did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-past-end tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::a_reader_from_past_the_streams_end_is_refused_by_name \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_reader_from_past_the_streams_end_is_refused_by_name' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_reader_from_past_the_streams_end_is_refused_by_name did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-placed tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::the_reader_is_placed_on_the_streams_leader \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
@@ -4380,12 +4385,12 @@ chart-check:
 	echo "$$tolerant" | grep -q 'persistentVolumeClaimRetentionPolicy:' \
 		&& { echo "chart-check FAILED: the broker set without JetStream renders a volume retention policy" >&2; exit 1; }; \
 	for rendered in "$$ha" "$$tolerant"; do \
-		[ "$$(echo "$$rendered" | grep -E '^ +image: "?nats:' | sort -u)" = '          image: "nats:2.10.29-alpine"' ] \
-			|| { echo "chart-check FAILED: the broker's image is not pinned exactly to nats:2.10.29-alpine (item 191): $$(echo "$$rendered" | grep -E '^ +image: "?nats:' | sort -u)" >&2; exit 1; }; \
+		[ "$$(echo "$$rendered" | grep -E '^ +image: "?nats:' | sort -u)" = '          image: "nats:2.14.10-alpine"' ] \
+			|| { echo "chart-check FAILED: the broker's image is not pinned exactly to nats:2.14.10-alpine (item 191): $$(echo "$$rendered" | grep -E '^ +image: "?nats:' | sort -u)" >&2; exit 1; }; \
 	done; \
 	composed="$$(grep -hE '^ +image: "?nats:' docker-compose.yaml deploy/harness/compose.yaml | tr -d ' ' | sort -u)"; \
-	[ "$$composed" = 'image:nats:2.10.29-alpine' ] \
-		|| { echo "chart-check FAILED: the compose files' broker is not pinned exactly to nats:2.10.29-alpine, as the chart's is (item 191's review, finding 9): $$composed" >&2; exit 1; }; \
+	[ "$$composed" = 'image:nats:2.14.10-alpine' ] \
+		|| { echo "chart-check FAILED: the compose files' broker is not pinned exactly to nats:2.14.10-alpine, as the chart's is (item 191's review, finding 9): $$composed" >&2; exit 1; }; \
 	[ "$$(echo "$$ha" | grep -c 'kind: PodDisruptionBudget')" = 11 ] \
 		|| { echo "chart-check FAILED: the ha profile renders $$(echo "$$ha" | grep -c 'kind: PodDisruptionBudget') disruption budgets, not 11 (six stores, the database, the broker, the dashboard, two analytics sets)" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=ha --set database.runAsUser= --set broker.runAsUser= --set registry.runAsUser= --set backup.runAsUser= 2>/dev/null | grep -q "runAsUser" \

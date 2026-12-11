@@ -3587,9 +3587,11 @@ def names_of(pods_said):
     return ", ".join(p["metadata"]["name"] for p in pods_said) or "none"
 
 
-def unsettled():
+def unsettled(broker=True):
     """Why the deployment is not settled everywhere: the first clause that
-    does not hold and what it saw, or "" where every one holds."""
+    does not hold and what it saw, or "" where every one holds. Without
+    `broker`, the broker's servers are left out (the ha arm rolled back
+    across NATS's one-way step: rolled_back_and_upgraded_again)."""
     if not all_ready():
         return "not every Deployment of the release is Available"
     for component in STORES:
@@ -3602,6 +3604,8 @@ def unsettled():
     if len(database) != database_members() or not all(ready(p) for p in database):
         return (f"the database: {sum(ready(p) for p in database)} of {len(database)} running member(s) "
                 f"ready, {database_members()} wanted (not ready: {names_of(p for p in database if not ready(p))})")
+    if not broker:
+        return ""
     every = pods("broker")
     servers = [p for p in every if p["metadata"]["labels"].get("meridian.dev/broker-set") == broker_set()]
     want = 3 if SHAPE == "ha" else 1
@@ -3614,8 +3618,8 @@ def unsettled():
     return ""
 
 
-def settled_everywhere():
-    UNSETTLED["why"], UNSETTLED["at"] = unsettled(), time.time()
+def settled_everywhere(broker=True):
+    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker), time.time()
     return not UNSETTLED["why"]
 
 
@@ -8001,26 +8005,29 @@ def session_read(s, dash, when):
             f"{when}: the dashboard answers, and the session made before the rollback is still read ({status})")
 
 
-def rolled_back_as_ruled(s, what, moved, seconds=600):
+def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
     """After a rollback: every workload of the release rolled out
     (upgrade_rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
     everything rolled out but that store's workload, exactly one pod of it
     on the rolled-back release and refused -- restarted, exit 1, saying its
     schema is newer than its binary understands -- its other copy still the
-    upgraded release's and ready (rollout.refused_as_ruled). Waited for
-    within upgrade_rolled_out's limit, no longer; what the refused pod said
-    is printed, so the run's log keeps it."""
-    state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds)
+    upgraded release's and ready (rollout.refused_as_ruled). The
+    StatefulSets named in `excused` are not waited for. Waited for within
+    upgrade_rolled_out's limit, no longer; what the refused pod said is
+    printed, so the run's log keeps it."""
+    state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds,
+                                                 excused=list(excused))
+    but = f", but {', '.join(excused)}, not waited for" if excused else ""
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
     if state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
                 f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, one copy refused on a "
-                f"schema ahead of it with exit 1 and the other serving, as ruled until v33 item 2 "
+                f"schema ahead of it with exit 1 and the other serving, as ruled until v33 item 2{but} "
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
-        s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade"
+        s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade{but}"
                 + (f" ({'; '.join(left[:4])})" if left else ""))
     return state
 
@@ -8078,6 +8085,12 @@ def upgraded_from_published(s):
     s.check(all(got and set(got) == {VOLUME_USERS[component][1]} for component, got in base_users.items()),
             f"before: the published chart runs the conductor and broker as 10001, the database as 70, as this "
             f"checkout's does ({base_users})")
+    # The NATS the published chart's broker runs, from its own pods: where
+    # it is 2.10, the rollback crosses a step NATS does not downgrade across
+    # (rolled_back_and_upgraded_again).
+    base_nats = broker_nats(release_images(), broker_servers())
+    s.check(len(base_nats) == 1, "before: the published chart's broker servers run one NATS version ("
+            + (", ".join(".".join(map(str, v)) for v in sorted(base_nats)) or "none read") + ")")
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
@@ -8190,7 +8203,7 @@ def upgraded_from_published(s):
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
 
-    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas)
+    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats)
 
 
 # Each path's mode, user:group, size, time last changed and name, a line each.
@@ -8262,7 +8275,218 @@ def volume_users():
             for component, (container, _) in VOLUME_USERS.items()}
 
 
-def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
+# The NATS minor a rollback from this checkout's broker does not return to
+# once its servers have written JetStream's files: NATS 2.12 and later
+# downgrade only to 2.11.9 or later (2.12's release notes, "Downgrade
+# Considerations"; 2.14's name 2.12 as the target).
+NATS_ONE_WAY_FROM = (2, 10)
+
+
+def nats_version(image):
+    """The NATS version an image's tag names, (major, minor, patch), where
+    the image is NATS's (`nats:2.14.10-alpine`, `docker.io/library/nats:…`):
+    None for any other image, or a tag that names no version."""
+    name, _, tag = image.rpartition(":")
+    if not name or "/" in tag or name.rsplit("/", 1)[-1] != "nats":
+        return None
+    found = re.match(r"(\d+)\.(\d+)\.(\d+)", tag)
+    return tuple(int(n) for n in found.groups()) if found else None
+
+
+def broker_nats(images, servers):
+    """The NATS versions the broker's `servers` run, from release_images()'s
+    answer (`pod/container`: image): the image each copies its server from,
+    as a set of nats_version()s."""
+    return {nats_version(image) for at, image in images.items() if at.split("/", 1)[0] in servers} - {None}
+
+
+def rolls_back_across_one_way(base_nats):
+    """Whether a rollback onto a published chart whose broker servers run
+    `base_nats` (broker_nats, read before the upgrade) crosses NATS's
+    one-way step: every version read, and each NATS_ONE_WAY_FROM's. Never
+    where none was read."""
+    return bool(base_nats) and all(version[:2] == NATS_ONE_WAY_FROM for version in base_nats)
+
+
+def chart_broker_image(chart=CHART):
+    """broker.image in a chart's values.yaml, the image its broker's servers
+    copy their server from: "" where it names none."""
+    within = False
+    with open(os.path.join(chart, "values.yaml"), encoding="utf-8") as values:
+        for line in values:
+            if re.match(r"[^\s#]", line):
+                within = line.rstrip() == "broker:"
+                continue
+            found = re.match(r"  image:\s*(\S+)", line) if within else None
+            if found:
+                return found.group(1).strip("\"'")
+    return ""
+
+
+# What the ha arm read of the broker while rolled back across NATS's
+# one-way step, kept beside the run; CI keeps it whether the job passed or
+# not (ci.yaml, "Keep what the rolled-back broker server said").
+ROLLED_BACK_SAID = ".e2e-said-rolled-back-broker.log"
+
+
+def kept_beside(*lines):
+    """Lines kept in ROLLED_BACK_SAID. Never raises."""
+    try:
+        with open(ROLLED_BACK_SAID, "a", encoding="utf-8") as kept:
+            kept.write("\n".join(lines) + "\n")
+    except OSError as failed:
+        print(f"    - {ROLLED_BACK_SAID} not written: {failed}", flush=True)
+
+
+class Evidence:
+    """A Scorecard's check that decides nothing: what it would have held is
+    printed and kept (ROLLED_BACK_SAID), never counted a failure. The ha
+    arm's, for what rests on the broker while it is rolled back across
+    NATS's one-way step (rolled_back_and_upgraded_again)."""
+
+    def __init__(self, s):
+        self.s = s
+
+    def check(self, held, said):
+        self.note(f"evidence, not asserted: {'held' if held else 'NOT held'}: {said}")
+
+    def note(self, said):
+        self.s.note(said)
+        kept_beside(said)
+
+
+def broker_set_pods():
+    """The JetStream broker set's pods as the API answers them, whatever
+    their phase, those going left out: a server that never became ready,
+    or whose container is stopped between two starts, is among them."""
+    said = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=broker",
+                          "-o", "json", check=False) or "{}").get("items", [])
+    return sorted((p for p in said if p["metadata"].get("labels", {}).get("meridian.dev/broker-set") == broker_set()
+                   and not p["metadata"].get("deletionTimestamp")), key=lambda p: p["metadata"]["name"])
+
+
+def nats_image_of(pod):
+    """The NATS image a broker pod copies its server from: None where it
+    names none."""
+    spec = pod.get("spec", {})
+    return next((c["image"] for c in spec.get("initContainers", []) + spec.get("containers", [])
+                 if nats_version(c.get("image", ""))), None)
+
+
+def broker_store_on_node(server, which):
+    """broker_store_listed for a server whose container is stopped: the
+    files and directories find's test `which` picks under its volume's path
+    on its node (a `local` or hostPath volume), read there by docker exec;
+    "unread: <why>" where they cannot be. Never raises."""
+    try:
+        volume = out("get", "pvc", f"jetstream-{server}", "-o", "jsonpath={.spec.volumeName}")
+        spec = json.loads(run("kubectl", "get", "pv", volume, "-o", "json").stdout)["spec"]
+        path = (spec.get("local") or spec.get("hostPath") or {}).get("path", "")
+        if not path:
+            return "unread: its volume names no path on a node"
+        listed = run("docker", "exec", node_of(server), "sh", "-c",
+                     f"find '{path}' {which} 2>/dev/null | while IFS= read -r f; do "
+                     'stat -c "%a %u:%g %s %y %n" "$f" 2>/dev/null || echo "$f"; done', check=False)
+        return listed.stdout.decode(errors="replace").strip() if listed.returncode == 0 else "unread: find failed"
+    except (Exception, SystemExit) as never:
+        return f"unread: {str(never)[-200:]}"
+
+
+# What each broker server is asked for the evidence of a rollback.
+BROKER_EVIDENCE = ("/varz", "/healthz", "/jsz?accounts=true&streams=true", "/raftz?group=_meta_")
+
+
+def rolled_back_broker_said(when, also=()):
+    """Evidence, never an assertion: each server of the broker's JetStream
+    set as the rollback left it -- the image it copies its server from and
+    the version its server says (/varz), its phase, readiness and restarts,
+    /healthz, what it says the write-ahead stream holds (/jsz: first, last,
+    count), its metadata group (/raftz), the last lines of its log and of
+    its run before, and every file and directory under its store with its
+    mode, owner, size and time last changed (read on its node where its
+    container is stopped). `also`: lines the arm read beside it. Printed,
+    and kept in ROLLED_BACK_SAID. Never raises."""
+    parts = [f"== {when}, at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}", *also]
+    try:
+        listed = broker_set_pods()
+    except (Exception, SystemExit) as failed:
+        listed = []
+        parts.append(f"the broker's servers could not be listed: {str(failed)[-200:]}")
+    for pod in listed:
+        name = pod["metadata"]["name"]
+        containers = pod.get("status", {}).get("containerStatuses") or []
+        states = "; ".join(f"{c['name']} {next(iter(c.get('state') or {'unknown': {}}))}"
+                           + "".join(f" ({v['reason']})" for v in (c.get("state") or {}).values() if v.get("reason"))
+                           for c in containers)
+        said = monitored(name, BROKER_EVIDENCE)
+        try:
+            version = json.loads(said["/varz"][1]).get("version") if said["/varz"][0] == 200 else None
+        except (ValueError, AttributeError):
+            version = None
+        held = write_ahead_held_from(*said["/jsz?accounts=true&streams=true"])
+        parts += [f"== {name}, {when}: image {nats_image_of(pod)}, its server says version {version or 'nothing'}; "
+                  f"{pod.get('status', {}).get('phase')}, ready {ready(pod)}, restarted "
+                  f"{sum(c.get('restartCount', 0) for c in containers)} time(s); {states or 'no container status'}",
+                  f"== {name}, {when}: /healthz {said['/healthz'][0]} {' '.join(said['/healthz'][1].split())[:300]}",
+                  f"== {name}, {when}: the write-ahead stream (first, last, count): "
+                  f"{held if held is not None else 'not said'}",
+                  f"== {name}, {when}: /raftz?group=_meta_ {said['/raftz?group=_meta_'][0]} "
+                  f"{' '.join(said['/raftz?group=_meta_'][1].split())[:1500]}"]
+        for previous in ((), ("--previous",)):
+            log = kubectl("logs", name, "-c", "broker", "--timestamps", "--tail=40", *previous, check=False)
+            parts.append(f"== {name}, {when}: the last lines of its log{' before this run' if previous else ''}")
+            parts.append((log.stdout or log.stderr).decode(errors="replace").rstrip() or "(none)")
+        store = broker_store_listed(name, "")
+        if store == "unread":
+            store = broker_store_on_node(name, "")
+        parts += [f"== {name}, {when}: its JetStream store (mode, user:group, size, changed, path)", store or "(empty)"]
+    print("\n".join(f"    | {line}" for part in parts for line in part.splitlines()), flush=True)
+    kept_beside(*parts)
+
+
+def write_ahead_held_from(status, said):
+    """What one /jsz answer says the write-ahead stream holds: (first, last,
+    count), (0, 0, 0) where it says none, None where it is no answer."""
+    if status != 200:
+        return None
+    try:
+        holds = (0, 0, 0)
+        for account in json.loads(said).get("account_details") or []:
+            for stream in account.get("stream_detail") or []:
+                if stream.get("name") == WRITE_AHEAD_STREAM:
+                    state = stream.get("state") or {}
+                    holds = tuple(int(state.get(k) or 0) for k in ("first_seq", "last_seq", "messages"))
+        return holds
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def on_the_checkouts_nats(s, when, servers):
+    """Every server of the broker's JetStream set on the NATS this checkout's
+    chart names (broker.image): the image it copies its server from, and
+    the version its server says (/varz)."""
+    want = chart_broker_image()
+    version = nats_version(want)
+    said = {}
+
+    def every_server():
+        said.clear()
+        for pod in broker_set_pods():
+            name = pod["metadata"]["name"]
+            status, varz = monitored(name, ("/varz",))["/varz"]
+            try:
+                running = json.loads(varz).get("version") if status == 200 else None
+            except (ValueError, AttributeError):
+                running = None
+            said[name] = (nats_image_of(pod), running)
+        return version is not None and len(said) == servers and all(
+            image == want and running == ".".join(map(str, version)) for image, running in said.values())
+    s.check(happens(every_server, 120, every=5),
+            f"{when}: every broker server runs this checkout's NATS, {want or 'none named'} ("
+            + ", ".join(f"{k}: {image}, says {running}" for k, (image, running) in sorted(said.items())) + ")")
+
+
+def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats):
     """The way back. Rolled back to the published chart's revision, whose
     pods run as they ran before the upgrade (`base_users`, by component):
     every member ready and every workload of the release rolled out, the
@@ -8270,10 +8494,24 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
     last message appended before the rollback on every server, the
     deployment acknowledging writes, and a backup taken into the archive;
     then upgraded to this checkout's chart again, where every component
-    serves, every broker server's stream holds every message appended
-    before and during the rollback that its age limit still owes and
-    appends past it, everything under each store below its volume's root is
-    the servers' user's, and an incremental backup is taken.
+    serves, every broker server runs this checkout's NATS, every broker
+    server's stream holds every message appended before and during the
+    rollback that its age limit still owes and appends past it, everything
+    under each store below its volume's root is the servers' user's, every
+    order, placement and price the driver was acknowledged for before the
+    rollback is kept, and an incremental backup is taken.
+
+    Where the published chart's broker is NATS 2.10 (`base_nats`, read from
+    its pods before the upgrade), the rollback crosses a step NATS does not
+    support: 2.12 and later downgrade only to 2.11.9 or later. While rolled
+    back, the broker's JetStream set is then not waited for, and what rests
+    on it -- the stream appended to and held to the mark, the driver
+    acknowledged, the broker's user, the lake never taking its stream as
+    made again, the mark read again -- is evidence, printed and kept
+    (ROLLED_BACK_SAID) with each server as the rollback left it, read once
+    the other sets have settled and again just before the second upgrade.
+    Everything after the second upgrade is asserted as before. The
+    published chart that carries this checkout's NATS ends it.
 
     The published chart's broker runs as its own user, as this checkout's
     does, so a rollback to it rolls every broker server: the step a
@@ -8290,6 +8528,14 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
     moved = moved_by_the_upgrade(s, schemas)
     dash = signed_in_before_the_rollback(s) if moved else None
     own = VOLUME_USERS["broker"][1]
+    # INTERIM(v32): where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
+    one_way = rolls_back_across_one_way(base_nats)
+    card = Evidence(s) if one_way else s
+    if one_way:
+        card.note(f"== the rollback crosses NATS's one-way step: the published chart's broker runs NATS "
+                  f"{', '.join('.'.join(map(str, v)) for v in sorted(base_nats))}, this checkout's "
+                  f"{chart_broker_image() or 'none named'}; while rolled back, the broker's JetStream set is not "
+                  f"waited for, and what rests on it is evidence, not asserted")
     # What the stream's age limit still owes is read from the harness's own
     # readings of the stream, the first its `created`, and from its own
     # config's max_age: each reading's time is taken before it is asked.
@@ -8303,6 +8549,9 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
     s.check(mark > 0, f"before the rollback: at least two broker servers say how far the write-ahead stream has "
             f"reached, {mark} (first, last, count: {held_before})")
     readings.append((asked_at, mark))
+    # Everything the driver was told was recorded before the rollback: held
+    # to being kept after the second upgrade, whatever the broker did.
+    acked = {kind: set(ids) for kind, ids in driver_acked().items() if kind in KEPT}
     images_on_every_node(s, "before the rollback")
     rolled = time.time()
     back = rollback(installed)
@@ -8310,18 +8559,29 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
     if back.returncode != 0:
         raise SystemExit("the rollback did not apply")
-    settled = happens(settled_everywhere, 900, every=5)
-    s.check(settled, "rolled back: every member ready, the broker's servers included")
+    settled = happens(lambda: settled_everywhere(broker=not one_way), 900, every=5)
+    s.check(settled, "rolled back: every member ready, " + (
+        "but the broker's JetStream servers, not waited for across NATS's one-way step" if one_way
+        else "the broker's servers included"))
     if not settled:
         not_settled(s, "the rollback")
         raise SystemExit("the deployment did not settle after the rollback")
-    rolled_back_as_ruled(s, "the rollback", moved)
+    rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else ())
     if dash:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
     users = volume_users()
-    s.check(users == base_users, f"rolled back: the conductor, broker and database run as the published chart ran "
-            f"them before the upgrade ({users}; before: {base_users})")
+    if one_way:
+        rest = {component: got for component, got in users.items() if component != "broker"}
+        before = {component: got for component, got in base_users.items() if component != "broker"}
+        s.check(rest == before, f"rolled back: the conductor and database run as the published chart ran them "
+                f"before the upgrade ({rest}; before: {before})")
+        card.note(f"rolled back: the broker's servers run as {users.get('broker')}; before the upgrade "
+                  f"{base_users.get('broker')}")
+        rolled_back_broker_said("rolled back, every other set settled")
+    else:
+        s.check(users == base_users, f"rolled back: the conductor, broker and database run as the published chart "
+                f"ran them before the upgrade ({users}; before: {base_users})")
     each = {}
 
     def past(at):
@@ -8331,25 +8591,28 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
         return on_every_server
     kept, still = {}, {}
 
-    def kept_to(mark):
+    def kept_to(mark, record=True):
+        # `record`: a reading is taken as the stream's own only from
+        # servers this run holds to it.
         def on_every_server():
             asked_at = time.time()
             kept.clear()
             kept.update(write_ahead_held_each())
             still["owed"] = owed(readings, time.time(), max_age)
-            if len(kept) == servers:
+            if record and len(kept) == servers:
                 readings.append((asked_at, max(holds[1] for holds in kept.values())))
             return len(kept) == servers and holds_to(kept, list(kept), still["owed"], mark)
         return on_every_server
-    s.check(happens(past(mark), 180, every=3),
-            f"rolled back: the stream appended to past {mark}, the last appended before the rollback, by the servers "
-            f"the rollback rolled, on every server ({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
-    s.check(happens(kept_to(mark), 180, every=3),
-            f"rolled back: the stream holds every message its age limit ({age}) still owes, from "
-            f"{still.get('owed')} to {mark}, the last appended before the rollback, on every server, none missing "
-            f"(first, last, count: {kept})")
-    s.check(acks_again(int(time.time() * 1000), seconds=180),
-            "rolled back: the write driver acknowledged by the book and the lake")
+    card.check(happens(past(mark), 180, every=3),
+               f"rolled back: the stream appended to past {mark}, the last appended before the rollback, by the "
+               f"servers the rollback rolled, on every server "
+               f"({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
+    card.check(happens(kept_to(mark, record=not one_way), 180, every=3),
+               f"rolled back: the stream holds every message its age limit ({age}) still owes, from "
+               f"{still.get('owed')} to {mark}, the last appended before the rollback, on every server, none "
+               f"missing (first, last, count: {kept})")
+    acknowledged = acks_again(int(time.time() * 1000), seconds=180)
+    card.check(acknowledged, "rolled back: the write driver acknowledged by the book and the lake")
 
     print("U: written to under the published chart", flush=True)
     leader = primary()
@@ -8361,12 +8624,21 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
             "rolled back: an incremental backup taken into the archive by the published chart's archive"
             + ("" if taken.returncode == 0 else f": {taken.stdout.decode(errors='replace')[-300:]}"))
     sets = backup_sets(leader)
-    made_again_since(s, rolled, "the rollback")
+    made_again_since(card, rolled, "the rollback")
     asked_at = time.time()
     mark2, held_rolled_back = write_ahead_mark()
-    readings.append((asked_at, mark2))
-    s.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
-            f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: {held_rolled_back})")
+    card.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
+               f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: {held_rolled_back})")
+    # The second half holds the stream to mark2 where at least two servers
+    # said it, and never to less than the mark before the rollback.
+    upto = max(mark, mark2)
+    if mark2:
+        readings.append((asked_at, upto))
+    if one_way:
+        rolled_back_broker_said("just before the second upgrade", also=[
+            f"the write driver acknowledged by the book and the lake while rolled back: {acknowledged}",
+            f"the write-ahead stream's mark read again: {mark2 or 'not read'} (first, last, count: "
+            f"{held_rolled_back}); the second upgrade's checks hold it to {upto}"])
     print("U: upgraded again to this checkout's chart and images", flush=True)
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
@@ -8398,19 +8670,29 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas):
         session_read(s, dash, "upgraded again")
         dash.close()
     owned_now(s, "upgraded again")
-    s.check(happens(kept_to(mark2), 180, every=3),
+    on_the_checkouts_nats(s, "upgraded again", servers)
+    s.check(happens(kept_to(upto), 180, every=3),
             f"upgraded again: the stream holds every message its age limit ({age}) still owes, from "
-            f"{still.get('owed')} to {mark2}, the last appended before this upgrade, on every server, none missing "
+            f"{still.get('owed')} to {upto}, the last appended before this upgrade, on every server, none missing "
             f"(first, last, count: {kept})")
     each.clear()
-    s.check(happens(past(mark2), 180, every=3),
-            f"upgraded again: the stream appended to past {mark2}, the last appended before this upgrade, by the "
+    s.check(happens(past(upto), 180, every=3),
+            f"upgraded again: the stream appended to past {upto}, the last appended before this upgrade, by the "
             f"servers running as {own}, on every server ({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
     s.check(acks_again(int(time.time() * 1000), seconds=180),
             "upgraded again: the write driver acknowledged by the book and the lake")
     not_own = {server: broker_not_own(server, own) for server in jetstream_servers()}
     s.check(len(not_own) == servers and not any(not_own.values()),
             f"upgraded again: everything under each JetStream store below its volume's root is {own}'s ({not_own})")
+
+    def lost():
+        stored = driver_kept()
+        return {kind: sorted(i for i in ids if i not in stored.get(kind, set())) for kind, ids in acked.items()}
+    happens(lambda: not any(lost().values()), 180, every=5)
+    gone = lost()
+    s.check(bool(acked) and not any(gone.values()), "upgraded again: every order, placement and price acknowledged "
+            "before the rollback is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost"
+                                                         for k, v in sorted(gone.items())) + ")")
     made_again_since(s, began, "the second upgrade")
     leader = primary()
     s.check(happens(lambda: archive_said(leader, STANZA_HELD), 300),

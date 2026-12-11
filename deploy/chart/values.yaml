@@ -798,7 +798,12 @@ broker:
 
   # The bundled broker's own image, pinned exactly: the release
   # CI runs, never another a pull brings. Its version is yours.
-  image: nats:2.10.29-alpine
+  # In the ha profile this release is one-way. Its broker is NATS 2.14.10,
+  # and NATS supports a downgrade from 2.12 or later only to 2.11.9 or
+  # later, so a rollback to a chart whose broker is NATS 2.10 isn't
+  # supported once the upgraded servers have written JetStream's files.
+  # Nothing refuses the rollback.
+  image: nats:2.14.10-alpine
   # The user the broker runs as: its image has no user of its own.
   # Emptying it needs the cluster to assign the user, as OpenShift does, or
   # podSecurityContext.runAsUser, which wins. In the ha profile, the

@@ -105,6 +105,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
+v32	e2e/failover/run.py	where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
 v32	tools/code-structure.toml	a plugin reports a miss once, and only a later miss of its own reports it again; until a re-sender a test shows
 v32	tools/code-structure.toml	a plugin reports it when it chooses, and neither core nor the SDK reports it again; joins the sign-ins' change at contract 32

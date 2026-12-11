@@ -3,6 +3,7 @@ upgrades, no cluster. Run with the rest by self_test.py (`make e2e-harness-check
 
 import json
 import os
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -738,6 +739,69 @@ class RolledBackBrokerSecondRound(unittest.TestCase):
         with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
                 mock.patch.object(run, "monitored", lambda server, paths: {path: (200, "not json")}):
             self.assertIsNone(run.write_ahead_limits())
+
+
+
+class RolledBackAcrossNatsStep(unittest.TestCase):
+    """The ha arm's rollback from NATS 2.14.10 onto a published chart whose
+    broker is NATS 2.10, a downgrade NATS does not support (decisions log
+    2026-12-11, "NATS 2.14's ha rollback arm"): what the broker does while
+    rolled back is evidence, and the switch turns itself off once the
+    published chart carries this checkout's NATS."""
+
+    SERVERS = RolledBackBroker.SERVERS
+
+    def test_a_nats_image_names_its_version_and_no_other_image_does(self):
+        self.assertEqual(run.nats_version("nats:2.10.29-alpine"), (2, 10, 29))
+        self.assertEqual(run.nats_version("docker.io/library/nats:2.14.10-alpine"), (2, 14, 10))
+        self.assertIsNone(run.nats_version("ghcr.io/open-meridian/meridian-runtime:46c1fbc"))
+        self.assertIsNone(run.nats_version("localhost:5000/nats"), "a registry's port is no tag")
+        self.assertIsNone(run.nats_version("nats:latest"))
+        self.assertIsNone(run.nats_version("natsy:2.10.29"))
+
+    def test_the_brokers_nats_is_read_from_its_own_servers_pods(self):
+        images = {f"{self.SERVERS[0]}/nats-server": "nats:2.10.29-alpine",
+                  f"{self.SERVERS[0]}/broker": "ghcr.io/open-meridian/meridian-runtime:46c1fbc",
+                  f"{self.SERVERS[1]}/nats-server": "nats:2.10.29-alpine",
+                  "fo-meridian-runtime-lake-0/lake": "nats:2.14.10-alpine"}
+        self.assertEqual(run.broker_nats(images, self.SERVERS), {(2, 10, 29)})
+        self.assertEqual(run.broker_nats({}, self.SERVERS), set())
+
+    def test_only_a_base_on_nats_2_10_is_excused(self):
+        self.assertTrue(run.rolls_back_across_one_way({(2, 10, 29)}))
+        self.assertFalse(run.rolls_back_across_one_way({(2, 14, 10)}), "the published chart on 2.14.10: whole")
+        self.assertFalse(run.rolls_back_across_one_way({(2, 11, 9)}), "a downgrade NATS supports: whole")
+        self.assertFalse(run.rolls_back_across_one_way(set()), "nothing read: whole")
+        self.assertFalse(run.rolls_back_across_one_way({(2, 10, 29), (2, 14, 10)}), "two versions: whole")
+
+    def test_this_checkouts_chart_as_the_base_ends_the_excuse(self):
+        image = run.chart_broker_image(os.path.join(os.path.dirname(run.__file__), "..", "..", "deploy", "chart"))
+        self.assertIsNotNone(run.nats_version(image), image)
+        self.assertFalse(run.rolls_back_across_one_way({run.nats_version(image)}), image)
+
+    def test_evidence_is_printed_and_kept_and_never_a_failure(self):
+        s = run.Scorecard()
+        with mock.patch.object(run, "ROLLED_BACK_SAID", os.path.join(self.tmp(), "said.log")):
+            card = run.Evidence(s)
+            card.check(False, "rolled back: the stream appended to past 256")
+            card.check(True, "rolled back: the write driver acknowledged")
+            kept = open(run.ROLLED_BACK_SAID).read()
+        self.assertEqual(s.failures, [])
+        self.assertIn("evidence, not asserted: NOT held: rolled back: the stream appended to past 256", kept)
+        self.assertIn("evidence, not asserted: held: rolled back: the write driver acknowledged", kept)
+
+    def test_the_interim_marker_sits_beside_the_switch(self):
+        with open(run.__file__, encoding="utf-8") as source:
+            lines = source.read().splitlines()
+        marker = "# " + "INTERIM" + "(v32): where JetStream runs"  # split: the register reads every marker
+        at = [n for n, line in enumerate(lines) if line.strip().startswith(marker)]
+        self.assertEqual(len(at), 1)
+        self.assertIn("rolls_back_across_one_way(", lines[at[0] + 1])
+
+    def tmp(self):
+        made = tempfile.TemporaryDirectory()
+        self.addCleanup(made.cleanup)
+        return made.name
 
 
 if __name__ == "__main__":
