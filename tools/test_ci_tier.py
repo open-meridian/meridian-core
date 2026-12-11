@@ -580,5 +580,21 @@ def self_test() -> int:
         assert rc == 0 and "behind main: the queue will refuse it" in log, log
         git_in(repo, "checkout", "-q", "--detach", base)
         assert step_said(workflow, "tier", "tree", repo, aside, EVENT="merge_group")[0] != 0
+    # CI-2(a): a `Ci-Tier:` line git does not read as the trailer asking for
+    # `full` -- a blank line inside the trailer block hid four (2026-12-10),
+    # or a value the plan does not take -- fails the gate; none, or a good
+    # one, passes. Read from real commits, as the gate reads the head's.
+    with tempfile.TemporaryDirectory() as repo:
+        git_in(repo, "init", "-q")
+        for message, ok in (("a change\n\nWhy.\n", True),
+                            ("a change\n\nWhy.\n\nCi-Tier: full\nCo-Authored-By: t <t@t>\n", True),
+                            ("a change\n\nCi-Tier: full\n\nCo-Authored-By: t <t@t>\n", False),
+                            ("a change\n\nWhy.\nCi-Tier: full\n\nCo-Authored-By: t <t@t>\n", False),
+                            ("a change\n\nCi-Tier: fast\n", False),
+                            ("a change\n\nci-tier: full\n", True)):
+            git_in(repo, "commit", "-q", "--allow-empty", "-m", message)
+            said = subprocess.run(["python3", CI_TIER, "trailer"], capture_output=True, text=True, cwd=repo,
+                                  env=git_env())
+            assert (said.returncode == 0) == ok and (ok or "ci-tier trailer FAILED" in said.stderr), (message, said)
     print("ci_tier: self-test OK")
     return 0

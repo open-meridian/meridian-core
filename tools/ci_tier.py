@@ -62,6 +62,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       every job, today / pull request (fast tier) / merge queue, as Markdown.
   ci_tier.py suites
       every harness suite the groups run, one a line (make ci-mirror-check).
+  ci_tier.py trailer [--head HEAD]
+      fails where the head commit holds a `Ci-Tier:` line that git does not
+      read as its trailer asking for `full` (the gate, before a push).
   ci_tier.py check [--workflow .github/workflows/ci.yaml]
       the merge queue's plan runs every stage of ci-local, every harness
       group and every cluster run; every stage of ci-local runs in a tier;
@@ -395,6 +398,20 @@ def asked_tier(head: str) -> str:
     if done.returncode != 0:
         return ""
     return ",".join(value.strip() for value in done.stdout.split(",") if value.strip())
+
+
+def trailer_check(message: str, asked: str) -> list[str]:
+    """CI-2(a), before a push: a `Ci-Tier:` line in the head commit's
+    message is one git reads as its trailer, asking for `full`, the one value
+    the plan takes. A blank line inside the trailer block, or a line there
+    git does not take as a trailer, leaves it unread: the pull request runs
+    its fast tier and proves nothing the queue could reuse."""
+    written = [line.strip() for line in message.splitlines() if re.match(rf"(?i)\s*{TIER_TRAILER}\s*:", line)]
+    if written and asked != "full":
+        return [f"the head commit says {written[0]!r}, and git reads its {TIER_TRAILER} trailer as "
+                f"{asked or 'nothing'!r}: keep `{TIER_TRAILER}: full` in the message's last paragraph, with no "
+                "blank line inside that trailer block"]
+    return []
 
 
 def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "",
@@ -1178,6 +1195,7 @@ def main() -> int:
         pp.add_argument(f"--{name}", default="")
     sub.add_parser("table")
     sub.add_parser("suites")
+    sub.add_parser("trailer").add_argument("--head", default="HEAD")
     c = sub.add_parser("check")
     c.add_argument("--workflow", default=".github/workflows/ci.yaml")
     c.add_argument("--makefile", default="Makefile")
@@ -1191,6 +1209,11 @@ def main() -> int:
         out = plan(asked.event, paths, asked.base_ref, asked_tier(asked.head) if pull else "", asked.proved_by)
         print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
         return 0
+    if asked.command == "trailer":
+        missed = trailer_check(git_out("log", "-1", "--format=%B", asked.head), asked_tier(asked.head))
+        for line in missed:
+            print(f"ci-tier trailer FAILED: {line}", file=sys.stderr)
+        return 1 if missed else 0
     if asked.command == "inputs":
         out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref, asked.cli_ref)
         for key, value in out.items():
