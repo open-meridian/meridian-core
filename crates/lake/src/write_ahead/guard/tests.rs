@@ -1084,7 +1084,7 @@ async fn a_stream_at_its_byte_bound_whose_every_write_the_lake_recorded_is_not_s
 /// byte bound for good, taking only what ages out.
 ///
 /// Run by hand, with JetStream on: `docker run --rm -d -p 14333:4222
-/// nats:2.10.29-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
+/// nats:2.14.10-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
 /// nats://localhost:14333 cargo test -p meridian-lake --lib
 /// a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out
 /// -- --ignored --nocapture`.
@@ -1284,7 +1284,7 @@ async fn a_look_at_a_stream_made_on(replicas: usize) -> async_nats::jetstream::C
 /// with those refused.
 ///
 /// Run by hand, with JetStream on: `docker run --rm -d -p 14333:4222
-/// nats:2.10.29-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
+/// nats:2.14.10-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
 /// nats://localhost:14333 cargo test -p meridian-lake --lib
 /// a_look_at_a_stream_on_one_server_names_its_leader -- --ignored`.
 #[tokio::test(flavor = "multi_thread")]

@@ -89,7 +89,7 @@ fn a_reply_to_outside_its_senders_inboxes_is_refused() {
 /// Run by `make test-jetstream`, on its three servers under the tests
 /// credential (the second review of v31a-core-2, finding 1); by hand, with
 /// JetStream on: `docker run --rm -d --name js -p 4222:4222
-/// nats:2.10.29-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
+/// nats:2.14.10-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
 /// nats://localhost:4222 cargo test -p meridian-lake --lib
 /// a_write_naming_another_instances_inbox_is_recorded_and_answered_to_nobody --
 /// --ignored`. Connected as the runtime connects, so a credential in the URL
@@ -1199,7 +1199,7 @@ async fn group_zero_with_no_place_in_a_stream_counts_a_run_aged_out_before_its_f
 /// takes and answers every write of it, none found to follow a gap.
 ///
 /// Run by hand, with JetStream on: `docker run --rm -d --name js -p
-/// 4222:4222 nats:2.10.29-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
+/// 4222:4222 nats:2.14.10-alpine -js`, then `MERIDIAN_TEST_JETSTREAM_URL=
 /// nats://localhost:4222 cargo test -p meridian-lake --lib
 /// a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker --
 /// --ignored`.
