@@ -2037,6 +2037,7 @@ dependencies = [
  "base64 0.22.1",
  "http",
  "meridian-bus",
+ "meridian-changes",
  "meridian-clock",
  "meridian-domain",
  "meridian-pb",

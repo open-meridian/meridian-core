@@ -166,6 +166,190 @@ mod tests {
         assert!(cache.current(T0).is_ok());
     }
 
+    /// The configuration store as the conductor serves it to the replicas
+    /// below: its access records, and its change log, each change published
+    /// on the log's tail after it commits as the conductor's tail does -- at
+    /// most once, and only while a follower holds interest (ruling 1062).
+    struct Conductor {
+        bus: Arc<Bus>,
+        records: Arc<Mutex<AccessRecords>>,
+        log: Arc<Log>,
+    }
+
+    #[derive(Default)]
+    struct Log {
+        changes: Mutex<Vec<meridian_changes::Change>>,
+    }
+
+    impl meridian_changes::ChangeLog for Log {
+        fn read_changes(
+            &self,
+            partition: &str,
+            after: u64,
+            most: usize,
+        ) -> Result<meridian_domain::v1::ReadChangesReply, meridian_changes::ReadError> {
+            let changes = self.changes.lock().unwrap();
+            let mut page = meridian_changes::Page::new(most);
+            if partition == "config" {
+                for change in changes.iter().filter(|change| change.sequence > after) {
+                    if !page.take(change.clone()) {
+                        break;
+                    }
+                }
+            }
+            Ok(meridian_domain::v1::ReadChangesReply {
+                head: if partition == "config" {
+                    changes.len() as u64
+                } else {
+                    0
+                },
+                lowest_kept: 1,
+                epoch: 1,
+                after_sequence: after,
+                changes: page.changes,
+            })
+        }
+    }
+
+    const PERMISSION: &str = "PERM-traders-read";
+
+    impl Conductor {
+        fn serving(backend: &Arc<meridian_bus::MemoryBackend>) -> Conductor {
+            let bus = Arc::new(Bus::single(
+                "conductor-1",
+                Arc::clone(backend) as Arc<dyn meridian_bus::Backend>,
+                Arc::new(meridian_clock::SystemClock),
+            ));
+            let records = Arc::new(Mutex::new(AccessRecords {
+                permissions: vec![meridian_domain::v1::Permission {
+                    permission_id: PERMISSION.into(),
+                    user_group_id: "UG-traders".into(),
+                    account_group_id: "AG-all".into(),
+                    access_group_id: "XG-read".into(),
+                }],
+                ..Default::default()
+            }));
+            let answering = Arc::clone(&records);
+            bus.serve(ACCESS_RECORDS, move |_| {
+                Ok((
+                    "meridian.v1.AccessRecords".into(),
+                    answering.lock().unwrap().encode_to_vec(),
+                ))
+            });
+            let log = Arc::new(Log::default());
+            meridian_changes::serve(&bus, "config", Arc::clone(&log) as _);
+            Conductor { bus, records, log }
+        }
+
+        /// The permission withdrawn and the change committed; published on
+        /// the tail unless `lost`, a page the bus dropped.
+        fn withdraw(&self, lost: bool) {
+            self.records.lock().unwrap().permissions.clear();
+            let change = {
+                let mut changes = self.log.changes.lock().unwrap();
+                let change = meridian_changes::Change {
+                    partition: "config".into(),
+                    sequence: changes.len() as u64 + 1,
+                    epoch: 1,
+                    kind: "config_permission.delete".into(),
+                    body: format!("{{\"permission_id\":\"{PERMISSION}\"}}").into_bytes(),
+                    ..Default::default()
+                };
+                changes.push(change.clone());
+                change
+            };
+            if !lost {
+                meridian_changes::publish(
+                    &self.bus,
+                    "config",
+                    change.sequence - 1,
+                    std::slice::from_ref(&change),
+                );
+            }
+        }
+    }
+
+    fn holds(cache: &RecordsCache) -> bool {
+        cache
+            .current(meridian_clock::SystemClock.now_ns())
+            .is_ok_and(|records| {
+                records
+                    .permissions
+                    .iter()
+                    .any(|permission| permission.permission_id == PERMISSION)
+            })
+    }
+
+    /// Three replicas, each reading the records as the dashboard does. On
+    /// the conductor's own bus: the in-process backend answers a request
+    /// only from the bus it is asked on (`Bus::serve`), and each replica's
+    /// state -- its cache, its loop, its subscription -- is its own.
+    async fn three_replicas(conductor: &Conductor) -> Vec<Arc<RecordsCache>> {
+        let mut caches = Vec::new();
+        for _ in 1..=3 {
+            let cache = Arc::new(RecordsCache::default());
+            tokio::spawn(refresh_forever(
+                Arc::clone(&conductor.bus),
+                Arc::clone(&cache),
+                Arc::new(meridian_clock::SystemClock),
+            ));
+            caches.push(cache);
+        }
+        within("every replica's first read", Duration::from_secs(5), || {
+            caches.iter().all(|cache| holds(cache))
+        })
+        .await;
+        caches
+    }
+
+    async fn within(what: &str, bound: Duration, mut held: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < bound {
+            if held() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}: not within {bound:?}");
+    }
+
+    /// v32 item 13 (found by P2's CI, 2026-11-20): a withdrawal took up to
+    /// 30 s at a replica other than the one it was made through, as each
+    /// re-read the records only every 30 s. Each replica now follows the
+    /// configuration store's change publication (the event stream spec's
+    /// ruling 6), so the change reaches all three at once: within a test's
+    /// 2 s here, a starting value and not a bound.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withdrawal_reaches_every_replica_at_once() {
+        let backend = Arc::new(meridian_bus::MemoryBackend::new());
+        let conductor = Conductor::serving(&backend);
+        let replicas = three_replicas(&conductor).await;
+        conductor.withdraw(false);
+        within(
+            "the withdrawal at every replica",
+            Duration::from_secs(2),
+            || replicas.iter().all(|cache| !holds(cache)),
+        )
+        .await;
+    }
+
+    /// The tail is at most once: a change whose page the bus lost is read
+    /// by each replica's next ask of the log's head, never left to the 30 s
+    /// read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withdrawal_whose_page_was_lost_is_read_at_the_next_ask() {
+        let backend = Arc::new(meridian_bus::MemoryBackend::new());
+        let conductor = Conductor::serving(&backend);
+        let replicas = three_replicas(&conductor).await;
+        conductor.withdraw(true);
+        within(
+            "the withdrawal at every replica",
+            Duration::from_secs(7),
+            || replicas.iter().all(|cache| !holds(cache)),
+        )
+        .await;
+    }
+
     #[test]
     fn the_bounds_are_the_ones_decision_015_states() {
         assert_eq!(REFRESH_NS, 30 * SECOND_NS);

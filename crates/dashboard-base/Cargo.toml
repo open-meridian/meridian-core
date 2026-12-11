@@ -9,6 +9,9 @@ description = "The dashboard's base: its clock, its pages' HTML, the UI kit and 
 [dependencies]
 meridian-clock.workspace = true
 meridian-bus = { path = "../bus" }
+# The configuration store's change log, followed for each change to the
+# access records (v32 item 13; the event stream spec's ruling 6).
+meridian-changes = { path = "../changes" }
 meridian-domain.workspace = true
 meridian-pb.workspace = true
 axum.workspace = true
