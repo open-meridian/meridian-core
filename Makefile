@@ -2122,8 +2122,8 @@ test-jetstream: network runtime-image tests-image
 	@# The lake's write-ahead stream on the three servers, one test at a
 	@# time: the first six make the lake's own stream again under its name,
 	@# so they run before the leader-named test, which leaves it standing for
-	@# the lost-quorum test; the readers' two use streams of their own, the
-	@# second kept on all three servers.
+	@# the lost-quorum test; the readers' three use streams of their own,
+	@# the last kept on all three servers.
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-made-again tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact tests::write_ahead::a_stream_made_again_under_its_name_is_taken_whole_from_a_real_broker \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
@@ -2159,6 +2159,11 @@ test-jetstream: network runtime-image tests-image
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
 	@grep -q 'the_reader_delivers_a_real_stream_from_its_position_in_order' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: the_reader_delivers_a_real_stream_from_its_position_in_order did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-past-end tests \
+		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::a_reader_from_past_the_streams_end_is_refused_by_name \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_reader_from_past_the_streams_end_is_refused_by_name' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_reader_from_past_the_streams_end_is_refused_by_name did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-reader-placed tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::tests::the_reader_is_placed_on_the_streams_leader \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)

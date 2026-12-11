@@ -1590,7 +1590,7 @@ async fn written_until_gone(
         // deleted on leaving `ha`, and `ha` taken again -- is another
         // stream: the writer starts again in it, from what the lake keeps
         // under its identity (item 191).
-        let mut messages = match follow(&mut stream, writer.next()).await {
+        let mut messages = match follow(&mut stream, writer.next(), writer.identity()).await {
             Ok((_, _, identity)) if identity != writer.identity() => {
                 tracing::info!(
                     was = writer.identity(),
@@ -2207,15 +2207,33 @@ pub fn on_leader(leader: Option<&str>, placed: Option<&str>) -> bool {
 /// holds every write the stream has acknowledged. A follower left behind
 /// would hold back what it has not caught up. After [`PLACEMENT_TRIES`] it
 /// is followed where it is, the stall check its safety.
+///
+/// `held`: the identity of the stream the writer holds `from` in. Where
+/// that stream ends before `from`, no reader is made: since NATS 2.11 a
+/// consumer's start is no longer brought back to the stream's end, and one
+/// made there would deliver none of the writes the stream takes until it
+/// reached `from` (the review of nats-2.14, F3). It is refused by name,
+/// and the writer asks again. A stream made again under its name is
+/// another, its sequences not the place's: it is followed, and its
+/// identity returned for the writer to take it as another.
 async fn follow(
     stream: &mut stream::Stream,
     from: u64,
+    held: i64,
 ) -> Result<(consumer::pull::Stream, bool, i64), String> {
     let mut tries = 0;
     loop {
         tries += 1;
         let info = stream.info().await.map_err(|failed| failed.to_string())?;
         let made_at = identity(info);
+        let last = info.state.last_sequence;
+        if made_at == held && last.saturating_add(1) < from {
+            return Err(format!(
+                "the write-ahead stream ends at {last}, before the lake's place {from} in it: no \
+                 reader is made past its end, where it would deliver none of the writes the \
+                 stream takes until it reached the place"
+            ));
+        }
         let leader = info
             .cluster
             .as_ref()
@@ -2582,7 +2600,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (mut messages, on, made_at) = follow(&mut stream, 2).await.unwrap();
+        let held = identity(stream.info().await.unwrap());
+        let (mut messages, on, made_at) = follow(&mut stream, 2, held).await.unwrap();
         assert!(on, "one server: its leader");
         // The identity is read with the reader, never 0 (review c5a3 L2).
         assert_ne!(made_at, 0);
@@ -2598,6 +2617,57 @@ mod tests {
         assert_eq!(seen, vec![2, 3, 4, 5]);
         let mut stall = Stall::new(STALL_AFTER);
         assert!(!stall.looked(tokio::time::Instant::now(), stream.last().await.unwrap(), 6));
+        context.delete_stream(&name).await.unwrap();
+    }
+
+    /// The review of nats-2.14, F3: since NATS 2.11 a consumer's start
+    /// sequence is no longer brought back to the stream's end, so a reader
+    /// made from a place past it waits there, delivering none of the
+    /// writes the stream takes until it reaches the place. Under the
+    /// identity the writer holds its place in, `follow` refuses that by
+    /// name (`make test-jetstream`; by hand, one at
+    /// MERIDIAN_TEST_JETSTREAM_URL). At the stream's end it follows; and a
+    /// stream made again under its name is another, whatever its end.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a JetStream broker: make test-jetstream runs it"]
+    async fn a_reader_from_past_the_streams_end_is_refused_by_name() {
+        let url = std::env::var("MERIDIAN_TEST_JETSTREAM_URL").unwrap();
+        let client = meridian_bus::NatsBackend::client(&url).await.unwrap();
+        let context = jetstream::new(client);
+        let name = format!("BEHIND_TEST_{}", std::process::id());
+        let mut stream = context
+            .create_stream(stream::Config {
+                name: name.clone(),
+                subjects: vec![format!("behind-test.{}.>", std::process::id())],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for n in 1..=5 {
+            context
+                .publish(
+                    format!("behind-test.{}.{n}", std::process::id()),
+                    vec![n as u8].into(),
+                )
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        let held = identity(stream.info().await.unwrap());
+        let refused = follow(&mut stream, 10, held).await.err();
+        let said = refused.as_deref().unwrap_or("followed");
+        assert!(
+            said.contains("ends at 5") && said.contains("place 10"),
+            "a reader from 10 in a stream that ends at 5: {said}"
+        );
+        let (_, _, made_at) = follow(&mut stream, 6, held).await.unwrap();
+        assert_eq!(made_at, held, "the stream's end is followed");
+        let (_, _, made_at) = follow(&mut stream, 10, held - 1).await.unwrap();
+        assert_eq!(
+            made_at, held,
+            "another stream's place: this one is taken as another"
+        );
         context.delete_stream(&name).await.unwrap();
     }
 
@@ -2622,7 +2692,8 @@ mod tests {
             .await
             .unwrap();
         for _ in 0..12 {
-            let (_, on, _) = follow(&mut stream, 1).await.unwrap();
+            let held = identity(stream.info().await.unwrap());
+            let (_, on, _) = follow(&mut stream, 1, held).await.unwrap();
             assert!(on, "placed off the stream's leader");
         }
         context.delete_stream(&name).await.unwrap();
