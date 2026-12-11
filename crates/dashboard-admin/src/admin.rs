@@ -135,6 +135,62 @@ pub fn redirect(to: &str) -> Response {
     (StatusCode::SEE_OTHER, [(LOCATION, to.to_string())]).into_response()
 }
 
+/// What a sign-in carries as the page it returns to: the form's field, and
+/// the sign-in page's query.
+pub const RETURN_TO: &str = "return_to";
+
+/// The longest page a sign-in carries back to.
+const RETURN_TO_MOST: usize = 2048;
+
+/// The sign-in's own steps, and the session's: never a page to return to.
+const NOT_RETURNED_TO: [&str; 6] = [
+    "/sign-in",
+    "/sign-out",
+    "/callback",
+    "/session",
+    "/stay-signed-in",
+    "/.meridian",
+];
+
+/// A page a sign-in may return to (the access spec, "Where a sign-in
+/// lands"): a path on this dashboard, with its query and fragment, and
+/// nothing a browser could read as another site's address -- no scheme, no
+/// `//` or `/\` at its start, no backslash, space or control character
+/// anywhere -- nor one of the sign-in's own steps. Anything else returns to
+/// the home.
+pub fn returnable(asked: &str) -> Option<&str> {
+    let bytes = asked.as_bytes();
+    let a_path = bytes.first() == Some(&b'/')
+        && !matches!(bytes.get(1), Some(b'/' | b'\\'))
+        && asked.len() <= RETURN_TO_MOST
+        && bytes
+            .iter()
+            .all(|b| (0x21..=0x7e).contains(b) && *b != b'\\');
+    let path = asked.split(['?', '#']).next().unwrap_or_default();
+    let a_step = NOT_RETURNED_TO.iter().any(|step| {
+        path == *step
+            || path
+                .strip_prefix(step)
+                .is_some_and(|rest| rest.starts_with('/'))
+    });
+    (a_path && !a_step).then_some(asked)
+}
+
+/// `value` as one value of a URL's query: escaped as a path segment is,
+/// `/`, `?`, `&` and `#` among what is escaped.
+pub fn query_value(value: &str) -> String {
+    path_segment(value)
+}
+
+/// To sign in, returning to `page` afterwards where it is one a sign-in
+/// may return to ([`returnable`]); to the plain sign-in otherwise.
+pub fn to_sign_in_from(page: &str) -> Response {
+    match returnable(page) {
+        Some(page) => redirect(&format!("/sign-in?{RETURN_TO}={}", query_value(page))),
+        None => redirect("/sign-in"),
+    }
+}
+
 /// A mark's initials: the first letters of a name's first two
 /// hyphen-separated words, or of a one-word name ("fed-board" FB, "alpaca"
 /// A); upper-cased by the kit.

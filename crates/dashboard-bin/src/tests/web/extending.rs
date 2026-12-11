@@ -97,11 +97,10 @@ async fn here_by(bounds: SessionBounds) -> Here {
     );
     let app = reshaped(app_with(Some(records()), T0, T0), move |sign_in| {
         sign_in.oidc = Some(asks);
-        sign_in.sessions = Arc::new(Sessions::keeping_by(
-            kept as Arc<dyn SessionStore>,
-            T0,
-            bounds,
-        ));
+        sign_in.sessions = Arc::new(
+            Sessions::keeping_by(kept as Arc<dyn SessionStore>, T0, bounds)
+                .expect("the sessions' latest use is read"),
+        );
         sign_in.delegations = Arc::new(Delegations::keeping(held as Arc<dyn DelegationStore>));
     });
     Here {
@@ -150,7 +149,10 @@ impl Here {
             let (asks, kept) = (Arc::clone(&self.oidc), Arc::clone(&self.table));
             reshaped(app_with(Some(records()), T0, now), move |sign_in| {
                 sign_in.oidc = Some(asks);
-                sign_in.sessions = Arc::new(Sessions::keeping(kept as Arc<dyn SessionStore>, T0));
+                sign_in.sessions = Arc::new(
+                    Sessions::keeping(kept as Arc<dyn SessionStore>, T0)
+                        .expect("the sessions' latest use is read"),
+                );
             })
         };
         let (url, state_cookie) = authorize_url(&at_clock(began), "/sign-in", "").await;

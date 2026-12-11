@@ -212,7 +212,7 @@ pub(super) async fn stand_in() -> Provider {
 /// Sessions kept in memory, every row they were given recorded as it was
 /// given.
 #[derive(Default)]
-struct Recorded {
+pub(super) struct Recorded {
     inner: InMemory,
     rows: Mutex<Vec<String>>,
 }
@@ -298,7 +298,8 @@ impl SessionStore for Away {
 fn keeping_in(store: &Arc<Away>, now: i64) -> Arc<App> {
     let kept = Arc::clone(store) as Arc<dyn SessionStore>;
     reshaped(app_with(Some(admins()), T0, now), move |sign_in| {
-        sign_in.sessions = Arc::new(Sessions::keeping(kept, T0));
+        sign_in.sessions =
+            Arc::new(Sessions::keeping(kept, T0).expect("the sessions' latest use is read"));
     })
 }
 
@@ -319,7 +320,7 @@ pub(super) fn reshaped(
 
 /// A dashboard signing people in through the stand-in, its sessions
 /// recorded, in deployment `deployment`.
-async fn through(provider: &Provider, deployment: &str) -> (Arc<App>, Arc<Recorded>) {
+pub(super) async fn through(provider: &Provider, deployment: &str) -> (Arc<App>, Arc<Recorded>) {
     let oidc = Oidc::discover(&OidcConfig {
         issuer: provider.issuer.clone(),
         client_id: "meridian-dashboard".into(),
@@ -334,7 +335,10 @@ async fn through(provider: &Provider, deployment: &str) -> (Arc<App>, Arc<Record
     let kept = Arc::clone(&store);
     let app = reshaped(app_with(Some(admins()), T0, T0), move |sign_in| {
         sign_in.oidc = Some(Arc::new(oidc));
-        sign_in.sessions = Arc::new(Sessions::keeping(kept as Arc<dyn SessionStore>, T0));
+        sign_in.sessions = Arc::new(
+            Sessions::keeping(kept as Arc<dyn SessionStore>, T0)
+                .expect("the sessions' latest use is read"),
+        );
         sign_in.deployment_id = deployment.to_string();
     });
     (app, store)
@@ -951,12 +955,9 @@ async fn a_table_away_is_said_as_unavailable_never_as_not_signed_in() {
     let store = Arc::new(Away::default());
     let app = keeping_in(&store, T0);
     // Signed in on another replica: nothing of the session is held here.
-    let key = Sessions::keeping(Arc::clone(&store) as Arc<dyn SessionStore>, T0).start(
-        ADA,
-        "Ada Park",
-        vec![],
-        T0,
-    );
+    let key = Sessions::keeping(Arc::clone(&store) as Arc<dyn SessionStore>, T0)
+        .expect("the sessions' latest use is read")
+        .start(ADA, "Ada Park", vec![], T0);
     let session = format!("__Host-{SESSION_COOKIE}={key}");
 
     store.away.store(true, Ordering::SeqCst);

@@ -283,7 +283,10 @@ async fn harness_by(
     let now = clock.now_ns();
     let cache = Arc::new(RecordsCache::default());
     cache.store(records(&[INSTANCE], &["ACC-1", "ACC-2"]), now);
-    let sessions = Arc::new(Sessions::keeping_by(Arc::clone(&table) as _, now, bounds));
+    let sessions = Arc::new(
+        Sessions::keeping_by(Arc::clone(&table) as _, now, bounds)
+            .expect("the sessions' latest use is read"),
+    );
     let key = key.unwrap_or_else(|| sessions.start(ADA, "Ada", vec![], now));
     let app = Arc::new(App {
         admin: Arc::new(crate::admin::Admin {
@@ -500,8 +503,11 @@ async fn an_open_stream_ends_when_the_session_is_signed_out_on_another_replica()
     let h = signed_in().await;
     let mut open = h.open().await;
     // Signed out on another replica, over the same table.
-    let other = Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns());
-    other.end(&h.key, crate::session::Ending::sign_out("", 0));
+    let other = Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns())
+        .expect("the sessions' latest use is read");
+    other
+        .end(&h.key, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
     assert!(h.let_go().await, "the plugin's stream was never let go of");
@@ -732,7 +738,8 @@ async fn an_open_stream_stays_open_while_the_sessions_table_is_away() {
     // Back, and the session signed out meanwhile: ended at the next read.
     h.app
         .sessions
-        .end(&h.key, crate::session::Ending::sign_out("", 0));
+        .end(&h.key, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     h.read_again(30 * SECOND_NS);
     cut_short(open.next().await);
 }
@@ -805,7 +812,9 @@ async fn a_read_while_an_acts_answer_is_awaited_ends_the_answer_when_it_comes() 
     let answering = h.send_request(Method::POST, "/act", plugin);
     assert!(h.asked().await, "the plugin was never asked");
     Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns())
-        .end(&h.key, crate::session::Ending::sign_out("", 0));
+        .expect("the sessions' latest use is read")
+        .end(&h.key, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     h.read_again(30 * SECOND_NS);
     release.send(()).unwrap();
     let answer = tokio::time::timeout(WITHIN, answering)
@@ -830,7 +839,9 @@ async fn a_page_found_ended_before_its_answer_comes_lets_the_plugin_go() {
     let answering = h.send_request(Method::GET, "/events", plugin);
     assert!(h.asked().await, "the plugin was never asked");
     Sessions::keeping(Arc::clone(&h.table) as _, h.clock.now_ns())
-        .end(&h.key, crate::session::Ending::sign_out("", 0));
+        .expect("the sessions' latest use is read")
+        .end(&h.key, crate::session::Ending::sign_out("", 0))
+        .expect("the end is made");
     h.read_again(30 * SECOND_NS);
     assert!(
         h.let_go().await,
@@ -857,7 +868,10 @@ async fn a_table_away_is_said_on_a_plugins_host_in_a_fixed_sentence() {
     let mut built = Arc::try_unwrap(app).ok().expect("one reference");
     let admin = Arc::get_mut(&mut built.admin).expect("one reference");
     let sign_in = Arc::get_mut(&mut admin.sign_in).expect("one reference");
-    sign_in.sessions = Arc::new(Sessions::keeping(Arc::clone(&table) as _, clock.now_ns()));
+    sign_in.sessions = Arc::new(
+        Sessions::keeping(Arc::clone(&table) as _, clock.now_ns())
+            .expect("the sessions' latest use is read"),
+    );
     let restarted = Arc::new(built);
     table.away.store(true, Ordering::SeqCst);
     let answer = get(&restarted, PLUGIN_HOST, "/events", &plugin).await;

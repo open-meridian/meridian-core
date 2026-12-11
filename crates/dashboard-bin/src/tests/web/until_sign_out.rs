@@ -82,11 +82,10 @@ fn here(bounds: SessionBounds) -> Here {
     .expect("one reference");
     sign_in.accounts = Some(accounts as _);
     sign_in.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    sign_in.sessions = Arc::new(Sessions::keeping_by(
-        Arc::clone(&table) as Arc<dyn SessionStore>,
-        T0,
-        bounds,
-    ));
+    sign_in.sessions = Arc::new(
+        Sessions::keeping_by(Arc::clone(&table) as Arc<dyn SessionStore>, T0, bounds)
+            .expect("the sessions' latest use is read"),
+    );
     Here {
         app: Arc::new(built),
         clock,

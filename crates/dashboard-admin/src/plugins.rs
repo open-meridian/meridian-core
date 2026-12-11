@@ -893,7 +893,11 @@ async fn may_open<'a>(
         cookie(app, headers, SESSION_COOKIE),
         crate::admin::session_of(app, headers),
     ) else {
-        return Err(Box::new(redirect("/sign-in")));
+        // Back to this plugin's page once signed in.
+        return Err(Box::new(crate::admin::to_sign_in_from(&format!(
+            "/plugins/{}",
+            crate::admin::path_segment(instance)
+        ))));
     };
     let Some(plugins) = app.plugins.as_deref() else {
         return Err(Box::new(refused(

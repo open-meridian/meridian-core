@@ -40,7 +40,7 @@ function facts(now, idleIn, absoluteIn) {
 /// request (a value, or a thrown error for a network failure). `stayedPage`
 /// is the outcome the window a provider was asked in shows, if it is that
 /// window's page.
-function page({ warningPage = false, stayedPage = null, respond }) {
+function page({ warningPage = false, stayedPage = null, at = "/", respond }) {
   let now = START;
   let nextId = 1;
   const timers = new Map();
@@ -118,7 +118,13 @@ function page({ warningPage = false, stayedPage = null, respond }) {
     setInterval: (fn, ms) => later(fn, ms, ms),
     clearTimeout: (id) => timers.delete(id),
     clearInterval: (id) => timers.delete(id),
-    location: { assign: (to) => went.push(to), replace: (to) => went.push(to) },
+    location: {
+      pathname: at.split(/[?#]/)[0],
+      search: at.includes("?") ? "?" + at.split("?")[1].split("#")[0] : "",
+      hash: at.includes("#") ? "#" + at.split("#")[1] : "",
+      assign: (to) => went.push(to),
+      replace: (to) => went.push(to),
+    },
     BroadcastChannel: class {
       constructor() { channels.push(this); }
       postMessage(message) { posted.push(message); }
@@ -236,6 +242,30 @@ test("a_page_whose_session_the_server_says_has_ended_goes_to_sign_in", async () 
   await shown.advance(10 * MINUTE);
   assert.ok(shown.went.length > 0, "never sent to sign-in");
   assert.ok(shown.went.every((to) => to === "/sign-in"), String(shown.went));
+});
+
+// The access spec, "Where a sign-in lands": the sign-in returns to the page
+// it was on, so the page says which it was.
+test("a_page_sent_to_sign_in_says_which_page_it_was", async () => {
+  let first = true;
+  const shown = page({
+    at: "/admin?tab=plugins#access",
+    respond: (path, method, now) => {
+      if (path === "/.meridian/touch" && first) {
+        first = false;
+        return answer(200, facts(now, 3 * MINUTE, 6 * 60 * MINUTE));
+      }
+      return answer(401, { error: "not signed in" }, { "Meridian-Session-Ended": "true" });
+    },
+  });
+  await shown.settle();
+  shown.hide();
+  await shown.advance(10 * MINUTE);
+  assert.ok(shown.went.length > 0, "never sent to sign-in");
+  assert.ok(
+    shown.went.every((to) => to === "/sign-in?return_to=%2Fadmin%3Ftab%3Dplugins%23access"),
+    String(shown.went),
+  );
 });
 
 for (const [name, what, fail] of [

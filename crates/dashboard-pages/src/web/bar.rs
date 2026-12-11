@@ -27,7 +27,7 @@ use axum::routing::get;
 use axum::Router;
 use meridian_access::level_name;
 
-use super::{openable, redirect, refused, session_of, App, Item};
+use super::{openable, refused, session_of, App, Item};
 use crate::admin::token_input;
 use crate::delegation::Resource;
 use crate::html::{crumb_here, escape, page_with, Chrome};
@@ -52,6 +52,7 @@ pub fn routes() -> Router<Arc<App>> {
 async fn bar(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
     let records = match app.records.current(app.clock.now_ns()) {
@@ -59,7 +60,7 @@ async fn bar(
         Err(stale) => return refused(&stale.to_string()),
     };
     let Some(session) = session_of(&app, &headers) else {
-        return redirect("/sign-in");
+        return crate::admin::to_sign_in_from(&uri.to_string());
     };
     let access =
         meridian_access::person_access(&records, &session.subject, &session.directory_groups);

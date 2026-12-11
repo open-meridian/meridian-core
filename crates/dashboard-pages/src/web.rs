@@ -9,7 +9,11 @@
 //! own address is HTTPS. Lax rather than Strict because the directory sends
 //! the person back with a top-level redirect, which Strict would strip the
 //! sign-in cookie from. Every form posts a token bound to its session, so Lax
-//! costs nothing a form could be tricked into.
+//! costs nothing a form could be tricked into. The sign-in form has no
+//! session yet: it, the sign-out and "Sign in as someone else" are refused
+//! unless they come from this dashboard's own page ([`from_own_page`]), so
+//! neither another site nor a plugin's host, the same site, can sign a
+//! browser in as somebody else or out of its session.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +40,7 @@ pub mod reset;
 pub mod staying;
 pub use crate::admin::terminal::{caller_of, Caller, Through};
 pub(crate) use crate::admin::{monogram, redirect};
+use crate::admin::{query_value, returnable, RETURN_TO};
 pub use crate::admin::{refused, session_of, SESSION_COOKIE};
 
 pub use crate::session::cookie_name;
@@ -488,7 +493,8 @@ async fn sign_in(
     Query(asked): Query<HashMap<String, String>>,
 ) -> Response {
     let reset = asked.get("reset").map(String::as_str) == Some("done");
-    let mut response = sign_in_answer(&app, &headers, &asked, reset);
+    let returning = asked.get(RETURN_TO).and_then(|page| returnable(page));
+    let mut response = sign_in_answer(&app, &headers, &asked, reset, returning);
     // A hint not fit to offer is cleared where it is read, not carried to
     // its age; and so is one carried to the form after a password reset,
     // which may have been somebody else's.
@@ -506,6 +512,7 @@ fn sign_in_answer(
     headers: &HeaderMap,
     asked: &HashMap<String, String>,
     reset: bool,
+    returning: Option<&str>,
 ) -> Response {
     let now = app.clock.now_ns();
     if let Err(stale) = app.records.current(now) {
@@ -530,7 +537,15 @@ fn sign_in_answer(
         } else {
             ("", again_of(app, headers))
         };
-        return Html(password_page(app, "", For::Browser, notice, again.as_ref())).into_response();
+        return Html(password_page(
+            app,
+            "",
+            For::Browser,
+            notice,
+            again.as_ref(),
+            returning,
+        ))
+        .into_response();
     }
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
@@ -539,9 +554,13 @@ fn sign_in_answer(
     // and offers somebody else, before anybody is sent to the directory.
     let again = again_of(app, headers);
     if let (Some(again), false) = (&again, asked.contains_key("again")) {
-        return Html(again_page(again)).into_response();
+        return Html(again_page(again, returning)).into_response();
     }
-    let (url, state) = oidc.begin(now, again.as_ref().map(|again| again.name.as_str()));
+    let (url, state) = oidc.begin(
+        now,
+        again.as_ref().map(|again| again.name.as_str()),
+        returning,
+    );
     let mut response = redirect(&url);
     response.headers_mut().insert(
         SET_COOKIE,
@@ -551,8 +570,9 @@ fn sign_in_answer(
 }
 
 /// Who this browser last signed in as, offered on the sign-in page; and,
-/// where the browser still carries a live session, its form token, for
-/// "Sign in as someone else", which ends that session.
+/// where the browser carries a session's cookie, its form token, for "Sign
+/// in as someone else", which ends that session and clears the cookie: the
+/// token the cookie answers to, whether or not its session is still live.
 pub(crate) struct Again {
     name: String,
     form_token: Option<String>,
@@ -560,7 +580,7 @@ pub(crate) struct Again {
 
 fn again_of(app: &App, headers: &HeaderMap) -> Option<Again> {
     let name = crate::hint::of(app, headers)?;
-    let form_token = session_of(app, headers).map(|session| session.form_token);
+    let form_token = carried_session(app, headers).map(|key| crate::session::form_token(&key));
     Some(Again { name, form_token })
 }
 
@@ -583,13 +603,18 @@ fn someone_else_form(again: &Again) -> String {
 /// Signing in again through the firm's provider: who this browser last
 /// signed in as, and the way to somebody else. The directory decides what
 /// it asks, so nothing here promises only a password.
-fn again_page(again: &Again) -> String {
+fn again_page(again: &Again, returning: Option<&str>) -> String {
+    let onward = match returning {
+        Some(page) => format!("/sign-in?again&{RETURN_TO}={}", query_value(page)),
+        None => "/sign-in?again".to_string(),
+    };
     page(
         "Sign in",
         &format!(
             "<h1>Sign in</h1>\
-             <p><a class=\"button primary\" href=\"/sign-in?again\">Sign in again as {name}</a></p>\
+             <p><a class=\"button primary\" href=\"{onward}\">Sign in again as {name}</a></p>\
              {someone_else}",
+            onward = escape(&onward),
             name = escape(&again.name),
             someone_else = someone_else_form(again),
         ),
@@ -613,23 +638,85 @@ async fn someone_else(
     headers: HeaderMap,
     Form(posted): Form<SomeoneElse>,
 ) -> Response {
-    if let (Some(key), Some(session)) = (
-        cookie(&app, &headers, SESSION_COOKIE),
-        session_of(&app, &headers),
-    ) {
-        if session.form_token != posted.form_token {
+    signed_out(
+        &app,
+        &headers,
+        &posted.form_token,
+        Ended::SomeoneElse,
+        "/sign-in",
+    )
+}
+
+/// A session's cookie as the request carries it, if it carries one.
+fn carried_session(app: &App, headers: &HeaderMap) -> Option<String> {
+    cookie(app, headers, SESSION_COOKIE).filter(|key| !key.is_empty())
+}
+
+/// Whether a form came from this dashboard's own page (decisions-log
+/// 2026-12-11, "Sign-in CSRF fixes"): by its Fetch Metadata where the
+/// browser sends it, same-origin only, so neither another site nor a
+/// plugin's host, which is the same site, nor an address typed in; else by
+/// its Origin, where one is sent, which must be this dashboard's own. A
+/// client that sends neither is no browser's form: the terminal, a test. A
+/// browser that sends neither is the limit the decisions log states.
+fn from_own_page(app: &App, headers: &HeaderMap) -> bool {
+    if headers.get("sec-fetch-site").is_some() {
+        return crate::session::same_origin(headers);
+    }
+    match headers.get(axum::http::header::ORIGIN) {
+        None => true,
+        Some(origin) => origin.to_str().ok() == Some(crate::admin::issuer(app, headers).as_str()),
+    }
+}
+
+/// A form refused because it did not come from this dashboard's own page:
+/// nothing read, nothing set.
+fn not_from_own_page() -> Response {
+    said(
+        StatusCode::FORBIDDEN,
+        "this form was not sent from this dashboard's own page",
+    )
+}
+
+/// Sign out, or "Sign in as someone else": the browser's session ended and
+/// its cookie cleared, then on to `to`. Only from this dashboard's own page;
+/// only the cookies the request carried are cleared, the session's only once
+/// the form's token is the one its cookie answers to, whether or not its
+/// session is still live. A session its table cannot answer for, or cannot
+/// end, is said as such, and nothing is cleared: a cookie cleared over a
+/// session the table still holds would leave it served on another replica,
+/// and the person told they were signed out (S25).
+fn signed_out(app: &App, headers: &HeaderMap, posted: &str, how: Ended, to: &str) -> Response {
+    if !from_own_page(app, headers) {
+        return not_from_own_page();
+    }
+    let mut response = redirect(to);
+    if let Some(key) = carried_session(app, headers) {
+        if crate::session::form_token(&key) != posted {
             return bad_request("this form did not come from your session");
         }
-        let ending = Ending::new(Ended::SomeoneElse, &session.subject, app.clock.now_ns());
-        app.sessions.end(&key, ending);
+        let now = app.clock.now_ns();
+        let ended = match app.sessions.peek(&key, now) {
+            Ok(Some(session)) => app
+                .sessions
+                .end(&key, Ending::new(how, &session.subject, now)),
+            // None, or past a bound: its clock's end removes and records it.
+            Ok(None) => Ok(()),
+            Err(unavailable) => Err(unavailable),
+        };
+        if let Err(unavailable) = ended {
+            tracing::warn!(%unavailable, "a sign-out could not end its session");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
+        response
+            .headers_mut()
+            .append(SET_COOKIE, set_cookie(app, SESSION_COOKIE, "", "/", 0));
     }
-    let mut response = redirect("/sign-in");
-    response
-        .headers_mut()
-        .append(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
-    response
-        .headers_mut()
-        .append(SET_COOKIE, crate::hint::cleared(&app));
+    if crate::hint::carried(app, headers) {
+        response
+            .headers_mut()
+            .append(SET_COOKIE, crate::hint::cleared(app));
+    }
     response
 }
 
@@ -651,6 +738,7 @@ pub(crate) fn password_page(
     purpose: For<'_>,
     notice: &str,
     again: Option<&Again>,
+    returning: Option<&str>,
 ) -> String {
     let told = if refusal.is_empty() {
         String::new()
@@ -678,13 +766,18 @@ pub(crate) fn password_page(
                 escape(id)
             ),
         ),
-        For::Browser => match again {
-            Some(again) => (
-                format!("Sign in again as {}", escape(&again.name)),
-                String::new(),
-            ),
-            None => ("Sign in".to_string(), String::new()),
-        },
+        For::Browser => (
+            match again {
+                Some(again) => format!("Sign in again as {}", escape(&again.name)),
+                None => "Sign in".to_string(),
+            },
+            returning.map_or(String::new(), |page| {
+                format!(
+                    "<input type=\"hidden\" name=\"{RETURN_TO}\" value=\"{}\">",
+                    escape(page)
+                )
+            }),
+        ),
     };
     // A remembered name is shown as plain text, never a greyed box, and
     // given to password managers by a hidden field; without one, the field
@@ -736,6 +829,9 @@ pub struct Credentials {
     /// A client's authorisation, when this sign-in is for one.
     #[serde(default)]
     authorize: String,
+    /// The page a browser's sign-in returns to, when it was begun from one.
+    #[serde(default)]
+    return_to: String,
 }
 
 impl Credentials {
@@ -755,6 +851,8 @@ struct Browser<'a> {
     replacing: Option<String>,
     /// When a sign-in through a provider began; 0 for one by password.
     began_at_ns: i64,
+    /// The page the sign-in was begun from, which it returns to.
+    returning_to: Option<String>,
 }
 
 impl<'a> Browser<'a> {
@@ -763,6 +861,7 @@ impl<'a> Browser<'a> {
             login_name,
             replacing: cookie(app, headers, SESSION_COOKIE),
             began_at_ns: 0,
+            returning_to: None,
         }
     }
 }
@@ -799,18 +898,35 @@ async fn sign_in_with_password(
     headers: HeaderMap,
     Form(credentials): Form<Credentials>,
 ) -> Response {
+    // Before anything is read: another site's form, or a plugin's page,
+    // would sign this browser in as whoever's password it posted.
+    if !from_own_page(&app, &headers) {
+        return not_from_own_page();
+    }
     let now = app.clock.now_ns();
     if let Err(stale) = app.records.current(now) {
         return refused(&stale.to_string());
     }
     let purpose = credentials.purpose();
+    let returning = returnable(&credentials.return_to);
     let again = again_of(&app, &headers);
     // The same sentence for both halves, wherever the refusal came from.
     let no = |reason: &str, status: StatusCode| {
-        let mut response =
-            Html(password_page(&app, reason, purpose, "", again.as_ref())).into_response();
+        let mut response = Html(password_page(
+            &app,
+            reason,
+            purpose,
+            "",
+            again.as_ref(),
+            returning,
+        ))
+        .into_response();
         *response.status_mut() = status;
         response
+    };
+    let browser = || Browser {
+        returning_to: returning.map(str::to_string),
+        ..Browser::of(&app, &headers, Some(&credentials.name))
     };
     let refused_them = || {
         no(
@@ -833,7 +949,7 @@ async fn sign_in_with_password(
                     &person.name,
                     person.groups,
                     now,
-                    Browser::of(&app, &headers, Some(&credentials.name)),
+                    browser(),
                 )
                 .await
             }
@@ -891,7 +1007,7 @@ async fn sign_in_with_password(
                 &display_name,
                 groups,
                 now,
-                Browser::of(&app, &headers, Some(&credentials.name)),
+                browser(),
             )
             .await
         }
@@ -958,15 +1074,28 @@ async fn began(
     // end to remove and record.
     if let Some(replaced) = browser.replacing.filter(|old| *old != key) {
         if matches!(app.sessions.peek(&replaced, now), Ok(Some(_))) {
-            app.sessions
-                .end(&replaced, Ending::new(Ended::Replaced, subject, now));
+            // Not ended, its cookie is replaced all the same: no browser
+            // holds its token now, and its clock ends it.
+            if let Err(unavailable) = app
+                .sessions
+                .end(&replaced, Ending::new(Ended::Replaced, subject, now))
+            {
+                tracing::warn!(%unavailable, "a session a sign-in replaced was not ended");
+            }
         }
     }
     record_sign_in(app, subject, display_name, groups.clone(), now);
     afresh(app, subject, groups, now).await;
     tracing::info!(subject, "signed in");
 
-    let mut response = redirect("/");
+    // Back to the page it was begun from (the access spec, "Where a sign-in
+    // lands"), checked again here; else the home.
+    let to = browser
+        .returning_to
+        .as_deref()
+        .and_then(returnable)
+        .unwrap_or("/");
+    let mut response = redirect(to);
     response.headers_mut().append(
         SET_COOKIE,
         // As long as the session may last once extended: the server bounds
@@ -1072,6 +1201,7 @@ async fn callback(
         now,
         Browser {
             began_at_ns: identity.sign_in_began_at_ns,
+            returning_to: identity.returning_to,
             ..Browser::of(&app, &headers, identity.login_name.as_deref())
         },
     )
@@ -1095,26 +1225,9 @@ async fn sign_out(
     headers: HeaderMap,
     Form(posted): Form<Posted>,
 ) -> Response {
-    if let (Some(key), Some(session)) = (
-        cookie(&app, &headers, SESSION_COOKIE),
-        session_of(&app, &headers),
-    ) {
-        if session.form_token != posted.form_token {
-            return bad_request("this form did not come from your session");
-        }
-        let ending = Ending::new(Ended::SignOut, &session.subject, app.clock.now_ns());
-        app.sessions.end(&key, ending);
-    }
     // The person's own Sign out: the name this browser offered goes too, so
     // the next sign-in here, perhaps somebody else's, starts fresh.
-    let mut response = redirect("/");
-    response
-        .headers_mut()
-        .append(SET_COOKIE, set_cookie(&app, SESSION_COOKIE, "", "/", 0));
-    response
-        .headers_mut()
-        .append(SET_COOKIE, crate::hint::cleared(&app));
-    response
+    signed_out(&app, &headers, &posted.form_token, Ended::SignOut, "/")
 }
 
 /// When to ask for a session's own facts again after its table could not
@@ -1217,8 +1330,13 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
 }
 
 fn bad_request(sentence: &str) -> Response {
+    said(StatusCode::BAD_REQUEST, sentence)
+}
+
+/// A sign-in step refused, with what to do: start again.
+fn said(status: StatusCode, sentence: &str) -> Response {
     (
-        StatusCode::BAD_REQUEST,
+        status,
         Html(page(
             "Not signed in",
             &format!(

@@ -220,8 +220,10 @@ pub fn token() -> String {
 }
 
 /// A session's form token: derived from its token, so it is kept nowhere,
-/// and says nothing about the token it is derived from.
-fn form_token(key: &str) -> String {
+/// and says nothing about the token it is derived from. Derived the same
+/// whether or not the session is still there: a sign-out checks it before
+/// clearing a cookie whose session has ended.
+pub fn form_token(key: &str) -> String {
     crate::terminal::hashed(&format!("form\u{1f}{key}"))
 }
 
@@ -240,19 +242,23 @@ impl Sessions {
     /// Sessions kept in `store`, held in memory between reads of it, by a
     /// process starting to serve at `now_ns`: the dashboard's time away
     /// before it is read from the table's latest use (ruling 854).
-    pub fn keeping(store: Arc<dyn SessionStore>, now_ns: i64) -> Self {
+    pub fn keeping(store: Arc<dyn SessionStore>, now_ns: i64) -> Result<Self, Unavailable> {
         Self::keeping_by(store, now_ns, SessionBounds::RULED)
     }
 
     /// [`Sessions::keeping`], every session counted by `bounds`.
-    pub fn keeping_by(store: Arc<dyn SessionStore>, now_ns: i64, bounds: SessionBounds) -> Self {
-        let latest = match blocking(|| store.latest_use()) {
-            Ok(latest) => latest,
-            Err(failed) => {
-                tracing::warn!("the sessions' latest use could not be read: {failed}");
-                None
-            }
-        };
+    ///
+    /// A latest use that cannot be read is Unavailable, never a time away of
+    /// none: counted as none, every session not used since the dashboard
+    /// stopped would be ended at once as idle. The caller waits and asks
+    /// again before it serves (decisions-log 2026-12-11, "Time away held in
+    /// the table").
+    pub fn keeping_by(
+        store: Arc<dyn SessionStore>,
+        now_ns: i64,
+        bounds: SessionBounds,
+    ) -> Result<Self, Unavailable> {
+        let latest = blocking(|| store.latest_use()).map_err(Unavailable)?;
         let gap_ns = latest.map_or(0, |latest| (now_ns - latest).max(0));
         if gap_ns > bounds.idle_ns {
             tracing::info!(
@@ -260,7 +266,7 @@ impl Sessions {
                 "the dashboard was away longer than a session may idle; kept sessions resume"
             );
         }
-        Self {
+        Ok(Self {
             live: Mutex::default(),
             store: Some(store),
             resumed: Resumed {
@@ -268,7 +274,7 @@ impl Sessions {
                 gap_ns,
                 bounds,
             },
-        }
+        })
     }
 
     /// The same sessions, counted by `bounds`: for sessions held in memory
@@ -565,19 +571,20 @@ impl Sessions {
     /// End the session behind a token, as `ending` says: removed here and
     /// from the table, with its record.
     ///
-    /// A table that cannot be written only warns: this replica has
-    /// forgotten the session, and another may serve it until a clock ends
-    /// it (a known gap, left as it stands).
-    pub fn end(&self, key: &str, ending: Ending) {
+    /// A table that cannot remove it is Unavailable, and the end is not
+    /// made: its row and its record are left as they were, so no replica
+    /// serves on a session this one said was ended (decisions-log
+    /// 2026-12-11, S25). This replica holds no copy of it; its next read
+    /// asks the table again.
+    pub fn end(&self, key: &str, ending: Ending) -> Result<(), Unavailable> {
         let hash = crate::terminal::hashed(key);
         self.live
             .lock()
             .expect("session lock poisoned")
             .remove(&hash);
-        if let Some(store) = &self.store {
-            if let Err(failed) = blocking(|| store.end(&hash, &ending)) {
-                tracing::warn!("a session ended here was not removed from the table: {failed}");
-            }
+        match &self.store {
+            Some(store) => blocking(|| store.end(&hash, &ending)).map_err(Unavailable),
+            None => Ok(()),
         }
     }
 

@@ -273,7 +273,9 @@ async fn a_reset_whose_sessions_could_not_be_ended_says_so_and_is_not_done() {
     )
     .expect("one reference");
     let store: Arc<dyn crate::session::SessionStore> = Arc::new(Unending::default());
-    sign_in.sessions = Arc::new(crate::session::Sessions::keeping(store, T0));
+    sign_in.sessions = Arc::new(
+        crate::session::Sessions::keeping(store, T0).expect("the sessions' latest use is read"),
+    );
     let (app, _) = deployment_with(honoured(), Arc::new(built));
     let subject = meridian_access::local_login("ada");
     app.sessions.start(&subject, "Ada Park", vec![], T0);

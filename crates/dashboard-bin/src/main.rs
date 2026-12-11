@@ -29,7 +29,8 @@ use meridian_dashboard_bin::{
     refresh, refresh_forever, router, App, RecordsCache, Sessions, WizardSession,
 };
 use meridian_member::{
-    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Wait,
+    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, wait_until,
+    Wait,
 };
 
 /// Where the chart mounts the dashboard's signing key.
@@ -342,15 +343,20 @@ fn run() -> Result<(), String> {
     };
     // Browsers' sessions beside them (ruling 811), so a restart or an
     // upgrade signs nobody out, the time it was away not counted as anyone's
-    // idleness (ruling 854); in memory without one.
+    // idleness (ruling 854); in memory without one. Their latest use is read
+    // before anything serves, waited for as the database is: a start that
+    // could not read it would count no time away, and end everyone not
+    // back yet as idle (decisions-log 2026-12-11).
     let sessions = match &database {
-        Some(database) => Sessions::keeping_by(
-            Arc::new(meridian_dashboard_bin::session::InPostgres::on(
-                database.clone(),
-            )),
-            now_ns(),
-            bounds,
-        ),
+        Some(database) => {
+            let store: Arc<dyn meridian_dashboard_bin::session::SessionStore> = Arc::new(
+                meridian_dashboard_bin::session::InPostgres::on(database.clone()),
+            );
+            wait_until("the sessions' latest use", || {
+                Sessions::keeping_by(Arc::clone(&store), now_ns(), bounds)
+                    .map_err(|unavailable| Wait::NotYet(unavailable.to_string()))
+            })?
+        }
         None => Sessions::default().bounded_by(bounds),
     };
     // What is in flight between two requests -- a directory sign-in, a

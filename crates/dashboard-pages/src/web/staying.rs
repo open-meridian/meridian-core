@@ -292,9 +292,15 @@ async fn extend(
         Present::Gone(why) => {
             tracing::info!(subject = %session.subject, why, "a session ended: its person is gone");
             app.sessions.record(&record(Outcome::PersonNotFound));
-            app.sessions
-                .end(key, Ending::new(Ended::PersonNotFound, "", now));
-            Err(None)
+            // Ended only once the table has removed it: otherwise said as
+            // unavailable, not as ended (S25).
+            match app
+                .sessions
+                .end(key, Ending::new(Ended::PersonNotFound, "", now))
+            {
+                Ok(()) => Err(None),
+                Err(unavailable) => Err(Some(unavailable)),
+            }
         }
         Present::Unreachable(failed) => {
             tracing::warn!(%failed, "a session's directory could not be asked");

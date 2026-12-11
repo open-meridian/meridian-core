@@ -309,6 +309,7 @@ async fn prepared(app: &App, theirs: &[Delegation]) -> String {
 async fn own(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(query): Query<Fields>,
 ) -> Response {
     let now = app.clock.now_ns();
@@ -317,7 +318,7 @@ async fn own(
         Err(stale) => return refused(&stale.to_string()),
     };
     let Some(session) = session_of(&app, &headers) else {
-        return redirect("/sign-in");
+        return crate::admin::to_sign_in_from(&uri.to_string());
     };
     let theirs = match app.delegations.of_person(&session.subject, now).await {
         Ok(theirs) => theirs,

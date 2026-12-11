@@ -359,14 +359,14 @@ async fn authorize(
     let id = app.delegations.open(asked, now);
 
     if app.directory.is_some() || app.accounts.is_some() {
-        return Html(password_page(&app, "", For::Client(&id), "", None)).into_response();
+        return Html(password_page(&app, "", For::Client(&id), "", None, None)).into_response();
     }
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
     };
     // The provider sends everybody back to /callback; this is how it will
     // know this one was a client's.
-    let (url, provider_state) = oidc.begin(now, None);
+    let (url, provider_state) = oidc.begin(now, None, None);
     app.delegations.through_provider(&provider_state, &id, now);
     let mut response = redirect(&url);
     response.headers_mut().insert(

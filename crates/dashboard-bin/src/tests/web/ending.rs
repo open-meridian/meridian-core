@@ -70,6 +70,7 @@ impl Here {
     /// Another replica over the same table.
     fn replica(&self) -> Sessions {
         Sessions::keeping(Arc::clone(&self.table) as _, self.clock.now_ns())
+            .expect("the sessions' latest use is read")
     }
 
     fn records(&self) -> Vec<Record> {
@@ -119,7 +120,8 @@ fn here_over(store: Arc<dyn SessionStore>, table: Arc<InMemory>) -> Here {
     .expect("one reference");
     sign_in.accounts = Some(Arc::clone(&accounts) as _);
     sign_in.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    sign_in.sessions = Arc::new(Sessions::keeping(store, T0));
+    sign_in.sessions =
+        Arc::new(Sessions::keeping(store, T0).expect("the sessions' latest use is read"));
     Here {
         app: Arc::new(built),
         clock,
@@ -370,7 +372,10 @@ async fn a_password_reset_writes_a_record_for_each_session_it_ends() {
 async fn records_older_than_90_days_are_removed_by_the_sweep() {
     let h = here();
     let key = signed_in(&h, "ada", None).await;
-    h.app.sessions.end(&key, Ending::sign_out(ADA, T0));
+    h.app
+        .sessions
+        .end(&key, Ending::sign_out(ADA, T0))
+        .expect("the end is made");
     h.app.sessions.sweep(T0 + RECORDS_KEPT_NS);
     assert_eq!(h.records().len(), 1, "kept for 90 days");
     h.app.sessions.sweep(T0 + RECORDS_KEPT_NS + MINUTE);
@@ -381,7 +386,10 @@ async fn records_older_than_90_days_are_removed_by_the_sweep() {
 async fn a_record_holds_the_sessions_hash_never_its_token_or_a_name() {
     let h = here();
     let key = signed_in(&h, "ada", None).await;
-    h.app.sessions.end(&key, Ending::sign_out(ADA, T0));
+    h.app
+        .sessions
+        .end(&key, Ending::sign_out(ADA, T0))
+        .expect("the end is made");
     let record = h.records().remove(0);
     let written = format!("{record:?}");
     assert_eq!(record.session_hash, crate::terminal::hashed(&key));
