@@ -387,7 +387,8 @@ async fn revoke_own(
 ) -> Response {
     let now = app.clock.now_ns();
     let Some(session) = session_of(&app, &headers) else {
-        return redirect("/sign-in");
+        // Back to the page the form was on.
+        return crate::admin::to_sign_in_from("/delegations");
     };
     if let Err(response) = form_token_matches(&session, &fields) {
         return *response;

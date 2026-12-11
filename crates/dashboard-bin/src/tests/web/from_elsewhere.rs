@@ -470,3 +470,60 @@ async fn a_sign_out_whose_row_cannot_be_removed_is_not_answered_as_signed_out() 
     assert_eq!(out.status(), StatusCode::SEE_OTHER);
     assert!(touches_a_cookie(&out));
 }
+
+/// A sign-in in a browser whose session is live ends that session first
+/// (access spec, "A sign-in completed in a browser whose session is live
+/// ends that session"), and is refused when the end cannot be made: its
+/// plugin pages, which name it by its hash, would serve on as the person
+/// before (ruling 855).
+async fn a_sign_in_that_cannot_end_the_session_it_replaces_is_refused(held_here: bool) {
+    let store = Arc::new(Faltering::default());
+    let (session, hint, _) = ada_signed_in(&over(&store)).await;
+    let key = session.split_once('=').unwrap().1.to_string();
+    let other = over(&store);
+    if held_here {
+        // Held on this replica; the table reads but cannot remove it.
+        assert!(other.sessions.find(&key, T0).is_some());
+        store.ending_fails.store(true, Ordering::SeqCst);
+    } else {
+        // Nothing held here, and the table away.
+        store.away.store(true, Ordering::SeqCst);
+    }
+    let headers = [
+        ("cookie", format!("{session}; {hint}")),
+        ("sec-fetch-site", "same-origin".to_string()),
+    ];
+    let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let refused = post(&other, "/sign-in", &headers, ADA_SIGNS_IN).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!touches_a_cookie(&refused), "no cookie set or cleared");
+    store.away.store(false, Ordering::SeqCst);
+    store.ending_fails.store(false, Ordering::SeqCst);
+    assert!(other.sessions.is_live(&key, T0).unwrap(), "nothing ended");
+    assert!(
+        store.inner.records().is_empty(),
+        "no record of an end not made"
+    );
+    // The table able again: the sign-in replaces it, with its record.
+    let signed = post(&other, "/sign-in", &headers, ADA_SIGNS_IN).await;
+    assert_eq!(signed.status(), StatusCode::SEE_OTHER);
+    assert!(!other.sessions.is_live(&key, T0).unwrap(), "replaced");
+    let records = store.inner.records();
+    assert!(
+        records.iter().any(
+            |record| record.session_hash == crate::terminal::hashed(&key)
+                && record.reason == "replaced"
+        ),
+        "{records:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_over_a_session_the_table_cannot_answer_for_is_refused() {
+    a_sign_in_that_cannot_end_the_session_it_replaces_is_refused(false).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_over_a_session_whose_row_cannot_be_removed_is_refused() {
+    a_sign_in_that_cannot_end_the_session_it_replaces_is_refused(true).await;
+}

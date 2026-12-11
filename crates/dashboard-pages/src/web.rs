@@ -188,7 +188,7 @@ async fn healthz(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn home(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     // Before first run there is nobody to sign in and nothing to sign in
     // with: what there is to do is the wizard.
     if app.first_run {
@@ -207,7 +207,10 @@ async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(session) = session_of(&app, &headers) else {
         return Html(page(
             "Sign in",
-            "<h1>Open Meridian</h1><p><a href=\"/sign-in\">Sign in</a> to this deployment.</p>",
+            &format!(
+                "<h1>Open Meridian</h1><p><a href=\"{}\">Sign in</a> to this deployment.</p>",
+                escape(&crate::admin::sign_in_address(&uri.to_string()))
+            ),
         ))
         .into_response();
     };
@@ -1038,9 +1041,9 @@ async fn sign_in_with_password(
 
 /// Start the session, record who it was, and hand back the cookie, and
 /// the sign-in hint: the login name used, kept in this browser alone. The
-/// live session the browser's cookie named, whoever's, is ended: a sign-in
-/// replaces it, and the person's other browsers, delegations and terminal
-/// sessions stand.
+/// live session the browser's cookie named, whoever's, is ended first: a
+/// sign-in replaces it, or is refused while it cannot, and the person's
+/// other browsers, delegations and terminal sessions stand.
 ///
 /// One place, because both ways in owe the same things afterwards and a
 /// second copy is where they would drift: a person signed in through one
@@ -1063,6 +1066,24 @@ async fn began(
     if let Err(failed) = refresh(&app.bus, &app.records, app.clock.as_ref()).await {
         tracing::warn!("the access records could not be read at sign-in: {failed}");
     }
+    // The session this browser holds is ended first, as replaced, and the
+    // sign-in refused if it cannot be: its plugin pages name it by its hash
+    // and would serve on as whoever it was (ruling 855). Only a session
+    // still live: one past a bound is left for its clock's end to remove and
+    // record.
+    if let Some(replaced) = browser.replacing.filter(|old| !old.is_empty()) {
+        let ended = match app.sessions.peek(&replaced, now) {
+            Ok(Some(_)) => app
+                .sessions
+                .end(&replaced, Ending::new(Ended::Replaced, subject, now)),
+            Ok(None) => Ok(()),
+            Err(unavailable) => Err(unavailable),
+        };
+        if let Err(unavailable) = ended {
+            tracing::warn!(%unavailable, "a sign-in could not end the session it replaces");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
+    }
     let key = app.sessions.start_begun_at(
         subject,
         display_name,
@@ -1070,20 +1091,6 @@ async fn began(
         now,
         browser.began_at_ns,
     );
-    // Only a session still live: one past a bound is left for its clock's
-    // end to remove and record.
-    if let Some(replaced) = browser.replacing.filter(|old| *old != key) {
-        if matches!(app.sessions.peek(&replaced, now), Ok(Some(_))) {
-            // Not ended, its cookie is replaced all the same: no browser
-            // holds its token now, and its clock ends it.
-            if let Err(unavailable) = app
-                .sessions
-                .end(&replaced, Ending::new(Ended::Replaced, subject, now))
-            {
-                tracing::warn!(%unavailable, "a session a sign-in replaced was not ended");
-            }
-        }
-    }
     record_sign_in(app, subject, display_name, groups.clone(), now);
     afresh(app, subject, groups, now).await;
     tracing::info!(subject, "signed in");

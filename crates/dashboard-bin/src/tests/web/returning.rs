@@ -137,3 +137,47 @@ async fn a_page_that_sends_its_reader_to_sign_in_says_which_page_it_was() {
         assert_eq!(answer.headers()[LOCATION], sent, "{page}");
     }
 }
+
+#[tokio::test]
+async fn every_sign_in_first_carries_the_page_it_was_on() {
+    let app = app_with(Some(admins()), T0, T0);
+    // An admin page met with no session: told to sign in first, by a link
+    // that comes back to it, its query kept.
+    let answer = get_with(&app, "/admin?tab=plugins", "").await;
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+    let page = body_of(answer).await;
+    assert!(
+        page.contains("href=\"/sign-in?return_to=%2Fadmin%3Ftab%3Dplugins\""),
+        "{page}"
+    );
+    // A plugin's page and its enter route, their level, tab and path kept.
+    for (page, sent) in [
+        (
+            "/plugins/sample-1?level=manage&tab=settings",
+            "/sign-in?return_to=%2Fplugins%2Fsample-1%3Flevel%3Dmanage%26tab%3Dsettings",
+        ),
+        (
+            "/plugins/sample-1/enter?path=%2Forders&level=read",
+            "/sign-in?return_to=%2Fplugins%2Fsample-1%2Fenter%3Fpath%3D%252Forders%26level%3Dread",
+        ),
+    ] {
+        let answer = get_with(&app, page, "").await;
+        assert_eq!(answer.status(), StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(answer.headers()[LOCATION], sent, "{page}");
+    }
+    // A form posted once the session is gone: back to the page it was on.
+    let answer = router(Arc::clone(&app))
+        .oneshot(
+            Request::post("/delegations/d-1/revoke")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("form_token=x"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        answer.headers()[LOCATION],
+        "/sign-in?return_to=%2Fdelegations"
+    );
+}

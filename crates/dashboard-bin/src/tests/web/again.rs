@@ -425,6 +425,18 @@ impl Lines {
     fn all(&self) -> String {
         self.0.lock().unwrap().join("\n")
     }
+
+    /// Held as this thread's subscriber until the guard drops. A second
+    /// subscriber stays registered for the whole run beside it: with one
+    /// alone, tracing-core asks only the calling thread's default for a
+    /// callsite met for the first time, so one another test's thread met
+    /// first, while these lines were held, would be cached as never wanted
+    /// and its lines lost here.
+    fn held(&self) -> tracing::subscriber::DefaultGuard {
+        static ALONGSIDE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        ALONGSIDE.get_or_init(|| tracing::Dispatch::new(Lines::default()));
+        tracing::subscriber::set_default(self.clone())
+    }
 }
 
 impl tracing::Subscriber for Lines {
@@ -778,7 +790,7 @@ async fn no_store_row_sign_in_record_or_log_line_holds_the_login_name() {
     let mut records = app.bus.subscribe_every(PERSON_SIGNED_IN);
     let lines = Lines::default();
     let back = {
-        let _held = tracing::subscriber::set_default(lines.clone());
+        let _held = lines.held();
         signed_in(&app, &provider, "/sign-in", "").await
     };
     assert_eq!(back.status(), StatusCode::SEE_OTHER);
@@ -907,7 +919,7 @@ async fn the_marker_is_in_no_page_log_line_or_store_row() {
     let session = session_cookie(&back);
     let lines = Lines::default();
     let (marker, home) = {
-        let _held = tracing::subscriber::set_default(lines.clone());
+        let _held = lines.held();
         let marker = marker_of(&app, &session).await;
         (marker, body_of(get_with(&app, "/", &session).await).await)
     };

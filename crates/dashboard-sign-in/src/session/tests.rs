@@ -336,6 +336,23 @@ fn an_end_the_table_did_not_make_is_unavailable_and_another_replica_serves_on() 
 }
 
 #[test]
+fn an_end_the_table_did_not_make_leaves_this_replicas_copy_serving() {
+    // Access spec, "a copy this replica holds within both bounds stands"
+    // while the table is away: an end that was not made takes nothing from
+    // this replica either, so it does not answer the person as signed out
+    // while the others serve on.
+    let store = Arc::new(Away::default());
+    let a = over(&store);
+    let key = a.start("ada", "Ada", vec![], T0);
+    store.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.end(&key, Ending::new(Ended::SignOut, "ada", T0)).is_err());
+    assert!(
+        a.find(&key, T0 + crate::clock::SECOND_NS).is_some(),
+        "the copy held here stands while the table is away"
+    );
+}
+
+#[test]
 fn with_the_table_away_a_copy_held_past_its_12_hours_is_unavailable_not_ended() {
     let store = Arc::new(Away::default());
     let (a, b) = (over(&store), over(&store));

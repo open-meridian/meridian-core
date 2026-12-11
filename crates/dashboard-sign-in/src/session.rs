@@ -572,20 +572,20 @@ impl Sessions {
     /// from the table, with its record.
     ///
     /// A table that cannot remove it is Unavailable, and the end is not
-    /// made: its row and its record are left as they were, so no replica
-    /// serves on a session this one said was ended (decisions-log
-    /// 2026-12-11, S25). This replica holds no copy of it; its next read
-    /// asks the table again.
+    /// made, here or anywhere: its row and its record are left as they
+    /// were, and so is the copy this replica holds, which stands while the
+    /// table is away as any held copy does (access spec, "a table briefly
+    /// away is no reason to sign in again"; decisions-log 2026-12-11, S25).
     pub fn end(&self, key: &str, ending: Ending) -> Result<(), Unavailable> {
         let hash = crate::terminal::hashed(key);
+        if let Some(store) = &self.store {
+            blocking(|| store.end(&hash, &ending)).map_err(Unavailable)?;
+        }
         self.live
             .lock()
             .expect("session lock poisoned")
             .remove(&hash);
-        match &self.store {
-            Some(store) => blocking(|| store.end(&hash, &ending)).map_err(Unavailable),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// The session behind a token, touched and its use written to the table

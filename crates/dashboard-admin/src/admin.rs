@@ -182,13 +182,61 @@ pub fn query_value(value: &str) -> String {
     path_segment(value)
 }
 
-/// To sign in, returning to `page` afterwards where it is one a sign-in
-/// may return to ([`returnable`]); to the plain sign-in otherwise.
-pub fn to_sign_in_from(page: &str) -> Response {
-    match returnable(page) {
-        Some(page) => redirect(&format!("/sign-in?{RETURN_TO}={}", query_value(page))),
-        None => redirect("/sign-in"),
+/// The sign-in's address, returning to `page` afterwards where it is one a
+/// sign-in may return to ([`returnable`]) other than the home; the plain
+/// sign-in otherwise.
+pub fn sign_in_address(page: &str) -> String {
+    match returnable(page).filter(|page| *page != "/") {
+        Some(page) => format!("/sign-in?{RETURN_TO}={}", query_value(page)),
+        None => "/sign-in".to_string(),
     }
+}
+
+/// To sign in, returning to `page` afterwards ([`sign_in_address`]).
+pub fn to_sign_in_from(page: &str) -> Response {
+    redirect(&sign_in_address(page))
+}
+
+/// Marks the answer [`gate`] gives a request with no session, which knows
+/// nothing of the page asked for, so [`sign_in_first_from_here`] can link
+/// the sign-in back to it.
+#[derive(Clone, Copy)]
+struct SignInFirst;
+
+/// "Sign in first", linked to the sign-in, and on to `from` afterwards.
+fn sign_in_first(from: &str) -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Html(page(
+            "Sign in first",
+            &format!(
+                "<h1>Sign in first</h1><p class=\"refused\">this page needs you signed in</p>\
+                 <p><a class=\"button primary\" href=\"{}\">Sign in</a></p>",
+                escape(&sign_in_address(from))
+            ),
+        )),
+    )
+        .into_response();
+    response.extensions_mut().insert(SignInFirst);
+    response
+}
+
+/// A layer over the dashboard's pages: a page that answered "Sign in
+/// first" ([`gate`]) links the sign-in back to itself, where it was asked
+/// for by a page's GET; a form's POST returns to the home.
+pub async fn sign_in_first_from_here(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let from = (request.method() == axum::http::Method::GET)
+        .then(|| request.uri().path_and_query().map(|at| at.to_string()))
+        .flatten()
+        .unwrap_or_else(|| "/".to_string());
+    let response = next.run(request).await;
+    if response.extensions().get::<SignInFirst>().is_some() {
+        return sign_in_first(&from);
+    }
+    response
 }
 
 /// A mark's initials: the first letters of a name's first two
@@ -401,13 +449,7 @@ pub fn gate(
         .records
         .current(app.clock.now_ns())
         .map_err(|stale| Box::new(refused(&stale.to_string())))?;
-    let session = session_of(app, headers).ok_or_else(|| {
-        status_page(
-            StatusCode::UNAUTHORIZED,
-            "Sign in first",
-            "this page needs you signed in",
-        )
-    })?;
+    let session = session_of(app, headers).ok_or_else(|| Box::new(sign_in_first("/")))?;
     if need_admin
         && !person_access(&records, &session.subject, &session.directory_groups).deployment_admin
     {

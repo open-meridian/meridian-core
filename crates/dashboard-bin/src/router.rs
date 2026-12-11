@@ -20,6 +20,11 @@ pub fn router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             crate::fair::in_turn,
         ))
+        // A page that answered "Sign in first" links the sign-in back to
+        // itself (the access spec, "Where a sign-in lands").
+        .layer(axum::middleware::from_fn(
+            crate::admin::sign_in_first_from_here,
+        ))
         // The dashboard's pages are framed by nobody but itself: a plugin's
         // page, on a host below this one, could otherwise frame the admin
         // portal under something of its own and have a click land on it.
