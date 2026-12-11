@@ -630,7 +630,8 @@ fn grant_once_connected(
 }
 
 /// Whether a grant's failure is its own connection not made -- refused,
-/// given up on within its bound, or reaching a server still starting --
+/// given up on within its bound, reaching a server still starting, or its
+/// TLS handshake cut by the peer ([`handshake_cut`]) --
 /// which a database restarting beside it does between the wait's answer and
 /// the grant's connection, and between the conductor's grant and its
 /// logins. A login the server refused is its answer, a `db error`, and is
@@ -641,7 +642,24 @@ fn not_connected(failed: &str) -> bool {
         "no connection within",
         "not yet accepting connections",
     ];
-    SAID.iter().any(|said| failed.contains(said))
+    SAID.iter().any(|said| failed.contains(said)) || handshake_cut(failed)
+}
+
+/// Whether a failure is a TLS handshake its peer cut -- the connection
+/// reset or closed under it, as a primary stopped while the handshake ran
+/// does -- and so a connection not made. A handshake the server answered
+/// and the client refused, its certificate or its name, is not one: that
+/// is the server's answer, and waiting changes nothing.
+fn handshake_cut(failed: &str) -> bool {
+    const CUT: [&str; 4] = [
+        "Connection reset by peer",
+        "tls handshake eof",
+        "unexpected end of file",
+        "Broken pipe",
+    ];
+    failed
+        .split_once("error performing TLS handshake")
+        .is_some_and(|(_, cause)| CUT.iter().any(|cut| cause.contains(cut)))
 }
 
 /// Whether a migration's failure is its connection cut by its database
@@ -2415,6 +2433,15 @@ mod tests {
              given up on",
             "the migrating role could not connect: db error: FATAL: the database system is not \
              yet accepting connections",
+            // A primary stopped as the handshake began (PR CI 48832312275).
+            "the migrating role could not connect: error performing TLS handshake: Connection \
+             reset by peer (os error 104)",
+            "the migrating role could not connect: error performing TLS handshake: tls \
+             handshake eof",
+            "the migrating role could not connect: error performing TLS handshake: unexpected \
+             end of file",
+            "the migrating role could not connect: error performing TLS handshake: Broken pipe \
+             (os error 32)",
         ] {
             let granted = Cell::new(0);
             let done = grant_once_connected(
@@ -2434,6 +2461,36 @@ mod tests {
             );
             assert_eq!(done, Ok(()), "{not_made}");
             assert_eq!(granted.get(), 2, "{not_made}");
+        }
+    }
+
+    /// A handshake the server answered and refused -- its certificate not
+    /// the internal CA's, or not its name -- is its answer, and fails at
+    /// once: only one the peer cut is a connection not made.
+    #[test]
+    fn a_grant_whose_server_fails_its_certificate_fails_at_once() {
+        for refused in [
+            "the migrating role could not connect: error performing TLS handshake: invalid peer \
+             certificate: UnknownIssuer",
+            "the migrating role could not connect: error performing TLS handshake: invalid peer \
+             certificate: NotValidForName",
+            "the migrating role could not connect: error performing TLS handshake: server does \
+             not support TLS",
+        ] {
+            let granted = Cell::new(0);
+            let done = grant_once_connected(
+                "the database",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || Ok(()),
+                || {
+                    granted.set(granted.get() + 1);
+                    Err(refused.into())
+                },
+            );
+            assert_eq!(done, Err(refused.to_string()));
+            assert_eq!(granted.get(), 1, "{refused}");
         }
     }
 

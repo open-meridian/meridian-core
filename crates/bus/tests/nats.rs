@@ -2800,3 +2800,47 @@ async fn a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passe
         "{detail}"
     );
 }
+
+/// How many subscriptions to `subject` the test broker holds, over every
+/// connection.
+async fn held_at_the_broker(subject: &str) -> usize {
+    monitored("/connz?subs=1&limit=1024")
+        .await
+        .matches(&format!("\"{subject}\""))
+        .count()
+}
+
+#[tokio::test]
+async fn a_subscription_dropped_on_a_subject_that_hears_nothing_leaves_the_broker() {
+    // Found on dev, 2026-12-11: a sidecar whose plugin opened its delivery
+    // stream again every few minutes kept every subscription of each stream
+    // it had closed, on the subjects nothing was published to, until its
+    // container was killed for memory. Dropping a subscription unsubscribes,
+    // whether or not its subject ever hears again.
+    const MADE: usize = 50;
+    let bus = backend().await;
+    let subject = topic("event.heard-by-nobody");
+    let subscriptions: Vec<Subscription> = (0..MADE).map(|_| bus.subscribe(&subject)).collect();
+    let mut held = 0;
+    for _ in 0..50 {
+        held = held_at_the_broker(&subject).await;
+        if held == MADE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(held, MADE, "the broker never held the subscriptions made");
+
+    drop(subscriptions);
+    for _ in 0..20 {
+        held = held_at_the_broker(&subject).await;
+        if held == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        held, 0,
+        "{held} of {MADE} dropped subscriptions are still at the broker after 2 s"
+    );
+}
