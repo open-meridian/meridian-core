@@ -101,7 +101,10 @@ jobs:
       harness_any: ${{ steps.plan.outputs.harness_any }}
       harness_left: ${{ steps.plan.outputs.harness_left }}
       harness_left_any: ${{ steps.plan.outputs.harness_left_any }}
-      clusters: ${{ steps.plan.outputs.clusters }}
+      clusters_first: ${{ steps.plan.outputs.clusters_first }}
+      clusters_first_any: ${{ steps.plan.outputs.clusters_first_any }}
+      clusters_short: ${{ steps.plan.outputs.clusters_short }}
+      clusters_short_any: ${{ steps.plan.outputs.clusters_short_any }}
       clusters_left: ${{ steps.plan.outputs.clusters_left }}
       clusters_left_any: ${{ steps.plan.outputs.clusters_left_any }}
       reuse: ${{ steps.plan.outputs.reuse }}
@@ -800,7 +803,7 @@ jobs:
   # check named ci-local means what it meant before ci-local was split.
   ci-local:
     name: ci-local
-    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge]
+    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-order, e2e-cluster-k3d-short, e2e-cluster-arm64, claims-check, footprint-judge]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -836,7 +839,7 @@ jobs:
           echo "$NEEDS" | jq -e '[.tier, .static, .images, .compile, .stages] | all(.result == "success")' >/dev/null \
             || { echo "::error::a stage of ci-local did not pass"; exit 1; }
           if [ "$EVENT" = pull_request ]; then
-            echo "$NEEDS" | jq -e '[.["e2e-harness"], .["e2e-cluster-k3d"], .["e2e-cluster-arm64"], .["claims-check"], .["footprint-judge"]] | all(.result == "success" or .result == "skipped")' >/dev/null \
+            echo "$NEEDS" | jq -e '[.["e2e-harness"], .["e2e-cluster-k3d"], .["e2e-cluster-order"], .["e2e-cluster-k3d-short"], .["e2e-cluster-arm64"], .["claims-check"], .["footprint-judge"]] | all(.result == "success" or .result == "skipped")' >/dev/null \
               || { echo "::error::a job in this pull request's tier did not pass"; exit 1; }
           else
             [ "$FULL" = true ] || { echo "::error::the plan for $EVENT is not every job"; exit 1; }
@@ -1013,8 +1016,10 @@ jobs:
     # skipped: GitHub counts a skipped required check as passed. A plan
     # that could not be read fails it too. Skipped only on a merge queue's
     # run that reuses an earlier run's proof, where e2e-cluster-left carries
-    # every run's check.
-    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
+    # every run's check, and where the plan has none of the runs made first
+    # (CI-1: this job the five longest, tools/ci_tier.py FIRST, made with the
+    # stages and the harness; every other run is e2e-cluster-k3d-short's).
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' && needs.tier.outputs.clusters_first_any != 'false' }}
     runs-on: ubuntu-24.04
     # checks: what a failed make knew, as a check run of its own
     # (tools/ci-watchdog.sh evidence), since a hung runner uploads nothing.
@@ -1035,8 +1040,9 @@ jobs:
       # shape, a live install moved tolerant -> ha -> tolerant, and the
       # failure classes in both profiles, three agents in three zones where
       # the run is HA.
-      matrix: ${{ fromJSON(needs.tier.outputs.clusters) }}
-    steps:
+      matrix: ${{ fromJSON(needs.tier.outputs.clusters_first) }}
+    # e2e-cluster-k3d-short runs these same steps (*cluster-steps).
+    steps: &cluster-steps
       - name: The images were built
         id: images-built
         env:
@@ -1487,6 +1493,40 @@ jobs:
             echo "FAILED: the job's first steps: core was not checked out"
           fi
 
+  # CI-1 (v32): a full run wants 25 of GitHub's 20 slots as the images job
+  # ends, which cost a median 6.1 minutes a run (2026-12-09 to 12-11), and
+  # GitHub starts queued jobs only loosely in the order it made them. So
+  # e2e-cluster-k3d's five long runs are made with this job, as the images
+  # job ends, and e2e-cluster-k3d-short's only once it has ended, seconds
+  # later: the long ones never wait behind the short, which have the slack
+  # to. It runs nothing else.
+  e2e-cluster-order:
+    needs: [tier, images]
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: The long cluster runs are made first
+        run: echo "e2e-cluster-k3d's runs were made with this job; e2e-cluster-k3d-short's are made as it ends"
+
+  # Every cluster run but the five longest (tools/ci_tier.py FIRST), made
+  # once e2e-cluster-order has ended: e2e-cluster-k3d's job, its steps by
+  # the anchor, each run's check under the same name. Run where that job
+  # failed, as where the images did, to fail by name.
+  e2e-cluster-k3d-short:
+    name: e2e-cluster-k3d (${{ matrix.target }}${{ matrix.profile && format(', {0}', matrix.profile) || '' }}${{ matrix.part && format(', part {0}', matrix.part) || '' }}${{ matrix.k3s && format(', k3s {0}', matrix.k3s) || '' }})
+    needs: [tier, images, e2e-cluster-order]
+    if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' && needs.tier.outputs.clusters_short_any != 'false' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
+    timeout-minutes: ${{ matrix.timeout || 20 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tier.outputs.clusters_short) }}
+    steps: *cluster-steps
+
   # The cluster runs the pull request's tier leaves to the merge queue, each
   # under its own name, as e2e-harness-left: running nothing and saying so.
   # On the queue only where its run reuses an earlier run's proof of the
@@ -1908,7 +1948,7 @@ jobs:
   # that reuses an earlier run's proof tags nothing: the candidate is that
   # run's, and names the same commit.
   release-candidate:
-    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
+    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-order, e2e-cluster-k3d-short, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
     if: >-
       success() && needs.tier.outputs.reuse != 'true'
       && needs.images.outputs.runtime != '' && needs.e2e-cluster-arm64.outputs.runtime != ''
@@ -1977,7 +2017,7 @@ jobs:
   # keeps its peak; this holds their median to v29's baseline, printing
   # every job's and the highest.
   footprint-judge:
-    needs: [tier, e2e-cluster-k3d]
+    needs: [tier, e2e-cluster-k3d, e2e-cluster-k3d-short]
     if: ${{ !cancelled() && needs.tier.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1999,7 +2039,7 @@ jobs:
   # kept nothing fails this by name. The ledger against this run is the
   # job's summary.
   claims-check:
-    needs: [tier, e2e-cluster-k3d]
+    needs: [tier, e2e-cluster-k3d, e2e-cluster-k3d-short]
     # Every class the ledger holds, measured again: the full set's, so the
     # queue's (and a pull request's whose plan is everything); a failover
     # run on a pull request holds its own claims to their bounds itself.
@@ -2031,7 +2071,7 @@ jobs:
   # of that pull request is made only on a new head commit, whose proof the
   # old one can never be.
   proof-withdraw:
-    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
+    needs: [tier, static, images, compile, stages, e2e-harness, e2e-cluster-k3d, e2e-cluster-order, e2e-cluster-k3d-short, e2e-cluster-arm64, claims-check, footprint-judge, ci-local]
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

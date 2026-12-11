@@ -259,12 +259,19 @@ def self_test() -> int:
     queue = plan("merge_group", None)
     assert queue["full"] == "true" and len(json.loads(queue["clusters"])["include"]) == len(CLUSTERS)
     assert queue["clusters_left_any"] == "false" and queue["harness_left_any"] == "false"
+    # CI-1: the plan's runs in two, the five longest made first, every other
+    # after; a pull request without one of the five makes no first job.
+    assert len(FIRST) == 5 and queue["clusters_first_any"] == queue["clusters_short_any"] == "true"
+    first, short = (json.loads(queue[f"clusters_{part}"])["include"] for part in ("first", "short"))
+    assert [cluster_name(r) for r in first] == [name for name in ALL_CLUSTERS if name in FIRST], first
+    assert sorted(map(json.dumps, first + short)) == sorted(map(json.dumps, bare(CLUSTERS)))
     # A docs-only pull request: the fast tier alone.
     docs = plan("pull_request", ["INSTALL.md"])
     assert docs["full"] == "false"
     assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests dashboards", "stores"]
     assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
     assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
+    assert docs["clusters_first_any"] == "false" and docs["clusters_short"] == docs["clusters"]
     assert len(json.loads(docs["clusters_left"])["include"]) == len(CLUSTERS) - 1
     # The run's summary names what it leaves to the queue, each left cluster
     # run said not to have run though its check passes.
@@ -276,6 +283,7 @@ def self_test() -> int:
     fo = plan("pull_request", ["e2e/failover/run.py"])
     names = {cluster_name(r) for r in json.loads(fo["clusters"])["include"]}
     assert set(FAILOVER) <= names and "e2e-cluster-k3d (e2e-cluster-oidc)" not in names
+    assert {cluster_name(r) for r in json.loads(fo["clusters_first"])["include"]} == set(FIRST)
     # A store's migrations, in a crate of their own, select its harness suite.
     for path, suite in [("crates/bor-migrations/migrations/0099_x.sql", "orders"),
                         ("crates/lake-migrations/migrations/0099_x.sql", "lake"),
@@ -382,6 +390,30 @@ def self_test() -> int:
     workflow = (here / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
     stages = makefile_stages(here / "Makefile")
     assert check_text(workflow, stages) == [], check_text(workflow, stages)
+    # CI-1: the short cluster runs made only once e2e-cluster-order has
+    # ended, on the first job's steps, under its name; run where that job
+    # failed; and waited on by the judges. Each planted otherwise, refused.
+    short = jobs_of(workflow)["e2e-cluster-k3d-short"]
+    for old, new, said_ in ((", e2e-cluster-order]", "]", "is not made only once e2e-cluster-order"),
+                            ("steps: *cluster-steps", "steps: []", "does not run e2e-cluster-k3d's steps"),
+                            ("${{ !cancelled() && ", "${{ success() && ", "does not run whatever came before"),
+                            ("clusters_short) }}", "clusters) }}", "does not run the plan's short cluster runs"),
+                            ("timeout-minutes: ${{ matrix.timeout || 20 }}", "timeout-minutes: 90",
+                             "differs from e2e-cluster-k3d")):
+        planted = workflow.replace(short, short.replace(old, new, 1))
+        assert planted != workflow and any(said_ in m for m in check_text(planted, stages)), (old, check_text(planted, stages))
+    block = jobs_of(workflow)["e2e-cluster-k3d"]
+    planted = workflow.replace(block, block.replace("needs: [tier, images]", "needs: [tier, images, e2e-cluster-order]", 1))
+    assert planted != workflow and any("are not both made as the images job ends" in m for m in check_text(planted, stages))
+    for job in ("footprint-judge", "claims-check", "ci-local"):
+        block = jobs_of(workflow)[job]
+        planted = workflow.replace(block, re.sub(r", e2e-cluster-k3d-short(?=[,\]])", "", block, count=1))
+        assert planted != workflow and any(f"{job} does not wait on e2e-cluster-k3d-short" in m
+                                           for m in check_text(planted, stages)), job
+    block = jobs_of(workflow)["ci-local"]
+    planted = workflow.replace(block, block.replace(', .["e2e-cluster-k3d-short"]', "", 1))
+    assert planted != workflow and any("does not hold e2e-cluster-k3d-short to success" in m
+                                       for m in check_text(planted, stages))
     # Each stage leg loads the images its stages run (PR run 48732811513):
     # a stage given an image its leg does not load, a leg that loads one
     # its stages do not run, an artifact that does not hold a leg's image,
