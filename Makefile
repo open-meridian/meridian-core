@@ -25,7 +25,7 @@ help:
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
 	@echo "  make check-structure  the code-structure rules: S1, S2, S3, S4, S5, S7, S10, S13"
-	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
+	@echo "  make report-build   what a one-line change to each crate rebuilds and costs, and the sizes (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
 	@echo "  make test-store     run the Postgres store's tests against Postgres"
@@ -316,11 +316,15 @@ pre-push:
 # REPORT_BUILD_RUNS times in the gate's profile over the gate's cargo caches,
 # and the binaries linked again, the time compiling and the time linking, and
 # the peak disk, as medians (tools/report_build.py, which also reads what a
-# proto file's change would rebuild: `report_build.py protos`). Its figures
-# are private: run it with nothing else building, and keep them out of CI's
-# output; they are written under .gate/report-build/.
+# proto file's change would rebuild: `report_build.py protos`), and each
+# binary's text, each library's rlib and each member's source lines. Its
+# figures are private: run it with nothing else building, and keep them out
+# of CI's output; they are written under .gate/report-build/. The build
+# host's nightly runs the same under the build lock and compares the figures
+# with their baselines (tools/report-build-nightly.sh; `report_build.py
+# compare`).
 REPORT_BUILD_LABEL ?= report
-REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config dashboard sidecar
+REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config member sidecar dashboard-base dashboard-pages
 REPORT_BUILD_RUNS ?= 3
 report-build:
 	@$(PY) tools/report_build.py --self-test >/dev/null
