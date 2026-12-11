@@ -144,6 +144,7 @@ RUN --mount=type=bind,from=fetched,target=/fetched \
  && mv /tmp/cargo-about-*/cargo-about /usr/local/bin/cargo-about \
  && rm -rf /tmp/about.tgz /tmp/cargo-about-*
 COPY tools/notices/ tools/notices/
+RUN sh tools/notices/test-rust-std-licences.sh tools/notices/rust-std-licences.sh
 # The registry the build read, by its cache's name; fetched again first, by
 # the lock, where that cache was dropped between the two stages.
 RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
