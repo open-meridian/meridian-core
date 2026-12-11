@@ -303,7 +303,7 @@ for (const [name, what, fail] of [
 /// Facts five minutes from the 12 hours, on a deployment that asks a
 /// provider.
 function throughProvider(now) {
-  return { ...facts(now, 30 * MINUTE, 5 * MINUTE), opens_directory: true };
+  return { ...facts(now, 30 * MINUTE, 5 * MINUTE), extends_in_window: true };
 }
 
 test("on_a_provider_stay_signed_in_opens_a_small_window_and_posts_the_press_into_it", async () => {
@@ -350,7 +350,7 @@ test("a_refusal_is_said_for_the_end_it_was_refused_at_not_for_the_next_session",
   let end = START + 5 * MINUTE;
   const shown = page({
     respond: (path, method, now) =>
-      answer(200, { ...facts(now, 30 * MINUTE, end - now), opens_directory: true }),
+      answer(200, { ...facts(now, 30 * MINUTE, end - now), extends_in_window: true }),
   });
   await shown.settle();
   await shown.hear({ facts: throughProvider(shown.now()), stayed: "not_confirmed" });

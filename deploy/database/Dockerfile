@@ -35,7 +35,7 @@ RUN apk add --no-cache python3 py3-psycopg2 py3-yaml py3-urllib3 py3-dateutil py
 # (PG_VERSION, PG_SHA256), and the licence files of the two distributions pip
 # installed (Patroni, ydiff), which the apk database does not hold. Its own
 # stage: the image takes the file alone, none of what was added to write it.
-FROM server AS licences
+FROM server AS notices
 COPY tools/notices/alpine.sh /usr/local/bin/alpine-notices
 RUN set -eu; \
     cd /tmp; \
@@ -54,4 +54,4 @@ FROM server AS postgres
 # Core's licence and notice, and the notices of what the image holds (S10;
 # tools/code-structure.toml).
 COPY LICENSE NOTICE /usr/share/doc/meridian/
-COPY --from=licences /notices/THIRD_PARTY_NOTICES /usr/share/doc/meridian/
+COPY --from=notices /notices/THIRD_PARTY_NOTICES /usr/share/doc/meridian/

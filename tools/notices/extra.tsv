@@ -8,5 +8,4 @@
 #
 # crate	version	file	what it is
 aws-lc-rs	1.18.1	tools/notices/upstream/aws-lc-rs-1.18.1.NOTICE	NOTICE (aws/aws-lc-rs at 22e629d5c46276497a24ee3e575be4315940e7cb, the commit aws-lc-rs 1.18.1 was published from)
-aws-lc-sys	0.45.0	crate:aws-lc/LICENSE	aws-lc/LICENSE (AWS-LC's licence, which the crate's package carries with AWS-LC's sources)
 aws-lc-sys	0.45.0	tools/notices/upstream/aws-lc-sys-0.45.0.NOTICE	aws-lc/NOTICE (aws/aws-lc at 02561621ffa4cf17c0c4f70bc11a82df36b42ae9, the AWS-LC commit aws-lc-sys 0.45.0 bundles)

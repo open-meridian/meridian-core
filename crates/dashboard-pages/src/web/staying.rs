@@ -541,7 +541,7 @@ fn facts(app: &App, session: &Session, now: i64, outcome: Option<Outcome>) -> se
         "absolute_ends_at_ms": bounds.absolute_end(session) / 1_000_000,
         "now_ms": now / 1_000_000,
         "extends": can_extend(app) && !at_cap(app, session),
-        "opens_directory": through_provider(app).is_some(),
+        "extends_in_window": through_provider(app).is_some(),
         "name": session.display_name,
         "outcome": outcome.map(Outcome::as_str),
     })

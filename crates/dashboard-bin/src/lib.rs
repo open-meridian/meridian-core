@@ -51,7 +51,7 @@ pub use session::{Session, Sessions};
 
 /// The bounds this dashboard counts every session by, from its environment
 /// as `var` reads it, built once at start (decisions/015, amended
-/// 2026-12-10): the ruled ones, or in a development deployment that asks,
+/// 2026-12-10): the default ones, or in a development deployment that asks,
 /// sessions until sign-out. Asked outside development, refused: the chart
 /// refuses to render it, and this is the backstop.
 pub fn session_bounds_at_start(

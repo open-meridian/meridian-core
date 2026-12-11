@@ -179,7 +179,7 @@
   }
   function stay(absolute) {
     if (!absolute) { touch(); return; }
-    if (facts.opens_directory) { askInWindow(); return; }
+    if (facts.extends_in_window) { askInWindow(); return; }
     var body = new URLSearchParams();
     body.set("form_token", token.value);
     fetch(STAY, { method: "POST", credentials: "same-origin", cache: "no-store", body: body })

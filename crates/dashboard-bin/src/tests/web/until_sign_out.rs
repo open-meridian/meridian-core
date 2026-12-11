@@ -284,7 +284,7 @@ async fn the_session_cookie_carries_400_days_with_the_value_on_and_the_ruled_cap
     let on = here(SessionBounds::UNTIL_SIGN_OUT);
     let (_, age) = signed_in(&on, "ada", None).await;
     assert_eq!(age, 400 * 24 * 60 * 60);
-    let off = here(SessionBounds::RULED);
+    let off = here(SessionBounds::DEFAULT);
     let (_, age) = signed_in(&off, "ada", None).await;
     assert_eq!(age, 7 * 24 * 60 * 60);
 }
@@ -350,7 +350,7 @@ fn the_dashboards_start_refuses_sessions_until_sign_out_outside_development() {
         started_with(&[development, on]),
         Ok(SessionBounds::UNTIL_SIGN_OUT)
     );
-    assert_eq!(started_with(&[development]), Ok(SessionBounds::RULED));
+    assert_eq!(started_with(&[development]), Ok(SessionBounds::DEFAULT));
     let unclear = ("MERIDIAN_SESSIONS_UNTIL_SIGN_OUT", "yes");
     assert!(started_with(&[development, unclear]).is_err());
 }

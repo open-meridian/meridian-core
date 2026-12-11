@@ -175,7 +175,10 @@ fn a_row_kept_before_migration_20_reads_as_counted_by_the_ruled_bounds_and_begun
         .kept("h")
         .unwrap()
         .expect("kept");
-    assert_eq!(kept.counted, session::Counted::by(&SessionBounds::RULED, 0));
+    assert_eq!(
+        kept.counted,
+        session::Counted::by(&SessionBounds::DEFAULT, 0)
+    );
     assert_eq!(
         (kept.sign_in_began_at_ns, kept.sign_in_began_ns()),
         (0, T0),
@@ -216,7 +219,7 @@ fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
     let past = T0 + ABSOLUTE_NS + MINUTE_NS;
     let found = b.find(&key, past).expect("the extension stands");
     assert_eq!(
-        SessionBounds::RULED.absolute_end(&found),
+        SessionBounds::DEFAULT.absolute_end(&found),
         near + ABSOLUTE_NS
     );
     assert_eq!(found.directory_groups, vec!["desk".to_string()]);

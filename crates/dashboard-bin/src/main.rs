@@ -114,11 +114,11 @@ fn run() -> Result<(), String> {
         tracing::info!("a development deployment: every page says so");
     }
     // Every session counted by one set of bounds, built here (decisions/015):
-    // the ruled ones, or in a development deployment that asks, sessions
+    // the default ones, or in a development deployment that asks, sessions
     // until sign-out. Asked outside development, the start is refused: the
     // chart refuses to render it, and this is the backstop.
     let bounds = meridian_dashboard_bin::session_bounds_at_start(var)?;
-    if bounds != meridian_dashboard_bin::session::SessionBounds::RULED {
+    if bounds != meridian_dashboard_bin::session::SessionBounds::DEFAULT {
         meridian_dashboard_bin::html::mark_sessions_until_sign_out();
         tracing::info!("sessions here last until sign-out, for up to 400 days");
     }

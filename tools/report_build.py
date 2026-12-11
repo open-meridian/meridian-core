@@ -652,7 +652,7 @@ def figures_of(runs: list[dict]) -> dict[str, float]:
             by_touch.setdefault(r["touch"], []).append(r)
     for touch, rs in by_touch.items():
         out[f"rebuild_seconds/{touch}"] = statistics.median(x["cargo_seconds"] for x in rs)
-        out[f"relinked/{touch}"] = max(len(x.get("relinked", [])) for x in rs)
+        out[f"relinked_binaries/{touch}"] = max(len(x.get("relinked", [])) for x in rs)
     if builds:
         out["peak_disk_gb"] = max(x.get("peak_gb", 0.0) for x in builds)
     for key in ("text_bytes", "rlib_bytes", "source_lines"):
@@ -872,7 +872,7 @@ def self_test() -> int:
              "source_lines": {"meridian-bor": 10}} for s, p in ((8.0, 0.1), (9.0, 0.3), (30.0, 0.2))]
     now = figures_of(runs + [{"touch": None, "cargo_seconds": 1.0, "peak_gb": 0.0}])
     expect("figures: a touch's rebuild is its runs' median, the peak disk the highest, each size read",
-           now == {"rebuild_seconds/bor": 9.0, "relinked/bor": 1, "peak_disk_gb": 0.3,
+           now == {"rebuild_seconds/bor": 9.0, "relinked_binaries/bor": 1, "peak_disk_gb": 0.3,
                    "text_bytes/meridian-bor": 100, "rlib_bytes/meridian_bor": 50, "source_lines/meridian-bor": 10})
     # The two planted cases: a figure past its baseline warns, and fails
     # only once the baselines are stable.
@@ -887,7 +887,7 @@ def self_test() -> int:
     expect("compare: figures within their baselines pass, stable or not",
            compare({"rebuild_seconds/bor": 18.6}, {"stable": True, "figures": held})[1] == 0)
     expect("compare: a figure with no baseline is counted, never failed",
-           compare({"relinked/bor": 1}, {"stable": True, "figures": held}) ==
+           compare({"relinked_binaries/bor": 1}, {"stable": True, "figures": held}) ==
            (["report-build compare: 1 figures have no baseline yet",
              "report-build compare: 0 figures within their baselines"], 0))
 

@@ -119,15 +119,15 @@ files = ["LICENSE", "NOTICE"]
 image = "meridian-backup"
 dockerfile = "deploy/backup/Dockerfile"
 stage = "backup"
-files = ["LICENSE", "NOTICE", "licences:/notices/THIRD_PARTY_NOTICES"]
-generated = "licences:/notices/THIRD_PARTY_NOTICES"
+files = ["LICENSE", "NOTICE", "notices:/notices/THIRD_PARTY_NOTICES"]
+generated = "notices:/notices/THIRD_PARTY_NOTICES"
 
 [[notices]]
 image = "meridian-postgres"
 dockerfile = "deploy/database/Dockerfile"
 stage = "postgres"
-files = ["LICENSE", "NOTICE", "licences:/notices/THIRD_PARTY_NOTICES"]
-generated = "licences:/notices/THIRD_PARTY_NOTICES"
+files = ["LICENSE", "NOTICE", "notices:/notices/THIRD_PARTY_NOTICES"]
+generated = "notices:/notices/THIRD_PARTY_NOTICES"
 
 # S2: a file held over the limit until a stop-gap ends, at its lines: it
 # cannot grow, with or without a `Size-Exception:` line, its figure follows

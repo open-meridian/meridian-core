@@ -58,8 +58,8 @@ allow = [
     "Apache-2.0",
     # aws-lc-rs and aws-lc-sys (AWS-LC), ring, rustls-webpki, untrusted.
     "ISC",
-    # aws-lc-sys (AWS-LC's OpenSSL-derived parts), subtle, the dalek crates,
-    # encoding_rs and matchit in part.
+    # aws-lc-sys (the Jitter Entropy library AWS-LC bundles), subtle, the dalek
+    # crates, encoding_rs and matchit in part.
     "BSD-3-Clause",
     # The ICU crates, zerovec, yoke, tinystr, litemap, unicode-ident in part.
     "Unicode-3.0",

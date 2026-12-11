@@ -187,7 +187,7 @@ struct Harness {
 /// the test steps keeping its sessions in `table`, and Ada signed in with
 /// the session `key`, or one started now.
 async fn harness(table: Arc<Table>, clock: Arc<ManualClock>, key: Option<String>) -> Harness {
-    harness_by(table, clock, key, SessionBounds::RULED).await
+    harness_by(table, clock, key, SessionBounds::DEFAULT).await
 }
 
 /// The same, its sessions counted by `bounds`.
@@ -534,7 +534,7 @@ async fn ten_seconds_from_the_cap() -> Harness {
 /// A harness with Ada signed in `started_ago`, extended `extended_ago`
 /// before now when not 0, and used just now.
 async fn signed_in_ago(started_ago: i64, extended_ago: i64) -> Harness {
-    signed_in_ago_by(started_ago, extended_ago, SessionBounds::RULED).await
+    signed_in_ago_by(started_ago, extended_ago, SessionBounds::DEFAULT).await
 }
 
 /// The same, its sessions counted by `bounds`.

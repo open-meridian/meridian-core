@@ -243,7 +243,7 @@ impl Sessions {
     /// process starting to serve at `now_ns`: the dashboard's time away
     /// before it is read from the table's latest use (ruling 854).
     pub fn keeping(store: Arc<dyn SessionStore>, now_ns: i64) -> Result<Self, Unavailable> {
-        Self::keeping_by(store, now_ns, SessionBounds::RULED)
+        Self::keeping_by(store, now_ns, SessionBounds::DEFAULT)
     }
 
     /// [`Sessions::keeping`], every session counted by `bounds`.

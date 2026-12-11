@@ -27,7 +27,7 @@ RUN apk add --no-cache postgresql16-client age tar coreutils
 # PostgreSQL's COPYRIGHT from the source release of the client installed,
 # checked against the digest PostgreSQL publishes beside it. Its own stage:
 # the image takes the file alone, none of what was added to write it.
-FROM tools AS licences
+FROM tools AS notices
 COPY tools/notices/alpine.sh /usr/local/bin/alpine-notices
 RUN set -eu; \
     version=$(apk info -e -v postgresql16-client | sed 's/^postgresql16-client-//; s/-r[0-9]*$//'); \
@@ -45,7 +45,7 @@ FROM tools AS backup
 # Core's licence and notice, and the notices of what the image holds (S10;
 # tools/code-structure.toml).
 COPY LICENSE NOTICE /usr/share/doc/meridian/
-COPY --from=licences /notices/THIRD_PARTY_NOTICES /usr/share/doc/meridian/
+COPY --from=notices /notices/THIRD_PARTY_NOTICES /usr/share/doc/meridian/
 # No USER: the chart gives the backup's pod its user (backup.runAsUser, the
 # conductor's, so it reads the key the conductor wrote, 0600, as its owner),
 # and none with backup.path set, where it runs as root, this image's. The CLI's

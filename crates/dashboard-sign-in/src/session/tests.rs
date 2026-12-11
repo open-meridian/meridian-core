@@ -654,7 +654,7 @@ fn a_row_kept_before_the_bounds_were_stored_is_counted_by_the_ruled_bounds() {
             .parse()
             .unwrap()
     };
-    let ruled = Counted::by(&SessionBounds::RULED, 0);
+    let ruled = Counted::by(&SessionBounds::DEFAULT, 0);
     assert_eq!(
         Counted {
             idle_ns: default("counted_idle_ns"),

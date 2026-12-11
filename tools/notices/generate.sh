@@ -96,7 +96,7 @@ carried() {
 	} >>"$out"
 	files=$((files + 1))
 }
-printf '\n\nFiles the crates carry\n' >>"$out"
+printf '\n\nNotice and licence files of the crates\n' >>"$out"
 while IFS=$'\t' read -r name version dir standard; do
 	for f in "$dir"/NOTICE* "$dir"/notice*; do
 		[ -f "$f" ] && carried "$name" "$version" "${f##*/}" "$f"
