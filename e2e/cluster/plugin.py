@@ -47,18 +47,15 @@ import json
 import os
 import re
 import shutil
-import socket
 import sys
-import threading
 import time
-import urllib.error
-import urllib.request
 
 from playwright.sync_api import sync_playwright
 
+import forwarder
+
 UPSTREAM = os.environ["E2E_DASHBOARD"].removeprefix("http://").rstrip("/")
 HOST = os.environ["E2E_HOST"]
-PORT = 80
 DASHBOARD = f"http://{HOST}"
 BY = os.environ["E2E_BY"]  # password or redirect
 NAME = os.environ.get("E2E_NAME", "")
@@ -92,62 +89,10 @@ def said_by(name, seconds=600):
 
 
 # ── The forwarder ─────────────────────────────────────────────────────────
-# Loopback, on the port the dashboard believes is its own, to its Service.
-# Both loopbacks, because `localhost` is either, and a browser tries both.
+# Loopback, on the port the dashboard believes is its own, to its Service
+# (e2e/cluster/forwarder.py).
 
-
-def forward(family, address):
-    host, _, port = UPSTREAM.partition(":")
-    try:
-        listening = socket.create_server((address, PORT), family=family)
-    except OSError:
-        return  # no IPv6 in this pod: IPv4 alone serves
-
-    def pipe(source, sink):
-        try:
-            while data := source.recv(65536):
-                sink.sendall(data)
-        except OSError:
-            pass
-        finally:
-            for end in (source, sink):
-                try:
-                    end.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-    def serve(client):
-        # A new pod's first seconds are refused by the cluster's policy
-        # engine, so the first connection is retried rather than trusted.
-        for _ in range(30):
-            try:
-                upstream = socket.create_connection((host, int(port or 80)), timeout=5)
-                break
-            except OSError:
-                time.sleep(1)
-        else:
-            client.close()
-            return
-        upstream.settimeout(None)
-        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
-        threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
-
-    while True:
-        client, _ = listening.accept()
-        threading.Thread(target=serve, args=(client,), daemon=True).start()
-
-
-for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-    threading.Thread(target=forward, args=(family, address), daemon=True).start()
-
-for _ in range(120):
-    try:
-        if urllib.request.urlopen(f"{DASHBOARD}/healthz", timeout=5).status == 200:
-            break
-    except (urllib.error.URLError, OSError):
-        pass
-    time.sleep(1)
-else:
+if not forwarder.start(UPSTREAM, DASHBOARD):
     print("FAILED: the dashboard never answered through the forwarder", flush=True)
     sys.exit(1)
 # The CLI beside this container reaches the dashboard through this forwarder,

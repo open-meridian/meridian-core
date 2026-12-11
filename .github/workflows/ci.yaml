@@ -669,8 +669,8 @@ jobs:
             images: tests
             timeout: 30
           - stage: sdk first-run image
-            artifacts: images
-            images: runtime interop version-check
+            artifacts: images cluster-images
+            images: runtime interop version-check analytics
     steps:
       # Run or left to the merge queue by the plan (the tier job): a leg
       # the pull request's tier leaves says so and runs nothing.

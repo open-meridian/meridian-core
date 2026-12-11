@@ -1112,18 +1112,18 @@ spec:
         # Everything above is an HTTP client copying a cookie by hand, which
         # proves the server's half. This is Chromium keeping and sending the
         # cookie itself, honouring HttpOnly and SameSite, and carrying the
-        # sign-out form's token. In the cluster, as a pod, so it reaches the
-        # dashboard by the one name every cluster resolves alike. Not on the
-        # provider's branch: the provider sends the browser back to the
-        # dashboard's address as the runner forwards it, which no pod can reach.
+        # sign-out form's token. In the cluster, as a pod, reaching the Service
+        # and opening the dashboard at its own address, forwarded to it in the
+        # pod: a sign-in is taken only from the dashboard's own page. Not on the
+        # provider's branch: its way back is the runner's forward, not a pod's.
         name, password = WAY_IN["administrator"]
         kubectl("delete", "pod", "e2e-browser", "--ignore-not-found", "--wait")
         kubectl(
             "run", "e2e-browser", f"--image={BROWSER_IMAGE}",
             "--image-pull-policy=Never", "--restart=Never",
-            f"--env=E2E_DASHBOARD=http://{RELEASE}-meridian-runtime-dashboard",
+            f"--env=E2E_DASHBOARD=http://{RELEASE}-meridian-runtime-dashboard", f"--env=E2E_HOST={HOST}",
             f"--env=E2E_NAME={name}", f"--env=E2E_PASSWORD={password}",
-        )
+            "--overrides=" + json.dumps({"spec": {"hostAliases": [{"ip": "127.0.0.1", "hostnames": [HOST]}]}}))
         phase = ""
         for _ in range(300):
             phase = kubectl("get", "pod", "e2e-browser", "-o", "jsonpath={.status.phase}")

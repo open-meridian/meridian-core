@@ -139,8 +139,8 @@ STAGE_LEGS = [
     {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
     {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
-    {"stage": "sdk first-run image", "artifacts": "images", "images": "runtime interop version-check",
-     "binaries": EVERY_BINARY},
+    {"stage": "sdk first-run image", "artifacts": "images cluster-images",
+     "images": "runtime interop version-check analytics", "binaries": EVERY_BINARY},
 ]
 # The stages the static, images and compile jobs run, every run.
 STAGES_ALWAYS = ["checks", "lint", "images", "compile"]
@@ -858,10 +858,79 @@ def abbrev_check(stamp: str, publish: str) -> list[str]:
     return missed
 
 
+def stage_images(makefile: str) -> dict[str, set[str]]:
+    """The images each stage leg's stages run, by their names in the
+    Makefile's IMAGE_TARGETS (`make ci-images`): each image target a leg's
+    stage targets reach, through prerequisites and the targets a recipe
+    hands to $(MAKE). Read from the Makefile's text, with a prerequisite
+    inside a condition counted, and no make run: a dry run still runs the
+    recipe lines that name $(MAKE)."""
+    makefile = makefile.replace("\\\n", " ")
+    rules: dict[str, set[str]] = {}
+    targets: list[str] = []
+    for line in makefile.splitlines():
+        rule = re.match(r"([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*:(?!=)(.*)$", line)
+        if rule:
+            targets, named = rule.group(1).split(), rule.group(2)
+        elif line.startswith("\t") and "$(MAKE)" in line:
+            named = line.split("$(MAKE)", 1)[1]
+        else:
+            if line.strip() and not line.startswith(("\t", "#")):
+                targets = []
+            continue
+        for target in targets:
+            rules.setdefault(target, set()).update(re.findall(r"[A-Za-z0-9_.-]+", named))
+    images = re.search(r"^IMAGE_TARGETS := (.*)$", makefile, re.M)
+    images = set(images.group(1).split()) if images else set()
+
+    def reached(target: str, seen: set[str]) -> set[str]:
+        if target in rules and target not in seen:
+            seen.add(target)
+            for named in () if target in images else rules[target]:
+                reached(named, seen)
+        return seen
+    return {leg["stage"]: {t.removesuffix("-image") for s in leg["stage"].split()
+                           for t in reached(f"stage-{s}", set()) & images}
+            for leg in STAGE_LEGS}
+
+
+def legs_check(text: str, needed: dict[str, set[str]]) -> list[str]:
+    """Each stage leg loads the images its stages run, and no other, from
+    the artifacts the images and compile jobs saved them in; and ci.yaml's
+    legs are this file's, each with its artifacts and its images. A stage
+    given a target that runs an image its leg does not load passes the
+    local gate, which has every image, and fails in CI alone (PR run
+    48732811513: check-image-notices read the analytics image in a leg
+    that loaded the runtime's, the SDK's and the version check's)."""
+    missed = []
+    saved = {name: artifact
+             for artifact, names in re.findall(r'ci-images\.sh save "\$RUNNER_TEMP/([\w-]+)" ([\w -]+)', text)
+             for name in names.split()}
+    legs = re.search(r"^  stages:\n(.*?)\n    steps:", text, re.S | re.M)
+    written = [dict(re.findall(r"^\s+(?:- )?(stage|artifacts|images): (.+?)\s*$", block, re.M))
+               for block in re.split(r"(?m)^(?=\s+- stage: )", legs.group(1) if legs else "")[1:]]
+    for leg in STAGE_LEGS:
+        stage, images, artifacts = leg["stage"], set(leg["images"].split()), set(leg["artifacts"].split())
+        if {k: leg[k] for k in ("stage", "artifacts", "images")} not in written:
+            missed.append(f"ci.yaml's stage leg {stage} does not load this file's artifacts and images for it: "
+                          f"{leg['artifacts']}; {leg['images']}")
+        if images != needed.get(stage):
+            missed.append(f"the stage leg {stage} loads {sorted(images)}, and its stages run "
+                          f"{sorted(needed.get(stage, []))} (the Makefile's image targets they reach)")
+        unsaved = sorted(images - set(saved))
+        if unsaved:
+            missed.append(f"the stage leg {stage} loads {unsaved}, which ci.yaml saves in no artifact")
+        elif artifacts != {saved[name] for name in images}:
+            missed.append(f"the stage leg {stage} downloads {sorted(artifacts)}, and its images are saved in "
+                          f"{sorted({saved[name] for name in images})}")
+    return missed
+
+
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     import job_map
     root = makefile.resolve().parent
     return (check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile)) + job_map.check(root, declared())
+            + legs_check(workflow.read_text(encoding="utf-8"), stage_images(makefile.read_text(encoding="utf-8")))
             + abbrev_check((root / "tools/release-candidate.sh").read_text(encoding="utf-8"),
                            (root / ".github/workflows/publish.yaml").read_text(encoding="utf-8")))
 

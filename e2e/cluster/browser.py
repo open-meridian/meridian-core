@@ -11,7 +11,10 @@ by a test. This is headless Chromium doing those things itself.
 It runs in the cluster rather than beside it because the dashboard's own
 Service name is the one address every cluster resolves the same way; a browser
 outside would need the port-forward and the host names that differ between a
-laptop and a CI runner.
+laptop and a CI runner. The browser itself opens the dashboard's own address,
+forwarded in this pod to that Service (e2e/cluster/forwarder.py): the
+dashboard takes a sign-in only from its own page, and a page opened at the
+Service's name is not one (PR run 48732811513).
 
 Prints one line per check and exits non-zero if any failed.
 """
@@ -21,7 +24,11 @@ import sys
 
 from playwright.sync_api import sync_playwright
 
-DASHBOARD = os.environ["E2E_DASHBOARD"].rstrip("/")
+import forwarder
+
+UPSTREAM = os.environ["E2E_DASHBOARD"].removeprefix("http://").rstrip("/")
+# The dashboard's own address, as it was told it.
+DASHBOARD = f"http://{os.environ['E2E_HOST']}"
 NAME = os.environ["E2E_NAME"]
 PASSWORD = os.environ["E2E_PASSWORD"]
 SESSION_COOKIE = "meridian_session"
@@ -45,6 +52,10 @@ def sign_in(page, password):
     page.click("button[type=submit]")
     page.wait_for_load_state()
 
+
+if not forwarder.start(UPSTREAM, DASHBOARD):
+    print("FAILED: the dashboard never answered through the forwarder", flush=True)
+    sys.exit(1)
 
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch()

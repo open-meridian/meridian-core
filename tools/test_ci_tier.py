@@ -382,6 +382,30 @@ def self_test() -> int:
     workflow = (here / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
     stages = makefile_stages(here / "Makefile")
     assert check_text(workflow, stages) == [], check_text(workflow, stages)
+    # Each stage leg loads the images its stages run (PR run 48732811513):
+    # a stage given an image its leg does not load, a leg that loads one
+    # its stages do not run, an artifact that does not hold a leg's image,
+    # and a leg of ci.yaml's that loads other than the plan's, each refused.
+    makefile = (here / "Makefile").read_text(encoding="utf-8")
+    needed = stage_images(makefile)
+    assert legs_check(workflow, needed) == [], legs_check(workflow, needed)
+    assert "analytics" in needed["sdk first-run image"] and "analytics" not in needed["stores"], needed
+    planted = makefile.replace("\nstage-stores:", "\nstage-stores: harness-image", 1)
+    assert planted != makefile and any("the stage leg stores loads ['tests'], and its stages run ['harness', 'tests']" in m
+                                       for m in legs_check(workflow, stage_images(planted)))
+    by_make = makefile.replace("\nstage-stores:", "\nstage-stores:\n\t@$(MAKE) --no-print-directory harness-image\nstage-stores:", 1)
+    assert "harness" in stage_images(by_make)["stores"], stage_images(by_make)
+    assert any("the stage leg stores loads ['tests'], and its stages run []" in m
+               for m in legs_check(workflow, needed | {"stores": set()}))
+    planted = workflow.replace("            artifacts: images cluster-images\n", "            artifacts: images\n", 1)
+    assert planted != workflow and any("ci.yaml's stage leg sdk first-run image does not load" in m
+                                       for m in legs_check(planted, needed))
+    planted = workflow.replace('"$RUNNER_TEMP/cluster-images" analytics', '"$RUNNER_TEMP/images" analytics', 1)
+    assert planted != workflow and any("sdk first-run image downloads ['cluster-images', 'images'], and its images "
+                                       "are saved in ['images']" in m for m in legs_check(planted, needed))
+    planted = workflow.replace('tools/ci-images.sh save "$RUNNER_TEMP/cluster-images" analytics\n', "", 1)
+    assert planted != workflow and any("loads ['analytics'], which ci.yaml saves in no artifact" in m
+                                       for m in legs_check(planted, needed))
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             block = jobs_of(workflow)[job]
