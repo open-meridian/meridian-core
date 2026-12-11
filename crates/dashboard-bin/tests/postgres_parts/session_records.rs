@@ -65,6 +65,105 @@ fn turned_off_sessions_past_the_ruled_bounds_end_at_the_next_start_dated_when_fo
     );
 }
 
+const HOUR_NS: i64 = 60 * MINUTE_NS;
+
+/// Kept in use every 20 minutes from `from` to `until`.
+fn used_until(sessions: &Sessions, key: &str, from: i64, until: i64) {
+    let mut now = from;
+    while now < until {
+        now = (now + 20 * MINUTE_NS).min(until);
+        assert!(sessions.touch_through(key, now).unwrap().is_some());
+    }
+}
+
+/// Turned off after a bound of the ruled ones fell, while the 400 days were
+/// in force: the end is dated when found, at the restart.
+#[test]
+fn turned_off_a_bound_between_the_last_use_and_the_restart_is_dated_when_found() {
+    let (url, database) = migrated("session_counted_off");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT);
+    let ada = long.start("ada", "Ada", vec![], T0);
+    let used = T0 + 8 * HOUR_NS;
+    assert!(long.touch_through(&ada, used).unwrap().is_some());
+    long.sweep(used);
+    let restarted = T0 + 13 * HOUR_NS;
+    Sessions::keeping(store(), restarted).sweep(restarted);
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "absolute".into(), restarted)]
+    );
+}
+
+/// Kept under the ruled bounds, turned on, then off: the sweep under the
+/// 400 days marked the row, so its 12 hours fell under other bounds.
+#[test]
+fn turned_on_and_off_again_a_row_kept_under_the_ruled_bounds_is_dated_when_found() {
+    let (url, database) = migrated("session_counted_on_off");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let ada = Sessions::keeping(store(), T0).start("ada", "Ada", vec![], T0);
+    let on = T0 + HOUR_NS;
+    Sessions::keeping_by(store(), on, SessionBounds::UNTIL_SIGN_OUT).sweep(on);
+    let off = T0 + 48 * HOUR_NS;
+    let ruled = Sessions::keeping(store(), off);
+    ruled.sweep(off);
+    assert!(ruled.find(&ada, off).is_none());
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "absolute".into(), off)]
+    );
+}
+
+/// The bounds unchanged: an end found after another session's use is still
+/// dated at its bound (Q48).
+#[test]
+fn with_the_bounds_unchanged_a_bound_before_another_sessions_use_is_dated_at_the_bound() {
+    let (url, database) = migrated("session_counted_unchanged");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let a = Sessions::keeping(store(), T0);
+    let ada = a.start("ada", "Ada", vec![], T0);
+    used_until(&a, &ada, T0, T0 + ABSOLUTE_NS - MINUTE_NS);
+    let ben = a.start("ben", "Ben", vec![], T0 + ABSOLUTE_NS);
+    assert!(a
+        .touch_through(&ben, T0 + ABSOLUTE_NS + 29 * MINUTE_NS)
+        .unwrap()
+        .is_some());
+    let later = T0 + ABSOLUTE_NS + 31 * MINUTE_NS;
+    Sessions::keeping(store(), later).sweep(later);
+    assert_eq!(
+        rows(&url),
+        vec![(
+            "ada".into(),
+            "ended".into(),
+            "absolute".into(),
+            T0 + ABSOLUTE_NS
+        )]
+    );
+}
+
+/// A row a release before kept, without the bounds: read as counted by the
+/// ruled bounds, which is all it counted by.
+#[test]
+fn a_row_kept_before_the_bounds_were_stored_reads_as_counted_by_the_ruled_bounds() {
+    use session::SessionStore;
+    let (url, database) = migrated("session_counted_default");
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO dashboard_browser_session
+                 (session_hash, subject, display_name, directory_groups,
+                  signed_in_at_ns, last_seen_at_ns)
+             VALUES ('h', 'ada', 'Ada', '{}', $1, $1)",
+            &[&T0],
+        )
+        .unwrap();
+    let kept = session::InPostgres::on(database.clone())
+        .kept("h")
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.counted, session::Counted::by(&SessionBounds::RULED, 0));
+}
+
 #[test]
 fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
     let (url, database) = migrated("session_extension");

@@ -438,10 +438,167 @@ fn two_replicas_on_different_bounds_over_one_table_end_a_session_once_and_the_ru
         long.find(&key, later + RECHECK_NS + 1).is_none(),
         "the long replica reads the table again and finds it gone"
     );
+    // Its row is counted by the 400 days, which no sweep of the ruled
+    // replica has yet re-marked: dated when found, late and never early.
     let records = store.records();
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(
         (records[0].reason.as_str(), records[0].at_ns),
-        ("absolute", T0 + ABSOLUTE_NS)
+        ("absolute", later)
     );
+}
+
+// ── The bounds a row is counted by, and since when ───────────────────────────
+// Decisions/015, amended 2026-12-10: a clock's end is recorded at the time it
+// was found, never back-dated to a bound that was not in force then. With the
+// bounds unchanged, it is dated at its bound (Q48), whoever finds it.
+
+/// A session kept in use every 20 minutes from `from` to `until`.
+fn used_until(sessions: &Sessions, key: &str, from: i64, until: i64) {
+    let mut now = from;
+    while now < until {
+        now = (now + 20 * MINUTE_NS).min(until);
+        assert!(sessions.touch_through(key, now).unwrap().is_some());
+    }
+}
+
+fn ended_at(store: &InMemory) -> Vec<(String, String, i64)> {
+    store
+        .records()
+        .into_iter()
+        .filter(|record| record.kind == "ended")
+        .map(|record| (record.subject, record.reason, record.at_ns))
+        .collect()
+}
+
+#[test]
+fn turned_off_a_bound_between_the_last_use_and_the_restart_is_dated_when_found() {
+    let store = Arc::new(InMemory::default());
+    let long = until_sign_out(&store, T0);
+    let ada = long.start("ada", "Ada", vec![], T0);
+    let used = T0 + 8 * HOUR_NS;
+    assert!(long.touch_through(&ada, used).unwrap().is_some());
+    long.sweep(used);
+    // Turned off five hours later: her 12 hours fell at T0 + 12h, when the
+    // 400 days were in force.
+    let restarted = T0 + 13 * HOUR_NS;
+    kept_at(&store, restarted).sweep(restarted);
+    assert_eq!(
+        ended_at(&store),
+        [("ada".into(), "absolute".into(), restarted)]
+    );
+}
+
+#[test]
+fn turned_on_and_off_again_a_row_kept_under_the_ruled_bounds_is_dated_when_found() {
+    let store = Arc::new(InMemory::default());
+    let ada = kept_in(&store).start("ada", "Ada", vec![], T0);
+    // On an hour later: the row is counted by the 400 days from then.
+    let on = T0 + HOUR_NS;
+    until_sign_out(&store, on).sweep(on);
+    // Off two days later: her 12 hours fell while the 400 days were in force.
+    let off = T0 + 2 * DAY_NS;
+    let ruled = kept_at(&store, off);
+    ruled.sweep(off);
+    assert!(ruled.find(&ada, off).is_none());
+    assert_eq!(ended_at(&store), [("ada".into(), "absolute".into(), off)]);
+}
+
+#[test]
+fn with_the_bounds_unchanged_a_bound_before_another_sessions_use_is_dated_at_the_bound() {
+    let store = Arc::new(InMemory::default());
+    let a = kept_in(&store);
+    let ada = a.start("ada", "Ada", vec![], T0);
+    used_until(&a, &ada, T0, T0 + ABSOLUTE_NS - MINUTE_NS);
+    let ben = a.start("ben", "Ben", vec![], T0 + ABSOLUTE_NS);
+    assert!(a
+        .touch_through(&ben, T0 + ABSOLUTE_NS + 29 * MINUTE_NS)
+        .unwrap()
+        .is_some());
+    // No sweep removed Ada at her 12 hours; another replica, starting after
+    // Ben's use, finds her past them.
+    let later = T0 + ABSOLUTE_NS + 31 * MINUTE_NS;
+    kept_at(&store, later).sweep(later);
+    assert_eq!(
+        ended_at(&store),
+        [("ada".into(), "absolute".into(), T0 + ABSOLUTE_NS)]
+    );
+}
+
+#[test]
+fn turned_off_replicas_starting_apart_date_an_idle_end_before_the_turn_off_when_found() {
+    let store = Arc::new(InMemory::default());
+    let long = until_sign_out(&store, T0);
+    let ada = long.start("ada", "Ada", vec![], T0);
+    let ben = long.start("ben", "Ben", vec![], T0);
+    assert!(long
+        .touch_through(&ada, T0 + 4 * HOUR_NS + 40 * MINUTE_NS)
+        .unwrap()
+        .is_some());
+    assert!(long
+        .touch_through(&ben, T0 + 5 * HOUR_NS)
+        .unwrap()
+        .is_some());
+    long.sweep(T0 + 5 * HOUR_NS);
+    // Turned off: the first replica starts five hours on, keeps Ada (its
+    // time away moves her idle clock on), and Ben uses it.
+    let first = T0 + 10 * HOUR_NS;
+    let n1 = kept_at(&store, first);
+    n1.sweep(first);
+    assert!(ended_at(&store).is_empty(), "both kept by the first");
+    assert!(n1.touch_through(&ben, first + MINUTE_NS).unwrap().is_some());
+    // The second starts a minute after Ben's use, so it counts Ada idle
+    // since 4h41m: past it, at a time the 400 days were in force.
+    let second = first + 2 * MINUTE_NS;
+    kept_at(&store, second).sweep(second);
+    assert_eq!(ended_at(&store), [("ada".into(), "idle".into(), second)]);
+}
+
+#[test]
+fn with_the_bounds_unchanged_a_restart_after_time_away_dates_the_12_hours_at_their_bound() {
+    let store = Arc::new(InMemory::default());
+    let before = kept_in(&store);
+    let ada = before.start("ada", "Ada", vec![], T0);
+    let last = T0 + ABSOLUTE_NS - 10 * MINUTE_NS;
+    used_until(&before, &ada, T0, last);
+    before.sweep(last);
+    drop(before);
+    let back = last + 70 * MINUTE_NS;
+    kept_at(&store, back).sweep(back);
+    assert_eq!(
+        ended_at(&store),
+        [("ada".into(), "absolute".into(), T0 + ABSOLUTE_NS)]
+    );
+}
+
+#[test]
+fn a_row_kept_before_the_bounds_were_stored_is_counted_by_the_ruled_bounds() {
+    let sql = meridian_dashboard_migrations::MIGRATIONS
+        .iter()
+        .find(|m| m.name == "the_bounds_a_session_is_counted_by")
+        .expect("the migration")
+        .sql;
+    let default = |column: &str| -> i64 {
+        let line = sql
+            .lines()
+            .find(|line| line.contains(&format!("EXISTS {column} ")))
+            .unwrap_or_else(|| panic!("{column} is added"));
+        let (_, number) = line.split_once("DEFAULT ").expect("a default");
+        number
+            .trim_end_matches(',')
+            .trim_end_matches(';')
+            .parse()
+            .unwrap()
+    };
+    let ruled = Counted::by(&SessionBounds::RULED, 0);
+    assert_eq!(
+        Counted {
+            idle_ns: default("counted_idle_ns"),
+            absolute_ns: default("counted_absolute_ns"),
+            cap_ns: default("counted_cap_ns"),
+            since_ns: default("counted_since_ns"),
+        },
+        ruled
+    );
+    assert_eq!(Counted::default(), ruled, "and so is one kept in memory");
 }

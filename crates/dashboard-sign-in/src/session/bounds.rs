@@ -126,6 +126,52 @@ impl Default for SessionBounds {
     }
 }
 
+/// The bounds a kept session's row is counted by, and since when
+/// (decisions/015, amended 2026-12-10): written when it is kept, and marked
+/// again by the sweep of a process counting by other bounds. A clock's end
+/// is dated at its bound only where that bound fell under the bounds in
+/// force; otherwise when it was found, never back-dated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    pub idle_ns: i64,
+    pub absolute_ns: i64,
+    pub cap_ns: i64,
+    /// When they began to count it; 0 for since it was kept.
+    pub since_ns: i64,
+}
+
+impl Counted {
+    /// Counted by `bounds` from `since_ns`.
+    pub fn by(bounds: &SessionBounds, since_ns: i64) -> Self {
+        Self {
+            idle_ns: bounds.idle_ns,
+            absolute_ns: bounds.absolute_ns,
+            cap_ns: bounds.cap_ns,
+            since_ns,
+        }
+    }
+
+    /// Whether these are the numbers `bounds` ends a session by.
+    pub fn is(&self, bounds: &SessionBounds) -> bool {
+        (self.idle_ns, self.absolute_ns, self.cap_ns)
+            == (bounds.idle_ns, bounds.absolute_ns, bounds.cap_ns)
+    }
+
+    /// Whether a bound of `bounds` falling at `at_ns` was in force then:
+    /// these are its numbers, and they counted the row by then.
+    pub fn in_force(&self, bounds: &SessionBounds, at_ns: i64) -> bool {
+        self.is(bounds) && at_ns >= self.since_ns
+    }
+}
+
+/// What every row kept before the bounds were stored was counted by: no
+/// release before it counted by anything else.
+impl Default for Counted {
+    fn default() -> Self {
+        Self::by(&SessionBounds::RULED, 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

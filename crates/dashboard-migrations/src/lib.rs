@@ -112,4 +112,9 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "an_extension_in_flight",
         sql: include_str!("../migrations/0019_an_extension_in_flight.sql"),
     },
+    Migration {
+        version: 20,
+        name: "the_bounds_a_session_is_counted_by",
+        sql: include_str!("../migrations/0020_the_bounds_a_session_is_counted_by.sql"),
+    },
 ];

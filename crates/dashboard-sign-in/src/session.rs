@@ -49,7 +49,7 @@ mod bounds;
 mod record;
 
 pub use answers::*;
-pub use bounds::{SessionBounds, UNTIL_SIGN_OUT_NS, UNTIL_SIGN_OUT_VAR};
+pub use bounds::{Counted, SessionBounds, UNTIL_SIGN_OUT_NS, UNTIL_SIGN_OUT_VAR};
 pub use record::{Ended, Ending, Record};
 
 /// Decisions/015. Changing either amends that decision. The dashboard reads
@@ -92,6 +92,8 @@ pub struct Session {
     /// Every form this session posts carries it, so a page on another site
     /// cannot post as this person.
     pub form_token: String,
+    /// The bounds its row is counted by, and since when.
+    pub counted: Counted,
 }
 
 /// How long a session held in memory is served before the table is read
@@ -169,13 +171,6 @@ impl Resumed {
         } else {
             kept_ns
         }
-    }
-
-    /// The latest use the table held at this process's start: a bound
-    /// that fell before it fell while some process was serving under its
-    /// own bounds, which may not have been these.
-    pub fn last_served_ns(self) -> i64 {
-        self.started_at_ns - self.gap_ns
     }
 
     fn within_bounds(self, session: &Session, now_ns: i64) -> bool {
@@ -301,6 +296,7 @@ impl Sessions {
             last_seen_at_ns: now_ns,
             extended_at_ns: 0,
             form_token: String::new(),
+            counted: Counted::by(&self.resumed.bounds, now_ns),
         };
         if let Some(store) = &self.store {
             if let Err(failed) = blocking(|| store.keep(&hash, &session)) {
@@ -808,6 +804,12 @@ impl SessionStore for InMemory {
             .map(|(hash, s)| (hash.clone(), s.clone()))
             .collect();
         kept.retain(|_, s| resumed.within_bounds(s, now_ns));
+        // What is left is counted by this process's bounds from now on.
+        for session in kept.values_mut() {
+            if !session.counted.is(&resumed.bounds) {
+                session.counted = Counted::by(&resumed.bounds, now_ns);
+            }
+        }
         drop(kept);
         for (hash, session) in &gone {
             self.ended(
@@ -849,8 +851,7 @@ impl InPostgres {
 /// A row's absolute end and its idle clock's last use, in SQL, as
 /// [`SessionBounds::absolute_end`] and [`Resumed::last_use`] count them:
 /// `$2` the absolute bound, `$3` the cap, `$4` the process's start and `$5`
-/// its time away. `$7` is the latest use the table held at the start
-/// ([`Resumed::last_served_ns`]): a bound before it is dated when found.
+/// its time away.
 const ABSOLUTE_END_SQL: &str = "(CASE WHEN extended_at_ns > 0 \
      THEN least(extended_at_ns + $2::bigint, signed_in_at_ns + $3::bigint) \
      ELSE signed_in_at_ns + $2::bigint END)";
@@ -864,12 +865,11 @@ const RECORD_COLUMNS: &str = "session_hash, subject, started_at_ns, last_seen_at
 impl InPostgres {
     /// Remove the rows `which` picks (`$1` now, `$6` the idle bound, and the
     /// parameters [`ABSOLUTE_END_SQL`] names) past a bound, each recorded as
-    /// the bound that passed first, at its time, in one statement: a row is
-    /// recorded exactly when it went, whichever replica removed it. A bound
-    /// that fell before the latest use the table held at the start (`$7`)
-    /// fell under bounds that may not have been these, as when sessions
-    /// until sign-out are turned off: it is dated when found, never
-    /// back-dated.
+    /// the bound that passed first, in one statement: a row is recorded
+    /// exactly when it went, whichever replica removed it. Dated at its
+    /// bound where the row was counted by these bounds by then
+    /// ([`Counted::in_force`]); otherwise, as when sessions until sign-out
+    /// are turned off, when found, never back-dated.
     fn end_lapsed_where(
         &self,
         which: &str,
@@ -883,25 +883,26 @@ impl InPostgres {
                   WHERE {which}
                     AND ($1::bigint - {LAST_USE_SQL} > $6::bigint OR $1::bigint > {ABSOLUTE_END_SQL})
               RETURNING session_hash, subject, signed_in_at_ns, last_seen_at_ns,
-                        {LAST_USE_SQL} + $6::bigint AS idle_end, {ABSOLUTE_END_SQL} AS absolute_end)
+                        {LAST_USE_SQL} + $6::bigint AS idle_end, {ABSOLUTE_END_SQL} AS absolute_end,
+                        counted_idle_ns = $6::bigint AND counted_absolute_ns = $2::bigint
+                            AND counted_cap_ns = $3::bigint AS counted_by_these,
+                        counted_since_ns)
              INSERT INTO dashboard_session_record ({RECORD_COLUMNS})
              SELECT session_hash, subject, signed_in_at_ns, last_seen_at_ns,
-                    CASE WHEN least(idle_end, absolute_end) < $7::bigint THEN $1::bigint
-                         ELSE least(idle_end, absolute_end, $1::bigint) END,
+                    CASE WHEN counted_by_these AND least(idle_end, absolute_end) >= counted_since_ns
+                         THEN least(idle_end, absolute_end, $1::bigint) ELSE $1::bigint END,
                     $1::bigint, 'ended',
                     CASE WHEN absolute_end <= idle_end THEN 'absolute' ELSE 'idle' END, '', ''
                FROM gone"
         );
         let mut conn = self.database.conn()?;
-        let last_served = resumed.last_served_ns();
-        let params: [&(dyn postgres::types::ToSql + Sync); 7] = [
+        let params: [&(dyn postgres::types::ToSql + Sync); 6] = [
             &now_ns,
             &resumed.bounds.absolute_ns,
             &resumed.bounds.cap_ns,
             &resumed.started_at_ns,
             &resumed.gap_ns,
             &resumed.bounds.idle_ns,
-            &last_served,
         ];
         let ended = match extra {
             Some(hash) => {
@@ -922,8 +923,9 @@ impl SessionStore for InPostgres {
             .execute(
                 "INSERT INTO dashboard_browser_session
                      (session_hash, subject, display_name, directory_groups,
-                      signed_in_at_ns, last_seen_at_ns, extended_at_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                      signed_in_at_ns, last_seen_at_ns, extended_at_ns,
+                      counted_idle_ns, counted_absolute_ns, counted_cap_ns, counted_since_ns)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT (session_hash) DO NOTHING",
                 &[
                     &hash,
@@ -933,6 +935,10 @@ impl SessionStore for InPostgres {
                     &session.started_at_ns,
                     &session.last_seen_at_ns,
                     &session.extended_at_ns,
+                    &session.counted.idle_ns,
+                    &session.counted.absolute_ns,
+                    &session.counted.cap_ns,
+                    &session.counted.since_ns,
                 ],
             )
             .map_err(crate::database::said)?;
@@ -945,7 +951,8 @@ impl SessionStore for InPostgres {
             .conn()?
             .query_opt(
                 "SELECT subject, display_name, directory_groups, signed_in_at_ns, last_seen_at_ns,
-                        extended_at_ns
+                        extended_at_ns, counted_idle_ns, counted_absolute_ns, counted_cap_ns,
+                        counted_since_ns
                    FROM dashboard_browser_session WHERE session_hash = $1",
                 &[&hash],
             )
@@ -958,6 +965,12 @@ impl SessionStore for InPostgres {
             last_seen_at_ns: row.get(4),
             extended_at_ns: row.get(5),
             form_token: String::new(),
+            counted: Counted {
+                idle_ns: row.get(6),
+                absolute_ns: row.get(7),
+                cap_ns: row.get(8),
+                since_ns: row.get(9),
+            },
         }))
     }
 
@@ -1012,7 +1025,7 @@ impl SessionStore for InPostgres {
     }
 
     fn end_lapsed(&self, hash: &str, now_ns: i64, resumed: Resumed) -> Result<bool, String> {
-        Ok(self.end_lapsed_where("session_hash = $8", Some(hash), now_ns, resumed)? > 0)
+        Ok(self.end_lapsed_where("session_hash = $7", Some(hash), now_ns, resumed)? > 0)
     }
 
     fn extend(
@@ -1086,6 +1099,25 @@ impl SessionStore for InPostgres {
     fn sweep(&self, now_ns: i64, resumed: Resumed) -> Result<(), String> {
         // Idle counted as [`Resumed::last_use`] counts it (ruling 854).
         self.end_lapsed_where("true", None, now_ns, resumed)?;
+        // What is left is counted by this process's bounds from now on: no
+        // row in the steady state.
+        let bounds = resumed.bounds;
+        self.database
+            .conn()?
+            .execute(
+                "UPDATE dashboard_browser_session
+                    SET counted_idle_ns = $1, counted_absolute_ns = $2, counted_cap_ns = $3,
+                        counted_since_ns = $4
+                  WHERE (counted_idle_ns, counted_absolute_ns, counted_cap_ns)
+                        IS DISTINCT FROM ($1, $2, $3)",
+                &[
+                    &bounds.idle_ns,
+                    &bounds.absolute_ns,
+                    &bounds.cap_ns,
+                    &now_ns,
+                ],
+            )
+            .map_err(crate::database::said)?;
         self.database
             .conn()?
             .execute(

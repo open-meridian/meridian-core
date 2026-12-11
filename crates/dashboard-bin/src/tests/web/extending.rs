@@ -127,6 +127,7 @@ impl Here {
                     last_seen_at_ns: T0,
                     extended_at_ns: extended,
                     form_token: String::new(),
+                    counted: Default::default(),
                 },
             )
             .unwrap();

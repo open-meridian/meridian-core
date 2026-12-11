@@ -1037,6 +1037,7 @@ async fn held_then_table_away(started_before: i64, extended_before: i64, later: 
             0
         },
         form_token: String::new(),
+        counted: Default::default(),
     };
     store
         .keep(&crate::terminal::hashed(&key), &started)
@@ -1098,6 +1099,7 @@ async fn on_openid_connect_the_warning_page_offers_stay_signed_in_in_a_window_of
                 last_seen_at_ns: T0,
                 extended_at_ns: 0,
                 form_token: String::new(),
+                counted: Default::default(),
             },
         )
         .unwrap();

@@ -61,7 +61,8 @@ impl Ending {
     }
 
     /// A clock's end of `session`, found at `now_ns`: which bound passed
-    /// first, dated at that bound (its valid time), by nobody.
+    /// first, dated at that bound (its valid time) where its row was counted
+    /// by these bounds by then, otherwise when found; by nobody.
     pub fn lapsed(session: &Session, resumed: Resumed, now_ns: i64) -> Self {
         let idle = resumed.last_use(session.last_seen_at_ns) + resumed.bounds.idle_ns;
         let absolute = resumed.bounds.absolute_end(session);
@@ -70,13 +71,12 @@ impl Ending {
         } else {
             (Ended::Idle, idle)
         };
-        // A bound before the latest use the table held at the start fell
-        // under bounds that may not have been these (sessions until
-        // sign-out turned off): dated when found, never back-dated.
-        let at_ns = if at_ns < resumed.last_served_ns() {
-            now_ns
-        } else {
+        // A bound that fell under other bounds (sessions until sign-out
+        // turned off or on): dated when found, never back-dated.
+        let at_ns = if session.counted.in_force(&resumed.bounds, at_ns) {
             at_ns.min(now_ns)
+        } else {
+            now_ns
         };
         Self {
             how,
