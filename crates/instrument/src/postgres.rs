@@ -20,9 +20,11 @@
 //! did: two resolves of one set racing both reach the insert, and the second
 //! reads back what the first stored.
 
+use meridian_changes::transaction;
 use meridian_domain::asset_class;
 use meridian_domain::v1::AssetClass;
 use postgres::types::ToSql;
+use postgres::GenericClient;
 use r2d2_postgres::PostgresConnectionManager;
 
 use crate::store::{
@@ -465,7 +467,7 @@ impl PostgresStore {
             .collect();
 
         let mut sourced = 0usize;
-        for mut record in Self::load(conn, &ids)? {
+        for mut record in Self::load(&mut **conn, &ids)? {
             let was_placeholder = minted.contains(&record.instrument_id);
             let words = if was_placeholder {
                 REPORTED_BEFORE_V10.to_string()
@@ -546,10 +548,10 @@ impl PostgresStore {
                 merged_instrument_id: String::new(),
                 record_time_ns: record.record_time_ns,
             };
-            let mut tx = conn.transaction().map_err(unavailable)?;
-            Self::write_parts(&mut tx, &record)?;
-            Self::write_version(&mut tx, &entry)?;
-            tx.commit().map_err(unavailable)?;
+            transaction::write(&mut *conn, unavailable, |tx| {
+                Self::write_parts(tx, &record)?;
+                Self::write_version(tx, &entry)
+            })?;
             sourced += 1;
         }
         tracing::info!(
@@ -584,39 +586,32 @@ impl PostgresStore {
     /// v30, stage C2): a read replica's record read, stamped from the
     /// snapshot it answered from. The snapshot ended either way, so the
     /// connection goes back to the pool in none.
-    fn in_snapshot<T>(&self, read: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    fn in_snapshot<T>(
+        &self,
+        read: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut conn = self.conn()?;
-        conn.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .map_err(unavailable)?;
-        let answered = conn
-            .query(
-                &format!("SELECT partition, sequence FROM {}", CHANGES.head),
-                &[],
-            )
-            .map_err(unavailable)
-            .map(|rows| {
-                SNAPSHOT_HEADS.with(|noted| {
-                    let mut noted = noted.borrow_mut();
-                    let noted = noted.get_or_insert_with(Default::default);
-                    for row in rows {
-                        let head = row.get::<_, i64>(1).max(0) as u64;
-                        let at = noted.entry(row.get::<_, String>(0)).or_insert(head);
-                        *at = (*at).min(head);
-                    }
-                })
-            })
-            .and_then(|()| read(&mut conn));
-        let ended = conn.batch_execute(if answered.is_ok() {
-            "COMMIT"
-        } else {
-            "ROLLBACK"
-        });
-        let answered = answered?;
-        ended.map_err(unavailable)?;
-        Ok(answered)
+        transaction::read(&mut conn, unavailable, |tx| {
+            let rows = tx
+                .query(
+                    &format!("SELECT partition, sequence FROM {}", CHANGES.head),
+                    &[],
+                )
+                .map_err(unavailable)?;
+            SNAPSHOT_HEADS.with(|noted| {
+                let mut noted = noted.borrow_mut();
+                let noted = noted.get_or_insert_with(Default::default);
+                for row in rows {
+                    let head = row.get::<_, i64>(1).max(0) as u64;
+                    let at = noted.entry(row.get::<_, String>(0)).or_insert(head);
+                    *at = (*at).min(head);
+                }
+            });
+            read(tx)
+        })
     }
 
-    fn load(conn: &mut Connection, ids: &[String]) -> Result<Vec<Instrument>> {
+    fn load(conn: &mut impl GenericClient, ids: &[String]) -> Result<Vec<Instrument>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -918,7 +913,7 @@ impl PostgresStore {
         Ok(())
     }
 
-    fn by_mint_key(conn: &mut Connection, key: &str) -> Result<Option<Instrument>> {
+    fn by_mint_key(conn: &mut impl GenericClient, key: &str) -> Result<Option<Instrument>> {
         let id: Option<String> = conn
             .query_opt(
                 "SELECT instrument_id FROM instrument WHERE mint_key = $1",
@@ -956,7 +951,7 @@ fn parts_of(identifier: Option<&Asked>) -> (String, String, String) {
 impl Store for PostgresStore {
     fn by_id(&self, instrument_id: &str) -> Result<Option<Instrument>> {
         let mut conn = self.conn()?;
-        Ok(Self::load(&mut conn, &[instrument_id.to_string()])?
+        Ok(Self::load(&mut *conn, &[instrument_id.to_string()])?
             .into_iter()
             .next())
     }
@@ -968,7 +963,10 @@ impl Store for PostgresStore {
         source: &str,
         as_of_ns: i64,
     ) -> Result<Vec<Instrument>> {
-        let read = |conn: &mut Connection| {
+        fn read(
+            conn: &mut impl GenericClient,
+            (scheme, value, source, as_of_ns): (&str, &str, &str, i64),
+        ) -> Result<Vec<Instrument>> {
             let ids: Vec<String> = conn
                 .query(
                     "SELECT DISTINCT instrument_id
@@ -984,12 +982,13 @@ impl Store for PostgresStore {
                 .collect();
             // `load` orders by ID, which is what makes an ambiguous resolution
             // name the same candidates every time.
-            Self::load(conn, &ids)
-        };
-        if stamping() {
-            return self.in_snapshot(read);
+            PostgresStore::load(conn, &ids)
         }
-        read(&mut self.conn()?)
+        let asked = (scheme, value, source, as_of_ns);
+        if stamping() {
+            return self.in_snapshot(|tx| read(tx, asked));
+        }
+        read(&mut *self.conn()?, asked)
     }
 
     fn windows(
@@ -1036,7 +1035,7 @@ impl Store for PostgresStore {
             .into_iter()
             .map(|row| row.get(0))
             .collect();
-        Self::load(&mut conn, &ids)
+        Self::load(&mut *conn, &ids)
     }
 
     fn each(&self, every: &mut dyn FnMut(Instrument) -> Result<bool>) -> Result<()> {
@@ -1060,7 +1059,7 @@ impl Store for PostgresStore {
             let Some(last) = ids.last().cloned() else {
                 return Ok(());
             };
-            let chunk = Self::load(&mut conn, &ids)?;
+            let chunk = Self::load(&mut *conn, &ids)?;
             drop(conn);
             for record in chunk {
                 if !every(record)? {
@@ -1087,54 +1086,55 @@ impl Store for PostgresStore {
         first: Version,
     ) -> Result<(Instrument, Stood)> {
         let mut conn = self.conn()?;
-        if let Some(held) = Self::by_mint_key(&mut conn, set_key)? {
+        if let Some(held) = Self::by_mint_key(&mut *conn, set_key)? {
             return Ok((held, Stood::AlreadyHeld));
         }
 
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let inserted = tx
-            .execute(
-                "INSERT INTO instrument (instrument_id, asset_class, currency, exchange_mic,
-                                         description, lifecycle_state, version, valid_from_ns,
-                                         record_time_ns, mint_key, instrument_type,
-                                         money_market_fund, listing_venue_id,
-                                         binary_event_contract, one_id, listed_terms)
-                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                              $16)
-                 ON CONFLICT (mint_key) WHERE mint_key IS NOT NULL DO NOTHING",
-                &[
-                    &candidate.instrument_id,
-                    &candidate.asset_class,
-                    &candidate.currency,
-                    &candidate.exchange_mic,
-                    &candidate.description,
-                    &candidate.lifecycle_state,
-                    &candidate.version,
-                    &candidate.valid_from_ns,
-                    &candidate.record_time_ns,
-                    &set_key,
-                    &candidate.instrument_type,
-                    &candidate.money_market_fund,
-                    &candidate.listing_venue_id,
-                    &candidate.binary_event_contract,
-                    &candidate.local.to_text(),
-                    &candidate.listed_terms,
-                ],
-            )
-            .map_err(unavailable)?
-            == 1;
-        if inserted {
-            // In the same transaction, so nobody reads a record without the
-            // identifiers it was minted for.
-            Self::write_parts(&mut tx, &candidate)?;
-            Self::write_version(&mut tx, &first)?;
-        }
-        tx.commit().map_err(unavailable)?;
+        let inserted = transaction::write(&mut conn, unavailable, |tx| {
+            let inserted = tx
+                .execute(
+                    "INSERT INTO instrument (instrument_id, asset_class, currency, exchange_mic,
+                                             description, lifecycle_state, version, valid_from_ns,
+                                             record_time_ns, mint_key, instrument_type,
+                                             money_market_fund, listing_venue_id,
+                                             binary_event_contract, one_id, listed_terms)
+                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                                  $16)
+                     ON CONFLICT (mint_key) WHERE mint_key IS NOT NULL DO NOTHING",
+                    &[
+                        &candidate.instrument_id,
+                        &candidate.asset_class,
+                        &candidate.currency,
+                        &candidate.exchange_mic,
+                        &candidate.description,
+                        &candidate.lifecycle_state,
+                        &candidate.version,
+                        &candidate.valid_from_ns,
+                        &candidate.record_time_ns,
+                        &set_key,
+                        &candidate.instrument_type,
+                        &candidate.money_market_fund,
+                        &candidate.listing_venue_id,
+                        &candidate.binary_event_contract,
+                        &candidate.local.to_text(),
+                        &candidate.listed_terms,
+                    ],
+                )
+                .map_err(unavailable)?
+                == 1;
+            if inserted {
+                // In the same transaction, so nobody reads a record without the
+                // identifiers it was minted for.
+                Self::write_parts(tx, &candidate)?;
+                Self::write_version(tx, &first)?;
+            }
+            Ok(inserted)
+        })?;
         if inserted {
             return Ok((candidate, Stood::Minted));
         }
 
-        let held = Self::by_mint_key(&mut conn, set_key)?.ok_or_else(|| {
+        let held = Self::by_mint_key(&mut *conn, set_key)?.ok_or_else(|| {
             StoreError::Unavailable(
                 "a record conflicted on its identifier set and then could not be read".into(),
             )
@@ -1144,33 +1144,33 @@ impl Store for PostgresStore {
 
     fn write(&self, record: Instrument, expected: i64, entry: Version) -> Result<Written> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let updated = Self::update_row(&mut tx, &record, expected)?;
-        if updated == 0 {
-            let held: Option<i64> = tx
-                .query_opt(
-                    "SELECT version FROM instrument WHERE instrument_id = $1",
-                    &[&record.instrument_id],
-                )
-                .map_err(unavailable)?
-                .map(|row| row.get(0));
-            tx.rollback().map_err(unavailable)?;
-            return Ok(match held {
-                Some(held) => Written::Stale { held },
-                None => Written::Missing,
-            });
-        }
-        Self::write_parts(&mut tx, &record)?;
-        Self::write_version(&mut tx, &entry)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(Written::Stored)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let updated = Self::update_row(tx, &record, expected)?;
+            if updated == 0 {
+                let held: Option<i64> = tx
+                    .query_opt(
+                        "SELECT version FROM instrument WHERE instrument_id = $1",
+                        &[&record.instrument_id],
+                    )
+                    .map_err(unavailable)?
+                    .map(|row| row.get(0));
+                tx.undo();
+                return Ok(match held {
+                    Some(held) => Written::Stale { held },
+                    None => Written::Missing,
+                });
+            }
+            Self::write_parts(tx, &record)?;
+            Self::write_version(tx, &entry)?;
+            Ok(Written::Stored)
+        })
     }
 
     fn history(&self, instrument_id: &str) -> Result<Vec<Version>> {
         let rows = if stamping() {
-            self.in_snapshot(|conn| history_rows(conn, instrument_id))?
+            self.in_snapshot(|tx| history_rows(tx, instrument_id))?
         } else {
-            history_rows(&mut self.conn()?, instrument_id)?
+            history_rows(&mut *self.conn()?, instrument_id)?
         };
         Ok(rows
             .into_iter()
@@ -1280,40 +1280,39 @@ impl Store for PostgresStore {
         now_ns: i64,
     ) -> Result<Replaced> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // One writer numbers at a time, so the sequence has no holes a
-        // reader would take for a loss (W3.22).
-        tx.execute(
-            "LOCK TABLE instrument_replacement IN SHARE ROW EXCLUSIVE MODE",
-            &[],
-        )
-        .map_err(unavailable)?;
-        // Conditional, so a redelivery and a race both land on the first
-        // pairing: one statement, decided under the primary key.
-        let recorded = tx
-            .execute(
-                "INSERT INTO instrument_replacement
-                        (replaced_id, replaced_by, replaced_at_ns, cause, sequence)
-                 VALUES ($1, $2, $3, $4,
-                         (SELECT COALESCE(max(sequence), 0) + 1 FROM instrument_replacement))
-                 ON CONFLICT (replaced_id) DO NOTHING",
-                &[&replaced_id, &replaced_by, &now_ns, &cause],
+        transaction::write(&mut conn, unavailable, |tx| {
+            // One writer numbers at a time, so the sequence has no holes a
+            // reader would take for a loss (W3.22).
+            tx.execute(
+                "LOCK TABLE instrument_replacement IN SHARE ROW EXCLUSIVE MODE",
+                &[],
             )
-            .map_err(unavailable)?
-            == 1;
-        if recorded {
-            tx.commit().map_err(unavailable)?;
-            return Ok(Replaced::Recorded);
-        }
-        let held: String = tx
-            .query_one(
-                "SELECT replaced_by FROM instrument_replacement WHERE replaced_id = $1",
-                &[&replaced_id],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        tx.commit().map_err(unavailable)?;
-        Ok(Replaced::AlreadyRecorded { replaced_by: held })
+            .map_err(unavailable)?;
+            // Conditional, so a redelivery and a race both land on the first
+            // pairing: one statement, decided under the primary key.
+            let recorded = tx
+                .execute(
+                    "INSERT INTO instrument_replacement
+                            (replaced_id, replaced_by, replaced_at_ns, cause, sequence)
+                     VALUES ($1, $2, $3, $4,
+                             (SELECT COALESCE(max(sequence), 0) + 1 FROM instrument_replacement))
+                     ON CONFLICT (replaced_id) DO NOTHING",
+                    &[&replaced_id, &replaced_by, &now_ns, &cause],
+                )
+                .map_err(unavailable)?
+                == 1;
+            if recorded {
+                return Ok(Replaced::Recorded);
+            }
+            let held: String = tx
+                .query_one(
+                    "SELECT replaced_by FROM instrument_replacement WHERE replaced_id = $1",
+                    &[&replaced_id],
+                )
+                .map_err(unavailable)?
+                .get(0);
+            Ok(Replaced::AlreadyRecorded { replaced_by: held })
+        })
     }
 
     fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
@@ -1322,48 +1321,48 @@ impl Store for PostgresStore {
             return Ok(false);
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The replacement's lock first, as replace_because takes it, so the
-        // sequence has no holes and neither record is replaced meanwhile.
-        tx.execute(
-            "LOCK TABLE instrument_replacement IN SHARE ROW EXCLUSIVE MODE",
-            &[],
-        )
-        .map_err(unavailable)?;
-        let replaced: bool = tx
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM instrument_replacement
-                                 WHERE replaced_id = $1 OR replaced_id = $2)",
-                &[stays_id, merged_id],
+        transaction::write(&mut conn, unavailable, |tx| {
+            // The replacement's lock first, as replace_because takes it, so the
+            // sequence has no holes and neither record is replaced meanwhile.
+            tx.execute(
+                "LOCK TABLE instrument_replacement IN SHARE ROW EXCLUSIVE MODE",
+                &[],
             )
-            .map_err(unavailable)?
-            .get(0);
-        if replaced
-            || Self::update_row(&mut tx, &merge.stays, merge.stays_expected)? == 0
-            || Self::update_row(&mut tx, &merge.merged, merge.merged_expected)? == 0
-        {
-            tx.rollback().map_err(unavailable)?;
-            return Ok(false);
-        }
-        Self::write_parts(&mut tx, &merge.stays)?;
-        Self::write_version(&mut tx, &merge.stays_entry)?;
-        Self::write_parts(&mut tx, &merge.merged)?;
-        Self::write_version(&mut tx, &merge.merged_entry)?;
-        tx.execute(
-            "INSERT INTO instrument_replacement
-                    (replaced_id, replaced_by, replaced_at_ns, cause, sequence)
-             VALUES ($1, $2, $3, $4,
-                     (SELECT COALESCE(max(sequence), 0) + 1 FROM instrument_replacement))",
-            &[
-                merged_id,
-                stays_id,
-                &merge.replaced_at_ns,
-                &(meridian_domain::v1::ReplacementCause::Merged as i32),
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(true)
+            .map_err(unavailable)?;
+            let replaced: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM instrument_replacement
+                                     WHERE replaced_id = $1 OR replaced_id = $2)",
+                    &[stays_id, merged_id],
+                )
+                .map_err(unavailable)?
+                .get(0);
+            if replaced
+                || Self::update_row(tx, &merge.stays, merge.stays_expected)? == 0
+                || Self::update_row(tx, &merge.merged, merge.merged_expected)? == 0
+            {
+                tx.undo();
+                return Ok(false);
+            }
+            Self::write_parts(tx, &merge.stays)?;
+            Self::write_version(tx, &merge.stays_entry)?;
+            Self::write_parts(tx, &merge.merged)?;
+            Self::write_version(tx, &merge.merged_entry)?;
+            tx.execute(
+                "INSERT INTO instrument_replacement
+                        (replaced_id, replaced_by, replaced_at_ns, cause, sequence)
+                 VALUES ($1, $2, $3, $4,
+                         (SELECT COALESCE(max(sequence), 0) + 1 FROM instrument_replacement))",
+                &[
+                    merged_id,
+                    stays_id,
+                    &merge.replaced_at_ns,
+                    &(meridian_domain::v1::ReplacementCause::Merged as i32),
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(true)
+        })
     }
 
     fn replacement_record(
@@ -1660,40 +1659,41 @@ impl Store for PostgresStore {
     ) -> Result<Option<meridian_domain::v1::EventGroup>> {
         use prost::Message;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let sequence: Option<i64> = tx
-            .query_opt(
-                "INSERT INTO instrument_event_group
-                        (event_group_id, version, venue_id, venue_event_ref, record, kept_at_ns)
-                 VALUES ($1, $2, $3, $4, ''::bytea, $5)
-                 ON CONFLICT (event_group_id, version) DO NOTHING
-                 RETURNING sequence",
-                &[
-                    &group.event_group_id,
-                    &group.version,
-                    &group.venue_id,
-                    &group.venue_event_ref,
-                    &now_ns,
-                ],
+        transaction::write(&mut conn, unavailable, |tx| {
+            let sequence: Option<i64> = tx
+                .query_opt(
+                    "INSERT INTO instrument_event_group
+                            (event_group_id, version, venue_id, venue_event_ref, record, kept_at_ns)
+                     VALUES ($1, $2, $3, $4, ''::bytea, $5)
+                     ON CONFLICT (event_group_id, version) DO NOTHING
+                     RETURNING sequence",
+                    &[
+                        &group.event_group_id,
+                        &group.version,
+                        &group.venue_id,
+                        &group.venue_event_ref,
+                        &now_ns,
+                    ],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0));
+            let Some(sequence) = sequence else {
+                tx.undo();
+                return Ok(None);
+            };
+            let kept = meridian_domain::v1::EventGroup {
+                recorded_at_ns: now_ns,
+                sequence,
+                ..group.clone()
+            };
+            tx.execute(
+                "UPDATE instrument_event_group SET record = $3
+                  WHERE event_group_id = $1 AND version = $2",
+                &[&kept.event_group_id, &kept.version, &kept.encode_to_vec()],
             )
-            .map_err(unavailable)?
-            .map(|row| row.get(0));
-        let Some(sequence) = sequence else {
-            return Ok(None);
-        };
-        let kept = meridian_domain::v1::EventGroup {
-            recorded_at_ns: now_ns,
-            sequence,
-            ..group.clone()
-        };
-        tx.execute(
-            "UPDATE instrument_event_group SET record = $3
-              WHERE event_group_id = $1 AND version = $2",
-            &[&kept.event_group_id, &kept.version, &kept.encode_to_vec()],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(Some(kept))
+            .map_err(unavailable)?;
+            Ok(Some(kept))
+        })
     }
 
     fn event_groups(&self) -> Result<Vec<meridian_domain::v1::EventGroup>> {
@@ -1721,32 +1721,32 @@ impl Store for PostgresStore {
     ) -> Result<bool> {
         use prost::Message;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let kept = tx
-            .execute(
-                "INSERT INTO instrument_company (company_id, version, record, kept_at_ns)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (company_id, version) DO NOTHING",
-                &[
-                    &company.company_id,
-                    &company.version,
-                    &company.encode_to_vec(),
-                    &now_ns,
-                ],
-            )
-            .map_err(unavailable)?
-            == 1;
-        for identifier in &company.identifiers {
-            tx.execute(
-                "INSERT INTO instrument_company_identifier (scheme, value, company_id)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT DO NOTHING",
-                &[&identifier.scheme, &identifier.value, &company.company_id],
-            )
-            .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(kept)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let kept = tx
+                .execute(
+                    "INSERT INTO instrument_company (company_id, version, record, kept_at_ns)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (company_id, version) DO NOTHING",
+                    &[
+                        &company.company_id,
+                        &company.version,
+                        &company.encode_to_vec(),
+                        &now_ns,
+                    ],
+                )
+                .map_err(unavailable)?
+                == 1;
+            for identifier in &company.identifiers {
+                tx.execute(
+                    "INSERT INTO instrument_company_identifier (scheme, value, company_id)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT DO NOTHING",
+                    &[&identifier.scheme, &identifier.value, &company.company_id],
+                )
+                .map_err(unavailable)?;
+            }
+            Ok(kept)
+        })
     }
 
     fn company(&self, company_id: &str) -> Result<Option<meridian_domain::v1::CompanyRecord>> {
@@ -1816,7 +1816,7 @@ impl Store for PostgresStore {
 /// connection refused than on a syntax error, and a caller given the
 /// distinction would only be tempted to.
 /// A record's versions, newest first, as their rows.
-fn history_rows(conn: &mut Connection, instrument_id: &str) -> Result<Vec<postgres::Row>> {
+fn history_rows(conn: &mut impl GenericClient, instrument_id: &str) -> Result<Vec<postgres::Row>> {
     conn.query(
         "SELECT version, operation, changes, person, instance_id, note,
                 merged_instrument_id, record_time_ns, acting_through_delegation,

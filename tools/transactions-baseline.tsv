@@ -12,7 +12,6 @@ crates/dashboard-admin/src/tickets/store.rs	4
 crates/dashboard-sign-in/src/database.rs	1
 crates/dashboard-sign-in/src/delegation/store.rs	9
 crates/dashboard-sign-in/src/in_flight.rs	1
-crates/instrument/src/postgres.rs	10
 crates/lake/src/leaves.rs	1
 crates/lake/src/postgres.rs	41
 crates/lake/src/postgres/moves.rs	6
