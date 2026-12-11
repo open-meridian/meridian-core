@@ -172,11 +172,18 @@ impl Drop for Subscribing {
 struct Listening(Mutex<Vec<std::sync::Weak<AtomicU64>>>);
 
 impl Listening {
+    /// Those gone are let go whenever the list is full, before it grows: it
+    /// holds no more than twice the subscriptions live, however many were
+    /// ever made.
     fn hold(&self, count: &DropCount) {
-        self.0
+        let mut held = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(count.weak());
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.len() == held.capacity() {
+            held.retain(|weak| weak.strong_count() > 0);
+        }
+        held.push(count.weak());
     }
 
     /// A loss counted on every subscription still live, those gone let go:
@@ -817,6 +824,13 @@ impl NatsBackend {
                         }
                         continue;
                     }
+                    // The subscription was dropped: left at the broker now,
+                    // whether or not its subject ever hears again. Waiting
+                    // for the next message to find it closed kept a
+                    // subscription to a subject that hears nothing, its
+                    // task and its queues, for as long as the process ran
+                    // (found on dev, 2026-12-11).
+                    _ = tx.closed() => break,
                     message = futures_util::StreamExt::next(&mut messages) => message,
                 };
                 let Some(message) = message else {
@@ -1274,6 +1288,29 @@ mod size_tests {
         assert!(said.contains("limit of 1048576 bytes"), "{said}");
         // A broker that states no limit is not second-guessed.
         assert_eq!(past_the_broker("platform.x.query.y", 5, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod listening_tests {
+    use super::*;
+
+    #[test]
+    fn subscriptions_made_and_dropped_are_not_held_for_ever() {
+        let listening = Listening::default();
+        let kept = DropCount::default();
+        listening.hold(&kept);
+        for _ in 0..10_000 {
+            listening.hold(&DropCount::default());
+        }
+        let held = listening.0.lock().unwrap().len();
+        assert!(
+            held <= 8,
+            "{held} held of 10,000 made and dropped and 1 live"
+        );
+        // And the one live still counts a connection lost.
+        assert_eq!(listening.lost(), 1);
+        assert_eq!(kept.get(), 1);
     }
 }
 
