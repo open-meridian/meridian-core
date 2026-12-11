@@ -15,4 +15,3 @@ crates/dashboard-sign-in/src/in_flight.rs	1
 crates/lake/src/leaves.rs	1
 crates/lake/src/postgres.rs	41
 crates/lake/src/postgres/moves.rs	6
-crates/street/src/postgres.rs	13
