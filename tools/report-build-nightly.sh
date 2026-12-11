@@ -9,10 +9,10 @@
 # their baselines, and kept, where the sealed file is opened
 # (`report_build.py record`). It prints no figure: that it wrote them, and
 # the commit, or by name the step it could not measure. It stops and fails
-# at REPORT_BUILD_LIMIT_MINUTES (60).
+# at REPORT_BUILD_LIMIT_MINUTES: the workflow gives the runner's own, 180.
 #
 #   REPORT_BUILD_FIGURES        the figures file, outside this checkout; required
-#   REPORT_BUILD_LIMIT_MINUTES  60 unless given
+#   REPORT_BUILD_LIMIT_MINUTES  60 unless given (the workflow gives 180)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 : "${REPORT_BUILD_FIGURES:?the figures file, outside this checkout}"

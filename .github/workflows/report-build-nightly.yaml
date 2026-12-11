@@ -29,11 +29,14 @@ concurrency:
 
 jobs:
   report-build-nightly:
-    runs-on: ubuntu-24.04
-    # The measurement stops and fails by name at REPORT_BUILD_LIMIT_MINUTES;
-    # the job's own limit is past it by the setup and the sealing, so a slow
-    # night fails by name, never by the job's timeout.
-    timeout-minutes: 90
+    # arm64, as the gate's own build and its linker run.
+    runs-on: ubuntu-24.04-arm
+    # The measurement stops and fails by name at REPORT_BUILD_LIMIT_MINUTES,
+    # the runner's own (180, not the 60 a developer's machine has); the
+    # Measure step's limit and the job's are past it by the stopping and by
+    # the setup and the sealing, so a slow night fails by name, never by a
+    # timeout.
+    timeout-minutes: 210
     defaults:
       run:
         working-directory: workspace/meridian-core
@@ -60,8 +63,10 @@ jobs:
         id: cargo
         run: |
           rust="$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile | head -1)"
-          echo "prefix=cargo-release-${RUNNER_OS}-rust${rust}-" >> "$GITHUB_OUTPUT"
-          echo "key=cargo-release-${RUNNER_OS}-rust${rust}-${{ hashFiles('workspace/meridian-core/Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+          # amd64's keys name no architecture, as ci's images job names them.
+          arch=; [ "$RUNNER_ARCH" = X64 ] || arch="${RUNNER_ARCH}-"
+          echo "prefix=cargo-release-${RUNNER_OS}-${arch}rust${rust}-" >> "$GITHUB_OUTPUT"
+          echo "key=cargo-release-${RUNNER_OS}-${arch}rust${rust}-${{ hashFiles('workspace/meridian-core/Cargo.lock') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore the cargo caches
         uses: actions/cache/restore@v4
@@ -76,11 +81,11 @@ jobs:
         run: tools/ci-cargo-cache.sh put "$RUNNER_TEMP/cargo" >/dev/null
 
       - name: Measure
-        timeout-minutes: 75
+        timeout-minutes: 195
         env:
           DOCKER_BUILDKIT: "1"
           REPORT_BUILD_FIGURES: ${{ runner.temp }}/report-build/figures.json
-          REPORT_BUILD_LIMIT_MINUTES: "60"
+          REPORT_BUILD_LIMIT_MINUTES: "180"
         run: |
           mkdir -p "$(dirname "$REPORT_BUILD_FIGURES")"
           tools/report-build-nightly.sh

@@ -220,8 +220,8 @@ def crate_lines(root: Path = ROOT) -> dict[str, int]:
 
 
 class OutOfTime(Exception):
-    """A nightly's limit reached, or about to be: it stops rather than hold
-    the build lock past it."""
+    """A nightly's limit reached, or about to be: it stops and fails by name
+    rather than run on past it."""
 
 
 # The nightly's limit, as a time.time(), and its longest build so far; None
@@ -742,7 +742,7 @@ def commit_of() -> str:
     return sh("git", "-C", str(ROOT), "rev-parse", "HEAD").stdout.strip()
 
 
-# What a nightly says of where it ran, from GitHub's runner's environment.
+# The conditions a nightly ran under, from GitHub's runner's environment.
 RUNNER_ENV = ("RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion")
 
 
@@ -750,7 +750,8 @@ def nightly(args: argparse.Namespace) -> int:
     """The runner's nightly: what it builds and every line those builds say
     are kept from stdout and stderr, so its log holds no figure; it says
     only that it wrote the figures and the commit, or by name the step it
-    could not measure."""
+    could not measure. The figures are read under the same by-name failure
+    as the builds: an exception there can carry a value too."""
     global DEADLINE
     began = time.time()
     path = outside_checkout(args.figures, "figures file")
@@ -772,6 +773,25 @@ def nightly(args: argparse.Namespace) -> int:
                         break
                     step = f"the builds with a line changed in {crate}"
                     code = build(argparse.Namespace(label=args.label, touch=crate, runs=args.runs))
+                if not code:
+                    step = "the figures' reading"
+                    d = OUT / args.label
+                    with contextlib.redirect_stdout(io.StringIO()) as table:
+                        summary(argparse.Namespace(label=args.label))
+                    (d / "table.md").write_text(table.getvalue())
+                    runs = [json.loads(p.read_text()) for p in sorted(d.glob("*/summary.json"))]
+                    now = figures_of(runs)
+                    if not now:
+                        step = "the figures' reading: its runs gave none"
+                        code = 1
+                    else:
+                        write_json(path, {
+                            "class": "report-build-nightly", "label": args.label,
+                            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)), "core": commit,
+                            "seconds": round(time.time() - began), "runs": args.runs, "touch": touches,
+                            "conditions": {"nproc": runs[0].get("nproc"),
+                                           **{k: os.environ[k] for k in RUNNER_ENV if k in os.environ}},
+                            "figures": now})
     except OutOfTime:
         step = f"{step}, stopped at the limit (--limit-minutes)"
         code = 1
@@ -783,22 +803,6 @@ def nightly(args: argparse.Namespace) -> int:
     if code:
         print(f"report-build nightly: FAILED at {step}; nothing recorded (core {commit})", file=sys.stderr)
         return 1
-    d = OUT / args.label
-    with contextlib.redirect_stdout(io.StringIO()) as table:
-        summary(argparse.Namespace(label=args.label))
-    (d / "table.md").write_text(table.getvalue())
-    runs = [json.loads(p.read_text()) for p in sorted(d.glob("*/summary.json"))]
-    now = figures_of(runs)
-    if not now:
-        print(f"report-build nightly: FAILED: its runs gave no figures; nothing recorded (core {commit})",
-              file=sys.stderr)
-        return 1
-    write_json(path, {
-        "class": "report-build-nightly", "label": args.label,
-        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)), "core": commit,
-        "seconds": round(time.time() - began), "runs": args.runs, "touch": touches,
-        "where": {"nproc": runs[0].get("nproc"), **{k: os.environ[k] for k in RUNNER_ENV if k in os.environ}},
-        "figures": now})
     print(f"report-build nightly: figures written, to be sealed (core {commit})")
     return 0
 
@@ -815,7 +819,7 @@ def record(args: argparse.Namespace) -> int:
         return 1
     said, code = compare(night["figures"], baseline)
     held["entries"].append({
-        **{k: night.get(k) for k in ("class", "label", "at", "core", "seconds", "runs", "touch", "where")},
+        **{k: night.get(k) for k in ("class", "label", "at", "core", "seconds", "runs", "touch", "conditions")},
         "figures": night["figures"],
         "past_baseline": [line.split(" ")[3] for line in said if line.startswith("warning:")],
         "stable": baseline.get("stable") is True, "results": args.results})
@@ -935,7 +939,7 @@ def self_test() -> int:
     # The two planted cases: a figure past its baseline warns, and fails
     # only once the baselines are stable.
     planted = {"rebuild_seconds/bor": 99.0, "text_bytes/meridian-bor": 100}
-    held = {"rebuild_seconds/bor": 18.6, "text_bytes/meridian-bor": 100}
+    held = {"rebuild_seconds/bor": 25.0, "text_bytes/meridian-bor": 100}
     said, code = compare(planted, {"stable": False, "figures": held})
     warned = [line for line in said if line.startswith("warning:") and "rebuild_seconds/bor" in line]
     expect("compare, planted: a figure past its baseline is said as a warning, the exit 0 while not stable",
@@ -943,7 +947,7 @@ def self_test() -> int:
     expect("compare, planted: with the baselines stable, a figure past its baseline exits non-zero",
            compare(planted, {"stable": True, "figures": held})[1] != 0)
     expect("compare: figures within their baselines pass, stable or not",
-           compare({"rebuild_seconds/bor": 18.6}, {"stable": True, "figures": held})[1] == 0)
+           compare({"rebuild_seconds/bor": 25.0}, {"stable": True, "figures": held})[1] == 0)
     expect("compare: a figure with no baseline is counted, never failed",
            compare({"relinked_binaries/bor": 1}, {"stable": True, "figures": held}) ==
            (["report-build compare: 1 figures have no baseline yet",
@@ -977,7 +981,7 @@ def self_test() -> int:
           "relinked binaries, link time and sizes are read, and the nightly begins no build past its limit; "
           "compare's two planted cases: a figure past its baseline warned, and with the baselines stable "
           "exited non-zero; the runner's nightly writes its figures to its file alone and none to stdout or "
-          "stderr, measured, failed or stopped, and record appends a night once")
+          "stderr, measured, failed, stopped or raising while its figures are read, and record appends a night once")
     return 0
 
 
@@ -985,8 +989,8 @@ def runner_mode(expect) -> None:
     """The runner's nightly, its builds and the free disk stood in for: its
     figures in its file alone, and nothing it says, measured or not, holds a
     digit but the commit's."""
-    global OUT, Disk, build
-    kept = OUT, Disk, build
+    global OUT, Disk, build, summary, figures_of
+    kept = OUT, Disk, build, summary, figures_of
     commit = commit_of()
 
     class FakeDisk:
@@ -1007,10 +1011,15 @@ def runner_mode(expect) -> None:
         print(f"report-build: run 1 FAILED; see {d}/docker.log", file=sys.stderr)
         return 1 if ns.touch == fail else 0
 
-    def run(fail: str = "", stop: str = "") -> tuple[int, str, Path]:
-        global build
+    def raises(*_a, **_k):
+        raise ValueError("rebuild_seconds/bor is 41.7, peak 3.75 GB")
+
+    def run(fail: str = "", stop: str = "", raising: str = "") -> tuple[int, str, Path]:
+        global build, summary, figures_of
         build = lambda ns: fake_build(ns, fail, stop)  # noqa: E731
-        out = Path(t) / f"figures-{fail or stop or 'ok'}.json"
+        summary, figures_of = (raises if raising == "summary" else kept[3],
+                               raises if raising == "figures_of" else kept[4])
+        out = Path(t) / f"figures-{fail or stop or raising or 'ok'}.json"
         with contextlib.redirect_stdout(io.StringIO()) as o, contextlib.redirect_stderr(io.StringIO()) as e:
             code = nightly(argparse.Namespace(label="nightly-2026-12-11", figures=str(out), limit_minutes=60,
                                               touch="bor lake", runs=3))
@@ -1033,6 +1042,12 @@ def runner_mode(expect) -> None:
             code, said, out = run(stop="lake")
             expect(f"runner: a night stopped at its limit says so, no figure, and writes nothing: {said!r}",
                    code == 1 and not out.exists() and not re.search(r"\d", said) and "limit" in said)
+            for raising in ("summary", "figures_of"):
+                code, said, out = run(raising=raising)
+                expect(f"runner: a value raised in {raising} is said by its name alone, no digit, "
+                       f"and nothing written: {said!r}",
+                       code == 1 and not out.exists() and not re.search(r"\d", said)
+                       and "figures' reading, which raised ValueError" in said)
 
             # record: the night compared and appended once.
             figures, ledger, baseline = Path(t) / "night.json", Path(t) / "ledger.json", Path(t) / "baseline.json"
@@ -1048,7 +1063,7 @@ def runner_mode(expect) -> None:
                    and entries[0]["past_baseline"] == ["rebuild_seconds/bor"]
                    and entries[0]["class"] == "report-build-nightly" and entries[0]["results"] == "run 1")
     finally:
-        OUT, Disk, build = kept
+        OUT, Disk, build, summary, figures_of = kept
 
 
 def main() -> int:
