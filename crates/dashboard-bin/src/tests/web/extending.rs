@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, COOKIE, LOCATION};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, LOCATION};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use meridian_domain::v1::{AccessRecords, Permission, UserGroup};
@@ -221,7 +221,7 @@ async fn back(h: &Here, key: &str, away: &Away, answer: &str) -> Response {
 /// The press and the provider's answer, its nonce the one asked with.
 async fn answered(h: &Here, key: &str, answer: &str) -> Response {
     let away = away(h, key).await;
-    h.provider.answer.lock().unwrap().nonce = param(&away.url, "nonce").expect("a nonce");
+    h.provider.asked_at(&away.url);
     back(h, key, &away, answer).await
 }
 
@@ -330,7 +330,7 @@ async fn the_same_persons_answer_extends_the_session_and_replaces_its_groups() {
     assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
 
     let after = h.session(&key);
-    assert_eq!(after.absolute_ends_at_ns(), T0 + ABSOLUTE_NS);
+    assert_eq!(SessionBounds::RULED.absolute_end(&after), T0 + ABSOLUTE_NS);
     assert_eq!(after.extended_at_ns, T0);
     assert_eq!(
         after.started_at_ns, before.started_at_ns,
@@ -404,7 +404,10 @@ async fn another_subjects_silent_answer_extends_nothing_and_changes_no_groups() 
     assert!(page.contains(NOT_CONFIRMED), "{page}");
     assert!(page.contains("Sign in again as Ada Park"), "{page}");
     let after = h.session(&key);
-    assert_eq!(after.absolute_ends_at_ns(), before.absolute_ends_at_ns());
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&after),
+        SessionBounds::RULED.absolute_end(&before)
+    );
     assert_eq!(after.directory_groups, ["Admins"]);
     assert_eq!(after.subject, h.ada());
     assert_eq!(outcomes(&h), one("another_person"));
@@ -424,8 +427,8 @@ async fn an_answer_authenticated_before_the_sessions_sign_in_is_refused() {
         Some("before_sign_in")
     );
     assert_eq!(
-        h.session(&key).absolute_ends_at_ns(),
-        before.absolute_ends_at_ns()
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::RULED.absolute_end(&before)
     );
     assert_eq!(outcomes(&h), one("before_sign_in"));
 }
@@ -438,7 +441,10 @@ async fn an_answer_within_the_skew_of_the_sign_in_is_accepted() {
     h.provider.answer.lock().unwrap().auth_time_s = (started - 20 * SECOND) / SECOND;
     let back = answered(&h, &key, "code=c-1").await;
     assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
-    assert_eq!(h.session(&key).absolute_ends_at_ns(), T0 + ABSOLUTE_NS);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        T0 + ABSOLUTE_NS
+    );
 }
 
 #[tokio::test]
@@ -455,7 +461,10 @@ async fn login_required_leaves_the_sessions_end_where_it_was() {
         assert!(page.contains("Sign in again as Ada Park"), "{page}");
     }
     let after = h.session(&key);
-    assert_eq!(after.absolute_ends_at_ns(), before.absolute_ends_at_ns());
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&after),
+        SessionBounds::RULED.absolute_end(&before)
+    );
     assert_eq!(after.directory_groups, ["Admins"]);
     assert_eq!(
         outcomes(&h),
@@ -474,6 +483,7 @@ async fn an_answer_that_does_not_verify_extends_nothing() {
     let key = h.near_its_end();
     let before = h.session(&key);
     let away = away(&h, &key).await;
+    h.provider.asked_at(&away.url);
     // A token made for another request: its nonce is not this one's.
     h.provider.answer.lock().unwrap().nonce = "another-requests-nonce".into();
     let back = back(&h, &key, &away, "code=c-1").await;
@@ -482,10 +492,51 @@ async fn an_answer_that_does_not_verify_extends_nothing() {
         Some("not_confirmed")
     );
     assert_eq!(
-        h.session(&key).absolute_ends_at_ns(),
-        before.absolute_ends_at_ns()
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        SessionBounds::RULED.absolute_end(&before)
     );
     assert_eq!(outcomes(&h), one("not_confirmed"));
+}
+
+#[tokio::test]
+async fn an_exchange_whose_verifier_is_not_the_presss_own_extends_nothing() {
+    let h = here().await;
+    let key = h.near_its_end();
+    let before = h.session(&key);
+    let away = away(&h, &key).await;
+    h.provider.asked_at(&away.url);
+    // The code was given under another request's challenge: the verifier
+    // this press kept does not answer it, and the provider refuses it.
+    h.provider.answer.lock().unwrap().challenge = "another-requests-challenge".into();
+    let back = back(&h, &key, &away, "code=c-1").await;
+    assert_eq!(
+        stayed(&body_of(back).await).as_deref(),
+        Some("not_confirmed")
+    );
+    assert_eq!(h.session(&key).extended_at_ns, before.extended_at_ns);
+    assert_eq!(outcomes(&h), one("not_confirmed"));
+}
+
+#[tokio::test]
+async fn an_extensions_answer_without_its_state_cookie_is_refused_and_its_state_kept() {
+    let h = here().await;
+    let key = h.near_its_end();
+    let away = away(&h, &key).await;
+    h.provider.asked_at(&away.url);
+    let state = param(&away.url, "state").expect("a state");
+    // Brought back to a browser that holds the session but never asked.
+    let bare = get_with(
+        &h.app,
+        &format!("/callback?state={state}&code=c-1"),
+        &cookie_of(&key),
+    )
+    .await;
+    assert_eq!(bare.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(h.session(&key).extended_at_ns, 0);
+    assert!(outcomes(&h).is_empty(), "nothing recorded");
+    // Its state was not spent: the browser that asked still finishes it.
+    let back = back(&h, &key, &away, "code=c-1").await;
+    assert_eq!(stayed(&body_of(back).await).as_deref(), Some("extended"));
 }
 
 // ── When it is asked, and for which session ─────────────────────────────────
@@ -503,7 +554,7 @@ async fn a_press_outside_the_warning_window_asks_no_provider_and_writes_nothing(
         .any(|c| c.starts_with(&format!("__Host-{SIGN_IN_COOKIE}="))));
     assert_eq!(stayed(&body_of(pressed).await).as_deref(), Some("not_yet"));
     assert_eq!(
-        h.session(&key).absolute_ends_at_ns(),
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
         T0 - HOUR + ABSOLUTE_NS
     );
     assert!(outcomes(&h).is_empty());
@@ -515,14 +566,20 @@ async fn at_the_cap_no_provider_is_asked() {
     // Seven days less five minutes since the fresh sign-in, extended since:
     // the cap is the nearer end.
     let key = h.kept(T0 - EXTENSION_CAP_NS + 5 * MINUTE, T0 - ABSOLUTE_NS + HOUR);
-    assert_eq!(h.session(&key).absolute_ends_at_ns(), T0 + 5 * MINUTE);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        T0 + 5 * MINUTE
+    );
     let pressed = press(&h, &key, "navigate", "").await;
     assert_eq!(pressed.status(), StatusCode::OK);
     assert!(pressed.headers().get(LOCATION).is_none());
     let page = body_of(pressed).await;
     assert_eq!(stayed(&page).as_deref(), Some("past_cap"));
     assert!(page.contains("up to 7 days"), "{page}");
-    assert_eq!(h.session(&key).absolute_ends_at_ns(), T0 + 5 * MINUTE);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&h.session(&key)),
+        T0 + 5 * MINUTE
+    );
     assert_eq!(outcomes(&h), one("past_cap"));
 }
 
@@ -546,7 +603,7 @@ async fn an_extension_is_spent_once() {
     let h = here().await;
     let key = h.near_its_end();
     let away = away(&h, &key).await;
-    h.provider.answer.lock().unwrap().nonce = param(&away.url, "nonce").unwrap();
+    h.provider.asked_at(&away.url);
     let first = back(&h, &key, &away, "code=c-1").await;
     assert_eq!(stayed(&body_of(first).await).as_deref(), Some("extended"));
     let again = back(&h, &key, &away, "code=c-1").await;
@@ -563,7 +620,7 @@ async fn an_extension_begun_for_one_session_extends_no_other() {
     let h = here().await;
     let (one_key, other) = (h.near_its_end(), h.near_its_end());
     let away = away(&h, &one_key).await;
-    h.provider.answer.lock().unwrap().nonce = param(&away.url, "nonce").unwrap();
+    h.provider.asked_at(&away.url);
     let back = back(&h, &other, &away, "code=c-1").await;
     assert_eq!(back.status(), StatusCode::SEE_OTHER);
     assert_eq!(back.headers()[LOCATION], "/sign-in");
@@ -630,12 +687,30 @@ async fn until_sign_out_a_delegation_on_a_provider_is_still_refused_7_days_after
         h.app.sessions.peek(&key, T0).unwrap().is_some(),
         "the browser's session goes on"
     );
-    let bound = crate::admin::groups_bound(&h.app.admin);
-    let held = h.delegations.delegation(&made.id).unwrap().unwrap();
-    assert_eq!(held.refusal(signed_in + 7 * 24 * HOUR, bound), None);
+    // A token issued just now on that delegation, presented at /mcp on day
+    // 8, as a client would present it.
+    let token = h
+        .app
+        .delegations
+        .issue(made, delegation::Resource::Mcp, T0)
+        .await
+        .unwrap()
+        .access_token;
+    let called = send(
+        &h.app,
+        Request::post("/mcp")
+            .header("content-type", "application/json")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(called.status(), StatusCode::UNAUTHORIZED);
+    let said: serde_json::Value = serde_json::from_str(&body_of(called).await).unwrap();
     assert_eq!(
-        held.refusal(T0, bound),
-        Some(delegation::Refusal::Groups),
-        "the delegation's groups are older than 7 days"
+        said["reason"], "groups",
+        "the delegation's groups are older than 7 days: {said}"
     );
 }

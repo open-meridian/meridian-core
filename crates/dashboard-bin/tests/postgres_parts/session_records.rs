@@ -84,7 +84,10 @@ fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
         .unwrap());
     let past = T0 + ABSOLUTE_NS + MINUTE_NS;
     let found = b.find(&key, past).expect("the extension stands");
-    assert_eq!(found.absolute_ends_at_ns(), near + ABSOLUTE_NS);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&found),
+        near + ABSOLUTE_NS
+    );
     assert_eq!(found.directory_groups, vec!["desk".to_string()]);
     b.sweep(past);
     assert_eq!(

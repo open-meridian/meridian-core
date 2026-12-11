@@ -7,14 +7,15 @@
 //! sign-in -- the address, the callback, the token's checks -- runs in
 //! process.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Form, State};
 use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{Request, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -81,11 +82,25 @@ pub(super) struct Answer {
     pub(super) claims: serde_json::Value,
     pub(super) auth_time_s: i64,
     pub(super) nonce: String,
+    /// The PKCE challenge the code was asked under: an exchange whose
+    /// verifier does not answer it is refused, as a provider refuses it.
+    pub(super) challenge: String,
 }
 
 pub(super) struct Provider {
     pub(super) issuer: String,
     pub(super) answer: Arc<Mutex<Answer>>,
+}
+
+impl Provider {
+    /// The provider asked at `url`, as a browser sent there would ask it:
+    /// its answer carries that request's nonce, and its code that
+    /// request's PKCE challenge.
+    pub(super) fn asked_at(&self, url: &reqwest::Url) {
+        let mut answer = self.answer.lock().unwrap();
+        answer.nonce = param(url, "nonce").expect("a nonce");
+        answer.challenge = param(url, "code_challenge").expect("a PKCE challenge");
+    }
 }
 
 pub(super) fn ada_claims() -> serde_json::Value {
@@ -125,6 +140,7 @@ pub(super) async fn stand_in() -> Provider {
         claims: ada_claims(),
         auth_time_s: T0 / 1_000_000_000,
         nonce: String::new(),
+        challenge: String::new(),
     }));
     let discovery = serde_json::json!({
         "issuer": issuer,
@@ -137,8 +153,19 @@ pub(super) async fn stand_in() -> Provider {
     });
     let token = {
         let issuer = issuer.clone();
-        move |State(answer): State<Arc<Mutex<Answer>>>| async move {
+        move |State(answer): State<Arc<Mutex<Answer>>>,
+              Form(exchange): Form<HashMap<String, String>>| async move {
             let answer = answer.lock().unwrap().clone();
+            // PKCE (RFC 7636 4.6): the verifier must answer the challenge the
+            // code was asked under, or there is no token.
+            let verifier = exchange.get("code_verifier").cloned().unwrap_or_default();
+            if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != answer.challenge {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid_grant"})),
+                )
+                    .into_response();
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -164,6 +191,7 @@ pub(super) async fn stand_in() -> Provider {
                 "access_token": "stand-in", "token_type": "Bearer", "expires_in": 300,
                 "id_token": format!("{signing}.{signature}"),
             }))
+            .into_response()
         }
     };
     let routes = Router::new()
@@ -340,7 +368,7 @@ pub(super) async fn signed_in(
     cookie: &str,
 ) -> Response {
     let (url, state_cookie) = authorize_url(app, path, cookie).await;
-    provider.answer.lock().unwrap().nonce = param(&url, "nonce").expect("a nonce");
+    provider.asked_at(&url);
     let state = param(&url, "state").expect("a state");
     let cookies = if cookie.is_empty() {
         state_cookie

@@ -19,8 +19,8 @@ use crate::admin::App;
 use crate::clock::Clock;
 use crate::router::router;
 use crate::session::{
-    Ended, Ending, InMemory, Record, SessionStore, Sessions, ABSOLUTE_NS, EXTENSION_CAP_NS,
-    IDLE_NS, RECORDS_KEPT_NS, SESSION_ENDED_HEADER, TOUCH_PATH,
+    Ended, Ending, InMemory, Record, SessionBounds, SessionStore, Sessions, ABSOLUTE_NS,
+    EXTENSION_CAP_NS, IDLE_NS, RECORDS_KEPT_NS, SESSION_ENDED_HEADER, TOUCH_PATH,
 };
 use crate::web::{SESSION_COOKIE, SOMEONE_ELSE_PATH};
 
@@ -486,7 +486,10 @@ async fn stay_signed_in_inside_the_window_extends_the_session_and_keeps_its_toke
         .expect("extended");
     assert_eq!(session.form_token, token, "the form token stays");
     assert_eq!(session.started_at_ns, T0, "not a fresh sign-in");
-    assert_eq!(session.absolute_ends_at_ns(), near + ABSOLUTE_NS);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&session),
+        near + ABSOLUTE_NS
+    );
     let record = h.records().remove(0);
     assert_eq!(
         (
@@ -523,7 +526,12 @@ async fn stay_signed_in_stops_at_seven_days_from_the_fresh_sign_in() {
             .peek(&key, h.clock.now_ns())
             .unwrap()
             .unwrap();
-        kept_in_use(&h, &key, end.absolute_ends_at_ns() - 5 * MINUTE).await;
+        kept_in_use(
+            &h,
+            &key,
+            SessionBounds::RULED.absolute_end(&end) - 5 * MINUTE,
+        )
+        .await;
         let pressed = stay(&h, &key).await;
         presses += 1;
         if said(&pressed).ends_with("past_cap") {
@@ -532,7 +540,10 @@ async fn stay_signed_in_stops_at_seven_days_from_the_fresh_sign_in() {
         assert!(presses < 20, "the cap never came");
     }
     let session = h.replica().find(&key, h.clock.now_ns()).unwrap();
-    assert_eq!(session.absolute_ends_at_ns(), T0 + EXTENSION_CAP_NS);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&session),
+        T0 + EXTENSION_CAP_NS
+    );
     assert_eq!(h.records().last().unwrap().outcome, "past_cap");
     assert!(h
         .replica()
@@ -577,7 +588,10 @@ async fn stay_signed_in_with_the_directory_away_changes_nothing_and_says_so() {
     let pressed = stay(&h, &key).await;
     assert_eq!(said(&pressed), "/session/warning?said=unreachable");
     let session = h.replica().find(&key, near).unwrap();
-    assert_eq!(session.absolute_ends_at_ns(), T0 + ABSOLUTE_NS);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&session),
+        T0 + ABSOLUTE_NS
+    );
     assert_eq!(h.records().remove(0).outcome, "unreachable");
 }
 
@@ -941,13 +955,13 @@ async fn at_the_cap_the_warning_says_so_and_offers_only_signing_in_again() {
     let h = here();
     let key = signed_in(&h, "ada", None).await;
     for _ in 0..20 {
-        let end = h
-            .app
-            .sessions
-            .peek(&key, h.clock.now_ns())
-            .unwrap()
-            .unwrap()
-            .absolute_ends_at_ns();
+        let end = SessionBounds::RULED.absolute_end(
+            &h.app
+                .sessions
+                .peek(&key, h.clock.now_ns())
+                .unwrap()
+                .unwrap(),
+        );
         kept_in_use(&h, &key, end - 5 * MINUTE).await;
         if said(&stay(&h, &key).await).ends_with("past_cap") {
             break;

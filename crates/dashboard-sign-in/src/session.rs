@@ -94,21 +94,6 @@ pub struct Session {
     pub form_token: String,
 }
 
-impl Session {
-    /// When its 12 hours end, as the ruled bounds count them: from the
-    /// sign-in, or from the last extension but never past the cap. The
-    /// dashboard's own code asks its [`Sessions::bounds`].
-    pub fn absolute_ends_at_ns(&self) -> i64 {
-        SessionBounds::RULED.absolute_end(self)
-    }
-
-    /// When its 30 minutes idle end, from the last use it holds, as the
-    /// ruled bounds count them.
-    pub fn idle_ends_at_ns(&self) -> i64 {
-        SessionBounds::RULED.idle_end(self)
-    }
-}
-
 /// How long a session held in memory is served before the table is read
 /// again; and how often its last use is written.
 pub const RECHECK_NS: i64 = 30 * crate::clock::SECOND_NS;
@@ -862,7 +847,7 @@ impl InPostgres {
 }
 
 /// A row's absolute end and its idle clock's last use, in SQL, as
-/// [`Session::absolute_ends_at_ns`] and [`Resumed::last_use`] count them:
+/// [`SessionBounds::absolute_end`] and [`Resumed::last_use`] count them:
 /// `$2` the absolute bound, `$3` the cap, `$4` the process's start and `$5`
 /// its time away. `$7` is the latest use the table held at the start
 /// ([`Resumed::last_served_ns`]): a bound before it is dated when found.
