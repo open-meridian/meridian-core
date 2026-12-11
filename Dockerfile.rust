@@ -349,7 +349,9 @@ ENTRYPOINT ["settings-page"]
 # were rebuilt, `fresh: false`, and which binaries were linked again), and
 # the linker timed: ld.lld wrapped, so each link's start, end and output are
 # recorded and a rebuild's time splits into compiling and linking. The
-# wrapper is outside cargo's fingerprints, so it rebuilds nothing.
+# wrapper is outside cargo's fingerprints, so it rebuilds nothing. And the
+# sizes, in `sizes`: each binary's text (`size -A`'s .text) and each of the
+# workspace's libraries' rlib, as cargo's JSON names them.
 FROM toolchain AS report-toolchain
 COPY tools/report-build-ld.sh /usr/local/bin/report-build-ld
 RUN mkdir -p /usr/local/libexec/report-build \
@@ -376,7 +378,11 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
  && cp /tmp/report-links.log /report/links.log \
  && cp target/cargo-timings/cargo-timing.html /report/timing.html \
  && rm -f target/cargo-timings/cargo-timing*.html \
- && nproc >/report/nproc && rustc -vV >/report/rustc
+ && nproc >/report/nproc && rustc -vV >/report/rustc \
+ && { grep -o '"executable":"/w/target/debug/[^"]*"' /report/build.json | cut -d'"' -f4 | sort -u \
+        | while read -r bin; do size -A "$bin" | awk -v bin="$bin" '$1 == ".text" { print "text", $2, bin }'; done; \
+      grep -o '"/w/target/debug/lib[^"/]*\.rlib"' /report/build.json | tr -d '"' | sort -u \
+        | while read -r lib; do echo "rlib $(stat -c %s "$lib") $lib"; done; } >/report/sizes
 
 FROM scratch AS report-build-export
 COPY --from=report-build /report /

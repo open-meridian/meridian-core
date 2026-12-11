@@ -25,7 +25,7 @@ help:
 	@echo "  make check-contract the checker's self-test, then check-codegen"
 	@echo "  make check-breaking proto/ breaks the wire only as proto/expected-breaks.txt lists"
 	@echo "  make check-structure  the code-structure rules: S1, S2, S3, S4, S5, S7, S10, S13"
-	@echo "  make report-build   what a one-line change to each crate rebuilds and costs (by hand; its figures stay private)"
+	@echo "  make report-build   what a one-line change to each crate rebuilds and costs, and the sizes (by hand; its figures stay private)"
 	@echo "  make build          compile the workspace"
 	@echo "  make test           run the unit tests"
 	@echo "  make test-store     run the Postgres store's tests against Postgres"
@@ -316,11 +316,15 @@ pre-push:
 # REPORT_BUILD_RUNS times in the gate's profile over the gate's cargo caches,
 # and the binaries linked again, the time compiling and the time linking, and
 # the peak disk, as medians (tools/report_build.py, which also reads what a
-# proto file's change would rebuild: `report_build.py protos`). Its figures
-# are private: run it with nothing else building, and keep them out of CI's
-# output; they are written under .gate/report-build/.
+# proto file's change would rebuild: `report_build.py protos`), and each
+# binary's text, each library's rlib and each member's source lines. Its
+# figures are private: run it with nothing else building, and keep them out
+# of CI's output; they are written under .gate/report-build/. The build
+# host's nightly runs the same under the build lock and compares the figures
+# with their baselines (tools/report-build-nightly.sh; `report_build.py
+# compare`).
 REPORT_BUILD_LABEL ?= report
-REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config dashboard sidecar
+REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config member sidecar dashboard-base dashboard-pages
 REPORT_BUILD_RUNS ?= 3
 report-build:
 	@$(PY) tools/report_build.py --self-test >/dev/null
@@ -1268,7 +1272,7 @@ e2e-cluster-upgrade:
 # Its base is the last published chart whose pods ran as root and wrote
 # those volumes as root, the crossing it tests, whatever E2E_UPGRADE_VERSION
 # the other upgrade runs are given.
-# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled (K2b known gaps, row 5)
+# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
 E2E_HOST_PATHS_BASE = 0.1.852
@@ -1299,7 +1303,12 @@ e2e-cluster-host-paths:
 # CoreDNS is restarted once it is made. k3d adds the name after CoreDNS has
 # started, and CoreDNS reads that file through a mount that never updates:
 # without the restart the name resolves to nothing on a runner, and to the
-# desktop's own answer on a laptop, which hides the defect.
+# desktop's own answer on a laptop, which hides the defect. With the airgap
+# tarball (E2E_K3S_AIRGAP), CoreDNS's image is handed to every node first, as
+# the chart's are (e2e/cluster/image-load.sh, from the host's Docker, where
+# tools/ci-k3s-images.sh loaded it from the tarball): the restarted pod,
+# placed on any node, pulls nothing, where before one placed on a node whose
+# own import had not ended pulled it from Docker Hub.
 #
 # The cluster is never put in this machine's kubeconfig, and the current
 # context is never switched to it (on 2026-10-28 a run left a person's
@@ -1495,7 +1504,9 @@ e2e-cluster-k3d:
 	&& ready "kube-system's deployments to exist: $(E2E_K3D_SYSTEM)" kubectl -n kube-system get deployment $(E2E_K3D_SYSTEM) \
 	&& ready "kube-system's deployments to be available" kubectl -n kube-system wait --for=condition=Available --timeout=10s deployment $(E2E_K3D_SYSTEM) \
 	&& ready "every API group to be discoverable" kubectl api-resources \
-	&& kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
+	&& $(if $(E2E_K3S_AIRGAP),coredns=$$(kubectl -n kube-system get deployment coredns -o jsonpath='{.spec.template.spec.containers[0].image}') \
+		&& e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER) "$$coredns" &&) \
+	kubectl -n kube-system rollout restart deploy/coredns >/dev/null \
 	&& ready "CoreDNS to come back from its restart" kubectl -n kube-system rollout status deploy/coredns --timeout=10s \
 	&& ready "every node Ready, its container running and not restarting for $(E2E_K3D_STEADY_SECONDS)s" \
 		env E2E_K3D_STEADY_SECONDS=$(E2E_K3D_STEADY_SECONDS) e2e/cluster/nodes-steady.sh $(E2E_K3D_CLUSTER) "$$steady" \

@@ -254,6 +254,7 @@ const _: () = assert!(
 
 impl PostgresStore {
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
+        // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
         let manager = PostgresConnectionManager::new(
             config,
@@ -2315,6 +2316,7 @@ impl PostgresStore {
             )
             .map_err(|failed| Unbatched::Broken(unavailable(failed)))?;
         }
+        // INTERIM(v32): a COMMIT that fails here is answered unavailable, in words, and reaches the plugin as ABORTED, a final refusal, though the entry may be recorded (the record-store spec's section 13, row 3), until v32 item 2 codes it, with v32 item 10
         tx.commit().map_err(whole)?;
         Ok(outcomes)
     }

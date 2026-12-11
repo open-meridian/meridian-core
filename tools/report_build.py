@@ -6,6 +6,9 @@
     report_build.py store   --label L [--runs N] [--whole]
     report_build.py protos  --label L [--since WHEN]
     report_build.py summary [--label L]
+    report_build.py compare --label L --baseline FILE [--add-missing]
+    report_build.py nightly --label L --baseline FILE [--ledger FILE] [--limit-minutes M]
+                            [--touch "CRATE ..."] [--runs N]
     report_build.py --self-test
 
 build   The gate's debug build of the workspace (Dockerfile.rust's
@@ -16,7 +19,9 @@ build   The gate's debug build of the workspace (Dockerfile.rust's
         Records, per run: the binaries linked again and the crates rebuilt
         (cargo's JSON, `fresh: false`), cargo's own time, the time in which
         some link ran (ld.lld timed by a wrapper) and the rest, which is
-        compiling, cargo's unit timings, and the peak disk.
+        compiling, cargo's unit timings, and the peak disk; and the sizes:
+        each binary's text, each workspace library's rlib, and each
+        member's shipped source lines (crate size).
 gate    The fast gate (make pre-push) for a branch whose one change is that
         line, against --base: its time and its stages' figures.
 store   make test-store once (--whole), and then each store's Postgres suite
@@ -30,9 +35,26 @@ protos  For each proto file, what a change to it alone would rebuild if the
         are stripped, in the protos and in the Rust, before anything is
         matched. Written to protos.json beside the runs.
 summary The medians, as a Markdown table.
+compare The label's figures (each touch's rebuild seconds and binaries
+        linked again, the peak disk, each binary's text bytes, each
+        library's rlib bytes and each member's source lines; medians over
+        its runs) against the baselines FILE holds: a figure past its
+        baseline is a warning, and the exit is non-zero for one only once
+        FILE marks the baselines stable (`"stable": true`). --add-missing
+        writes a figure FILE has no baseline for into it, never changing
+        one it has.
+nightly The build host's scheduled run, under the build lock: the warm-up
+        and each touched crate's runs, as `make report-build`, its table
+        (table.md), its figures (figures.json) and the comparison
+        (compare.txt) under the label, and its medians appended to the
+        ledger. It starts only with 20 GB free, and stops and fails rather
+        than hold the lock past --limit-minutes: no run begins that the
+        longest so far would carry past it, and a build still going there
+        is stopped.
 
 Every figure stays private (the claims ledger), never in CI's output: the
-runs, the tables and protos.json are written under .gate/report-build/.
+runs, the tables and protos.json are written under .gate/report-build/, and
+a baselines file or a ledger inside this checkout is refused.
 Run it with nothing else building on the machine: a timing beside another
 build is that build's too.
 """
@@ -71,6 +93,9 @@ STORE_SUITES = [
                 "--", "grants::", "waiting::", "preflight::", "probe::", "serving::", "scratch::",
                 "database_rights::"]),
 ]
+# The nightly's start: free disk, as a gate's (20 GB to start).
+NIGHTLY_FREE_GB = 20
+NIGHTLY_TOUCH = "bus domain bor lake street instrument config member sidecar dashboard-base dashboard-pages"
 PROTOS = Path("proto/meridian/v1")
 DOMAIN = "meridian-domain"
 GENERATED_DOMAIN = "v1.rs"
@@ -160,11 +185,58 @@ def parse_build(d: Path) -> dict:
                       "start": u["start"], "seconds": u["duration"], "rmeta": u.get("rmeta_time")})
     link_wall = union([(x["start"], x["start"] + x["seconds"]) for x in links])
     wall = ended - began
+    text, rlib = {}, {}
+    for line in (d / "sizes").read_text().splitlines() if (d / "sizes").exists() else []:
+        kind, n, path = (line.split(" ", 2) + ["", ""])[:3]
+        if kind == "text" and n.isdigit():
+            text[Path(path).name] = int(n)
+        elif kind == "rlib" and n.isdigit():
+            rlib[re.sub(r"^lib|\.rlib$", "", Path(path).name)] = int(n)
     return {"status": int((d / "status").read_text()), "cargo_seconds": round(wall, 1),
             "link_wall_seconds": round(link_wall, 1), "compile_wall_seconds": round(wall - link_wall, 1),
             "link_sum_seconds": round(sum(x["seconds"] for x in links), 1),
             "rebuilt": sorted(set(rebuilt)), "relinked": sorted(relinked), "links": links, "units": units,
-            "nproc": (d / "nproc").read_text().strip()}
+            "nproc": (d / "nproc").read_text().strip(), "text_bytes": text, "rlib_bytes": rlib}
+
+
+def crate_lines(root: Path = ROOT) -> dict[str, int]:
+    """Each workspace member's shipped source lines, by package name: its
+    src/ without its tests (crate size, beside its rlib)."""
+    top = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    out = {}
+    for member in top["workspace"]["members"]:
+        d = root / member
+        name = tomllib.loads((d / "Cargo.toml").read_text(encoding="utf-8"))["package"]["name"]
+        out[name] = sum(p.read_text(errors="ignore").count("\n") for p in sources(d))
+    return out
+
+
+class OutOfTime(Exception):
+    """A nightly's limit reached, or about to be: it stops rather than hold
+    the build lock past it."""
+
+
+# The nightly's limit, as a time.time(), and its longest build so far; None
+# outside the nightly.
+DEADLINE: float | None = None
+LONGEST = [0.0]
+
+
+def docker_build(*cmd: str) -> subprocess.CompletedProcess:
+    """A docker build, stopped where the nightly's limit comes first; and
+    none begun that the longest build so far would carry past it."""
+    if DEADLINE is None:
+        return sh(*cmd, cwd=ROOT)
+    left = DEADLINE - time.time()
+    if left < LONGEST[0]:
+        raise OutOfTime(f"{round(left)}s left, and the longest build so far took {round(LONGEST[0])}s")
+    t0 = time.time()
+    try:
+        done = sh(*cmd, cwd=ROOT, timeout=max(1.0, left))
+    except subprocess.TimeoutExpired:
+        raise OutOfTime("a build was still going at the limit, and was stopped") from None
+    LONGEST[0] = max(LONGEST[0], time.time() - t0)
+    return done
 
 
 def settle() -> None:
@@ -172,9 +244,9 @@ def settle() -> None:
     changed, and the restored source is new to the cache again (fresh-sources
     keeps one record per path), so the next run would build it too."""
     with tempfile.TemporaryDirectory(prefix="report-build-settle-") as dest:
-        sh("docker", "build", "-f", "Dockerfile.rust", "--target", EXPORT,
-           "--build-arg", f"REPORT_BUILD_NONCE=settle-{time.time_ns()}", "--output", f"type=local,dest={dest}", ".",
-           cwd=ROOT)
+        docker_build("docker", "build", "-f", "Dockerfile.rust", "--target", EXPORT,
+                     "--build-arg", f"REPORT_BUILD_NONCE=settle-{time.time_ns()}", "--output",
+                     f"type=local,dest={dest}", ".")
     sh("docker", "builder", "prune", "-f", "--filter", "type!=exec.cachemount")
 
 
@@ -189,26 +261,28 @@ def build(args: argparse.Namespace) -> int:
         disk = Disk()
         t0 = time.time()
         try:
-            done = sh("docker", "build", "-f", "Dockerfile.rust", "--target", EXPORT,
-                      "--build-arg", f"REPORT_BUILD_NONCE={nonce}", "--progress=plain",
-                      "--output", f"type=local,dest={d}", ".", cwd=ROOT)
+            done = docker_build("docker", "build", "-f", "Dockerfile.rust", "--target", EXPORT,
+                                "--build-arg", f"REPORT_BUILD_NONCE={nonce}", "--progress=plain",
+                                "--output", f"type=local,dest={d}", ".")
         finally:
             if path:
                 path.write_text(before)
+            figures = disk.close()
         docker_seconds = time.time() - t0
-        figures = disk.close()
         (d / "docker.log").write_text(done.stdout + done.stderr)
         if done.returncode != 0:
             print(f"report-build: run {i} FAILED; see {d}/docker.log", file=sys.stderr)
             return 1
         r = parse_build(d)
-        r.update(figures, docker_seconds=round(docker_seconds, 1), touch=args.touch, run=i, label=args.label)
+        r.update(figures, docker_seconds=round(docker_seconds, 1), touch=args.touch, run=i, label=args.label,
+                 source_lines=crate_lines())
         (d / "summary.json").write_text(json.dumps(r, indent=1))
         print(f"{args.label} {args.touch or 'none'} run {i}: cargo {r['cargo_seconds']}s "
               f"(compile {r['compile_wall_seconds']}s, link {r['link_wall_seconds']}s; "
               f"links summed {r['link_sum_seconds']}s), docker {r['docker_seconds']}s, "
               f"{len(r['relinked'])} binaries linked, rebuilt {','.join(r['rebuilt'])}, peak {r['peak_gb']} GB, "
-              f"free {r['free_low_gb']}-{r['free_end_gb']} GB, status {r['status']}")
+              f"free {r['free_low_gb']}-{r['free_end_gb']} GB, {len(r['text_bytes'])} binaries' and "
+              f"{len(r['rlib_bytes'])} libraries' sizes, status {r['status']}")
         # The run's own layers go (its sources and report); the cargo caches stay.
         sh("docker", "builder", "prune", "-f", "--filter", "type!=exec.cachemount")
         if r["status"] != 0:
@@ -563,6 +637,136 @@ def summary(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── compare: the figures against their baselines; the nightly ────────────────
+
+def figures_of(runs: list[dict]) -> dict[str, float]:
+    """A label's figures, each a median over its build runs (a binary's or a
+    library's size, and the lines, over every run that has it): each touch's
+    rebuild seconds and binaries linked again, the peak disk (the highest),
+    and the sizes."""
+    out: dict[str, float] = {}
+    builds = [r for r in runs if "cargo_seconds" in r]
+    by_touch: dict[str, list[dict]] = {}
+    for r in builds:
+        if r.get("touch"):
+            by_touch.setdefault(r["touch"], []).append(r)
+    for touch, rs in by_touch.items():
+        out[f"rebuild_seconds/{touch}"] = statistics.median(x["cargo_seconds"] for x in rs)
+        out[f"relinked/{touch}"] = max(len(x.get("relinked", [])) for x in rs)
+    if builds:
+        out["peak_disk_gb"] = max(x.get("peak_gb", 0.0) for x in builds)
+    for key in ("text_bytes", "rlib_bytes", "source_lines"):
+        held: dict[str, list[float]] = {}
+        for r in builds:
+            for name, n in r.get(key, {}).items():
+                held.setdefault(name, []).append(n)
+        out.update({f"{key}/{name}": statistics.median(ns) for name, ns in held.items()})
+    return out
+
+
+def label_figures(label: str) -> dict[str, float]:
+    return figures_of([json.loads(p.read_text()) for p in sorted((OUT / label).glob("*/summary.json"))])
+
+
+def compare(now: dict[str, float], baseline: dict) -> tuple[list[str], int]:
+    """Each figure past its baseline, said as a warning; the exit non-zero
+    for one only where the baselines are marked stable; and the figures
+    with no baseline, counted."""
+    held = baseline.get("figures", {})
+    past = [f"warning: report-build compare: {name} is {value}, past its baseline {held[name]}"
+            for name, value in sorted(now.items()) if name in held and value > held[name]]
+    new = sorted(name for name in now if name not in held)
+    said = past + ([f"report-build compare: {len(new)} figures have no baseline yet"] if new else [])
+    if not past:
+        said.append(f"report-build compare: {len(now) - len(new)} figures within their baselines")
+    return said, 1 if past and baseline.get("stable") is True else 0
+
+
+def outside_checkout(path: str, what: str) -> Path:
+    p = Path(path).resolve()
+    if p.is_relative_to(ROOT):
+        raise SystemExit(f"report-build: the {what} {p} is inside this checkout; its figures stay private")
+    return p
+
+
+def read_baseline(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {"stable": False, "figures": {}}
+
+
+def write_json(path: Path, data: dict) -> None:
+    """Written whole beside, then moved over: a reader never sees half."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(part, path)
+
+
+def compare_cmd(args: argparse.Namespace) -> int:
+    path = outside_checkout(args.baseline, "baselines file")
+    now, baseline = label_figures(args.label), read_baseline(path)
+    if not now:
+        print(f"report-build compare: no runs under {OUT / args.label}", file=sys.stderr)
+        return 1
+    said, code = compare(now, baseline)
+    print("\n".join(said))
+    if args.add_missing:
+        added = {k: v for k, v in now.items() if k not in baseline.get("figures", {})}
+        if added:
+            baseline.setdefault("figures", {}).update(added)
+            baseline.setdefault("stable", False)
+            write_json(path, baseline)
+            print(f"report-build compare: {len(added)} baselines added to {path}")
+    return code
+
+
+def nightly(args: argparse.Namespace) -> int:
+    global DEADLINE
+    began = time.time()
+    baseline_path = outside_checkout(args.baseline, "baselines file")
+    ledger = outside_checkout(args.ledger, "ledger") if args.ledger else None
+    free = Disk().close()["free_start_gb"]
+    if free < NIGHTLY_FREE_GB:
+        print(f"report-build nightly: {free} GB free, under the {NIGHTLY_FREE_GB} GB a build starts with",
+              file=sys.stderr)
+        return 1
+    DEADLINE = began + 60 * args.limit_minutes
+    touches = args.touch.split()
+    try:
+        code = build(argparse.Namespace(label=args.label, touch=None, runs=1))
+        for crate in touches:
+            code = code or build(argparse.Namespace(label=args.label, touch=crate, runs=args.runs))
+    except OutOfTime as why:
+        print(f"report-build nightly: stopped after {round(time.time() - began)}s, before its "
+              f"{args.limit_minutes} min limit held the build lock longer: {why}", file=sys.stderr)
+        return 1
+    finally:
+        DEADLINE = None
+    if code:
+        return code
+    d = OUT / args.label
+    with contextlib.redirect_stdout(io.StringIO()) as table:
+        summary(argparse.Namespace(label=args.label))
+    (d / "table.md").write_text(table.getvalue())
+    now = label_figures(args.label)
+    write_json(d / "figures.json", now)
+    baseline = read_baseline(baseline_path)
+    said, code = compare(now, baseline)
+    (d / "compare.txt").write_text("\n".join(said) + "\n")
+    print("\n".join(said))
+    lock_seconds = round(time.time() - began)
+    if ledger:
+        commit = sh("git", "-C", str(ROOT), "rev-parse", "HEAD").stdout.strip()
+        held = json.loads(ledger.read_text())
+        held["entries"].append({
+            "class": "report-build-nightly", "label": args.label,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)), "core": commit,
+            "lock_seconds": lock_seconds, "runs": args.runs, "touch": touches, "figures": now,
+            "past_baseline": [line.split(" ")[3] for line in said if line.startswith("warning:")],
+            "stable": baseline.get("stable") is True, "results": str(d)})
+        write_json(ledger, held)
+    print(f"report-build nightly: {args.label} held the build lock {lock_seconds}s; written under {d}")
+    return code
+
+
 # ── self-test ────────────────────────────────────────────────────────────────
 
 def _write(root: Path, files: dict[str, str]) -> None:
@@ -648,6 +852,8 @@ def self_test() -> int:
             "links.log": "102.0 104.0 0 /w/target/debug/deps/bin-0123456789abcdef\n103.0 105.0 0 /w/target/debug/x\n",
             "timing.html": 'const UNIT_DATA = [{"name": "meridian-one", "target": " lib", "mode": "build", '
                            '"start": 0.1, "duration": 3.0, "rmeta_time": 1.0}];\n',
+            "sizes": "text 4096 /w/target/debug/bin\nrlib 2048 /w/target/debug/libmeridian_one.rlib\n"
+                     "text x /w/target/debug/broken\n",
         })
         r = parse_build(d)
         expect("parse_build: the crates rebuilt and the binaries linked again, fresh ones left out",
@@ -656,13 +862,61 @@ def self_test() -> int:
                r["link_wall_seconds"] == 3.0 and r["compile_wall_seconds"] == 7.0 and r["link_sum_seconds"] == 4.0)
         expect("parse_build: a link's output is named without its hash", r["links"][0]["out"] == "bin")
         expect("parse_build: cargo's unit timings are read", r["units"][0]["seconds"] == 3.0)
+        expect("parse_build: each binary's text and each library's rlib are read, a line not a size left out",
+               r["text_bytes"] == {"bin": 4096} and r["rlib_bytes"] == {"meridian_one": 2048})
+        expect("crate size: each member's shipped source lines, its tests left out",
+               crate_lines(root)["meridian-one"] == 2 and crate_lines(root)["meridian-bin"] == 1)
+
+    runs = [{"touch": "bor", "cargo_seconds": s, "relinked": ["meridian-bor"], "peak_gb": p,
+             "text_bytes": {"meridian-bor": 100}, "rlib_bytes": {"meridian_bor": 50},
+             "source_lines": {"meridian-bor": 10}} for s, p in ((8.0, 0.1), (9.0, 0.3), (30.0, 0.2))]
+    now = figures_of(runs + [{"touch": None, "cargo_seconds": 1.0, "peak_gb": 0.0}])
+    expect("figures: a touch's rebuild is its runs' median, the peak disk the highest, each size read",
+           now == {"rebuild_seconds/bor": 9.0, "relinked/bor": 1, "peak_disk_gb": 0.3,
+                   "text_bytes/meridian-bor": 100, "rlib_bytes/meridian_bor": 50, "source_lines/meridian-bor": 10})
+    # The two planted cases: a figure past its baseline warns, and fails
+    # only once the baselines are stable.
+    planted = {"rebuild_seconds/bor": 99.0, "text_bytes/meridian-bor": 100}
+    held = {"rebuild_seconds/bor": 18.6, "text_bytes/meridian-bor": 100}
+    said, code = compare(planted, {"stable": False, "figures": held})
+    warned = [line for line in said if line.startswith("warning:") and "rebuild_seconds/bor" in line]
+    expect("compare, planted: a figure past its baseline is said as a warning, the exit 0 while not stable",
+           len(warned) == 1 and code == 0 and not any("text_bytes" in line for line in said if "warning" in line))
+    expect("compare, planted: with the baselines stable, a figure past its baseline exits non-zero",
+           compare(planted, {"stable": True, "figures": held})[1] != 0)
+    expect("compare: figures within their baselines pass, stable or not",
+           compare({"rebuild_seconds/bor": 18.6}, {"stable": True, "figures": held})[1] == 0)
+    expect("compare: a figure with no baseline is counted, never failed",
+           compare({"relinked/bor": 1}, {"stable": True, "figures": held}) ==
+           (["report-build compare: 1 figures have no baseline yet",
+             "report-build compare: 0 figures within their baselines"], 0))
+
+    # The nightly touches what `make report-build` touches, each a crate.
+    held = re.search(r"(?m)^REPORT_BUILD_TOUCH \?= (.*)$", (ROOT / "Makefile").read_text())
+    expect("nightly: it touches the Makefile's REPORT_BUILD_TOUCH, each a crate of the workspace",
+           held is not None and held.group(1).split() == NIGHTLY_TOUCH.split()
+           and all((ROOT / "crates" / c / "src" / "lib.rs").exists() for c in NIGHTLY_TOUCH.split()))
+
+    # The nightly's limit: no build begins that the longest so far would
+    # carry past it.
+    global DEADLINE
+    DEADLINE, LONGEST[0] = time.time() + 5, 60.0
+    try:
+        docker_build("false")
+        expect("nightly: a build the longest so far would carry past the limit is not begun", False)
+    except OutOfTime:
+        pass
+    finally:
+        DEADLINE, LONGEST[0] = None, 0.0
 
     if failures:
         print("report-build self-test FAILED:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
     print("report-build self-test OK: comments and string literals are stripped before a proto's imports and types "
-          "and the Rust's uses are matched, import chains follow the importers, and a build's rebuilt crates, "
-          "relinked binaries and link time are read")
+          "and the Rust's uses are matched, import chains follow the importers, a build's rebuilt crates, "
+          "relinked binaries, link time and sizes are read, and the nightly begins no build past its limit; "
+          "compare's two planted cases: a figure past its baseline warned, and with the baselines stable "
+          "exited non-zero")
     return 0
 
 
@@ -690,9 +944,21 @@ def main() -> int:
     o.add_argument("--since", default="3 months ago")
     m = sub.add_parser("summary")
     m.add_argument("--label")
+    c = sub.add_parser("compare")
+    c.add_argument("--label", required=True)
+    c.add_argument("--baseline", required=True)
+    c.add_argument("--add-missing", action="store_true")
+    n = sub.add_parser("nightly")
+    n.add_argument("--label", required=True)
+    n.add_argument("--baseline", required=True)
+    n.add_argument("--ledger")
+    n.add_argument("--limit-minutes", type=float, default=60)
+    n.add_argument("--touch", default=NIGHTLY_TOUCH)
+    n.add_argument("--runs", type=int, default=3)
     args = p.parse_args()
     os.chdir(ROOT)
-    return {"build": build, "gate": gate, "store": store, "protos": protos, "summary": summary}[args.cmd](args)
+    return {"build": build, "gate": gate, "store": store, "protos": protos, "summary": summary,
+            "compare": compare_cmd, "nightly": nightly}[args.cmd](args)
 
 
 if __name__ == "__main__":

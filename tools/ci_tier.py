@@ -27,11 +27,12 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       the jobs this run leaves to the merge queue, by name, as Markdown for
       the run's summary: each still shows as a passed check (a required
       check must), so a green pull request does not mean they ran.
-  ci_tier.py inputs --cli C --platform P --sdk S --sdk-ref R --chart V
+  ci_tier.py inputs --cli C --platform P --sdk S --sdk-ref R --chart V [--cli-ref L]
       the run's outside inputs, as the tier job read them, for
       $GITHUB_OUTPUT: each a full SHA (the chart, a version) or empty where
-      it was not read, and `sdk_ref`, the SDK's commit where it was read and
-      its ref R where not, which the jobs check out.
+      it was not read, and `sdk_ref` and `cli_ref`, the SDK's and the CLI's
+      commits where they were read and their refs R and L where not, which
+      the jobs check out.
   ci_tier.py proof --event E --attempt A --same-repo B --full F --needs J
                    --tree T --run R --repository O --cli C ... --chart V
       the proof of this run's tree, as `key=value` lines for the release
@@ -447,9 +448,10 @@ def left(out: dict[str, str]) -> str:
 # ── The run's outside inputs ───────────────────────────────────────────────
 
 # What a run reads from outside its own tree, read once by the tier job and
-# by every job from there: the CLI's and the platform's commits at their
-# main, the SDK's at the ref tools/ci-sdk.sh chose, and the version of the
-# chart published last, which the upgrade run starts from.
+# by every job from there: the CLI's commit at the release tools/ci-cli.txt
+# pins, the platform's commit tools/ci-platform.txt pins, the SDK's at the
+# ref tools/ci-sdk.sh chose, and the version of the chart published last,
+# which the upgrade run starts from.
 INPUTS = ("cli", "platform", "sdk", "chart")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CHART_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$")
@@ -459,13 +461,15 @@ def valid_input(name: str, value: str) -> bool:
     return bool((CHART_VERSION if name == "chart" else SHA).match(value or ""))
 
 
-def inputs(read: dict[str, str], sdk_ref: str) -> dict[str, str]:
+def inputs(read: dict[str, str], sdk_ref: str, cli_ref: str = "") -> dict[str, str]:
     """The tier job's outputs for what it read: each input as read, or
-    empty where it was not read or is not what it should be; and the ref
-    the jobs check the SDK out at, its commit where read."""
+    empty where it was not read or is not what it should be; and the refs
+    the jobs check the SDK and the CLI out at, each its commit where read
+    and its pinned ref where not, never the repository's default branch."""
     out = {name: (read.get(name, "").strip() if valid_input(name, read.get(name, "").strip()) else "")
            for name in INPUTS}
     out["sdk_ref"] = out["sdk"] or sdk_ref
+    out["cli_ref"] = out["cli"] or cli_ref
     out["unread"] = " ".join(name for name in INPUTS if not out[name])
     return out
 
@@ -753,7 +757,7 @@ def job_needs(block: str) -> list[str]:
 
 # Where each job reads the run's outside inputs from the tier job.
 READS_INPUTS = [
-    ("images", "ref: ${{ needs.tier.outputs.cli }}"),
+    ("images", "ref: ${{ needs.tier.outputs.cli_ref }}"),
     ("images", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
     ("stages", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
     ("e2e-harness", "ref: ${{ needs.tier.outputs.sdk_ref }}"),
@@ -1021,6 +1025,7 @@ def main() -> int:
     for name in INPUTS:
         ip.add_argument(f"--{name}", default="")
     ip.add_argument("--sdk-ref", required=True)
+    ip.add_argument("--cli-ref", default="")
     pp = sub.add_parser("proof")
     for flag in ("--event", "--attempt", "--same-repo", "--full", "--needs", "--tree", "--run", "--repository"):
         pp.add_argument(flag, required=True)
@@ -1042,7 +1047,7 @@ def main() -> int:
         print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
         return 0
     if asked.command == "inputs":
-        out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref)
+        out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref, asked.cli_ref)
         for key, value in out.items():
             print(f"{key}={value}")
         if out["unread"]:

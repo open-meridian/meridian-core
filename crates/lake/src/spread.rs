@@ -723,6 +723,7 @@ impl Spread {
         Ok(relayed)
     }
 
+    // INTERIM(v32): closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a split child range moved to another database reads its rows with the old flag, until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
     fn by_database<T: Clone>(
         &self,
         items: &[T],
