@@ -25,8 +25,9 @@
 #     version (S10 fails once Cargo.lock moves that crate).
 #
 # And beside the file, rust-std/: the Rust standard library's copyright
-# notices and licence texts, as the toolchain that compiled the binaries
-# ships them.
+# notices, as the toolchain that compiled the binaries ships them, and of
+# that toolchain's licence texts those the notices name
+# (tools/notices/rust-std-licences.sh).
 #
 # Offline: nothing is fetched while it runs, so it says what the packages
 # carry; a crate packaged without its licence file is given the licence's
@@ -122,6 +123,10 @@ done <"$here/extra.tsv"
 sysroot=$(rustc --print sysroot)
 mkdir -p "$(dirname "$out")/rust-std"
 cp "$sysroot/share/doc/rust/COPYRIGHT-library.html" "$(dirname "$out")/rust-std/"
-cp -r "$sysroot/share/doc/rust/licenses" "$(dirname "$out")/rust-std/"
+mkdir -p "$(dirname "$out")/rust-std/licenses"
+sh "$here/rust-std-licences.sh" "$sysroot/share/doc/rust" >"$work/rust-std-licences"
+while IFS= read -r f; do
+	cp "$f" "$(dirname "$out")/rust-std/licenses/"
+done <"$work/rust-std-licences"
 
 echo "generate.sh: $out: $(wc -l <"$work/crates.tsv") crates, $files files they carry, for $* on $target" >&2
