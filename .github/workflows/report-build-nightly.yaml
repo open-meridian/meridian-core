@@ -1,0 +1,116 @@
+# S8's nightly: what a one-line change to each crate rebuilds and costs, and
+# the sizes, measured every night on GitHub's runner (tools/report-build-
+# nightly.sh, as `make report-build` measures them). Its figures are private:
+# they are written to one file outside the checkout, sealed with CMS
+# (AES-256) to the recipient certificate in tools/report-build/, whose key
+# is held off GitHub, and only the sealed file is kept, as this run's
+# artifact. No figure is printed to the log, the step summary or an
+# annotation, and no other artifact is kept: the log says that the night was
+# recorded, and the commit, or by name the step it could not measure. The
+# figures are compared with their baselines, and kept, where the sealed file
+# is opened (`report_build.py record`). They describe GitHub's runner, not a
+# developer's machine.
+#
+#   gh workflow run report-build-nightly
+name: report-build-nightly
+
+on:
+  # Off failover-repeat's hour (07:17), so the two nights never share it.
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: report-build-nightly
+  cancel-in-progress: false
+
+jobs:
+  report-build-nightly:
+    # arm64, as the gate's own build and its linker run.
+    runs-on: ubuntu-24.04-arm
+    # The measurement stops and fails by name at REPORT_BUILD_LIMIT_MINUTES,
+    # the runner's own (180, not the 60 a developer's machine has); the
+    # Measure step's limit and the job's are past it by the stopping and by
+    # the setup and the sealing, so a slow night fails by name, never by a
+    # timeout.
+    timeout-minutes: 210
+    defaults:
+      run:
+        working-directory: workspace/meridian-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workspace/meridian-core
+
+      - name: The night
+        id: night
+        run: |
+          echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Quiet: the free disk it prints is the night's starting point.
+      - name: Free the runner's disk
+        run: tools/free-runner-disk.sh >/dev/null
+
+      # The release build's cargo caches main keeps (cargo-cache.yaml), read
+      # and never written here, as failover-repeat reads them: the registry
+      # and git sources the debug build fetches.
+      - name: The cargo caches' key
+        id: cargo
+        run: |
+          rust="$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile | head -1)"
+          # amd64's keys name no architecture, as ci's images job names them.
+          arch=; [ "$RUNNER_ARCH" = X64 ] || arch="${RUNNER_ARCH}-"
+          echo "prefix=cargo-release-${RUNNER_OS}-${arch}rust${rust}-" >> "$GITHUB_OUTPUT"
+          echo "key=cargo-release-${RUNNER_OS}-${arch}rust${rust}-${{ hashFiles('workspace/meridian-core/Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cargo caches
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/cargo
+          key: ${{ steps.cargo.outputs.key }}
+          restore-keys: ${{ steps.cargo.outputs.prefix }}
+
+      - name: Put the cargo caches in place
+        continue-on-error: true
+        run: tools/ci-cargo-cache.sh put "$RUNNER_TEMP/cargo" >/dev/null
+
+      - name: Measure
+        timeout-minutes: 195
+        env:
+          DOCKER_BUILDKIT: "1"
+          REPORT_BUILD_FIGURES: ${{ runner.temp }}/report-build/figures.json
+          REPORT_BUILD_LIMIT_MINUTES: "180"
+        run: |
+          mkdir -p "$(dirname "$REPORT_BUILD_FIGURES")"
+          tools/report-build-nightly.sh
+
+      - name: Seal the figures
+        env:
+          FIGURES: ${{ runner.temp }}/report-build/figures.json
+          SEALED: ${{ runner.temp }}/report-build-sealed/figures.p7m
+        run: |
+          mkdir -p "$(dirname "$SEALED")"
+          openssl cms -encrypt -aes256 -binary -outform DER -in "$FIGURES" -out "$SEALED" \
+            tools/report-build/nightly-recipient.pem
+          rm -f "$FIGURES"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-build-nightly-${{ steps.night.outputs.date }}-${{ steps.night.outputs.short }}
+          path: ${{ runner.temp }}/report-build-sealed/figures.p7m
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Recorded
+        env:
+          COMMIT: ${{ steps.night.outputs.commit }}
+          NAME: report-build-nightly-${{ steps.night.outputs.date }}-${{ steps.night.outputs.short }}
+        run: |
+          echo "report-build nightly: recorded, core $COMMIT, sealed as $NAME"

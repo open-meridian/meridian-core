@@ -321,10 +321,10 @@ pre-push:
 # proto file's change would rebuild: `report_build.py protos`), and each
 # binary's text, each library's rlib and each member's source lines. Its
 # figures are private: run it with nothing else building, and keep them out
-# of CI's output; they are written under .gate/report-build/. The build
-# host's nightly runs the same under the build lock and compares the figures
-# with their baselines (tools/report-build-nightly.sh; `report_build.py
-# compare`).
+# of CI's output; they are written under .gate/report-build/. The nightly
+# runs the same on GitHub's runner, its figures sealed before they leave it
+# and compared with their baselines where opened (report-build-nightly.yaml,
+# tools/report-build-nightly.sh; `report_build.py record`).
 REPORT_BUILD_LABEL ?= report
 REPORT_BUILD_TOUCH ?= bus domain bor lake street instrument config member sidecar dashboard-base dashboard-pages
 REPORT_BUILD_RUNS ?= 3
