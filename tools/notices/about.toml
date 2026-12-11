@@ -1,0 +1,20 @@
+# cargo-about's settings for the third-party notices each Rust image ships
+# (tools/notices/generate.sh; S10). Not the allow-list itself: that is
+# deny.toml's [licenses], which the gate holds the workspace to, and
+# `accepted` here is the same list (S10 checks the two agree). Its order is
+# the order a crate's choice of licences is taken in: where a crate offers
+# "MIT OR Apache-2.0", its notices carry MIT.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "AGPL-3.0-or-later",
+]
+
+# What a binary is built from: a build script's dependencies and a test's
+# are not in it.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

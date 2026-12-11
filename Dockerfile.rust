@@ -270,10 +270,11 @@ RUN --network=host \
  && rm -rf /tmp/store /tmp/compiled.json
 
 # Published vulnerabilities in anything the workspace links, from the RustSec
-# advisory database, read fresh on every run. A prebuilt cargo-deny at a pinned
-# release rather than `cargo install`, which would compile it every time the
-# cache is cold. deny.toml says what is checked and records every exception
-# with its reason.
+# advisory database, read fresh on every run, and the licences its crates
+# carry, against deny.toml's allow-list (S10). A prebuilt cargo-deny at a
+# pinned release rather than `cargo install`, which would compile it every
+# time the cache is cold. deny.toml says what is checked and records every
+# exception with its reason.
 FROM base AS advisories
 ARG CARGO_DENY_VERSION=0.20.2
 # The release's published digests (its .sha256 assets).
@@ -305,7 +306,7 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
       [ "$i" = 6 ] && { echo "advisories: the advisory database and the index could not be fetched, six times over: a network failure, not a finding" >&2; exit 3; }; \
       sleep 10; \
     done \
- && cargo deny --offline check advisories
+ && cargo deny --offline check advisories licenses
 
 # The dashboard's unit-test binary alone, for the Settings pages below: the
 # compile's own invocation again over the same cache, so nothing compiles

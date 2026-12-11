@@ -116,6 +116,46 @@ RUN set -eu; for bin in /usr/local/bin/meridian-*; do \
       esac; \
     done
 
+# The third-party notices of the binaries above (S10; tools/notices/generate.sh):
+# generated here from Cargo.lock and the crates' own packages, for the
+# binaries built and this build's target, never written by hand. One file
+# per image, for the binaries that image ships, and the Rust standard
+# library's notices beside it. Its own stage, so a change to the notices
+# rebuilds no binary. cargo-about at a pinned release, checked against its
+# published digest, as the build's sccache is.
+FROM build AS notices
+ARG TARGETARCH
+ARG CARGO_ABOUT_VERSION=0.9.3
+ARG CARGO_ABOUT_SHA256_AMD64=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+ARG CARGO_ABOUT_SHA256_ARM64=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e
+RUN --mount=type=bind,from=fetched,target=/fetched \
+    case "${TARGETARCH}" in \
+      amd64) ARCH=x86_64; SUM="${CARGO_ABOUT_SHA256_AMD64}" ;; \
+      arm64) ARCH=aarch64; SUM="${CARGO_ABOUT_SHA256_ARM64}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/* \
+ && file="cargo-about-${CARGO_ABOUT_VERSION}-${ARCH}-unknown-linux-musl.tar.gz" \
+ && { cp "/fetched/$file" /tmp/about.tgz 2>/dev/null \
+      || curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 --retry-max-time 300 -o /tmp/about.tgz \
+           "https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/$file"; } \
+ && echo "${SUM}  /tmp/about.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/about.tgz -C /tmp \
+ && mv /tmp/cargo-about-*/cargo-about /usr/local/bin/cargo-about \
+ && rm -rf /tmp/about.tgz /tmp/cargo-about-*
+COPY tools/notices/ tools/notices/
+# The registry the build read, by its cache's name; fetched again first, by
+# the lock, where that cache was dropped between the two stages.
+RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
+    cargo fetch --locked >/dev/null \
+ && tools/notices/generate.sh /notices/runtime/THIRD_PARTY_NOTICES \
+      "Third-party notices: the meridian-runtime image's binaries" \
+      $(cd /usr/local/bin && ls meridian-*) \
+ && tools/notices/generate.sh /notices/analytics/THIRD_PARTY_NOTICES \
+      "Third-party notices: the meridian-analytics image's binary" \
+      meridian-analytics
+
 # The plugin harness (deploy/harness/README.md), its own image and files only:
 # the compose file, runner and SQL a plugin's own end-to-end check copies out
 # and runs against the runtime image of the same commit, which publish tags
@@ -132,6 +172,9 @@ COPY deploy/harness/compose.yaml deploy/harness/harness.py deploy/harness/street
      deploy/harness/book.sql deploy/harness/tickets.sql deploy/harness/activity.sql \
      deploy/harness/moves.sql deploy/harness/lake.sql deploy/harness/platform.py \
      deploy/harness/README.md /harness/
+# Its licence and notice, beside the files rather than among them, so what a
+# plugin copies out of /harness stays the harness (S10).
+COPY LICENSE NOTICE /usr/share/doc/meridian/
 
 # The analytics component (contract v26, W12): its own image, one binary,
 # from the same build and commit as the runtime image. Its own so a chart's
@@ -145,8 +188,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/meridian-analytics /usr/local/bin/meridian-analytics
-# Its licence and notice ship with it (S10; tools/code-structure.toml).
+# Its licence and notice ship with it, and the notices of the crates and the
+# standard library it is built from (S10; tools/code-structure.toml).
 COPY LICENSE NOTICE /usr/share/doc/meridian/
+COPY --from=notices /notices/analytics/THIRD_PARTY_NOTICES /usr/share/doc/meridian/
+COPY --from=notices /notices/analytics/rust-std/ /usr/share/doc/meridian/rust-std/
 # A command is chosen -- coordinator or worker -- never inherited.
 ENTRYPOINT []
 # A numeric user that is not root, so Pod Security's `restricted` admits it
@@ -197,9 +243,13 @@ COPY --from=build /usr/local/bin/meridian-analytics /usr/local/bin/meridian-anal
 # One directory per version, where the dashboard looks (MERIDIAN_UI_DIR).
 COPY --from=ui /ui/dist/ /usr/share/meridian/ui/
 # The licences and notices of what the image ships (S10;
-# tools/code-structure.toml): core's, and the kit's own (Apache-2.0), kept
-# out of the kit's directory, where every entry is a version.
+# tools/code-structure.toml): core's, with the notices of the crates and the
+# standard library its binaries are built from, and the kit's own
+# (Apache-2.0), kept out of the kit's directory, where every entry is a
+# version.
 COPY LICENSE NOTICE /usr/share/doc/meridian/
+COPY --from=notices /notices/runtime/THIRD_PARTY_NOTICES /usr/share/doc/meridian/
+COPY --from=notices /notices/runtime/rust-std/ /usr/share/doc/meridian/rust-std/
 COPY --from=ui /ui/LICENSE /ui/NOTICE /usr/share/doc/meridian-ui/
 
 # No default: a component is chosen, never inherited. An image that starts

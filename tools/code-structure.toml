@@ -62,6 +62,19 @@ ignored_run_by = ["bench", "test-broker", "test-jetstream", "e2e-settings-page",
 # (crate_licences in tools/code_structure.py). NOTICE ships beside LICENSE.
 notice = true
 licence_scan = []
+# S10's notices ([[notices]] below): every image the publish workflow names
+# has an entry (`image`), and one built on anything but scratch ships
+# third-party notices a generator wrote in its build (`generated`,
+# STAGE:PATH), never a file kept here.
+notices_published = ".github/workflows/publish.yaml"
+notices_generators = ["tools/notices/generate.sh", "tools/notices/alpine.sh"]
+# The files the Rust notices take that no rule of the generator finds, each
+# at a crate's version Cargo.lock holds; the chart, which carries LICENSE and
+# NOTICE as copies; and the licence lists that are one list (the gate's
+# allow-list and the generator's accepted list).
+notices_extra = "tools/notices/extra.tsv"
+notices_chart = "deploy/chart"
+licence_lists = ["deny.toml:licenses.allow", "tools/notices/about.toml:accepted"]
 
 # S5: a workflow ref taken from a step's output, and the file holding the pin
 # that output gives (tools/ci-sdk.sh reads tools/ci-sdk.txt; ci.yaml's tier
@@ -73,17 +86,48 @@ licence_scan = []
 "steps.cli-pin.outputs.ref" = "tools/ci-cli.txt"
 "needs.tier.outputs.platform" = "tools/ci-platform.txt"
 
-# S10: what each image core publishes ships beside its binaries: core's
-# LICENSE and NOTICE, and the bundled UI kit's own (meridian-ui, Apache-2.0).
+# S10: what each image core publishes ships beside what it holds: core's
+# LICENSE and NOTICE; the bundled UI kit's own (meridian-ui, Apache-2.0);
+# and the third-party notices generated in its build, from Cargo.lock for
+# the Rust binaries (tools/notices/generate.sh, with the standard library's
+# beside them) or from the apk database for the Alpine images
+# (tools/notices/alpine.sh, with PostgreSQL's COPYRIGHT). The harness holds
+# only core's own files.
 [[notices]]
+image = "meridian-runtime"
 dockerfile = "Dockerfile"
 stage = "runtime"
-files = ["LICENSE", "NOTICE", "ui:/ui/LICENSE", "ui:/ui/NOTICE"]
+files = ["LICENSE", "NOTICE", "ui:/ui/LICENSE", "ui:/ui/NOTICE",
+         "notices:/notices/runtime/THIRD_PARTY_NOTICES", "notices:/notices/runtime/rust-std/"]
+generated = "notices:/notices/runtime/THIRD_PARTY_NOTICES"
 
 [[notices]]
+image = "meridian-analytics"
 dockerfile = "Dockerfile"
 stage = "analytics"
+files = ["LICENSE", "NOTICE",
+         "notices:/notices/analytics/THIRD_PARTY_NOTICES", "notices:/notices/analytics/rust-std/"]
+generated = "notices:/notices/analytics/THIRD_PARTY_NOTICES"
+
+[[notices]]
+image = "meridian-harness"
+dockerfile = "Dockerfile"
+stage = "harness"
 files = ["LICENSE", "NOTICE"]
+
+[[notices]]
+image = "meridian-backup"
+dockerfile = "deploy/backup/Dockerfile"
+stage = "backup"
+files = ["LICENSE", "NOTICE", "licences:/notices/THIRD_PARTY_NOTICES"]
+generated = "licences:/notices/THIRD_PARTY_NOTICES"
+
+[[notices]]
+image = "meridian-postgres"
+dockerfile = "deploy/database/Dockerfile"
+stage = "postgres"
+files = ["LICENSE", "NOTICE", "licences:/notices/THIRD_PARTY_NOTICES"]
+generated = "licences:/notices/THIRD_PARTY_NOTICES"
 
 # S2: a file held over the limit until a stop-gap ends, at its lines: it
 # cannot grow, with or without a `Size-Exception:` line, its figure follows

@@ -18,6 +18,12 @@
 # an Apple laptop, anything ordered in the last three years. An amd64-only image
 # fails at the first command in the README, which is how this was found.
 #
+# Each image carries an SPDX bill of materials (ruling 1102), as BuildKit's
+# SBOM attestation by the pinned scanner the Makefile names (SBOM_GENERATOR),
+# beside the provenance it already carried, and each image's third-party
+# notices inside it (S10). The runtime's and analytics' are attested where ci
+# builds them; the others' here.
+#
 # Built by ci, not here (ruling 1071): the run that tests the tree main will
 # hold builds the release candidate on a native runner of each architecture,
 # stamped <series>.<ci run number>+<commit>, tests both, and tags them
@@ -134,6 +140,14 @@ jobs:
             echo "$found" | grep -qx arm64
           done
 
+      # And each architecture's bill of materials, attested where ci built
+      # it (ruling 1102): read back from the tag just moved, as anyone reads
+      # it, rather than trusting the build's flag.
+      - name: Check each architecture carries its SBOM
+        env:
+          TAG: ${{ steps.tag.outputs.sha }}
+        run: tools/sbom-check.sh "$IMAGE:$TAG" "$ANALYTICS:$TAG"
+
   # The plugin harness, its own image (kernel/the-plugin-harness-is-its-own-image):
   # files only, built from the same commit and tagged with the same commit as
   # the runtime image above, so a plugin pins the two side by side and the
@@ -187,11 +201,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The SBOM scanner the Makefile pins (SBOM_GENERATOR), so every image
+      # core publishes is attested by the same one.
+      - id: sbom
+        run: echo "generator=$(sed -n 's/^SBOM_GENERATOR := //p' Makefile)" >> "$GITHUB_OUTPUT"
+
       - uses: docker/build-push-action@v6
         with:
           context: .
           target: harness
           platforms: linux/amd64,linux/arm64
+          attests: type=sbom,generator=${{ steps.sbom.outputs.generator }}
           tags: |
             ${{ env.HARNESS }}:${{ steps.tag.outputs.sha }}
             ${{ env.HARNESS }}:latest
@@ -214,6 +234,19 @@ jobs:
           echo "held: $held"
           echo "expected: $expected"
           [ -n "$expected" ] && [ "$held" = "$expected" ]
+
+      # Its licence and notice beside the files (S10), and its SBOM.
+      - name: Check its notices and SBOM
+        env:
+          TAG: ${{ steps.tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          id=$(docker create "$HARNESS:$TAG" none)
+          docker cp "$id:/usr/share/doc/meridian" /tmp/harness-doc
+          docker rm "$id" >/dev/null
+          cmp /tmp/harness-doc/LICENSE LICENSE
+          cmp /tmp/harness-doc/NOTICE NOTICE
+          tools/sbom-check.sh "$HARNESS:$TAG"
 
   # The backup image (task kernel/a-deployment-is-backed-up-and-restored):
   # pg_dump and age, nothing of the runtime's, which the chart's backup
@@ -264,22 +297,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The SBOM scanner the Makefile pins (SBOM_GENERATOR), so every image
+      # core publishes is attested by the same one.
+      - id: sbom
+        run: echo "generator=$(sed -n 's/^SBOM_GENERATOR := //p' Makefile)" >> "$GITHUB_OUTPUT"
+
+      # From the repository's root, for core's LICENSE and NOTICE and the
+      # notices script (deploy/backup/Dockerfile).
       - uses: docker/build-push-action@v6
         with:
-          context: deploy/backup
+          context: .
+          file: deploy/backup/Dockerfile
           platforms: linux/amd64,linux/arm64
+          attests: type=sbom,generator=${{ steps.sbom.outputs.generator }}
           tags: |
             ${{ env.BACKUP }}:${{ steps.tag.outputs.sha }}
             ${{ env.BACKUP }}:latest
           push: true
 
-      # Run as the CronJob runs it, rather than trusting a push that exited 0.
-      - name: Check it holds pg_dump and age
+      # Run as the CronJob runs it, rather than trusting a push that exited 0;
+      # and its notices (S10) and SBOM read back.
+      - name: Check it holds pg_dump and age, its notices and its SBOM
         env:
           TAG: ${{ steps.tag.outputs.sha }}
         run: |
           set -euo pipefail
           docker run --rm "$BACKUP:$TAG" sh -c 'pg_dump --version && age --version'
+          tools/notices-check.sh "$BACKUP:$TAG" meridian-backup
+          tools/sbom-check.sh "$BACKUP:$TAG"
 
   # The brought database's image under Patroni (step 3b; deploy/database):
   # postgres:16-alpine's server with Patroni and pgBackRest, nothing of the
@@ -324,22 +369,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The SBOM scanner the Makefile pins (SBOM_GENERATOR), so every image
+      # core publishes is attested by the same one.
+      - id: sbom
+        run: echo "generator=$(sed -n 's/^SBOM_GENERATOR := //p' Makefile)" >> "$GITHUB_OUTPUT"
+
+      # From the repository's root, as the backup image is.
       - uses: docker/build-push-action@v6
         with:
-          context: deploy/database
+          context: .
+          file: deploy/database/Dockerfile
           platforms: linux/amd64,linux/arm64
+          attests: type=sbom,generator=${{ steps.sbom.outputs.generator }}
           tags: |
             ${{ env.POSTGRES }}:${{ steps.tag.outputs.sha }}
             ${{ env.POSTGRES }}:latest
           push: true
 
-      # Run as the database runs it, rather than trusting a push that exited 0.
-      - name: Check it holds Postgres, Patroni and pgBackRest
+      # Run as the database runs it, rather than trusting a push that exited 0;
+      # and its notices (S10) and SBOM read back.
+      - name: Check it holds Postgres, Patroni and pgBackRest, its notices and its SBOM
         env:
           TAG: ${{ steps.tag.outputs.sha }}
         run: |
           set -euo pipefail
           docker run --rm --entrypoint sh "$POSTGRES:$TAG" -c 'postgres --version && patroni --version && pgbackrest version'
+          tools/notices-check.sh "$POSTGRES:$TAG" meridian-postgres
+          tools/sbom-check.sh "$POSTGRES:$TAG"
 
   # The chart, pushed beside the image it names.
   #

@@ -475,7 +475,7 @@ jobs:
 
       - uses: ./workspace/meridian-core/.github/actions/ci-tools
         with:
-          tools: sccache
+          tools: sccache cargo-about
 
       # GitHub's cache for sccache in the release build (ruling 1104; step 3b
       # part 5), as the compile job's: the runtime's token and the cache
@@ -1612,7 +1612,7 @@ jobs:
 
       - uses: ./workspace/meridian-core/.github/actions/ci-tools
         with:
-          tools: sccache
+          tools: sccache cargo-about
 
       # GitHub's cache for sccache in the release build (ruling 1104; step 3b
       # part 5), as the compile job's: the runtime's token and the cache

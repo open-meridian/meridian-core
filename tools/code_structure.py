@@ -35,7 +35,15 @@ Each reads its settings from tools/code-structure.toml:
     licence_scan      S10: the globs that ship under Apache-2.0
     notice            S10: true where NOTICE must ship beside LICENSE
     notices           S10: each image (a Dockerfile's stage) and the licence
-                      and notice files it ships, a bundled component's too
+                      and notice files it ships, a bundled component's too,
+                      and its third-party notices generated in its build
+                      (`generated`, STAGE:PATH)
+    notices_published S10: the publish workflow, every image it names listed
+    notices_generators S10: the scripts a `generated` file's stage runs
+    notices_extra     S10: files the Rust notices add, each at a crate
+                      version Cargo.lock holds
+    notices_chart     S10: the chart, carrying LICENSE and NOTICE as copies
+    licence_lists     S10: FILE:key lists of licences that are one list
     clock_baseline    S12: each file's count of time sites, a ratchet
                       (tools/check_one_clock.py)
     store_crates      S13: the store crates, by package name
@@ -86,7 +94,12 @@ S10 What ships under Apache-2.0 (licence_scan) carries no GPL or AGPL
     licence text; where notice is set, NOTICE ships beside LICENSE. A crate
     whose licence is not GPL or AGPL holds no such text and depends on no
     GPL or AGPL crate of the repository. Each image `notices` names ships
-    the licence and notice files listed for it.
+    the licence and notice files listed for it; every image the publish
+    workflow names is listed, and one built on anything but scratch ships
+    third-party notices a generator wrote in its build, never a file kept
+    in the repository. The notices' extra files name crate versions the
+    lock holds, the chart's LICENSE and NOTICE are the repository's, and
+    the licence allow-list and the generator's accepted list agree.
 S7  A fix names the test that failed first: every `Failing-First: <file>::
     <test name>` line in the change's commits names a file at the head that
     holds the name and that the change touches; a branch named `fix-...`

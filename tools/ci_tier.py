@@ -286,6 +286,11 @@ RULES: list[tuple[list[str], dict]] = [
      {"clusters": FAILOVER + ["e2e-cluster-k3d (e2e-cluster-upgrade)", "e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["e2e/backup/*"],
      {"clusters": ["e2e-cluster-k3d (e2e-cluster-backup)"]}),
+    # The images' third-party notices (S10): the image stage's check of the
+    # runtime's and analytics', and the backup run, which builds the backup
+    # and database images and so their notices.
+    (["tools/notices/*", "tools/notices-check.sh"],
+     {"stages": ["sdk first-run image"], "clusters": ["e2e-cluster-k3d (e2e-cluster-backup)"]}),
     (["e2e/first-run/*"], {"stages": ["sdk first-run image"], "clusters": ALL_CLUSTERS[:7]}),
     # The dashboard's settings pages, its ways in, the harness's suites.
     (["e2e/settings-page/*", "e2e/dashboard/*", "e2e/plugin-page/*"],
