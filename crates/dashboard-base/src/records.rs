@@ -5,6 +5,15 @@
 //! dashboard that has not read them for 10 minutes refuses every request
 //! rather than serving what it last knew. Both are ADR 006's bounds, reused
 //! for people (decisions/015), and neither is configuration.
+//!
+//! Each replica also reads them again at once on each change the store
+//! publishes (v32 item 13; the dashboard event stream spec's ruling 6): it
+//! follows the store's change log as any follower does, hearing each page on
+//! the log's tail and asking the log's head every few seconds, which is the
+//! interest that keeps the tail published (ruling 1062) and how a page the
+//! bus lost is found. So a grant or a withdrawal made through one replica is
+//! held by every other within a bus hop and a read, not 30 seconds; the
+//! 30-second read stays as the catch-up for whatever both miss.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +28,17 @@ pub const REFRESH_NS: i64 = 30 * SECOND_NS;
 pub const CEILING_NS: i64 = 10 * MINUTE_NS;
 
 pub const ACCESS_RECORDS: &str = "platform.config.query.read-access-records";
+
+/// How often a replica asks the configuration store's change log for its
+/// head: under the 10 s a tail stays published after its follower last
+/// asked (`meridian_changes::INTEREST_LASTS`), and the longest a change
+/// whose page the bus lost waits before it is read. A starting value,
+/// measured at item 13's three-replica run, and not a bound.
+pub const ASK_EVERY_NS: i64 = 5 * SECOND_NS;
+
+/// The configuration store's domain, and its log's partition: the one whose
+/// tail is followed.
+const CONFIG: &str = "config";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Stale {
@@ -35,8 +55,9 @@ pub enum Stale {
 pub struct RecordsCache {
     held: Mutex<Option<(AccessRecords, i64)>>,
     /// How many reads have been tried, answered or not: what a response
-    /// still open through a plugin's host is checked again on, every 30
-    /// seconds as the reads are, with no timer of its own.
+    /// still open through a plugin's host is checked again on, as the reads
+    /// are -- at once on each change, and every 30 seconds -- with no timer
+    /// of its own.
     tried: tokio::sync::watch::Sender<u64>,
 }
 
@@ -94,18 +115,116 @@ async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), 
     Ok(())
 }
 
-/// Every 30 seconds, for as long as the process runs. A failed read is logged
-/// and retried; the ceiling, not this loop, decides when that becomes a
-/// refusal.
+/// For as long as the process runs: a read at once on each change the
+/// configuration store publishes, or finds by its head having moved, and
+/// every 30 seconds whatever. A failed read is logged and retried; the
+/// ceiling, not this loop, decides when that becomes a refusal.
 pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc<dyn Clock>) {
-    let mut every = tokio::time::interval(Duration::from_nanos(REFRESH_NS as u64));
+    let mut tail = Some(bus.subscribe_every(&meridian_changes::changes_topic(CONFIG, CONFIG)));
+    let mut every = tokio::time::interval(Duration::from_nanos(ASK_EVERY_NS as u64));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let reads_every = (REFRESH_NS / ASK_EVERY_NS) as u64;
+    let mut ticks: u64 = 0;
+    // The log's head as last heard or asked: None until first known.
+    let mut head: Option<u64> = None;
     loop {
-        every.tick().await;
-        if let Err(failed) = refresh(&bus, &cache, clock.as_ref()).await {
-            tracing::warn!("the access records could not be read: {failed}");
+        let came = tokio::select! {
+            heard = heard(&mut tail) => Came::Heard(heard.map(Box::new)),
+            _ = every.tick() => Came::Tick,
+        };
+        let read = match came {
+            Came::Heard(None) => {
+                // The bus is gone: the asks and the 30-second reads go on.
+                tracing::warn!(
+                    "the configuration store's changes are no longer heard; the access \
+                     records are read again every 30 seconds and on each change asked"
+                );
+                tail = None;
+                false
+            }
+            Came::Heard(Some(delivery)) => {
+                // One read for every page waiting, not one each.
+                let mut heads = vec![page_head(&delivery)];
+                while let Some(more) = tail.as_mut().and_then(|tail| tail.try_recv()) {
+                    heads.push(page_head(&more));
+                }
+                if let Some(highest) = heads.into_iter().flatten().max() {
+                    head = Some(head.map_or(highest, |known| known.max(highest)));
+                }
+                true
+            }
+            Came::Tick => {
+                // The first tick, at once, and each 30 seconds after.
+                let due = ticks.is_multiple_of(reads_every);
+                ticks += 1;
+                match ask_head(&bus).await {
+                    Ok(now) => {
+                        let moved = head != Some(now);
+                        head = Some(now);
+                        due || moved
+                    }
+                    Err(failed) => {
+                        tracing::debug!(%failed, "the configuration store's head was not answered");
+                        due
+                    }
+                }
+            }
+        };
+        if read {
+            if let Err(failed) = refresh(&bus, &cache, clock.as_ref()).await {
+                tracing::warn!("the access records could not be read: {failed}");
+            }
         }
     }
+}
+
+enum Came {
+    Heard(Option<Box<meridian_bus::Delivery>>),
+    Tick,
+}
+
+/// The next page on the tail, or never once it has ended.
+async fn heard(tail: &mut Option<meridian_bus::Subscription>) -> Option<meridian_bus::Delivery> {
+    match tail {
+        Some(tail) => tail.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The head a page on the tail brings the log to; None for one that does not
+/// read, which is still a change and read for.
+fn page_head(delivery: &meridian_bus::Delivery) -> Option<u64> {
+    match meridian_changes::read_tail(&delivery.envelope.payload_type, &delivery.envelope.payload) {
+        Ok(page) => Some(page.head),
+        Err(failed) => {
+            tracing::warn!(%failed, "a page of the configuration store's changes did not read");
+            None
+        }
+    }
+}
+
+/// The configuration store's log's head, asked from past it, so no change is
+/// read: what a follower asks to hold the tail published (ruling 1062), as a
+/// standby asks its writer's control partition.
+async fn ask_head(bus: &Bus) -> Result<u64, String> {
+    let asked = meridian_domain::v1::ReadChangesRequest {
+        partition: CONFIG.to_string(),
+        after_sequence: i64::MAX as u64,
+        page_size: 1,
+    };
+    let (_, body) = bus
+        .call(
+            &meridian_changes::read_changes_topic(CONFIG),
+            "meridian.v1.ReadChangesRequest",
+            asked.encode_to_vec(),
+            None,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .map_err(|failed| failed.to_string())?;
+    meridian_domain::v1::ReadChangesReply::decode(body.as_slice())
+        .map(|reply| reply.head)
+        .map_err(|failed| failed.to_string())
 }
 
 #[cfg(test)]
@@ -354,5 +473,13 @@ mod tests {
     fn the_bounds_are_the_ones_decision_015_states() {
         assert_eq!(REFRESH_NS, 30 * SECOND_NS);
         assert_eq!(CEILING_NS, 10 * MINUTE_NS);
+    }
+
+    /// A replica asks the log's head often enough that the tail stays
+    /// published (ruling 1062), and the 30-second read falls on an ask.
+    #[test]
+    fn the_ask_holds_the_tail_and_divides_the_read() {
+        assert!(Duration::from_nanos(ASK_EVERY_NS as u64) < meridian_changes::INTEREST_LASTS);
+        assert_eq!(REFRESH_NS % ASK_EVERY_NS, 0);
     }
 }

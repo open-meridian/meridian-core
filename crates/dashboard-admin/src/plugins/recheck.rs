@@ -5,8 +5,9 @@
 //! The host checks a request once, when it arrives, and then relays the
 //! plugin's answer for as long as the answer lasts: a page may stream for
 //! as long as it is open. So every forwarded answer is checked again on each
-//! read of the records -- every 30 seconds, 015's number, with no timer of
-//! its own -- and ended when any of three no longer holds:
+//! read of the records -- at once on each change the configuration store
+//! publishes, and every 30 seconds, 015's number, with no timer of its own
+//! -- and ended when any of three no longer holds:
 //! - the session or delegation it came from is live, read without touching
 //!   it, since a check is not the person's use;
 //! - the level it was opened at is still held on the instance, from the
