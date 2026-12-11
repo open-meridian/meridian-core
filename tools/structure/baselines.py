@@ -17,7 +17,7 @@ CONFIG = "tools/code-structure.toml"
 
 def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
     files = [cfg["size_baseline"], cfg["interims_register"]]
-    for key in ("pins_allowlist", "clock_baseline", "blocking_baseline"):
+    for key in ("pins_allowlist", "clock_baseline", "blocking_baseline", "transactions_baseline"):
         if cfg.get(key):
             files.append(cfg[key])
     if cfg.get("shellouts"):
@@ -59,9 +59,9 @@ def check_baselines(root: Path, cfg: dict, base: str) -> list[str]:
         for path, lines in read_size_baseline(root, cfg).items():
             if lines > old.get(path, old.get(moved.get(path, ""), 0)):
                 failures.append(f"S2: {cfg['size_baseline']} raises {path} to {lines}; it only goes down")
-    # S12's and S13's ratchets: no row rises, and a file not listed may not
-    # join; a ratchet new on this branch starts at today's figures.
-    for rule, key in (("S12", "clock_baseline"), ("S13", "blocking_baseline")):
+    # S12's, S13's and S6's ratchets: no row rises, and a file not listed may
+    # not join; a ratchet new on this branch starts at today's figures.
+    for rule, key in (("S12", "clock_baseline"), ("S13", "blocking_baseline"), ("S6", "transactions_baseline")):
         name = cfg.get(key)
         was = git(root, "show", f"{base}:{name}") if name in watched else ""
         if was:

@@ -13,6 +13,7 @@ by hand. Standard library only.
     python3 tools/code_structure.py licences
     python3 tools/code_structure.py baselines --base <ref>
     python3 tools/code_structure.py blocking [--write]
+    python3 tools/code_structure.py transactions [--write]
     python3 tools/code_structure.py failing-first --base <ref> [--branch <name>]
     python3 tools/code_structure.py queue-branch <queue ref>
     python3 tools/code_structure.py quarantine
@@ -48,6 +49,9 @@ Each reads its settings from tools/code-structure.toml:
                       (tools/check_one_clock.py)
     store_crates      S13: the store crates, by package name
     blocking_baseline S13: each store crate file's blocking calls, a ratchet
+    transaction_helper S6: the one module a transaction is opened in
+    transactions_baseline S6: each file's transactions opened outside it, a
+                      ratchet while the stores move onto it
     quarantine        S7: the tests held out of the runs, a row each (test,
                       since, owner, reason, ends)
     ignored_run_by    S7: the make targets whose recipes run ignored tests
@@ -150,6 +154,7 @@ from structure.quarantine import check_quarantine
 from structure.selftest import self_test
 from structure.shellouts import check_shellouts
 from structure.size import check_size
+from structure.transactions import check_transactions
 from structure.write_paths import check_write_paths
 
 
@@ -183,6 +188,11 @@ def main(argv: list[str]) -> int:
         found = check_blocking(root, cfg, write="--write" in argv)
         if "--write" in argv:
             print(f"check-blocking: {cfg['blocking_baseline']} written")
+            return 0
+    elif command == "transactions":
+        found = check_transactions(root, cfg, write="--write" in argv)
+        if "--write" in argv:
+            print(f"check-transactions: {cfg['transactions_baseline']} written")
             return 0
     elif command == "failing-first":
         if "--base" not in argv:
