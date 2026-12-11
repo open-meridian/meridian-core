@@ -460,6 +460,40 @@ fn a_session_does_not_outlive_its_bound() {
     );
 }
 
+/// Sessions until sign-out, in a development deployment (decisions/015,
+/// amended 2026-12-10), leave the wizard's own 12 hours as they are.
+#[tokio::test]
+async fn the_wizards_cookie_keeps_its_12_hours_whatever_the_sessions_bounds() {
+    let app = app(
+        true,
+        enrolled(),
+        RedeemClaimCodeReply {
+            redeemed: true,
+            first_admin_code: "7KQ2-MX4P-9RTD".into(),
+            ..Default::default()
+        },
+    );
+    let mut built = Arc::try_unwrap(app).ok().expect("one reference");
+    let sign_in = Arc::get_mut(
+        &mut Arc::get_mut(&mut built.admin)
+            .expect("one reference")
+            .sign_in,
+    )
+    .expect("one reference");
+    sign_in.sessions =
+        Arc::new(Sessions::default().bounded_by(crate::session::SessionBounds::UNTIL_SIGN_OUT));
+    let app = Arc::new(built);
+    assert_eq!(
+        app.sessions.bounds(),
+        crate::session::SessionBounds::UNTIL_SIGN_OUT
+    );
+    let (_, _, cookie) = claim_with(Arc::clone(&app), "FR-9C2L-7TXB-K4QM").await;
+    let cookie = cookie.expect("a redeemed code starts the wizard's session");
+    assert!(cookie.contains("Max-Age=43200;"), "{cookie}");
+    let key = cookie.split(';').next().unwrap().split('=').nth(1).unwrap();
+    assert!(app.wizard.of(Some(key), T0 + ABSOLUTE_NS + 1).is_none());
+}
+
 async fn post(app: Arc<App>, path: &str, cookie: &str, body: &str) -> (StatusCode, String) {
     let request = Request::post(path)
         .header("content-type", "application/x-www-form-urlencoded")

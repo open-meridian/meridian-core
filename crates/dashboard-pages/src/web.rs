@@ -27,7 +27,7 @@ use crate::accounts;
 use crate::admin::App;
 use crate::html::{escape, page, page_with, Chrome, Viewer};
 use crate::records::refresh;
-use crate::session::{Ended, Ending, EXTENSION_CAP_NS};
+use crate::session::{Ended, Ending};
 
 pub mod bar;
 pub mod delegations;
@@ -753,6 +753,8 @@ impl Credentials {
 struct Browser<'a> {
     login_name: Option<&'a str>,
     replacing: Option<String>,
+    /// When a sign-in through a provider began; 0 for one by password.
+    began_at_ns: i64,
 }
 
 impl<'a> Browser<'a> {
@@ -760,6 +762,7 @@ impl<'a> Browser<'a> {
         Self {
             login_name,
             replacing: cookie(app, headers, SESSION_COOKIE),
+            began_at_ns: 0,
         }
     }
 }
@@ -944,9 +947,13 @@ async fn began(
     if let Err(failed) = refresh(&app.bus, &app.records, app.clock.as_ref()).await {
         tracing::warn!("the access records could not be read at sign-in: {failed}");
     }
-    let key = app
-        .sessions
-        .start(subject, display_name, groups.clone(), now);
+    let key = app.sessions.start_begun_at(
+        subject,
+        display_name,
+        groups.clone(),
+        now,
+        browser.began_at_ns,
+    );
     // Only a session still live: one past a bound is left for its clock's
     // end to remove and record.
     if let Some(replaced) = browser.replacing.filter(|old| *old != key) {
@@ -969,7 +976,7 @@ async fn began(
             SESSION_COOKIE,
             &key,
             "/",
-            EXTENSION_CAP_NS / 1_000_000_000,
+            app.sessions.bounds().cookie_max_age_s(),
         ),
     );
     response
@@ -1019,6 +1026,20 @@ async fn callback(
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
     };
+    // "Stay signed in" asked of the provider comes back here too, under a
+    // state of the extension's own kind, its "no" included: it extends the
+    // session it was begun for, and signs nobody in.
+    if let Some(state) = query.get("state") {
+        if cookie(&app, &headers, SIGN_IN_COOKIE).as_deref() == Some(state.as_str()) {
+            match oidc.take_extension(state, now) {
+                Ok(Some(extending)) => {
+                    return staying::returned(&app, &headers, oidc, extending, &query, now).await
+                }
+                Ok(None) => {}
+                Err(failed) => tracing::warn!("{failed}"),
+            }
+        }
+    }
     if let Some(error) = query.get("error") {
         return bad_request(&format!("the directory declined the sign-in: {error}"));
     }
@@ -1049,7 +1070,10 @@ async fn callback(
         &identity.display_name,
         identity.groups,
         now,
-        Browser::of(&app, &headers, identity.login_name.as_deref()),
+        Browser {
+            began_at_ns: identity.sign_in_began_at_ns,
+            ..Browser::of(&app, &headers, identity.login_name.as_deref())
+        },
     )
     .await;
     // And the one cookie only this route sets: the state it was matched
@@ -1135,9 +1159,10 @@ async fn session_facts(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
         };
         match peeked {
             Ok(Some(session)) => {
+                let bounds = app.sessions.bounds();
                 let mut facts = serde_json::json!({
-                    "idle_ends_at_ms": session.idle_ends_at_ns() / 1_000_000,
-                    "absolute_ends_at_ms": session.absolute_ends_at_ns() / 1_000_000,
+                    "idle_ends_at_ms": bounds.idle_end(&session) / 1_000_000,
+                    "absolute_ends_at_ms": bounds.absolute_end(&session) / 1_000_000,
                     "now_ms": now / 1_000_000,
                 });
                 // Without the deployment's ID one person's marker would be

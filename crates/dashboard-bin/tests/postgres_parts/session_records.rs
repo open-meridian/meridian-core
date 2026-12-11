@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use meridian_dashboard_bin::session::{
-    self, Ended, Ending, Sessions, ABSOLUTE_NS, IDLE_NS, RECORDS_KEPT_NS,
+    self, Ended, Ending, SessionBounds, Sessions, ABSOLUTE_NS, IDLE_NS, RECORDS_KEPT_NS,
 };
 
 use super::{count, migrated, MINUTE_NS, T0};
@@ -41,6 +41,144 @@ fn a_lapse_swept_by_two_replicas_is_recorded_once_dated_at_its_bound() {
     );
 }
 
+/// Sessions until sign-out turned off (decisions/015, amended 2026-12-10):
+/// the next start ends in one statement the sessions past the ruled bounds,
+/// each recorded when found, never at a bound that was not in force then;
+/// one within them stays.
+#[test]
+fn turned_off_sessions_past_the_ruled_bounds_end_at_the_next_start_dated_when_found() {
+    let (url, database) = migrated("session_until_sign_out_off");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT);
+    let old = long.start("ada", "Ada", vec![], T0);
+    let now = T0 + 3 * 24 * 60 * MINUTE_NS;
+    assert!(long.touch_through(&old, now).unwrap().is_some());
+    let recent = long.start("ben", "Ben", vec![], now - 20 * MINUTE_NS);
+    let restarted = now + MINUTE_NS;
+    let ruled = Sessions::keeping(store(), restarted);
+    ruled.sweep(restarted);
+    assert!(ruled.find(&old, restarted).is_none());
+    assert!(ruled.find(&recent, restarted).is_some());
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "absolute".into(), restarted)]
+    );
+}
+
+const HOUR_NS: i64 = 60 * MINUTE_NS;
+
+/// Kept in use every 20 minutes from `from` to `until`.
+fn used_until(sessions: &Sessions, key: &str, from: i64, until: i64) {
+    let mut now = from;
+    while now < until {
+        now = (now + 20 * MINUTE_NS).min(until);
+        assert!(sessions.touch_through(key, now).unwrap().is_some());
+    }
+}
+
+/// Turned off after a bound of the ruled ones fell, while the 400 days were
+/// in force: the end is dated when found, at the restart.
+#[test]
+fn turned_off_a_bound_between_the_last_use_and_the_restart_is_dated_when_found() {
+    let (url, database) = migrated("session_counted_off");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let long = Sessions::keeping_by(store(), T0, SessionBounds::UNTIL_SIGN_OUT);
+    let ada = long.start("ada", "Ada", vec![], T0);
+    let used = T0 + 8 * HOUR_NS;
+    assert!(long.touch_through(&ada, used).unwrap().is_some());
+    long.sweep(used);
+    let restarted = T0 + 13 * HOUR_NS;
+    Sessions::keeping(store(), restarted).sweep(restarted);
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "absolute".into(), restarted)]
+    );
+}
+
+/// Kept under the ruled bounds, turned on, then off: the sweep under the
+/// 400 days marked the row, so its 12 hours fell under other bounds.
+#[test]
+fn turned_on_and_off_again_a_row_kept_under_the_ruled_bounds_is_dated_when_found() {
+    let (url, database) = migrated("session_counted_on_off");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let ada = Sessions::keeping(store(), T0).start("ada", "Ada", vec![], T0);
+    let on = T0 + HOUR_NS;
+    Sessions::keeping_by(store(), on, SessionBounds::UNTIL_SIGN_OUT).sweep(on);
+    let off = T0 + 48 * HOUR_NS;
+    let ruled = Sessions::keeping(store(), off);
+    ruled.sweep(off);
+    assert!(ruled.find(&ada, off).is_none());
+    assert_eq!(
+        rows(&url),
+        vec![("ada".into(), "ended".into(), "absolute".into(), off)]
+    );
+}
+
+/// The bounds unchanged: an end found after another session's use is still
+/// dated at its bound (Q48).
+#[test]
+fn with_the_bounds_unchanged_a_bound_before_another_sessions_use_is_dated_at_the_bound() {
+    let (url, database) = migrated("session_counted_unchanged");
+    let store = || Arc::new(session::InPostgres::on(database.clone()));
+    let a = Sessions::keeping(store(), T0);
+    let ada = a.start("ada", "Ada", vec![], T0);
+    used_until(&a, &ada, T0, T0 + ABSOLUTE_NS - MINUTE_NS);
+    let ben = a.start("ben", "Ben", vec![], T0 + ABSOLUTE_NS);
+    assert!(a
+        .touch_through(&ben, T0 + ABSOLUTE_NS + 29 * MINUTE_NS)
+        .unwrap()
+        .is_some());
+    let later = T0 + ABSOLUTE_NS + 31 * MINUTE_NS;
+    Sessions::keeping(store(), later).sweep(later);
+    assert_eq!(
+        rows(&url),
+        vec![(
+            "ada".into(),
+            "ended".into(),
+            "absolute".into(),
+            T0 + ABSOLUTE_NS
+        )]
+    );
+}
+
+/// A row a release before kept, without the bounds or a sign-in's begin:
+/// read as counted by the ruled bounds, which is all it counted by, and as
+/// begun at its start, the stricter check.
+#[test]
+fn a_row_kept_before_migration_20_reads_as_counted_by_the_ruled_bounds_and_begun_at_its_start() {
+    use session::SessionStore;
+    let (url, database) = migrated("session_counted_default");
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO dashboard_browser_session
+                 (session_hash, subject, display_name, directory_groups,
+                  signed_in_at_ns, last_seen_at_ns)
+             VALUES ('h', 'ada', 'Ada', '{}', $1, $1)",
+            &[&T0],
+        )
+        .unwrap();
+    let kept = session::InPostgres::on(database.clone())
+        .kept("h")
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.counted, session::Counted::by(&SessionBounds::RULED, 0));
+    assert_eq!(
+        (kept.sign_in_began_at_ns, kept.sign_in_began_ns()),
+        (0, T0),
+        "and its sign-in as begun at its start"
+    );
+
+    // One through a provider keeps when its sign-in began.
+    let sessions = Sessions::keeping(Arc::new(session::InPostgres::on(database.clone())), T0);
+    let key = sessions.start_begun_at("ada", "Ada", vec![], T0, T0 - 3 * MINUTE_NS / 2);
+    let kept = session::InPostgres::on(database.clone())
+        .kept(&meridian_dashboard_bin::terminal::hashed(&key))
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.sign_in_began_ns(), T0 - 3 * MINUTE_NS / 2);
+}
+
 #[test]
 fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
     let (url, database) = migrated("session_extension");
@@ -60,7 +198,10 @@ fn an_extension_on_one_replica_stands_on_another_past_the_old_end() {
         .unwrap());
     let past = T0 + ABSOLUTE_NS + MINUTE_NS;
     let found = b.find(&key, past).expect("the extension stands");
-    assert_eq!(found.absolute_ends_at_ns(), near + ABSOLUTE_NS);
+    assert_eq!(
+        SessionBounds::RULED.absolute_end(&found),
+        near + ABSOLUTE_NS
+    );
     assert_eq!(found.directory_groups, vec!["desk".to_string()]);
     b.sweep(past);
     assert_eq!(
@@ -156,4 +297,28 @@ fn a_reset_records_each_session_it_ends_and_the_records_hold_no_token_or_name() 
     assert_eq!(count(&url, "dashboard_session_record"), 3);
     sessions.sweep(T0 + RECORDS_KEPT_NS + MINUTE_NS);
     assert_eq!(count(&url, "dashboard_session_record"), 0);
+}
+
+/// "Stay signed in" through a provider holds its state, nonce and verifier
+/// in flight under a kind of its own, which the table takes, and which one
+/// copy puts and another spends once, as a sign-in's.
+#[test]
+fn an_extension_in_flight_is_held_and_spent_once_across_copies() {
+    use meridian_dashboard_bin::in_flight::{InFlightStore, InPostgres};
+    use serde_json::json;
+    const EXTENSION: &str = "extension";
+    let (_url, database) = migrated("extension_in_flight");
+    let (one, other) = (
+        InPostgres::on(database.clone()),
+        InPostgres::on(database.clone()),
+    );
+    let held = json!({"verifier": "v", "nonce": "n", "session": "hash"});
+    one.put(EXTENSION, "the-state", &held, T0 + MINUTE_NS, 10)
+        .expect("the table takes an extension's kind");
+    assert_eq!(other.take(EXTENSION, "the-state", T0).unwrap(), Some(held));
+    assert_eq!(
+        one.take(EXTENSION, "the-state", T0).unwrap(),
+        None,
+        "spent once"
+    );
 }

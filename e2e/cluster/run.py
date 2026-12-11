@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 
 import rollout
+import staying
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import chart_restricted  # noqa: E402
@@ -434,8 +435,9 @@ def get(path, cookies):
     return ""
 
 
-def fetch(method, url, cookies, fields=None):
-    """One request, as a browser would make it, following nothing.
+def fetch(method, url, cookies, fields=None, sent=None):
+    """One request, as a browser would make it, following nothing; `sent`
+    any headers a browser adds, such as its Fetch Metadata.
 
     `host.docker.internal` is what the pod calls this machine, and a real
     provider's issuer is one name everybody resolves. This machine does not
@@ -454,7 +456,8 @@ def fetch(method, url, cookies, fields=None):
     else:
         target, headers = here(url)
     data = urllib.parse.urlencode(fields).encode() if fields is not None else None
-    request = urllib.request.Request(target, data=data, method=method, headers=headers)
+    request = urllib.request.Request(target, data=data, method=method,
+                                     headers={**headers, **(sent or {})})
     if cookies:
         request.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
 
@@ -1050,6 +1053,8 @@ spec:
             not administers(get("/", session), published),
             f"and is not an administrator, being outside the group the wizard named",
         )
+    if SIGN_IN == "oidc" and not UPGRADE_FROM:
+        staying.stays_signed_in(s, fetch, psql, WIZARD)
 
     if UPGRADE_FROM:
         # A plugin as the launcher leaves one, made before the upgrade so the

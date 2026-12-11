@@ -37,14 +37,21 @@ function facts(now, idleIn, absoluteIn) {
 }
 
 /// A page with the script loaded: `respond(path, method, now)` answers each
-/// request (a value, or a thrown error for a network failure).
-function page({ warningPage = false, respond }) {
+/// request (a value, or a thrown error for a network failure). `stayedPage`
+/// is the outcome the window a provider was asked in shows, if it is that
+/// window's page.
+function page({ warningPage = false, stayedPage = null, respond }) {
   let now = START;
   let nextId = 1;
   const timers = new Map();
   const sent = [];
   const went = [];
   const listeners = {};
+  const opened = [];
+  const submitted = [];
+  const posted = [];
+  const channels = [];
+  let closed = false;
   const element = (tag) => {
     const el = {
       tag,
@@ -55,7 +62,16 @@ function page({ warningPage = false, respond }) {
       innerHTML: "",
       setAttribute() {},
       appendChild(child) { this.children.push(child); },
-      querySelector() { return null; },
+      removeChild(child) { this.children = this.children.filter((c) => c !== child); },
+      submit() {
+        submitted.push({ method: this.method, action: this.action, target: this.target,
+          fields: Object.fromEntries(this.children.map((c) => [c.name, c.value])) });
+      },
+      // The overlay's button, once it is drawn.
+      querySelector(sel) {
+        if (sel === "[data-stay]" && this.innerHTML.includes("data-stay")) return (this.button ||= {});
+        return null;
+      },
     };
     Object.defineProperty(el, "textContent", {
       get() { return el._text; },
@@ -76,13 +92,16 @@ function page({ warningPage = false, respond }) {
     querySelector(sel) {
       if (sel.includes('input[name="form_token"]')) return { value: "FORM" };
       if (sel === "[data-session-warning]") return warningPage ? warning : null;
+      if (sel === "[data-session-stayed]") return stayedPage ? { getAttribute: () => stayedPage } : null;
       return null;
     },
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
   };
+  // As a browser runs them: a delay past 2^31-1 ms runs at once.
   const later = (fn, ms, every) => {
     const id = nextId++;
-    timers.set(id, { at: now + Math.max(0, ms || 0), fn, every });
+    const delay = ms > 2147483647 ? 0 : Math.max(0, ms || 0);
+    timers.set(id, { at: now + delay, fn, every: every > 2147483647 ? 1 : every });
     return id;
   };
   const context = {
@@ -100,7 +119,13 @@ function page({ warningPage = false, respond }) {
     clearTimeout: (id) => timers.delete(id),
     clearInterval: (id) => timers.delete(id),
     location: { assign: (to) => went.push(to), replace: (to) => went.push(to) },
-    BroadcastChannel: class { postMessage() {} },
+    BroadcastChannel: class {
+      constructor() { channels.push(this); }
+      postMessage(message) { posted.push(message); }
+    },
+    encodeURIComponent,
+    open(url, name, features) { opened.push({ url, name, features }); return {}; },
+    close() { closed = true; },
     fetch(path, init = {}) {
       const method = init.method || "GET";
       sent.push({ path, method, at: now });
@@ -119,7 +144,18 @@ function page({ warningPage = false, respond }) {
   return {
     sent,
     went,
+    opened,
+    submitted,
+    posted,
+    closed: () => closed,
     settle,
+    /// The overlay, as the person sees it.
+    overlay: () => document.body.children.find((el) => el.className === "session-warning"),
+    /// A message from another of the origin's pages.
+    async hear(message) {
+      channels.forEach((channel) => channel.onmessage && channel.onmessage({ data: message }));
+      await settle();
+    },
     now: () => now,
     touches: () => sent.filter((r) => r.path === "/.meridian/touch").length,
     /// The clock moved on by `ms`, every timer due on the way run in turn.
@@ -231,3 +267,100 @@ for (const [name, what, fail] of [
     assert.ok(shown.touches() > after, "the touches stopped once answered");
   });
 }
+
+// ── Through a provider: the press asks it in a window of its own ───────────
+
+/// Facts five minutes from the 12 hours, on a deployment that asks a
+/// provider.
+function throughProvider(now) {
+  return { ...facts(now, 30 * MINUTE, 5 * MINUTE), opens_directory: true };
+}
+
+test("on_a_provider_stay_signed_in_opens_a_small_window_and_posts_the_press_into_it", async () => {
+  const shown = page({ respond: (path, method, now) => answer(200, throughProvider(now)) });
+  await shown.settle();
+  const box = shown.overlay();
+  assert.ok(box && !box.hidden, "no warning drawn");
+  assert.ok(box.innerHTML.includes("Stay signed in"), box.innerHTML);
+  box.button.onclick();
+  await shown.settle();
+  assert.deepEqual(shown.opened.map((w) => w.name), ["meridian-stay-signed-in"]);
+  assert.ok(shown.opened[0].features.includes("popup"), shown.opened[0].features);
+  assert.deepEqual(shown.submitted, [{ method: "post", action: "/stay-signed-in",
+    target: "meridian-stay-signed-in", fields: { form_token: "FORM" } }]);
+  assert.ok(!shown.sent.some((r) => r.path === "/stay-signed-in"), "a script pressed for the window");
+});
+
+test("the_providers_window_tells_the_origins_pages_what_came_of_it_and_closes", async () => {
+  const shown = page({
+    stayedPage: "extended",
+    respond: (path, method, now) => answer(200, facts(now, 30 * MINUTE, 12 * 60 * MINUTE)),
+  });
+  await shown.settle();
+  assert.deepEqual(shown.sent.map((r) => [r.method, r.path]), [["GET", "/session"]], "it touched");
+  assert.equal(shown.posted.length, 1);
+  assert.equal(shown.posted[0].stayed, "extended");
+  assert.equal(shown.posted[0].facts.absolute_ends_at_ms, START + 12 * 60 * MINUTE);
+  assert.ok(shown.closed(), "the window stayed open");
+});
+
+test("a_refusal_from_the_providers_window_offers_signing_in_again", async () => {
+  const shown = page({ respond: (path, method, now) => answer(200, throughProvider(now)) });
+  await shown.settle();
+  await shown.hear({ facts: throughProvider(shown.now()), stayed: "not_confirmed" });
+  const box = shown.overlay();
+  assert.ok(box.innerHTML.includes("The directory did not confirm you."), box.innerHTML);
+  assert.ok(box.innerHTML.includes("Sign in again as Ada Park"), box.innerHTML);
+  assert.ok(!box.innerHTML.includes("data-stay"), box.innerHTML);
+  assert.deepEqual(shown.went, [], "a refusal ended nothing");
+});
+
+test("a_refusal_is_said_for_the_end_it_was_refused_at_not_for_the_next_session", async () => {
+  // Five minutes from the 12 hours, until another tab signs in again.
+  let end = START + 5 * MINUTE;
+  const shown = page({
+    respond: (path, method, now) =>
+      answer(200, { ...facts(now, 30 * MINUTE, end - now), opens_directory: true }),
+  });
+  await shown.settle();
+  await shown.hear({ facts: throughProvider(shown.now()), stayed: "not_confirmed" });
+  assert.ok(!shown.overlay().innerHTML.includes("data-stay"), shown.overlay().innerHTML);
+  // Signed in again in another tab: the same cookie, a new session's end.
+  end = shown.now() + 12 * 60 * MINUTE;
+  await shown.advance(12 * 60 * MINUTE - 10 * MINUTE);
+  const box = shown.overlay();
+  assert.ok(box && !box.hidden, "no warning drawn before the new end");
+  assert.ok(box.innerHTML.includes("data-stay"), box.innerHTML);
+  assert.ok(!box.innerHTML.includes("did not confirm"), box.innerHTML);
+});
+
+test("a_warning_page_says_what_the_providers_window_came_to", async () => {
+  const shown = page({
+    warningPage: true,
+    respond: (path, method, now) => answer(200, throughProvider(now)),
+  });
+  await shown.settle();
+  await shown.hear({ stayed: "another_person" });
+  assert.deepEqual(shown.went, ["/session/warning?said=another_person"]);
+});
+
+// ── Sessions until sign-out, in a development deployment ─────────────────────
+// Decisions/015, amended 2026-12-10: both ends 400 days away, far past what a
+// browser's timer holds.
+
+test("an_end_400_days_away_draws_no_warning_and_sends_nobody_to_sign_in", async () => {
+  const DAY = 24 * 60 * MINUTE;
+  for (const warningPage of [false, true]) {
+    const shown = page({
+      warningPage,
+      respond: (path, method, now) => answer(200, facts(now, 400 * DAY, 400 * DAY)),
+    });
+    await shown.settle();
+    await shown.advance(6 * 60 * MINUTE);
+    assert.deepEqual(shown.went, [], "sent to sign-in with 400 days to go");
+    const overlay = shown.overlay();
+    assert.ok(!overlay || overlay.hidden, "a warning drawn with 400 days to go");
+    if (!warningPage) assert.ok(shown.touches() >= 72, `the touches stopped: ${shown.touches()}`);
+  }
+});
+

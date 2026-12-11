@@ -101,6 +101,12 @@ spec:
             - name: MERIDIAN_DEVELOPMENT
               value: "true"
             {{- end }}
+            {{- if .Values.dashboard.sessionsUntilSignOut }}
+            # Sessions until sign-out, development alone (decisions/015,
+            # amended 2026-12-10): the dashboard refuses it without the above.
+            - name: MERIDIAN_SESSIONS_UNTIL_SIGN_OUT
+              value: "true"
+            {{- end }}
             {{- if and .Values.ingress.enabled .Values.ingress.host }}
             # The address the Ingress serves, which the wizard offers rather
             # than asks for. What the wizard is told is still what is used.

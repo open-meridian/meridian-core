@@ -10,6 +10,10 @@ a stand-in now (fake_idp.py).
   H  a callback whose state was not the one this browser started with
   I  signing in again: the hint, the same person, and somebody else with the
      first person's session at the provider still alive
+  S  staying signed in: "Stay signed in" asks the provider with prompt=none in
+     a window of its own, and extends only on the session's own person,
+     authenticated no earlier than the session's sign-in (phases stay-begin,
+     then stay once the make target has moved the session near its 12 hours)
 """
 import base64
 import json
@@ -214,10 +218,124 @@ def again_phase():
     check(out.status == 303 and hint_of(ada) is None, f"sign out clears the hint: {out.status}")
 
 
+KEPT = os.path.join(os.environ.get("E2E_STATE", "/state"), "oidc-stay.json")
+HOUR_MS = 3600 * 1000
+
+
+def stay_begin_phase():
+    say("S: two people signed in, their sessions at the provider kept")
+    ada, ada_provider = Browser(), Browser()
+    _, _, back = through(ada, ada_provider, "/sign-in")
+    check(back is not None and back.status == 303, "Ada signs in")
+    Browser().post(IDP + "/e2e/type", {"person": "ben"})
+    ben, ben_provider = Browser(), Browser()
+    _, _, back = through(ben, ben_provider, "/sign-in")
+    check(back is not None and back.status == 303, "Ben signs in")
+    with open(KEPT, "w") as kept:
+        json.dump({"ada": ada.cookies, "ada_provider": ada_provider.cookies,
+                   "ben_provider": ben_provider.cookies}, kept)
+
+
+def facts_of(browser):
+    answer = browser.get(dash("/session"))
+    return json.loads(answer.body) if answer.status == 200 else None
+
+
+def warning_token(browser):
+    page = browser.get(dash("/session/warning"))
+    found = re.search(r'name="form_token" value="([^"]+)"', page.body)
+    return page, found.group(1) if found else ""
+
+
+def pressed(browser, provider):
+    """"Stay signed in" pressed in the small window: its hop to the provider
+    in `provider`'s cookies, and the answer's callback in `browser`'s."""
+    _, token = warning_token(browser)
+    press = browser.post(dash("/stay-signed-in"), {"form_token": token})
+    if press.status != 303 or "/authorize" not in (press.location or ""):
+        return press, None, None
+    at_provider = provider.get(press.location)
+    if at_provider.status != 302:
+        return press, at_provider, None
+    return press, at_provider, browser.get(at_provider.location)
+
+
+def stayed(page):
+    found = re.search(r'data-session-stayed="([a-z_]+)"', page.body if page else "")
+    return found.group(1) if found else None
+
+
+def stay_phase():
+    with open(KEPT) as kept:
+        kept = json.load(kept)
+    ada = Browser(kept["ada"])
+    before = facts_of(ada)
+    check(before is not None and before["absolute_ends_at_ms"] - before["now_ms"] < 10 * 60000,
+          f"Ada's session is within 10 minutes of its 12 hours: {before}")
+    page, _ = warning_token(ada)
+    check('target="meridian-stay-signed-in" data-session-window' in page.body,
+          f"the warning's press opens a window of its own: {page.status}")
+
+    say("S: no session at the provider -- it says login_required, nothing changes")
+    press, at_provider, back = pressed(ada, Browser())
+    check(asked(press.location, "prompt") == ["none"]
+          and asked(press.location, "max_age") == [str(7 * 24 * 3600)]
+          and asked(press.location, "login_hint") == ["8812@example.org"]
+          and asked(press.location, "code_challenge_method") == ["S256"],
+          f"the provider is asked silently, with the hint, max_age the cap: {press.location}")
+    check(at_provider is not None and "error=login_required" in (at_provider.location or ""),
+          f"the provider would have to ask: {at_provider.location if at_provider else None}")
+    check(back is not None and back.status == 200 and stayed(back) == "not_confirmed"
+          and "Sign in again as Ada Park" in back.body,
+          f"the window says so, and offers signing in again: {stayed(back)}")
+    after = facts_of(ada)
+    check(after is not None and after["absolute_ends_at_ms"] == before["absolute_ends_at_ms"],
+          f"her session's end did not move, and it did not end: {after}")
+
+    say("S: somebody else's session at the provider -- refused, groups and end kept")
+    _, _, back = pressed(ada, Browser(kept["ben_provider"]))
+    check(stayed(back) == "another_person", f"another person: {stayed(back)}")
+    check(signed_in_as(home(ada)) == "Ada Park", "still Ada's session")
+
+    say("S: Ada's own, but authenticated before this session's sign-in -- refused")
+    Browser().post(IDP + "/e2e/authenticated", {"person": "8812", "ago": str(13 * 3600)})
+    _, _, back = pressed(ada, Browser(kept["ada_provider"]))
+    check(stayed(back) == "before_sign_in", f"before the sign-in: {stayed(back)}")
+    after = facts_of(ada)
+    check(after["absolute_ends_at_ms"] == before["absolute_ends_at_ms"], "the end did not move")
+
+    say("S: Ada's own session at the provider -- extended, nobody signed in again")
+    Browser().post(IDP + "/e2e/authenticated", {"person": "8812", "ago": "60"})
+    held = ada.cookies.get("meridian_session")
+    signed_before = marker(ada)
+    _, _, back = pressed(ada, Browser(kept["ada_provider"]))
+    check(back is not None and back.status == 200 and stayed(back) == "extended",
+          f"extended: {stayed(back)}")
+    after = facts_of(ada)
+    check(after is not None and after["absolute_ends_at_ms"] - after["now_ms"] > 11 * HOUR_MS,
+          f"her session now ends 12 hours on: {after}")
+    check(ada.cookies.get("meridian_session") == held and marker(ada) == signed_before,
+          "the same session: its token and marker stayed")
+
+    say("S: a fresh session asks no provider")
+    fresh, provider = Browser(), Browser(kept["ada_provider"])
+    _, _, back = through(fresh, provider, "/sign-in")
+    _, token = warning_token(fresh)
+    press = fresh.post(dash("/stay-signed-in"), {"form_token": token})
+    check(press.status == 200 and stayed(press) == "not_yet",
+          f"outside the warning window, said at once: {press.status} {press.location}")
+
+
 def main():
     wait_dashboard()
-    main_phase()
-    again_phase()
+    phase = sys.argv[1] if len(sys.argv) > 1 else "main"
+    if phase == "stay-begin":
+        stay_begin_phase()
+    elif phase == "stay":
+        stay_phase()
+    else:
+        main_phase()
+        again_phase()
     if FAILURES:
         say("")
         say(f"e2e-dashboard-oidc FAILED: {len(FAILURES)}")

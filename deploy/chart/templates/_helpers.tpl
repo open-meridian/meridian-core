@@ -111,6 +111,11 @@ the operator the same thing far less clearly.
 {{- if and (not .Values.key.existingSecret) (not .Values.key.generate) -}}
 {{- fail "key.generate is off and key.existingSecret names nothing, so this deployment has no way to get a key. Leave key.generate on to have the conductor make its own inside the cluster, or name a secret holding one." -}}
 {{- end -}}
+{{- /* Decisions/015, amended 2026-12-10: sessions until sign-out are a
+       development deployment's alone, a second opt-in beside it. */ -}}
+{{- if and .Values.dashboard.sessionsUntilSignOut (not .Values.development) -}}
+{{- fail "dashboard.sessionsUntilSignOut is on and development is not: sessions that last until sign-out are for a development deployment alone. Turn dashboard.sessionsUntilSignOut off, or install the deployment for development (development: true)." -}}
+{{- end -}}
 {{- /* Ruling 1074: the HA profile's conductor has a standby, and a key the
        conductor generated into a volume is mounted on one node at a time. */ -}}
 {{- if and (eq (include "meridian-runtime.profile" .) "ha") (not .Values.key.existingSecret) -}}

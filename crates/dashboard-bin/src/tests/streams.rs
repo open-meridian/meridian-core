@@ -35,7 +35,8 @@ use crate::plugins::Plugins;
 use crate::records::RecordsCache;
 use crate::router::router;
 use crate::session::{
-    InMemory, Resumed, Session, SessionStore, Sessions, ABSOLUTE_NS, EXTENSION_CAP_NS, IDLE_NS,
+    InMemory, Resumed, Session, SessionBounds, SessionStore, Sessions, ABSOLUTE_NS,
+    EXTENSION_CAP_NS, IDLE_NS,
 };
 use crate::signing::Signer;
 
@@ -186,6 +187,16 @@ struct Harness {
 /// the test steps keeping its sessions in `table`, and Ada signed in with
 /// the session `key`, or one started now.
 async fn harness(table: Arc<Table>, clock: Arc<ManualClock>, key: Option<String>) -> Harness {
+    harness_by(table, clock, key, SessionBounds::RULED).await
+}
+
+/// The same, its sessions counted by `bounds`.
+async fn harness_by(
+    table: Arc<Table>,
+    clock: Arc<ManualClock>,
+    key: Option<String>,
+    bounds: SessionBounds,
+) -> Harness {
     let streams = Streams::default();
     let serving = streams.clone();
     let plugin = Router::new().fallback(move || {
@@ -272,7 +283,7 @@ async fn harness(table: Arc<Table>, clock: Arc<ManualClock>, key: Option<String>
     let now = clock.now_ns();
     let cache = Arc::new(RecordsCache::default());
     cache.store(records(&[INSTANCE], &["ACC-1", "ACC-2"]), now);
-    let sessions = Arc::new(Sessions::keeping(Arc::clone(&table) as _, now));
+    let sessions = Arc::new(Sessions::keeping_by(Arc::clone(&table) as _, now, bounds));
     let key = key.unwrap_or_else(|| sessions.start(ADA, "Ada", vec![], now));
     let app = Arc::new(App {
         admin: Arc::new(crate::admin::Admin {
@@ -517,6 +528,11 @@ async fn ten_seconds_from_the_cap() -> Harness {
 /// A harness with Ada signed in `started_ago`, extended `extended_ago`
 /// before now when not 0, and used just now.
 async fn signed_in_ago(started_ago: i64, extended_ago: i64) -> Harness {
+    signed_in_ago_by(started_ago, extended_ago, SessionBounds::RULED).await
+}
+
+/// The same, its sessions counted by `bounds`.
+async fn signed_in_ago_by(started_ago: i64, extended_ago: i64, bounds: SessionBounds) -> Harness {
     let clock = Arc::new(ManualClock::at(SystemClock.now_ns()));
     let now = clock.now_ns();
     let key = crate::session::token();
@@ -533,11 +549,13 @@ async fn signed_in_ago(started_ago: i64, extended_ago: i64) -> Harness {
             0
         },
         form_token: String::new(),
+        counted: crate::session::Counted::by(&bounds, now - started_ago),
+        sign_in_began_at_ns: 0,
     };
     table
         .keep(&crate::terminal::hashed(&key), &session)
         .unwrap();
-    harness(table, clock, Some(key)).await
+    harness_by(table, clock, Some(key), bounds).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -577,6 +595,36 @@ async fn a_plugin_hosts_cookie_lasts_as_long_as_the_session_it_came_from_may() {
     assert!(
         h.clock.now_ns() + age * SECOND_NS >= started + EXTENSION_CAP_NS,
         "the host's cookie ends before its session can: {set}"
+    );
+}
+
+/// Sessions until sign-out, in a development deployment (decisions/015,
+/// amended 2026-12-10): the check of a response still open counts by the
+/// same bounds, so the 7-day cap ends no stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_sessions_until_sign_out_an_open_stream_survives_day_7() {
+    let h = signed_in_ago_by(
+        EXTENSION_CAP_NS - 10 * SECOND_NS,
+        0,
+        SessionBounds::UNTIL_SIGN_OUT,
+    )
+    .await;
+    let mut open = h.open().await;
+    h.read_again(30 * SECOND_NS);
+    h.read_again(30 * SECOND_NS);
+    h.send("still\n");
+    assert_eq!(open.next().await, Some(Ok("still\n".into())));
+    assert_eq!(h.streams.let_go.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_sessions_until_sign_out_a_plugin_hosts_cookie_carries_400_days() {
+    let clock = Arc::new(ManualClock::at(SystemClock.now_ns()));
+    let h = harness_by(Arc::default(), clock, None, SessionBounds::UNTIL_SIGN_OUT).await;
+    let set = h.enter_set().await;
+    assert!(
+        set.contains(&format!("Max-Age={};", 400 * 24 * 60 * 60)),
+        "{set}"
     );
 }
 

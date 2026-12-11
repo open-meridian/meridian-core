@@ -15,6 +15,17 @@
 //! withdrawn, and its `auth_time` gives it away (decisions/015). No refresh
 //! token is asked for or kept.
 //!
+//! # Staying signed in, the one exception
+//!
+//! "Stay signed in" (decisions/015, amended 2026-12-09) asks the provider
+//! with `prompt=none`, so a provider's own session is enough, for an
+//! extension only: [`Oidc::begin_extension`] and [`Oidc::finish_extension`].
+//! Bound as a sign-in is (state, nonce, PKCE), under an in-flight kind of its
+//! own and to the session it was begun for; `max_age` set to the 7-day cap.
+//! Whether its answer is accepted -- the same person, authenticated no
+//! earlier than the moment the session's own fresh sign-in began -- is the
+//! caller's to judge against that session. Every sign-in is still fresh.
+//!
 //! # What is kept
 //!
 //! The directory's word reduces at once to three things: a deployment-local
@@ -77,6 +88,9 @@ pub struct Identity {
     /// The name the directory knows the person by, for the sign-in hint in
     /// their browser: never kept here, and deciding nothing.
     pub login_name: Option<String>,
+    /// When the sign-in it answers began, by this dashboard's clock; 0 for
+    /// an extension's answer.
+    pub sign_in_began_at_ns: i64,
 }
 
 type Provider = CoreClient<
@@ -92,6 +106,24 @@ struct Pending {
     verifier: PkceCodeVerifier,
     nonce: Nonce,
     started_at_ns: i64,
+    /// For an extension: the hash of the session it was begun for.
+    session: Option<String>,
+}
+
+/// An extension begun and come back: the session it was begun for, by its
+/// token's hash, and what its answer needs to be exchanged.
+pub struct Extending {
+    pub session: String,
+    pending: Pending,
+}
+
+/// What the provider answered an extension with, verified as a sign-in's
+/// token is. Not yet accepted: that is judged against the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub identity: Identity,
+    /// When the person last authenticated at the provider.
+    pub authenticated_at_ns: Option<i64>,
 }
 
 pub struct Oidc {
@@ -113,11 +145,15 @@ const MOST_PENDING: usize = 4_096;
 
 impl Pending {
     fn held(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut held = serde_json::json!({
             "verifier": self.verifier.secret(),
             "nonce": self.nonce.secret(),
             "started_at_ns": self.started_at_ns,
-        })
+        });
+        if let Some(session) = &self.session {
+            held["session"] = serde_json::json!(session);
+        }
+        held
     }
 
     fn from_held(held: &serde_json::Value) -> Option<Pending> {
@@ -125,6 +161,7 @@ impl Pending {
             verifier: PkceCodeVerifier::new(held["verifier"].as_str()?.to_string()),
             nonce: Nonce::new(held["nonce"].as_str()?.to_string()),
             started_at_ns: held["started_at_ns"].as_i64()?,
+            session: held["session"].as_str().map(str::to_string),
         })
     }
 }
@@ -204,6 +241,48 @@ impl Oidc {
     /// directory may answer as anybody, and whoever it answers as is who
     /// signs in. Every sign-in still asks afresh, hint or none.
     pub fn begin(&self, now_ns: i64, hint: Option<&str>) -> (String, String) {
+        self.start(
+            kind::SIGN_IN,
+            CoreAuthPrompt::Login,
+            Duration::ZERO,
+            hint,
+            None,
+            now_ns,
+        )
+    }
+
+    /// Start an extension of the session whose token hashes to `session`
+    /// ("Stay signed in", decisions/015 as amended 2026-12-09): the
+    /// provider asked with `prompt=none`, to answer from its own session
+    /// without asking the person anything, and `max_age` set to the cap,
+    /// so it must say when the person authenticated. `hint` as for
+    /// [`Oidc::begin`]. Where to send the browser, and the state.
+    pub fn begin_extension(
+        &self,
+        now_ns: i64,
+        hint: Option<&str>,
+        session: &str,
+        cap: Duration,
+    ) -> (String, String) {
+        self.start(
+            kind::EXTENSION,
+            CoreAuthPrompt::None,
+            cap,
+            hint,
+            Some(session.to_string()),
+            now_ns,
+        )
+    }
+
+    fn start(
+        &self,
+        what: &str,
+        prompt: CoreAuthPrompt,
+        max_age: Duration,
+        hint: Option<&str>,
+        session: Option<String>,
+        now_ns: i64,
+    ) -> (String, String) {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let provider = self.current();
         let mut request = provider
@@ -215,8 +294,8 @@ impl Oidc {
             .add_scope(Scope::new("profile".into()))
             .add_scope(Scope::new("email".into()))
             .set_pkce_challenge(challenge)
-            .add_prompt(CoreAuthPrompt::Login)
-            .set_max_age(Duration::ZERO);
+            .add_prompt(prompt)
+            .set_max_age(max_age);
         if let Some(hint) = hint.and_then(crate::hint::bounded) {
             request = request.set_login_hint(LoginHint::new(hint));
         }
@@ -225,10 +304,11 @@ impl Oidc {
             verifier,
             nonce,
             started_at_ns: now_ns,
+            session,
         };
         let kept = crate::session::blocking(|| {
             self.pending.put(
-                kind::SIGN_IN,
+                what,
                 state.secret(),
                 &pending.held(),
                 now_ns + PENDING_NS,
@@ -237,8 +317,8 @@ impl Oidc {
         });
         if let Err(failed) = kept {
             // Its callback will be refused as not started here, and the
-            // person starts again: no sign-in proceeds unbound.
-            tracing::warn!("a sign-in in flight was not kept: {failed}");
+            // person starts again: nothing proceeds unbound.
+            tracing::warn!("a {what} in flight was not kept: {failed}");
         }
         (url.to_string(), state.secret().clone())
     }
@@ -254,7 +334,52 @@ impl Oidc {
         if now_ns - pending.started_at_ns > PENDING_NS {
             return Err("this sign-in took too long; start again".into());
         }
+        let started_at_ns = pending.started_at_ns;
+        let answered = self.exchanged(pending, code).await?;
+        let authenticated_at = answered
+            .authenticated_at_ns
+            .ok_or("the directory did not say when this person authenticated")?;
+        fresh(authenticated_at, started_at_ns)?;
+        Ok(Identity {
+            sign_in_began_at_ns: started_at_ns,
+            ..answered.identity
+        })
+    }
 
+    /// The extension a state was begun for, spent: used once, whatever
+    /// comes of it. `None` where the state is no extension's -- a sign-in's,
+    /// one already used, or one that took too long.
+    pub fn take_extension(&self, state: &str, now_ns: i64) -> Result<Option<Extending>, String> {
+        let held = crate::session::blocking(|| self.pending.take(kind::EXTENSION, state, now_ns))
+            .map_err(|failed| {
+            format!("the extensions in flight could not be read: {failed}")
+        })?;
+        Ok(held
+            .as_ref()
+            .and_then(Pending::from_held)
+            .filter(|pending| now_ns - pending.started_at_ns <= PENDING_NS)
+            .and_then(|pending| {
+                Some(Extending {
+                    session: pending.session.clone()?,
+                    pending,
+                })
+            }))
+    }
+
+    /// Exchange an extension's code and verify its token as a sign-in's is:
+    /// PKCE, the nonce, the keys, the audience. What it says is returned for
+    /// the caller to judge against the session; freshness is not asked of it.
+    pub async fn finish_extension(
+        &self,
+        extending: Extending,
+        code: &str,
+    ) -> Result<Answered, String> {
+        self.exchanged(extending.pending, code).await
+    }
+
+    /// Exchange a code under `pending`'s verifier and verify the ID token
+    /// against its nonce, reading the keys again once before refusing.
+    async fn exchanged(&self, pending: Pending, code: &str) -> Result<Answered, String> {
         let client = self.http.clone();
         let tokens = self
             .current()
@@ -284,7 +409,7 @@ impl Oidc {
         };
         // Once more with fresh keys before refusing: a token signed with a key
         // the directory rotated in since the last read is not a bad token.
-        let (issuer, subject, authenticated_at) = match verify(&self.current()) {
+        let (issuer, subject, authenticated_at_ns) = match verify(&self.current()) {
             Ok(verified) => verified,
             Err(first) => {
                 tracing::info!("{first}; reading the directory's keys again");
@@ -293,18 +418,18 @@ impl Oidc {
             }
         };
 
-        let authenticated_at =
-            authenticated_at.ok_or("the directory did not say when this person authenticated")?;
-        fresh(authenticated_at, pending.started_at_ns)?;
-
         // The token verified above; its payload is read again only for the
         // two claims the core claim set does not name.
         let payload = raw_payload(&id_token.to_string())?;
-        Ok(Identity {
-            subject: format!("{issuer}|{subject}"),
-            display_name: display_name(&payload, &subject),
-            groups: groups(&payload, &self.groups_claim),
-            login_name: crate::hint::login_name(&payload),
+        Ok(Answered {
+            identity: Identity {
+                subject: format!("{issuer}|{subject}"),
+                display_name: display_name(&payload, &subject),
+                groups: groups(&payload, &self.groups_claim),
+                login_name: crate::hint::login_name(&payload),
+                sign_in_began_at_ns: 0,
+            },
+            authenticated_at_ns,
         })
     }
 }
