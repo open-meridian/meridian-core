@@ -1,6 +1,6 @@
 # S6: each file's transactions opened outside the one helper (tools/code_structure.py transactions).
 # Lowered as each store moves onto it; never raised, and a file not listed has none (CLAUDE.md, "Code structure").
-crates/bor/src/postgres.rs	25
+crates/bor/src/postgres.rs	12
 crates/changes/src/captured.rs	5
 crates/changes/src/integrity.rs	1
 crates/config/src/postgres.rs	19
