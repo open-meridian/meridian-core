@@ -27,7 +27,11 @@ use crate::{captured, transaction, FENCED};
 /// schema the test isolates (a takeover raises its database's epoch).
 pub trait Writes {
     /// The store's writes the suite runs, by name: at the least one for
-    /// each way its code reaches a table its change log captures.
+    /// each way its code reaches a table its change log captures. The suite
+    /// cannot tell a list that leaves some out: a hook may list one write.
+    /// That every captured write is named is S6's (`make check-transactions`:
+    /// a captured store writes a captured table only through `write_named`),
+    /// so the suite needs one write a way to prove the way (re-review R5).
     fn names(&self) -> Vec<&'static str>;
 
     /// Open the writer: a store on a database or schema of its own, reached
@@ -91,6 +95,7 @@ pub fn suite(url: &str, captured: Option<&captured::Spec>, store: &mut dyn Write
         a_writers_names_last_its_transaction_only(&mut client, spec);
     }
     the_stores_own_writes_name_their_writer_and_are_fenced(&mut client, store);
+    the_idle_check_sees_a_named_connection_in_a_transaction(&mut client, url);
 }
 
 /// How many of the connections named `application_name` are not idle: in a
@@ -171,6 +176,37 @@ fn the_stores_own_writes_name_their_writer_and_are_fenced(
             "conformance (rule 2): {name}, refused, left its writer's connection in a transaction"
         );
     }
+}
+
+/// The positive control of the idle check the writes are held to (re-review
+/// R5): a connection reached at [`named`]'s URL and left in a transaction is
+/// counted, and is not once it ends. Without it a name the server never
+/// applied would count nothing, and every write would pass for idle.
+fn the_idle_check_sees_a_named_connection_in_a_transaction(client: &mut Client, url: &str) {
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let application = format!("conformance-control-{}-{opened}", std::process::id());
+    let mut held = Client::connect(&named(url, &application), NoTls)
+        .expect("conformance: the control's connection is made");
+    let counted = transaction::read(
+        &mut held,
+        |e| e,
+        |tx| {
+            tx.batch_execute("SELECT 1")?;
+            Ok(not_idle(client, &application))
+        },
+    )
+    .expect("conformance: the control's transaction ends");
+    assert_eq!(
+        counted, 1,
+        "conformance (rule 2): the idle check does not see a connection named {application} \
+         left in a transaction, so it could not see a write's"
+    );
+    assert_eq!(
+        not_idle(client, &application),
+        0,
+        "conformance (rule 2): the control's connection, its transaction ended, is not idle"
+    );
 }
 
 fn a_transaction_its_statements_left_never_goes_back_open(client: &mut Client) {
