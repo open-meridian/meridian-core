@@ -395,12 +395,13 @@ async fn heartbeat(client: async_nats::Client) {
         match answered(&client, &inbox, &mut back, sent).await {
             Heard::Back => {}
             Heard::Gone => return,
-            Heard::Silent if client.connection_state() == State::Connected => {
+            Heard::Silent(connection) if client.connection_state() == State::Connected => {
                 // Asked once, the library has the asking, in its turn. A
                 // second, behind what the client queued since, is taken
-                // by its next connection (review 231c, finding 4).
-                let connection = client.statistics().connects.load(Ordering::Relaxed);
-                if asked.replace(connection) == Some(connection) {
+                // by its next connection (review 231c, finding 4). Nor is
+                // one made since the verdict asked for the one judged.
+                let now = client.statistics().connects.load(Ordering::Relaxed);
+                if now != connection || asked.replace(connection) == Some(connection) {
                     continue;
                 }
                 tracing::warn!(
@@ -421,7 +422,7 @@ async fn heartbeat(client: async_nats::Client) {
                      the client library gives it up at its third ping unanswered"
                 );
             }
-            Heard::Silent | Heard::Unwritten => {}
+            Heard::Silent(_) | Heard::Unwritten => {}
         }
     }
 }
@@ -432,8 +433,9 @@ enum Heard {
     /// The client is gone, and with it what this watched.
     Gone,
     /// The message did not come back, and the client library takes what
-    /// it is asked, or is still writing what it took.
-    Silent,
+    /// it is asked, or is still writing what it took: on the connection
+    /// of this number, by the library's count of them.
+    Silent(u64),
     /// The message did not come back, and the client library takes nothing
     /// and writes nothing: it holds more than it can write, to a server
     /// that stopped ([`UNWRITTEN`]).
@@ -570,7 +572,7 @@ async fn answered(
     } else if moved() == lately {
         Heard::Unwritten
     } else {
-        Heard::Silent
+        Heard::Silent(connection)
     }
 }
 
