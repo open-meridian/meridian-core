@@ -337,16 +337,20 @@ impl Plugins {
                     return;
                 }
             };
-            for job in jobs.into_iter().filter(PluginInstallJob::under_way) {
-                if !plugins.installs.begin(&as_answered(&job)) {
-                    continue;
-                }
+            // Every job begun here first, so a start meanwhile is answered
+            // with it; then each on its own thread, none waiting on another.
+            let begun: Vec<PluginInstallJob> = jobs
+                .into_iter()
+                .filter(PluginInstallJob::under_way)
+                .filter(|job| plugins.installs.begin(&as_answered(job)))
+                .collect();
+            for job in begun {
                 tracing::info!(
                     listing = job.listing,
                     version = job.version,
                     "a plugin install carried on after a restart"
                 );
-                plugins.run_install(&job);
+                plugins.run_in_background(job);
             }
         };
         match tokio::runtime::Handle::try_current() {

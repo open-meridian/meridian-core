@@ -785,9 +785,10 @@ impl Plugins {
         }
     }
 
-    /// [`Plugins::resume_pack_jobs`], on a thread that may block: each job
-    /// carried on in turn.
-    fn resume_now(&self) {
+    /// [`Plugins::resume_pack_jobs`], on a thread that may block: every job
+    /// begun here first, so a start meanwhile is answered with it, then
+    /// each carried on on its own thread, none waiting on another.
+    fn resume_now(self: &Arc<Self>) {
         let jobs = match self.store.pack_jobs() {
             Ok(jobs) => jobs,
             Err(failed) => {
@@ -795,7 +796,11 @@ impl Plugins {
                 return;
             }
         };
-        for job in jobs {
+        let begun: Vec<PackJob> = jobs
+            .into_iter()
+            .filter(|job| self.packs.begin(&job.pack, job.members.clone()))
+            .collect();
+        for job in begun {
             let queued: Vec<PackMember> = members_of(&job.held)
                 .iter()
                 .filter(|member| {
@@ -805,21 +810,27 @@ impl Plugins {
                 })
                 .cloned()
                 .collect();
-            if !self.packs.begin(&job.pack, job.members.clone()) {
-                continue;
-            }
             tracing::info!(
                 pack = job.pack,
                 members = queued.len(),
                 "a starter pack's install carried on after a restart"
             );
-            self.run_pack_install(
-                &job.held,
-                &queued,
-                &job.note,
-                &job.envelope,
-                job.began_at_ns,
-            );
+            let plugins = Arc::clone(self);
+            let run = move || {
+                plugins.run_pack_install(
+                    &job.held,
+                    &queued,
+                    &job.note,
+                    &job.envelope,
+                    job.began_at_ns,
+                )
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn_blocking(run);
+                }
+                Err(_) => run(),
+            }
         }
     }
 

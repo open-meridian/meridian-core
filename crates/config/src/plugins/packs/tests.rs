@@ -678,3 +678,97 @@ async fn a_pack_job_found_past_its_bound_at_a_restart_is_ended_not_carried_on() 
     assert_eq!(changes(&after).await.len(), 1);
     assert!(catalogue(&after).await.versions.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_carries_on_every_pack_job_at_once_and_a_repeat_start_records_nothing_more() {
+    // review-d4-pr1 F3: resume ran pack jobs one after another; a repeat
+    // InstallPack of a later one began a job of its own, and the resume then
+    // ran the stale one too: two pack_installed records.
+    const SECOND: &str = "open-meridian/second";
+    let before = harness();
+    let pack = |pack: &str, title: &str, minimum: &str| {
+        json!({"pack": pack, "curator": "Open Meridian", "sequence": 8, "withdrawn_at_ns": 0,
+               "revision": {"revision": 1, "title": title, "description": "Accounts.",
+                            "asset_classes": ["equity"], "note": "Reviewed.", "published_at_ns": 1,
+                            "members": [{"listing": LISTING, "registry": "community",
+                                         "selection": "PACK_SELECTION_CHOOSE", "group": "Brokers",
+                                         "minimum_version": minimum}]}})
+    };
+    before.platform.catalogue.lock().unwrap()["packs"] = json!([
+        pack(PACK, "Brokerage", "1.5.0"),
+        pack(SECOND, "Second", "1.4.0"),
+    ]);
+    pull(&before).await;
+    // SECOND's member is installed already, at 1.4.0; PACK's needs 1.5.0.
+    crate::plugins::registry::tests::install(&before, "1.4.0")
+        .await
+        .unwrap();
+    list_version_1_5(&before, &["custody"]);
+    pull(&before).await;
+    let listed: ListRegistryPacksReply = ask(
+        &before,
+        REGISTRY_PACKS,
+        "meridian.v1.ListRegistryPacksRequest",
+        ListRegistryPacksRequest::default(),
+    )
+    .await
+    .unwrap();
+    let job = |pack: &str, began_at_ns: i64| PackJob {
+        pack: pack.into(),
+        held: listed
+            .packs
+            .iter()
+            .find(|p| p.pack == pack)
+            .cloned()
+            .unwrap(),
+        members: vec![meridian_domain::v1::PackMemberStatus {
+            listing: LISTING.into(),
+            state: PackMemberState::Installing as i32,
+            ..Default::default()
+        }],
+        envelope: Envelope::default(),
+        note: NOTE.into(),
+        began_at_ns,
+    };
+    tokio::task::block_in_place(|| {
+        before
+            .store
+            .put_pack_job(&job(PACK, NOW_NS - 2_000_000_000))?;
+        before
+            .store
+            .put_pack_job(&job(SECOND, NOW_NS - 1_000_000_000))
+    })
+    .unwrap();
+    before.platform.hold_copies();
+
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let _: PackInstall = ask(
+        &after,
+        INSTALL_PACK,
+        "meridian.v1.InstallPackRequest",
+        InstallPackRequest {
+            pack: SECOND.into(),
+            revision: 1,
+            members: vec![LISTING.into()],
+            note: NOTE.into(),
+        },
+    )
+    .await
+    .expect("a repeat start is answered");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    after.platform.release_copies();
+    for _ in 0..200 {
+        if tokio::task::block_in_place(|| after.store.pack_jobs())
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let second = tokio::task::block_in_place(|| after.store.pack_changes(SECOND)).unwrap();
+    assert_eq!(second.len(), 1, "one pack_installed: {second:?}");
+    assert_eq!(changes(&after).await.len(), 1, "the first's, once");
+}

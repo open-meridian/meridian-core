@@ -379,3 +379,54 @@ async fn a_start_that_finds_a_row_under_way_answers_the_stored_row_and_copies_no
     assert_eq!(h.platform.copies_asked(), 0, "no second copy");
     assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_carries_on_every_job_at_once_each_ending_in_one_record() {
+    // review-d4-pr1 F3: resume ran its jobs one after another, so a later
+    // job waited on an earlier copy, read as installing with nothing
+    // running, and could pass its bound "before the conductor restarted".
+    const OTHER: &str = "open-meridian/absent";
+    let before = harness();
+    pull(&before).await;
+    let (held, held_began) = job_at(NOW_NS - 2_000_000_000);
+    begun_in_the_store(&before, &held, &held_began);
+    let (mut other, mut other_began) = job_at(NOW_NS - 1_000_000_000);
+    other.listing = OTHER.into();
+    other.version = "0.1.0".into();
+    other_began.listing = OTHER.into();
+    other_began.version = "0.1.0".into();
+    begun_in_the_store(&before, &other, &other_began);
+    before.platform.hold_copies();
+
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    let store = Arc::clone(&after.store);
+    let mut others = Vec::new();
+    for _ in 0..150 {
+        let store = Arc::clone(&store);
+        others = tokio::task::spawn_blocking(move || store.plugin_install_changes(OTHER))
+            .await
+            .unwrap()
+            .unwrap();
+        if others.len() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        kinds(&others),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed
+        ],
+        "the second job ran while the first's copy was held"
+    );
+    assert!(!others[1].reason.contains("bound"), "{:?}", others[1].reason);
+    after.platform.release_copies();
+    ended(&after).await;
+    assert_eq!(after.platform.copies_asked(), 1, "one copy");
+    assert_eq!(
+        kinds(&records(&after).await),
+        [PluginInstallChangeKind::Began]
+    );
+    assert_eq!(catalogue(&after).await.versions.len(), 1);
+}
