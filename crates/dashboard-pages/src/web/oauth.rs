@@ -311,7 +311,11 @@ async fn authorize(
                 "this deployment does not know that client; it registers before it asks",
             )
         }
-        Err(failed) => return refused(&failed.to_string()),
+        // What the store's driver said is the log's.
+        Err(failed) => {
+            tracing::warn!(%failed, "an authorisation: its client was not read");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
     };
     let redirect_uri =
         match field("redirect_uri") {
@@ -1508,7 +1512,11 @@ async fn decide(
     }
     let decided = match app.delegations.decide(&id, &confirm, consent, now).await {
         Ok(decided) => decided,
-        Err(failed) => return refused(&failed.to_string()),
+        // What the store's driver said is the log's.
+        Err(failed) => {
+            tracing::warn!(%failed, "a consent: it was not kept");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
     };
     let issuer = issuer(&app, &headers);
     match decided {
