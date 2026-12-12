@@ -21,7 +21,26 @@
 //! every person in the tree, and a crafted value closes the filter and opens
 //! another. Values are escaped by RFC 4515.
 
-use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use std::time::Duration;
+
+use ldap3::{LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry};
+
+/// How long a server has to take a connection, and then to answer each bind
+/// or search: a few seconds, as the catalogue's reads are given. A directory
+/// that stalls rather than refusing -- a firewall dropping its packets, a
+/// domain controller too busy to reply -- is then unreachable, and nothing
+/// waits on it without end: not a sign-in, and not a handler holding one of
+/// the bus's turns (the third review's F1).
+const ANSWERED_WITHIN: Duration = Duration::from_secs(3);
+
+/// A failed bind or search as `otherwise` says it, except one that ran out
+/// of time: the server did not answer, whatever was asked.
+fn or_unanswered(otherwise: fn(String) -> Failure) -> impl Fn(LdapError) -> Failure {
+    move |failed| match failed {
+        LdapError::Timeout { .. } => Failure::Unreachable(failed.to_string()),
+        failed => otherwise(failed.to_string()),
+    }
+}
 
 /// Where the firm's directory is, and how a person is found in it.
 #[derive(Clone, Debug, Default)]
@@ -140,21 +159,14 @@ impl Directory {
             return Err(Failure::Refused);
         }
 
-        let (mut ldap, connection) = self.connect().await?;
-        ldap3::drive!(connection);
-
-        ldap.simple_bind(&self.bind_dn, &self.bind_password)
-            .await
-            .map_err(|failed| Failure::NotOurs(failed.to_string()))?
-            .success()
-            .map_err(|failed| Failure::NotOurs(failed.to_string()))?;
-
+        let mut ldap = self.bound().await?;
         let filter = self.user_filter.replace("{}", &escaped(name));
         let attributes = ["dn", "cn", "mail", self.group_attribute.as_str()];
         let (entries, _) = ldap
+            .with_timeout(ANSWERED_WITHIN)
             .search(&self.base_dn, Scope::Subtree, &filter, attributes)
             .await
-            .map_err(|failed| Failure::Confused(failed.to_string()))?
+            .map_err(or_unanswered(Failure::Confused))?
             .success()
             .map_err(|failed| Failure::Confused(failed.to_string()))?;
 
@@ -175,9 +187,10 @@ impl Directory {
         // fails here is the wrong password, which is the person's business;
         // anything else is ours.
         let bound = ldap
+            .with_timeout(ANSWERED_WITHIN)
             .simple_bind(&entry.dn, password)
             .await
-            .map_err(|failed| Failure::Confused(failed.to_string()))?;
+            .map_err(or_unanswered(Failure::Confused))?;
         if bound.success().is_err() {
             return Err(Failure::Refused);
         }
@@ -207,19 +220,12 @@ impl Directory {
     /// A person's groups now, read by this deployment's own bind and never
     /// theirs: what a delegation is evaluated with between sign-ins
     /// (decisions/029; spec/clients-act-on-a-persons-delegation,
-    /// requirement 7). None when the directory no longer finds them, which
-    /// ends their delegations.
+    /// requirement 7). None only when the directory says there is no such
+    /// object, which ends their delegations.
     pub async fn groups_of(&self, dn: &str) -> Result<Option<Vec<String>>, Failure> {
-        let (mut ldap, connection) = self.connect().await?;
-        ldap3::drive!(connection);
-
-        ldap.simple_bind(&self.bind_dn, &self.bind_password)
-            .await
-            .map_err(|failed| Failure::NotOurs(failed.to_string()))?
-            .success()
-            .map_err(|failed| Failure::NotOurs(failed.to_string()))?;
-
+        let mut ldap = self.bound().await?;
         let searched = ldap
+            .with_timeout(ANSWERED_WITHIN)
             .search(
                 dn,
                 Scope::Base,
@@ -227,7 +233,7 @@ impl Directory {
                 [self.group_attribute.as_str()],
             )
             .await
-            .map_err(|failed| Failure::Confused(failed.to_string()))?;
+            .map_err(or_unanswered(Failure::Confused))?;
         let _ = ldap.unbind().await;
         // 32 is noSuchObject: the person is not there any more.
         if searched.1.rc == 32 {
@@ -236,12 +242,20 @@ impl Directory {
         let (entries, _) = searched
             .success()
             .map_err(|failed| Failure::Confused(failed.to_string()))?;
-        Ok(entries.into_iter().next().map(|entry| {
+        // A base search that succeeds with no entry is not that: some servers
+        // answer so for an entry this bind may no longer read, so nobody is
+        // known to be gone and nothing is ended (the third review's F4).
+        let Some(entry) = entries.into_iter().next() else {
+            return Err(Failure::Confused(format!(
+                "the search on {dn} succeeded with no entry"
+            )));
+        };
+        Ok(Some(
             SearchEntry::construct(entry)
                 .attrs
                 .remove(&self.group_attribute)
-                .unwrap_or_default()
-        }))
+                .unwrap_or_default(),
+        ))
     }
 
     /// Whether this deployment can use this directory at all: a server
@@ -263,19 +277,12 @@ impl Directory {
             ));
         }
 
-        let (mut ldap, connection) = self.connect().await?;
-        ldap3::drive!(connection);
-
-        ldap.simple_bind(&self.bind_dn, &self.bind_password)
-            .await
-            .map_err(|failed| Failure::NotOurs(failed.to_string()))?
-            .success()
-            .map_err(|failed| Failure::NotOurs(failed.to_string()))?;
-
+        let mut ldap = self.bound().await?;
         let (entries, _) = ldap
+            .with_timeout(ANSWERED_WITHIN)
             .search(&self.base_dn, Scope::Base, "(objectClass=*)", ["dn"])
             .await
-            .map_err(|failed| Failure::Confused(failed.to_string()))?
+            .map_err(or_unanswered(Failure::Confused))?
             .success()
             .map_err(|failed| {
                 Failure::Confused(format!(
@@ -294,10 +301,27 @@ impl Directory {
         }
     }
 
-    /// The first server that answers.
+    /// Connected to the first server that answers, and bound as this
+    /// deployment's own account.
+    async fn bound(&self) -> Result<ldap3::Ldap, Failure> {
+        let (mut ldap, connection) = self.connect().await?;
+        ldap3::drive!(connection);
+        ldap.with_timeout(ANSWERED_WITHIN)
+            .simple_bind(&self.bind_dn, &self.bind_password)
+            .await
+            .map_err(or_unanswered(Failure::NotOurs))?
+            .success()
+            .map_err(|failed| Failure::NotOurs(failed.to_string()))?;
+        Ok(ldap)
+    }
+
+    /// The first server that answers, each given `ANSWERED_WITHIN` to take
+    /// the connection (and StartTLS, which is asked inside it).
     async fn connect(&self) -> Result<(ldap3::Ldap, ldap3::LdapConnAsync), Failure> {
         let mut refusals = Vec::new();
-        let settings = LdapConnSettings::new().set_starttls(self.start_tls);
+        let settings = LdapConnSettings::new()
+            .set_starttls(self.start_tls)
+            .set_conn_timeout(ANSWERED_WITHIN);
         for server in &self.servers {
             match LdapConnAsync::with_settings(settings.clone(), server).await {
                 Ok((connection, ldap)) => return Ok((ldap, connection)),
@@ -324,6 +348,57 @@ mod tests {
         // And the one that ends the filter and starts another.
         assert_eq!(escaped("alice)(uid=*"), "alice\\29\\28uid=\\2a");
         assert_eq!(escaped("back\\slash"), "back\\5cslash");
+    }
+
+    /// A server that accepts a connection and never answers: a directory
+    /// stalled rather than refusing, as a firewall dropping its packets or a
+    /// domain controller too busy to reply leaves it.
+    fn stalled() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("its address");
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        format!("ldap://{address}")
+    }
+
+    /// The third review's F1: every bind and search, and the connection
+    /// itself (StartTLS is asked inside it), waits a few seconds and no
+    /// more, and a server that never answers is unreachable -- never a
+    /// refusal of the person, and never a wait without end on the bus.
+    #[tokio::test]
+    async fn a_directory_that_never_answers_is_unreachable_within_seconds() {
+        let stalled = Directory {
+            servers: vec![stalled()],
+            base_dn: "dc=example,dc=org".into(),
+            bind_dn: "cn=dashboard,dc=example,dc=org".into(),
+            bind_password: "the-dashboards-own".into(),
+            user_filter: "(uid={})".into(),
+            group_attribute: "memberOf".into(),
+            ..Default::default()
+        };
+        let upgrading = Directory {
+            start_tls: true,
+            ..stalled.clone()
+        };
+        let within = std::time::Duration::from_secs(10);
+        let (groups, signing_in, checked, upgraded) = tokio::join!(
+            tokio::time::timeout(within, stalled.groups_of("uid=ada,dc=example,dc=org")),
+            tokio::time::timeout(within, stalled.authenticate("ada", "her-password")),
+            tokio::time::timeout(within, stalled.check()),
+            tokio::time::timeout(within, upgrading.check()),
+        );
+        let unreachable = |what: &str, failure: Option<Failure>| match failure {
+            Some(Failure::Unreachable(_)) => {}
+            other => panic!("{what}: expected unreachable within 10 s, got {other:?}"),
+        };
+        unreachable("groups_of", groups.ok().and_then(Result::err));
+        unreachable("authenticate", signing_in.ok().and_then(Result::err));
+        unreachable("check", checked.ok().and_then(Result::err));
+        unreachable("StartTLS", upgraded.ok().and_then(Result::err));
     }
 
     #[tokio::test]

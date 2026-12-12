@@ -531,6 +531,14 @@ pub(super) async fn signed_in(
         directory_groups: groups.clone(),
         signed_in_at_ns: now,
     };
+    // An agent's client is checked before the authorisation is marked, so
+    // a refusal for now leaves it to sign in to again (the third review's F2).
+    let waiting = app.delegations.waiting(id, now);
+    if let Some(instance) = waiting.as_ref().and_then(|asked| asked.client.agent_of()) {
+        if let Err(page) = agent::after_sign_in(app, instance).await {
+            return page;
+        }
+    }
     let Some((asked, confirm)) = app.delegations.signed_in(id, person.clone(), now) else {
         return not_accepted(
             "this authorisation has expired or was already used; start it again from the client",
@@ -538,11 +546,6 @@ pub(super) async fn signed_in(
     };
     record_sign_in(app, subject, display_name, groups.clone(), now);
     super::afresh(app, subject, groups, now).await;
-    if let Some(instance) = asked.client.agent_of() {
-        if let Err(page) = agent::after_sign_in(app, instance).await {
-            return page;
-        }
-    }
     tracing::info!(subject, client_id = %asked.client.client_id, "signed in to consent to a client");
     consent_shown(app, id, &confirm, &asked, &person, false, now).await
 }
@@ -570,7 +573,11 @@ async fn consent_shown(
     }
     let theirs = match app.delegations.of_person(&person.subject, now).await {
         Ok(theirs) => theirs,
-        Err(failed) => return refused(&failed.to_string()),
+        // What the store's driver said is the log's (the third review's F3).
+        Err(failed) => {
+            tracing::warn!(%failed, "the consent page: the person's delegations were not read");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
     };
     let client_id = &asked.client.client_id;
     let standing = theirs

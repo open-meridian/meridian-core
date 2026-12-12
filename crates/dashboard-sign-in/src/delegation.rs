@@ -1055,6 +1055,16 @@ impl Delegations {
         held["id"].as_str().map(str::to_string)
     }
 
+    /// What a waiting authorisation asks for while nobody has signed in to
+    /// it. Read, nothing marked: a check that refuses for now leaves it to
+    /// sign in to again.
+    pub fn waiting(&self, id: &str, now_ns: i64) -> Option<Asked> {
+        let waiting: Waiting =
+            read(self.flight(|store| store.get(kind::AUTHORISATION, id, now_ns))??)?;
+        (waiting.signed_in.is_none() && now_ns - waiting.opened_at_ns <= REQUEST_NS)
+            .then_some(waiting.asked)
+    }
+
     /// Somebody signed in to this authorisation: what it asked for, and the
     /// token their consent must carry; or nothing when it has gone, or
     /// somebody signed in to it already. Marked in one step, so two copies
