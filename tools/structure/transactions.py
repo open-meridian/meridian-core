@@ -256,10 +256,13 @@ def check_clippy(root: Path, helper: str) -> list[str]:
 # deployment's time in its own transaction, so it sits in a `write_named`
 # closure (review A1 F1), or in a function handed the transaction, every
 # caller of which does; a migration's writes carry no writer and are its
-# Job's, so the migrations module and what only `migrate` reaches are not
-# held to it.
+# Job's, so the migrations module and what only `migrate` (or
+# `migrate_within`) reaches, by its callers, are not held to it -- never a
+# function for its name alone (re-review R4). A table a `format!` names is
+# held to it too: its name is not read, so any table it may be.
 SPEC_TABLES = re.compile(r"captured\s*::\s*Spec\s*=\s*[\w:]*\s*\{.*?\btables\s*:\s*&\s*\[(.*?)\]", re.S)
-WRITE_SQL = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]\w*)", re.I)
+WRITE_SQL = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]\w*|\{[^}\s]*\})", re.I)
+MIGRATE = ("migrate", "migrate_within")
 NAMED = re.compile(r"\bwrite_named\s*\(")
 FN = re.compile(r"(\bpub\b[^\n;{}]*?)?\bfn\s+(\w+)\s*(?:<[^{(]*>)?\s*\(")
 TAKES_TX = re.compile(r"\bTransaction\s*<|\bTx\s*<|\bGenericClient\b")
@@ -322,8 +325,12 @@ def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None 
                     for m in call.finditer(plain) if (other, plain.count("\n", 0, m.start()) + 1) != (path, f[1])]
 
         def migrating(path: str, f, seen: frozenset) -> bool:
-            if f is None or path.endswith("/migrations.rs") or f[0].startswith("migrat"):
-                return path.endswith("/migrations.rs") or f is not None
+            if path.endswith("/migrations.rs"):
+                return True
+            if f is None:
+                return False
+            if f[0] in MIGRATE:
+                return True
             if (path, f[0]) in seen:
                 return False
             sites = callers(f, path)
@@ -345,7 +352,7 @@ def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None 
         for path, (keep, plain) in sorted(files.items()):
             for match in WRITE_SQL.finditer(keep):
                 table = match.group(1).lower()
-                if plain[match.start()] != " " or table not in tables:
+                if plain[match.start()] != " " or (table not in tables and not table.startswith("{")):
                     continue
                 line = keep.count("\n", 0, match.start()) + 1
                 if not named(path, line, frozenset()):

@@ -747,7 +747,9 @@ def self_test() -> int:
                  '            tx.execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n        })\n    }\n'
                  "    fn end(&self) -> R {\n        self.write_named(&mut conn, |tx| part(tx))\n    }\n"
                  '    fn state(&self) -> R {\n        self.conn()?.execute("UPDATE c_state SET a = 1", &[])\n    }\n'
-                 "    fn migrate(&self) -> R {\n        transaction::write(&mut conn, fail, |tx| part(tx))\n    }\n}\n"
+                 "    fn migrate(&self) -> R {\n        transaction::write(&mut conn, fail, |tx| part(tx))\n    }\n"
+                 "    fn keep_each(&self, table: &str) -> R {\n        self.write_named(&mut conn, |tx| {\n"
+                 '            tx.execute(&format!("DELETE FROM {table} WHERE a = 1"), &[])\n        })\n    }\n}\n'
                  "fn part(tx: &mut Transaction<'_>) -> R {\n"
                  '    tx.execute("UPDATE c_launch SET a = 2", &[])\n}\n')
         write("crates/c/src/postgres.rs", named)
@@ -762,7 +764,17 @@ def self_test() -> int:
                                "a captured write in a transaction that names no writer"),
                               ("    fn stop(&self) -> R {\n        let mut conn = self.conn()?;\n"
                                "        part(&mut conn)\n    }\n",
-                               "a helper's captured write reached outside write_named")):
+                               "a helper's captured write reached outside write_named"),
+                              # Re-review R4: a name beginning `migrat` is
+                              # exempt only where `migrate` alone reaches it,
+                              # and a table named by format! is checked.
+                              ("    pub fn migrated_venue(&self) -> R {\n        self.conn()?\n"
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n'
+                               "    fn serve(&self) -> R {\n        self.migrated_venue()\n    }\n",
+                               "a write named migrat* that serving code reaches"),
+                              ("    fn keep_any(&self, table: &str) -> R {\n        self.conn()?\n"
+                               '            .execute(&format!("INSERT INTO {table} (a) VALUES ($1)"), &[])\n    }\n',
+                               "an autocommit write to a table format! names")):
             write("crates/c/src/postgres.rs", named.replace("impl S {\n", "impl S {\n" + planted, 1))
             found = check_transactions(root, tx)
             expect(f"S6: {said} fails", any("crates/c/src/postgres.rs:" in f and "outside write_named" in f
