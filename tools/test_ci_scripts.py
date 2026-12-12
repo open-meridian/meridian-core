@@ -206,11 +206,13 @@ class Watchdog(unittest.TestCase):
              "e2e-cluster-k3d: images pulled while it was made: {system}\n"
              "e2e-cluster-k3d: images the host pulled while it was made: {host}\n")
 
-    def run_watchdog(self, *args, log=None, steps=None):
+    def run_watchdog(self, *args, log=None, steps=None, path=None):
         if log is not None:
             with open(self.make, "w") as f:
                 f.write(log)
         env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT")}
+        if path is not None:
+            env["PATH"] = f"{path}:{env['PATH']}"
         if steps is not None:
             env["STEPS"] = json.dumps(steps)
         return subprocess.run(["bash", os.path.join(TOOLS, "ci-watchdog.sh"), *args, self.make],
@@ -269,6 +271,38 @@ class Watchdog(unittest.TestCase):
         done = self.run_watchdog("proof", "ready", log="")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("::warning title=ready: unreadable", done.stdout)
+
+    # A log that holds the ready line but cannot be read is not its
+    # absence: grep's own status decides (0 said, 1 not said, 2 or more a
+    # warning that passes), so a read error never reads as "never made
+    # ready" (review of ci-theme-1, finding 1).
+    def grep_that_errs(self):
+        stand_in = os.path.join(self.dir, "bin")
+        os.makedirs(stand_in, exist_ok=True)
+        stub(stand_in, "grep", 'echo "grep: make.log: Input/output error" >&2\nexit 2\n')
+        return stand_in
+
+    def test_ready_line_in_a_log_that_cannot_be_read_is_a_warning(self):
+        with open(self.make, "w") as f:
+            f.write(self.READY.format(system="none", host="none"))
+        os.chmod(self.make, 0)
+        try:
+            # root reads a file of mode 000: there, grep's read error is
+            # stood in for, as in the test below.
+            path = self.grep_that_errs() if os.access(self.make, os.R_OK) else None
+            done = self.run_watchdog("proof", "ready", path=path)
+        finally:
+            os.chmod(self.make, 0o644)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::warning title=ready: unreadable", done.stdout)
+        self.assertNotIn("never made ready", done.stdout)
+
+    def test_ready_when_grep_errs_is_a_warning(self):
+        done = self.run_watchdog("proof", "ready", log=self.READY.format(system="none", host="none"),
+                                 path=self.grep_that_errs())
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::warning title=ready: unreadable", done.stdout)
+        self.assertNotIn("never made ready", done.stdout)
 
     def test_pulls_none_from_either_passes(self):
         done = self.run_watchdog("proof", "pulls", log=self.READY.format(system="none", host="none"))

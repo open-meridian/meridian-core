@@ -652,6 +652,10 @@ CLUSTER_MAKE = "make e2e-cluster-k3d"
 READY_PROOF = "Proof: the cluster was made ready"
 ANSWERS_PROOF = "Proof: ip and docker answer"
 BRING_UP_SECONDS = 180
+# The ready proof's red counts only where the proof said it, inside its own
+# `timeout 10` (the step reads its 124 as a warning that passes); one that
+# ran on to its step's limit said nothing (whole seconds, and its set-up).
+READY_PROOF_SECONDS = 15
 GATE_IMAGES = re.compile(r"Run \S*\.github/actions/gate-images")
 DOWNLOAD_ERROR = "Unable to download artifact(s)"
 CLUSTER_RUN = "e2e-cluster-k3d ("
@@ -679,10 +683,12 @@ def signature(job: dict) -> str:
     name, steps = job.get("name") or "", job.get("steps") or []
     result = {step.get("name"): step.get("conclusion") for step in steps if isinstance(step, dict)}
     if name.startswith(CLUSTER_RUN) and job.get("conclusion") in ("failure", "cancelled"):
-        make = next((step for step in steps if step.get("name") == CLUSTER_MAKE), None)
-        took = seconds_of(make) if make else None
+        make, ready = (next((step for step in steps if step.get("name") == named), None)
+                       for named in (CLUSTER_MAKE, READY_PROOF))
+        took, read = (seconds_of(step) if step else None for step in (make, ready))
         if (make and make.get("conclusion") == "failure" and took is not None and took <= BRING_UP_SECONDS
-                and result.get(READY_PROOF) == "failure" and result.get(ANSWERS_PROOF) == "failure"):
+                and result.get(READY_PROOF) == "failure" and read is not None and read <= READY_PROOF_SECONDS
+                and result.get(ANSWERS_PROOF) == "failure"):
             return "S-1"
     if name.startswith(S2_JOBS) and job.get("conclusion") == "failure":
         failed = [step.get("name") or "" for step in steps if step.get("conclusion") != "success"

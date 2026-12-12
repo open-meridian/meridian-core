@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import re
 
-from ci_tier import ANSWERS_PROOF, CLUSTER_MAKE, READY_LINE, READY_PROOF, SIGNATURE_FILES, jobs_of, limits
+from ci_tier import (ANSWERS_PROOF, CLUSTER_MAKE, READY_LINE, READY_PROOF, READY_PROOF_SECONDS, SIGNATURE_FILES,
+                     jobs_of, limits)
 
 
 # The jobs whose steps hold S-1's proofs: e2e-cluster-k3d's, which
@@ -22,6 +23,9 @@ S1_JOBS = ["e2e-cluster-k3d", "e2e-cluster-arm64"]
 # The one job that reads attempt 1 (P-5), and the rights it reads with.
 PROOF_WRITER = "release-candidate"
 READ_RIGHTS = ("actions: read", "checks: read")
+# The ready proof's step is red on the proof's own 1 alone (review of
+# ci-theme-1, finding 1).
+READY_RED_ONLY = '[ "$rc" != 1 ]'
 # What a runner the proof found stalled still runs after it, each bounded
 # at STALLED_STEP_MINUTES; every other step after the proof is skipped there
 # (`steps.answers.outputs.stalled != 'true'`, or success(), false once the
@@ -48,6 +52,24 @@ def steps_in(block: str) -> list[tuple[str, str]]:
         used = re.search(r"(?m)^(?:        )?uses: (\S+)", step)
         out.append((named.group(1) if named else (used.group(1) if used else ""), step))
     return out
+
+
+def run_of(text: str) -> str:
+    """What a step's (or an action's steps') `run:` keys run, without the
+    comments between them: a block's lines, or the one line."""
+    out, lines = [], text.splitlines()
+    for at, line in enumerate(lines):
+        key = re.match(r"^( *)(?:- )?run: (.*)$", line)
+        if not key:
+            continue
+        if key.group(2).strip() not in ("|", ">"):
+            out.append(key.group(2))
+            continue
+        for more in lines[at + 1:]:
+            if more.strip() and len(more) - len(more.lstrip()) <= len(key.group(1)):
+                break
+            out.append(more.strip())
+    return "\n".join(line for line in out if line and not line.startswith("#"))
 
 
 def step_if(step: str) -> str:
@@ -106,8 +128,14 @@ def second_attempt_check(text: str, makefile: str, watchdog: str) -> list[str]:
             for path in re.findall(r"\b(?:tools|e2e)/[\w./-]+", run):
                 if path not in SIGNATURE_FILES:
                     missed.append(f"ci.yaml's {job} step \"{name}\" runs {path}, which SIGNATURE_FILES does not hold")
-        if "proof ready" not in dict(steps)[READY_PROOF]:
-            missed.append(f"ci.yaml's {job} step \"{READY_PROOF}\" does not run the watchdog's `proof ready`")
+        ready = run_of(dict(steps)[READY_PROOF])
+        bound = re.search(r"\btimeout ([0-9]+) tools/ci-watchdog\.sh proof ready ", ready)
+        if not bound or int(bound.group(1)) >= READY_PROOF_SECONDS:
+            missed.append(f"ci.yaml's {job} step \"{READY_PROOF}\" does not run the watchdog's `proof ready` within "
+                          f"{READY_PROOF_SECONDS} s, which S-1 reads")
+        if not ready.endswith(READY_RED_ONLY):
+            missed.append(f"ci.yaml's {job} step \"{READY_PROOF}\" is red on an exit other than the proof's 1 "
+                          f"(end it with {READY_RED_ONLY}): a timeout would read as never made ready")
     printed = makefile.find(f'echo "{READY_LINE}')
     installed = makefile.find("$(MAKE) --no-print-directory $(E2E_CLUSTER_TARGET)")
     if printed < 0 or installed < 0 or printed > installed:

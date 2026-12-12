@@ -282,7 +282,7 @@ def steps_of(*named: tuple) -> list[dict]:
 
 
 def death(name: str = HA2, conclusion: str = "cancelled", make: str = "failure", make_seconds: int = 93,
-          ready: str = "failure", answers: str = "failure", **step_results: str) -> dict:
+          ready: str = "failure", answers: str = "failure", ready_seconds: int = 1, **step_results: str) -> dict:
     """A cluster job whose runner died in the bring-up, as run 48916808030's
     did: the make failed at 93 s, the cluster never ready, ip and docker
     gave no answer; then the job ran to its limit (or, since #228, ended at
@@ -290,7 +290,8 @@ def death(name: str = HA2, conclusion: str = "cancelled", make: str = "failure",
     named = [("Set up job", "success"), ("The images were built", "success"), ("Run actions/checkout@v4", "success"),
              (GATE, "success"), ("Start the watchdog", "success"), (CLUSTER_MAKE, make, make_seconds),
              ("Proof: making the cluster pulled nothing", "success"), ("Proof: no ready wait gave up", "failure"),
-             (READY_PROOF, ready), ("Proof: the kernel logged no stall", "success"), (ANSWERS_PROOF, answers),
+             (READY_PROOF, ready, ready_seconds), ("Proof: the kernel logged no stall", "success"),
+             (ANSWERS_PROOF, answers),
              ("Say what the watchdog saw", "success"), ("Probe: names resolve", "success"),
              ("Remove a cluster the make left", "skipped"), ("The failed assertion", "success"),
              ("End a stalled runner's job", "success")]
@@ -370,6 +371,8 @@ def planted_second_attempts() -> list[tuple[str, bool]]:
         ("the ready proof never ran (an older run's steps)", second(attempt_one({**death(), "steps": [
             s for s in death()["steps"] if s["name"] != READY_PROOF]}))[0] is None),
         ("the make was cancelled, not failed", second(attempt_one(death(make="cancelled")))[0] is None),
+        ("the ready proof failed at its step's limit, not by its own word (review of ci-theme-1, 1)",
+         second(attempt_one(death(ready_seconds=60)))[0] is None),
         ("a job with no steps left", second(attempt_one({**death(), "steps": []}))[0] is None),
         ("a job not yet ended", second(attempt_one({**death(), "status": "in_progress", "conclusion": None}))[0]
          is None),
@@ -477,6 +480,10 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
     for case, planted, said_ in (
             ("the ready proof dropped from the cluster steps",
              workflow.replace(f'name: "{READY_PROOF}"', 'name: "Proof: something else"', 1), READY_PROOF),
+            ("the ready proof red on any exit, its timeout's 124 among them (review of ci-theme-1, 1)",
+             re.sub(r'(?s)(name: "Proof: the cluster was made ready".*?run: ).*?\n\n',
+                    r'\1timeout 10 tools/ci-watchdog.sh proof ready "$RUNNER_TEMP/make.log"\n\n', workflow, count=1),
+             READY_PROOF),
             ("the proof's writer without actions: read", workflow.replace(rc, rc.replace("      actions: read\n", "", 1)),
              "actions: read"),
             ("the proof's writer without checks: read", workflow.replace(rc, rc.replace("      checks: read\n", "", 1)),
