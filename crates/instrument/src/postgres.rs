@@ -352,13 +352,13 @@ impl PostgresStore {
         meridian_changes::take_schema_lock(&mut *conn, SCHEMA_LOCK, lock_waits)
             .map_err(unavailable)?;
 
-        // What the migration rewrites is dated by the deployment's clock and
-        // names no writer (decisions/031 rule 3; re-review R2).
-        let at_ns = clock.now_ns();
+        // What the migration rewrites is dated by the deployment's clock,
+        // read in each of its transactions, and names no writer
+        // (decisions/031 rule 3; re-review R2; review A1c N6).
         let created = apply_schema(&mut *conn, SCHEMA)
             .and_then(|()| CHANGES.install(&mut *conn).map_err(unavailable))
-            .and_then(|()| Self::classes_to_the_enum(&mut conn, at_ns))
-            .and_then(|()| Self::sources_from_before_v10(&mut conn, at_ns));
+            .and_then(|()| Self::classes_to_the_enum(&mut conn, clock))
+            .and_then(|()| Self::sources_from_before_v10(&mut conn, clock));
 
         // Released whether or not the schema went in, so a failure does not
         // leave every other instance waiting on a lock nobody holds usefully.
@@ -387,12 +387,14 @@ impl PostgresStore {
     /// hold that is not already the enum's name: to the class it plainly
     /// meant, or to none when it meant nothing plainly, reported rather than
     /// guessed. A re-run finds nothing. Each table in a transaction of its
-    /// own, its changes dated `at_ns` and naming no writer: they are the
-    /// migration's, at the time it ran (decisions/031 rule 3).
-    fn classes_to_the_enum(conn: &mut Connection, at_ns: i64) -> Result<()> {
+    /// own, its changes dated by `clock` as it runs and naming no writer:
+    /// they are the migration's, at the time it ran (decisions/031 rule 3).
+    fn classes_to_the_enum(conn: &mut Connection, clock: &dyn meridian_clock::Clock) -> Result<()> {
         for table in ["instrument", "instrument_placeholder"] {
             transaction::write(&mut *conn, unavailable, |tx| {
-                CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
+                CHANGES
+                    .prepare(&mut **tx, 0, clock.now_ns())
+                    .map_err(unavailable)?;
                 Self::classes_of_to_the_enum(tx, table)
             })?;
         }
@@ -442,9 +444,12 @@ impl PostgresStore {
     /// in force; a placeholder became a record with no values (0003), its
     /// identifiers sourced as reported before v10 and the asset class it
     /// kept, where it kept one, an offer. Each starts its history with a
-    /// `migrate` version saying what it held, its changes dated `at_ns` and
-    /// naming no writer (decisions/031 rule 3).
-    fn sources_from_before_v10(conn: &mut Connection, at_ns: i64) -> Result<()> {
+    /// `migrate` version saying what it held, its changes dated by `clock`
+    /// in its own transaction and naming no writer (decisions/031 rule 3).
+    fn sources_from_before_v10(
+        conn: &mut Connection,
+        clock: &dyn meridian_clock::Clock,
+    ) -> Result<()> {
         let ids: Vec<String> = conn
             .query(
                 "SELECT instrument_id FROM instrument record
@@ -564,7 +569,9 @@ impl PostgresStore {
                 record_time_ns: record.record_time_ns,
             };
             transaction::write(&mut *conn, unavailable, |tx| {
-                CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
+                CHANGES
+                    .prepare(&mut **tx, 0, clock.now_ns())
+                    .map_err(unavailable)?;
                 Self::write_parts(tx, &record)?;
                 Self::write_version(tx, &entry)
             })?;

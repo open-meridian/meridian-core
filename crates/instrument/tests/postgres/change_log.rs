@@ -677,3 +677,80 @@ fn a_migrations_rewrite_of_captured_rows_is_dated() {
         "the migration's changes are dated 0: {undated:?}"
     );
 }
+
+/// A clock a whole second later at each reading, so a transaction that
+/// reads it is told apart from one that reused an earlier reading.
+struct Ticking(std::sync::atomic::AtomicI64);
+
+impl meridian_clock::Clock for Ticking {
+    fn now_ns(&self) -> i64 {
+        self.0.fetch_add(1_000_000_000, Ordering::SeqCst)
+    }
+}
+
+/// Review A1c N6 (decisions/031 rule 3, never back-dated): each of the
+/// migration's transactions is dated by the clock read in it, so every
+/// change it leaves is dated between a reading taken before `migrate` and
+/// one after, and a transaction that commits later is dated later. Two
+/// free-text classes and two records with no history: the class rewrites
+/// and the sourcing, a transaction each.
+#[test]
+fn each_of_a_migrations_transactions_is_dated_as_it_runs() {
+    let (url, store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for class in ["EQUITY", "BOND"] {
+        client
+            .execute(
+                "INSERT INTO instrument (instrument_id, asset_class, version, valid_from_ns, \
+                 record_time_ns) VALUES ($1, $2, 1, 0, 0)",
+                &[&unique("INS-DATED"), &class],
+            )
+            .unwrap();
+    }
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let clock = Ticking(std::sync::atomic::AtomicI64::new(
+        meridian_clock::Clock::now_ns(&meridian_clock::SystemClock),
+    ));
+    let before = meridian_clock::Clock::now_ns(&clock);
+    store.migrate(&clock).unwrap();
+    let since = meridian_clock::Clock::now_ns(&clock);
+    let made: Vec<(i64, i64, String)> = client
+        .query(
+            "SELECT sequence, committed_at_ns, kind FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1 ORDER BY sequence, ordinal",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert!(
+        made.iter().any(|(_, _, kind)| kind == "instrument.update")
+            && made
+                .iter()
+                .any(|(_, _, kind)| kind == "instrument_version.insert"),
+        "the migration rewrote the classes and sourced the records: {made:?}"
+    );
+    let outside: Vec<_> = made
+        .iter()
+        .filter(|(_, at, _)| *at < before || *at > since)
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "dated outside the migration ({before} to {since}): {outside:?}"
+    );
+    let mut dated: Vec<(i64, i64)> = made.iter().map(|(seq, at, _)| (*seq, *at)).collect();
+    dated.dedup();
+    for pair in dated.windows(2) {
+        assert!(
+            pair[1].1 > pair[0].1,
+            "a later transaction of the migration is dated no later than the one before: {dated:?}"
+        );
+    }
+}
