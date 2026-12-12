@@ -2748,14 +2748,17 @@ pub fn apply_each(
             continue;
         }
 
-        // The migration and the row recording it commit together. A failure
-        // part way leaves everything before it applied and recorded, and the
-        // one that failed neither, so running again resumes rather than
-        // repeats.
+        // The migration and the row recording it commit together, its changes
+        // dated by the clock read in it and naming no writer (decisions/031
+        // rule 3; review A1c N1). A failure part way leaves everything before
+        // it applied and recorded, and the one that failed neither, so running
+        // again resumes rather than repeats.
         transaction::write(&mut *client, unavailable, |tx| {
+            let at_ns = clock.now_ns();
+            CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
             tx.batch_execute(migration.sql).map_err(unavailable)?;
             CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
-            migrations::record(tx, migration, clock.now_ns())?;
+            migrations::record(tx, migration, at_ns)?;
             Ok(())
         })?;
     }
