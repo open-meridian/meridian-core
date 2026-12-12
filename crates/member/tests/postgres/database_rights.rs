@@ -612,7 +612,7 @@ fn each_components_login_has_a_connection_limit() {
 /// every table and EXECUTE on every function, so any of them can set the
 /// generation back and have a later raise issue it twice.
 #[test]
-#[ignore = "INTERIM(v32): F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats"]
+#[ignore = "INTERIM(v32): F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats; that row keeps the read-back's right too (N1: its FOR SHARE needs UPDATE on ownership_generation)"]
 fn a_components_login_cannot_write_the_ownership_record() {
     let deployed = deployed("own");
     let json: serde_json::Value = serde_json::from_str(LOGINS).expect("the table is JSON");
