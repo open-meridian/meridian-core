@@ -109,6 +109,58 @@ impl Drop for Made {
     }
 }
 
+/// `migrate`, run once in a run of `suite`'s tests on the database at `url`,
+/// however many of them ask. nextest runs each test in a process of its own,
+/// so once is held across them: a lock on a file named for the suite and the
+/// database (as the book's `rebuilding` is), and in it the run that migrated
+/// (`NEXTEST_RUN_ID`; the process, under `cargo test`, which runs a binary's
+/// tests in one). A migration in every test applied the schema's DDL while
+/// another test wrote, each holding the table the other waited on, and
+/// Postgres ended one of them (40P01). Not run again when it fails, so a
+/// failed migration is tried by the next test.
+pub fn migrate_once<E>(
+    suite: &str,
+    url: &str,
+    migrate: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    use std::io::{Read, Seek, Write};
+
+    let run = std::env::var("NEXTEST_RUN_ID")
+        .unwrap_or_else(|_| format!("process-{}", std::process::id()));
+    let database: String = url
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = std::env::temp_dir().join(format!("meridian-{suite}-migrated-{database}"));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
+    file.lock()
+        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
+    let mut migrated = String::new();
+    file.read_to_string(&mut migrated)
+        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
+    if migrated == run {
+        return Ok(());
+    }
+    migrate()?;
+    file.set_len(0)
+        .and_then(|()| file.rewind())
+        .and_then(|()| file.write_all(run.as_bytes()))
+        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
+    Ok(())
+}
+
 /// What an async test holds over a store -- the store, a writer, a lake, a
 /// mover, the databases under them -- dropped off the runtime wherever its
 /// test ends, a failed one's too. A store's pool closes sync clients, and a

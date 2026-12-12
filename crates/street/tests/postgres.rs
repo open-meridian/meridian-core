@@ -48,9 +48,10 @@ fn store() -> PostgresStore {
          run them with `make test-store`.",
     );
     let store = PostgresStore::connect(&url, 4).expect("could not reach the test database");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not create the schema");
+    meridian_changes::scratch::migrate_once("street", &url, || {
+        store.migrate(&meridian_clock::SystemClock)
+    })
+    .expect("could not create the schema");
     store
 }
 
