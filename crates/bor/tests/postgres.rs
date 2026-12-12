@@ -12274,12 +12274,5 @@ async fn a_callers_command_keyed_as_a_moves_close_is_refused() {
     assert!(refused.contains("idempotency_key"), "{refused}");
 }
 
-/// S7's conformance clause: the shared store suite
-/// (`meridian_changes::conformance`), on this store's database.
-#[test]
-fn the_store_passes_the_shared_suite() {
-    // Migrated first: the suite runs on the store's own database as it serves.
-    drop(store());
-    let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
-    meridian_changes::conformance::suite(&url, None);
-}
+#[path = "postgres/conformance.rs"]
+mod conformance;
