@@ -50,8 +50,10 @@ pub trait Floors: Send + Sync {
     /// The floor, or `None` where the object is not there.
     fn get(&self) -> impl std::future::Future<Output = Result<Option<Floor>, String>> + Send;
     /// Replace it, conditional on `floor.resource_version`.
-    fn update(&self, floor: &Floor)
-        -> impl std::future::Future<Output = Result<Wrote, String>> + Send;
+    fn update(
+        &self,
+        floor: &Floor,
+    ) -> impl std::future::Future<Output = Result<Wrote, String>> + Send;
 }
 
 /// The control database's record, as a raise needs it.
@@ -141,19 +143,104 @@ pub async fn raise_for_new_timeline(
     by: &str,
     at: &str,
 ) -> Result<Raised, String> {
-    todo!("red: the 6.4 raise")
+    for _ in 0..RACES_AT_MOST {
+        let Some(mut floor) = floors
+            .get()
+            .await
+            .map_err(|failed| format!("{WAITING}: {failed}"))?
+        else {
+            return Err(format!(
+                "{WAITING}: the generation floor is not there (the chart makes it)"
+            ));
+        };
+        let row = record.generation()?;
+        let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
+        floor.floor = raised;
+        floor.raises.push(serde_json::json!({
+            "generation": raised, "cause": CONTROL_TIMELINE, "at": at, "by": by,
+        }));
+        let over = floor.raises.len().saturating_sub(RAISES_KEPT);
+        floor.raises.drain(..over);
+        match floors
+            .update(&floor)
+            .await
+            .map_err(|failed| format!("{WAITING}: {failed}"))?
+        {
+            Wrote::Conflict => continue,
+            Wrote::Done(_) => {}
+        }
+        return match record.raise(raised) {
+            Raise::Won(written) => Ok(Raised::Won(written)),
+            Raise::Refused(words) => Ok(Raised::Refused(words)),
+            Raise::NotKnown(why) => match record.landed(raised) {
+                Ok(true) => Ok(Raised::Won(raised)),
+                // The floor is ahead of the row: harmless, generations may
+                // skip (M2 2.3).
+                Ok(false) => Err(format!("the raise to generation {raised} did not land: {why}")),
+                Err(failed) => Err(format!(
+                    "the raise to generation {raised} is not known ({why}) and was not read back: {failed}"
+                )),
+            },
+        };
+    }
+    Err(format!(
+        "the generation floor was written by another raise {RACES_AT_MOST} times running"
+    ))
 }
 
 /// The floor in a ConfigMap's JSON. A key that is there and does not read
 /// is an error, never 0.
 pub fn floor_of(map: &serde_json::Value) -> Result<Floor, String> {
-    todo!("red: the floor read")
+    let data = &map["data"];
+    let floor = match data.get("floor").and_then(|v| v.as_str()) {
+        None => 0,
+        Some(said) => said
+            .parse::<u32>()
+            .map_err(|_| format!("the generation floor reads {said:?}, not a generation"))?,
+    };
+    let raises = match data.get("raises").and_then(|v| v.as_str()) {
+        None => Vec::new(),
+        Some(said) => serde_json::from_str(said)
+            .map_err(|failed| format!("the generation floor's raises do not read: {failed}"))?,
+    };
+    let mut metadata = map["metadata"].clone();
+    if let Some(kept) = metadata.as_object_mut() {
+        kept.remove("managedFields");
+    }
+    Ok(Floor {
+        floor,
+        deployment: data
+            .get("deployment")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        raises,
+        resource_version: map["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        metadata,
+    })
 }
 
 /// The ConfigMap's JSON for a floor: its metadata as read, with the version
 /// the write is conditional on.
 pub fn map_of(floor: &Floor, deployment: &str) -> serde_json::Value {
-    todo!("red: the floor written")
+    let mut metadata = floor.metadata.as_object().cloned().unwrap_or_default();
+    metadata.insert(
+        "resourceVersion".into(),
+        serde_json::json!(floor.resource_version),
+    );
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": metadata,
+        "data": {
+            "floor": floor.floor.to_string(),
+            "deployment": deployment,
+            "raises": serde_json::Value::Array(floor.raises.clone()).to_string(),
+        }
+    })
 }
 
 /// The floor through the API server, by the Leases' client.

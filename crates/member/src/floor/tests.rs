@@ -161,7 +161,10 @@ async fn nothing_is_raised_while_the_api_server_does_not_answer() {
     let mut record = Record::at(&api, 3);
     let said = raised(&api, &mut record).await.unwrap_err();
     assert!(said.starts_with(WAITING), "it says why it waits: {said}");
-    assert!(record.floor_at_call.is_empty(), "the function was not called");
+    assert!(
+        record.floor_at_call.is_empty(),
+        "the function was not called"
+    );
     assert_eq!(record.generation, 3);
 }
 
@@ -180,7 +183,11 @@ async fn a_floor_written_first_by_another_raise_is_read_again() {
     *api.raced.lock().unwrap() = Some(20);
     let mut record = Record::at(&api, 3);
     assert_eq!(raised(&api, &mut record).await, Ok(Raised::Won(21)));
-    assert_eq!(*api.writes.lock().unwrap(), 1, "the lost write was not forced");
+    assert_eq!(
+        *api.writes.lock().unwrap(),
+        1,
+        "the lost write was not forced"
+    );
 }
 
 #[tokio::test]
