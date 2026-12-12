@@ -82,6 +82,9 @@ const UNANSWERED: Duration = Duration::from_secs(2);
 /// nothing it is asked while it holds more than it can write -- a
 /// publisher's messages, to a server that stopped. Three are within
 /// [`HEARTBEAT`] and twice [`UNANSWERED`]; one outlasts a heartbeat.
+/// Counted from the last thing the library took or heard, not from the
+/// server's stopping: a client whose library goes on taking what it is
+/// asked is the heartbeat's to move.
 const UNWRITTEN: Duration = Duration::from_millis(1500);
 
 /// How long [`Backend::subscribed`] waits for the subscriptions to be made,
@@ -363,6 +366,15 @@ impl NatsBackend {
 /// Hand a message to this client by its server every [`HEARTBEAT`]; where
 /// none comes back ([`answered`]), move to another server. Ends when the
 /// client does.
+///
+/// What is bounded is the deciding: within [`HEARTBEAT`] and twice
+/// [`UNANSWERED`] of a server's silence. The moving is the client
+/// library's. Asked to, it moves when it takes the asking, in its turn
+/// behind everything the client had queued before it; unasked
+/// ([`Heard::Unwritten`]), at its own third ping ([`UNWRITTEN`]). Either
+/// way it drops all it held to write -- up to 64 KiB and the sixteen
+/// messages it takes at a time on top, whole messages and no mere end of
+/// one -- which nothing counts: a known gap.
 async fn heartbeat(client: async_nats::Client) {
     use async_nats::connection::State;
 
@@ -391,7 +403,8 @@ async fn heartbeat(client: async_nats::Client) {
                     return;
                 }
             }
-            // Asked now, the library would move on its next connection.
+            // Asked now, the library would take the asking on its next
+            // connection, and give that one up for it.
             Heard::Unwritten if client.connection_state() == State::Connected => {
                 tracing::warn!(
                     server = %client.server_info().server_name,
@@ -409,10 +422,12 @@ enum Heard {
     Back,
     /// The client is gone, and with it what this watched.
     Gone,
-    /// The message did not come back.
+    /// The message did not come back, and the client library takes what
+    /// it is asked, or is still writing what it took.
     Silent,
-    /// The client wrote nothing for [`UNANSWERED`] with the message still
-    /// to write: its server stopped ([`UNWRITTEN`]).
+    /// The message did not come back, and the client library takes nothing
+    /// and writes nothing: it holds more than it can write, to a server
+    /// that stopped ([`UNWRITTEN`]).
     Unwritten,
 }
 
@@ -422,14 +437,30 @@ enum Heard {
 /// sending. Counting [`UNANSWERED`] from the queueing gave up a connection
 /// whose server was answering, and the client drops what it had not
 /// finished writing when it does, counted by nobody (CI 48930736324, the
-/// last of 512 messages). So [`UNANSWERED`] is counted from when what the
-/// client had queued left its own buffer -- which is not yet to say reached
-/// the server -- and until then for as long as the client goes on writing.
+/// last of 512 messages). So the message is given [`UNANSWERED`] from when
+/// what the client had queued left its own buffer -- which is not yet to
+/// say reached the server -- where that is within [`UNANSWERED`] of the
+/// heartbeat's start.
 ///
-/// Two waits of [`UNANSWERED`] bound all of it, the queueing included,
-/// whatever the client is sending, the message watched for throughout: what
-/// was queued leaving in the first begins the second there. A server that
-/// reads and never answers is counted silent by the end (review 231).
+/// Twice [`UNANSWERED`] bounds all of it, the queueing included, whatever
+/// the client is sending, the message watched for throughout: one that
+/// comes back while the client is still writing counts at once. What was
+/// queued leaving within the first [`UNANSWERED`] begins the second there;
+/// leaving later, the message has what is left of the second, which may be
+/// nothing. A server that reads and never answers is given up by the end
+/// (review 231), and so is one whose client takes longer than that to
+/// write what it had queued, though it answers.
+///
+/// Where the message did not come back, the client library is asked to
+/// move only if it will take the asking: if it took a message, or the
+/// kernel took any of what it holds, in the wait's last eighth, at whose
+/// start it is handed this one once more, so that a client sending nothing
+/// else gives it one to take. Asked to move, the library moves when it
+/// takes the asking. One that holds more than it can write, to a server
+/// that takes none of it, takes nothing, and an asking left queued is taken
+/// by its next connection, which it then gives up, and what the client was
+/// writing to it (review 231b, finding 4). That it took a message earlier
+/// in the wait does not say it takes one now: it may have filled since.
 async fn answered(
     client: &async_nats::Client,
     inbox: &str,
@@ -438,7 +469,18 @@ async fn answered(
 ) -> Heard {
     use futures_util::StreamExt as _;
 
-    let written = || client.statistics().out_bytes.load(Ordering::Relaxed);
+    // What the library has taken from the client, in bytes and in
+    // messages, and what the kernel has taken from the library, counted in
+    // the same bytes. A request is counted as a message and not in the
+    // bytes, so both are read (review 231b, finding 5).
+    let moved = || {
+        let counted = client.statistics();
+        (
+            counted.out_bytes.load(Ordering::Relaxed),
+            counted.out_messages.load(Ordering::Relaxed),
+        )
+    };
+    let message = || sent.to_be_bytes().to_vec().into();
     // This one back, past any a slow server handed back late.
     let back = async {
         while let Some(message) = back.next().await {
@@ -449,19 +491,30 @@ async fn answered(
         Heard::Gone
     };
     let leaving = async {
-        let queued = client
-            .publish(inbox.to_string(), sent.to_be_bytes().to_vec().into())
-            .await
-            .is_ok();
+        let queued = client.publish(inbox.to_string(), message()).await.is_ok();
         if queued {
             let _ = client.flush().await;
         }
         queued
     };
-    tokio::pin!(back, leaving);
-    let (mut left, mut before) = (false, written());
-    for last in [false, true] {
-        let waited = tokio::time::timeout(UNANSWERED, async {
+    // Waits for room among what the client had queued, where that is full:
+    // a library that takes any of it makes room.
+    let once_more = async {
+        let _ = client.publish(inbox.to_string(), message()).await;
+    };
+    tokio::pin!(back, leaving, once_more);
+    let late = UNANSWERED / 8;
+    let (mut left, mut handed, before) = (false, false, moved());
+    let mut lately = before;
+    for (wait, within) in [UNANSWERED, UNANSWERED - late, late]
+        .into_iter()
+        .enumerate()
+    {
+        let last = wait == 2;
+        if last {
+            lately = moved();
+        }
+        let waited = tokio::time::timeout(within, async {
             loop {
                 tokio::select! {
                     biased;
@@ -472,10 +525,11 @@ async fn answered(
                             break Some(Heard::Back);
                         }
                         left = true;
-                        if !last {
+                        if wait == 0 {
                             break None;
                         }
                     }
+                    _ = &mut once_more, if last && !handed => handed = true,
                 }
             }
         })
@@ -483,17 +537,17 @@ async fn answered(
         match waited {
             Ok(Some(heard)) => return heard,
             Ok(None) => {}
-            Err(_) if left => return Heard::Silent,
-            Err(_) => {
-                let now = written();
-                if now == before {
-                    return Heard::Unwritten;
-                }
-                before = now;
-            }
+            // Nothing taken and nothing written for the whole of it, the
+            // heartbeat's own message among what was not.
+            Err(_) if wait == 0 && !left && moved() == before => return Heard::Unwritten,
+            Err(_) => {}
         }
     }
-    Heard::Silent
+    if moved() == lately {
+        Heard::Unwritten
+    } else {
+        Heard::Silent
+    }
 }
 
 impl Backend for NatsBackend {
