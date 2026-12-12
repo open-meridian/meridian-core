@@ -685,6 +685,43 @@ impl Store for Shared {
     }
 }
 
+/// A single install's job and records (v32 item 20): passed through, each
+/// write marking the snapshot changed.
+impl crate::install_jobs::InstallJobs for Shared {
+    fn begin_plugin_install(
+        &self,
+        job: &crate::install_jobs::PluginInstallJob,
+        began: &crate::install_jobs::PluginInstallChange,
+    ) -> Result<bool> {
+        let said = self.inner.begin_plugin_install(job, began);
+        self.changed();
+        said
+    }
+
+    fn plugin_install_jobs(&self) -> Result<Vec<crate::install_jobs::PluginInstallJob>> {
+        self.inner.plugin_install_jobs()
+    }
+
+    fn end_plugin_install(&self, listing: &str, version: &str) -> Result<()> {
+        let said = self.inner.end_plugin_install(listing, version);
+        self.changed();
+        said
+    }
+
+    fn fail_plugin_install(&self, failed: &crate::install_jobs::PluginInstallChange) -> Result<()> {
+        let said = self.inner.fail_plugin_install(failed);
+        self.changed();
+        said
+    }
+
+    fn plugin_install_changes(
+        &self,
+        listing: &str,
+    ) -> Result<Vec<crate::install_jobs::PluginInstallChange>> {
+        self.inner.plugin_install_changes(listing)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,58 @@
+-- A single plugin install is a job (v32 item 20; the record-store spec's
+-- section 4.1, "Not acts"; ruling 407's pack-job pattern). Additive.
+--
+-- InstallPlugin is answered at once, once the checks that need no copy have
+-- passed; the copy runs after, bounded by INSTALL_MOST_SECONDS. While it
+-- runs the job is one row here, written in the same commit as its
+-- `plugin_install_began` record, so an "installing" answer is never given
+-- for a job a restart would lose. It ends one of two ways: installed, the
+-- version's own install record written and the row cleared; or failed, a
+-- `plugin_install_failed` record naming what failed written in the same
+-- commit that marks the row failed. A failed row is the listing's last
+-- failed install of that version until the version installs or is asked
+-- again, which replaces it. A conductor that starts and finds a row under
+-- way carries the job on, or ends it failed where it is past its bound.
+--
+-- Nothing before this is backfilled: an install made earlier has its one
+-- record, the version's, and no start time is invented for it.
+CREATE TABLE IF NOT EXISTS config_plugin_install_job (
+    listing        text   NOT NULL,
+    version        text   NOT NULL,
+    registry       text   NOT NULL DEFAULT '',
+    pack           text   NOT NULL DEFAULT '',
+    -- Who asked through what (the Envelope, encoded), for the records the
+    -- install leaves.
+    envelope       bytea  NOT NULL,
+    note           text   NOT NULL DEFAULT '',
+    started_at_ns  bigint NOT NULL,
+    -- 0 while it is under way; when it failed, otherwise.
+    finished_at_ns bigint NOT NULL DEFAULT 0,
+    -- For a failed one, what failed, in words.
+    reason         text   NOT NULL DEFAULT '',
+    PRIMARY KEY (listing, version)
+);
+
+CREATE TABLE IF NOT EXISTS config_plugin_install_change (
+    change_id          bigserial PRIMARY KEY,
+    kind               text      NOT NULL
+                       CHECK (kind IN ('plugin_install_began', 'plugin_install_failed')),
+    listing            text      NOT NULL,
+    version            text      NOT NULL,
+    registry           text      NOT NULL DEFAULT '',
+    pack               text      NOT NULL DEFAULT '',
+    changed_by         text      NOT NULL DEFAULT '',
+    through_delegation text      NOT NULL DEFAULT '',
+    client_name        text      NOT NULL DEFAULT '',
+    prepared_call_id   text      NOT NULL DEFAULT '',
+    note               text      NOT NULL DEFAULT '',
+    -- For a failed install, what failed, in words.
+    reason             text      NOT NULL DEFAULT '',
+    changed_at_ns      bigint    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS config_plugin_install_change_by_listing
+    ON config_plugin_install_change (listing, change_id);
+
+DROP TRIGGER IF EXISTS config_append_only ON config_plugin_install_change;
+CREATE TRIGGER config_append_only BEFORE UPDATE OR DELETE ON config_plugin_install_change
+    FOR EACH ROW EXECUTE FUNCTION config_append_only();

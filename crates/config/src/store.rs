@@ -771,7 +771,7 @@ pub enum Withdrawal {
     LastAdmin,
 }
 
-pub trait Store: Send + Sync {
+pub trait Store: crate::install_jobs::InstallJobs + Send + Sync {
     fn snapshot(&self) -> Result<Snapshot>;
 
     /// The snapshot, shared: by default a snapshot of its own; a store

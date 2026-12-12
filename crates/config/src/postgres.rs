@@ -28,6 +28,8 @@ use crate::groups::{
     user_group_change, GroupChangeKind, GroupChangeRecord, GroupKind,
 };
 use crate::migrations;
+
+mod install_jobs;
 use crate::store::{
     archived_spans, group_change, known_plugins, permission_change, redeclared, AccessChangeKind,
     AccessChangeRecord, Author, ChangeKind, Ending, Held, KnownPlugin, LastChange, LaunchAct,
@@ -89,6 +91,8 @@ pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured
         "config_permission",
         "config_plugin_catalogue",
         "config_plugin_documentation",
+        "config_plugin_install_change",
+        "config_plugin_install_job",
         "config_plugin_launch",
         "config_plugin_launch_gap",
         "config_plugin_setting",

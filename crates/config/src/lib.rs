@@ -29,6 +29,7 @@ pub mod connectivity;
 pub mod data;
 pub mod groups;
 pub mod ids;
+pub mod install_jobs;
 pub mod migrations;
 pub mod plugins;
 pub mod postgres;
