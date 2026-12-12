@@ -341,8 +341,7 @@ pub enum Failure {
     /// connection lost mid-transaction, the transaction found aborted by a
     /// statement error its statements did not pass on, which [`aborted`]
     /// tells), or a COMMIT answered an error that says the transaction did
-    /// not commit (SQLSTATE class 40, a serialization failure or deadlock;
-    /// class 23, a deferred constraint).
+    /// not commit ([`not_committed`]: 40001, 40P01, 40002 or class 23).
     Refused(tokio_postgres::Error),
     /// COMMIT was sent and its outcome is not known: the connection was
     /// lost before its completion, or the COMMIT answered an error the
@@ -509,7 +508,7 @@ impl Held {
                 Ok(())
             }
             Ok(()) => Err(Failure::Warned),
-            Err(failed) if not_committed(&failed) => Err(Failure::Refused(failed)),
+            Err(failed) if not_committed(failed.code()) => Err(Failure::Refused(failed)),
             Err(failed) => Err(Failure::NotKnown(Some(failed))),
         }
     }
@@ -523,13 +522,16 @@ impl Drop for Held {
     }
 }
 
-/// Whether a COMMIT's error says the transaction did not commit: a
-/// serialization failure or deadlock (class 40) or a deferred constraint
-/// (class 23). Anything else after COMMIT was sent is not known.
-fn not_committed(error: &tokio_postgres::Error) -> bool {
-    error
-        .code()
-        .is_some_and(|code| code.code().starts_with("40") || code.code().starts_with("23"))
+/// Whether a COMMIT's error says the transaction did not commit (M3 5.2),
+/// each SQLSTATE named: a serialization failure (40001), a deadlock
+/// (40P01), a transaction integrity violation (40002, a deferred
+/// constraint's at COMMIT), or a constraint (class 23). Anything else after
+/// COMMIT was sent is not known: 40003, statement completion unknown, is
+/// class 40 and says exactly that.
+pub(crate) fn not_committed(code: Option<&tokio_postgres::error::SqlState>) -> bool {
+    code.is_some_and(|code| {
+        matches!(code.code(), "40001" | "40P01" | "40002") || code.code().starts_with("23")
+    })
 }
 
 /// What a connection's driver saw: a notice at WARNING or above since the
