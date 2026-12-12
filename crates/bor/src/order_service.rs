@@ -350,7 +350,7 @@ fn act(
                 envelope,
                 ctx,
                 NO_ACCOUNT,
-                "",
+                unplaced_key(&fact),
                 "meridian.v1.FactReply",
                 &|book, head, ctx| {
                     let made = orders::unplaced(
@@ -369,6 +369,21 @@ fn act(
             .map_err(|failed| failed.on_the_bus())
         }
         (outcome, _) => outcome.map_err(|failed| failed.on_the_bus()),
+    }
+}
+
+/// The key an unplaced fact is kept under in the book of no account: its
+/// request's own, so a re-send after a lost reply is the same act there as
+/// in an account's book (M8 3.5, K15). Scoped to its sender (3.2): another
+/// sender's is never its answer.
+fn unplaced_key(fact: &unplaced_fact::Fact) -> &str {
+    match fact {
+        unplaced_fact::Fact::Execution(request) => &request.idempotency_key,
+        unplaced_fact::Fact::Placement(request) => &request.idempotency_key,
+        unplaced_fact::Fact::Charge(request) => &request.idempotency_key,
+        unplaced_fact::Fact::Locate(request) => &request.idempotency_key,
+        unplaced_fact::Fact::ValueDateRoll(request) => &request.idempotency_key,
+        unplaced_fact::Fact::GiveUp(request) => &request.idempotency_key,
     }
 }
 
@@ -396,7 +411,7 @@ pub(crate) fn no_account(
         envelope,
         ctx,
         NO_ACCOUNT,
-        "",
+        unplaced_key(&fact),
         reply_type,
         &|book, head, ctx| {
             let made = orders::unplaced(book, head, ctx, fact.clone(), reason, code, raw.clone())?;
@@ -842,7 +857,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.FactReply",
                 &|book, head, ctx| {
                     let made = orders::report_placement(book, head, ctx, &request)?;
@@ -1190,7 +1205,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &key,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.TradingInstructionReply",
                 &|book, head, ctx| {
                     let made = orders::set_trading_instruction(book, head, ctx, &request)?;
@@ -1336,7 +1351,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AcceptExecutionReply",
                 &|book, head, ctx| {
                     let made = orders::accept_execution(book, head, ctx, &request, &elsewhere)?;
@@ -1384,7 +1399,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.DontKnowExecutionReply",
                 &|book, head, ctx| {
                     let made = orders::dont_know_execution(book, head, ctx, &request, &elsewhere)?;

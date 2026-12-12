@@ -45,6 +45,9 @@ use crate::store::{Result, StoreError};
 #[derive(Debug, Clone, Default)]
 pub struct Context {
     pub message_id: String,
+    /// The key the command was acted under (M8 3.5): its entry's, where the
+    /// decision names none of its own.
+    pub idempotency_key: String,
     pub instance_id: String,
     /// The person the sidecar vouched for and stamped (W4.9); empty when the
     /// plugin acted as itself.
@@ -413,6 +416,11 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
             _ => None,
         }))
         .collect();
+    let key = if draft.idempotency_key.is_empty() {
+        ctx.idempotency_key.clone()
+    } else {
+        draft.idempotency_key
+    };
     let meta = EntryMeta {
         entry_id: draft.entry_id,
         kind: draft.kind.to_string(),
@@ -432,7 +440,7 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
             .collect(),
         reason: draft.reason,
         break_ids: draft.break_ids,
-        idempotency_key: draft.idempotency_key.clone(),
+        idempotency_key: key.clone(),
         preparer: None,
     };
     let mut entry = Entry {
@@ -444,7 +452,7 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
         first_sequence: head + 1,
         last_sequence: 0,
         message_id: ctx.message_id.clone(),
-        idempotency_key: draft.idempotency_key,
+        idempotency_key: key,
         meta,
         cause: ctx.cause(),
         body: draft.body,

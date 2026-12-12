@@ -295,6 +295,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         connectivity_allowed: meta.connectivity_allowed,
         connectivity_demo: meta.connectivity_demo,
         message_id: meta.message_id,
+        idempotency_key: String::new(),
         instance_id: meta.publisher_instance_id,
         acting_for: meta.acting_for_subject,
         acting_through_delegation: meta.acting_through_delegation,
@@ -675,6 +676,7 @@ pub(crate) fn command_store(
             ),
         });
     }
+    ctx.idempotency_key = idempotency_key.to_string();
     ctx.control_sequence = store
         .heads()?
         .get(crate::store::CONTROL_PARTITION)
@@ -848,7 +850,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                     &envelope,
                     ctx.clone(),
                     account,
-                    "",
+                    &request.idempotency_key,
                     "meridian.v1.ProposeLifecycleEventsReply",
                     &|book, head, ctx| {
                         let made = crate::lifecycle::propose(book, head, ctx, &mine)?;
@@ -924,7 +926,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.ReleaseLifecycleEventReply",
                 &|book, head, ctx| {
                     let made = crate::lifecycle::release(book, head, ctx, &request)?;
@@ -1295,7 +1297,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &request.account_id,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AccountAttributeReply",
                 &|book, head, ctx| {
                     let made = decide::set_attribute(book, head, ctx, &request)?;

@@ -873,7 +873,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.OrderReply",
                 &|book, head, ctx| {
                     let made = booking::set_allocation_instruction(book, head, ctx, &request)?;
@@ -917,7 +917,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.BookingReply",
                 &|book, head, ctx| {
                     let made = booking::book_order(book, head, ctx, &request)?;
@@ -975,7 +975,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.BookingReply",
                 &|book, head, ctx| {
                     let made = booking::hand_off_booking(book, head, ctx, &request)?;
@@ -1021,7 +1021,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.BookingReply",
                 &|book, head, ctx| {
                     let made = booking::correct_booking(book, head, ctx, &request)?;
@@ -1125,7 +1125,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.FactReply",
                 &|book, head, ctx| {
                     let made = booking::report_give_up(book, head, ctx, &request)?;
@@ -1176,7 +1176,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.SleeveCrossReply",
                 &|book, head, ctx| {
                     let made = booking::record_sleeve_cross(book, head, ctx, &request)?;
@@ -1212,7 +1212,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &request.account_id,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AlertReply",
                 &|book, head, ctx| {
                     let made = booking::raise_alert(book, head, ctx, &request)?;
@@ -1235,7 +1235,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AlertReply",
                 &|book, head, ctx| {
                     let made = booking::acknowledge_alert(book, head, ctx, &request)?;
@@ -1262,7 +1262,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 CONTROL_ACCOUNT,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.LocalRecordOrdersSetting",
                 &|book, head, ctx| {
                     let made = booking::set_local_record_orders(book, head, ctx, &request)?;
@@ -1296,7 +1296,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 CONTROL_ACCOUNT,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AgentOrdersDemoOnlySetting",
                 &|book, head, ctx| {
                     let made = booking::set_agent_orders_demo_only(book, head, ctx, &request)?;
