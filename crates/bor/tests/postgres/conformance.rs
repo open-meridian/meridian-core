@@ -39,8 +39,13 @@ impl Writes for Hook {
             reason: "the shared suite".into(),
             idempotency_key: String::new(),
         };
+        // Dated as the service dates a command it receives: the book's
+        // change carries its command's time.
+        let now = meridian_changes::now_ns();
         let ctx = Context {
             acting_for: PERSON.into(),
+            received_at_ns: now,
+            committed_at_ns: now,
             ..Default::default()
         };
         Store::act(

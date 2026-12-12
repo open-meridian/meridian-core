@@ -32,7 +32,14 @@ fn own_schema(name: &str) -> Scratch {
     Scratch::schema(&test_database(), name)
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> PostgresStore {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect(
         "MERIDIAN_TEST_DATABASE_URL is not set. These tests need a real Postgres; run them with \
          `make test-store`.",
@@ -4362,6 +4369,7 @@ fn a_held_answer_is_counted_at_what_it_holds() {
 /// epoch: the lake's tables made there, as `migrate` makes them anywhere.
 /// The schema is dropped with the last clone of its URL.
 fn isolated(tag: &str) -> (Scratch, PostgresStore) {
+    clocked();
     let schema = unique(tag).replace(['-', ':'], "_").to_lowercase();
     let url = own_schema(&schema);
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");

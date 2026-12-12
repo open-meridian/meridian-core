@@ -113,7 +113,14 @@ fn url() -> String {
     )
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> Arc<PostgresStore> {
+    clocked();
     let url = url();
     let store = PostgresStore::connect(&url, 8).expect("could not reach the test database");
     meridian_changes::scratch::migrate_once("bor", &url, || {
@@ -1464,6 +1471,7 @@ fn small() -> Arc<PostgresStore> {
 /// database's, not a schema's, and the suite's tests run at once. The
 /// database is dropped with the last clone of its URL (PO 65).
 fn isolated() -> (Scratch, Arc<PostgresStore>) {
+    clocked();
     let url = Scratch::database(&url(), &unique("bor_fence").replace('-', "_"));
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
     store
