@@ -131,7 +131,11 @@ impl ControlRecord for Record<'_> {
 }
 
 async fn raised(api: &Api, record: &mut Record<'_>) -> Result<Raised, String> {
-    raise_for_new_timeline(api, record, "bor-0", "2026-12-12T00:00:00Z").await
+    raised_on(api, record, 2).await
+}
+
+async fn raised_on(api: &Api, record: &mut Record<'_>, timeline: u32) -> Result<Raised, String> {
+    raise_for_new_timeline(api, record, timeline, "bor-0", "2026-12-12T00:00:00Z").await
 }
 
 #[tokio::test]
@@ -279,10 +283,51 @@ fn a_floor_written_reads_back_the_same() {
 async fn the_floor_lists_only_the_newest_raises() {
     let api = Api::holding(0);
     let mut record = Record::at(&api, 1);
-    for _ in 0..RAISES_KEPT + 3 {
-        raised(&api, &mut record).await.unwrap();
+    for timeline in 0..RAISES_KEPT + 3 {
+        raised_on(&api, &mut record, timeline as u32 + 2)
+            .await
+            .unwrap();
     }
     let floor = api.object.lock().unwrap().clone().unwrap();
     assert_eq!(floor.raises.len(), RAISES_KEPT);
     assert_eq!(floor.raises.last().unwrap()["generation"], floor.floor);
+}
+
+/// M2 6.4's first member to connect (review-b1-pr1 F3, the residual): a
+/// member that finds the control database on a timeline another member's
+/// raise already answered, read after that raise landed, raises nothing.
+/// The detection records the timeline it answered, on the floor.
+#[tokio::test]
+async fn a_timeline_already_answered_is_not_raised_again() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 3);
+    assert_eq!(raised_on(&api, &mut record, 7).await, Ok(Raised::Won(4)));
+    let raises = api.object.lock().unwrap().clone().unwrap().raises;
+    assert_eq!(raises[0]["timeline"], 7, "the timeline it answered");
+
+    assert_eq!(
+        raised_on(&api, &mut record, 7).await,
+        Ok(Raised::Answered(4)),
+        "the second member to see timeline 7"
+    );
+    assert_eq!(record.generation, 4, "raised once");
+    assert_eq!(api.floor(), 4, "nothing written");
+
+    assert_eq!(
+        raised_on(&api, &mut record, 8).await,
+        Ok(Raised::Won(5)),
+        "a timeline after it is raised"
+    );
+}
+
+/// A raise the floor lists for this timeline whose call did not land (the
+/// floor ahead of the row) did not answer it: the timeline is raised.
+#[tokio::test]
+async fn a_timeline_whose_raise_did_not_land_is_raised() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 3);
+    record.not_known = Some(false);
+    assert!(raised_on(&api, &mut record, 7).await.is_err());
+    record.not_known = None;
+    assert_eq!(raised_on(&api, &mut record, 7).await, Ok(Raised::Won(5)));
 }

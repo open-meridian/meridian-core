@@ -78,7 +78,7 @@ fn a_members_raise_on_its_runtime_raises_the_real_record() {
         .unwrap();
     let raised = runtime.block_on(async {
         let mut record = Reconnecting::at(&url).unwrap();
-        raise_for_new_timeline(&floors, &mut record, "bor-0", "2026-12-12T00:00:00Z").await
+        raise_for_new_timeline(&floors, &mut record, 2, "bor-0", "2026-12-12T00:00:00Z").await
     });
     drop(runtime);
     assert_eq!(raised, Ok(Raised::Won(2)), "one above the record's 1");

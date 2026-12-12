@@ -16,8 +16,9 @@
 //! closed: no seat is taken at g' until its floor is written.
 //!
 //! The floor's keys: `floor`, the highest generation issued; `deployment`;
-//! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by)
-//! as JSON. A floor that does not read as one is never taken as 0.
+//! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by,
+//! and for a 6.4 raise the control database's timeline it answers) as
+//! JSON; a member that finds its timeline answered there raises nothing. A floor that does not read as one is never taken as 0.
 
 use meridian_changes::generation::{Raise, Session, CONTROL_TIMELINE};
 use meridian_changes::token::next_generation;
@@ -202,14 +203,20 @@ pub enum Raised {
     /// The function refused it: another raise got there first (the row
     /// moved from what this one read), its words.
     Refused(String),
+    /// This timeline was answered already: the floor lists a raise for it,
+    /// to this generation, and the record holds that generation or more.
+    Answered(u32),
 }
 
 /// A member's raise of the generation on a new control timeline (M2 6.4):
-/// the floor first, then the record. An `Err` holds nothing and says why it
+/// the floor first, then the record. The floor's entry for the raise names
+/// the timeline it answers; a member that finds `timeline` answered there,
+/// by a raise the record holds, raises nothing ([`Raised::Answered`]). An `Err` holds nothing and says why it
 /// waits: the API server ([`WAITING`]), the record, or a raise not settled.
 pub async fn raise_for_new_timeline(
     floors: &impl Floors,
     record: &mut impl ControlRecord,
+    timeline: u32,
     by: &str,
     at: &str,
 ) -> Result<Raised, String> {
@@ -224,10 +231,13 @@ pub async fn raise_for_new_timeline(
             ));
         };
         let row = record.generation().await?;
+        if let Some(answered) = answered(&floor, timeline, row) {
+            return Ok(Raised::Answered(answered));
+        }
         let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
         floor.floor = raised;
         floor.raises.push(serde_json::json!({
-            "generation": raised, "cause": CONTROL_TIMELINE, "at": at, "by": by,
+            "generation": raised, "cause": CONTROL_TIMELINE, "timeline": timeline, "at": at, "by": by,
         }));
         let over = floor.raises.len().saturating_sub(RAISES_KEPT);
         floor.raises.drain(..over);
@@ -256,6 +266,28 @@ pub async fn raise_for_new_timeline(
     Err(format!(
         "the generation floor was written by another raise {RACES_AT_MOST} times running"
     ))
+}
+
+/// The generation of a raise the floor lists for `timeline` that the record
+/// holds (`row` at or above it): the timeline was answered by it, and the
+/// member that finds it raises nothing (M2 6.4: the first member to connect
+/// raises, once). One whose call did not land, the floor ahead of the row,
+/// answered nothing.
+fn answered(floor: &Floor, timeline: u32, row: u32) -> Option<u32> {
+    floor
+        .raises
+        .iter()
+        .filter(|raise| {
+            raise["cause"] == CONTROL_TIMELINE
+                && raise["timeline"].as_u64() == Some(u64::from(timeline))
+        })
+        .filter_map(|raise| {
+            raise["generation"]
+                .as_u64()
+                .and_then(|g| u32::try_from(g).ok())
+        })
+        .filter(|generation| *generation <= row)
+        .max()
 }
 
 /// The floor in a ConfigMap's JSON. A key that is there and does not read
