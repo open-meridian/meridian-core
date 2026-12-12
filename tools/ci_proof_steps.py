@@ -1,0 +1,125 @@
+"""P-5's steps in ci.yaml, checked (tools/ci_tier.py check): the cluster
+jobs run the make and the two proofs S-1 reads, in that order; the Makefile
+says the ready line before it installs and tests, and the watchdog's
+`proof ready` looks for it; the files those proofs run are among
+SIGNATURE_FILES; only the proof's writer may read attempt 1; and a runner
+the proof found stalled runs only a listed, bounded set of steps after it,
+then the step that ends its job (the gap in #228). Kept apart from
+tools/ci_tier.py for its size (S2), and GUARDED as it is.
+
+Standard library only, as the gate's other tools.
+"""
+from __future__ import annotations
+
+import re
+
+from ci_tier import ANSWERS_PROOF, CLUSTER_MAKE, READY_LINE, READY_PROOF, SIGNATURE_FILES, jobs_of, limits
+
+
+# The jobs whose steps hold S-1's proofs: e2e-cluster-k3d's, which
+# e2e-cluster-k3d-short runs by the anchor (order_check), and the arm64 run.
+S1_JOBS = ["e2e-cluster-k3d", "e2e-cluster-arm64"]
+# The one job that reads attempt 1 (P-5), and the rights it reads with.
+PROOF_WRITER = "release-candidate"
+READ_RIGHTS = ("actions: read", "checks: read")
+# What a runner the proof found stalled still runs after it, each bounded
+# at STALLED_STEP_MINUTES; every other step after the proof is skipped there
+# (`steps.answers.outputs.stalled != 'true'`, or success(), false once the
+# proof failed). A bound alone is no guarantee: run 48916808030's subnet
+# probe, which reads `ip`, hung past its one minute to the job's 40, since
+# a process stuck in the kernel outlives every signal. So a step that asks
+# ip, docker or the cluster is skipped, and these, which read files or ask
+# the network through curl alone, are bounded: the job reaches its end step
+# in minutes.
+STALLED_PATH = ("Say what the watchdog saw", "Probe: names resolve", "Probe: Docker Hub answers",
+                "Probe: the results' blob store answers", "The failed assertion", "End a stalled runner's job")
+STALLED_STEP_MINUTES = 2
+STALLED_SKIP = "steps.answers.outputs.stalled != 'true'"
+END_STEP = "End a stalled runner's job"
+END_IF = "always() && steps.answers.outputs.stalled == 'true'"
+
+
+def steps_in(block: str) -> list[tuple[str, str]]:
+    """A job's steps, in order, each as its name (or its `uses:`) and text."""
+    body = block.split("\n    steps:", 1)[-1]
+    out = []
+    for step in re.split(r"(?m)^      - ", body)[1:]:
+        named = re.search(r'(?m)^(?:        )?name: "?(.*?)"?[ \t]*$', step)
+        used = re.search(r"(?m)^(?:        )?uses: (\S+)", step)
+        out.append((named.group(1) if named else (used.group(1) if used else ""), step))
+    return out
+
+
+def step_if(step: str) -> str:
+    found = re.search(r"(?m)^(?:        )?if: (.*?)[ \t]*$", step)
+    return found.group(1) if found else ""
+
+
+def stalled_path_check(text: str) -> list[str]:
+    """Every step after "ip and docker answer" that a stalled runner still
+    runs is one of STALLED_PATH, bounded at STALLED_STEP_MINUTES; the rest
+    are skipped there; and the last step ends the job (gap in #228)."""
+    missed = []
+    jobs = jobs_of(text)
+    for job in S1_JOBS:
+        steps = steps_in(jobs.get(job, ""))
+        names = [name for name, _ in steps]
+        if ANSWERS_PROOF not in names:
+            missed.append(f"ci.yaml's {job} has no step \"{ANSWERS_PROOF}\"")
+            continue
+        after = steps[names.index(ANSWERS_PROOF) + 1:]
+        if not after or after[-1][0] != END_STEP or step_if(after[-1][1]) != END_IF:
+            missed.append(f"ci.yaml's {job} does not end with \"{END_STEP}\" (if: {END_IF}), so a stalled runner's "
+                          "job waits out its limit")
+        for name, step in after:
+            when = step_if(step)
+            if not when or when.startswith("success()") or STALLED_SKIP in when:
+                continue
+            bound = limits(step, 8) or limits(step, 0)
+            if name not in STALLED_PATH:
+                missed.append(f"ci.yaml's {job} runs \"{name}\" on a runner the proof found stalled: skip it there "
+                              f"({STALLED_SKIP}) or add it to STALLED_PATH, bounded")
+            elif not bound or bound[0] > STALLED_STEP_MINUTES:
+                missed.append(f"ci.yaml's {job} runs \"{name}\" on a runner the proof found stalled with no bound of "
+                              f"{STALLED_STEP_MINUTES} minutes or less (timeout-minutes)")
+    return missed
+
+
+def second_attempt_check(text: str, makefile: str, watchdog: str) -> list[str]:
+    """What P-5's signatures read is where they read it: the cluster jobs'
+    make and its two proofs, in that order; the ready line the Makefile
+    prints before the target that installs and tests, and that the proof
+    looks for; every file those proofs run, among SIGNATURE_FILES; and the
+    rights to read attempt 1 on the proof's writer alone."""
+    missed = []
+    jobs = jobs_of(text)
+    for job in S1_JOBS:
+        steps = steps_in(jobs.get(job, ""))
+        names = [name for name, _ in steps]
+        if not all(name in names for name in (CLUSTER_MAKE, READY_PROOF, ANSWERS_PROOF)) or not (
+                names.index(CLUSTER_MAKE) < names.index(READY_PROOF) < names.index(ANSWERS_PROOF)):
+            missed.append(f"ci.yaml's {job} does not run \"{CLUSTER_MAKE}\", then \"{READY_PROOF}\", then "
+                          f"\"{ANSWERS_PROOF}\", which S-1 reads")
+            continue
+        for name in (READY_PROOF, ANSWERS_PROOF):
+            run = dict(steps)[name]
+            for path in re.findall(r"\b(?:tools|e2e)/[\w./-]+", run):
+                if path not in SIGNATURE_FILES:
+                    missed.append(f"ci.yaml's {job} step \"{name}\" runs {path}, which SIGNATURE_FILES does not hold")
+        if "proof ready" not in dict(steps)[READY_PROOF]:
+            missed.append(f"ci.yaml's {job} step \"{READY_PROOF}\" does not run the watchdog's `proof ready`")
+    printed = makefile.find(f'echo "{READY_LINE}')
+    installed = makefile.find("$(MAKE) --no-print-directory $(E2E_CLUSTER_TARGET)")
+    if printed < 0 or installed < 0 or printed > installed:
+        missed.append(f"the Makefile's e2e-cluster-k3d does not say \"{READY_LINE}\" before it installs and tests")
+    if f"'^{READY_LINE}'" not in watchdog:
+        missed.append(f"tools/ci-watchdog.sh's `proof ready` does not look for \"{READY_LINE}\" at a line's start")
+    for job, block in jobs.items():
+        for right in READ_RIGHTS:
+            held = f"\n      {right}\n" in block
+            if held != (job == PROOF_WRITER):
+                missed.append(f"ci.yaml's {job} {'holds' if held else 'lacks'} {right}: the proof's writer, "
+                              f"{PROOF_WRITER}, alone reads attempt 1")
+    if "GH_TOKEN: ${{ github.token }}" not in jobs.get(PROOF_WRITER, ""):
+        missed.append(f"ci.yaml's {PROOF_WRITER} does not give the proof step the run's token to read attempt 1")
+    return missed

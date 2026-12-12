@@ -16,6 +16,7 @@ import textwrap
 
 import job_map
 from ci_tier import *  # noqa: F403 -- the self-test reads the module whole
+from ci_proof_steps import second_attempt_check, stalled_path_check
 
 CI_TIER = str(pathlib.Path(__file__).resolve().parent / "ci_tier.py")
 
@@ -252,6 +253,270 @@ def step_said(workflow: str, job: str, step_id: str, repo: str, aside: str, **en
                           env={**git_env(), "OWNER": "o", "REPOSITORY": "o/meridian-core", "RUNNER_TEMP": aside,
                                "GITHUB_OUTPUT": str(output), **{name.upper(): READ[name] for name in INPUTS}, **env})
     return done.returncode, output.read_text(encoding="utf-8"), done.stdout + done.stderr
+
+
+# ── P-5: a second attempt's proof, from planted attempt-1 runs ─────────────
+
+# Attempt 1 started two hours before the proof is read; its jobs as the jobs
+# API lists them (GET .../runs/R/attempts/1/jobs), each planted in the shape
+# of a real run: S-1's, run 48916808030's e2e-cluster-k3d (e2e-cluster-
+# failover, ha, part 2), cancelled at its limit, with the new proof added;
+# S-2's, run 48444719704's e2e-cluster-k3d (e2e-cluster-ldap).
+STARTED = NOW - datetime.timedelta(hours=2)
+HA2 = "e2e-cluster-k3d (e2e-cluster-failover, ha, part 2)"
+LDAP = "e2e-cluster-k3d (e2e-cluster-ldap)"
+GATE = "Run ./workspace/meridian-core/.github/actions/gate-images"
+
+
+def steps_of(*named: tuple) -> list[dict]:
+    """Steps as the API gives them: (name, conclusion[, seconds]), one after
+    another from attempt 1's start."""
+    at, out = STARTED + datetime.timedelta(minutes=10), []
+    for name, conclusion, *seconds in named:
+        took = datetime.timedelta(seconds=seconds[0] if seconds else 1)
+        done = at + took if conclusion != "skipped" else at
+        out.append({"name": name, "status": "completed", "conclusion": conclusion,
+                    "started_at": at.strftime(WHEN), "completed_at": done.strftime(WHEN)})
+        at = done
+    return out
+
+
+def death(name: str = HA2, conclusion: str = "cancelled", make: str = "failure", make_seconds: int = 93,
+          ready: str = "failure", answers: str = "failure", **step_results: str) -> dict:
+    """A cluster job whose runner died in the bring-up, as run 48916808030's
+    did: the make failed at 93 s, the cluster never ready, ip and docker
+    gave no answer; then the job ran to its limit (or, since #228, ended at
+    its last step). Any step named in step_results has that result."""
+    named = [("Set up job", "success"), ("The images were built", "success"), ("Run actions/checkout@v4", "success"),
+             (GATE, "success"), ("Start the watchdog", "success"), (CLUSTER_MAKE, make, make_seconds),
+             ("Proof: making the cluster pulled nothing", "success"), ("Proof: no ready wait gave up", "failure"),
+             (READY_PROOF, ready), ("Proof: the kernel logged no stall", "success"), (ANSWERS_PROOF, answers),
+             ("Say what the watchdog saw", "success"), ("Probe: names resolve", "success"),
+             ("Remove a cluster the make left", "skipped"), ("The failed assertion", "success"),
+             ("End a stalled runner's job", "success")]
+    named = [(step, step_results.get(step, result), *rest) for step, result, *rest in named]
+    return {"id": 150449114648, "name": name, "status": "completed", "conclusion": conclusion,
+            "steps": steps_of(*named), "annotations": []}
+
+
+def lost_download(name: str = LDAP, make: str = "make e2e-cluster-k3d", gate: str = "failure",
+                  said: str = "Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: "
+                              "ECONNRESET", **step_results: str) -> dict:
+    """A job whose gate-images step lost GitHub's artifact service, as run
+    48444719704's ldap job did, 26 s in and before the make."""
+    named = [("Set up job", "success"), ("The images were built", "success"), (GATE, gate, 26),
+             ("Run ./workspace/meridian-core/.github/actions/ci-tools", "skipped"), (make, "skipped"),
+             ("Say what the watchdog saw", "success"), ("Remove a cluster the make left", "success"),
+             ("The failed assertion", "success")]
+    named = [(step, step_results.get(step, result), *rest) for step, result, *rest in named]
+    return {"id": 148809286940, "name": name, "status": "completed", "conclusion": "failure",
+            "steps": steps_of(*named),
+            "annotations": [{"annotation_level": "warning", "message": "Node.js 20 is deprecated."},
+                            {"annotation_level": "failure", "message": "FAILED: the step gate-images (failure), "
+                                                                       "before the make ran"},
+                            {"annotation_level": "failure", "message": said}]}
+
+
+def passed(name: str) -> dict:
+    return {"id": 1, "name": name, "status": "completed", "conclusion": "success",
+            "steps": steps_of(("Set up job", "success"), ("make it", "success"))}
+
+
+def attempt_one(*failed: dict, derived: tuple = ("claims-check", "ci-local"), started: datetime.datetime = STARTED,
+                **conclusions: str) -> dict:
+    """Attempt 1 of a full run: every job green but those given, failed as
+    given, and the derived ones failed after them; the evidence's check run
+    (neutral) beside each dead cluster job, as the API lists it."""
+    names = ["ci-tier", "ci-local (checks)", "ci-local (stores)", "e2e-harness (lake)", "e2e-cluster-k3d (e2e-cluster)",
+             "e2e-cluster-k3d (e2e-cluster, arm64)", "e2e-cluster-order", "footprint-judge", "proof-withdraw"]
+    jobs = [passed(name) for name in names if name not in {job["name"] for job in failed}]
+    jobs += [{"id": 2, "name": "release-candidate", "status": "completed", "conclusion": "skipped", "steps": []},
+             {"id": 3, "name": "e2e-cluster-k3d (${{ matrix.target }})", "status": "completed",
+              "conclusion": "skipped", "steps": []}]
+    jobs += list(failed)
+    jobs += [{"id": 4, "name": f"watchdog: {job['name']}", "status": "completed", "conclusion": "neutral",
+              "steps": []} for job in failed if job["steps"] and any(
+              s["name"] == ANSWERS_PROOF for s in job["steps"])]
+    jobs += [{"id": 5, "name": name, "status": "completed", "conclusion": "failure",
+              "steps": steps_of(("Set up job", "success"), (f"make {name}", "failure"))} for name in derived]
+    for job in jobs:
+        job["conclusion"] = conclusions.get(job["name"], job["conclusion"])
+    return {"started": started.strftime(WHEN), "jobs": jobs}
+
+
+def second(first: dict | None, **changed) -> tuple[dict[str, str] | None, str]:
+    """The proof attempt 2 writes: its own jobs all green in `needs`, over
+    attempt 1 as given."""
+    return written(**{"attempt": "2", "first": first, **changed})
+
+
+def planted_second_attempts() -> list[tuple[str, bool]]:
+    """Each attempt 1 that must make no proof on attempt 2, and whether it
+    was refused."""
+    test_failed = death(make_seconds=400, ready="success", answers="success", conclusion="failure")
+    return [
+        ("a test failure: the make said the cluster was ready, and failed", second(attempt_one(test_failed))[0] is None),
+        ("a test of ours failed in another job beside a death",
+         second(attempt_one(death(), {**passed("ci-local (stores)"), "conclusion": "failure", "steps": steps_of(
+             ("Set up job", "success"), ("make ci-stage", "failure"))}))[0] is None),
+        ("an install stall after ready: ip and docker gave no answer, the cluster had been made ready",
+         second(attempt_one(death(ready="success")))[0] is None),
+        ("a timed-out job that printed ready", second(attempt_one(death(ready="success", answers="success")))[0] is None),
+        ("a missing ready line with a passing make", second(attempt_one(death(
+            make="success", conclusion="failure", ready="skipped", answers="skipped", **{
+                "The failed assertion": "failure"})))[0] is None),
+        ("the make failed at 200 s", second(attempt_one(death(make_seconds=200)))[0] is None),
+        ("ip and docker answered", second(attempt_one(death(answers="success")))[0] is None),
+        ("the ready proof never ran (an older run's steps)", second(attempt_one({**death(), "steps": [
+            s for s in death()["steps"] if s["name"] != READY_PROOF]}))[0] is None),
+        ("the make was cancelled, not failed", second(attempt_one(death(make="cancelled")))[0] is None),
+        ("a job with no steps left", second(attempt_one({**death(), "steps": []}))[0] is None),
+        ("a job not yet ended", second(attempt_one({**death(), "status": "in_progress", "conclusion": None}))[0]
+         is None),
+        ("an unknown job failed (the images)", second(attempt_one(death(), {**passed("images"),
+                                                                           "conclusion": "failure"}))[0] is None),
+        ("a neutral job that is no evidence", second(attempt_one(death(), {**passed("something"),
+                                                                          "conclusion": "neutral"}))[0] is None),
+        ("attempt 3", second(attempt_one(death()), attempt="3")[0] is None),
+        ("attempt 2 of a merge queue's run", second(attempt_one(death()), event="merge_group")[0] is None),
+        ("attempt 1's jobs could not be read", second(None)[0] is None),
+        ("attempt 1's start could not be read", second({**attempt_one(death()), "started": "soon"})[0] is None),
+        ("attempt 1 failed nothing", second(attempt_one(derived=()))[0] is None),
+        ("only the derived jobs failed", second(attempt_one())[0] is None),
+        ("a judge failed beside a lost download in a stage leg, no cluster job matching",
+         second(attempt_one(lost_download(name="ci-local (stores)", make="make ci-stage")))[0] is None),
+        ("gate-images failed with our own load's error, not the download's",
+         second(attempt_one(lost_download(said="ci-images: the archive is not an image"), derived=("ci-local",)))[0]
+         is None),
+        ("gate-images failed and the make ran", second(attempt_one(lost_download(**{
+            "make e2e-cluster-k3d": "failure"}), derived=("ci-local",)))[0] is None),
+        ("gate-images failed and another step failed too", second(attempt_one(lost_download(**{
+            "The failed assertion": "failure"}), derived=("ci-local",)))[0] is None),
+        ("a download error in a job of no listed kind", second(attempt_one(lost_download(name="images"),
+                                                                           derived=("ci-local",)))[0] is None),
+        ("attempt 2's own jobs not all green", second(attempt_one(death()), needs=green(e2e_cluster_k3d="failure"))[0]
+         is None),
+    ]
+
+
+def candidate2(first: dict | None = None, **changed) -> dict:
+    record, _ = second(attempt_one(death()) if first is None else first, **changed)
+    return {"annotations": dict(record or {}), "version": f"0.1.900+{HEAD_SHA[:COMMIT_ABBREV]}"}
+
+
+def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
+    # Each signature accepted: attempt 2 writes a proof dated attempt 1's
+    # start, naming each matched job and its signature.
+    for first, matched in ((attempt_one(death()), f"S-1 {HA2}"),
+                           (attempt_one(death(conclusion="failure")), f"S-1 {HA2}"),
+                           (attempt_one(death(name="e2e-cluster-k3d (e2e-cluster, arm64)")),
+                            "S-1 e2e-cluster-k3d (e2e-cluster, arm64)"),
+                           (attempt_one(lost_download(), derived=("ci-local",)), f"S-2 {LDAP}"),
+                           (attempt_one(lost_download(name="e2e-harness (orders)", make="make e2e-harness"),
+                                        derived=("ci-local",)), "S-2 e2e-harness (orders)"),
+                           (attempt_one(death(), lost_download()), f"S-1 {HA2}; S-2 {LDAP}")):
+        record, why = second(first)
+        assert record is not None, (matched, why)
+        assert record[PROOF_PREFIX + "attempt"] == "2" and record[PROOF_PREFIX + "matched"] == matched, record
+        assert record[PROOF_PREFIX + "time"] == STARTED.strftime(WHEN), record
+    for case, refused in planted_second_attempts():
+        assert refused, f"planted case not refused: {case}"
+    # The reader: an attempt-2 proof is reused as a first attempt's is, and
+    # refused where the pull request changes a file a signature reads, where
+    # it names no matched job, or names one by no listed signature.
+    assert reused({(T1, image): candidate2() for image in CANDIDATES})[0] == PROVED
+    good = candidate2()["annotations"]
+    for case, store, changed in (
+            ("the pull request changes the Makefile", None, ["Makefile"]),
+            ("the pull request changes tools/ci-watchdog.sh", None, ["crates/x.rs", "tools/ci-watchdog.sh"]),
+            ("the pull request changes e2e/cluster/stuck-sandbox.sh", None, ["e2e/cluster/stuck-sandbox.sh"]),
+            ("it names no matched job", {k: v for k, v in good.items() if not k.endswith(".matched")}, None),
+            ("it names a signature not listed", {**good, PROOF_PREFIX + "matched": f"S-3 {HA2}"}, None),
+            ("it names a matched job by no name", {**good, PROOF_PREFIX + "matched": "S-1"}, None),
+            ("it is a merge queue's attempt 2", {**good, PROOF_PREFIX + "event": "merge_group"}, None),
+            ("it is attempt 3", {**good, PROOF_PREFIX + "attempt": "3"}, None),
+            ("attempt 1 started more than a day ago", candidate2(attempt_one(
+                death(), started=NOW - datetime.timedelta(hours=25)))["annotations"], None)):
+        held = {(T1, image): {"annotations": store or good, "version": f"0.1.900+{HEAD_SHA[:COMMIT_ABBREV]}"}
+                for image in CANDIDATES}
+        run, why = reused(held, **({"changed": changed} if changed else {}))
+        assert run == "", f"planted case not refused: {case} ({why})"
+    # Attempt 1 read from the API: every page, the annotations of a job
+    # whose gate-images step failed and of no other, and nothing on any
+    # failure to read.
+    pages = attempt_one(death(), lost_download())
+    asked: list[str] = []
+
+    def fetch(path: str):
+        asked.append(path)
+        if path.endswith("/attempts/1"):
+            return {"run_started_at": pages["started"]}
+        if "/check-runs/" in path:
+            return [a for j in pages["jobs"] if f"/check-runs/{j['id']}/" in path for a in j["annotations"]]
+        page = int(re.search(r"[?&]page=([0-9]+)", path).group(1))
+        return {"total_count": len(pages["jobs"]), "jobs": pages["jobs"][(page - 1) * 10:page * 10]}
+    read = read_attempt_one("open-meridian/meridian-core", "48916808030", fetch, per_page=10)
+    assert read is not None and len(read["jobs"]) == len(pages["jobs"]) and read["started"] == pages["started"], read
+    assert [p for p in asked if "/check-runs/" in p] == ["repos/open-meridian/meridian-core/check-runs/148809286940/"
+                                                          "annotations?per_page=100"], asked
+    assert second(read)[0] is not None
+
+    def broken(path: str):
+        raise OSError("ECONNRESET")
+    assert read_attempt_one("o/r", "1", broken) is None
+    assert read_attempt_one("o/r", "1", lambda path: {"total_count": 99, "jobs": []}
+                            if "jobs" in path else {"run_started_at": "x"}) is None
+    # The check: the signatures' steps where they are read, the ready line
+    # the Makefile prints and the proof looks for, the files a signature
+    # reads held by the reader, the read rights on the proof's writer alone,
+    # and every step after the proof that a stalled runner still runs bounded
+    # and listed, the rest skipped there. Each planted otherwise, refused.
+    assert second_attempt_check(workflow, makefile, watchdog) == [], second_attempt_check(workflow, makefile, watchdog)
+    assert stalled_path_check(workflow) == [], stalled_path_check(workflow)
+    rc = jobs_of(workflow)["release-candidate"]
+    for case, planted, said_ in (
+            ("the ready proof dropped from the cluster steps",
+             workflow.replace(f'name: "{READY_PROOF}"', 'name: "Proof: something else"', 1), READY_PROOF),
+            ("the proof's writer without actions: read", workflow.replace(rc, rc.replace("      actions: read\n", "", 1)),
+             "actions: read"),
+            ("the proof's writer without checks: read", workflow.replace(rc, rc.replace("      checks: read\n", "", 1)),
+             "checks: read"),
+            ("another job given actions: read", workflow.replace(
+                "    permissions:\n      contents: read\n      checks: write\n",
+                "    permissions:\n      contents: read\n      actions: read\n      checks: write\n", 1),
+             "actions: read")):
+        assert planted != workflow, case
+        missed = second_attempt_check(planted, makefile, watchdog)
+        assert any(said_ in m for m in missed), (case, missed)
+    for case, planted_make, planted_dog in (
+            ("the Makefile no longer prints the ready line",
+             makefile.replace(f'echo "{READY_LINE}', 'echo "e2e-cluster-k3d: made', 1), watchdog),
+            ("the proof no longer looks for it", makefile, watchdog.replace(READY_LINE, "e2e-cluster-k3d: made"))):
+        assert planted_make != makefile or planted_dog != watchdog, case
+        assert any(READY_LINE in m for m in second_attempt_check(workflow, planted_make, planted_dog)), case
+    names = 'name: "Probe: names resolve"\n'
+    subnet = "name: \"Probe: the runner's network is clear of the cluster's subnet\"\n"
+    for case, planted, said_ in (
+            ("a probe step without a bound on the stalled path",
+             re.sub(rf"({re.escape(names)}.*?\n)        timeout-minutes: 1\n", r"\1", workflow, count=1, flags=re.S),
+             "Probe: names resolve"),
+            ("a probe step whose bound is long",
+             re.sub(rf"({re.escape(names)}.*?\n        timeout-minutes: )1\n", r"\g<1>30\n", workflow, count=1,
+                    flags=re.S), "Probe: names resolve"),
+            ("the subnet probe, which runs ip, not skipped on a stalled runner",
+             re.sub(rf"({re.escape(subnet)}        if: .*?) && steps\.answers\.outputs\.stalled != 'true'\n",
+                    r"\1\n", workflow, count=1), "subnet"),
+            ("a new step after the proof, run on a stalled runner",
+             workflow.replace("      - name: The failed assertion\n",
+                              "      - name: Something new\n        if: always()\n        run: true\n\n"
+                              "      - name: The failed assertion\n", 1), "Something new"),
+            ("the end step not last", workflow.replace(
+                'run: timeout 10 tools/ci-watchdog.sh end "$RUNNER_TEMP/make.log"\n',
+                'run: timeout 10 tools/ci-watchdog.sh end "$RUNNER_TEMP/make.log"\n\n'
+                "      - name: After the end\n        if: success()\n        run: true\n", 1), "End a stalled runner's job")):
+        assert planted != workflow, case
+        missed = stalled_path_check(planted)
+        assert any(said_ in m for m in missed), (case, missed)
 
 
 def self_test() -> int:
@@ -596,5 +861,8 @@ def self_test() -> int:
             said = subprocess.run(["python3", CI_TIER, "trailer"], capture_output=True, text=True, cwd=repo,
                                   env=git_env())
             assert (said.returncode == 0) == ok and (ok or "ci-tier trailer FAILED" in said.stderr), (message, said)
+    # P-5 (PO 2026-12-11): a second attempt's proof, and the stalled path.
+    second_attempt_test(workflow, (here / "Makefile").read_text(encoding="utf-8"),
+                        (here / "tools/ci-watchdog.sh").read_text(encoding="utf-8"))
     print("ci_tier: self-test OK")
     return 0
