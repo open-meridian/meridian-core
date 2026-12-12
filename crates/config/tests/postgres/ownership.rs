@@ -801,3 +801,32 @@ fn a_login_holding_execute_only_reads_raises_and_reads_back() {
         "the login reads no table of the record"
     );
 }
+
+/// A login holding EXECUTE only ends its own lost session before it reads
+/// back (review-b1-pr1 F5): `pg_terminate_backend` on a session of the same
+/// login, which needs no right beyond the same-role default. The lost call
+/// holds the row, uncommitted; ended, it rolls back, and the read-back
+/// answers that it did not land.
+#[test]
+fn a_login_holding_execute_only_ends_its_own_lost_session() {
+    use meridian_changes::generation::{generation, landed, session};
+    let (url, _store) = store_at("own_execute_only_ends");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    let mut lost = login.client();
+    let sent_on = session(&mut lost).expect("the login reads its own session");
+    lost.batch_execute("BEGIN; SELECT ownership_raise_generation('control-timeline', NULL, 1, 2)")
+        .unwrap();
+
+    let mut reader = login.client();
+    assert_eq!(
+        landed(&mut reader, 2, Some(&sent_on)),
+        Ok(false),
+        "the lost session ended, its raise rolled back"
+    );
+    assert!(
+        lost.is_closed() || lost.batch_execute("COMMIT").is_err(),
+        "the lost session is gone"
+    );
+    assert_eq!(generation(&mut reader).unwrap(), 1);
+}
