@@ -352,10 +352,13 @@ impl PostgresStore {
         meridian_changes::take_schema_lock(&mut *conn, SCHEMA_LOCK, lock_waits)
             .map_err(unavailable)?;
 
+        // What the migration rewrites is dated by the deployment's clock and
+        // names no writer (decisions/031 rule 3; re-review R2).
+        let at_ns = clock.now_ns();
         let created = apply_schema(&mut *conn, SCHEMA)
             .and_then(|()| CHANGES.install(&mut *conn).map_err(unavailable))
-            .and_then(|()| Self::classes_to_the_enum(&mut conn))
-            .and_then(|()| Self::sources_from_before_v10(&mut conn));
+            .and_then(|()| Self::classes_to_the_enum(&mut conn, at_ns))
+            .and_then(|()| Self::sources_from_before_v10(&mut conn, at_ns));
 
         // Released whether or not the schema went in, so a failure does not
         // leave every other instance waiting on a lock nobody holds usefully.
@@ -383,40 +386,51 @@ impl PostgresStore {
     /// (sdk-contract/asset-class-is-an-enum). Rewrites each class the columns
     /// hold that is not already the enum's name: to the class it plainly
     /// meant, or to none when it meant nothing plainly, reported rather than
-    /// guessed. A re-run finds nothing.
-    fn classes_to_the_enum(conn: &mut Connection) -> Result<()> {
+    /// guessed. A re-run finds nothing. Each table in a transaction of its
+    /// own, its changes dated `at_ns` and naming no writer: they are the
+    /// migration's, at the time it ran (decisions/031 rule 3).
+    fn classes_to_the_enum(conn: &mut Connection, at_ns: i64) -> Result<()> {
         for table in ["instrument", "instrument_placeholder"] {
-            let held = conn
-                .query(
-                    &format!(
-                        "SELECT DISTINCT asset_class FROM {table} \
-                          WHERE asset_class <> '' AND asset_class NOT LIKE 'ASSET\\_CLASS\\_%'"
-                    ),
-                    &[],
+            transaction::write(&mut *conn, unavailable, |tx| {
+                CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
+                Self::classes_of_to_the_enum(tx, table)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::classes_to_the_enum`] for one table, in its transaction.
+    fn classes_of_to_the_enum(tx: &mut transaction::Tx<'_>, table: &str) -> Result<()> {
+        let held = tx
+            .query(
+                &format!(
+                    "SELECT DISTINCT asset_class FROM {table} \
+                      WHERE asset_class <> '' AND asset_class NOT LIKE 'ASSET\\_CLASS\\_%'"
+                ),
+                &[],
+            )
+            .map_err(unavailable)?;
+        for row in held {
+            let was: String = row.get(0);
+            let class = asset_class::legacy(&was);
+            let now = asset_class::name(class.unwrap_or(AssetClass::Unspecified));
+            let changed = tx
+                .execute(
+                    &format!("UPDATE {table} SET asset_class = $1 WHERE asset_class = $2"),
+                    &[&now, &was],
                 )
                 .map_err(unavailable)?;
-            for row in held {
-                let was: String = row.get(0);
-                let class = asset_class::legacy(&was);
-                let now = asset_class::name(class.unwrap_or(AssetClass::Unspecified));
-                let changed = conn
-                    .execute(
-                        &format!("UPDATE {table} SET asset_class = $1 WHERE asset_class = $2"),
-                        &[&now, &was],
-                    )
-                    .map_err(unavailable)?;
-                match class {
-                    Some(_) => {
-                        tracing::info!(table, was, now, changed, "asset class mapped to the enum")
-                    }
-                    None => tracing::warn!(
-                        table,
-                        was,
-                        changed,
-                        "asset class is not one the enum defines and was cleared; \
-                         complete it at the dashboard's Instruments page"
-                    ),
+            match class {
+                Some(_) => {
+                    tracing::info!(table, was, now, changed, "asset class mapped to the enum")
                 }
+                None => tracing::warn!(
+                    table,
+                    was,
+                    changed,
+                    "asset class is not one the enum defines and was cleared; \
+                     complete it at the dashboard's Instruments page"
+                ),
             }
         }
         Ok(())
@@ -428,8 +442,9 @@ impl PostgresStore {
     /// in force; a placeholder became a record with no values (0003), its
     /// identifiers sourced as reported before v10 and the asset class it
     /// kept, where it kept one, an offer. Each starts its history with a
-    /// `migrate` version saying what it held.
-    fn sources_from_before_v10(conn: &mut Connection) -> Result<()> {
+    /// `migrate` version saying what it held, its changes dated `at_ns` and
+    /// naming no writer (decisions/031 rule 3).
+    fn sources_from_before_v10(conn: &mut Connection, at_ns: i64) -> Result<()> {
         let ids: Vec<String> = conn
             .query(
                 "SELECT instrument_id FROM instrument record
@@ -549,6 +564,7 @@ impl PostgresStore {
                 record_time_ns: record.record_time_ns,
             };
             transaction::write(&mut *conn, unavailable, |tx| {
+                CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
                 Self::write_parts(tx, &record)?;
                 Self::write_version(tx, &entry)
             })?;

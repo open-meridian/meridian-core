@@ -628,3 +628,52 @@ fn a_migration_on_a_logged_store_leaves_its_rows_in_the_log() {
     CHANGES.install(&mut client).unwrap();
     CHANGES.check_follows(&mut client, &before).unwrap();
 }
+
+/// Re-review R2 (decisions/031 rule 3): a migration that rewrites captured
+/// rows dates each change it leaves by the deployment's clock, never 0. A
+/// free-text class is rewritten to the enum's, and the record holding it
+/// sourced, both by the migration.
+#[test]
+fn a_migrations_rewrite_of_captured_rows_is_dated() {
+    let (url, store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let id = unique("INS-CLASSED");
+    client
+        .execute(
+            "INSERT INTO instrument (instrument_id, asset_class, version, valid_from_ns, \
+             record_time_ns) VALUES ($1, 'EQUITY', 1, 0, 0)",
+            &[&id],
+        )
+        .unwrap();
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    store.migrate(&meridian_clock::SystemClock).unwrap();
+    assert_eq!(
+        store.by_id(&id).unwrap().unwrap().asset_class,
+        "ASSET_CLASS_EQUITY"
+    );
+    let made: Vec<(i64, String)> = client
+        .query(
+            "SELECT committed_at_ns, kind FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1 ORDER BY sequence, ordinal",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert!(
+        made.iter().any(|(_, kind)| kind == "instrument.update"),
+        "the migration rewrote the class: {made:?}"
+    );
+    let undated: Vec<_> = made.iter().filter(|(at, _)| *at == 0).collect();
+    assert!(
+        undated.is_empty(),
+        "the migration's changes are dated 0: {undated:?}"
+    );
+}

@@ -3756,6 +3756,11 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
         }
         // The migration and the row recording it commit together.
         transaction::write(&mut *conn, unavailable, |tx| {
+            let at_ns = clock.now_ns();
+            // What it writes to a captured table dated by the deployment's
+            // clock, naming no writer: its changes are the migration's, at
+            // the time it ran (decisions/031 rule 3; re-review R2).
+            CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
             tx.batch_execute(migration.sql).map_err(unavailable)?;
             // A table it made captured before it writes rows of its own, so a
             // backfill is in the change log (review-core-3 8). Not rows its SQL
@@ -3763,7 +3768,6 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
             // a migration that makes a captured table and fills it fills it in
             // its `then`, or in a migration after it (review-core-3c N5).
             CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
-            let at_ns = clock.now_ns();
             if let Some(then) = migration.then {
                 then(tx, at_ns)?;
             }
