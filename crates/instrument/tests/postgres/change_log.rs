@@ -177,6 +177,126 @@ fn a_deposed_writers_commit_is_refused_after_a_takeover_and_takes_no_sequence() 
         .is_err());
 }
 
+/// The changes of the `instrument` partition after `after`: (epoch, time).
+fn stamped_after(url: &str, after: i64) -> Vec<(i64, i64)> {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query(
+            "SELECT epoch, committed_at_ns FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1 ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// The `instrument` partition's last sequence (0 before any).
+fn last_sequence(url: &str) -> i64 {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Review A1 F1: the reference records the store keeps (templates, the
+/// licence list, venues, calendars, date rules) are writes to captured
+/// tables like any other: each names its writer's epoch and the
+/// deployment's time in its own transaction, so a deposed writer's is
+/// refused (FENCED) and the current writer's changes carry its epoch and a
+/// time, never 0.
+#[test]
+fn every_kept_reference_record_names_its_writer_and_is_fenced_after_a_takeover() {
+    use meridian_domain::v1::{
+        CalendarRecord, DateRuleVersion, LicenceList, SecurityTemplate, VenueRecord,
+    };
+    let (url, writer) = isolated();
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let tag = unique("kept");
+    let template = |version: &str| SecurityTemplate {
+        template_id: format!("TPL-{tag}"),
+        template_version: version.into(),
+        name: "a template".into(),
+        ..Default::default()
+    };
+    let list = |version: i64| LicenceList {
+        version,
+        schemes: vec!["figi".into()],
+        ..Default::default()
+    };
+    let venue = |version: i64| VenueRecord {
+        venue_id: format!("VEN-{tag}"),
+        name: "a venue".into(),
+        version,
+        ..Default::default()
+    };
+    let calendar = |version: i64| CalendarRecord {
+        calendar_id: format!("CAL-{tag}"),
+        name: "a calendar".into(),
+        version,
+        ..Default::default()
+    };
+    let rule = |version: i64| DateRuleVersion {
+        kind: meridian_pb::v1::DateRuleKind::Settlement as i32,
+        subject: tag.clone(),
+        version,
+        ..Default::default()
+    };
+    let before = last_sequence(&url);
+    assert!(writer.keep_template(&template("1"), 5).unwrap());
+    assert!(writer.keep_licence_list(&list(1), 5).unwrap());
+    assert!(writer.keep_venue(&venue(1), 5).unwrap());
+    assert!(writer.keep_calendar(&calendar(1), 5).unwrap());
+    assert!(writer.keep_date_rule(&rule(1), 5).unwrap());
+    let stamped = stamped_after(&url, before);
+    assert_eq!(stamped.len(), 5, "one change each: {stamped:?}");
+    // Each wrong thing said at once, red first: the time and the fence.
+    let mut wrong = Vec::new();
+    if !stamped.iter().all(|&(epoch, at)| epoch == 1 && at != 0) {
+        wrong.push(format!(
+            "every change the writer's epoch and a time: {stamped:?}"
+        ));
+    }
+
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(
+        standby
+            .take_over(&meridian_changes::TookOver::unnamed("a test"))
+            .unwrap(),
+        2
+    );
+    let held = last_sequence(&url);
+    let mut fenced =
+        |what: &str, refused: Option<meridian_instrument::store::StoreError>| match refused {
+            None => wrong.push(format!("{what}: a deposed writer's write was kept")),
+            Some(refused) if !refused.to_string().contains(meridian_changes::FENCED) => {
+                wrong.push(format!("{what}: {refused}"))
+            }
+            Some(_) => {}
+        };
+    fenced(
+        "keep_template",
+        writer.keep_template(&template("2"), 6).err(),
+    );
+    fenced(
+        "keep_licence_list",
+        writer.keep_licence_list(&list(2), 6).err(),
+    );
+    fenced("keep_venue", writer.keep_venue(&venue(2), 6).err());
+    fenced("keep_calendar", writer.keep_calendar(&calendar(2), 6).err());
+    fenced("keep_date_rule", writer.keep_date_rule(&rule(2), 6).err());
+    let now = last_sequence(&url);
+    if now != held {
+        wrong.push(format!("nothing of them committed: {held} became {now}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_store_that_held_rows_before_its_log_sends_a_follower_from_the_start_to_reload() {
     use meridian_changes::ChangeLog;

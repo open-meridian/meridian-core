@@ -145,9 +145,8 @@ impl PostgresStore {
         ending: &Ending,
     ) -> Result<Option<PluginLaunch>> {
         let state = ending.state as i16;
-        let ended = self
-            .conn()?
-            .query_opt(
+        let ended = self.write_named(&mut *self.conn()?, |tx| {
+            tx.query_opt(
                 &format!(
                     "UPDATE config_plugin_launch
                         SET state = $2, stopped_by = $3, stopped_at_ns = $4, failure = $5,
@@ -170,7 +169,8 @@ impl PostgresStore {
                     &launched_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(ended.as_ref().map(launch_from))
     }
 
@@ -1829,9 +1829,8 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Option<PluginVersion>> {
         // Written once: a version retired already is left as it is.
-        let written = self
-            .conn()?
-            .execute(
+        let written = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_version
                     SET retired_by = $3, retired_at_ns = $4, retired_note = $5,
                         retired_through_delegation = $6, retired_client_name = $7,
@@ -1848,7 +1847,8 @@ impl Store for PostgresStore {
                     &author.prepared_call_id,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         if written != 1 {
             return Ok(None);
         }
@@ -1885,9 +1885,8 @@ impl Store for PostgresStore {
     }
 
     fn begin_launch(&self, launch: &PluginLaunch, note: &str) -> Result<bool> {
-        let written = self
-            .conn()?
-            .execute(
+        let written = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_plugin_launch
                         (instance_id, name, version, image_digest, roles, launched_by,
                          launched_at_ns, state, live, launched_through_delegation,
@@ -1913,7 +1912,8 @@ impl Store for PostgresStore {
                     &launch.standby,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(written == 1)
     }
 
@@ -2256,9 +2256,8 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<bool> {
         let bytes = catalogue.encode_to_vec();
-        let changed = self
-            .conn()?
-            .execute(
+        let changed = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_plugin_catalogue (plugin_instance_id, catalogue, recorded_at_ns)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (plugin_instance_id) DO UPDATE
@@ -2266,7 +2265,8 @@ impl Store for PostgresStore {
                   WHERE config_plugin_catalogue.catalogue IS DISTINCT FROM excluded.catalogue",
                 &[&instance_id, &bytes, &at_ns],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(changed > 0)
     }
 
@@ -3380,9 +3380,8 @@ impl Store for PostgresStore {
         acknowledgement: &meridian_domain::v1::PullAcknowledgement,
     ) -> Result<Option<PluginLaunch>> {
         use prost::Message;
-        let row = self
-            .conn()?
-            .query_opt(
+        let row = self.write_named(&mut *self.conn()?, |tx| {
+            tx.query_opt(
                 &format!(
                     "UPDATE config_plugin_launch SET pull_acknowledgement = $2
                       WHERE instance_id = $1 AND state = 1
@@ -3390,7 +3389,8 @@ impl Store for PostgresStore {
                 ),
                 &[&instance_id, &acknowledgement.encode_to_vec()],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(row.as_ref().map(launch_from))
     }
 
