@@ -856,6 +856,32 @@ fn a_login_without_execute_on_the_raise_is_refused_naming_the_right() {
     assert_eq!(generation(&mut client(&url)).0, 1, "nothing written");
 }
 
+/// review-b1-pr2-4a F10: the read-back answers for the caller's own raise.
+/// A change row another login made to the same generation is not this
+/// caller's raise landing.
+#[test]
+fn the_read_back_answers_only_for_the_callers_own_raise() {
+    use meridian_changes::generation::{call, landed, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_read_back_who");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    let mut owner = client(&url);
+    assert_eq!(
+        call(&mut owner, CONTROL_TIMELINE, None, 1, 2),
+        Raise::Won(2)
+    );
+    assert_eq!(
+        landed(&mut login.client(), 2, None),
+        Ok(false),
+        "another login's raise to 2 is not this caller's"
+    );
+    assert_eq!(
+        landed(&mut owner, 2, None),
+        Ok(true),
+        "the owner's own raise"
+    );
+}
+
 /// review-b1-pr2-4a F11: the record without its generation row is an error
 /// that says so, never a panic.
 #[test]

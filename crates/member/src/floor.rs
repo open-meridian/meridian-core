@@ -207,9 +207,14 @@ pub enum Raised {
 
 /// A member's raise of the generation on a new control timeline (M2 6.4):
 /// the floor first, then the record. The floor's entry for the raise names
-/// the timeline it answers; a member that finds `timeline` answered there,
-/// by a raise the record holds, raises nothing ([`Raised::Answered`]). An `Err` holds nothing and says why it
-/// waits: the API server ([`WAITING`]), the record, or a raise not settled.
+/// the database identity it answers -- the control database's system
+/// identifier and timeline, as `meridian_changes::timeline::database_identity`
+/// reads them -- and a member that finds `identity` answered there, by a
+/// raise the record holds, raises nothing ([`Raised::Answered`]). The
+/// timeline alone would not do: a database replaced under a new system
+/// identifier numbers its timelines from 1 again (review-b1-pr2-4a F2).
+/// An `Err` holds nothing and says why it waits: the API server
+/// ([`WAITING`]), the record, or a raise not settled.
 pub async fn raise_for_new_timeline(
     floors: &impl Floors,
     record: &mut impl ControlRecord,

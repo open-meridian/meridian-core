@@ -5,12 +5,14 @@
 --
 -- - `ownership_generation_read()`: the record's generation now, the value a
 --   raise passes as `expected`.
--- - `ownership_raise_landed(raised)`: whether a raise to `raised` landed,
---   for a call whose outcome is not known (M2 2.3). It reads the row
---   FOR SHARE, which waits for a raise still in flight on another session
---   (and needs UPDATE on the table, which only the owner has now), then the
---   change row in a statement of its own, so it sees what that raise
---   committed.
+-- - `ownership_raise_landed(raised)`: whether the caller's raise to
+--   `raised` landed, for a call whose outcome is not known (M2 2.3). It
+--   reads the row FOR SHARE, which waits for a raise still in flight on
+--   another session (and needs UPDATE on the table, which only the owner
+--   has now), then the change row in a statement of its own, so it sees
+--   what that raise committed. Only a change row the caller's own login
+--   made answers it (review-b1-pr2-4a F10): another raiser's to the same
+--   generation is not this caller's raise.
 --
 -- Nobody but the owner may call them here; each serving migrate grants
 -- EXECUTE on the record's functions to the seat holders' logins and takes
@@ -49,7 +51,8 @@ BEGIN
         RETURN false;
     END IF;
     RETURN EXISTS (SELECT 1 FROM ownership_change c
-                    WHERE c.what = 'generation' AND c.became = raised::text);
+                    WHERE c.what = 'generation' AND c.became = raised::text
+                      AND c.who = session_user::text);
 END
 $body$);
 END
