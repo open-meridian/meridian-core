@@ -218,7 +218,7 @@ pub fn tables_sql(prefix: &str) -> String {
 /// `IntegrityFinding` (contract v30, stage D; [`crate::records`]); a store
 /// whose control log does not carry them yet passes [`unlogged`].
 pub fn record(
-    client: &mut impl GenericClient,
+    client: &mut postgres::Client,
     prefix: &str,
     scrubbed: &Scrubbed,
     member: &str,
@@ -226,45 +226,50 @@ pub fn record(
     finished_at_ns: i64,
     log: impl Fn(&mut postgres::Transaction<'_>, &Finding, i64) -> Result<(), postgres::Error>,
 ) -> Result<(), postgres::Error> {
-    let mut tx = client.transaction()?;
-    for finding in &scrubbed.findings {
-        let kept = tx.execute(
-            &format!(
-                "INSERT INTO {prefix}_integrity_finding
+    crate::transaction::write(
+        client,
+        |failed| failed,
+        |tx| {
+            for finding in &scrubbed.findings {
+                let kept = tx.execute(
+                    &format!(
+                        "INSERT INTO {prefix}_integrity_finding
                      (partition, sequence, committed_at_ns, what, member, origin, found_at_ns)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (partition, sequence, what) DO NOTHING"
-            ),
-            &[
-                &finding.partition,
-                &(finding.sequence as i64),
-                &finding.committed_at_ns,
-                &finding.what,
-                &member,
-                &crate::origin(),
-                &finished_at_ns,
-            ],
-        )?;
-        if kept == 1 {
-            log(&mut tx, finding, finished_at_ns)?;
-        }
-    }
-    tx.execute(
-        &format!(
-            "INSERT INTO {prefix}_scrub
+                    ),
+                    &[
+                        &finding.partition,
+                        &(finding.sequence as i64),
+                        &finding.committed_at_ns,
+                        &finding.what,
+                        &member,
+                        &crate::origin(),
+                        &finished_at_ns,
+                    ],
+                )?;
+                if kept == 1 {
+                    log(tx, finding, finished_at_ns)?;
+                }
+            }
+            tx.execute(
+                &format!(
+                    "INSERT INTO {prefix}_scrub
                  (started_at_ns, finished_at_ns, checked, filled, findings, member)
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (started_at_ns) DO NOTHING"
-        ),
-        &[
-            &started_at_ns,
-            &finished_at_ns,
-            &(scrubbed.checked as i64),
-            &(scrubbed.filled as i64),
-            &(scrubbed.findings.len() as i64),
-            &member,
-        ],
-    )?;
-    tx.commit()
+                ),
+                &[
+                    &started_at_ns,
+                    &finished_at_ns,
+                    &(scrubbed.checked as i64),
+                    &(scrubbed.filled as i64),
+                    &(scrubbed.findings.len() as i64),
+                    &member,
+                ],
+            )?;
+            Ok(())
+        },
+    )
 }
 
 /// [`record`]'s `log` for a store whose control log does not carry its

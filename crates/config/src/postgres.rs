@@ -270,7 +270,7 @@ impl PostgresStore {
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.take_over(&mut *conn, by).map_err(unavailable)?;
+        let epoch = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
         self.fence.adopt(epoch);
         Ok(epoch)
     }
@@ -297,7 +297,7 @@ impl PostgresStore {
             return Ok(Timeline::Same);
         }
         let (found, identity) = CHANGES
-            .follow_timeline(&mut **conn, &self.fence, meridian_changes::member())
+            .follow_timeline(conn, &self.fence, meridian_changes::member())
             .map_err(unavailable)?;
         if let Timeline::Moved(epoch) = found {
             tracing::warn!(
@@ -333,7 +333,7 @@ impl PostgresStore {
     ) -> Result<()> {
         let mut conn = self.conn()?;
         meridian_changes::integrity::record(
-            &mut *conn,
+            &mut conn,
             CHANGES.prefix,
             scrubbed,
             member,
@@ -3774,6 +3774,6 @@ impl meridian_changes::ChangeLog for PostgresStore {
             .pool
             .get()
             .map_err(|failed| meridian_changes::ReadError::Unavailable(failed.to_string()))?;
-        CHANGES.read(&mut *conn, partition, after, most_bytes)
+        CHANGES.read(&mut conn, partition, after, most_bytes)
     }
 }
