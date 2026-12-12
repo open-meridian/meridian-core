@@ -102,11 +102,15 @@ pub fn call(
 const CALLED: &str = "the raise (SELECT ownership_raise_generation)";
 
 /// The record's generation now, read through its function: a caller's
-/// login holds no right on the record's tables (review-b1-pr1 F1, N1).
-pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error> {
-    let held: i32 = client
-        .query_one("SELECT ownership_generation_read()", &[])?
-        .get(0);
+/// login holds no right on the record's tables (review-b1-pr1 F1, N1). The
+/// record without its row answers NULL, an error that says so.
+pub fn generation(client: &mut postgres::Client) -> Result<u32, String> {
+    const READ: &str = "the read of the record's generation (SELECT ownership_generation_read())";
+    let held: Option<i32> = client
+        .query_one("SELECT ownership_generation_read()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    let held = held.ok_or_else(|| format!("{READ}: the record holds no generation row"))?;
     // The column's CHECK holds it at 1 or more.
     Ok(u32::try_from(held).unwrap_or_default())
 }

@@ -830,3 +830,18 @@ fn a_login_holding_execute_only_ends_its_own_lost_session() {
     );
     assert_eq!(generation(&mut reader).unwrap(), 1);
 }
+
+/// review-b1-pr2-4a F11: the record without its generation row is an error
+/// that says so, never a panic.
+#[test]
+fn a_record_without_its_generation_row_is_an_error_by_name() {
+    let (url, _store) = store_at("own_no_row");
+    let mut owner = client(&url);
+    owner
+        .batch_execute("DELETE FROM ownership_generation")
+        .unwrap();
+    let said = meridian_changes::generation::generation(&mut owner)
+        .expect_err("no row, no generation")
+        .to_string();
+    assert!(said.contains("no generation row"), "{said}");
+}

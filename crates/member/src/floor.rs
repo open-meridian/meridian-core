@@ -154,11 +154,8 @@ fn opened(
 
 impl ControlRecord for Reconnecting {
     async fn generation(&mut self) -> Result<u32, String> {
-        self.off_runtime(|client| {
-            meridian_changes::generation::generation(client)
-                .map_err(|failed| format!("the read of the record's generation: {failed}"))
-        })
-        .await
+        self.off_runtime(meridian_changes::generation::generation)
+            .await
     }
 
     async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
