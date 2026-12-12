@@ -699,6 +699,7 @@ pub(crate) fn command_store(
         crate::store::ShardStamp::of(&meta.publisher_instance_id, meta.shard, meta.shard_epoch)
     });
     let caller = crate::store::Caller::of(&ctx);
+    let mut at: crate::conservation::DecidedAt = None;
     let acted = store.act_stamped(
         account_id,
         &ctx.message_id,
@@ -707,10 +708,13 @@ pub(crate) fn command_store(
         &caller,
         shard.as_ref(),
         &mut |book, head| {
+            at = Some((book.partition.clone(), head));
             let (made, reply) = decide(book, head, &ctx)?;
             Ok(decided(made, reply))
         },
     );
+    // An entry refused unbalanced is a book defect: its finding kept (M8 4.3).
+    crate::conservation::kept_if_unbalanced(store, &at, &acted, bus.clock().now_ns());
     let acted = match acted {
         // A venue's fact already applied: answered as it stands.
         Err(StoreError::Repeated(reply)) => return Ok((reply_type.to_string(), reply)),

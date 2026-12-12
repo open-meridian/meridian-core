@@ -423,7 +423,9 @@ pub fn make_children_lost(
     };
     for (account, booking_id, allocation_id) in withdrawals {
         let key = format!("allocation-out:{booking_id}:{allocation_id}");
+        let mut at: crate::conservation::DecidedAt = None;
         let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            at = Some((book.partition.clone(), head));
             match booking::withdraw_allocation_because(
                 book,
                 head,
@@ -436,6 +438,7 @@ pub fn make_children_lost(
                 None => Err(StoreError::Invalid(NOTHING_OWED.into())),
             }
         });
+        crate::conservation::kept_if_unbalanced(store, &at, &acted, now);
         made += said(bus, acted, correlation, causation);
     }
     for moved in moves {
@@ -443,16 +446,21 @@ pub fn make_children_lost(
             "allocation-in:{}:{}",
             moved.booking_id, moved.allocation.allocation_id
         );
+        let mut at: crate::conservation::DecidedAt = None;
         let acted = store.act(
             &moved.allocation.account_id,
             "",
             &key,
             key.as_bytes(),
-            &mut |book, head| match booking::receive_allocation(book, head, &ctx, moved)? {
-                Some(made) => Ok(crate::service::decided(made, Vec::new())),
-                None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+            &mut |book, head| {
+                at = Some((book.partition.clone(), head));
+                match booking::receive_allocation(book, head, &ctx, moved)? {
+                    Some(made) => Ok(crate::service::decided(made, Vec::new())),
+                    None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+                }
             },
         );
+        crate::conservation::kept_if_unbalanced(store, &at, &acted, now);
         let journalled = match &acted {
             Ok(_) => true,
             Err(StoreError::Invalid(said)) => said == NOTHING_OWED,

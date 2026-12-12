@@ -44,6 +44,8 @@ use crate::store::{
     Record, Result, Scope, Store, StoreError, CONTROL_PARTITION, FIRST_PARTITION,
 };
 
+mod conservation;
+
 thread_local! {
     /// Whether a read on this thread is to say the heads of its own snapshot
     /// (contract v30, stage C2; the resilience spec's section 5): a record
@@ -3147,6 +3149,14 @@ impl Store for PostgresStore {
         (0..self.partitions)
             .map(|n| self.groups.changes_of(&crate::store::partition_named(n)))
             .sum()
+    }
+
+    fn keep_finding(
+        &self,
+        finding: &meridian_changes::integrity::Finding,
+        found_at_ns: i64,
+    ) -> Result<()> {
+        self.keep_conservation_finding(finding, found_at_ns)
     }
 
     fn owe_control(&self, record: &crate::control::Owed, kept_at_ns: i64) -> Result<()> {
@@ -6745,7 +6755,7 @@ impl PostgresStore {
             };
             let record = records::finding(
                 "bor",
-                meridian_domain::v1::IntegrityCheck::JournalChain,
+                crate::conservation::check_of(&found.what),
                 &found,
                 row.get(5),
             );

@@ -465,6 +465,9 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
     // Every entry an act makes passes here: a gated act is refused before
     // anything is numbered, and nothing is recorded (M8 8.2 rules 1, 4).
     ctx.second_pair_holds()?;
+    // M8 4.3 rule 1: an entry moving value between accounts sums to zero with
+    // its clearing lines, or is refused and nothing recorded.
+    crate::conservation::balanced(book, head, draft.kind, &draft.body)?;
     let named: BTreeSet<&str> = draft
         .body
         .lines

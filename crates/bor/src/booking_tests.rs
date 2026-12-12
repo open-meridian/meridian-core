@@ -2512,3 +2512,6 @@ async fn a_booking_alert_or_setting_re_sent_after_a_lost_reply_posts_once() {
     )
     .await;
 }
+
+#[path = "conservation_tests.rs"]
+mod conservation_tests;

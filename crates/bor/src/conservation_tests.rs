@@ -1,0 +1,183 @@
+//! The conservation check at decide (M8 4.3 rule 1; T11): an entry whose
+//! legs and clearing lines do not sum to zero is refused ENTRY_UNBALANCED,
+//! coded and not to be sent again, nothing recorded, and an
+//! `IntegrityFinding` reaches `~control`. A child of the booking tests, for
+//! their helpers.
+
+use super::*;
+use crate::conservation;
+
+/// A booking of ten shares filled in `block`, six to `block` and four to
+/// `fund`, as T10's.
+async fn booked_across(w: &Wired, block: &str, fund: &str) -> Result<Booking, String> {
+    account(w, block).await;
+    account(w, fund).await;
+    let (order, executions) = filled_in(w, block, "10", &["10"]).await;
+    let mut instruction = AllocationInstruction::default();
+    for (held, quantity) in [(block, "6"), (fund, "4")] {
+        instruction.lines.push(AllocationLine {
+            account_id: held.into(),
+            quantity: d(quantity),
+            ..Default::default()
+        });
+    }
+    order_command(
+        w,
+        SET_ALLOCATION_INSTRUCTION,
+        "meridian.v1.SetAllocationInstructionRequest",
+        &SetAllocationInstructionRequest {
+            order_id: order.order_id.clone(),
+            allocation_instruction: Some(instruction),
+            reason: "the client's split".into(),
+            idempotency_key: String::new(),
+        },
+        &anywhere(PM),
+    )
+    .await
+    .unwrap();
+    book(
+        w,
+        &order.order_id,
+        &executions,
+        vec![
+            allocation(block, "6", "1364.46"),
+            allocation(fund, "4", "909.64"),
+        ],
+        false,
+    )
+    .await
+}
+
+/// The integrity findings `~control` journals, once owed: each one's check
+/// and its words.
+fn findings_journalled(w: &Wired) -> Vec<(i32, String)> {
+    crate::control::journal_owed(&w.bus, w.store.as_ref()).unwrap();
+    w.store
+        .journal(crate::store::CONTROL_ACCOUNT)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.body.record)
+        .filter(|(kind, _)| kind == meridian_changes::records::FINDING)
+        .map(|(_, body)| {
+            let finding = IntegrityFinding::decode(body.as_slice()).unwrap();
+            (finding.check, finding.detail)
+        })
+        .collect()
+}
+
+fn line(instrument: &str, quantity: &str) -> MovementLine {
+    MovementLine {
+        instrument_id: instrument.into(),
+        bucket: SettlementBucket::Settled as i32,
+        value_date: "2026-12-14".into(),
+        quantity: d(quantity),
+        ..Default::default()
+    }
+}
+
+/// Rule 1's sum, alone: an entry's lines with their clearing lines, per
+/// (instrument, bucket, value date); one carrying none is not checked.
+#[test]
+fn an_entrys_lines_and_clearing_lines_sum_to_zero_per_instrument_bucket_and_date() {
+    let lines = vec![line(AAPL, "-4"), line("CASH-CHF", "909.64")];
+    let mut body = crate::journal::Body {
+        lines: lines.clone(),
+        clearing: crate::booking::clearing_of(&lines),
+        ..Default::default()
+    };
+    assert_eq!(
+        conservation::unbalanced("booking-booked", &body).unwrap(),
+        None
+    );
+    body.clearing.pop();
+    let ((instrument, _, _), sum) = conservation::unbalanced("booking-booked", &body)
+        .unwrap()
+        .expect("one-sided");
+    assert_eq!(
+        (instrument.as_str(), sum.to_string().as_str()),
+        ("CASH-CHF", "909.64")
+    );
+    // Another value date is another leg.
+    let mut dated = line(AAPL, "4");
+    dated.value_date = "2026-12-15".into();
+    let body = crate::journal::Body {
+        lines: vec![line(AAPL, "-4")],
+        clearing: vec![dated],
+        ..Default::default()
+    };
+    assert!(conservation::unbalanced("booking-booked", &body)
+        .unwrap()
+        .is_some());
+    // An entry with no clearing lines (a fill, a source of value from
+    // outside) is exempt in v32.
+    let fill = crate::journal::Body {
+        lines: vec![line(AAPL, "10")],
+        ..Default::default()
+    };
+    assert_eq!(conservation::unbalanced("execution", &fill).unwrap(), None);
+}
+
+/// T11: a booking whose entry is planted with a one-sided clearing line is
+/// refused ENTRY_UNBALANCED (FAILED_PRECONDITION: the SDK does not send it
+/// again), nothing is recorded, and an `IntegrityFinding` of the
+/// conservation check is journalled in `~control`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planted_unbalanced_booking_is_refused_coded_with_an_integrity_finding() {
+    const BLOCK: &str = "ACC-T11-BLOCK";
+    const FUND: &str = "ACC-T11-FUND";
+    let w = wired();
+    conservation::plant_one_sided(BLOCK);
+    let refused = booked_across(&w, BLOCK, FUND).await.unwrap_err();
+    // Coded: the sidecar answers it FAILED_PRECONDITION, which the SDK does
+    // not send again (crates/sidecar/src/refusals.rs, the reason's rows).
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::EntryUnbalanced),
+        "{refused}"
+    );
+    assert!(
+        w.store
+            .journal(BLOCK)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.meta.kind != crate::booking::BOOKED),
+        "nothing recorded"
+    );
+    assert!(aapl_in(&w, FUND).is_none());
+    let found = findings_journalled(&w);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, IntegrityCheck::Conservation as i32);
+    assert!(found[0].1.contains(BLOCK), "{found:?}");
+}
+
+/// T11, the child's half: a booking's child planted one-sided is refused
+/// in its account, the booking stays pending (not posted), and the finding
+/// is journalled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planted_unbalanced_child_is_refused_and_the_booking_is_not_posted() {
+    const BLOCK: &str = "ACC-T11C-BLOCK";
+    const FUND: &str = "ACC-T11C-FUND";
+    let w = wired();
+    conservation::plant_one_sided(FUND);
+    booked_across(&w, BLOCK, FUND).await.unwrap();
+    assert!(
+        w.store
+            .journal(FUND)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.meta.kind != crate::booking::ALLOCATION_MOVED),
+        "no child recorded"
+    );
+    assert!(
+        w.store
+            .journal(BLOCK)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.meta.kind != crate::booking::POSTED),
+        "the booking is not posted"
+    );
+    let found = findings_journalled(&w);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, IntegrityCheck::Conservation as i32);
+    assert!(found[0].1.contains(FUND), "{found:?}");
+}
