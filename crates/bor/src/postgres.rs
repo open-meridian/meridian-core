@@ -644,6 +644,112 @@ impl PostgresStore {
         Ok(kept)
     }
 
+    /// The expand's sender backfill (M8 3.8 step 3): every entry kept
+    /// before its sender was, its sender from its cause's instance -- the
+    /// book's own keys `book` -- each account's in batches of `batch`, every
+    /// batch in its own transaction under its account's partition lock, as
+    /// a command's commit takes it. Left empty: an entry whose cause names no
+    /// instance, and one whose (account, sender, key) or (account, sender,
+    /// message) another entry already holds (a re-send across the upgrade
+    /// with other bytes). The empty-sender match answers both until N+1.
+    /// Says how many were filled and how many left.
+    ///
+    /// TODO(contract-32 freeze, row 26): journal `SenderBackfilled` on
+    /// `~control` per partition, naming what was filled and the rows left
+    /// (3.8 step 4); the record has no message until the freeze rules it.
+    pub fn backfill_senders(&self, only: Option<&str>, batch: i64) -> Result<(usize, usize)> {
+        let mut conn = self.conn()?;
+        let due: Vec<String> = transaction::read(&mut conn, unavailable, |looking| {
+            meridian_changes::serving::unbounded(looking).map_err(unavailable)?;
+            Ok(looking
+                .query(
+                    "SELECT DISTINCT account_id FROM book_entry
+                      WHERE sender = '' AND ($1::text IS NULL OR account_id = $1)",
+                    &[&only],
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect())
+        })?;
+        drop(conn);
+        let (mut filled, mut left) = (0, 0);
+        for account in due {
+            let mut after = String::new();
+            loop {
+                let mut conn = self.conn()?;
+                let (done, last) = transaction::write(&mut conn, unavailable, |tx| {
+                    meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+                    let Some(partition) = tx
+                        .query_opt(
+                            "SELECT partition FROM book_account WHERE account_id = $1",
+                            &[&account],
+                        )
+                        .map_err(unavailable)?
+                        .map(|row| row.get::<_, String>(0))
+                    else {
+                        return Ok((true, String::new()));
+                    };
+                    if !self.groups.owns(&partition) {
+                        return Ok((true, String::new()));
+                    }
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock($1)",
+                        &[&partition_lock(&partition)],
+                    )
+                    .map_err(unavailable)?;
+                    let rows = tx
+                        .query(
+                            "SELECT entry_id, idempotency_key, message_id, cause FROM book_entry
+                              WHERE account_id = $1 AND sender = '' AND entry_id > $2
+                              ORDER BY entry_id COLLATE \"C\" LIMIT $3",
+                            &[&account, &after, &batch],
+                        )
+                        .map_err(unavailable)?;
+                    let mut last = String::new();
+                    for row in &rows {
+                        let (entry_id, key, message): (String, String, String) =
+                            (row.get(0), row.get(1), row.get(2));
+                        let cause: Vec<u8> = row.get(3);
+                        let sender = if crate::store::is_book_key(&key) {
+                            crate::store::BOOK_SENDER.to_string()
+                        } else {
+                            ChangeCause::decode(cause.as_slice())
+                                .map_err(unreadable)?
+                                .instance_id
+                        };
+                        let taken = !sender.is_empty()
+                            && tx
+                                .execute(
+                                    "UPDATE book_entry e SET sender = $2
+                                      WHERE e.entry_id = $1 AND e.sender = ''
+                                        AND NOT EXISTS (
+                                            SELECT 1 FROM book_entry o
+                                             WHERE o.account_id = $3 AND o.sender = $2
+                                               AND ((o.idempotency_key = $4 AND $4 <> '')
+                                                 OR (o.message_id = $5 AND $5 <> '')))",
+                                    &[&entry_id, &sender, &account, &key, &message],
+                                )
+                                .map_err(unavailable)?
+                                == 1;
+                        if taken {
+                            filled += 1;
+                        } else {
+                            left += 1;
+                        }
+                        last = entry_id;
+                    }
+                    Ok(((rows.len() as i64) < batch, last))
+                })?;
+                if done {
+                    break;
+                }
+                after = last;
+            }
+        }
+        Ok((filled, left))
+    }
+
     /// A read's transaction: every record and the heads as of one snapshot.
     fn reading<T>(&self, read: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.conn()?;

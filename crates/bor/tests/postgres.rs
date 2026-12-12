@@ -315,6 +315,101 @@ async fn the_journal_refuses_a_sender_changed_once_it_is_kept() {
     });
 }
 
+/// M8 3.8 step 3: an entry kept before its sender was takes it from its
+/// cause's instance, once; one whose cause names none is left empty, a gap.
+/// Planted as the upgrade finds them: the sender empty, with the journal's
+/// trigger off for the planting session alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() {
+    // The gap is planted by emptying a cause, which its digest covers: no
+    // rebuild runs until it is put back.
+    let _alone = blocking(rebuilding);
+    let (bus, store) = wired();
+    let (named, unnamed) = (unique("ACC"), unique("ACC"));
+    open(&bus, &named, "INS-AAPL").await;
+    open(&bus, &unnamed, "INS-AAPL").await;
+    let sender_of = |account: &str| -> String {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .query_one(
+                "SELECT sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let (cause, sender): (Vec<u8>, String) = blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        let row = client
+            .query_one(
+                "SELECT cause, sender FROM book_entry WHERE account_id = $1",
+                &[&unnamed],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    });
+    let planted = |sql: &str, account: &str, cause: Option<&[u8]>| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        match cause {
+            None => client.execute(sql, &[&account]),
+            Some(cause) => client.execute(sql, &[&account, &cause]),
+        }
+        .unwrap();
+    };
+    blocking(|| {
+        planted(
+            "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+            &named,
+            None,
+        );
+        planted(
+            "UPDATE book_entry SET sender = '', cause = $2 WHERE account_id = $1",
+            &unnamed,
+            Some(&[][..]),
+        );
+    });
+    let filled = blocking(|| {
+        let first = (
+            store.backfill_senders(Some(&named), 1),
+            store.backfill_senders(Some(&unnamed), 1),
+        );
+        let senders = (sender_of(&named), sender_of(&unnamed));
+        let again = (
+            store.backfill_senders(Some(&named), 1),
+            store.backfill_senders(Some(&unnamed), 1),
+        );
+        (first, senders, again)
+    });
+    // Put back as it was kept before any assertion, so the shared book
+    // replays whatever they find.
+    blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        client
+            .execute(
+                "UPDATE book_entry SET sender = $2, cause = $3 WHERE account_id = $1",
+                &[&unnamed, &sender, &cause],
+            )
+            .unwrap();
+    });
+    let ((named_filled, unnamed_filled), senders, (named_again, unnamed_again)) = filled;
+    assert_eq!(named_filled.unwrap(), (1, 0));
+    assert_eq!(
+        unnamed_filled.unwrap(),
+        (0, 1),
+        "no instance in its cause: a gap"
+    );
+    assert_eq!(senders, ("operations-test-1".to_string(), String::new()));
+    // Run again: nothing more to fill, the gap still named.
+    assert_eq!(named_again.unwrap(), (0, 0));
+    assert_eq!(unnamed_again.unwrap(), (0, 1));
+}
+
 /// T3, T5 (M8 3.2): a key's scope is (account, sender, key). Another
 /// sender's command under the same key is its own act and never sees the
 /// first's reply; the same command by another actor under one sender is
