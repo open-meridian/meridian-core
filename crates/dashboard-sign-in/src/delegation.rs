@@ -577,16 +577,10 @@ fn same_but_port(registered: &str, asked: &str) -> bool {
     registered == asked
 }
 
-/// Plain HTTP to this machine by literal address: `127.0.0.0/8` or `[::1]`.
+/// Plain HTTP to this machine by literal address: `127.0.0.1` or `[::1]`
+/// (W6.13), not the rest of `127.0.0.0/8`.
 fn loopback_ip(url: &reqwest::Url) -> bool {
-    url.scheme() == "http"
-        && match url.host_str() {
-            Some("[::1]") => true,
-            Some(host) => host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip.is_loopback()),
-            None => false,
-        }
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
 }
 
 /// What a client registers with.
