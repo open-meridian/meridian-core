@@ -7,11 +7,11 @@
 //! not connected it (with where to connect); revocation refusing the next
 //! call; the token in no log line.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
-use axum::http::header::{AUTHORIZATION, HOST};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION};
 use axum::http::Request as HttpRequest;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -27,7 +27,7 @@ use meridian_pb::v1::sidecar_service_server::SidecarService;
 use meridian_pb::v1::{
     ActClaims, AgentDeclaration, CallerAssertion, CallerClaims, IssueAgentTokenReply,
     IssueAgentTokenRequest, PluginDeclaration, Refusal, RefusalReason, RegisterRequest,
-    StatementKind,
+    StatementKind, SubjectKind,
 };
 use meridian_sidecar::front_door::Verifier;
 use meridian_sidecar::{Contract, Identity, Sidecar, REFUSAL_METADATA};
@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 use tonic::{Code, Request, Status};
 use tower::ServiceExt;
 
+use crate::accounts::Accounts as _;
 use crate::admin::App;
 use crate::delegation::{Covers, Grant, Refusal as Refused, Resource, DAY_NS};
 use crate::plugins::Plugins;
@@ -50,6 +51,7 @@ const ADA: &str = "local|ada";
 const BEA: &str = "local|bea";
 const DASHBOARD: &str = "meridian.test:8443";
 const SECOND_NS: i64 = 1_000_000_000;
+const PASSWORD: &str = "correct horse battery";
 
 struct Harness {
     app: Arc<App>,
@@ -57,16 +59,46 @@ struct Harness {
     key: SigningKey,
     /// Whether the instance's version declares an agent.
     declares: Arc<AtomicBool>,
+    /// Whether the catalogue answers.
+    catalogue_fails: Arc<AtomicBool>,
+    /// The dashboard's clock, which a test moves on.
+    clock: Arc<Ahead>,
 }
 
 fn now() -> i64 {
     SystemClock.now_ns()
 }
 
+/// The dashboard's clock: the system's, moved on by what a test says.
+#[derive(Default)]
+struct Ahead(AtomicI64);
+
+impl Clock for Ahead {
+    fn now_ns(&self) -> i64 {
+        SystemClock.now_ns() + self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Ada, as the dashboard's records list her.
+fn ada_records() -> AccessRecords {
+    AccessRecords {
+        people: vec![SignInRecord {
+            subject: ADA.into(),
+            display_name: "Ada".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
 /// The conductor's catalogue: desk-1 launched from desk 1.0.0, whose
-/// declaration carries an agent while `declares` holds.
-fn catalogue(bus: &Bus, declares: Arc<AtomicBool>) {
+/// declaration carries an agent while `declares` holds; refusing while
+/// `fails` does.
+fn catalogue(bus: &Bus, declares: Arc<AtomicBool>, fails: Arc<AtomicBool>) {
     bus.serve(crate::catalogue::PLUGIN_CATALOGUE, move |envelope| {
+        if fails.load(Ordering::SeqCst) {
+            return Err("the configuration store is away".into());
+        }
         let asked = ReadPluginCatalogueRequest::decode(&envelope.payload[..]).unwrap();
         let launch = PluginLaunch {
             instance_id: INSTANCE.into(),
@@ -111,7 +143,8 @@ async fn harness() -> Harness {
         Arc::new(SystemClock),
     ));
     let declares = Arc::new(AtomicBool::new(true));
-    catalogue(&bus, Arc::clone(&declares));
+    let catalogue_fails = Arc::new(AtomicBool::new(false));
+    catalogue(&bus, Arc::clone(&declares), Arc::clone(&catalogue_fails));
     bus.serve("platform.config.query.read-plugin-configuration", |_| {
         Ok((
             "meridian.v1.PluginConfiguration".into(),
@@ -148,17 +181,19 @@ async fn harness() -> Harness {
     )
     .unwrap();
     let records = Arc::new(RecordsCache::default());
-    records.store(
-        AccessRecords {
-            people: vec![SignInRecord {
-                subject: ADA.into(),
-                display_name: "Ada".into(),
-                ..Default::default()
-            }],
+    records.store(ada_records(), now());
+    // Ada's account, which she signs in with to consent.
+    let accounts = crate::accounts::InMemory::default();
+    accounts
+        .put(&crate::accounts::LocalAccount {
+            name: "ada".into(),
+            display_name: "Ada".into(),
+            password_hash: crate::accounts::hash_password(PASSWORD).expect("hashed"),
+            created_at_ns: now(),
             ..Default::default()
-        },
-        now(),
-    );
+        })
+        .expect("stored");
+    let clock = Arc::new(Ahead::default());
     let app = Arc::new(App {
         admin: Arc::new(crate::admin::Admin {
             sign_in: Arc::new(crate::sign_in::SignIn {
@@ -168,11 +203,11 @@ async fn harness() -> Harness {
                 sessions: Arc::default(),
                 delegations: Arc::new(crate::delegation::Delegations::default()),
                 public_url: String::new(),
-                clock: Arc::new(SystemClock),
+                clock: Arc::clone(&clock) as Arc<dyn Clock>,
                 bus: Arc::clone(&bus),
                 oidc: None,
                 directory: None,
-                accounts: None,
+                accounts: Some(Arc::new(accounts)),
                 sign_in_failures: Default::default(),
                 secure_cookies: true,
                 deployment_id: String::new(),
@@ -195,6 +230,8 @@ async fn harness() -> Harness {
         sidecar,
         key,
         declares,
+        catalogue_fails,
+        clock,
     }
 }
 
@@ -422,6 +459,11 @@ async fn a_person_who_has_not_connected_the_agent_is_told_where_to() {
     let ada = page(&h.key, ADA, INSTANCE, 0, |_| {});
     let status = ask(&h, Some(&ada), None).await.expect_err("refused");
     assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    // The plugin is told in words alone: the facts ride beside the status.
+    assert!(
+        !status.message().contains("facts=") && !status.message().contains("[refusal-reason"),
+        "{status:?}"
+    );
     let refused = refusal(&status);
     assert_eq!(refused.reason, RefusalReason::DelegationRequired as i32);
     match refused.facts.and_then(|facts| facts.kind) {
@@ -476,6 +518,14 @@ async fn a_token_for_ten_minutes_with_no_refresh_and_revocation_refuses_its_next
         .await
         .unwrap();
     assert_eq!(lapsed.unwrap_err(), Refused::Expired);
+    // And at /mcp itself, ten minutes and a second on, the records read then.
+    h.clock.0.store(601 * SECOND_NS, Ordering::SeqCst);
+    h.app.records.store(ada_records(), h.clock.now_ns());
+    let (status, said) = mcp(&h.app, &issued.access_token).await;
+    assert_eq!(status, 401, "{said}");
+    assert_eq!(said["reason"], "expired", "{said}");
+    h.clock.0.store(0, Ordering::SeqCst);
+    h.app.records.store(ada_records(), now());
 
     // Ada revokes it: the very next call is refused.
     h.app
@@ -576,8 +626,15 @@ fn the_token_is_in_no_log_line_the_sidecar_or_the_dashboard_writes() {
         .build()
         .unwrap();
     let _held = tracing::dispatcher::set_default(&dispatch);
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
     let token = runtime.block_on(async {
         let h = harness().await;
+        // What the timing lines and the bus's call telemetry are made of:
+        // every call's topic and time.
+        let seen = Arc::clone(&observed);
+        h.app.bus.observe_calls(Arc::new(move |topic, _, took| {
+            seen.lock().unwrap().push(format!("{topic} {took:?}"));
+        }));
         connected(&h, ADA).await;
         let ada = page(&h.key, ADA, INSTANCE, 0, |_| {});
         let issued = ask(&h, Some(&ada), None).await.expect("issued");
@@ -595,4 +652,302 @@ fn the_token_is_in_no_log_line_the_sidecar_or_the_dashboard_writes() {
         !logged.contains(&token[4..]),
         "part of the token was logged"
     );
+    let observed = observed.lock().unwrap().join("\n");
+    assert!(
+        observed.contains(crate::agent_token::ISSUE_AGENT_TOKEN),
+        "the call is in the telemetry: {observed}"
+    );
+    assert!(
+        !observed.contains(&token[4..]),
+        "the token is in the telemetry"
+    );
+}
+
+// ── The person's consent, at the `connect_url` a refusal carries ──────────
+
+/// An answer over HTTP: its status, where it sends the browser, its body.
+async fn http(app: &Arc<App>, request: HttpRequest<Body>) -> (u16, Option<String>, String) {
+    let response = router(Arc::clone(app)).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .map(|to| to.to_str().unwrap().to_string());
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, location, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn get(app: &Arc<App>, path: &str) -> (u16, Option<String>, String) {
+    http(
+        app,
+        HttpRequest::get(path)
+            .header(HOST, DASHBOARD)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+async fn post(app: &Arc<App>, path: &str, form: String) -> (u16, Option<String>, String) {
+    http(
+        app,
+        HttpRequest::post(path)
+            .header(HOST, DASHBOARD)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap(),
+    )
+    .await
+}
+
+fn hidden(page: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = page
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no {name} in {page}"))
+        + marker.len();
+    page[start..start + page[start..].find('"').unwrap()].to_string()
+}
+
+/// Where the refusal of a page request says Ada connects desk-1's agent.
+async fn told_to_connect(h: &Harness) -> String {
+    let ada = page(&h.key, ADA, INSTANCE, 0, |_| {});
+    let status = ask(h, Some(&ada), None).await.expect_err("not connected");
+    match refusal(&status).facts.and_then(|facts| facts.kind) {
+        Some(Facts::DelegationRequired(facts)) => facts.connect_url,
+        other => panic!("connect_url carried, not {other:?}: {status:?}"),
+    }
+}
+
+/// Ada follows `connect_url` and signs in: the consent page, its request
+/// and its confirm.
+async fn consenting(app: &Arc<App>, connect_url: &str) -> (String, String, String) {
+    let (status, _, page) = get(app, connect_url).await;
+    assert_eq!(status, 200, "{page}");
+    assert!(page.contains("Sign in to allow a client"), "{page}");
+    let id = hidden(&page, "authorize");
+    let (status, _, page) = post(
+        app,
+        "/sign-in",
+        format!("name=ada&password=correct+horse+battery&authorize={id}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    (hidden(&page, "request"), hidden(&page, "confirm"), page)
+}
+
+async fn agent_client(h: &Harness) -> Option<crate::delegation::Client> {
+    h.app.delegations.client("mdc_agent.desk-1").await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_following_connect_url_consents_and_no_code_is_sent_anywhere() {
+    let h = harness().await;
+    let connect_url = told_to_connect(&h).await;
+    let (request, confirm, page) = consenting(&h.app, &connect_url).await;
+    assert!(
+        page.contains("The agent of the plugin <strong>desk-1</strong>"),
+        "{page}"
+    );
+    let (status, sent_to, page) = post(
+        &h.app,
+        "/oauth/authorize",
+        format!("request={request}&confirm={confirm}&decision=allow&covers=everything&days=30"),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(sent_to, None, "nothing is sent anywhere");
+    assert!(page.contains("desk-1's agent is connected"), "{page}");
+    assert!(!page.contains("code="), "{page}");
+    // The next page request is issued a token, honoured at /mcp.
+    let ada = page_assertion(&h);
+    let issued = ask(&h, Some(&ada), None).await.expect("issued");
+    let (status, said) = mcp(&h.app, &issued.access_token).await;
+    assert_eq!(status, 200, "{said}");
+    // The same answer twice: the authorisation is spent.
+    let (status, _, _) = post(
+        &h.app,
+        "/oauth/authorize",
+        format!("request={request}&confirm={confirm}&decision=allow&covers=everything&days=30"),
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
+fn page_assertion(h: &Harness) -> CallerAssertion {
+    page(&h.key, ADA, INSTANCE, 0, |_| {})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_who_declines_connects_nothing_and_is_sent_nowhere() {
+    let h = harness().await;
+    let connect_url = told_to_connect(&h).await;
+    let (request, confirm, _) = consenting(&h.app, &connect_url).await;
+    let (status, sent_to, page) = post(
+        &h.app,
+        "/oauth/authorize",
+        format!("request={request}&confirm={confirm}&decision=deny&covers=everything&days=30"),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(sent_to, None);
+    assert!(page.contains("Not connected"), "{page}");
+    let status = ask(&h, Some(&page_assertion(&h)), None)
+        .await
+        .expect_err("still not connected");
+    assert_eq!(
+        refusal(&status).reason,
+        RefusalReason::DelegationRequired as i32
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swept_agent_client_is_registered_again_at_consent_and_at_the_next_issue() {
+    let h = harness().await;
+    let connect_url = told_to_connect(&h).await;
+    assert!(
+        agent_client(&h).await.is_some(),
+        "registered at the first issue"
+    );
+    // A day and more on, nobody consented: swept.
+    h.app.delegations.sweep(now() + 2 * DAY_NS).await.unwrap();
+    assert!(agent_client(&h).await.is_none(), "swept");
+    // The day-old connect_url still leads to the sign-in and the consent.
+    let (status, _, page) = get(&h.app, &connect_url).await;
+    assert_eq!(status, 200, "{page}");
+    assert!(page.contains("Sign in to allow a client"), "{page}");
+    assert!(
+        agent_client(&h).await.is_some(),
+        "registered again at the consent"
+    );
+    // Swept again, and the next page request registers it again.
+    h.app.delegations.sweep(now() + 2 * DAY_NS).await.unwrap();
+    assert!(agent_client(&h).await.is_none(), "swept");
+    assert_eq!(told_to_connect(&h).await, connect_url);
+    assert!(
+        agent_client(&h).await.is_some(),
+        "registered again at the issue"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_for_an_instance_with_no_agent_registers_nothing() {
+    let h = harness().await;
+    h.declares.store(false, Ordering::SeqCst);
+    for typed in [
+        "/oauth/authorize?client_id=mdc_agent.desk-1",
+        "/oauth/authorize?client_id=mdc_agent.ops-9",
+        "/oauth/authorize?client_id=mdc_agent.Not%20One",
+        "/oauth/authorize?client_id=mdc_agent.",
+    ] {
+        let (status, sent_to, page) = get(&h.app, typed).await;
+        assert_eq!(status, 400, "{typed}: {page}");
+        assert_eq!(sent_to, None);
+        assert!(page.contains("no agent to connect"), "{page}");
+    }
+    assert!(agent_client(&h).await.is_none());
+    let status = ask(&h, Some(&page_assertion(&h)), None)
+        .await
+        .expect_err("no agent declared");
+    assert_eq!(refusal(&status).fields, vec!["declaration.agent"]);
+    assert!(agent_client(&h).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_assertion_buys_no_time_past_ten_minutes_from_its_page_request() {
+    let h = harness().await;
+    connected(&h, ADA).await;
+    // Asked 50 seconds into the assertion's minute.
+    let kept = page(&h.key, ADA, INSTANCE, 50 * SECOND_NS, |_| {});
+    let issued = ask(&h, Some(&kept), None).await.expect("issued");
+    assert!(
+        issued.expires_in_seconds <= 550,
+        "{}",
+        issued.expires_in_seconds
+    );
+    let lapsed = h
+        .app
+        .delegations
+        .check(
+            &issued.access_token,
+            Resource::Mcp,
+            None,
+            now() + 551 * SECOND_NS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(lapsed.unwrap_err(), Refused::Expired);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_calls_assertion_is_refused_naming_its_tool() {
+    let h = harness().await;
+    connected(&h, ADA).await;
+    // As the dashboard calls a tool route for a prepared change: a page's
+    // assertion naming the tool, through no delegation.
+    let tool_call = page(&h.key, ADA, INSTANCE, 0, |claims| {
+        claims.tool_name = "book_order".into();
+    });
+    let status = ask(&h, Some(&tool_call), None).await.expect_err("refused");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    assert_eq!(refusal(&status).fields, vec!["page_assertion.tool_name"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_accounts_assertion_is_refused_naming_its_kind() {
+    let h = harness().await;
+    connected(&h, ADA).await;
+    let robot = page(&h.key, "SA-desk-1-bot", INSTANCE, 0, |claims| {
+        claims.subject_kind = SubjectKind::ServiceAccount as i32;
+    });
+    let status = ask(&h, Some(&robot), None).await.expect_err("refused");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    assert_eq!(refusal(&status).fields, vec!["page_assertion.subject_kind"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn records_past_their_bound_issue_nothing() {
+    let h = harness().await;
+    connected(&h, ADA).await;
+    // Read eleven minutes ago, past the ten every request allows.
+    h.app
+        .records
+        .store(ada_records(), now() - 11 * 60 * SECOND_NS);
+    let status = ask(&h, Some(&page_assertion(&h)), None)
+        .await
+        .expect_err("refused");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(
+        refusal(&status).reason,
+        RefusalReason::DatabaseUnavailable as i32
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogue_unread_is_unavailable_with_no_reason_and_a_retry_after_of_one() {
+    let h = harness().await;
+    connected(&h, ADA).await;
+    h.catalogue_fails.store(true, Ordering::SeqCst);
+    // As the dashboard answers it on the bus.
+    let refused = crate::agent_token::issue(
+        &h.app,
+        INSTANCE,
+        IssueAgentTokenRequest {
+            page_assertion: Some(page_assertion(&h)),
+        },
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(
+        meridian_bus::read_refusal_status(&refused).map(|(status, fields, _)| (status, fields)),
+        Some((meridian_bus::RefusalStatus::Unavailable, Vec::new())),
+        "{refused}"
+    );
+    assert_eq!(meridian_bus::refusal_retry_after(&refused), Some(1));
+    // And at the plugin: UNAVAILABLE, with no reason.
+    let status = ask(&h, Some(&page_assertion(&h)), None)
+        .await
+        .expect_err("refused");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(refusal(&status).reason, 0);
 }

@@ -70,6 +70,33 @@ impl Delegations {
         self.stored(move |store| store.grant(&grant, now_ns)).await
     }
 
+    /// The person's answer to a plugin's agent's authorisation, which sends
+    /// nothing anywhere: declined, nothing; allowed, the delegation made or
+    /// renewed ([`Delegations::grant`]) and no code. Either way the
+    /// authorisation is spent. Only for a client the deployment registered
+    /// for an agent.
+    pub async fn consent_to_agent(
+        &self,
+        id: &str,
+        confirm: &str,
+        consent: Option<Consent>,
+        now_ns: i64,
+    ) -> Result<Result<(Asked, Option<Delegation>), &'static str>, Unavailable> {
+        let (asked, person) = match self.spend_authorisation(id, confirm, now_ns)? {
+            Ok(spent) => spent,
+            Err(why) => return Ok(Err(why)),
+        };
+        if asked.client.agent_of().is_none() {
+            return Ok(Err("this client is sent a code, not connected here"));
+        }
+        let Some(consent) = consent else {
+            return Ok(Ok((asked, None)));
+        };
+        let grant = super::answer::granted(&person, &asked, consent, now_ns);
+        let delegation = self.grant(grant, now_ns).await?;
+        Ok(Ok((asked, Some(delegation))))
+    }
+
     /// An access token alone, for `resource`, on a delegation: no refresh
     /// token (the agent-token spec, 1.2). It lapses `life_ns` from now, or
     /// with the delegation if that is sooner. The token, the only copy, and

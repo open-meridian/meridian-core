@@ -16,6 +16,7 @@
 //! ([`super::terminal::caller_of`]).
 
 pub(crate) use crate::admin::{groups_bound, issuer};
+mod agent;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -33,8 +34,8 @@ use super::{
 };
 use crate::admin::picker::{self, Choice};
 use crate::delegation::{
-    check_asked, listed, Asked, Consent, Covers, Delegation, Refusal, Registration, Resource, DAYS,
-    DAY_NS, LEVELS_DOWN, NOTICE_NS,
+    check_asked, listed, Asked, Consent, Covers, Delegation, Refusal, Registration, Resource,
+    AGENT_CLIENT_PREFIX, DAYS, DAY_NS, LEVELS_DOWN, NOTICE_NS,
 };
 use crate::html::{escape, page};
 use crate::terminal::{rfc3339, Person};
@@ -300,6 +301,9 @@ async fn authorize(
         return refused("this deployment is not set up yet, so nobody can sign in to it");
     }
     let field = |name: &str| asked.get(name).map(String::as_str).unwrap_or_default();
+    if let Some(instance) = field("client_id").strip_prefix(AGENT_CLIENT_PREFIX) {
+        return agent::authorize(&app, instance, now).await;
+    }
     let client = match app.delegations.client(field("client_id")).await {
         Ok(Some(client)) => client,
         Ok(None) => {
@@ -357,9 +361,13 @@ async fn authorize(
         }
     };
     let id = app.delegations.open(asked, now);
+    to_sign_in(&app, &id, now)
+}
 
+/// The deployment's own sign-in for the authorisation `id`, always afresh.
+fn to_sign_in(app: &App, id: &str, now: i64) -> Response {
     if app.directory.is_some() || app.accounts.is_some() {
-        return Html(password_page(&app, "", For::Client(&id), "", None, None)).into_response();
+        return Html(password_page(app, "", For::Client(id), "", None, None)).into_response();
     }
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
@@ -367,11 +375,11 @@ async fn authorize(
     // The provider sends everybody back to /callback; this is how it will
     // know this one was a client's.
     let (url, provider_state) = oidc.begin(now, None, None);
-    app.delegations.through_provider(&provider_state, &id, now);
+    app.delegations.through_provider(&provider_state, id, now);
     let mut response = redirect(&url);
     response.headers_mut().insert(
         SET_COOKIE,
-        set_cookie(&app, SIGN_IN_COOKIE, &provider_state, "/callback", 600),
+        set_cookie(app, SIGN_IN_COOKIE, &provider_state, "/callback", 600),
     );
     response
 }
@@ -1023,7 +1031,9 @@ fn consent_page(consenting: &Consenting) -> String {
     let names = holdable.group_names();
     let days = if client.is_cli() { 90 } else { 30 };
     let checked = |on: bool| if on { " checked" } else { "" };
-    let who = if client.is_cli() {
+    let who = if let Some(instance) = client.agent_of() {
+        agent::who(instance, &person.display_name)
+    } else if client.is_cli() {
         format!(
             "<p>A <code>meridian</code> command, calling itself <strong>{name}</strong>, asked \
              to act as <strong>{person}</strong> on this deployment. Its codes go to \
@@ -1481,6 +1491,9 @@ async fn decide(
     } else {
         None
     };
+    if asked.client.agent_of().is_some() {
+        return agent::decided(&app, &id, &confirm, consent, now).await;
+    }
     let decided = match app.delegations.decide(&id, &confirm, consent, now).await {
         Ok(decided) => decided,
         Err(failed) => return refused(&failed.to_string()),
