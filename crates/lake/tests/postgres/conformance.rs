@@ -14,6 +14,9 @@ struct Hook {
     subject: String,
     seen: u64,
     n: i64,
+    /// The time the last write was recorded at: what each change it
+    /// committed carries (re-review R3).
+    dated: i64,
 }
 
 impl Writes for Hook {
@@ -35,6 +38,7 @@ impl Writes for Hook {
     fn write(&mut self, name: &str) -> Result<(), String> {
         assert_eq!(name, "record", "no write {name}");
         self.n += 1;
+        self.dated = 10 * self.n;
         let writer = self.writer.as_ref().expect("the writer is opened first");
         writer
             .record(
@@ -46,7 +50,7 @@ impl Writes for Hook {
                     &format!("2026-10-{:02}", self.n),
                     self.n,
                 )],
-                10 * self.n,
+                self.dated,
             )
             .map(|_| ())
             .map_err(|refused| refused.to_string())
@@ -78,6 +82,14 @@ impl Writes for Hook {
             assert_eq!(self.seen, 0, "the log reads: {failed}");
         }
         self.seen = last;
+        // The time the hook recorded at, not merely a time: the suite's own
+        // check, never 0, holds whatever the store carries (re-review R3).
+        for &(_, at_ns) in &made {
+            assert_eq!(
+                at_ns, self.dated,
+                "the lake's change carries a time other than its write's: {made:?}"
+            );
+        }
         made
     }
 }

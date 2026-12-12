@@ -13,6 +13,9 @@ struct Hook {
     url: Option<Scratch>,
     writer: Option<Arc<PostgresStore>>,
     seen: u64,
+    /// The time the last write's command was dated: what each change it
+    /// committed carries (re-review R3).
+    dated: i64,
 }
 
 impl Writes for Hook {
@@ -42,6 +45,7 @@ impl Writes for Hook {
         // Dated as the service dates a command it receives: the book's
         // change carries its command's time.
         let now = meridian_changes::now_ns();
+        self.dated = now;
         let ctx = Context {
             acting_for: PERSON.into(),
             received_at_ns: now,
@@ -91,6 +95,15 @@ impl Writes for Hook {
         )
         .expect("the log reads");
         self.seen = last;
+        // The time the hook dated the command, not merely a time: the
+        // suite's own check, never 0, holds whatever the store carries
+        // (re-review R3).
+        for &(_, at_ns) in &made {
+            assert_eq!(
+                at_ns, self.dated,
+                "the book's change carries a time other than its command's: {made:?}"
+            );
+        }
         made
     }
 }
