@@ -2459,6 +2459,58 @@ fn a_migration_on_a_logged_store_leaves_its_rows_in_the_log() {
     CHANGES.check_follows(&mut client, &before).unwrap();
 }
 
+/// Review A1c N1 (decisions/031 rule 3): on a store whose log is installed,
+/// a migration through the store's own loop that rewrites a captured row
+/// dates each change it leaves by the deployment's clock, never 0, as
+/// instrument's and config's migrations do.
+#[test]
+fn a_migrations_rewrite_of_captured_rows_is_dated() {
+    use meridian_street::migrations::{Migration, MIGRATIONS};
+    use meridian_street::postgres::apply_each;
+    let (url, _store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO street_cash_instrument
+             VALUES ('USD', 'INS-01JAD000000000000000000001', 1, true)",
+        )
+        .unwrap();
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM street_change WHERE partition = 'street'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let last = MIGRATIONS.last().unwrap().version;
+    let ours = [Migration {
+        version: last + 1,
+        name: "rewrites_a_captured_row",
+        sql: "UPDATE street_cash_instrument SET backfilled = false WHERE currency_code = 'USD'",
+    }];
+    apply_each(&mut client, &ours, Some(last), &meridian_clock::SystemClock).unwrap();
+    let made: Vec<(i64, String)> = client
+        .query(
+            "SELECT committed_at_ns, kind FROM street_change
+              WHERE partition = 'street' AND sequence > $1 ORDER BY sequence, ordinal",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert!(
+        made.iter()
+            .any(|(_, kind)| kind == "street_cash_instrument.update"),
+        "the migration rewrote the row: {made:?}"
+    );
+    let undated: Vec<_> = made.iter().filter(|(at, _)| *at == 0).collect();
+    assert!(
+        undated.is_empty(),
+        "the migration's changes are dated 0: {undated:?}"
+    );
+}
+
 /// Review-core-3c N7: a follower's reload names the captured tables it
 /// read. One there then and gone now is found, even empty: the comparison
 /// would otherwise pass over it. One missing at both is passed over: a
