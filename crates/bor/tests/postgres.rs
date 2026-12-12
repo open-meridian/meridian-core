@@ -410,6 +410,21 @@ async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() 
     assert_eq!(unnamed_again.unwrap(), (0, 1));
 }
 
+/// An account's entries planted as the upgrade finds them: the sender
+/// empty, with the journal's trigger off for the planting session alone.
+fn planted_empty(account: &str) {
+    let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    client
+        .batch_execute("SET session_replication_role = replica")
+        .unwrap();
+    client
+        .execute(
+            "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+            &[&account],
+        )
+        .unwrap();
+}
+
 /// T3, T5 (M8 3.2): a key's scope is (account, sender, key). Another
 /// sender's command under the same key is its own act and never sees the
 /// first's reply; the same command by another actor under one sender is
@@ -1340,6 +1355,62 @@ async fn a_pre_cut_over_fill_re_read_under_the_new_key_is_that_act_in_postgres()
         .unwrap();
     assert_eq!(again, first, "the old form's act, answered as it was");
     assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+}
+
+/// Review F8 (M8 24.1 item 3; 3.8 step 6): a pre-cut-over fill the sender
+/// backfill has not reached yet -- its sender still empty, its cause the
+/// same sender -- re-read under the new form is that act on Postgres as in
+/// memory: answered as it was, nothing kept again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_cut_over_fill_not_yet_backfilled_re_read_under_the_new_key_is_that_act() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-cut-empty");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    blocking(|| planted_empty(&account));
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let again = send_order(&bus, REPORT_EXECUTION, &new, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+    assert_eq!(again, first, "the old form's act, answered as it was");
+    // Another sender's fill of that ID is its own act, never this one's.
+    let other = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(other.clone(), store.clone(), other.clock());
+    resolving_equities(&other);
+    let theirs = send_order(&other, REPORT_EXECUTION, &new, None, scope.clone()).await;
+    assert_ne!(theirs.as_ref().ok(), Some(&first), "{theirs:?}");
 }
 
 /// Review F14 (M8 3.2): a command with no sender reusing its key with other

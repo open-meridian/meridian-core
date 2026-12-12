@@ -1374,18 +1374,28 @@ fn repeated(
         }
     }
     // A key's old form, kept before the cut-over by the same sender, is the
-    // new form's act (M8 24.1 item 3): answered as it was. Never an entry of
-    // no sender: its request differs, so nothing else would say it is this
-    // sender's (the backfill gives each its sender at start).
+    // new form's act (M8 24.1 item 3): answered as it was. An entry the
+    // sender backfill has not reached yet -- one kept before the expand, its
+    // sender still empty -- is the sender's where its cause names it, as the
+    // backfill will make it (review F8): the memory store answers so.
     for old in &caller.old_keys {
-        let row = tx
-            .query_opt(
-                "SELECT reply FROM book_entry
-                  WHERE account_id = $1 AND idempotency_key = $2 AND sender = $3",
+        let rows = tx
+            .query(
+                "SELECT reply, sender, cause FROM book_entry
+                  WHERE account_id = $1 AND idempotency_key = $2 AND sender IN ($3, '')
+                  ORDER BY sender DESC",
                 &[&account_id, old, &caller.sender],
             )
             .map_err(unavailable)?;
-        if let Some(row) = row {
+        for row in rows {
+            let sender: String = row.get(1);
+            if sender.is_empty() {
+                let cause: Vec<u8> = row.get(2);
+                let named = ChangeCause::decode(cause.as_slice()).map(|cause| cause.instance_id);
+                if named.ok().as_deref() != Some(caller.sender.as_str()) {
+                    continue;
+                }
+            }
             return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
         }
     }
