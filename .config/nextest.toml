@@ -70,5 +70,10 @@ junit = { store-success-output = true }
 # theirs alone: make test-broker skips it in its pass without allow_responses,
 # where none of them is answered.
 [[profile.default.overrides]]
-filter = 'package(meridian-bus) & binary(nats) & test(/^heartbeat::/)'
+filter = '''
+package(meridian-bus) & binary(nats) & (
+    test(/^heartbeat::/)
+  | test(=a_client_that_stops_reading_is_cut_off_alone_and_every_other_keeps_its_deliveries)
+)
+'''
 threads-required = 'num-test-threads'
