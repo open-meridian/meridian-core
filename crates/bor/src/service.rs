@@ -650,14 +650,18 @@ pub(crate) fn command_store(
     reply_type: &str,
     decide: &Deciding<'_>,
 ) -> Result<(String, Vec<u8>), StoreError> {
-    // A move's close and its open are the book's own acts, kept by their
-    // own keys; the open is the one act an account between the two takes
-    // (section 6.8). No caller's command is kept under a key of either
-    // shape (the reviews of #149, 2026-11-24).
-    if crate::moves::is_move_key(idempotency_key) {
+    // The book's own acts are kept by keys of their own shapes, under the
+    // sender `book` (M8 3.6): a move's close and open, a booking's posts and
+    // children, the control journal's records. No caller's command is kept
+    // under one (the reviews of #149, 2026-11-24).
+    if crate::store::is_book_key(idempotency_key) {
         return Err(StoreError::Malformed {
             fields: vec!["idempotency_key".into()],
-            words: "idempotency_key begins account-move: or account-open:, which the book keeps for an account's move: choose another".into(),
+            words: format!(
+                "idempotency_key begins one of {}, which the book keeps for its own acts: \
+                 choose another",
+                crate::store::BOOK_KEY_SHAPES.join(", ")
+            ),
         });
     }
     ctx.control_sequence = store
@@ -670,11 +674,13 @@ pub(crate) fn command_store(
     let shard = envelope.meta.as_ref().and_then(|meta| {
         crate::store::ShardStamp::of(&meta.publisher_instance_id, meta.shard, meta.shard_epoch)
     });
+    let caller = crate::store::Caller::of(&ctx);
     let acted = store.act_stamped(
         account_id,
         &ctx.message_id,
         idempotency_key,
         &envelope.payload,
+        &caller,
         shard.as_ref(),
         &mut |book, head| {
             let (made, reply) = decide(book, head, &ctx)?;

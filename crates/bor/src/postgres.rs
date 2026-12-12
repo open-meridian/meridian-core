@@ -1210,6 +1210,64 @@ fn numeric(value: &Option<meridian_pb::v1::Decimal>) -> Option<String> {
 }
 
 /// Who answered for an act, as a person reads it.
+/// The repeat check of an act's transaction (M8 3.2, 3.9): under the
+/// (account, sender, key) the same request by the same actor is answered with
+/// the first's reply, another request or another actor refused; then under
+/// the (account, sender, message) the same request answered, another refused.
+/// An entry kept before its sender was (empty) is matched by the same request
+/// alone, until N+1 (3.8 step 6). The book's own acts compare no actor.
+fn repeated(
+    tx: &mut Transaction<'_>,
+    account_id: &str,
+    caller: &crate::store::Caller,
+    idempotency_key: &str,
+    message_id: &str,
+    request: &[u8],
+) -> Result<Option<Result<Acted>>> {
+    for (column, id) in [
+        ("idempotency_key", idempotency_key),
+        ("message_id", message_id),
+    ] {
+        if id.is_empty() {
+            continue;
+        }
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT reply, request, meta, sender FROM book_entry
+                      WHERE account_id = $1 AND {column} = $2 AND sender IN ($3, '')
+                      ORDER BY sender DESC"
+                ),
+                &[&account_id, &id, &caller.sender],
+            )
+            .map_err(unavailable)?;
+        for row in rows {
+            let held: Vec<u8> = row.get(1);
+            let sender: String = row.get(3);
+            if held != request {
+                if sender.is_empty() {
+                    continue;
+                }
+                return Ok(Some(Err(if column == "message_id" {
+                    StoreError::conflict_of_message(id, account_id)
+                } else {
+                    StoreError::conflict(id, account_id)
+                })));
+            }
+            if column == "idempotency_key" && caller.sender != crate::store::BOOK_SENDER {
+                let meta: Vec<u8> = row.get(2);
+                let meta = EntryMeta::decode(&meta[..]).map_err(unreadable)?;
+                let actor = meta.actor.as_ref().map(crate::store::actor_key);
+                if actor.as_deref().unwrap_or("system") != caller.actor {
+                    return Ok(Some(Err(StoreError::conflict_of_actor(id, account_id))));
+                }
+            }
+            return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
+        }
+    }
+    Ok(None)
+}
+
 pub fn actor_named(actor: Option<&meridian_domain::v1::Actor>) -> String {
     use meridian_domain::v1::actor::Kind;
     match actor.and_then(|actor| actor.kind.as_ref()) {
@@ -2073,7 +2131,8 @@ impl PostgresStore {
                     Ok(tx
                         .query_opt(
                             "SELECT 1 FROM book_entry
-                              WHERE account_id = $1 AND idempotency_key = $2 AND kind = $3",
+                              WHERE account_id = $1 AND idempotency_key = $2 AND kind = $3
+                                AND sender IN ('book', '')",
                             &[&account_id, &key, &crate::journal::ACCOUNT_MOVED],
                         )?
                         .is_some())
@@ -2378,6 +2437,7 @@ impl PostgresStore {
             message_id,
             idempotency_key,
             request,
+            caller,
             ..
         } = &pending.command;
         // Its account's partition read again under the partition's lock
@@ -2400,7 +2460,7 @@ impl PostgresStore {
         // its first partition unasked.
         if here.is_none()
             && !pending.command.nowhere_else
-            && !crate::moves::is_open_key(idempotency_key)
+            && !crate::moves::is_book_open(idempotency_key, &caller.sender)
             && crate::store::is_account(account_id)
             && self.partitions > 1
             && self.databases.get().is_some_and(|linked| linked.len() > 1)
@@ -2411,36 +2471,17 @@ impl PostgresStore {
         if now != partition {
             return Ok(Err(StoreError::Moved(now)));
         }
-        // A duplicate is answered with the first's reply, nothing applied:
-        // the same message, or the same command under the same key. Another
-        // command under a key the account holds is refused (Q12). A batch's
-        // earlier command is seen: it is in this transaction.
-        if !message_id.is_empty() {
-            if let Some(row) = tx
-                .query_opt(
-                    "SELECT reply FROM book_entry WHERE message_id = $1",
-                    &[message_id],
-                )
-                .map_err(unavailable)?
-            {
-                return Ok(Ok(Acted::Duplicate(row.get(0))));
-            }
-        }
-        if !idempotency_key.is_empty() {
-            if let Some(row) = tx
-                .query_opt(
-                    "SELECT reply, request FROM book_entry
-                      WHERE account_id = $1 AND idempotency_key = $2",
-                    &[account_id, idempotency_key],
-                )
-                .map_err(unavailable)?
-            {
-                let held: Vec<u8> = row.get(1);
-                if &held != request {
-                    return Ok(Err(StoreError::conflict(idempotency_key, account_id)));
-                }
-                return Ok(Ok(Acted::Duplicate(row.get(0))));
-            }
+        // A duplicate is answered with the first's reply, nothing applied
+        // (M8 3.2, 3.9): the same command by the same actor under the same
+        // (account, sender, key); else the same command under the same
+        // (account, sender, message). Another command under either, or the
+        // same by another actor under the key, is refused. An entry kept
+        // before its sender was (the expand, 3.8 step 6) is matched by the
+        // same request alone. A batch's earlier command is seen: it is in
+        // this transaction.
+        if let Some(acted) = repeated(tx, account_id, caller, idempotency_key, message_id, request)?
+        {
+            return Ok(acted);
         }
 
         // From its latest snapshot and the journal's tail (contract v25,
@@ -2454,7 +2495,7 @@ impl PostgresStore {
             if to != partition {
                 return Ok(Err(StoreError::Moved(to.clone())));
             }
-            if !crate::moves::is_open_key(idempotency_key) {
+            if !crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 return Ok(Err(StoreError::Held(format!(
                     "account {account_id} is moving to {to}: ask again in a moment"
                 ))));
@@ -2492,9 +2533,9 @@ impl PostgresStore {
             "INSERT INTO book_entry (entry_id, account_id, partition, first_sequence, last_sequence,
                                      kind, effective_date, message_id, idempotency_key,
                                      committed_at_ns, meta, cause, body, reply, actor, request,
-                                     epoch, previous_digest, digest)
+                                     epoch, previous_digest, digest, sender)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                     $18, $19)",
+                     $18, $19, $20)",
             &[
                 &entry.entry_id,
                 &entry.account_id,
@@ -2515,6 +2556,7 @@ impl PostgresStore {
                 &(epoch as i64),
                 &entry.previous_digest,
                 &entry.digest,
+                &pending.command.caller.sender,
             ],
         )
         .map_err(unavailable)?;
@@ -2681,7 +2723,10 @@ impl PostgresStore {
         match self.found(&command.account_id)? {
             Found::Opening(to)
                 if self.groups.owns(&to)
-                    && !crate::moves::is_open_key(&command.idempotency_key) =>
+                    && !crate::moves::is_book_open(
+                        &command.idempotency_key,
+                        &command.caller.sender,
+                    ) =>
             {
                 Err(StoreError::Held(format!(
                     "account {} is moving to {to}: ask again in a moment",
@@ -2697,12 +2742,14 @@ impl PostgresStore {
     }
 
     /// One try of [`Store::act`].
+    #[allow(clippy::too_many_arguments)]
     fn act_once(
         &self,
         account_id: &str,
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &crate::store::Caller,
         shard: Option<&crate::store::ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
@@ -2716,6 +2763,7 @@ impl PostgresStore {
             message_id: message_id.to_string(),
             idempotency_key: idempotency_key.to_string(),
             request: request.to_vec(),
+            caller: caller.clone(),
             shard: shard.cloned(),
             nowhere_else: false,
         };
@@ -2811,6 +2859,7 @@ impl Store for PostgresStore {
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &crate::store::Caller,
         shard: Option<&crate::store::ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
@@ -2822,6 +2871,7 @@ impl Store for PostgresStore {
                 message_id,
                 idempotency_key,
                 request,
+                caller,
                 shard,
                 decide,
             )
@@ -2888,6 +2938,7 @@ impl Store for PostgresStore {
             .query(
                 "SELECT idempotency_key FROM book_entry
                   WHERE account_id = $1 AND idempotency_key LIKE 'control-record:owner:%'
+                    AND sender IN ('book', '')
                   ORDER BY first_sequence",
                 &[&crate::store::CONTROL_ACCOUNT],
             )
@@ -5535,9 +5586,11 @@ impl PostgresStore {
                 &format!(
                     "SELECT {ENTRY_COLUMNS} FROM book_entry c
                       WHERE c.idempotency_key LIKE 'account-move:%' AND c.committed_at_ns < $1
+                        AND c.sender IN ('book', '')
                         AND NOT EXISTS (
                             SELECT 1 FROM book_entry o
                              WHERE o.account_id = c.account_id
+                               AND o.sender IN ('book', '')
                                AND o.idempotency_key = 'account-open:' || c.account_id || ':'
                                                        || c.partition || ':' || c.first_sequence)"
                 ),
@@ -5554,7 +5607,8 @@ impl PostgresStore {
         Ok(self
             .conn()?
             .query_opt(
-                "SELECT 1 FROM book_entry WHERE account_id = $1 AND idempotency_key = $2",
+                "SELECT 1 FROM book_entry WHERE account_id = $1 AND idempotency_key = $2
+                  AND sender IN ('book', '')",
                 &[&account_id, &key],
             )
             .map_err(unavailable)?
@@ -6296,6 +6350,7 @@ impl PostgresStore {
                 &format!(
                     "SELECT {ENTRY_COLUMNS} FROM book_entry
                       WHERE account_id = $1 AND idempotency_key LIKE 'control-record:partition-moved:%'
+                        AND sender IN ('book', '')
                       ORDER BY first_sequence"
                 ),
                 &[&crate::store::CONTROL_ACCOUNT],
@@ -6327,7 +6382,8 @@ impl PostgresStore {
             .conn()?
             .query(
                 "SELECT idempotency_key FROM book_entry
-                  WHERE account_id = $1 AND idempotency_key LIKE 'control-record:%'",
+                  WHERE account_id = $1 AND idempotency_key LIKE 'control-record:%'
+                    AND sender IN ('book', '')",
                 &[&crate::store::CONTROL_ACCOUNT],
             )
             .map_err(unavailable)?

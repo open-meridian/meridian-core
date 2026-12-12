@@ -2756,3 +2756,201 @@ async fn a_command_under_a_lower_shard_epoch_is_refused_on_the_memory_book() {
         "{refused}"
     );
 }
+
+// ── M8 3.2: a key's scope is (account, sender, key), the actor compared ─────
+
+const PERSON_2: &str = "https://directory.example.org|9931";
+
+/// A command for a person through a client of theirs.
+async fn send_through<M: Message>(
+    bus: &Bus,
+    topic: &str,
+    payload_type: &str,
+    message: &M,
+    person: &str,
+    client: &str,
+) -> Result<Vec<u8>, String> {
+    let stamp = Stamp {
+        acting_for_subject: person.to_string(),
+        acting_through_delegation: format!("DLG-{client}"),
+        acting_through_client: client.to_string(),
+        ..Default::default()
+    };
+    bus.call_stamped(
+        topic,
+        payload_type,
+        message.encode_to_vec(),
+        None,
+        None,
+        &stamp,
+    )
+    .await
+    .map(|(_, payload)| payload)
+    .map_err(|failed| match failed {
+        meridian_bus::BusError::HandlerFailed { detail, .. } => detail,
+        other => other.to_string(),
+    })
+}
+
+/// The opening balance acted on the store directly as `sender` sends it
+/// under `message_id`, for `PERSON`: what it answered, and whether it was
+/// decided (not answered as a repeat).
+fn open_as(store: &MemoryStore, sender: &str, message_id: &str) -> (Result<Vec<u8>, String>, bool) {
+    let request = opening();
+    let ctx = crate::decide::Context {
+        instance_id: sender.into(),
+        acting_for: PERSON.into(),
+        message_id: message_id.into(),
+        received_at_ns: 1_757_462_400_000_000_000,
+        records: [(AAPL, false, "USD"), (USD, true, "USD")]
+            .into_iter()
+            .map(|(id, cash, code)| {
+                let says = crate::decide::RecordSays {
+                    asset_class: true,
+                    currency: true,
+                    cash,
+                    code: code.into(),
+                    ..Default::default()
+                };
+                (id.to_string(), says)
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut decided = false;
+    let acted = store.act_stamped(
+        ACC,
+        message_id,
+        &request.idempotency_key,
+        &request.encode_to_vec(),
+        &crate::store::Caller::of(&ctx),
+        None,
+        &mut |book, head| {
+            decided = true;
+            let made = crate::decide::opening_balance(book, head, &ctx, &request)?;
+            Ok(crate::service::decided(made, sender.as_bytes().to_vec()))
+        },
+    );
+    let answered = match acted {
+        Ok(crate::store::Acted::Duplicate(reply)) => Ok(reply),
+        Ok(crate::store::Acted::Committed(made)) => Ok(made.reply.clone()),
+        Err(refused) => Err(refused.on_the_bus()),
+    };
+    (answered, decided)
+}
+
+/// T3, T4: another sender's act under the same key, or the same message
+/// identifier, on the same account is its own act, decided as if the
+/// first's were not there: it never sees the first's reply. The same sender
+/// again is answered as the first was.
+#[test]
+fn the_same_key_or_message_from_another_sender_is_its_own_act() {
+    let store = MemoryStore::new();
+    let (first, _) = open_as(&store, "operations-sample-1", "MSG-1");
+    assert_eq!(first, Ok(b"operations-sample-1".to_vec()));
+    let (again, decided) = open_as(&store, "operations-sample-1", "MSG-2");
+    assert_eq!(
+        (again, decided),
+        (first.clone(), false),
+        "the same sender: a repeat"
+    );
+    for message_id in ["MSG-3", "MSG-1"] {
+        let (other, decided) = open_as(&store, "operations-sample-2", message_id);
+        assert!(
+            decided,
+            "{message_id}: decided as the second sender's own act"
+        );
+        let refused = other.expect_err("the account's opening balance is recorded");
+        assert_eq!(
+            code(&refused),
+            Some(RefusalReason::OpeningBalanceRecorded),
+            "{refused}"
+        );
+    }
+    assert_eq!(store.journal(ACC).unwrap().len(), 1);
+}
+
+/// T5: the same key and request from another actor under one sender is
+/// refused, saying the actor differed, with no reply and no actor shown;
+/// the same actor through another client is answered as the first was.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_key_from_another_actor_is_refused_and_from_another_client_answered() {
+    let (bus, store) = wired();
+    let first = send_through(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        "meridian.v1.RecordOpeningBalanceRequest",
+        &opening(),
+        PERSON,
+        "desk-app",
+    )
+    .await
+    .unwrap();
+    let again = send_through(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        "meridian.v1.RecordOpeningBalanceRequest",
+        &opening(),
+        PERSON,
+        "another-app",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again, first,
+        "the same actor, another client: already recorded"
+    );
+    let refused = send(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        "meridian.v1.RecordOpeningBalanceRequest",
+        &opening(),
+        Some(PERSON_2),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::IdempotencyConflict),
+        "{refused}"
+    );
+    let facts = meridian_bus::refusal_facts(&refused).expect("the conflict's facts");
+    assert_eq!(
+        facts.kind,
+        Some(meridian_pb::v1::refusal_facts::Kind::IdempotencyConflict(
+            meridian_pb::v1::IdempotencyConflictFacts {
+                request_differs: false,
+                actor_differs: true,
+            }
+        )),
+        "{refused}"
+    );
+    assert!(!refused.contains(PERSON), "no actor shown: {refused}");
+    assert_eq!(store.journal(ACC).unwrap().len(), 1);
+}
+
+/// T3, T27 (M8 3.6): a key of the book's own shapes is refused from a
+/// caller, `control-record:` included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_of_the_books_own_shape_is_refused_from_a_caller() {
+    let (bus, store) = wired();
+    for key in [
+        "control-record:owner:p0",
+        "booking-post:BKG-1",
+        "account-move:ACC-1:x",
+    ] {
+        let mut keyed = opening();
+        keyed.idempotency_key = key.into();
+        let refused = send(
+            &bus,
+            RECORD_OPENING_BALANCE,
+            "meridian.v1.RecordOpeningBalanceRequest",
+            &keyed,
+            Some(PERSON),
+        )
+        .await
+        .expect_err(key);
+        assert!(refused.contains("idempotency_key"), "{key}: {refused}");
+    }
+    assert!(store.journal(ACC).unwrap().is_empty());
+}

@@ -198,6 +198,7 @@ impl Store for ReaderStore {
         _: &str,
         _: &str,
         _: &[u8],
+        _: &crate::store::Caller,
         _: Option<&crate::store::ShardStamp>,
         _: &mut Decide<'_>,
     ) -> Result<Acted> {

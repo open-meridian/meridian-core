@@ -285,6 +285,115 @@ async fn the_journal_refuses_an_update_or_a_delete() {
     });
 }
 
+/// The journal takes an entry's sender once, where it was empty (M8 3.8
+/// step 2), and refuses every other change of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_journal_refuses_a_sender_changed_once_it_is_kept() {
+    let (bus, _) = wired();
+    let account = unique("ACC");
+    open(&bus, &account, "INS-AAPL").await;
+    blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        let kept: String = client
+            .query_one(
+                "SELECT sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(kept, "operations-test-1");
+        for statement in [
+            "UPDATE book_entry SET sender = 'operations-test-2' WHERE account_id = $1",
+            "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+        ] {
+            let refused = client.execute(statement, &[&account]).unwrap_err();
+            assert!(
+                format!("{refused:?}").contains("append-only"),
+                "{statement}: {refused:?}"
+            );
+        }
+    });
+}
+
+/// T3, T5 (M8 3.2): a key's scope is (account, sender, key). Another
+/// sender's command under the same key is its own act and never sees the
+/// first's reply; the same command by another actor under one sender is
+/// refused, saying the actor differed; the same actor through another
+/// client is answered as the first was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_the_senders_and_its_actor_is_compared() {
+    let (bus, store) = wired();
+    let other = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(other.clone(), store.clone(), other.clock());
+    resolving_equities(&other);
+    let account = unique("ACC");
+    let request = opening(&account, "INS-AAPL");
+    let through = |client: &str| Stamp {
+        acting_for_subject: PERSON.to_string(),
+        acting_through_delegation: format!("DLG-{client}"),
+        acting_through_client: client.to_string(),
+        ..Default::default()
+    };
+    let call = |bus: Arc<Bus>, stamp: Stamp| {
+        let request = request.clone();
+        async move {
+            bus.call_stamped(
+                RECORD_OPENING_BALANCE,
+                "meridian.v1.RecordOpeningBalanceRequest",
+                request.encode_to_vec(),
+                None,
+                None,
+                &stamp,
+            )
+            .await
+            .map(|(_, payload)| payload)
+            .map_err(|failed| failed.to_string())
+        }
+    };
+    let first = call(bus.clone(), through("desk-app")).await.unwrap();
+    let again = call(bus.clone(), through("another-app")).await.unwrap();
+    assert_eq!(
+        again, first,
+        "the same actor, another client: already recorded"
+    );
+    let refused = call(
+        bus.clone(),
+        Stamp {
+            acting_for_subject: "https://directory.example.org|9931".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    let facts =
+        meridian_bus::refusal_facts(&refused[refused.find("[refusal-reason").unwrap_or(0)..])
+            .expect("the conflict's facts");
+    assert_eq!(
+        facts.kind,
+        Some(meridian_pb::v1::refusal_facts::Kind::IdempotencyConflict(
+            meridian_pb::v1::IdempotencyConflictFacts {
+                request_differs: false,
+                actor_differs: true,
+            }
+        )),
+        "{refused}"
+    );
+    assert!(!refused.contains(PERSON), "no actor shown: {refused}");
+    let theirs = call(other.clone(), through("desk-app")).await.unwrap_err();
+    assert!(
+        theirs.contains(&format!(
+            "refusal-reason {}",
+            meridian_pb::v1::RefusalReason::OpeningBalanceRecorded as i32
+        )),
+        "decided as the other sender's own act: {theirs}"
+    );
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_opening_balance_is_journalled_once_and_answered_as_the_first() {
     let (bus, store) = wired();
@@ -636,7 +745,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
     let conflict = send_order(&bus, PROPOSE_ORDER, &proposal, Some(PERSON), None)
         .await
         .unwrap_err();
-    assert!(conflict.contains("[refusal-reason 10]"), "{conflict}");
+    assert!(conflict.contains("[refusal-reason 10 facts="), "{conflict}");
 
     assert_eq!(
         blocking(|| store
@@ -976,7 +1085,7 @@ async fn a_charge_reported_again_under_its_key_is_recorded_once_in_postgres() {
 
     // The same key with other content: refused, nothing applied.
     let conflict = report(charge("2.00", &key)).await.unwrap_err();
-    assert!(conflict.contains("[refusal-reason 10]"), "{conflict}");
+    assert!(conflict.contains("[refusal-reason 10 facts="), "{conflict}");
     assert_eq!(entries(), before + 1);
 
     // A new key: a second charge.

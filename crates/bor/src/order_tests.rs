@@ -4141,6 +4141,7 @@ async fn a_leg_recorded_before_contract_31_sent_again_is_answered_with_its_first
             "MSG-EARLIER-CORE",
             &leg.idempotency_key,
             &leg.encode_to_vec(),
+            &crate::store::Caller::of(&ctx),
             None,
             &mut |book, head| {
                 let made = crate::order_decide::report_execution(book, head, &ctx, &recorded)?;
