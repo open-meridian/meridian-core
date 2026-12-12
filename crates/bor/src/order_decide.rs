@@ -4359,7 +4359,7 @@ enum HeldUnder {
     /// Nothing, or the fact names what it supersedes itself.
     None,
     /// The fill at the fact's own finality level: a repeat, as it stands.
-    Same(Execution),
+    Same(Box<Execution>),
     /// The fill at another level, which the fact's move supersedes.
     Moved(String),
 }
@@ -4411,7 +4411,7 @@ fn held_under(book: &Book, sender: &str, execution: &Execution) -> Result<HeldUn
     };
     Ok(
         if orders::finality_of(&latest.execution) == orders::finality_of(execution) {
-            HeldUnder::Same(latest.execution.clone())
+            HeldUnder::Same(Box::new(latest.execution.clone()))
         } else {
             HeldUnder::Moved(latest.execution.execution_id.clone())
         },

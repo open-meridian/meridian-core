@@ -227,6 +227,15 @@ impl MemoryStore {
             }
             return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
         }
+        // A key's old form, kept before the cut-over by the same sender, is
+        // the new form's act (M8 24.1 item 3): answered as it was.
+        if let Some(entry_id) = caller
+            .old_keys
+            .iter()
+            .find_map(|old| state.by_key.get(&scoped(old)))
+        {
+            return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
+        }
         if let Some(entry_id) = (!message_id.is_empty())
             .then(|| state.by_message.get(&scoped(message_id)))
             .flatten()

@@ -182,6 +182,43 @@ pub fn canonical_decimal(text: &str) -> Option<String> {
     Some(written)
 }
 
+/// The forms a fact's key took before the cut-over, under which the book
+/// also finds a new-form key's act for one release (M8 24.1 item 3; v32.10
+/// condition 2; N+1 drops them): `fill:<ID>` for `fill:<level>:<ID>`, and
+/// for a bust's `fill:<level>:<fill>:busted` also `bust:<fill>`. None
+/// unless the key's ID is the fact's own venue execution ID; none at a
+/// level other than the unstated or final one (0, 4), the one level
+/// pre-cut-over senders reported each fill at (31.0's known gap), so a
+/// later move -- to failed, say -- is never an old form's act; and none for
+/// an ID that itself begins `<digits>:`, whose `fill:<ID>` reads as a
+/// new-form key.
+pub fn old_forms(key: &str, venue_execution_id: &str) -> Vec<String> {
+    let Some((level, id)) = key
+        .strip_prefix("fill:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return Vec::new();
+    };
+    if !matches!(level, "0" | "4")
+        || id.is_empty()
+        || id != venue_execution_id
+        || reads_as_level(id)
+    {
+        return Vec::new();
+    }
+    let mut forms = vec![format!("fill:{id}")];
+    if let Some(fill) = id.strip_suffix(":busted").filter(|fill| !fill.is_empty()) {
+        forms.push(format!("bust:{fill}"));
+    }
+    forms
+}
+
+/// Whether an ID begins as a new-form key's level does: digits, then `:`.
+fn reads_as_level(id: &str) -> bool {
+    id.split_once(':')
+        .is_some_and(|(head, _)| !head.is_empty() && head.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -909,6 +909,12 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 clock.now_ns(),
             );
             let mut ctx = context_of(&envelope, clock.as_ref());
+            // A pre-cut-over fill or bust re-read is the same act (M8 24.1
+            // item 3; v32.10 condition 2).
+            ctx.old_key_forms = crate::execution_id::old_forms(
+                &request.idempotency_key,
+                &request.venue_execution_id,
+            );
             // Contract v28 (559): the filled instrument's record, for its
             // series' multiplier -- named, or its placement's order's.
             let filled = if !request.instrument_id.is_empty() {

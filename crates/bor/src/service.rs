@@ -296,6 +296,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         connectivity_demo: meta.connectivity_demo,
         message_id: meta.message_id,
         idempotency_key: String::new(),
+        old_key_forms: Vec::new(),
         instance_id: meta.publisher_instance_id,
         acting_for: meta.acting_for_subject,
         acting_through_delegation: meta.acting_through_delegation,

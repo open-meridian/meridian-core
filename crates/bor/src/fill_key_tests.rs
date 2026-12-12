@@ -171,3 +171,97 @@ async fn an_unplaced_facts_move_is_recorded_not_answered_as_a_repeat() {
     let again = execute(&w, &astray).await.unwrap().unplaced.unwrap();
     assert_eq!(again.unplaced_id, moved.unplaced_id);
 }
+
+/// A bust of a fill moved between two levels that both move the position
+/// reverses the lines the position stands on, once: the move posted none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bust_of_a_moved_fill_leaves_none() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "MV:3");
+    fact.finality = at(FinalityLevel::Matched);
+    execute(&w, &fact).await.unwrap();
+    fact.finality = at(FinalityLevel::Final);
+    let moved = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let mut bust = fill(&placement.placement_id, "0", "MV:3:busted");
+    bust.supersedes = moved.execution_id;
+    execute(&w, &bust).await.unwrap();
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+}
+
+/// v32.10 condition 2 (M8 24.1 item 3): a fill kept before the cut-over
+/// under its old key `fill:<ID>`, read again after it under the new form
+/// `fill:<level>:<ID>`, posts nothing: the old form's act is the new
+/// form's, whatever level the old one carried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_cut_over_fill_re_read_under_the_new_key_posts_nothing() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut old = fill(&placement.placement_id, "4", "O:1");
+    old.finality = None;
+    old.idempotency_key = "fill:O:1".into();
+    let first = execute(&w, &old).await.unwrap().execution.unwrap();
+    let entries = w.store.journal(ACC).unwrap().len();
+    let mut new = old.clone();
+    new.finality = at(FinalityLevel::Final);
+    new.idempotency_key = "fill:4:O:1".into();
+    let again = execute(&w, &new).await.unwrap().execution.unwrap();
+    assert_eq!(again.execution_id, first.execution_id);
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
+    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+}
+
+/// v32.10 condition 2: a bust kept before the cut-over under `bust:<fill>`,
+/// read again under the fact-key form `fill:<level>:<fill>:busted`, posts
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_cut_over_bust_re_read_under_the_new_key_posts_nothing() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut filled = fill(&placement.placement_id, "4", "B:1");
+    filled.idempotency_key = "fill:B:1".into();
+    let execution = execute(&w, &filled).await.unwrap().execution.unwrap();
+    let mut old = fill(&placement.placement_id, "0", "B:1:busted");
+    old.supersedes = execution.execution_id.clone();
+    old.finality = None;
+    old.idempotency_key = "bust:B:1".into();
+    let busted = execute(&w, &old).await.unwrap().execution.unwrap();
+    let entries = w.store.journal(ACC).unwrap().len();
+    let mut new = old.clone();
+    new.finality = at(FinalityLevel::Final);
+    new.idempotency_key = "fill:4:B:1:busted".into();
+    let again = execute(&w, &new).await.unwrap().execution.unwrap();
+    assert_eq!(again.execution_id, busted.execution_id);
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+}
+
+/// The old form names the same fill only: an ID that itself reads as a
+/// level and an ID is never matched by it (`fill:<ID>` would be a new-form
+/// key), nor a level other than the unstated or final one pre-cut-over
+/// senders reported, nor another sender's act.
+#[test]
+fn the_old_forms_of_a_fact_key() {
+    use crate::execution_id::old_forms;
+    assert_eq!(old_forms("fill:4:O:1", "O:1"), vec!["fill:O:1".to_string()]);
+    assert_eq!(old_forms("fill:0:O:1", "O:1"), vec!["fill:O:1".to_string()]);
+    assert_eq!(
+        old_forms("fill:4:B:1:busted", "B:1:busted"),
+        vec!["fill:B:1:busted".to_string(), "bust:B:1".to_string()]
+    );
+    assert!(
+        old_forms("fill:5:O:1", "O:1").is_empty(),
+        "a move to failed"
+    );
+    assert!(old_forms("fill:2:O:1", "O:1").is_empty(), "a matched level");
+    assert!(
+        old_forms("fill:4:7:100", "7:100").is_empty(),
+        "reads as a key"
+    );
+    assert!(old_forms("fill:4:O:1", "O:2").is_empty(), "another fill");
+    assert!(
+        old_forms("fill:O:1", "O:1").is_empty(),
+        "an old form itself"
+    );
+    assert!(old_forms("", "").is_empty());
+}

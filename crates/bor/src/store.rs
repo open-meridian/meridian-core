@@ -226,6 +226,9 @@ pub fn is_book_key(key: &str) -> bool {
 pub struct Caller {
     pub sender: String,
     pub actor: String,
+    /// The key's old forms (M8 24.1 item 3): a key not held is found under
+    /// one of these, by the same sender, and answered as that act.
+    pub old_keys: Vec<String>,
 }
 
 impl Caller {
@@ -234,6 +237,7 @@ impl Caller {
         Caller {
             sender: BOOK_SENDER.into(),
             actor: "system".into(),
+            old_keys: Vec::new(),
         }
     }
 
@@ -243,6 +247,7 @@ impl Caller {
         Caller {
             sender: ctx.instance_id.clone(),
             actor: actor_key(&ctx.actor()),
+            old_keys: ctx.old_key_forms.clone(),
         }
     }
 }

@@ -1371,6 +1371,22 @@ fn repeated(
             return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
         }
     }
+    // A key's old form, kept before the cut-over by the same sender, is the
+    // new form's act (M8 24.1 item 3): answered as it was. Never an entry of
+    // no sender: its request differs, so nothing else would say it is this
+    // sender's (the backfill gives each its sender at start).
+    for old in &caller.old_keys {
+        let row = tx
+            .query_opt(
+                "SELECT reply FROM book_entry
+                  WHERE account_id = $1 AND idempotency_key = $2 AND sender = $3",
+                &[&account_id, old, &caller.sender],
+            )
+            .map_err(unavailable)?;
+        if let Some(row) = row {
+            return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
+        }
+    }
     Ok(None)
 }
 

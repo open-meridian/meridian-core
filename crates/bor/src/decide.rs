@@ -48,6 +48,10 @@ pub struct Context {
     /// The key the command was acted under (M8 3.5): its entry's, where the
     /// decision names none of its own.
     pub idempotency_key: String,
+    /// The forms a reported execution's key took before the cut-over, which
+    /// the store also finds its act under (M8 24.1 item 3; v32.10 condition
+    /// 2); empty for every other command.
+    pub old_key_forms: Vec<String>,
     pub instance_id: String,
     /// The person the sidecar vouched for and stamped (W4.9); empty when the
     /// plugin acted as itself.
