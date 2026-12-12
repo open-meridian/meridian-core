@@ -98,7 +98,8 @@ async fn a_fill_moved_from_matched_to_final_books_once() {
 
 /// v32.10 condition 1: a move to failed leaves none -- reported filled,
 /// final filled and the position back to nothing -- after a move between
-/// two levels that both count.
+/// two levels that both count. Failed is the last step (review F5): a final
+/// fact after it is the failed fill, and posts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fill_moved_to_failed_leaves_none() {
     let w = wired();
@@ -119,10 +120,10 @@ async fn a_fill_moved_to_failed_leaves_none() {
         ("0".to_string(), "0".to_string())
     );
     assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
-    // Final after all: one fill again, once.
+    // Final after failed: the failed fill, as it stands.
     fact.finality = at(FinalityLevel::Final);
     execute(&w, &fact).await.unwrap();
-    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
 }
 
 /// v32.10 condition 1, for each leg of a package: the package fill and its
@@ -331,4 +332,31 @@ async fn an_accepted_fills_move_to_failed_reverses_the_accept() {
     assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
     let q = quantities(&order_now(&w, &order_id));
     assert_eq!(read(&q.reported_filled), "0");
+}
+
+/// Review F5 (ruling, coordinator 2026-12-12): a finality move goes
+/// forward only. A matched fact arriving after the final one -- its first
+/// send lost, sent again -- is answered as the final fill and posts
+/// nothing: final filled stays one fill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_lower_level_after_final_is_the_final_fill() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "LT:1");
+    let final_ = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let entries = w.store.journal(ACC).unwrap().len();
+    fact.finality = at(FinalityLevel::Matched);
+    let late = execute(&w, &fact).await.unwrap();
+    assert_eq!(late.execution.unwrap().execution_id, final_.execution_id);
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("4".to_string(), "4".to_string())
+    );
+    // Awaiting acceptance after final: nothing reversed.
+    fact.finality = at(FinalityLevel::AwaitingAcceptance);
+    execute(&w, &fact).await.unwrap();
+    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
 }

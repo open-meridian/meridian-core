@@ -4367,21 +4367,26 @@ fn package_execution_held(
 enum HeldUnder {
     /// Nothing, or the fact names what it supersedes itself.
     None,
-    /// The fill at the fact's own finality level: a repeat, as it stands.
+    /// The fill at the fact's own finality level, or at one past it: a
+    /// repeat, as it stands.
     Same(Box<Execution>),
-    /// The fill at another level, which the fact's move supersedes.
+    /// The fill at a level before the fact's, which the fact's move
+    /// supersedes.
     Moved(String),
 }
 
 /// v32.10 condition 1 (M8 section 9 item 6; ruling (a), coordinator
 /// 2026-12-12): a fact under a (sender, venue execution ID) the book holds
-/// live -- neither superseded nor a bust -- at another finality level is
-/// that fill's finality move, and supersedes it. The book names the level
-/// superseded from the fill it holds, never from the incoming fact; where a
-/// book written before this rule holds several live, the latest its journal
-/// recorded. At the same level it is a repeat. A fact naming its own
-/// `supersedes` (a correction or a bust, under its own ID, item 7) is no
-/// move.
+/// live -- neither superseded nor a bust -- at a finality level before the
+/// fact's is that fill's finality move, and supersedes it. The book names
+/// the level superseded from the fill it holds, never from the incoming
+/// fact; where a book written before this rule holds several live, the
+/// latest its journal recorded. A move goes forward only (review F5;
+/// ruling, coordinator 2026-12-12; M8 states no order of the levels): at
+/// the same level, or at one the held fill has passed -- a matched fact
+/// sent again after the final one, say -- it is a repeat of the held fill,
+/// and posts nothing. A fact naming its own `supersedes` (a correction or a
+/// bust, under its own ID, item 7) is no move.
 fn held_under(book: &Book, sender: &str, execution: &Execution) -> Result<HeldUnder> {
     if !execution.supersedes.is_empty() {
         return Ok(HeldUnder::None);
@@ -4390,12 +4395,29 @@ fn held_under(book: &Book, sender: &str, execution: &Execution) -> Result<HeldUn
         return Ok(HeldUnder::None);
     };
     Ok(
-        if orders::finality_of(&latest.execution) == orders::finality_of(execution) {
-            HeldUnder::Same(Box::new(latest.execution.clone()))
-        } else {
+        if finality_step(orders::finality_of(execution))
+            > finality_step(orders::finality_of(&latest.execution))
+        {
             HeldUnder::Moved(latest.execution.execution_id.clone())
+        } else {
+            HeldUnder::Same(Box::new(latest.execution.clone()))
         },
     )
+}
+
+/// A finality level's step on the one way a fill moves (review F5; ruling,
+/// coordinator 2026-12-12): awaiting acceptance, matched, included, final
+/// -- the unstated level read as final, as the order's final filled reads
+/// it -- and failed from any of them.
+fn finality_step(level: meridian_domain::v1::FinalityLevel) -> u8 {
+    use meridian_domain::v1::FinalityLevel;
+    match level {
+        FinalityLevel::AwaitingAcceptance => 1,
+        FinalityLevel::Matched => 2,
+        FinalityLevel::Included => 3,
+        FinalityLevel::Final | FinalityLevel::Unspecified => 4,
+        FinalityLevel::Failed => 5,
+    }
 }
 
 /// The fill the book holds live -- neither superseded nor a bust -- under a
