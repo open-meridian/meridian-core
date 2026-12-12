@@ -1821,7 +1821,9 @@ async fn an_old_form_is_checked_before_the_message_in_postgres() {
 /// Review F8 (M8 24.1 item 3; 3.8 step 6): a pre-cut-over fill the sender
 /// backfill has not reached yet -- its sender still empty, its cause the
 /// same sender -- re-read under the new form is that act on Postgres as in
-/// memory: answered as it was, nothing kept again.
+/// memory: answered as it was, nothing kept again. So is its bust kept
+/// under `bust:<fill>`, re-read as `fill:4:<fill>:busted`: no second bust
+/// is recorded (re-read of review C2a).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pre_cut_over_fill_not_yet_backfilled_re_read_under_the_new_key_is_that_act() {
     use meridian_bor::order_service::*;
@@ -1861,7 +1863,37 @@ async fn a_pre_cut_over_fill_not_yet_backfilled_re_read_under_the_new_key_is_tha
         .await
         .unwrap();
     assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+    let filled = FactReply::decode(&first[..]).unwrap().execution.unwrap();
+    let old_bust = ReportExecutionRequest {
+        venue_execution_id: format!("{id}:busted"),
+        quantity: d("0"),
+        supersedes: filled.execution_id,
+        idempotency_key: format!("bust:{id}"),
+        ..old.clone()
+    };
+    let busted = send_order(&bus, REPORT_EXECUTION, &old_bust, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 2);
+    blocking(|| planted_empty(&account));
+    let new_bust = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}:busted"),
+        ..old_bust.clone()
+    };
+    let again_bust = send_order(&bus, REPORT_EXECUTION, &new_bust, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        blocking(|| store.journal(&account)).unwrap().len(),
+        2,
+        "no second bust recorded"
+    );
     assert_eq!(again, first, "the old form's act, answered as it was");
+    assert_eq!(again_bust, busted, "the old bust's act, answered as it was");
     // Another sender's fill of that ID is its own act, never this one's.
     let other = Arc::new(Bus::single(
         "operations-test-2",
