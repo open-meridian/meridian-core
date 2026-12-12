@@ -68,12 +68,18 @@ impl Token {
         Ok(Token { generation, epoch })
     }
 
-    /// As stored: both parts in signed range by construction of every mint.
-    pub fn stored(self) -> (i32, i64) {
-        (
-            i32::try_from(self.generation).unwrap_or(i32::MAX),
-            i64::try_from(self.epoch).unwrap_or(i64::MAX),
-        )
+    /// As stored. Every mint keeps both parts in signed range; a part
+    /// outside it is refused by name, never stored saturated (M2 3.1).
+    pub fn stored(self) -> Result<(i32, i64), TokenError> {
+        let generation = i32::try_from(self.generation).map_err(|_| TokenError::PastCeiling {
+            field: "generation",
+            most: u64::from(GENERATION_MOST),
+        })?;
+        let epoch = i64::try_from(self.epoch).map_err(|_| TokenError::PastCeiling {
+            field: "epoch",
+            most: EPOCH_MOST,
+        })?;
+        Ok((generation, epoch))
     }
 
     pub fn generation_absent(self) -> bool {
@@ -182,7 +188,23 @@ mod tests {
     fn a_stored_token_reads_back_as_it_was_stored() {
         let held = Token::from_stored(i32::MAX, i64::MAX).unwrap();
         assert_eq!(held, token(GENERATION_MOST, EPOCH_MOST));
-        assert_eq!(held.stored(), (i32::MAX, i64::MAX));
+        assert_eq!(held.stored(), Ok((i32::MAX, i64::MAX)));
+        // Out of range is refused by name (M2 3.1), never stored saturated
+        // (review-b1-pr1 F10).
+        assert_eq!(
+            token(GENERATION_MOST + 1, 1).stored(),
+            Err(TokenError::PastCeiling {
+                field: "generation",
+                most: u64::from(GENERATION_MOST)
+            })
+        );
+        assert_eq!(
+            token(1, EPOCH_MOST + 1).stored(),
+            Err(TokenError::PastCeiling {
+                field: "epoch",
+                most: EPOCH_MOST
+            })
+        );
         assert_eq!(
             Token::from_stored(-3, 1),
             Err(TokenError::Negative {
