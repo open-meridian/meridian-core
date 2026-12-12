@@ -1318,10 +1318,11 @@ fn numeric(value: &Option<meridian_pb::v1::Decimal>) -> Option<String> {
 /// Who answered for an act, as a person reads it.
 /// The repeat check of an act's transaction (M8 3.2, 3.9): under the
 /// (account, sender, key) the same request by the same actor is answered with
-/// the first's reply, another request or another actor refused; then under
-/// the (account, sender, message) the same request answered, another refused.
-/// An entry kept before its sender was (empty) is matched by the same request
-/// alone, until N+1 (3.8 step 6). The book's own acts compare no actor.
+/// the first's reply, another request or another actor refused; then the
+/// key's old forms; then under the (account, sender, message) the same
+/// request answered, another refused. An entry kept before its sender was
+/// (empty) is matched by the same request alone, until N+1 (3.8 step 6). The
+/// book's own acts compare no actor.
 fn repeated(
     tx: &mut Transaction<'_>,
     account_id: &str,
@@ -1330,61 +1331,95 @@ fn repeated(
     message_id: &str,
     request: &[u8],
 ) -> Result<Option<Result<Acted>>> {
-    for (column, id) in [
-        ("idempotency_key", idempotency_key),
-        ("message_id", message_id),
-    ] {
-        if id.is_empty() {
-            continue;
-        }
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT reply, request, meta, sender FROM book_entry
-                      WHERE account_id = $1 AND {column} = $2 AND sender IN ($3, '')
-                      ORDER BY sender DESC"
-                ),
-                &[&account_id, &id, &caller.sender],
-            )
-            .map_err(unavailable)?;
-        for row in rows {
-            let held: Vec<u8> = row.get(1);
-            let sender: String = row.get(3);
-            if held != request {
-                if sender.is_empty() {
-                    continue;
-                }
-                return Ok(Some(Err(if column == "message_id" {
-                    StoreError::conflict_of_message(id, account_id)
-                } else {
-                    StoreError::conflict(id, account_id)
-                })));
-            }
-            if column == "idempotency_key" && caller.sender != crate::store::BOOK_SENDER {
-                let meta: Vec<u8> = row.get(2);
-                let meta = EntryMeta::decode(&meta[..]).map_err(unreadable)?;
-                let actor = meta.actor.as_ref().map(crate::store::actor_key);
-                if actor.as_deref().unwrap_or("system") != caller.actor {
-                    return Ok(Some(Err(StoreError::conflict_of_actor(id, account_id))));
-                }
-            }
-            return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
-        }
+    if let Some(answer) = repeated_under(
+        tx,
+        account_id,
+        caller,
+        "idempotency_key",
+        idempotency_key,
+        request,
+    )? {
+        return Ok(Some(answer));
     }
-    // A key's old form, kept before the cut-over by the same sender, is the
-    // new form's act (M8 24.1 item 3): answered as it was. Never an entry of
-    // no sender: its request differs, so nothing else would say it is this
-    // sender's (the backfill gives each its sender at start).
+    if let Some(answer) = repeated_under_old_forms(tx, account_id, caller)? {
+        return Ok(Some(answer));
+    }
+    repeated_under(tx, account_id, caller, "message_id", message_id, request)
+}
+
+/// The repeat check under one column, the key or the message.
+fn repeated_under(
+    tx: &mut Transaction<'_>,
+    account_id: &str,
+    caller: &crate::store::Caller,
+    column: &str,
+    id: &str,
+    request: &[u8],
+) -> Result<Option<Result<Acted>>> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT reply, request, meta, sender FROM book_entry
+                  WHERE account_id = $1 AND {column} = $2 AND sender IN ($3, '')
+                  ORDER BY sender DESC"
+            ),
+            &[&account_id, &id, &caller.sender],
+        )
+        .map_err(unavailable)?;
+    for row in rows {
+        let held: Vec<u8> = row.get(1);
+        let sender: String = row.get(3);
+        if held != request {
+            if sender.is_empty() {
+                continue;
+            }
+            return Ok(Some(Err(if column == "message_id" {
+                StoreError::conflict_of_message(id, account_id)
+            } else {
+                StoreError::conflict(id, account_id)
+            })));
+        }
+        if column == "idempotency_key" && caller.sender != crate::store::BOOK_SENDER {
+            let meta: Vec<u8> = row.get(2);
+            let meta = EntryMeta::decode(&meta[..]).map_err(unreadable)?;
+            let actor = meta.actor.as_ref().map(crate::store::actor_key);
+            if actor.as_deref().unwrap_or("system") != caller.actor {
+                return Ok(Some(Err(StoreError::conflict_of_actor(id, account_id))));
+            }
+        }
+        return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
+    }
+    Ok(None)
+}
+
+/// A key's old form, kept before the cut-over by the same sender at the new
+/// form's level, is the new form's act (M8 24.1 item 3; review F9): answered
+/// as it was. Part of the key's check, so before the message's (3.9; review
+/// F15). Never an entry of no sender: its request differs, so nothing else
+/// would say it is this sender's (the backfill gives each its sender at
+/// start).
+// INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
+fn repeated_under_old_forms(
+    tx: &mut Transaction<'_>,
+    account_id: &str,
+    caller: &crate::store::Caller,
+) -> Result<Option<Result<Acted>>> {
     for old in &caller.old_keys {
         let row = tx
             .query_opt(
-                "SELECT reply FROM book_entry
+                "SELECT reply, request FROM book_entry
                   WHERE account_id = $1 AND idempotency_key = $2 AND sender = $3",
                 &[&account_id, old, &caller.sender],
             )
             .map_err(unavailable)?;
         if let Some(row) = row {
-            return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
+            let held: Vec<u8> = row.get(1);
+            if crate::execution_id::held_at_old_forms_level(&held) {
+                return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
+            }
         }
     }
     Ok(None)

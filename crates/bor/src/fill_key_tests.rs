@@ -98,7 +98,8 @@ async fn a_fill_moved_from_matched_to_final_books_once() {
 
 /// v32.10 condition 1: a move to failed leaves none -- reported filled,
 /// final filled and the position back to nothing -- after a move between
-/// two levels that both count.
+/// two levels that both count. Failed is the last step (review F5): a final
+/// fact after it is the failed fill, and posts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fill_moved_to_failed_leaves_none() {
     let w = wired();
@@ -119,10 +120,10 @@ async fn a_fill_moved_to_failed_leaves_none() {
         ("0".to_string(), "0".to_string())
     );
     assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
-    // Final after all: one fill again, once.
+    // Final after failed: the failed fill, as it stands.
     fact.finality = at(FinalityLevel::Final);
     execute(&w, &fact).await.unwrap();
-    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
 }
 
 /// v32.10 condition 1, for each leg of a package: the package fill and its
@@ -264,4 +265,235 @@ fn the_old_forms_of_a_fact_key() {
         "an old form itself"
     );
     assert!(old_forms("", "").is_empty());
+}
+
+/// Review F1 (v32.10 condition 1): a venue fill on no placement, accepted
+/// onto an order, then reported final with no placement still, is a move
+/// of the accepted fill -- never a second unmatched fill to accept: one
+/// fill, reported and final.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_fills_move_to_final_moves_the_accepted_fill() {
+    let w = wired();
+    let mut fact = unmatched("4", "UA:1", Side::Buy);
+    fact.finality = at(FinalityLevel::Matched);
+    let first = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let done = accept(
+        &w,
+        &[&first.execution_id],
+        to_new_order(""),
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+    let order_id = done.order.unwrap().order_id;
+    fact.finality = at(FinalityLevel::Final);
+    let moved = execute(&w, &fact).await.unwrap();
+    assert_eq!(
+        listed_ids(&w, ExecutionState::Unmatched),
+        Vec::<String>::new(),
+        "no second fill waits to be accepted"
+    );
+    assert_eq!(
+        moved.execution.as_ref().unwrap().supersedes,
+        first.execution_id
+    );
+    let q = quantities(&order_now(&w, &order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("4".to_string(), "4".to_string())
+    );
+    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+}
+
+/// Review F1: the accepted fill's move to failed reverses what the accept
+/// posted, and leaves nothing to accept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_fills_move_to_failed_reverses_the_accept() {
+    let w = wired();
+    let mut fact = unmatched("4", "UA:2", Side::Buy);
+    fact.finality = at(FinalityLevel::Matched);
+    let first = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let done = accept(
+        &w,
+        &[&first.execution_id],
+        to_new_order(""),
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+    let order_id = done.order.unwrap().order_id;
+    assert_eq!(held(&w, AAPL).0, "4");
+    fact.finality = at(FinalityLevel::Failed);
+    execute(&w, &fact).await.unwrap();
+    assert_eq!(
+        listed_ids(&w, ExecutionState::Unmatched),
+        Vec::<String>::new()
+    );
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+    let q = quantities(&order_now(&w, &order_id));
+    assert_eq!(read(&q.reported_filled), "0");
+}
+
+/// Review F5 (ruling, coordinator 2026-12-12): a finality move goes
+/// forward only. A matched fact arriving after the final one -- its first
+/// send lost, sent again -- is answered as the final fill and posts
+/// nothing: final filled stays one fill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_lower_level_after_final_is_the_final_fill() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "LT:1");
+    let final_ = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let entries = w.store.journal(ACC).unwrap().len();
+    fact.finality = at(FinalityLevel::Matched);
+    let late = execute(&w, &fact).await.unwrap();
+    assert_eq!(late.execution.unwrap().execution_id, final_.execution_id);
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("4".to_string(), "4".to_string())
+    );
+    // Awaiting acceptance after final: nothing reversed.
+    fact.finality = at(FinalityLevel::AwaitingAcceptance);
+    execute(&w, &fact).await.unwrap();
+    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
+}
+
+/// Review F6: a bust naming the matched fill the book superseded by its
+/// move to final busts the live fill it stands on: nothing stays filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bust_naming_a_moved_fills_earlier_level_busts_the_live_fill() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "MV:6");
+    fact.finality = at(FinalityLevel::Matched);
+    let matched = execute(&w, &fact).await.unwrap().execution.unwrap();
+    fact.finality = at(FinalityLevel::Final);
+    execute(&w, &fact).await.unwrap();
+    let mut bust = fill(&placement.placement_id, "0", "MV:6:busted");
+    bust.supersedes = matched.execution_id;
+    execute(&w, &bust).await.unwrap();
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+}
+
+/// Review F7: a move whose quantity or price differs from the fill held is
+/// a correction of it -- the held lines reversed, the new ones posted -- so
+/// the position, the lots and filled agree; its move to failed after leaves
+/// none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_with_other_economics_corrects_the_held_fill() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "MV:7");
+    fact.finality = at(FinalityLevel::Matched);
+    execute(&w, &fact).await.unwrap();
+    fact.finality = at(FinalityLevel::Final);
+    fact.quantity = d("5");
+    fact.price = usd("228.00");
+    let moved = execute(&w, &fact).await.unwrap();
+    let q = quantities(moved.order.as_ref().unwrap());
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("5".to_string(), "5".to_string())
+    );
+    assert_eq!(held(&w, AAPL), ("5".into(), Exact::from_str("5").unwrap()));
+    fact.finality = at(FinalityLevel::Failed);
+    let failed = execute(&w, &fact).await.unwrap();
+    let q = quantities(failed.order.as_ref().unwrap());
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+}
+
+/// Review F9: a fill kept before the cut-over under `fill:<ID>` at the
+/// matched level, then reported final under `fill:4:<ID>`, is that fill's
+/// move -- recorded -- not the matched act answered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_form_at_another_level_is_moved_not_answered() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut old = fill(&placement.placement_id, "4", "O:9");
+    old.finality = at(FinalityLevel::Matched);
+    old.idempotency_key = "fill:O:9".into();
+    let first = execute(&w, &old).await.unwrap().execution.unwrap();
+    let mut new = old.clone();
+    new.finality = at(FinalityLevel::Final);
+    new.idempotency_key = "fill:4:O:9".into();
+    let moved = execute(&w, &new).await.unwrap();
+    assert_eq!(
+        moved.execution.as_ref().unwrap().supersedes,
+        first.execution_id
+    );
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("4".to_string(), "4".to_string())
+    );
+}
+
+/// A reported execution acted on the store directly as `ME` sends it under
+/// `message_id`, its old key forms with it: what it answered, and whether
+/// it was decided (not answered as a repeat).
+fn report_as(
+    w: &Wired,
+    request: &ReportExecutionRequest,
+    message_id: &str,
+) -> (Result<Vec<u8>, String>, bool) {
+    let ctx = crate::decide::Context {
+        instance_id: ME.into(),
+        message_id: message_id.into(),
+        received_at_ns: NOW,
+        old_key_forms: crate::execution_id::old_forms(
+            &request.idempotency_key,
+            &request.venue_execution_id,
+        ),
+        ..Default::default()
+    };
+    let mut decided = false;
+    let acted = w.store.act_stamped(
+        ACC,
+        message_id,
+        &request.idempotency_key,
+        &request.encode_to_vec(),
+        &crate::store::Caller::of(&ctx),
+        None,
+        &mut |book, head| {
+            decided = true;
+            let made = crate::order_decide::report_execution(book, head, &ctx, request)?;
+            Ok(crate::service::decided(made, b"reported".to_vec()))
+        },
+    );
+    let answered = match acted {
+        Ok(crate::store::Acted::Duplicate(reply)) => Ok(reply),
+        Ok(crate::store::Acted::Committed(made)) => Ok(made.reply.clone()),
+        Err(refused) => Err(refused.on_the_bus()),
+    };
+    (answered, decided)
+}
+
+/// Review F15 (M8 3.9 with 24.1 item 3): the key -- its old forms with it
+/// -- is checked first, then `message_id`. A fill re-read under the new
+/// form, under the message ID its old form's act was sent with, is that act
+/// answered as it was, in the memory store as in Postgres.
+#[test]
+fn an_old_form_is_checked_before_the_message() {
+    let w = wired();
+    let mut old = unmatched("4", "F15:1", Side::Buy);
+    old.finality = None;
+    old.idempotency_key = "fill:F15:1".into();
+    let (first, decided) = report_as(&w, &old, "MSG-F15");
+    assert!(decided && first.is_ok(), "{first:?}");
+    let mut new = old.clone();
+    new.finality = at(FinalityLevel::Final);
+    new.idempotency_key = "fill:4:F15:1".into();
+    assert_eq!(report_as(&w, &new, "MSG-F15"), (first, false));
 }
