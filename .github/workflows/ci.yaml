@@ -1255,6 +1255,17 @@ jobs:
         working-directory: workspace/meridian-core
         run: timeout 10 tools/ci-watchdog.sh proof gave-up "$RUNNER_TEMP/make.log"
 
+      # Red where the make never said the cluster was ready: the target that
+      # installs the product and tests it starts only after that line, so
+      # no test ran. With "ip and docker answer" red as well, and the make
+      # failed within three minutes, a second attempt's green proves the
+      # tree (P-5's S-1, tools/ci_tier.py second_attempt).
+      - name: "Proof: the cluster was made ready"
+        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
+        timeout-minutes: 1
+        working-directory: workspace/meridian-core
+        run: timeout 10 tools/ci-watchdog.sh proof ready "$RUNNER_TEMP/make.log"
+
       # Red only where it matched a stall line; unreadable is a warning.
       - name: "Proof: the kernel logged no stall"
         if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
@@ -1325,8 +1336,10 @@ jobs:
         working-directory: workspace/meridian-core
         run: timeout 20 tools/ci-watchdog.sh probe blob "$RUNNER_TEMP/make.log"
 
+      # It reads `ip`, which a stalled runner's proof found gives no answer:
+      # run 48916808030's hung here, past its step's limit, to the job's.
       - name: "Probe: the runner's network is clear of the cluster's subnet"
-        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
+        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled') && steps.answers.outputs.stalled != 'true'
         timeout-minutes: 1
         working-directory: workspace/meridian-core
         run: timeout 20 tools/ci-watchdog.sh probe subnet "$RUNNER_TEMP/make.log"
@@ -1410,7 +1423,7 @@ jobs:
       # (.e2e-failover-book.log) are then said and kept by the two steps
       # below that keep every .e2e-*.log of a failed job.
       - name: Elle
-        if: matrix.target == 'e2e-cluster-failover' && matrix.profile == 'ha' && !cancelled()
+        if: matrix.target == 'e2e-cluster-failover' && matrix.profile == 'ha' && !cancelled() && steps.answers.outputs.stalled != 'true'
         working-directory: workspace/meridian-core
         run: tools/elle-check.sh .e2e-failover-history.edn "$CI_TOOLS"
 
@@ -1462,8 +1475,9 @@ jobs:
       # CreateArtifact", retried five times past its step's limit), and a run
       # then said nothing of why it failed until it was cancelled.
       - name: Say what the cluster said
-        # And when the job's limit ends it: a red that runs long still says why.
-        if: failure() || cancelled()
+        # And when the job's limit ends it: a red that runs long still says
+        # why. Never on a stalled runner, whose check run says it.
+        if: (failure() || cancelled()) && steps.answers.outputs.stalled != 'true'
         working-directory: workspace/meridian-core
         run: |
           for log in .e2e-*.log; do
@@ -1827,6 +1841,17 @@ jobs:
         working-directory: workspace/meridian-core
         run: timeout 10 tools/ci-watchdog.sh proof gave-up "$RUNNER_TEMP/make.log"
 
+      # Red where the make never said the cluster was ready: the target that
+      # installs the product and tests it starts only after that line, so
+      # no test ran. With "ip and docker answer" red as well, and the make
+      # failed within three minutes, a second attempt's green proves the
+      # tree (P-5's S-1, tools/ci_tier.py second_attempt).
+      - name: "Proof: the cluster was made ready"
+        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
+        timeout-minutes: 1
+        working-directory: workspace/meridian-core
+        run: timeout 10 tools/ci-watchdog.sh proof ready "$RUNNER_TEMP/make.log"
+
       # Red only where it matched a stall line; unreadable is a warning.
       - name: "Proof: the kernel logged no stall"
         if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
@@ -1906,8 +1931,9 @@ jobs:
           retention-days: 14
 
       - name: Say what the cluster said
-        # And when the job's limit ends it: a red that runs long still says why.
-        if: failure() || cancelled()
+        # And when the job's limit ends it: a red that runs long still says
+        # why. Never on a stalled runner, whose check run says it.
+        if: (failure() || cancelled()) && steps.answers.outputs.stalled != 'true'
         working-directory: workspace/meridian-core
         run: |
           for log in .e2e-*.log; do
@@ -1994,9 +2020,13 @@ jobs:
       && needs.images.outputs.version == needs.e2e-cluster-arm64.outputs.version
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # actions and checks: attempt 1's jobs, steps and annotations, read on
+    # a second attempt only to refuse its proof (P-5); this job alone.
     permissions:
       contents: read
       packages: write
+      actions: read
+      checks: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2027,9 +2057,12 @@ jobs:
           PLATFORM: ${{ needs.tier.outputs.platform }}
           SDK: ${{ needs.tier.outputs.sdk }}
           CHART: ${{ needs.tier.outputs.chart }}
+          # Attempt 1's jobs, read on a second attempt (P-5).
+          GH_TOKEN: ${{ github.token }}
+        # Its reads are bounded, and a slow API writes no proof, never red.
         run: |
-          python3 tools/ci_tier.py proof --event "$EVENT" --attempt "$ATTEMPT" --same-repo "$SAME_REPO" --full "$FULL" \
-            --needs "$NEEDS" --tree "$TREE" --run "$RUN" --repository "$REPOSITORY" \
+          timeout 120 python3 tools/ci_tier.py proof --event "$EVENT" --attempt "$ATTEMPT" --same-repo "$SAME_REPO" \
+            --full "$FULL" --needs "$NEEDS" --tree "$TREE" --run "$RUN" --repository "$REPOSITORY" \
             --cli "$CLI" --platform "$PLATFORM" --sdk "$SDK" --chart "$CHART" > "$RUNNER_TEMP/proof" \
             || : > "$RUNNER_TEMP/proof"
           cat "$RUNNER_TEMP/proof"

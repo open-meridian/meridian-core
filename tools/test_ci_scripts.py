@@ -247,6 +247,29 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip().splitlines()[-1]
 
+    # P-5's S-1 (PO 2026-12-11): the make never said the cluster was ready,
+    # so the target that installs and tests never began. Red only then; a
+    # log that cannot be read is a warning on a passing step, so it never
+    # counts towards a signature.
+    def test_ready_said_passes(self):
+        done = self.run_watchdog("proof", "ready", log=self.READY.format(system="none", host="none")
+                                 + "    FAILED: a check of ours\n")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::notice title=the cluster was made ready", done.stdout)
+
+    def test_never_ready_fails(self):
+        done = self.run_watchdog("proof", "ready", log=(
+            "e2e-cluster-k3d: waiting for every node Ready, at most 300s\n"
+            "e2e-cluster-k3d: gave up on kube-system's deployments to be available after 300s. It said:\n"
+            "  the product said: e2e-cluster-k3d: the cluster is ready\n"))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("::error title=the cluster was never made ready", done.stdout)
+
+    def test_ready_unreadable_is_a_warning(self):
+        done = self.run_watchdog("proof", "ready", log="")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::warning title=ready: unreadable", done.stdout)
+
     def test_pulls_none_from_either_passes(self):
         done = self.run_watchdog("proof", "pulls", log=self.READY.format(system="none", host="none"))
         self.assertEqual(done.returncode, 0, done.stdout)
