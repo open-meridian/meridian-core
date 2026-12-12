@@ -2167,6 +2167,109 @@ async fn a_client_that_stops_reading_is_cut_off_alone_and_every_other_keeps_its_
     );
 }
 
+/// A way to the test broker that passes what a client sends at `rate` bytes
+/// a second and what the broker sends as it comes: a slow link, the broker
+/// at its end answering throughout. Its URL, under the test credential, and
+/// how many connections have been made through it.
+async fn a_slow_way_to_the_broker(rate: usize) -> (String, std::sync::Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const TICKS_A_SECOND: usize = 50;
+    let url =
+        std::env::var("MERIDIAN_TEST_BROKER_URL").expect("MERIDIAN_TEST_BROKER_URL is not set");
+    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let (credential, host) = rest.rsplit_once('@').expect("the test URL names its user");
+    let (credential, host) = (credential.to_string(), host.to_string());
+    // A small receive buffer, so what a client has written and the broker
+    // has not yet been passed is held by the client, not by the kernel.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(8).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let made = std::sync::Arc::new(AtomicU64::new(0));
+    let counted = std::sync::Arc::clone(&made);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let Ok(broker) = tokio::net::TcpStream::connect(&host).await else {
+                continue;
+            };
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_broker, mut to_broker) = broker.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_broker, &mut to_client).await;
+            });
+            tokio::spawn(async move {
+                let mut passing = vec![0u8; rate / TICKS_A_SECOND];
+                let mut tick =
+                    tokio::time::interval(Duration::from_millis(1000 / TICKS_A_SECOND as u64));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    match from_client.read(&mut passing).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if to_broker.write_all(&passing[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (format!("nats://{credential}@127.0.0.1:{port}"), made)
+}
+
+#[tokio::test]
+async fn a_publisher_still_sending_at_its_heartbeat_keeps_its_connection_and_loses_nothing() {
+    // CI 48930736324: a publisher whose own writes took longer than the
+    // heartbeat waits ([`NatsBackend::HEARTBEAT`] and then
+    // [`NatsBackend::UNANSWERED`]) counted its server silent, though the
+    // heartbeat's message was still queued behind those writes and had not
+    // been sent; it gave the connection up, and the last message it was
+    // sending went with it, counted by nobody. Here the way to the broker
+    // takes six seconds to pass what is published, and the broker answers
+    // throughout.
+    const EACH: usize = 256 * 1024;
+    const SENT: usize = 192; // 48 MiB
+    const RATE: usize = 8 * 1024 * 1024;
+    assert!(
+        Duration::from_secs((SENT * EACH / RATE) as u64)
+            > NatsBackend::HEARTBEAT + NatsBackend::UNANSWERED + Duration::from_secs(2),
+        "the publishing must outlast the heartbeat's wait for this to test it"
+    );
+    let subject = topic("event.published-slowly");
+    let subscriber = backend().await;
+    let mut hearing = subscriber.subscribe(&subject);
+    settle().await;
+
+    let (slowly, connections) = a_slow_way_to_the_broker(RATE).await;
+    let publisher = NatsBackend::connect(&slowly)
+        .await
+        .expect("could not reach the test broker the slow way");
+    for sent in 0..SENT {
+        let mut message = envelope(&format!("slow-{sent}"));
+        message.payload = vec![7u8; EACH];
+        publisher.publish(&subject, message).unwrap();
+    }
+    let mut heard = Vec::new();
+    while heard.len() < SENT {
+        match next(&mut hearing).await {
+            Some(delivery) => heard.push(delivery.envelope.meta.unwrap().message_id),
+            None => break,
+        }
+    }
+    let wanted: Vec<String> = (0..SENT).map(|sent| format!("slow-{sent}")).collect();
+    let missed: Vec<&String> = wanted.iter().filter(|id| !heard.contains(id)).collect();
+    assert_eq!(
+        (heard.len(), missed, connections.load(Ordering::SeqCst)),
+        (SENT, Vec::new(), 1),
+        "what was heard, what was missed, and the connections the publisher made"
+    );
+    assert_eq!(hearing.dropped(), 0, "the subscriber counted a loss");
+}
+
 /// Step 3d (section 6.7): a write the request says another writer group
 /// owns is passed to that group's member before it is admitted here, the
 /// caller's reply address kept: the owner answers the caller itself, this
