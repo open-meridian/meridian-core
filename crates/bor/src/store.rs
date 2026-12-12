@@ -51,6 +51,15 @@ pub enum StoreError {
 
     /// A refusal the plugin acts on by its code (W9.1 to W9.7; the
     /// typed-operations refusal catalogue, contract v8).
+    /// The same (account, sender, key) held for another request or another
+    /// actor (M8 3.2): REFUSAL_REASON_IDEMPOTENCY_CONFLICT, its facts saying
+    /// which differed, never the first's reply or actor.
+    #[error("{words}")]
+    Conflicted {
+        facts: meridian_pb::v1::IdempotencyConflictFacts,
+        words: String,
+    },
+
     #[error("{words}")]
     Refused {
         reason: RefusalReason,
@@ -175,17 +184,116 @@ pub fn with_bodies<T>(
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// The sender the book's own acts are kept under (M8 3.6, *candidate*
+/// `book`): whichever member acts, so a takeover's re-run finds its own.
+pub const BOOK_SENDER: &str = "book";
+
+/// The key shapes the book derives for its own acts (M8 3.6): no caller's
+/// command is kept under one.
+pub const BOOK_KEY_SHAPES: [&str; 10] = [
+    "account-move:",
+    "account-open:",
+    "allocation-in:",
+    "allocation-out:",
+    "agent-orders-demo-only:",
+    "booking-pending-held:",
+    "booking-post:",
+    "control-record:",
+    "local-record-orders:",
+    "net-link:",
+];
+
+/// Whether `key` is shaped as one of the book's own (M8 3.6).
+pub fn is_book_key(key: &str) -> bool {
+    BOOK_KEY_SHAPES.iter().any(|shape| key.starts_with(shape))
+}
+
+/// Who acts, as a key's match reads it (M8 3.2): the verified sender a key
+/// is scoped to, and the actor compared on a match -- its kind and subject,
+/// never the client or delegation it came through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    pub sender: String,
+    pub actor: String,
+}
+
+impl Caller {
+    /// The book's own acts: its sender, and itself as the actor.
+    pub fn book() -> Caller {
+        Caller {
+            sender: BOOK_SENDER.into(),
+            actor: "system".into(),
+        }
+    }
+
+    /// A command's caller: its envelope's sender, and the actor its entry
+    /// records.
+    pub fn of(ctx: &crate::decide::Context) -> Caller {
+        Caller {
+            sender: ctx.instance_id.clone(),
+            actor: actor_key(&ctx.actor()),
+        }
+    }
+}
+
+/// An actor as a key's match compares it (M8 3.2): its kind and subject. A
+/// system actor is its sender, and a venue speaks through it: no person, so
+/// both are the sender's own act.
+pub fn actor_key(actor: &meridian_domain::v1::Actor) -> String {
+    use meridian_domain::v1::actor::Kind;
+    match &actor.kind {
+        Some(Kind::Person(person)) => format!("person:{}", person.subject),
+        Some(Kind::ServiceAccount(account)) => format!("service-account:{}", account.subject),
+        Some(Kind::Venue(_) | Kind::System(_)) | None => "system".into(),
+    }
+}
+
 impl StoreError {
-    /// A key the account's book holds for another command (Q12).
+    /// A key the account's book holds, from this sender, for another command
+    /// (Q12; M8 3.2).
     pub fn conflict(idempotency_key: &str, account_id: &str) -> StoreError {
-        StoreError::refused(
-            RefusalReason::IdempotencyConflict,
-            format!(
+        StoreError::Conflicted {
+            facts: meridian_pb::v1::IdempotencyConflictFacts {
+                request_differs: true,
+                actor_differs: false,
+            },
+            words: format!(
                 "account {account_id}'s book holds idempotency key {idempotency_key:?} for \
                  another command; a key names one command, and the same command again is \
                  answered as the first was"
             ),
-        )
+        }
+    }
+
+    /// A key the account's book holds, from this sender, for the same
+    /// command by another actor (M8 3.2): refused, naming neither.
+    pub fn conflict_of_actor(idempotency_key: &str, account_id: &str) -> StoreError {
+        StoreError::Conflicted {
+            facts: meridian_pb::v1::IdempotencyConflictFacts {
+                request_differs: false,
+                actor_differs: true,
+            },
+            words: format!(
+                "account {account_id}'s book holds idempotency key {idempotency_key:?} for \
+                 the same command by another actor; a key names one act, so each actor's \
+                 act needs its own"
+            ),
+        }
+    }
+
+    /// A message identifier the account's book holds, from this sender, for
+    /// another command (M8 3.9).
+    pub fn conflict_of_message(message_id: &str, account_id: &str) -> StoreError {
+        StoreError::Conflicted {
+            facts: meridian_pb::v1::IdempotencyConflictFacts {
+                request_differs: true,
+                actor_differs: false,
+            },
+            words: format!(
+                "account {account_id}'s book holds message_id {message_id:?} for another \
+                 command; a message identifier names one send"
+            ),
+        }
     }
 
     pub fn refused(reason: RefusalReason, words: impl Into<String>) -> StoreError {
@@ -220,6 +328,15 @@ impl StoreError {
                 words,
                 fields,
             } => meridian_bus::refusal_naming(*reason as i32, fields, words),
+            StoreError::Conflicted { facts, words } => meridian_bus::refusal_with_facts(
+                RefusalReason::IdempotencyConflict as i32,
+                &meridian_pb::v1::RefusalFacts {
+                    kind: Some(meridian_pb::v1::refusal_facts::Kind::IdempotencyConflict(
+                        *facts,
+                    )),
+                },
+                words,
+            ),
             StoreError::Malformed { fields, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::InvalidArgument,
                 fields,
@@ -633,9 +750,11 @@ pub trait Store: Send + Sync {
     /// move the partition's head to its last number, and write the
     /// projections it changed. Nothing is decided against a projection.
     ///
-    /// A key is unique per account (Q12): the same command under it again --
-    /// `request`, its encoding, the same -- is a duplicate; a different one
+    /// A key's scope is (account, sender, key) (M8 3.2): the same command
+    /// under it again -- `request`, its encoding, the same -- by the same
+    /// actor is a duplicate; another command, or the same by another actor,
     /// is refused, `REFUSAL_REASON_IDEMPOTENCY_CONFLICT`, nothing applied.
+    /// The book's own acts, which this is, are kept under [`BOOK_SENDER`].
     fn act(
         &self,
         account_id: &str,
@@ -649,6 +768,7 @@ pub trait Store: Send + Sync {
             message_id,
             idempotency_key,
             request,
+            &Caller::book(),
             None,
             decide,
         )
@@ -659,13 +779,16 @@ pub trait Store: Send + Sync {
     /// command's batch's transaction against `book_shard_fence`, a command
     /// under an epoch lower than its shard's held refused alone
     /// ([`StoreError::ShardFenced`]), a higher one raising it. None is the
-    /// book's own act, or a one-pod instance's, which nothing checks.
+    /// book's own act, or a one-pod instance's, which nothing checks. Its
+    /// key and message identifier are its `caller`'s (M8 3.2, 3.9).
+    #[allow(clippy::too_many_arguments)]
     fn act_stamped(
         &self,
         account_id: &str,
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &Caller,
         shard: Option<&ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted>;
