@@ -7,8 +7,12 @@
 //! (S6): a transaction its statements left never goes back to the pool open
 //! (rule 2, T4), one a swallowed statement error aborted is never reported
 //! kept (T7a), and a writer's names last its transaction only, so a pooler in
-//! front of the store changes nothing (3.7, T2). M3's cases (the call, the
-//! bound, the four outcomes) join as the interface is built.
+//! front of the store changes nothing (3.7, T2). Then the store's own writes,
+//! through the hook its tests implement ([`Writes`]): each commits under its
+//! writer's epoch with a time, leaves nothing open, and is refused, fenced,
+//! once another writer took the store over (3.3 steps 3b and 4; review A1
+//! F2: the suite tests the store, not the helper alone). M3's cases (the
+//! call, the bound, the four outcomes) join as the interface is built.
 //!
 //! Test code only: the `scratch` feature, which the stores' tests turn on.
 
@@ -16,17 +20,156 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use postgres::{Client, NoTls};
 
-use crate::{captured, transaction};
+use crate::{captured, transaction, FENCED};
+
+/// The store hook: a store's own writes, as the suite runs them. Each
+/// store's tests implement it over stores of their own, on a database or
+/// schema the test isolates (a takeover raises its database's epoch).
+pub trait Writes {
+    /// The store's writes the suite runs, by name: at the least one for
+    /// each way its code reaches a table its change log captures.
+    fn names(&self) -> Vec<&'static str>;
+
+    /// Open the writer: a store on a database or schema of its own, reached
+    /// at its URL [`named`] `application_name` (so the suite tells its
+    /// connections), on a pool of one connection, its epoch adopted. Answers
+    /// that epoch.
+    fn open(&mut self, application_name: &str) -> u64;
+
+    /// Write `name` once by the writer opened, on inputs of its own each
+    /// time; the store's error, said, when it is refused.
+    fn write(&mut self, name: &str) -> Result<(), String>;
+
+    /// Another store on the same database takes it over, so the writer
+    /// opened is deposed. Answers the epoch raised.
+    fn take_over(&mut self) -> u64;
+
+    /// The changes committed in the partitions the writes go to since this
+    /// was last asked: each one's epoch and time.
+    fn changes(&mut self) -> Vec<(u64, i64)>;
+}
+
+/// `url` reached under `application_name`, beside whatever it names.
+pub fn named(url: &str, application_name: &str) -> String {
+    let joined = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{joined}application_name={application_name}")
+}
+
+/// A captured store's changes in its partition after `*after`, each one's
+/// epoch and time, `*after` moved past them: a captured store's hook's
+/// [`Writes::changes`].
+pub fn captured_changes(url: &str, spec: &captured::Spec, after: &mut i64) -> Vec<(u64, i64)> {
+    let mut client =
+        Client::connect(url, NoTls).expect("conformance: the store's database is reached");
+    let rows = client
+        .query(
+            &format!(
+                "SELECT sequence, epoch, committed_at_ns FROM {}_change
+                  WHERE partition = $1 AND sequence > $2 ORDER BY sequence, ordinal",
+                spec.prefix
+            ),
+            &[&spec.partition, &*after],
+        )
+        .expect("conformance: the store's changes are read");
+    if let Some(last) = rows.last() {
+        *after = last.get(0);
+    }
+    rows.iter()
+        .map(|row| (row.get::<_, i64>(1).unsigned_abs(), row.get(2)))
+        .collect()
+}
 
 /// Run the shared suite against the database at `url`, the store's own
 /// (migrated, so a captured store's trigger is there). `captured` names the
-/// store's change log where it has one. Panics naming the case that failed.
-pub fn suite(url: &str, captured: Option<&captured::Spec>) {
+/// store's change log where it has one; `store` is its hook. Panics naming
+/// the case that failed.
+pub fn suite(url: &str, captured: Option<&captured::Spec>, store: &mut dyn Writes) {
     let mut client = Client::connect(url, NoTls).expect("the suite reaches the store's database");
     a_transaction_its_statements_left_never_goes_back_open(&mut client);
     a_swallowed_statement_error_is_never_reported_kept(&mut client);
     if let Some(spec) = captured {
         a_writers_names_last_its_transaction_only(&mut client, spec);
+    }
+    the_stores_own_writes_name_their_writer_and_are_fenced(&mut client, store);
+}
+
+/// How many of the connections named `application_name` are not idle: in a
+/// transaction, aborted or not, or running.
+fn not_idle(client: &mut Client, application_name: &str) -> i64 {
+    client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE application_name = $1 AND state IS DISTINCT FROM 'idle'",
+            &[&application_name],
+        )
+        .expect("conformance: the server's sessions are read")
+        .get(0)
+}
+
+/// Each of the store's own writes by its writer commits under the writer's
+/// epoch with the deployment's time, never 0, and gives its connection back
+/// idle; after another writer takes the store over, each by the deposed
+/// writer is refused, fenced, keeps nothing and gives it back idle too.
+fn the_stores_own_writes_name_their_writer_and_are_fenced(
+    client: &mut Client,
+    store: &mut dyn Writes,
+) {
+    let names = store.names();
+    assert!(
+        !names.is_empty(),
+        "conformance (T1): the store's hook names none of its writes"
+    );
+    // Its own among the connections open now: this process's, and its nth.
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let application = format!("conformance-{}-{opened}", std::process::id());
+    let epoch = store.open(&application);
+    assert!(epoch > 0, "conformance: the writer adopted no epoch");
+    store.changes();
+    for name in &names {
+        if let Err(refused) = store.write(name) {
+            panic!("conformance: {name} by the store's writer was refused: {refused}");
+        }
+        let made = store.changes();
+        assert!(
+            !made.is_empty(),
+            "conformance (T1): {name} committed no change"
+        );
+        assert!(
+            made.iter().all(|&(at_epoch, at_ns)| at_epoch == epoch && at_ns != 0),
+            "conformance (3.3 step 4, decisions/031): {name} committed changes without its writer's epoch {epoch} \
+             and a time: {made:?}"
+        );
+        assert_eq!(
+            not_idle(client, &application),
+            0,
+            "conformance (rule 2): {name} left its writer's connection in a transaction"
+        );
+    }
+    let raised = store.take_over();
+    assert!(
+        raised > epoch,
+        "conformance: the takeover raised no epoch ({epoch}, then {raised})"
+    );
+    store.changes();
+    for name in &names {
+        match store.write(name) {
+            Ok(()) => panic!("conformance (3.3 step 3b): {name} by a deposed writer was kept"),
+            Err(refused) => assert!(
+                refused.contains(FENCED),
+                "conformance (3.3 step 3b): {name} by a deposed writer was refused, but not fenced: {refused}"
+            ),
+        }
+        let made = store.changes();
+        assert!(
+            made.is_empty(),
+            "conformance (3.3 step 3b): {name} by a deposed writer kept changes: {made:?}"
+        );
+        assert_eq!(
+            not_idle(client, &application),
+            0,
+            "conformance (rule 2): {name}, refused, left its writer's connection in a transaction"
+        );
     }
 }
 

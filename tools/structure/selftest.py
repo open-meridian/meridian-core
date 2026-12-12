@@ -783,7 +783,21 @@ def self_test() -> int:
         expect("S7: the suite named in a comment or a string is not run",
                any("does not run the shared store suite" in f for f in check_conformance(root, stores)))
         write("crates/x/tests/postgres.rs", "#[test]\nfn shared() {\n    meridian_changes::conformance::suite(&url, None);\n}\n")
-        expect("S7: a store crate whose tests run the shared suite holds", check_conformance(root, stores) == [])
+        # Review A1 F2: the suite runs the store's own writes, through the
+        # hook its tests implement; a call with no hook of the store's own
+        # tests the helper alone.
+        expect("S7: a store crate whose tests run the suite with no hook of their own fails",
+               any("meridian-x (crates/x) runs the shared store suite with no hook" in f
+                   for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres/conformance.rs",
+              "// impl conformance::Writes for Hook {}\nfn t() { let s = \"impl Writes for Hook\"; }\n")
+        expect("S7: a hook named in a comment or a string is no hook",
+               any("with no hook" in f for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres/conformance.rs",
+              "use meridian_changes::conformance::{self, Writes};\nstruct Hook;\nimpl Writes for Hook {}\n")
+        expect("S7: a store crate whose tests run the shared suite through its hook holds",
+               check_conformance(root, stores) == [])
+        (root / "crates/x/tests/postgres/conformance.rs").unlink()
         expect("S7: a store_crates name with no crate fails",
                any("no crates/*/Cargo.toml has that name" in f
                    for f in check_conformance(root, dict(stores, store_crates=["meridian-none"]))))
