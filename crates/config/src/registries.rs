@@ -137,7 +137,16 @@ pub struct Hold {
     /// The registries this deployment takes (`registries.taken`, ruling
     /// 616); empty, every one.
     taken: Vec<String>,
+    /// The longest a whole install may take (v32 item 20):
+    /// [`INSTALL_MOST_SECONDS`], shorter only in a test.
+    install_most: std::time::Duration,
 }
+
+/// The longest a whole install may take, from its start to its end, copy
+/// included (v32 item 20; the record-store spec's section 12, row 27,
+/// provisional): past it the copy in flight is cancelled and the install
+/// ends failed. A product constant, not a setting.
+pub const INSTALL_MOST_SECONDS: u64 = 300;
 
 pub use meridian_domain::semver::{is_prerelease, semver_cmp};
 
@@ -216,7 +225,19 @@ impl Hold {
             clock,
             pulling: tokio::sync::Mutex::new(()),
             taken: Vec::new(),
+            install_most: std::time::Duration::from_secs(INSTALL_MOST_SECONDS),
         }
+    }
+
+    /// An install's bound other than [`INSTALL_MOST_SECONDS`]: a test's.
+    pub fn bounded(mut self, most: std::time::Duration) -> Hold {
+        self.install_most = most;
+        self
+    }
+
+    /// The longest a whole install may take.
+    pub fn install_most(&self) -> std::time::Duration {
+        self.install_most
     }
 
     /// Taking only these registries (`registries.taken`; spec/starter-

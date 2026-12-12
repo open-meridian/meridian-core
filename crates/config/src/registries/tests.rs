@@ -31,6 +31,46 @@ pub(crate) struct Platform {
     pub(crate) resolution: Mutex<Value>,
     pub(crate) referrers: Mutex<Vec<String>>,
     pub(crate) asked: Mutex<Vec<String>>,
+    /// A copy held until a permit is added (v32 item 20's tests); none
+    /// held where empty.
+    pub(crate) copy_held: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// A copy that fails, in these words.
+    pub(crate) copy_fails: Mutex<Option<String>>,
+    /// How many copies were dropped before they ended: cancelled.
+    pub(crate) copies_cancelled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A copy's future, counted as cancelled where it is dropped unfinished.
+struct Unfinished(Arc<std::sync::atomic::AtomicUsize>, bool);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Platform {
+    /// Each copy held until [`Platform::release_copies`].
+    pub(crate) fn hold_copies(&self) {
+        *self.copy_held.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    pub(crate) fn release_copies(&self) {
+        if let Some(held) = self.copy_held.lock().unwrap().as_ref() {
+            held.add_permits(1000);
+        }
+    }
+
+    pub(crate) fn copies_asked(&self) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| asked.starts_with("copy "))
+            .count()
+    }
 }
 
 /// The stand-in plugin's one section, which its declaration names by
@@ -111,6 +151,9 @@ impl Platform {
             resolution: Mutex::new(resolution),
             referrers: Mutex::new(referrers),
             asked: Mutex::new(Vec::new()),
+            copy_held: Mutex::new(None),
+            copy_fails: Mutex::new(None),
+            copies_cancelled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 }
@@ -149,7 +192,19 @@ impl Registries for Platform {
             .unwrap()
             .push(format!("copy {from}@{digest} into {repository}"));
         let answer = self.referrers.lock().unwrap().clone();
-        Box::pin(async move { Ok(answer) })
+        let held = self.copy_held.lock().unwrap().clone();
+        let fails = self.copy_fails.lock().unwrap().clone();
+        let mut unfinished = Unfinished(Arc::clone(&self.copies_cancelled), false);
+        Box::pin(async move {
+            if let Some(held) = held {
+                let _ = held.acquire().await;
+            }
+            unfinished.1 = true;
+            match fails {
+                Some(why) => Err(why),
+                None => Ok(answer),
+            }
+        })
     }
     fn referrers<'a>(
         &'a self,

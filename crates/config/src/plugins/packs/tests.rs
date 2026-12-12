@@ -15,7 +15,8 @@ use serde_json::json;
 
 use super::*;
 use crate::plugins::registry::tests::{
-    ask, catalogue, harness, harness_with, launch, list_version_1_5, pull, Harness, ADA,
+    ask, catalogue, harness, harness_bounded, harness_with, launch, list_version_1_5, pull,
+    Harness, ADA, NOW_NS,
 };
 use crate::registries::tests::LISTING;
 
@@ -248,7 +249,7 @@ async fn a_pack_job_a_restart_interrupted_is_carried_on_and_recorded_once() {
             ..Default::default()
         },
         note: NOTE.into(),
-        began_at_ns: 1,
+        began_at_ns: NOW_NS,
     };
     tokio::task::block_in_place(|| before.store.put_pack_job(&job)).unwrap();
 
@@ -548,4 +549,132 @@ fn a_member_resolves_to_its_highest_offered_release_at_or_above_its_minimum() {
         "verification failed: the provenance: gone"
     );
     assert_eq!(failure("the floor: v99"), "floor not met: the floor: v99");
+}
+
+// v32 item 20 (amendments A3, A4, A5): InstallPack under the same rule as a
+// single install.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_install_whose_job_cannot_be_kept_is_refused_and_starts_nothing() {
+    let store = Arc::new(crate::MemoryStore::new());
+    let h = harness_with(
+        crate::registries::tests::Platform::new(),
+        Arc::clone(&store) as Arc<dyn crate::Store>,
+    );
+    publish(&h, 1, members_v1());
+    pull(&h).await;
+    store
+        .install_jobs
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = install(&h, 1, &[LISTING]).await.unwrap_err();
+    assert!(refused.contains("refuses this write"), "{refused}");
+    store
+        .install_jobs
+        .refusing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(h.platform.copies_asked(), 0, "nothing started");
+    assert!(changes(&h).await.is_empty());
+    assert!(catalogue(&h).await.versions.is_empty());
+    // And nothing is under way: a new start is not refused for it.
+    install(&h, 1, &[LISTING]).await.unwrap();
+    settled(&h).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_pack_install_answers_the_job_as_it_stands_and_once_recorded_writes_nothing() {
+    let h = harness();
+    publish(&h, 1, members_v1());
+    pull(&h).await;
+    h.platform.hold_copies();
+    let first = install(&h, 1, &[LISTING]).await.unwrap();
+    let again = install(&h, 1, &[LISTING])
+        .await
+        .expect("a repeat start is answered, not refused");
+    assert_eq!(again, first, "the job as it stands");
+    h.platform.release_copies();
+    settled(&h).await;
+    assert_eq!(changes(&h).await.len(), 1);
+    let done = install(&h, 1, &[LISTING])
+        .await
+        .expect("already recorded is an answer");
+    assert_eq!(
+        member(
+            &PackStatus {
+                members: done.members,
+                ..Default::default()
+            },
+            LISTING
+        )
+        .state,
+        PackMemberState::Installed as i32
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(changes(&h).await.len(), 1, "no second pack_installed");
+    assert_eq!(h.platform.copies_asked(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_member_s_copy_held_past_the_bound_is_cancelled_and_the_member_failed() {
+    let h = harness_bounded(
+        crate::registries::tests::Platform::new(),
+        Arc::new(crate::MemoryStore::new()),
+        std::time::Duration::from_millis(400),
+    );
+    publish(&h, 1, members_v1());
+    pull(&h).await;
+    h.platform.hold_copies();
+    install(&h, 1, &[LISTING]).await.unwrap();
+    let status = settled(&h).await;
+    let snaptrade = member(&status, LISTING);
+    assert_eq!(snaptrade.state, PackMemberState::Failed as i32);
+    assert!(snaptrade.reason.contains("bound"), "{}", snaptrade.reason);
+    assert_eq!(
+        h.platform
+            .copies_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        changes(&h).await.len(),
+        1,
+        "pack_installed, naming it failed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_job_found_past_its_bound_at_a_restart_is_ended_not_carried_on() {
+    let before = harness();
+    publish(&before, 1, members_v1());
+    pull(&before).await;
+    let listed: ListRegistryPacksReply = ask(
+        &before,
+        REGISTRY_PACKS,
+        "meridian.v1.ListRegistryPacksRequest",
+        ListRegistryPacksRequest::default(),
+    )
+    .await
+    .unwrap();
+    let job = PackJob {
+        pack: PACK.into(),
+        held: listed.packs[0].clone(),
+        members: vec![meridian_domain::v1::PackMemberStatus {
+            listing: LISTING.into(),
+            state: PackMemberState::Installing as i32,
+            ..Default::default()
+        }],
+        envelope: Envelope::default(),
+        note: NOTE.into(),
+        began_at_ns: NOW_NS - 301 * 1_000_000_000,
+    };
+    tokio::task::block_in_place(|| before.store.put_pack_job(&job)).unwrap();
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    let status = settled(&after).await;
+    let snaptrade = member(&status, LISTING);
+    assert_eq!(snaptrade.state, PackMemberState::Failed as i32);
+    assert!(snaptrade.reason.contains("bound"), "{}", snaptrade.reason);
+    assert_eq!(after.platform.copies_asked(), 0, "not carried on");
+    assert_eq!(changes(&after).await.len(), 1);
+    assert!(catalogue(&after).await.versions.is_empty());
 }

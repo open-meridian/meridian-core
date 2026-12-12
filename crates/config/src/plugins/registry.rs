@@ -6,13 +6,13 @@
 
 use std::collections::BTreeSet;
 
-use meridian_bus::Envelope;
+use meridian_bus::{refusal_with_status, Envelope, RefusalStatus};
 use meridian_domain::v1::{
-    AcknowledgePullRequest, InstallPluginRequest, ListPluginUsageReportsReply,
-    ListPluginUsageReportsRequest, ListRegistryPluginsReply, ListRegistryPluginsRequest,
-    PluginLaunch, PluginLaunchState, PluginVersion, PullAcknowledgement, RecordPluginUploadRequest,
-    RemovePluginReply, RemovePluginRequest, ReportsPluginUsageSetting,
-    SetReportsPluginUsageRequest, UpdatePluginRequest,
+    AcknowledgePullRequest, ListPluginUsageReportsReply, ListPluginUsageReportsRequest,
+    ListRegistryPluginsReply, ListRegistryPluginsRequest, PluginLaunch, PluginLaunchState,
+    PluginVersion, PullAcknowledgement, RecordPluginUploadRequest, RemovePluginReply,
+    RemovePluginRequest, ReportsPluginUsageSetting, SetReportsPluginUsageRequest,
+    UpdatePluginRequest,
 };
 
 use super::{archive_allowed, documented, Plugins, REMOVE_PLUGIN};
@@ -73,14 +73,19 @@ impl Plugins {
         request: ListRegistryPluginsRequest,
     ) -> Result<ListRegistryPluginsReply, String> {
         let hold = self.registries()?;
-        self.block_on(hold.list(&request))
+        let mut reply = self.block_on(hold.list(&request))?;
+        // Each listing's installs under way and last failed (v32 item 20).
+        self.with_installs(&mut reply.listings)?;
+        Ok(reply)
     }
 
     /// Resolve, pull, verify and record a listed version (W8.10): its
     /// documentation, from the image's verified metadata, held to its
     /// declaration's digests, and its listing statement kept for launch.
     /// From v28 (W8.18) the install record names the pack whose install
-    /// made it, or none.
+    /// made it, or none. From v32 (item 20) the fetch ends `within`, what
+    /// the install's bound leaves: past it the copy in flight is cancelled.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_version(
         &self,
         listing: &str,
@@ -89,9 +94,15 @@ impl Plugins {
         note: &str,
         envelope: &Envelope,
         pack: &str,
+        within: std::time::Duration,
     ) -> Result<PluginVersion, String> {
         let hold = self.registries()?;
-        let fetched = self.block_on(hold.fetch(listing, version, registry))?;
+        let fetched = self
+            .block_on(tokio::time::timeout(
+                within,
+                hold.fetch(listing, version, registry),
+            ))
+            .map_err(|_| super::installs::bound_passed(hold.install_most()))??;
         let declared = fetched
             .version
             .metadata
@@ -224,37 +235,11 @@ impl Plugins {
         Ok(recorded)
     }
 
-    /// InstallPlugin (W8.10): a deployment admin's act; launches nothing.
-    pub(super) fn install(
-        &self,
-        request: InstallPluginRequest,
-        envelope: &Envelope,
-    ) -> Result<PluginVersion, String> {
-        if let Some(refusal) = note_refused(&request.note) {
-            return Err(refusal);
-        }
-        if self.recorded(&request.listing, &request.version)?.is_some() {
-            return Err(format!(
-                "{} {} is installed already",
-                request.listing, request.version
-            ));
-        }
-        let installed = self.install_version(
-            &request.listing,
-            &request.version,
-            &request.registry,
-            &request.note,
-            envelope,
-            &request.pack,
-        )?;
-        Ok(installed)
-    }
-
     /// UpdatePlugin (W8.11): an instance moved to a newer version from its
     /// source registry, or a local version's instance to a listed version
-    /// of the same plugin; the version resolved, pulled and verified as an
-    /// install is where it is not installed yet, and the roles approved
-    /// exactly the new version's. The instance keeps its ID, and with it its
+    /// of the same plugin; the version installed here already (v32 item 20:
+    /// refused FAILED_PRECONDITION otherwise, nothing moved), verified again,
+    /// and the roles approved exactly the new version's. The instance keeps its ID, and with it its
     /// settings, storage and access; the move is its own record.
     pub(super) fn update(
         &self,
@@ -340,25 +325,24 @@ impl Plugins {
                 request.listing, request.version
             ));
         }
-        let version = match self.recorded(&request.listing, &request.version)? {
-            Some(held) => {
-                let statement = self
-                    .store
-                    .listing_statement(&request.listing, &request.version)
-                    .map_err(|failed| failed.to_string())?;
-                self.block_on(hold.reverify(&held, &statement))
-                    .map_err(|why| format!("the verification at launch: {why}"))?;
-                held
-            }
-            None => self.install_version(
-                &request.listing,
-                &request.version,
-                "",
-                &request.note,
-                envelope,
-                "",
-            )?,
+        // An update moves an instance and fetches nothing (v32 item 20):
+        // the version is installed first, by its own install's job.
+        let Some(version) = self.listed_version_held(&request.listing, &request.version)? else {
+            return Err(refusal_with_status(
+                RefusalStatus::FailedPrecondition,
+                &["version".to_string()],
+                format!(
+                    "{} {} is not installed here; install it first, then update to it",
+                    request.listing, request.version
+                ),
+            ));
         };
+        let statement = self
+            .store
+            .listing_statement(&request.listing, &request.version)
+            .map_err(|failed| failed.to_string())?;
+        self.block_on(hold.reverify(&version, &statement))
+            .map_err(|why| format!("the verification at launch: {why}"))?;
         let metadata = version.metadata.clone().unwrap_or_default();
         let approved: BTreeSet<&str> = request.approved_roles.iter().map(String::as_str).collect();
         let declared: BTreeSet<&str> = metadata.roles.iter().map(String::as_str).collect();

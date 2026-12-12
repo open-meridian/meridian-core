@@ -25,6 +25,8 @@ use crate::service::Clock;
 use crate::{ArchiveGrant, MemoryStore};
 
 pub(crate) const ADA: &str = "local|ada";
+/// The harness's clock: every act happens at this moment.
+pub(crate) const NOW_NS: i64 = 1_792_200_000_000_000_000;
 
 struct At(i64);
 impl Clock for At {
@@ -47,18 +49,34 @@ pub(crate) fn harness() -> Harness {
 /// A conductor serving on a bus of its own, over a store and a stand-in
 /// platform another may have used: what a restart starts from.
 pub(crate) fn harness_with(platform: Arc<Platform>, store: Arc<dyn crate::Store>) -> Harness {
+    harness_bounded(
+        platform,
+        store,
+        std::time::Duration::from_secs(crate::registries::INSTALL_MOST_SECONDS),
+    )
+}
+
+/// [`harness_with`], an install's bound `most` (v32 item 20's tests).
+pub(crate) fn harness_bounded(
+    platform: Arc<Platform>,
+    store: Arc<dyn crate::Store>,
+    most: std::time::Duration,
+) -> Harness {
     let bus = Arc::new(Bus::single(
         "conductor-1",
         Arc::new(MemoryBackend::new()),
         Arc::new(meridian_clock::SystemClock),
     ));
-    let clock = Arc::new(At(1_792_200_000_000_000_000));
-    let hold = Arc::new(Hold::new(
-        Arc::clone(&platform) as Arc<dyn Registries>,
-        platform.signer.keys(),
-        Arc::clone(&store),
-        clock.clone(),
-    ));
+    let clock = Arc::new(At(NOW_NS));
+    let hold = Arc::new(
+        Hold::new(
+            Arc::clone(&platform) as Arc<dyn Registries>,
+            platform.signer.keys(),
+            Arc::clone(&store),
+            clock.clone(),
+        )
+        .bounded(most),
+    );
     crate::serve_plugins_and_registries(
         Arc::clone(&bus),
         Arc::clone(&store),
@@ -124,8 +142,10 @@ pub(crate) async fn pull(h: &Harness) -> ListRegistryPluginsReply {
     .unwrap()
 }
 
-async fn install(h: &Harness, version: &str) -> Result<PluginVersion, String> {
-    ask(
+/// An install asked and followed to its end (v32 item 20: answered at once
+/// with the job): the version recorded, or why it failed.
+pub(crate) async fn install(h: &Harness, version: &str) -> Result<PluginVersion, String> {
+    let answer: meridian_domain::v1::PluginInstall = ask(
         h,
         INSTALL_PLUGIN,
         "meridian.v1.InstallPluginRequest",
@@ -137,7 +157,34 @@ async fn install(h: &Harness, version: &str) -> Result<PluginVersion, String> {
             pack: String::new(),
         },
     )
-    .await
+    .await?;
+    for _ in 0..250 {
+        let store = Arc::clone(&h.store);
+        let jobs = tokio::task::spawn_blocking(move || store.plugin_install_jobs())
+            .await
+            .unwrap()
+            .unwrap();
+        let mine = jobs
+            .iter()
+            .find(|job| job.listing == answer.listing && job.version == version);
+        match mine {
+            Some(job) if job.under_way() => {}
+            Some(job) => return Err(job.reason.clone()),
+            None => {
+                return catalogue(h)
+                    .await
+                    .versions
+                    .into_iter()
+                    .find(|v| {
+                        v.listing == LISTING
+                            && v.metadata.as_ref().is_some_and(|m| m.version == version)
+                    })
+                    .ok_or_else(|| format!("{version} was not installed"))
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the install's job never ended");
 }
 
 pub(crate) async fn launch(
@@ -235,10 +282,25 @@ async fn a_listed_version_is_installed_launched_from_its_listing_s_repository_an
         .expect("the install's record");
     assert_eq!(by.by, ADA);
     assert_eq!(by.note, "SnapTrade for the brokerage accounts.");
-    assert!(install(&h, "1.4.0")
-        .await
-        .unwrap_err()
-        .contains("installed already"));
+    // Asked again: answered as installed, never refused (v32 item 20).
+    let again: meridian_domain::v1::PluginInstall = ask(
+        &h,
+        INSTALL_PLUGIN,
+        "meridian.v1.InstallPluginRequest",
+        InstallPluginRequest {
+            listing: LISTING.into(),
+            version: "1.4.0".into(),
+            registry: "community".into(),
+            note: "Again.".into(),
+            pack: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again.state,
+        meridian_domain::v1::PluginInstallState::Installed as i32
+    );
     assert_eq!(
         catalogue(&h).await.versions.len(),
         1,
@@ -285,6 +347,8 @@ async fn an_instance_is_moved_to_a_newer_version_from_its_source_registry_and_a_
     launch(&h, LISTING, "1.4.0", &["custody"]).await.unwrap();
     list_version_1_5(&h, &["custody", "operations"]);
     pull(&h).await;
+    // Fetched first, by its install (v32 item 20), then the move.
+    install(&h, "1.5.0").await.unwrap();
     let update = |version: &str, roles: &[&str]| UpdatePluginRequest {
         instance_id: "snaptrade-1".into(),
         listing: LISTING.into(),
@@ -324,11 +388,7 @@ async fn an_instance_is_moved_to_a_newer_version_from_its_source_registry_and_a_
         ("snaptrade-1", "1.5.0")
     );
     let held = catalogue(&h).await;
-    assert_eq!(
-        held.versions.len(),
-        2,
-        "the newer version installed on the way"
-    );
+    assert_eq!(held.versions.len(), 2, "the newer version, installed first");
     let ended = held.launches.iter().find(|l| l.version == "1.4.0").unwrap();
     assert_eq!(ended.state, PluginLaunchState::Stopped as i32);
     assert!(
@@ -342,6 +402,56 @@ async fn an_instance_is_moved_to_a_newer_version_from_its_source_registry_and_a_
         h.created.lock().unwrap()[1].image,
         format!("localhost:5000/plugins/{LISTING}@{}", digest(0xcd))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_to_a_version_not_installed_is_refused_and_starts_nothing() {
+    // v32 item 20 (amendment A1): an update moves an instance only; the
+    // version is fetched first, by its install.
+    let h = harness();
+    pull(&h).await;
+    install(&h, "1.4.0").await.unwrap();
+    launch(&h, LISTING, "1.4.0", &["custody"]).await.unwrap();
+    list_version_1_5(&h, &["custody"]);
+    pull(&h).await;
+    let copies = h.platform.copies_asked();
+    let refused: Result<PluginLaunch, String> = ask(
+        &h,
+        UPDATE_PLUGIN,
+        "meridian.v1.UpdatePluginRequest",
+        UpdatePluginRequest {
+            instance_id: "snaptrade-1".into(),
+            listing: LISTING.into(),
+            version: "1.5.0".into(),
+            approved_roles: vec!["custody".into()],
+            note: "The new statement format.".into(),
+            approved_egress_hosts: Vec::new(),
+        },
+    )
+    .await;
+    let refused = refused.unwrap_err();
+    assert_eq!(
+        meridian_bus::read_refusal_status(&refused[refused.find("[refusal-status").unwrap_or(0)..])
+            .map(|(status, fields, _)| (status, fields)),
+        Some((
+            meridian_bus::RefusalStatus::FailedPrecondition,
+            vec!["version".to_string()]
+        )),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("install"),
+        "it names the install: {refused}"
+    );
+    assert_eq!(h.platform.copies_asked(), copies, "no copy asked");
+    let held = catalogue(&h).await;
+    assert_eq!(held.versions.len(), 1, "nothing installed");
+    assert_eq!(
+        held.launches[0].state,
+        PluginLaunchState::Launched as i32,
+        "nothing moved"
+    );
+    assert_eq!(h.created.lock().unwrap().len(), 1, "nothing created again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -372,6 +482,8 @@ async fn a_local_instance_moves_only_to_a_listing_of_its_own_plugin() {
         .await
         .unwrap();
     pull(&h).await;
+    // Installed first (v32 item 20), then the move.
+    install(&h, "1.4.0").await.unwrap();
     let moved: PluginLaunch = ask(
         &h,
         UPDATE_PLUGIN,
@@ -446,8 +558,12 @@ async fn a_pulled_version_s_instance_is_kept_only_with_a_pull_to_acknowledge() {
         launch.pull_acknowledgement.unwrap().note,
         "Kept while we move."
     );
-    // A pulled version is installed no more.
-    assert!(install(&h, "1.4.0").await.is_err());
+    // A pulled version is installed no more: asked again it is answered as
+    // the install recorded before the pull, and nothing is copied again
+    // (v32 item 20).
+    let copies = h.platform.copies_asked();
+    assert_eq!(install(&h, "1.4.0").await.unwrap().listing, LISTING);
+    assert_eq!(h.platform.copies_asked(), copies);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,355 @@
+//! A single install is a job (v32 item 20; reports/2026-11-29-cto-install-
+//! as-job, F1a's six tests): answered at once, its row and began record
+//! committed first, carried on after a restart, bounded, and a repeat start
+//! answered with the job as it stands.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use meridian_bus::Envelope;
+use meridian_domain::v1::{
+    InstallPluginRequest, ListRegistryPluginsReply, ListRegistryPluginsRequest, PluginInstall,
+    PluginInstallState,
+};
+use prost::Message;
+
+use crate::install_jobs::{PluginInstallChange, PluginInstallChangeKind, PluginInstallJob};
+use crate::plugins::registry::tests::{
+    ask, catalogue, harness, harness_bounded, harness_with, pull, Harness, ADA, NOW_NS,
+};
+use crate::plugins::registry::INSTALL_PLUGIN;
+use crate::plugins::REGISTRY_PLUGINS;
+use crate::registries::tests::{Platform, LISTING};
+use crate::store::Author;
+use crate::MemoryStore;
+
+const NOTE: &str = "SnapTrade for the brokerage accounts.";
+
+/// The ask, answered within `within` or not at all.
+async fn start(h: &Harness, within: Duration) -> Result<PluginInstall, String> {
+    let request = InstallPluginRequest {
+        listing: LISTING.into(),
+        version: "1.4.0".into(),
+        registry: "community".into(),
+        note: NOTE.into(),
+        pack: String::new(),
+    };
+    let (_, bytes) = h
+        .bus
+        .call_for(
+            INSTALL_PLUGIN,
+            "meridian.v1.InstallPluginRequest",
+            request.encode_to_vec(),
+            None,
+            Some(within),
+            ADA,
+        )
+        .await
+        .map_err(|failed| failed.to_string())?;
+    Ok(PluginInstall::decode(&bytes[..]).unwrap())
+}
+
+/// The listing's installs, as its page reads them.
+async fn installs(h: &Harness) -> Vec<PluginInstall> {
+    let listed: ListRegistryPluginsReply = ask(
+        h,
+        REGISTRY_PLUGINS,
+        "meridian.v1.ListRegistryPluginsRequest",
+        ListRegistryPluginsRequest::default(),
+    )
+    .await
+    .unwrap();
+    listed
+        .listings
+        .into_iter()
+        .find(|l| l.listing == LISTING)
+        .map(|l| l.install_jobs)
+        .unwrap_or_default()
+}
+
+async fn jobs(h: &Harness) -> Vec<PluginInstallJob> {
+    let store = Arc::clone(&h.store);
+    tokio::task::spawn_blocking(move || store.plugin_install_jobs())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn records(h: &Harness) -> Vec<PluginInstallChange> {
+    let store = Arc::clone(&h.store);
+    tokio::task::spawn_blocking(move || store.plugin_install_changes(LISTING))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Until no install is under way.
+async fn ended(h: &Harness) {
+    for _ in 0..250 {
+        if !jobs(h).await.iter().any(PluginInstallJob::under_way) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the install's job never ended: {:?}", jobs(h).await);
+}
+
+fn kinds(records: &[PluginInstallChange]) -> Vec<PluginInstallChangeKind> {
+    records.iter().map(|r| r.kind).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_is_answered_at_once_while_its_copy_runs_and_its_listing_shows_it() {
+    let h = harness();
+    pull(&h).await;
+    h.platform.hold_copies();
+    let answer = start(&h, Duration::from_secs(3))
+        .await
+        .expect("answered at once, not once the copy ends");
+    assert_eq!(answer.state, PluginInstallState::Installing as i32);
+    assert_eq!(
+        (
+            answer.listing.as_str(),
+            answer.version.as_str(),
+            answer.registry.as_str()
+        ),
+        (LISTING, "1.4.0", "community")
+    );
+    assert_eq!((answer.started_at_ns, answer.finished_at_ns), (NOW_NS, 0));
+    // The row and its began record were committed before the answer.
+    assert_eq!(jobs(&h).await.len(), 1);
+    let began = records(&h).await;
+    assert_eq!(kinds(&began), [PluginInstallChangeKind::Began]);
+    assert_eq!(
+        (began[0].by.by.as_str(), began[0].by.note.as_str()),
+        (ADA, NOTE)
+    );
+    assert_eq!(installs(&h).await, [answer]);
+    h.platform.release_copies();
+    ended(&h).await;
+    assert_eq!(catalogue(&h).await.versions.len(), 1);
+    assert!(installs(&h).await.is_empty(), "installed: none under way");
+    assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_fails_with_nobody_waiting_leaves_a_failure_record_its_listing_shows() {
+    let h = harness();
+    pull(&h).await;
+    h.platform.hold_copies();
+    *h.platform.copy_fails.lock().unwrap() = Some("the registry answered 503".into());
+    let answer = start(&h, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(answer.state, PluginInstallState::Installing as i32);
+    h.platform.release_copies();
+    ended(&h).await;
+    let held = records(&h).await;
+    assert_eq!(
+        kinds(&held),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed
+        ]
+    );
+    assert!(held[1].reason.contains("503"), "{:?}", held[1].reason);
+    assert_eq!(held[1].by.by, ADA);
+    let shown = installs(&h).await;
+    assert_eq!(shown.len(), 1, "the last failed one: {shown:?}");
+    assert_eq!(shown[0].state, PluginInstallState::Failed as i32);
+    assert!(shown[0].reason.contains("503"));
+    assert_ne!(shown[0].finished_at_ns, 0);
+    assert!(catalogue(&h).await.versions.is_empty());
+    // A retry that installs clears it.
+    *h.platform.copy_fails.lock().unwrap() = None;
+    start(&h, Duration::from_secs(3)).await.unwrap();
+    ended(&h).await;
+    assert!(installs(&h).await.is_empty());
+    assert_eq!(catalogue(&h).await.versions.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asker_that_stops_waiting_reads_the_job_and_then_the_record() {
+    // The sweep's C1: an asker that gave up was told nothing while a record
+    // appeared later that no answer or job announced.
+    let h = harness();
+    pull(&h).await;
+    h.platform.hold_copies();
+    let answer = start(&h, Duration::from_millis(1500))
+        .await
+        .expect("answered within the asker's deadline");
+    assert_eq!(answer.state, PluginInstallState::Installing as i32);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(
+        installs(&h).await[0].state,
+        PluginInstallState::Installing as i32
+    );
+    h.platform.release_copies();
+    ended(&h).await;
+    let held = catalogue(&h).await;
+    assert_eq!(held.versions.len(), 1);
+    assert_eq!(held.versions[0].uploaded_by, ADA);
+    assert_eq!(held.versions[0].uploaded_note, NOTE);
+}
+
+fn job_at(started_at_ns: i64) -> (PluginInstallJob, PluginInstallChange) {
+    let by = Author {
+        by: ADA.into(),
+        note: NOTE.into(),
+        ..Default::default()
+    };
+    (
+        PluginInstallJob {
+            listing: LISTING.into(),
+            version: "1.4.0".into(),
+            registry: "community".into(),
+            pack: String::new(),
+            envelope: Envelope {
+                meta: Some(meridian_pb::v1::MessageMeta {
+                    acting_for_subject: ADA.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            note: NOTE.into(),
+            started_at_ns,
+            finished_at_ns: 0,
+            reason: String::new(),
+        },
+        PluginInstallChange {
+            kind: PluginInstallChangeKind::Began,
+            listing: LISTING.into(),
+            version: "1.4.0".into(),
+            registry: "community".into(),
+            pack: String::new(),
+            by,
+            reason: String::new(),
+            at_ns: started_at_ns,
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_a_restart_interrupted_is_carried_on_and_ends_in_one_record() {
+    let before = harness();
+    pull(&before).await;
+    let (job, began) = job_at(NOW_NS);
+    assert!(
+        tokio::task::block_in_place(|| before.store.begin_plugin_install(&job, &began)).unwrap()
+    );
+
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    ended(&after).await;
+    let held = catalogue(&after).await;
+    assert_eq!(held.versions.len(), 1, "installed once");
+    assert_eq!(
+        (
+            held.versions[0].uploaded_by.as_str(),
+            held.versions[0].uploaded_note.as_str()
+        ),
+        (ADA, NOTE)
+    );
+    assert_eq!(
+        kinds(&records(&after).await),
+        [PluginInstallChangeKind::Began]
+    );
+    assert!(installs(&after).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_held_past_the_bound_is_cancelled_and_the_install_ends_failed() {
+    let h = harness_bounded(
+        Platform::new(),
+        Arc::new(MemoryStore::new()),
+        Duration::from_millis(400),
+    );
+    pull(&h).await;
+    h.platform.hold_copies();
+    let answer = start(&h, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(answer.state, PluginInstallState::Installing as i32);
+    ended(&h).await;
+    assert_eq!(
+        h.platform.copies_cancelled.load(Ordering::SeqCst),
+        1,
+        "the copy in flight was cancelled"
+    );
+    let held = records(&h).await;
+    assert_eq!(
+        kinds(&held),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed
+        ]
+    );
+    assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
+    assert_eq!(
+        installs(&h).await[0].state,
+        PluginInstallState::Failed as i32
+    );
+    assert!(catalogue(&h).await.versions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_found_past_its_bound_at_a_restart_ends_failed_and_is_not_carried_on() {
+    let before = harness();
+    pull(&before).await;
+    let (job, began) = job_at(NOW_NS - 301 * 1_000_000_000);
+    assert!(
+        tokio::task::block_in_place(|| before.store.begin_plugin_install(&job, &began)).unwrap()
+    );
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    ended(&after).await;
+    assert_eq!(after.platform.copies_asked(), 0, "no copy started");
+    let held = records(&after).await;
+    assert_eq!(
+        kinds(&held),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed
+        ]
+    );
+    assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
+    assert!(catalogue(&after).await.versions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_start_answers_the_job_as_it_stands_and_once_installed_the_install() {
+    let h = harness();
+    pull(&h).await;
+    h.platform.hold_copies();
+    let first = start(&h, Duration::from_secs(3)).await.unwrap();
+    let again = start(&h, Duration::from_secs(3))
+        .await
+        .expect("a repeat start is answered, not refused");
+    assert_eq!(again, first, "the job as it stands");
+    // The copy starts on the job's own thread, after the answer.
+    for _ in 0..100 {
+        if h.platform.copies_asked() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.platform.copies_asked(), 1, "one copy");
+    assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
+    h.platform.release_copies();
+    ended(&h).await;
+    let done = start(&h, Duration::from_secs(3))
+        .await
+        .expect("already recorded is an answer, never a refusal");
+    assert_eq!(done.state, PluginInstallState::Installed as i32);
+    assert_eq!(h.platform.copies_asked(), 1, "nothing copied again");
+    assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
+    assert_eq!(catalogue(&h).await.versions.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_whose_job_cannot_be_kept_is_refused_and_starts_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let h = harness_with(Platform::new(), Arc::clone(&store) as Arc<dyn crate::Store>);
+    pull(&h).await;
+    store.install_jobs.refusing.store(true, Ordering::SeqCst);
+    let refused = start(&h, Duration::from_secs(3)).await.unwrap_err();
+    assert!(refused.contains("refuses this write"), "{refused}");
+    assert_eq!(h.platform.copies_asked(), 0, "nothing started");
+    store.install_jobs.refusing.store(false, Ordering::SeqCst);
+    assert!(installs(&h).await.is_empty());
+}
