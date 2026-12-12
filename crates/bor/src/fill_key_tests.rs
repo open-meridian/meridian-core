@@ -439,3 +439,61 @@ async fn an_old_form_at_another_level_is_moved_not_answered() {
         ("4".to_string(), "4".to_string())
     );
 }
+
+/// A reported execution acted on the store directly as `ME` sends it under
+/// `message_id`, its old key forms with it: what it answered, and whether
+/// it was decided (not answered as a repeat).
+fn report_as(
+    w: &Wired,
+    request: &ReportExecutionRequest,
+    message_id: &str,
+) -> (Result<Vec<u8>, String>, bool) {
+    let ctx = crate::decide::Context {
+        instance_id: ME.into(),
+        message_id: message_id.into(),
+        received_at_ns: NOW,
+        old_key_forms: crate::execution_id::old_forms(
+            &request.idempotency_key,
+            &request.venue_execution_id,
+        ),
+        ..Default::default()
+    };
+    let mut decided = false;
+    let acted = w.store.act_stamped(
+        ACC,
+        message_id,
+        &request.idempotency_key,
+        &request.encode_to_vec(),
+        &crate::store::Caller::of(&ctx),
+        None,
+        &mut |book, head| {
+            decided = true;
+            let made = crate::order_decide::report_execution(book, head, &ctx, request)?;
+            Ok(crate::service::decided(made, b"reported".to_vec()))
+        },
+    );
+    let answered = match acted {
+        Ok(crate::store::Acted::Duplicate(reply)) => Ok(reply),
+        Ok(crate::store::Acted::Committed(made)) => Ok(made.reply.clone()),
+        Err(refused) => Err(refused.on_the_bus()),
+    };
+    (answered, decided)
+}
+
+/// Review F15 (M8 3.9 with 24.1 item 3): the key -- its old forms with it
+/// -- is checked first, then `message_id`. A fill re-read under the new
+/// form, under the message ID its old form's act was sent with, is that act
+/// answered as it was, in the memory store as in Postgres.
+#[test]
+fn an_old_form_is_checked_before_the_message() {
+    let w = wired();
+    let mut old = unmatched("4", "F15:1", Side::Buy);
+    old.finality = None;
+    old.idempotency_key = "fill:F15:1".into();
+    let (first, decided) = report_as(&w, &old, "MSG-F15");
+    assert!(decided && first.is_ok(), "{first:?}");
+    let mut new = old.clone();
+    new.finality = at(FinalityLevel::Final);
+    new.idempotency_key = "fill:4:F15:1".into();
+    assert_eq!(report_as(&w, &new, "MSG-F15"), (first, false));
+}

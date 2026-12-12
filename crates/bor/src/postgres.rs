@@ -1318,9 +1318,9 @@ fn numeric(value: &Option<meridian_pb::v1::Decimal>) -> Option<String> {
 /// Who answered for an act, as a person reads it.
 /// The repeat check of an act's transaction (M8 3.2, 3.9): under the
 /// (account, sender, key) the same request by the same actor is answered with
-/// the first's reply, another request or another actor refused; then under
-/// the (account, sender, message) the same request answered, another
-/// refused; then the key's old forms. An entry kept before its sender was
+/// the first's reply, another request or another actor refused; then the
+/// key's old forms; then under the (account, sender, message) the same
+/// request answered, another refused. An entry kept before its sender was
 /// (empty) is matched by the same request alone, until N+1 (3.8 step 6). The
 /// book's own acts compare no actor.
 fn repeated(
@@ -1341,11 +1341,10 @@ fn repeated(
     )? {
         return Ok(Some(answer));
     }
-    if let Some(answer) = repeated_under(tx, account_id, caller, "message_id", message_id, request)?
-    {
+    if let Some(answer) = repeated_under_old_forms(tx, account_id, caller)? {
         return Ok(Some(answer));
     }
-    repeated_under_old_forms(tx, account_id, caller)
+    repeated_under(tx, account_id, caller, "message_id", message_id, request)
 }
 
 /// The repeat check under one column, the key or the message.
@@ -1398,9 +1397,10 @@ fn repeated_under(
 
 /// A key's old form, kept before the cut-over by the same sender at the new
 /// form's level, is the new form's act (M8 24.1 item 3; review F9): answered
-/// as it was. Never an entry of no sender: its request differs, so nothing
-/// else would say it is this sender's (the backfill gives each its sender
-/// at start).
+/// as it was. Part of the key's check, so before the message's (3.9; review
+/// F15). Never an entry of no sender: its request differs, so nothing else
+/// would say it is this sender's (the backfill gives each its sender at
+/// start).
 // INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 fn repeated_under_old_forms(
     tx: &mut Transaction<'_>,

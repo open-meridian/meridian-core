@@ -229,7 +229,8 @@ impl MemoryStore {
         }
         // A key's old form, kept before the cut-over by the same sender at
         // the new form's level, is the new form's act (M8 24.1 item 3;
-        // review F9): answered as it was.
+        // review F9): answered as it was. Part of the key's check, so before
+        // the message's (3.9; review F15).
         // INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
         if let Some(entry_id) = caller.old_keys.iter().find_map(|old| {
             state.by_key.get(&scoped(old)).filter(|entry_id| {

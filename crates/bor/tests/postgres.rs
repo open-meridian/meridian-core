@@ -1390,6 +1390,77 @@ async fn an_old_form_at_another_level_is_moved_in_postgres() {
     assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 2);
 }
 
+/// Review F15 on Postgres (M8 3.9 with 24.1 item 3): the key -- its old
+/// forms with it -- is checked first, then `message_id`: a fill re-read
+/// under the new form, under the message ID its old form's act was sent
+/// with, is that act answered as it was, as the memory store answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_form_is_checked_before_the_message_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-f15");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    let (message_id, sender): (String, String) = blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        let row = client
+            .query_one(
+                "SELECT message_id, sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    });
+    assert!(!message_id.is_empty());
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let caller = meridian_bor::store::Caller {
+        sender,
+        actor: "system".into(),
+        old_keys: vec![format!("fill:{id}")],
+    };
+    let acted = blocking(|| {
+        store.act_stamped(
+            &account,
+            &message_id,
+            &new.idempotency_key,
+            &new.encode_to_vec(),
+            &caller,
+            None,
+            &mut |_, _| Err(meridian_bor::store::StoreError::Invalid("decided".into())),
+        )
+    });
+    match acted {
+        Ok(meridian_bor::store::Acted::Duplicate(reply)) => assert_eq!(reply, first),
+        other => panic!("the old form's act, answered as it was: {:?}", other.err()),
+    }
+}
+
 /// Contract v23 (W11.11, W11.17, W11.23, W11.24): fills on no placement kept
 /// unmatched, found by their IDs alone for an accept or a DK, listed by
 /// state in SQL -- a busted fill and its bust left out, a corrected one
