@@ -255,20 +255,50 @@ def check_clippy(root: Path, helper: str) -> list[str]:
 # write to a table its log captures names the writer's epoch and the
 # deployment's time in its own transaction, so it sits in a `write_named`
 # closure (review A1 F1), or in a function handed the transaction, every
-# caller of which does; a migration's writes carry no writer and are its
-# Job's, so what only `migrate` (or `migrate_within`) or a migration hook
-# reaches, by its callers, is not held to it -- never a function for its
-# name or its file alone (re-review R4; review A1c N2): a migrations.rs
-# function that serving code calls is held to it like any other, and a hook
-# named only as a value (`then: Some(backfill)`) is the migration's. A table
-# a `format!` names is held to it too: its name is not read, so any table it
-# may be.
+# caller of which does. A migration's writes carry no writer and are its
+# Job's, so what only the store's own `migrate` (or `migrate_within`) or a
+# migration hook reaches, by its callers, is not held to it -- never a
+# function for its name or its file alone (re-review R4; review A1c N2, N3):
+# a migrations.rs function that serving code calls is held to it like any
+# other, a hook named only as a value (`then: Some(backfill)`) is the
+# migration's, and `migrate` on a type other than the store (the one whose
+# impl defines `write_named`) is a name like any other. A table a `format!`
+# names is held to it too: its name is not read, so any table it may be. A
+# write is INSERT INTO, UPDATE, DELETE FROM, MERGE INTO or TRUNCATE (each
+# table it lists), read past ONLY, a schema and quotes (N3).
 SPEC_TABLES = re.compile(r"captured\s*::\s*Spec\s*=\s*[\w:]*\s*\{.*?\btables\s*:\s*&\s*\[(.*?)\]", re.S)
-WRITE_SQL = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]\w*|\{[^}\s]*\})", re.I)
+QUOTE = r'(?:\\?")?'
+NAME = rf"{QUOTE}(?:[A-Za-z_]\w*|\{{[^}}\s]*\}}){QUOTE}"
+TABLE = rf"(?:ONLY\s+)?(?:{NAME}\s*\.\s*)?{NAME}"
+WRITE_SQL = re.compile(rf"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?)\s+"
+                       rf"({TABLE}(?:\s*,\s*{TABLE})*)", re.I)
+# Each table a write lists, its own name: past ONLY, its schema and quotes.
+LISTED = re.compile(rf"(?:ONLY\s+)?(?:{NAME}\s*\.\s*)?({NAME})", re.I)
 MIGRATE = ("migrate", "migrate_within")
+# An impl block, as an item: at a line's start (`impl FnOnce(..)` in a
+# signature is a type).
+IMPL = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b(?:\s*<[^{;]*?>)?\s+([^{;]*?)\s*\{", re.M)
 NAMED = re.compile(r"\bwrite_named\s*\(")
 FN = re.compile(r"(\bpub\b[^\n;{}]*?)?\bfn\s+(\w+)\s*(?:<[^{(]*>)?\s*\(")
 TAKES_TX = re.compile(r"\bTransaction\s*<|\bTx\s*<|\bGenericClient\b")
+
+
+def written(listed: str) -> list[str]:
+    """The tables a write lists, each by its own name, lowered."""
+    return [name.replace("\\", "").strip('"').lower() for name in LISTED.findall(listed)]
+
+
+def impls(plain: str) -> list[tuple[str, int, int]]:
+    """Each impl block's type (`impl X for T` is T's), its first and last
+    line."""
+    found = []
+    for match in IMPL.finditer(plain):
+        header = match.group(1).split(" for ")[-1].strip()
+        name = re.match(r"(?:[\w]+::)*(\w+)", header)
+        if name:
+            found.append((name.group(1), plain.count("\n", 0, match.start()) + 1,
+                          plain.count("\n", 0, matched(plain, match.end() - 1, "{", "}")) + 1))
+    return found
 
 
 def captured_tables(code: dict[str, tuple[str, str]], crate: str) -> set[str]:
@@ -319,6 +349,15 @@ def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None 
             held = [f for f in fns[path] if f[1] <= line <= f[2]]
             return min(held, key=lambda f: f[2] - f[1]) if held else None
 
+        # The store: the type whose impl defines `write_named`.
+        blocks = {path: impls(plain) for path, (_, plain) in files.items()}
+        stores = {name for path in files for name, first, last in blocks[path]
+                  if any(f[0] == "write_named" and first <= f[1] <= last for f in fns[path])}
+
+        def the_stores(path: str, f) -> bool:
+            held = [b for b in blocks[path] if b[1] <= f[1] <= b[2]]
+            return bool(held) and min(held, key=lambda b: b[2] - b[1])[0] in stores
+
         def callers(f, path: str) -> list[tuple[str, int]]:
             """Where `f` is called: in its own file, or in the crate's where
             it is `pub`."""
@@ -331,7 +370,7 @@ def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None 
             if f is None:
                 # The migration list's own text, outside any function.
                 return path.endswith("/migrations.rs")
-            if f[0] in MIGRATE:
+            if f[0] in MIGRATE and the_stores(path, f):
                 return True
             if (path, f[0]) in seen:
                 return False
@@ -358,12 +397,12 @@ def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None 
 
         for path, (keep, plain) in sorted(files.items()):
             for match in WRITE_SQL.finditer(keep):
-                table = match.group(1).lower()
-                if plain[match.start()] != " " or (table not in tables and not table.startswith("{")):
+                if plain[match.start()] != " ":
                     continue
                 line = keep.count("\n", 0, match.start()) + 1
-                if not named(path, line, frozenset()):
-                    found.append(f"{path}:{line} {table}")
+                for table in written(match.group(1)):
+                    if (table in tables or table.startswith("{")) and not named(path, line, frozenset()):
+                        found.append(f"{path}:{line} {table}")
     return found
 
 

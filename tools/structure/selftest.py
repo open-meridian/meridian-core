@@ -743,6 +743,8 @@ def self_test() -> int:
         spec = ('pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured::Spec {\n'
                 '    prefix: "c",\n    tables: &["c_venue", "c_launch"],\n};\n')
         named = (spec + "impl S {\n"
+                 "    fn write_named<T>(&self, conn: &mut C, run: impl FnOnce(&mut Tx<'_>) -> R) -> R {\n"
+                 "        transaction::write(conn, fail, |tx| { CHANGES.prepare(&mut **tx, 1, 2)?; run(tx) })\n    }\n"
                  "    fn keep(&self) -> R {\n        self.write_named(&mut *self.conn()?, |tx| {\n"
                  '            tx.execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n        })\n    }\n'
                  "    fn end(&self) -> R {\n        self.write_named(&mut conn, |tx| part(tx))\n    }\n"
@@ -793,7 +795,35 @@ def self_test() -> int:
                                "a write named migrat* that serving code reaches"),
                               ("    fn keep_any(&self, table: &str) -> R {\n        self.conn()?\n"
                                '            .execute(&format!("INSERT INTO {table} (a) VALUES ($1)"), &[])\n    }\n',
-                               "an autocommit write to a table format! names")):
+                               "an autocommit write to a table format! names"),
+                              # Review A1c N3: the other forms of a write.
+                              ('    fn clear(&self) -> R {\n        self.conn()?.execute("TRUNCATE c_venue", &[])\n    }\n',
+                               "a TRUNCATE of a captured table"),
+                              ('    fn clear(&self) -> R {\n        self.conn()?.execute("truncate table c_state, c_venue", &[])\n    }\n',
+                               "a TRUNCATE naming a captured table second"),
+                              ('    fn only(&self) -> R {\n        self.conn()?.execute("UPDATE ONLY c_venue SET a = 1", &[])\n    }\n',
+                               "an UPDATE ONLY of a captured table"),
+                              ('    fn schema(&self) -> R {\n'
+                               '        self.conn()?.execute("DELETE FROM public.c_venue WHERE a = 1", &[])\n    }\n',
+                               "a write to a schema-qualified captured table"),
+                              ('    fn quoted(&self) -> R {\n'
+                               '        self.conn()?.execute("INSERT INTO \\"c_venue\\" (a) VALUES ($1)", &[])\n    }\n',
+                               "a write to a quoted captured table"),
+                              ('    fn quoted_any(&self, table: &str) -> R {\n'
+                               '        self.conn()?.execute(&format!("UPDATE \\"{table}\\" SET a = 1"), &[])\n    }\n',
+                               "a write to a quoted table format! names"),
+                              ('    fn merge(&self) -> R {\n        self.conn()?\n'
+                               '            .execute("MERGE INTO c_venue USING x ON true WHEN MATCHED THEN DELETE", &[])\n    }\n',
+                               "a MERGE into a captured table"),
+                              # A method named migrate on another type: the
+                              # name is the store's only.
+                              ("    fn serve(&self) -> R {\n        Probe.migrate()\n    }\n}\nimpl Probe {\n"
+                               '    fn migrate(&self) -> R {\n        self.conn()?\n'
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n}\nimpl S {\n',
+                               "a write in a migrate of another type that serving code reaches"),
+                              ("}\nimpl Probe {\n    fn migrate_within(&self) -> R {\n        self.conn()?\n"
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n}\nimpl S {\n',
+                               "a write in a migrate_within of another type")):
             write("crates/c/src/postgres.rs", named.replace("impl S {\n", "impl S {\n" + planted, 1))
             found = check_transactions(root, tx)
             expect(f"S6: {said} fails", any("crates/c/src/postgres.rs:" in f and "outside write_named" in f
