@@ -1706,10 +1706,12 @@ async fn bookings_across_partitions_balance_at_every_sequence_and_clearing_nets_
     }
 }
 
-/// With one partition, the default, a booking is as it always was: no
-/// clearing line, no pending marker, no post.
+/// M8 4.2 (T10; K7): with one partition, the default, a booking across two
+/// accounts is posted through the partition's own clearing account, as with
+/// several: the parent carries clearing lines its child reverses, is
+/// journalled pending naming the child, and posts once the child is.
 #[tokio::test(flavor = "multi_thread")]
-async fn with_one_partition_a_booking_is_unchanged() {
+async fn with_one_partition_a_booking_across_accounts_clears_and_posts() {
     let w = wired();
     account(&w, ACC).await;
     account(&w, OTHER).await;
@@ -1749,11 +1751,52 @@ async fn with_one_partition_a_booking_is_unchanged() {
     .await
     .unwrap();
     assert_eq!(read(&aapl_in(&w, OTHER).unwrap().trade_date_quantity), "4");
-    for account in [ACC, OTHER] {
-        for entry in w.store.journal(account).unwrap() {
-            assert!(entry.body.clearing.is_empty() && entry.body.pending.is_empty());
-            assert_ne!(entry.meta.kind, crate::booking::POSTED);
-        }
+    let partition = w.store.partition_of(OTHER).unwrap();
+    let parent: Vec<crate::journal::Entry> = w
+        .store
+        .journal(ACC)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.meta.kind == crate::booking::BOOKED)
+        .collect();
+    assert_eq!(parent.len(), 1);
+    assert!(
+        !parent[0].body.clearing.is_empty(),
+        "the parent carries clearing lines"
+    );
+    assert_eq!(parent[0].body.pending.len(), 1);
+    assert_eq!(parent[0].body.pending[0].0, OTHER);
+    assert_eq!(
+        parent[0].body.pending[0].2, partition,
+        "the one partition named"
+    );
+    let child: Vec<crate::journal::Entry> = w
+        .store
+        .journal(OTHER)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.meta.kind == crate::booking::ALLOCATION_MOVED)
+        .collect();
+    assert_eq!(child.len(), 1);
+    assert!(
+        !child[0].body.clearing.is_empty(),
+        "the child carries its own"
+    );
+    assert!(
+        w.store
+            .journal(ACC)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.meta.kind == crate::booking::POSTED),
+        "the booking posts"
+    );
+    // The child's clearing lines reverse the parent's: the clearing account
+    // nets to zero, and the partition balances at every sequence.
+    for (instrument, sum) in legs_balance(&w) {
+        assert!(
+            sum.is_zero(),
+            "{instrument}: the clearing account holds {sum}"
+        );
     }
 }
 

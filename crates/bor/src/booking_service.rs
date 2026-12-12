@@ -272,16 +272,15 @@ pub fn local_record_orders_setting(bus: &Bus, store: &dyn Store) -> LocalRecordO
 
 const NOTHING_OWED: &str = "the child entry was made already";
 
-/// With more than one partition, the partition each account a booking
-/// allocates to is in, read before the lock (step 3d; section 6.3); `None`
-/// with one, and the booking is as it always was.
+/// The partition each account a booking allocates to is in, read before the
+/// lock (step 3d; section 6.3): in every profile (M8 4.2, K7), so a leg to
+/// another account balances through `~clearing/<partition>` -- with one
+/// partition, that partition's own -- and the booking posts once each child
+/// is journalled. Never `None`.
 pub fn clearing_partitions(
     store: &dyn Store,
     accounts: impl IntoIterator<Item = String>,
 ) -> Option<BTreeMap<String, String>> {
-    if store.partition_count() < 2 {
-        return None;
-    }
     Some(
         accounts
             .into_iter()

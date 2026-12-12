@@ -902,7 +902,7 @@ fn booking_lines(
 ) -> Result<(Vec<MovementLine>, Vec<MovementLine>)> {
     let mut lines: Vec<MovementLine> = Vec::new();
     // The lines moving value to other accounts (step 3d): what the
-    // partition's clearing account takes against, with several partitions.
+    // partition's clearing account takes against (M8 4.2: every profile).
     let mut outward: Vec<MovementLine> = Vec::new();
     let mut seen: Vec<MovementLine> = earlier.to_vec();
     let fills = fill_lots(book, execution_ids)?;
@@ -1485,7 +1485,7 @@ pub fn book_order(
     let mut plan = Plan::new(BOOKED, ctx.actor(), acts);
     plan.lines = lines;
     plan.effective_date = executed.trade_date.clone();
-    // Step 3d (section 6.3): with several partitions, journalled pending,
+    // Step 3d (section 6.3; M8 4.2, every profile): journalled pending,
     // naming each child, its outward legs against the clearing account.
     if ctx.clearing.is_some() {
         plan.clearing = clearing_of(&outward);

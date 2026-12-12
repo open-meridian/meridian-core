@@ -104,18 +104,18 @@ pub struct Body {
     pub record: Option<(String, Vec<u8>)>,
     /// The lines the entry's partition's own clearing account,
     /// `~clearing/<partition>`, takes against this entry's (step 3d; section
-    /// 6.3, ruled 2026-11-13): with more than one partition, a booking's leg
+    /// 6.3, ruled 2026-11-13; in every profile, M8 4.2): a booking's leg
     /// moving value to or from another account balances in its own entry, so
     /// every partition balances at every sequence. Signed as the account's
-    /// lines are, no lot named. Empty with one partition, and on every entry
-    /// not a booking's leg.
+    /// lines are, no lot named. Empty on every entry not a booking's leg, and
+    /// on a booking made with one partition before M8.
     pub clearing: Vec<MovementLine>,
     /// A booking's pending marker (step 3d; section 6.3): on its
     /// `booking-booked` (or a replace's) entry, each child it awaits in
     /// another account -- the account, the allocation and the partition the
     /// account was in when booked, empty where it was not placed yet. The
-    /// booking posts (`booking-posted`) once each is journalled. Empty with
-    /// one partition.
+    /// booking posts (`booking-posted`) once each is journalled, in every
+    /// profile (M8 4.2).
     pub pending: Vec<(String, String, String)>,
 }
 
