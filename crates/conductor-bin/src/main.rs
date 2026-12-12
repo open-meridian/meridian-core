@@ -118,6 +118,9 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if command.as_deref() == Some("migrate") {
+        // The changes the migration's own writes leave dated by the
+        // deployment's clock, as a serving process's are (re-review R2).
+        meridian_changes::set_clock(clock());
         let url = required("MERIDIAN_CONFIG_DATABASE_URL")?;
         meridian_member::migrate_once_it_answers(
             "the configuration store's database",

@@ -1341,6 +1341,66 @@ fn a_database_behind_this_binary_is_waited_for_and_one_ahead_is_refused() {
     );
 }
 
+/// Re-review R2 (decisions/031 rule 3): on a store whose change log the
+/// release before installed, a migration that writes captured rows dates
+/// each change it leaves by the deployment's clock, never 0. Migration 35
+/// gives a group standing before it its backfilled record.
+#[test]
+fn a_migrations_writes_of_captured_rows_are_dated() {
+    clocked();
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let name = format!("config_dated_{}_{seq}", unique());
+    let url = Scratch::schema(&base_url(), &name);
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // The release before: every migration up to the one that gives each
+    // group its records, a user group, and the log installed.
+    client
+        .batch_execute(meridian_config::migrations::HISTORY)
+        .unwrap();
+    for migration in meridian_config::migrations::MIGRATIONS
+        .iter()
+        .take_while(|m| m.name != "each_group_change_its_own_record")
+    {
+        let mut tx = client.transaction().unwrap();
+        tx.batch_execute(migration.sql).unwrap();
+        meridian_config::migrations::record(&mut tx, migration, 1).unwrap();
+        tx.commit().unwrap();
+    }
+    client
+        .batch_execute(
+            "INSERT INTO config_user_group (user_group_id, name, logins) VALUES ('UG-1', 'Admins', '{ada}')",
+        )
+        .unwrap();
+    meridian_config::postgres::CHANGES
+        .install(&mut client)
+        .unwrap();
+
+    let store = PostgresStore::connect(&url, 2).unwrap();
+    store
+        .migrate(&meridian_clock::SystemClock)
+        .expect("migrates to this release");
+    let made: Vec<(i64, String)> = client
+        .query(
+            "SELECT committed_at_ns, kind FROM config_change
+              WHERE partition = 'config' ORDER BY sequence, ordinal",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert!(
+        made.iter()
+            .any(|(_, kind)| kind == "config_group_change.insert"),
+        "the migration backfilled the group's record: {made:?}"
+    );
+    let undated: Vec<_> = made.iter().filter(|(at, _)| *at == 0).collect();
+    assert!(
+        undated.is_empty(),
+        "the migration's changes are dated 0: {undated:?}"
+    );
+}
+
 #[test]
 fn access_entries_naming_tags_become_one_per_plugin_at_the_highest_level() {
     // decisions/026: access to a plugin is read or write, and a plugin
