@@ -6,8 +6,8 @@ text anywhere else, counted per file against the ratchet
 (`transactions_baseline`) while the stores move onto it: a file not listed
 may have none, and no row rises. And rule 1, a connection is held only
 while its own statements run: the helper module uses no bus, HTTP or timer,
-and a closure handed to it (`transaction::write(..)`, `transaction::read(..)`)
-neither sleeps nor calls the bus."""
+and a closure handed to it (`transaction::write(..)`, `transaction::read(..)`,
+their `_ending` forms) neither sleeps nor calls the bus."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ STATEMENT = re.compile(r'"\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPO
 HELD = ("std::thread::sleep", "tokio::time::", "meridian_bus::", "async_nats::", "reqwest::", "hyper::")
 # A bus reached through a value (`bus.call(..)`, `self.bus.publish(..)`).
 BUS_VALUE = re.compile(r"\bbus\s*\.\s*\w+\s*\(")
-CALL = re.compile(r"\btransaction\s*::\s*(?:write|read)\s*\(")
+CALL = re.compile(r"\btransaction\s*::\s*(?:write|read)(?:_ending)?\s*\(")
 HEADER = ("# S6: each file's transactions opened outside the one helper "
           "(tools/code_structure.py transactions).\n# Lowered as each store moves onto it; never raised, "
           "and a file not listed has none (CLAUDE.md, \"Code structure\").\n")

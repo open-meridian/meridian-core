@@ -725,7 +725,9 @@ def self_test() -> int:
         for planted, said in (("    transaction::write(c, fail, |tx| {\n        std::thread::sleep(d);\n", "a sleep"),
                               ("    transaction::read(c, fail, |tx| {\n        self.bus.call(&topic, &ask);\n",
                                "a bus call"),
-                              ("    transaction::write(c, fail, |tx| {\n        tokio::time::sleep(d);\n", "a timer")):
+                              ("    transaction::write(c, fail, |tx| {\n        tokio::time::sleep(d);\n", "a timer"),
+                              ("    transaction::write_ending(c, fail, |tx| Ok(()), |_, commit| {\n"
+                               "        std::thread::sleep(d);\n", "a sleep where the caller ends it")):
             write("crates/x/src/m.rs", "fn g(c: &mut C) {\n" + planted + "        Ok(())\n    })\n}\n")
             expect(f"S6: {said} inside a transaction fails",
                    any("crates/x/src/m.rs:3" in f and "inside a transaction" in f for f in check_transactions(root, tx)))
