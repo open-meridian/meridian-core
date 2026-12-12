@@ -288,3 +288,52 @@ fn the_records_change_rows_are_append_only() {
         );
     }
 }
+
+/// The caller's side of the one call (M2 2.3, 6.4): a raise that landed is
+/// won, the function's refusal is refused with its words, and nothing else
+/// is taken for either.
+#[test]
+fn the_callers_raise_tells_won_from_refused() {
+    use meridian_changes::generation::{call, Raise, CONTROL_TIMELINE, REFUSED};
+    let (url, _store) = store_at("own_call");
+    let mut client = client(&url);
+
+    assert_eq!(call(&mut client, CONTROL_TIMELINE, None, 2), Raise::Won(2));
+    match call(&mut client, CONTROL_TIMELINE, None, 2) {
+        Raise::Refused(words) => assert!(
+            words.starts_with(REFUSED) && words.contains("not above"),
+            "the function's own words: {words}"
+        ),
+        other => panic!("a raise not above the record is refused, not {other:?}"),
+    }
+    assert_eq!(generation(&mut client).0, 2, "the refusal changed nothing");
+}
+
+/// A call whose session ended under it is not known, never refused: the
+/// caller reads back, and the read-back tells a raise that landed from one
+/// that did not.
+#[test]
+fn a_raise_whose_outcome_is_not_known_is_read_back() {
+    use meridian_changes::generation::{call, landed, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_not_known");
+    let mut client = client(&url);
+    assert_eq!(call(&mut client, CONTROL_TIMELINE, None, 3), Raise::Won(3));
+    assert_eq!(landed(&mut client, 3).unwrap(), true, "the raise to 3 landed");
+    assert_eq!(landed(&mut client, 4).unwrap(), false, "no raise to 4 was made");
+    assert_eq!(
+        landed(&mut client, 2).unwrap(),
+        false,
+        "a generation the record skipped never became"
+    );
+
+    let mut ended = self::client(&url);
+    let pid: i32 = ended.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+    client
+        .execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .unwrap();
+    match call(&mut ended, CONTROL_TIMELINE, None, 4) {
+        Raise::NotKnown(_) => {}
+        other => panic!("a call on an ended session is not known, not {other:?}"),
+    }
+    assert_eq!(landed(&mut client, 4).unwrap(), false, "read back: it did not land");
+}
