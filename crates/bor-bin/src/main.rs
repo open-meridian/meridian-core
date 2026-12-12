@@ -222,9 +222,11 @@ fn run() -> Result<(), String> {
     } else {
         postgres.clone()
     };
-    // The deployment every change is made in, and the writer's epoch,
-    // adopted before the first command (step 3a; ruling 1060).
+    // The deployment every change is made in, its time, and the writer's
+    // epoch, adopted before the first command (step 3a; ruling 1060). Its time
+    // dates each takeover and move this process records (review A1 F1).
     meridian_changes::set_origin(&var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default());
+    meridian_changes::set_clock(clock());
     let member = meridian_member::member::Member::from_env("bor", Some("book"))?;
     // A reader's record-read replica, made before the runtime and held here,
     // as the primary is, so its blocking client closes its connections after

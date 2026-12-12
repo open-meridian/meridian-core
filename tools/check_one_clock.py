@@ -17,6 +17,11 @@ usually have to, to name a scratch database):
     `clock()` every binary's process takes its clock from: the composition
     root that chooses the clock and hands it to every component. A component
     that constructs one has stopped taking the clock it is given.
+  * A process that hands the change log the deployment it writes in
+    (`meridian_changes::set_origin`) hands it the clock too
+    (`meridian_changes::set_clock`): the log dates each change and takeover
+    by it, and by 0 where none was handed over (decisions/031, honest about
+    time; review A1 F1: the book's and the lake's processes never did).
 
 Test code is a file named tests.rs, anything under a tests/, examples/ or
 benches/ directory, and a `#[cfg(test)] mod name { ... }` block.
@@ -59,6 +64,8 @@ SITES = (
 WALL_CLOCK = re.compile(r"\bSystemTime::now\b")
 TRAIT = re.compile(r"\btrait\s+Clock\b")
 SYSTEM_CLOCK = re.compile(r"\bSystemClock\b")
+ORIGIN = re.compile(r"\bmeridian_changes::set_origin\s*\(")
+CHANGE_CLOCK = re.compile(r"\bmeridian_changes::set_clock\s*\(")
 
 
 def findings(relative: pathlib.PurePosixPath, text: str) -> list[str]:
@@ -88,6 +95,21 @@ def scan(root: pathlib.Path) -> tuple[int, list[str]]:
         relative = pathlib.PurePosixPath(file.relative_to(root).as_posix())
         found.extend(findings(relative, file.read_text(encoding="utf-8")))
     return len(files), found
+
+
+def unclocked(root: pathlib.Path) -> list[str]:
+    """Each crate whose shipped code hands the change log its origin and
+    never its clock."""
+    found = []
+    for crate in sorted(d for d in (root / "crates").iterdir() if d.is_dir()):
+        code = shipped_files(root, [crate.relative_to(root).as_posix()])
+        origins = [f"{path}:{text[:m.start()].count(chr(10)) + 1}"
+                   for path, text in code.items() for m in ORIGIN.finditer(text)]
+        if origins and not any(CHANGE_CLOCK.search(text) for text in code.values()):
+            found.extend(f"{where}: hands the change log its origin and never its clock; "
+                         "`meridian_changes::set_clock(clock())` beside it, or every change and "
+                         "takeover it records is dated 0" for where in origins)
+    return found
 
 
 def counts(root: pathlib.Path) -> dict[str, int]:
@@ -174,6 +196,20 @@ def self_test_counts() -> None:
         write(root)
         assert read_baseline(root) == {"crates/a/src/lib.rs": 1}, "--write raised or added a row"
 
+        origin = "fn main() {\n    meridian_changes::set_origin(&id);\n}\n"
+        put("crates/c-bin/src/main.rs", origin)
+        assert unclocked(root) == [
+            "crates/c-bin/src/main.rs:2: hands the change log its origin and never its clock; "
+            "`meridian_changes::set_clock(clock())` beside it, or every change and takeover it "
+            "records is dated 0"], "a process handing over its origin and no clock passed"
+        put("crates/c-bin/src/main.rs", origin + "#[cfg(test)]\nmod tests { fn t() { meridian_changes::set_clock(c); } }\n")
+        assert unclocked(root), "a clock handed over only in a test module passed"
+        put("crates/c-bin/src/main.rs", origin + "// meridian_changes::set_clock(clock());\n")
+        assert unclocked(root), "a clock handed over only in a comment passed"
+        put("crates/c-bin/src/main.rs", origin)
+        put("crates/c-bin/src/wire.rs", "pub fn wire() { meridian_changes::set_clock(clock()); }\n")
+        assert unclocked(root) == [], "a clock handed over in another file of the process was refused"
+
 
 def self_test() -> None:
     self_test_counts()
@@ -227,6 +263,7 @@ def main() -> int:
         return 0
 
     scanned, found = scan(root)
+    found += unclocked(root)
     found += check_counts(root)
     if found:
         print("check-one-clock FAILED: time read from somewhere other than the deployment's clock", file=sys.stderr)
