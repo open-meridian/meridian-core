@@ -3287,12 +3287,13 @@ impl Store for PostgresStore {
         .encode_to_vec();
         self.write_named(&mut *self.conn()?, |tx| {
             tx.execute(
-                "INSERT INTO config_pack_job (pack, held, members, envelope, note, began_at_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO config_pack_job
+                        (pack, held, members, envelope, note, began_at_ns, bound_ns)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (pack) DO UPDATE
                     SET held = excluded.held, members = excluded.members,
                         envelope = excluded.envelope, note = excluded.note,
-                        began_at_ns = excluded.began_at_ns",
+                        began_at_ns = excluded.began_at_ns, bound_ns = excluded.bound_ns",
                 &[
                     &job.pack,
                     &job.held.encode_to_vec(),
@@ -3300,6 +3301,7 @@ impl Store for PostgresStore {
                     &job.envelope.encode_to_vec(),
                     &job.note,
                     &job.began_at_ns,
+                    &job.bound_ns,
                 ],
             )
             .map_err(unavailable)
@@ -3311,7 +3313,7 @@ impl Store for PostgresStore {
         use prost::Message;
         self.conn()?
             .query(
-                "SELECT pack, held, members, envelope, note, began_at_ns
+                "SELECT pack, held, members, envelope, note, began_at_ns, bound_ns
                    FROM config_pack_job ORDER BY began_at_ns, pack",
                 &[],
             )
@@ -3332,6 +3334,7 @@ impl Store for PostgresStore {
                         .map_err(unavailable)?,
                     note: row.get(4),
                     began_at_ns: row.get(5),
+                    bound_ns: row.get(6),
                 })
             })
             .collect()

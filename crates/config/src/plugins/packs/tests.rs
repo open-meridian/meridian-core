@@ -250,6 +250,7 @@ async fn a_pack_job_a_restart_interrupted_is_carried_on_and_recorded_once() {
         },
         note: NOTE.into(),
         began_at_ns: NOW_NS,
+        bound_ns: 0,
     };
     tokio::task::block_in_place(|| before.store.put_pack_job(&job)).unwrap();
 
@@ -667,6 +668,7 @@ async fn a_pack_job_found_past_its_bound_at_a_restart_is_ended_not_carried_on() 
         envelope: Envelope::default(),
         note: NOTE.into(),
         began_at_ns: NOW_NS - 301 * 1_000_000_000,
+        bound_ns: 0,
     };
     tokio::task::block_in_place(|| before.store.put_pack_job(&job)).unwrap();
     let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
@@ -729,6 +731,7 @@ async fn a_restart_carries_on_every_pack_job_at_once_and_a_repeat_start_records_
         envelope: Envelope::default(),
         note: NOTE.into(),
         began_at_ns,
+        bound_ns: 0,
     };
     tokio::task::block_in_place(|| {
         before
@@ -771,4 +774,56 @@ async fn a_restart_carries_on_every_pack_job_at_once_and_a_repeat_start_records_
     let second = tokio::task::block_in_place(|| after.store.pack_changes(SECOND)).unwrap();
     assert_eq!(second.len(), 1, "one pack_installed: {second:?}");
     assert_eq!(changes(&after).await.len(), 1, "the first's, once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_job_carried_on_after_a_restart_keeps_the_bound_it_began_with() {
+    // review-d4-pr1 F4: the bound was recomputed at a restart from the
+    // members left, so a member was failed "past its bound" well inside
+    // the job's own.
+    let before = harness();
+    publish(&before, 1, members_v1());
+    pull(&before).await;
+    let listed: ListRegistryPacksReply = ask(
+        &before,
+        REGISTRY_PACKS,
+        "meridian.v1.ListRegistryPacksRequest",
+        ListRegistryPacksRequest::default(),
+    )
+    .await
+    .unwrap();
+    let second = 1_000_000_000i64;
+    let job = PackJob {
+        pack: PACK.into(),
+        held: listed.packs[0].clone(),
+        members: vec![
+            meridian_domain::v1::PackMemberStatus {
+                listing: ABSENT.into(),
+                state: PackMemberState::Failed as i32,
+                reason: "resolution refused: none offered".into(),
+                ..Default::default()
+            },
+            meridian_domain::v1::PackMemberStatus {
+                listing: LISTING.into(),
+                state: PackMemberState::Installing as i32,
+                ..Default::default()
+            },
+        ],
+        envelope: Envelope::default(),
+        note: NOTE.into(),
+        // Two members queued at its start: 600 s, 400 s of it spent.
+        began_at_ns: NOW_NS - 400 * second,
+        bound_ns: 600 * second,
+    };
+    tokio::task::block_in_place(|| before.store.put_pack_job(&job)).unwrap();
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    let status = settled(&after).await;
+    let snaptrade = member(&status, LISTING);
+    assert_eq!(
+        snaptrade.state,
+        PackMemberState::Installed as i32,
+        "{}",
+        snaptrade.reason
+    );
+    assert_eq!(catalogue(&after).await.versions.len(), 1);
 }

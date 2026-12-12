@@ -139,3 +139,23 @@ fn a_deposed_writer_s_install_job_commits_nothing_and_the_new_writer_finds_it() 
     );
     assert_eq!(standby.plugin_install_changes("").unwrap(), [began]);
 }
+
+#[test]
+fn a_pack_job_is_kept_with_the_bound_it_began_with() {
+    // review-d4-pr1 F4: a restart holds a pack's job to the bound it
+    // began with, so the bound is kept with the job.
+    let (_url, store) = store_at("pack_job_bound");
+    let job = meridian_config::store::PackJob {
+        pack: "open-meridian/brokerage".into(),
+        held: Default::default(),
+        members: Vec::new(),
+        envelope: Default::default(),
+        note: "a test".into(),
+        began_at_ns: 7,
+        bound_ns: 600_000_000_000,
+    };
+    store.put_pack_job(&job).unwrap();
+    assert_eq!(store.pack_jobs().unwrap(), [job.clone()]);
+    store.end_pack_job(&job.pack).unwrap();
+    assert!(store.pack_jobs().unwrap().is_empty());
+}

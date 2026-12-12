@@ -56,3 +56,9 @@ CREATE INDEX IF NOT EXISTS config_plugin_install_change_by_listing
 DROP TRIGGER IF EXISTS config_append_only ON config_plugin_install_change;
 CREATE TRIGGER config_append_only BEFORE UPDATE OR DELETE ON config_plugin_install_change
     FOR EACH ROW EXECUTE FUNCTION config_append_only();
+
+-- A pack's job keeps its whole bound (one install's for each member queued
+-- at its start), so a restart holds it to that bound rather than to the
+-- members left (review-d4-pr1 F4). 0 for a job kept before this: bound by
+-- the members left, as before.
+ALTER TABLE config_pack_job ADD COLUMN IF NOT EXISTS bound_ns bigint NOT NULL DEFAULT 0;

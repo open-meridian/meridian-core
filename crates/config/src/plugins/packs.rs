@@ -90,6 +90,13 @@ impl Jobs {
     }
 }
 
+/// When a pack's job began, and its whole bound (amendment A5).
+#[derive(Debug, Clone, Copy)]
+struct Began {
+    at_ns: i64,
+    bound: std::time::Duration,
+}
+
 /// The deployment's record of a pack: the run of its changes since its last
 /// removal, none when it was never installed or was removed since.
 #[derive(Debug, Clone)]
@@ -625,16 +632,25 @@ impl Plugins {
             return Ok(self.job_as_it_stands(&request.pack, revision, answer));
         }
         let began_at_ns = self.clock.now_ns();
+        // The bound (amendment A5): one install's for each member queued,
+        // kept with the job so a restart holds it to the same.
+        let bound = self
+            .install_most()
+            .saturating_mul(u32::try_from(queued.len()).unwrap_or(u32::MAX));
+        let began = Began {
+            at_ns: began_at_ns,
+            bound,
+        };
         // The job kept before the answer (amendment A3): an "installing" is
         // never answered for a job a restart would lose.
-        if let Err(failed) = self.put_job(&pack, &request.note, envelope, began_at_ns) {
+        if let Err(failed) = self.put_job(&pack, &request.note, envelope, began) {
             self.packs.end(&request.pack);
             return Err(format!("the pack's install was not started: {failed}"));
         }
         let plugins = Arc::clone(self);
         let envelope = envelope.clone();
         let note = request.note.clone();
-        let job = move || plugins.run_pack_install(&pack, &queued, &note, &envelope, began_at_ns);
+        let job = move || plugins.run_pack_install(&pack, &queued, &note, &envelope, began);
         match tokio::runtime::Handle::try_current() {
             // A job of its own (407): the answer does not wait for it.
             Ok(runtime) => {
@@ -653,15 +669,16 @@ impl Plugins {
         queued: &[PackMember],
         note: &str,
         envelope: &Envelope,
-        began_at_ns: i64,
+        began: Began,
     ) {
         // The bound (amendment A5): each member's install its own, within
-        // what the job's -- one install's bound a queued member -- leaves.
-        // Past it nothing more starts; a member left is failed, named.
+        // what the job's -- one install's bound a member queued at its
+        // start -- leaves. Past it nothing more starts; a member left is
+        // failed, named.
         let most = self.install_most();
-        let job_most = most.saturating_mul(u32::try_from(queued.len()).unwrap_or(u32::MAX));
+        let job_most = began.bound;
         for member in queued {
-            let left = super::installs::left_of(job_most, began_at_ns, self.clock.now_ns());
+            let left = super::installs::left_of(job_most, began.at_ns, self.clock.now_ns());
             let outcome = if left.is_zero() {
                 failed(
                     member,
@@ -676,7 +693,7 @@ impl Plugins {
                 self.install_member(pack, member, note, envelope, left.min(most))
             };
             self.packs.set(&pack.pack, &outcome);
-            self.keep_job(pack, note, envelope, began_at_ns);
+            self.keep_job(pack, note, envelope, began);
         }
         let members = self.packs.get(&pack.pack).unwrap_or_default();
         let change = PackChange {
@@ -742,7 +759,7 @@ impl Plugins {
         pack: &PluginPack,
         note: &str,
         envelope: &Envelope,
-        began_at_ns: i64,
+        began: Began,
     ) -> Result<(), String> {
         let Some(members) = self.packs.get(&pack.pack) else {
             return Ok(());
@@ -753,7 +770,8 @@ impl Plugins {
             members,
             envelope: envelope.clone(),
             note: note.to_string(),
-            began_at_ns,
+            began_at_ns: began.at_ns,
+            bound_ns: i64::try_from(began.bound.as_nanos()).unwrap_or(i64::MAX),
         };
         self.store
             .put_pack_job(&job)
@@ -762,8 +780,8 @@ impl Plugins {
 
     /// [`Plugins::put_job`] after a member: a failure to keep it is logged
     /// and the job goes on; its start was kept.
-    fn keep_job(&self, pack: &PluginPack, note: &str, envelope: &Envelope, began_at_ns: i64) {
-        if let Err(failed) = self.put_job(pack, note, envelope, began_at_ns) {
+    fn keep_job(&self, pack: &PluginPack, note: &str, envelope: &Envelope, began: Began) {
+        if let Err(failed) = self.put_job(pack, note, envelope, began) {
             tracing::warn!(pack = pack.pack, %failed, "a pack job's progress was not kept");
         }
     }
@@ -815,15 +833,21 @@ impl Plugins {
                 members = queued.len(),
                 "a starter pack's install carried on after a restart"
             );
+            // The bound it began with; one kept before it was, by the
+            // members left.
+            let bound = match u64::try_from(job.bound_ns) {
+                Ok(kept) if kept > 0 => std::time::Duration::from_nanos(kept),
+                _ => self
+                    .install_most()
+                    .saturating_mul(u32::try_from(queued.len()).unwrap_or(u32::MAX)),
+            };
+            let began = Began {
+                at_ns: job.began_at_ns,
+                bound,
+            };
             let plugins = Arc::clone(self);
             let run = move || {
-                plugins.run_pack_install(
-                    &job.held,
-                    &queued,
-                    &job.note,
-                    &job.envelope,
-                    job.began_at_ns,
-                )
+                plugins.run_pack_install(&job.held, &queued, &job.note, &job.envelope, began)
             };
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => {
