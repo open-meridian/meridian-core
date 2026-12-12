@@ -185,6 +185,23 @@ pub fn aborted(error: &postgres::Error) -> bool {
     error.code() == Some(&postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
 }
 
+/// Whether `client`'s connection is inside a transaction, open or aborted,
+/// ended here if it is: what rule 2 says a connection the helper gives back
+/// never is (the shared store suite's probe, [`crate`]'s `conformance`). A
+/// savepoint is refused only outside one (SQLSTATE 25P01,
+/// `no_active_sql_transaction`).
+pub fn left_open(client: &mut Client) -> bool {
+    let probed = client.batch_execute("SAVEPOINT left_open");
+    let open = !matches!(
+        probed,
+        Err(ref refused) if refused.code() == Some(&postgres::error::SqlState::NO_ACTIVE_SQL_TRANSACTION)
+    );
+    if open {
+        let _ = client.batch_execute("ROLLBACK");
+    }
+    open
+}
+
 fn ending<T, U, E>(
     transaction: Transaction<'_>,
     run: impl FnOnce(&mut Tx<'_>) -> Result<T, E>,

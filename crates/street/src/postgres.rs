@@ -247,8 +247,9 @@ impl PostgresStore {
         migrations::verify(applied)
     }
 
-    /// A connection, named with the writer's epoch and the deployment's
-    /// time for the change log its writes are captured in.
+    /// A connection from the pool, on the database's current timeline. It
+    /// names nothing: a write names its epoch in its own transaction
+    /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
@@ -259,10 +260,26 @@ impl PostgresStore {
                 return Err(failed);
             }
         }
-        CHANGES
-            .prepare(&mut *conn, self.fence.epoch(), meridian_changes::now_ns())
-            .map_err(unavailable)?;
         Ok(conn)
+    }
+
+    /// One write transaction through the helper, its first statement naming
+    /// the writer's epoch and the deployment's time for the change log its
+    /// writes are captured in: named in the transaction, never on the
+    /// session, so a pooler in front of the store changes nothing (the
+    /// record-store interface, 3.7).
+    fn write_named<T>(
+        &self,
+        conn: &mut postgres::Client,
+        run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let epoch = self.fence.epoch();
+        transaction::write(conn, unavailable, |tx| {
+            CHANGES
+                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .map_err(unavailable)?;
+            run(tx)
+        })
     }
 }
 
@@ -304,7 +321,7 @@ const SYNC_STATUS_COLUMNS: &str = "account_id, external_account_id, source, stat
 impl Store for PostgresStore {
     fn open(&self, statement: Statement, cause: &Cause) -> Result<(Statement, Opened, Completion)> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // Inserted first and conditionally, so the decision is Postgres' under
             // the unique index rather than ours across a read and a write. Two
             // connectors sending the same statement at once cannot both open it.
@@ -416,7 +433,7 @@ impl Store for PostgresStore {
         holding.validate()?;
 
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // Locked for the length of the transaction, so two rows landing at
             // once cannot both see themselves as the one that completed it.
             let statement = tx
@@ -794,7 +811,7 @@ impl Store for PostgresStore {
         cause: &Cause,
     ) -> Result<Vec<Settled>> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // Locked, so a row recorded against the placeholder while this runs
             // waits for it rather than landing beside a position already moved.
             let rows = tx
@@ -890,7 +907,7 @@ impl Store for PostgresStore {
     fn amend(&self, amendment: Amendment, cause: &Cause) -> Result<Amended> {
         amendment.validate()?;
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             if tx
                 .query_opt(
                     "SELECT 1 FROM statement WHERE statement_id = $1 FOR UPDATE",
@@ -1093,7 +1110,7 @@ impl Store for PostgresStore {
         // orders this against every other change: a second delivery racing
         // this one waits on the lock, then meets the unique constraint and
         // rolls back, its number with it, so there is no hole.
-        let recorded = transaction::write(&mut conn, unavailable, |tx| {
+        let recorded = self.write_named(&mut conn, |tx| {
             let change = next_change(tx, Chain::Activity, &activity.account_id)?;
             let activity_id = activity.activity_id.clone();
             let units = activity.units.map(|units| units.to_string());
@@ -1343,7 +1360,7 @@ impl Store for PostgresStore {
             record: Vec::new(),
             recorded: Completed::default(),
         };
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let Some(activity) = held_activity(&mut **tx, &named)? else {
                 tx.undo();
                 return Err(StoreError::NoSuchActivity(activity_named(&re)));
@@ -1406,7 +1423,7 @@ impl Store for PostgresStore {
 
     fn record_sync_status(&self, status: SyncStatus, cause: &Cause) -> Result<SyncStatus> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let change = next_change(tx, Chain::SyncStatus, &status.account_id)?;
             // The connection's first: nothing is known of it before this one.
             // Read after numbering, so under the partition's lock: two first
@@ -1560,8 +1577,8 @@ impl Store for PostgresStore {
     }
 
     fn keep_cash_instrument(&self, resolution: &meridian_domain::money::Resolution) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO street_cash_instrument
                         (currency_code, instrument_id, resolved_at_ns, backfilled)
                  VALUES ($1, $2, $3, $4) ON CONFLICT (currency_code) DO NOTHING",
@@ -1572,7 +1589,8 @@ impl Store for PostgresStore {
                     &resolution.backfilled,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 

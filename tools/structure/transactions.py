@@ -27,7 +27,9 @@ STATEMENT = re.compile(r'"\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPO
 HELD = ("std::thread::sleep", "tokio::time::", "meridian_bus::", "async_nats::", "reqwest::", "hyper::")
 # A bus reached through a value (`bus.call(..)`, `self.bus.publish(..)`).
 BUS_VALUE = re.compile(r"\bbus\s*\.\s*\w+\s*\(")
-CALL = re.compile(r"\btransaction\s*::\s*(?:write|read)(?:_ending|_async)?\s*\(")
+# The helper's calls, and a captured store's own `write_named` over it,
+# which names the writer in the transaction and hands it the closure.
+CALL = re.compile(r"\btransaction\s*::\s*(?:write|read)(?:_ending|_async)?\s*\(|\bwrite_named\s*\(")
 # Rule 1's clippy half, crate-wide in the helper's crate (coordinator,
 # 2026-12-11): what its `clippy.toml` disallows, at the least.
 RULE_1 = ("std::thread::sleep", "tokio::time::sleep", "meridian_bus::Bus::call")

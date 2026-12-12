@@ -562,8 +562,9 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// A connection, named with the writer's epoch and the deployment's
-    /// time for the change log its writes are captured in.
+    /// A connection from the pool, on the database's current timeline. It
+    /// names nothing: a write names its epoch in its own transaction
+    /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
@@ -574,10 +575,26 @@ impl PostgresStore {
                 return Err(failed);
             }
         }
-        CHANGES
-            .prepare(&mut *conn, self.fence.epoch(), meridian_changes::now_ns())
-            .map_err(unavailable)?;
         Ok(conn)
+    }
+
+    /// One write transaction through the helper, its first statement naming
+    /// the writer's epoch and the deployment's time for the change log its
+    /// writes are captured in: named in the transaction, never on the
+    /// session, so a pooler in front of the store changes nothing (the
+    /// record-store interface, 3.7).
+    fn write_named<T>(
+        &self,
+        conn: &mut postgres::Client,
+        run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let epoch = self.fence.epoch();
+        transaction::write(conn, unavailable, |tx| {
+            CHANGES
+                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .map_err(unavailable)?;
+            run(tx)
+        })
     }
 
     /// The records with these IDs, whole, ordered by ID.
@@ -1090,7 +1107,7 @@ impl Store for PostgresStore {
             return Ok((held, Stood::AlreadyHeld));
         }
 
-        let inserted = transaction::write(&mut conn, unavailable, |tx| {
+        let inserted = self.write_named(&mut conn, |tx| {
             let inserted = tx
                 .execute(
                     "INSERT INTO instrument (instrument_id, asset_class, currency, exchange_mic,
@@ -1144,7 +1161,7 @@ impl Store for PostgresStore {
 
     fn write(&self, record: Instrument, expected: i64, entry: Version) -> Result<Written> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let updated = Self::update_row(tx, &record, expected)?;
             if updated == 0 {
                 let held: Option<i64> = tx
@@ -1208,8 +1225,8 @@ impl Store for PostgresStore {
         .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
         let ids = serde_json::to_string(&conflict.instrument_ids)
             .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO instrument_conflict
                         (conflict_key, identifiers, instrument_ids, reported_by, first_seen_ns,
                          last_seen_ns, reason)
@@ -1233,7 +1250,8 @@ impl Store for PostgresStore {
                     &conflict.reason,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -1280,7 +1298,7 @@ impl Store for PostgresStore {
         now_ns: i64,
     ) -> Result<Replaced> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // One writer numbers at a time, so the sequence has no holes a
             // reader would take for a loss (W3.22).
             tx.execute(
@@ -1321,7 +1339,7 @@ impl Store for PostgresStore {
             return Ok(false);
         }
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // The replacement's lock first, as replace_because takes it, so the
             // sequence has no holes and neither record is replaced meanwhile.
             tx.execute(
@@ -1659,7 +1677,7 @@ impl Store for PostgresStore {
     ) -> Result<Option<meridian_domain::v1::EventGroup>> {
         use prost::Message;
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let sequence: Option<i64> = tx
                 .query_opt(
                     "INSERT INTO instrument_event_group
@@ -1721,7 +1739,7 @@ impl Store for PostgresStore {
     ) -> Result<bool> {
         use prost::Message;
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let kept = tx
                 .execute(
                     "INSERT INTO instrument_company (company_id, version, record, kept_at_ns)

@@ -8,9 +8,10 @@
 //! `{prefix}_change` under the partition's next sequence, one sequence per
 //! transaction, taken from the head row with the head row's lock, so a
 //! rollback takes it back and there are no holes. The same trigger is the
-//! fence: a writer names its epoch on its connection (`meridian.{prefix}_epoch`),
-//! and a commit under any other epoch than the head row's is refused in its
-//! own transaction (SQLSTATE `MF001`). A connection naming none -- the
+//! fence: a writer names its epoch in each of its transactions
+//! (`meridian.{prefix}_epoch`, [`Spec::prepare`]), and a commit under any
+//! other epoch than the head row's is refused in its own transaction
+//! (SQLSTATE `MF001`). A connection naming none -- the
 //! migration Job -- is no writer and is not fenced.
 //!
 //! The log starts where it was installed: a store that held rows before keeps
@@ -352,17 +353,18 @@ impl Spec {
         }
         let mut attempt = 0u32;
         loop {
+            // One simple query, so one implicit transaction: its bound is
+            // `SET LOCAL`, gone with it, never left on the session a pooler
+            // hands on (the record-store interface, 3.7).
             let tried = client.batch_execute(&format!(
-                "SET lock_timeout = '3s';
+                "SET LOCAL lock_timeout = '3s';
                  {sql}
-                 COMMENT ON FUNCTION {prefix}_capture() IS '{print}';
-                 RESET lock_timeout;",
+                 COMMENT ON FUNCTION {prefix}_capture() IS '{print}';",
                 prefix = self.prefix
             ));
             match tried {
                 Ok(()) => return Ok(()),
                 Err(failed) if attempt < 30 && contended(&failed) => {
-                    let _ = client.batch_execute("RESET lock_timeout");
                     attempt += 1;
                     #[expect(
                         clippy::disallowed_methods,
@@ -371,10 +373,7 @@ impl Spec {
                     )]
                     std::thread::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)));
                 }
-                Err(failed) => {
-                    let _ = client.batch_execute("RESET lock_timeout");
-                    return Err(failed);
-                }
+                Err(failed) => return Err(failed),
             }
         }
     }
@@ -407,8 +406,13 @@ impl Spec {
         Ok(described.as_deref() == Some(print) && triggers == tables as i64)
     }
 
-    /// Name the writer's epoch and the deployment's time on a connection, at
-    /// each checkout: its commits are fenced by the one and dated by the other.
+    /// Name the writer's epoch and the deployment's time in the transaction
+    /// `client` is in, as its first statement: its commits are fenced by the
+    /// one and dated by the other. Both last that transaction only
+    /// (`set_config(.., true)`), never the session, so a pooler in
+    /// transaction mode, which hands each transaction any backend, changes
+    /// nothing (the record-store interface, 3.7). Outside a transaction it
+    /// names nothing.
     pub fn prepare(
         &self,
         client: &mut impl GenericClient,
@@ -421,7 +425,7 @@ impl Spec {
             epoch.to_string()
         };
         client.execute(
-            "SELECT set_config($1, $2, false), set_config($3, $4, false)",
+            "SELECT set_config($1, $2, true), set_config($3, $4, true)",
             &[
                 &self.epoch_setting(),
                 &epoch,

@@ -30,20 +30,6 @@ pub fn suite(url: &str, captured: Option<&captured::Spec>) {
     }
 }
 
-/// Whether `client` is inside a transaction an earlier one left, open or
-/// aborted: a savepoint is refused only outside one (SQLSTATE 25P01).
-fn left_open(client: &mut Client) -> bool {
-    let probed = client.batch_execute("SAVEPOINT left_open");
-    let open = !matches!(
-        probed,
-        Err(ref refused) if refused.code() == Some(&postgres::error::SqlState::NO_ACTIVE_SQL_TRANSACTION)
-    );
-    if open {
-        let _ = client.batch_execute("ROLLBACK");
-    }
-    open
-}
-
 fn a_transaction_its_statements_left_never_goes_back_open(client: &mut Client) {
     let failed = transaction::write(
         client,
@@ -52,7 +38,7 @@ fn a_transaction_its_statements_left_never_goes_back_open(client: &mut Client) {
     );
     assert!(failed.is_err(), "conformance: the statement was to fail");
     assert!(
-        !left_open(client),
+        !transaction::left_open(client),
         "conformance (rule 2): a write whose statement failed left its connection inside it"
     );
     let unwound = catch_unwind(AssertUnwindSafe(|| {
@@ -67,7 +53,7 @@ fn a_transaction_its_statements_left_never_goes_back_open(client: &mut Client) {
     }));
     assert!(unwound.is_err(), "conformance: the closure was to unwind");
     assert!(
-        !left_open(client),
+        !transaction::left_open(client),
         "conformance (rule 2): a read whose code unwound left its connection inside it"
     );
 }
@@ -86,7 +72,7 @@ fn a_swallowed_statement_error_is_never_reported_kept(client: &mut Client) {
         swallowed.is_err(),
         "conformance (T7a): a transaction a swallowed statement error aborted was answered Ok"
     );
-    assert!(!left_open(client));
+    assert!(!transaction::left_open(client));
 }
 
 /// A writer's epoch and clock, named in its transaction the way the store
