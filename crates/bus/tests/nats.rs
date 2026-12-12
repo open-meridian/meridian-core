@@ -304,6 +304,55 @@ async fn a_refusal_crosses_with_its_reason() {
     }
 }
 
+/// A refusal's facts cross a real broker intact, as the dashboard's refusal
+/// of an agent token carries `connect_url` to the sidecar (contract 31; v32
+/// item 19): the reason, the facts and the words, read back as sent.
+#[tokio::test]
+async fn a_refusal_crosses_with_its_facts() {
+    use meridian_pb::v1::{refusal_facts::Kind, DelegationRequiredFacts, RefusalFacts};
+
+    let asking = bus("asking-facts").await;
+    let answering = bus("answering-facts").await;
+    let topic = topic("command.refused-facts");
+    let facts = RefusalFacts {
+        kind: Some(Kind::DelegationRequired(DelegationRequiredFacts {
+            connect_url: "/oauth/authorize?client_id=mdc_agent.desk-1".into(),
+        })),
+    };
+    let sent = facts.clone();
+    answering.serve(&topic, move |_| {
+        Err(meridian_bus::refusal_with_facts(
+            meridian_pb::v1::RefusalReason::DelegationRequired as i32,
+            &sent,
+            "local|ada holds no live delegation to desk-1's agent",
+        ))
+    });
+    settle().await;
+
+    let refused = asking
+        .call(&topic, "meridian.test.Question", vec![], None, None)
+        .await
+        .expect_err("the handler refused");
+    match refused {
+        BusError::HandlerFailed { detail, .. } => {
+            assert_eq!(
+                meridian_bus::refusal_facts(&detail),
+                Some(facts),
+                "{detail}"
+            );
+            assert_eq!(
+                meridian_bus::read_refusal(&detail),
+                Some((
+                    meridian_pb::v1::RefusalReason::DelegationRequired as i32,
+                    "local|ada holds no live delegation to desk-1's agent"
+                )),
+                "{detail}"
+            );
+        }
+        other => panic!("expected HandlerFailed, got {other:?}"),
+    }
+}
+
 /// A refusal whose words span lines, as a database's error does with its
 /// DETAIL line, is answered at once, on one line: a header holds no line
 /// break, and the answer was never sent (step 3d; CI 43621875619, a

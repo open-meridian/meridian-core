@@ -45,6 +45,8 @@ use crate::session::token;
 use crate::terminal::{hashed, same, unreserved, url_safe, verifies, Person, Unavailable};
 
 mod agent;
+pub use agent::AGENT_CLIENT_PREFIX;
+mod answer;
 pub mod record;
 mod store;
 pub use record::DelegationChange;
@@ -1090,7 +1092,8 @@ impl Delegations {
 
     /// The person's answer. Declined: where to say so. Allowed: the
     /// delegation recorded (or the standing one renewed), and a code for the
-    /// client. Either way the authorisation is spent.
+    /// client. Either way the authorisation is spent. A plugin's agent is sent
+    /// no code: its consent is [`Delegations::consent_to_agent`].
     pub async fn decide(
         &self,
         id: &str,
@@ -1098,50 +1101,17 @@ impl Delegations {
         consent: Option<Consent>,
         now_ns: i64,
     ) -> Result<Result<(Asked, Option<String>), &'static str>, Unavailable> {
-        let (asked, person) = {
-            let held = self
-                .flight(|store| store.get(kind::AUTHORISATION, id, now_ns))
-                .ok_or_else(|| {
-                    Unavailable("the authorisations in flight could not be read".into())
-                })?;
-            let Some(waiting) = held.and_then(read::<Waiting>) else {
-                return Ok(Err("this authorisation has expired or was already used"));
-            };
-            let Some((_, expected)) = &waiting.signed_in else {
-                return Ok(Err("nobody has signed in to this authorisation"));
-            };
-            if !same(expected.as_bytes(), confirm.as_bytes()) {
-                return Ok(Err("this answer did not come from this sign-in"));
-            }
-            // Spent here: of two answers at once, one takes it.
-            let taken = self
-                .flight(|store| store.take(kind::AUTHORISATION, id, now_ns))
-                .ok_or_else(|| {
-                    Unavailable("the authorisations in flight could not be read".into())
-                })?;
-            let Some(waiting) = taken.and_then(read::<Waiting>) else {
-                return Ok(Err("this authorisation has expired or was already used"));
-            };
-            if now_ns - waiting.opened_at_ns > REQUEST_NS {
-                return Ok(Err("this authorisation has expired or was already used"));
-            }
-            let Some((person, _)) = waiting.signed_in else {
-                return Ok(Err("nobody has signed in to this authorisation"));
-            };
-            (waiting.asked, person)
+        let (asked, person) = match self.spend_authorisation(id, confirm, now_ns)? {
+            Ok(spent) => spent,
+            Err(why) => return Ok(Err(why)),
         };
+        if asked.client.agent_of().is_some() {
+            return Ok(Err("a plugin's agent is sent no code"));
+        }
         let Some(consent) = consent else {
             return Ok(Ok((asked, None)));
         };
-        let days = consent.days.clamp(1, MOST_NS / DAY_NS);
-        let grant = Grant {
-            subject: person.subject.clone(),
-            display_name: person.display_name.clone(),
-            client_id: asked.client.client_id.clone(),
-            covers: consent.covers,
-            directory_groups: person.directory_groups.clone(),
-            expires_at_ns: now_ns + days * DAY_NS,
-        };
+        let grant = answer::granted(&person, &asked, consent, now_ns);
         let delegation = self
             .stored(move |store| store.grant(&grant, now_ns))
             .await?;
