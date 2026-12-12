@@ -521,6 +521,26 @@ impl Spec {
         tx: &mut postgres::Transaction<'_>,
         by: &crate::TookOver,
     ) -> Result<u64, postgres::Error> {
+        // Every head row first, the control partition's before the rest
+        // (as the book's and the lake's raises take them), then the epoch
+        // from what they hold: a raise still committing -- its COMMIT
+        // waiting on a synchronous standby -- holds the rows it raised, and
+        // a max read before they are taken is that raise's own epoch again
+        // (debug-234, 2026-12-12: two takeover rows at one epoch).
+        tx.execute(
+            &format!(
+                "SELECT 1 FROM {} WHERE partition = '{CONTROL}' FOR UPDATE",
+                self.head
+            ),
+            &[],
+        )?;
+        tx.execute(
+            &format!(
+                "SELECT 1 FROM {} WHERE partition <> '{CONTROL}' ORDER BY partition FOR UPDATE",
+                self.head
+            ),
+            &[],
+        )?;
         let epoch: i64 = tx
             .query_one(
                 &format!(
