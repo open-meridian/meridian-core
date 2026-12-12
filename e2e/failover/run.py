@@ -960,8 +960,13 @@ def internal_tls(s):
                 f"certificates verified" + (f": {failed[-1][-200:]}" if failed else ""))
 
 
-def all_ready():
-    names = out("get", "deployments", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "name").split()
+def all_ready(held=()):
+    """Every Deployment of the release Available, but those of the
+    workloads `held` (rollout.held_back: a rollback across a ruled
+    migration holds them to refused_as_ruled instead)."""
+    names = [name for name in out("get", "deployments", "-l", f"app.kubernetes.io/instance={RELEASE}",
+                                  "-o", "name").split()
+             if not any(name.endswith(f"/{FULL}-{workload}") for workload in held)]
     if not names:
         return False
     return kubectl("wait", "--for=condition=Available", "--timeout=5s", *names, check=False).returncode == 0
@@ -3638,14 +3643,18 @@ def names_of(pods_said):
     return ", ".join(p["metadata"]["name"] for p in pods_said) or "none"
 
 
-def unsettled(broker=True):
+def unsettled(broker=True, held=()):
     """Why the deployment is not settled everywhere: the first clause that
     does not hold and what it saw, or "" where every one holds. Without
     `broker`, the broker's servers are left out (the ha arm rolled back
-    across NATS's one-way step: rolled_back_and_upgraded_again)."""
-    if not all_ready():
+    across NATS's one-way step: rolled_back_and_upgraded_again). The
+    workloads `held` are left out too: rolled back across a ruled
+    migration, refused_as_ruled judges them (rolled_back_as_ruled)."""
+    if not all_ready(held):
         return "not every Deployment of the release is Available"
     for component in STORES:
+        if component in held:
+            continue
         if not members_settled(component):
             live = pods(component)
             want = 2 if SHAPE in ("ha", "scaled") else 1
@@ -3669,8 +3678,8 @@ def unsettled(broker=True):
     return ""
 
 
-def settled_everywhere(broker=True):
-    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker), time.time()
+def settled_everywhere(broker=True, held=()):
+    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker, held), time.time()
     return not UNSETTLED["why"]
 
 
@@ -8053,24 +8062,50 @@ def moved_by_the_upgrade(s, before):
     """The stores whose schema the upgrade moved since `before`
     (schemas_now, read before it), which a rollback to the release before
     does not serve: those the rollback arms are ruled for (rollout.py,
-    RULED_AHEAD), and each one's migration rows as the upgrade left them. A
-    store moved that is not ruled fails here, by name, and the rollback is
-    then held to every workload rolled out, as it is where nothing moved."""
+    RULED_AHEAD), and each one's migration rows as the upgrade left them.
+    Every moved store is said first. A store moved that is not ruled fails
+    here, by name, and None is answered: the arm ends there, before its
+    rollback (amendment 5 of 2026-12-12)."""
     now = schemas_now()
     if not before or not now:
         s.note(f"the stores' schema versions were not read (before the upgrade: {before or 'none'}; now: "
                f"{now or 'none'}): the rollback is held to every workload rolled out")
     moved = rollout.schemas_moved(before, now)
+    if moved:
+        s.note("the upgrade moved: " + ", ".join(f"{store} {before[store]} to {now[store]}" for store in moved)
+               + "; the release before refuses to start on it")
     for store in rollout.not_ruled(moved):
         s.check(False, f"the upgrade moved the {store} store's schema ({before[store]} to {now[store]}), and a "
                 f"rollback across a {store} migration is not ruled yet: only the "
-                f"{', '.join(rollout.RULED_AHEAD)} store's is (e2e/cluster/rollout.py, RULED_AHEAD; v33 item 2). "
-                f"It is ruled before its change goes to CI")
-    if not moved or rollout.not_ruled(moved):
-        return {}
-    s.note("the upgrade moved: " + ", ".join(f"{store} {before[store]} to {now[store]}" for store in moved)
-           + "; the release before refuses to start on it, so the rollback is held to that (rollout.py)")
+                f"{', '.join(rollout.RULED_AHEAD)} stores' are (e2e/cluster/rollout.py, RULED_AHEAD; v33 item 2). "
+                f"It is ruled before its change goes to CI; the arm ends here, before its rollback")
+    if rollout.not_ruled(moved):
+        return None
+    if moved:
+        s.note(f"the rollback is held to that, as ruled for {', '.join(rollout.held_back(moved))} (rollout.py)")
     return {store: (now[store], psql(rollout.migrations_sql(store))) for store in moved}
+
+
+def still_serving(moved):
+    """The moved stores' workloads that keep a copy serving while rolled
+    back (their strategy surges: a standby), each with a lease: who holds
+    it and at what epoch, by component."""
+    deployments = json.loads(out("get", "deployments", "-l", f"app.kubernetes.io/instance={RELEASE}",
+                                 "-o", "json", check=False) or '{"items": []}')["items"]
+    none = set(rollout.none_serving(sorted(moved), deployments))
+    return {workload: (holder(workload), epoch_now(workload))
+            for workload in sorted({rollout.RULED_AHEAD[store] for store in moved} - none) if workload in STORES}
+
+
+def floor_held(s, what, written=False):
+    """The generation floor, where this checkout's chart carries it
+    (rollout.floor_carried): written now if `written`, and held to standing
+    with its data, its release's. Nothing where the chart has none."""
+    if not rollout.floor_carried(CHART):
+        return
+    left = rollout.floor_stands(rollout.floor_asked(NAMESPACE, FULL, write=written), RELEASE)
+    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing, "
+            f"{rollout.FLOOR_HELD} ({'; '.join(left) or 'as written'})")
 
 
 # A page the dashboard gives a deployment admin signed in, and nobody else.
@@ -8125,8 +8160,9 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
     if state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
-                f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, one copy refused on a "
-                f"schema ahead of it with exit 1 and the other serving, as ruled until v33 item 2{but} "
+                f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, the copy made on the "
+                f"rolled-back release refused on a schema ahead of it with exit 1 and the upgraded copies its "
+                f"strategy keeps serving, as ruled until v33 item 2{but} "
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade{but}"
@@ -8628,7 +8664,15 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     applies nothing."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     moved = moved_by_the_upgrade(s, schemas)
-    dash = signed_in_before_the_rollback(s) if moved else None
+    if moved is None:
+        return
+    # A ruled store's workload is held to its refusal, not to settling, and
+    # one that keeps a copy serving keeps its lease where it was (amendment 1
+    # of 2026-12-12; rollout.py's interims).
+    held = rollout.held_back(moved)
+    dash = signed_in_before_the_rollback(s) if "dashboard" in moved else None
+    leases = still_serving(moved)
+    floor_held(s, "after the upgrade", written=True)
     own = VOLUME_USERS["broker"][1]
     # INTERIM(v32): where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
     one_way = rolls_back_across_one_way(base_nats)
@@ -8661,18 +8705,27 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
     if back.returncode != 0:
         raise SystemExit("the rollback did not apply")
-    settled = happens(lambda: settled_everywhere(broker=not one_way), 900, every=5)
+    settled = happens(lambda: settled_everywhere(broker=not one_way, held=held), 900, every=5)
     s.check(settled, "rolled back: every member ready, " + (
         "but the broker's JetStream servers, not waited for across NATS's one-way step" if one_way
-        else "the broker's servers included"))
+        else "the broker's servers included") + (f", but {', '.join(held)}, held to their refusal" if held else ""))
     if not settled:
         not_settled(s, "the rollback")
         raise SystemExit("the deployment did not settle after the rollback")
     rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else ())
+    for workload, (was, at) in sorted(leases.items()):
+        now = (holder(workload), epoch_now(workload))
+        s.check(now == (was, at) and bool(was), f"rolled back: the {workload}'s lease held by the same upgraded copy "
+                f"at the same epoch, the copy made on the rolled-back release refused ({was or 'no holder'} at "
+                f"{at} before; {now[0] or 'no holder'} at {now[1]} now)")
+    floor_held(s, "rolled back")
     if dash:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
-    users = volume_users()
+    users = {component: got for component, got in volume_users().items() if component not in held}
+    if held:
+        s.note(f"rolled back: {', '.join(held)} held to their refusal, their users read after the second upgrade")
+    base_users = {component: got for component, got in base_users.items() if component not in held}
     if one_way:
         rest = {component: got for component, got in users.items() if component != "broker"}
         before = {component: got for component, got in base_users.items() if component != "broker"}
@@ -8715,6 +8768,9 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                f"missing (first, last, count: {kept})")
     acknowledged = acks_again(int(time.time() * 1000), seconds=180)
     card.check(acknowledged, "rolled back: the write driver acknowledged by the book and the lake")
+    if "bor" in leases:
+        s.check(acknowledged, "rolled back across the book's migration: a posting acknowledged by the book's "
+                "upgraded copies, the copy made on the rolled-back release refused")
 
     print("U: written to under the published chart", flush=True)
     leader = primary()
@@ -8761,6 +8817,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         not_settled(s, "the second upgrade")
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
+    floor_held(s, "upgraded again, the floor adopted")
     happens(lambda: not going_pods(), 300, every=5)
     now = schemas_now()
     for store, (at, rows) in sorted(moved.items()):
