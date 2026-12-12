@@ -127,6 +127,7 @@ while [ $# -gt 0 ]; do
     --include-ignored) options+=(--run-ignored all) ;;
     --nocapture) options+=(--no-capture) ;;
     --exact) filters+=(--exact) ;;
+    --skip) filters+=(--skip "$2"); shift ;;
     -*) echo "run-tests: libtest's '$1' is not one this runner passes on" >&2; exit 2 ;;
     *) filters+=("$1") ;;
   esac

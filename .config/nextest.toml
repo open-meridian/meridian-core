@@ -58,3 +58,17 @@ test-group = 'config-speed'
 threads-required = 'num-test-threads'
 success-output = 'immediate'
 junit = { store-success-output = true }
+
+# The bus's heartbeat keeping a connection whose publisher is still sending,
+# and leaving a server that stopped answering once (crates/bus/tests/nats.rs,
+# its `heartbeat` module), are bounds on real time, on a broker every other
+# test of its binary is using: each runs alone, as the speed checks do, so
+# what it measures is the heartbeat and not its neighbours (CI 48930736324, a
+# broker that took 5.5 s over what takes it one). So does the client that
+# stops reading, whose publisher's 128 MiB must pass within the heartbeat's
+# wait: the same run's failure. Their bounds are untouched. The module is
+# theirs alone: make test-broker skips it in its pass without allow_responses,
+# where none of them is answered.
+[[profile.default.overrides]]
+filter = 'package(meridian-bus) & binary(nats) & test(/^heartbeat::/)'
+threads-required = 'num-test-threads'

@@ -8,7 +8,7 @@
 //! it is missing rather than skipping: a test that quietly does not run is how
 //! a gate reports success without doing its job.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use meridian_bus::{Backend, Delivery, Envelope, MessageMeta, NatsBackend, Subscription};
@@ -1912,122 +1912,6 @@ async fn a_question_past_the_brokers_limit_is_refused_before_it_is_sent() {
     );
 }
 
-/// A TCP relay to the test broker that can go silent: every connection kept
-/// open, nothing carried either way -- a server cut off, or on a node that
-/// stopped, which sends no reset and no error.
-struct Relay {
-    port: u16,
-    silent: Arc<std::sync::atomic::AtomicBool>,
-    carrying: Arc<AtomicU64>,
-}
-
-impl Relay {
-    async fn to(broker: &str) -> Relay {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let carrying = Arc::new(AtomicU64::new(0));
-        let (quiet, count, broker) = (silent.clone(), carrying.clone(), broker.to_string());
-        tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let Ok(server) = tokio::net::TcpStream::connect(&broker).await else {
-                    continue;
-                };
-                count.fetch_add(1, Ordering::SeqCst);
-                let (from_client, to_client) = client.into_split();
-                let (from_server, to_server) = server.into_split();
-                tokio::spawn(carry(from_client, to_server, quiet.clone()));
-                tokio::spawn(carry(from_server, to_client, quiet.clone()));
-            }
-        });
-        Relay {
-            port,
-            silent,
-            carrying,
-        }
-    }
-}
-
-/// Bytes from one side to the other, until either closes; while silent,
-/// read and dropped, as packets are.
-async fn carry(
-    mut from: impl tokio::io::AsyncRead + Unpin,
-    mut to: impl tokio::io::AsyncWrite + Unpin,
-    quiet: Arc<std::sync::atomic::AtomicBool>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) if quiet.load(Ordering::SeqCst) => {}
-            Ok(n) => {
-                if to.write_all(&buf[..n]).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_server_gone_silent_is_left_for_another_within_the_heartbeat() {
-    // Step 3b: a broker server cut off, then lost, sends its clients nothing.
-    // A client publishing often never pinged it (each publish puts the ping
-    // off), and a writer's subscriptions on it were served by nobody until
-    // the lease's own bound. The heartbeat moves the client within
-    // UNANSWERED of the silence, and its subscriptions with it.
-    let url =
-        std::env::var("MERIDIAN_TEST_BROKER_URL").expect("MERIDIAN_TEST_BROKER_URL is not set");
-    let (scheme, rest) = url.split_once("://").unwrap_or(("nats", &url));
-    let (credential, hosts) = match rest.rsplit_once('@') {
-        Some((credential, hosts)) => (format!("{credential}@"), hosts),
-        None => (String::new(), rest),
-    };
-    let broker = hosts.split(',').next().unwrap().trim().to_string();
-    let (a, b) = (Relay::to(&broker).await, Relay::to(&broker).await);
-    let through = format!(
-        "{scheme}://{credential}127.0.0.1:{},127.0.0.1:{}",
-        a.port, b.port
-    );
-    let hearing = NatsBackend::connect(&through)
-        .await
-        .expect("the relays carry the broker");
-    let telling = backend().await;
-    let topic = topic("event.heard-after-a-silence");
-    let mut subscription = hearing.subscribe(&topic);
-    settle().await;
-
-    let used = if a.carrying.load(Ordering::SeqCst) > 0 {
-        &a
-    } else {
-        &b
-    };
-    used.silent.store(true, Ordering::SeqCst);
-    let silenced = std::time::Instant::now();
-    let mut heard = None;
-    while silenced.elapsed() < Duration::from_secs(15) {
-        telling
-            .publish(&topic, envelope("DEP-after"))
-            .expect("the publish should have been accepted");
-        if let Ok(Some(delivery)) =
-            tokio::time::timeout(Duration::from_millis(250), subscription.recv()).await
-        {
-            heard = Some((delivery, silenced.elapsed()));
-            break;
-        }
-    }
-    let (delivery, after) = heard.expect("never heard again after its server went silent");
-    assert_eq!(delivery.envelope.meta.unwrap().message_id, "DEP-after");
-    // The silence noticed within HEARTBEAT + UNANSWERED, the silent server
-    // perhaps tried once more (its own UNANSWERED), and the other taken.
-    let most = NatsBackend::HEARTBEAT + NatsBackend::UNANSWERED * 2 + Duration::from_secs(2);
-    assert!(
-        after < most,
-        "heard again only {after:?} after the silence (at most {most:?})"
-    );
-}
-
 #[tokio::test]
 async fn a_connection_lost_counts_a_loss_on_every_subscription_and_hears_again() {
     // The resilience spec's section 10a: whatever the broker held for a
@@ -2115,105 +1999,817 @@ async fn monitored(path: &str) -> String {
         .unwrap_or(said)
 }
 
-#[tokio::test]
-async fn a_client_that_stops_reading_is_cut_off_alone_and_every_other_keeps_its_deliveries() {
-    // The resilience spec's section 10a: the broker bounds each client's
-    // pending bytes (`broker.limits.maxPending`, the broker's own 64 MB by
-    // default); a client that stops reading is cut off alone, as NATS does
-    // with a slow consumer, and a healthy subscriber of the same subject
-    // hears every message.
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-    const EACH: usize = 256 * 1024;
-    const SENT: usize = 512; // 128 MiB, twice the pending bound
-    let url =
-        std::env::var("MERIDIAN_TEST_BROKER_URL").expect("MERIDIAN_TEST_BROKER_URL is not set");
-    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-    let (credential, host) = rest.rsplit_once('@').expect("the test URL names its user");
-    let (user, pass) = credential.split_once(':').unwrap();
-    let subject = topic("event.read-by-nobody");
+/// The heartbeat against a real broker. Each is a bound on real time and runs
+/// alone (.config/nextest.toml), about two minutes together; none of them is
+/// answered by anything, so make test-broker runs them in its first pass and
+/// not again without allow_responses.
+mod heartbeat {
+    use super::*;
 
-    // A client that subscribes and then never reads its socket again.
-    let stalled = tokio::net::TcpStream::connect(host).await.unwrap();
-    let (reading, mut writing) = stalled.into_split();
-    let mut reading = tokio::io::BufReader::new(reading);
-    let mut info = String::new();
-    reading.read_line(&mut info).await.unwrap();
-    let cid = said_number(&info, "client_id").expect("the server names this client");
-    writing
-        .write_all(
-            format!(
-                "CONNECT {{\"user\":{user:?},\"pass\":{pass:?},\"verbose\":false,\"pedantic\":false}}\r\n\
-                 SUB {subject} 1\r\nPING\r\n"
+    /// A TCP relay to the test broker that can go silent: every connection kept
+    /// open, nothing carried either way -- a server cut off, or on a node that
+    /// stopped, which sends no reset and no error.
+    struct Relay {
+        port: u16,
+        silent: Arc<std::sync::atomic::AtomicBool>,
+        carrying: Arc<AtomicU64>,
+    }
+
+    impl Relay {
+        async fn to(broker: &str) -> Relay {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let carrying = Arc::new(AtomicU64::new(0));
+            let (quiet, count, broker) = (silent.clone(), carrying.clone(), broker.to_string());
+            tokio::spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let Ok(server) = tokio::net::TcpStream::connect(&broker).await else {
+                        continue;
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let (from_client, to_client) = client.into_split();
+                    let (from_server, to_server) = server.into_split();
+                    tokio::spawn(carry(from_client, to_server, quiet.clone()));
+                    tokio::spawn(carry(from_server, to_client, quiet.clone()));
+                }
+            });
+            Relay {
+                port,
+                silent,
+                carrying,
+            }
+        }
+    }
+
+    /// Bytes from one side to the other, until either closes; while silent,
+    /// read and dropped, as packets are.
+    async fn carry(
+        mut from: impl tokio::io::AsyncRead + Unpin,
+        mut to: impl tokio::io::AsyncWrite + Unpin,
+        quiet: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match from.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) if quiet.load(Ordering::SeqCst) => {}
+                Ok(n) => {
+                    if to.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_gone_silent_is_left_for_another_within_the_heartbeat() {
+        // Step 3b: a broker server cut off, then lost, sends its clients nothing.
+        // A client publishing often never pinged it (each publish puts the ping
+        // off), and a writer's subscriptions on it were served by nobody until
+        // the lease's own bound. The heartbeat moves the client within
+        // UNANSWERED of the silence, and its subscriptions with it.
+        let url =
+            std::env::var("MERIDIAN_TEST_BROKER_URL").expect("MERIDIAN_TEST_BROKER_URL is not set");
+        let (scheme, rest) = url.split_once("://").unwrap_or(("nats", &url));
+        let (credential, hosts) = match rest.rsplit_once('@') {
+            Some((credential, hosts)) => (format!("{credential}@"), hosts),
+            None => (String::new(), rest),
+        };
+        let broker = hosts.split(',').next().unwrap().trim().to_string();
+        let (a, b) = (Relay::to(&broker).await, Relay::to(&broker).await);
+        let through = format!(
+            "{scheme}://{credential}127.0.0.1:{},127.0.0.1:{}",
+            a.port, b.port
+        );
+        let hearing = NatsBackend::connect(&through)
+            .await
+            .expect("the relays carry the broker");
+        let telling = backend().await;
+        let topic = topic("event.heard-after-a-silence");
+        let mut subscription = hearing.subscribe(&topic);
+        settle().await;
+
+        let used = if a.carrying.load(Ordering::SeqCst) > 0 {
+            &a
+        } else {
+            &b
+        };
+        used.silent.store(true, Ordering::SeqCst);
+        let silenced = std::time::Instant::now();
+        let mut heard = None;
+        while silenced.elapsed() < Duration::from_secs(15) {
+            telling
+                .publish(&topic, envelope("DEP-after"))
+                .expect("the publish should have been accepted");
+            if let Ok(Some(delivery)) =
+                tokio::time::timeout(Duration::from_millis(250), subscription.recv()).await
+            {
+                heard = Some((delivery, silenced.elapsed()));
+                break;
+            }
+        }
+        let (delivery, after) = heard.expect("never heard again after its server went silent");
+        assert_eq!(delivery.envelope.meta.unwrap().message_id, "DEP-after");
+        // The silence noticed within HEARTBEAT + UNANSWERED, the silent server
+        // perhaps tried once more (its own UNANSWERED), and the other taken.
+        let most = NatsBackend::HEARTBEAT + NatsBackend::UNANSWERED * 2 + Duration::from_secs(2);
+        assert!(
+            after < most,
+            "heard again only {after:?} after the silence (at most {most:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_cut_off_alone_and_every_other_keeps_its_deliveries() {
+        // The resilience spec's section 10a: the broker bounds each client's
+        // pending bytes (`broker.limits.maxPending`, the broker's own 64 MB by
+        // default); a client that stops reading is cut off alone, as NATS does
+        // with a slow consumer, and a healthy subscriber of the same subject
+        // hears every message.
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        const EACH: usize = 256 * 1024;
+        const SENT: usize = 512; // 128 MiB, twice the pending bound
+        let url =
+            std::env::var("MERIDIAN_TEST_BROKER_URL").expect("MERIDIAN_TEST_BROKER_URL is not set");
+        let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+        let (credential, host) = rest.rsplit_once('@').expect("the test URL names its user");
+        let (user, pass) = credential.split_once(':').unwrap();
+        let subject = topic("event.read-by-nobody");
+
+        // A client that subscribes and then never reads its socket again.
+        let stalled = tokio::net::TcpStream::connect(host).await.unwrap();
+        let (reading, mut writing) = stalled.into_split();
+        let mut reading = tokio::io::BufReader::new(reading);
+        let mut info = String::new();
+        reading.read_line(&mut info).await.unwrap();
+        let cid = said_number(&info, "client_id").expect("the server names this client");
+        writing
+            .write_all(
+                format!(
+                    "CONNECT {{\"user\":{user:?},\"pass\":{pass:?},\"verbose\":false,\"pedantic\":false}}\r\n\
+                     SUB {subject} 1\r\nPING\r\n"
+                )
+                .as_bytes(),
             )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut pong = String::new();
-    reading.read_line(&mut pong).await.unwrap();
-    assert_eq!(
-        pong.trim(),
-        "PONG",
-        "the stalled client was not admitted: {pong}"
-    );
+            .await
+            .unwrap();
+        let mut pong = String::new();
+        reading.read_line(&mut pong).await.unwrap();
+        assert_eq!(
+            pong.trim(),
+            "PONG",
+            "the stalled client was not admitted: {pong}"
+        );
 
-    let subscriber = backend().await;
-    let mut healthy = subscriber.subscribe(&subject);
-    settle().await;
-    let hearing = tokio::spawn(async move {
-        let mut heard = 0;
-        while heard < SENT {
-            match next(&mut healthy).await {
-                Some(_) => heard += 1,
+        let subscriber = backend().await;
+        let mut healthy = subscriber.subscribe(&subject);
+        settle().await;
+        let hearing = tokio::spawn(async move {
+            let mut heard = 0;
+            while heard < SENT {
+                match next(&mut healthy).await {
+                    Some(_) => heard += 1,
+                    None => break,
+                }
+            }
+            (heard, healthy)
+        });
+
+        let publisher = backend().await;
+        for sent in 0..SENT {
+            let mut message = envelope(&format!("bulk-{sent}"));
+            message.payload = vec![7u8; EACH];
+            publisher.publish(&subject, message).unwrap();
+        }
+        let (heard, healthy) = hearing.await.unwrap();
+        assert_eq!(heard, SENT, "the healthy subscriber missed messages");
+        assert_eq!(
+            healthy.dropped(),
+            0,
+            "the healthy subscriber counted a loss"
+        );
+
+        // The stalled one was closed by the broker as a slow consumer, not
+        // dropped as stale.
+        let mut reason = String::new();
+        for _ in 0..50 {
+            let closed = monitored(&format!("/connz?state=closed&cid={cid}")).await;
+            if let Some(said) = said_text(&closed, "reason") {
+                reason = said;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            reason.contains("Slow Consumer"),
+            "the stalled client was not cut off as a slow consumer: {reason:?}"
+        );
+        // And what it was sent ends: closed, short of what was published.
+        let mut left = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), reading.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => left += n,
+                Err(_) => {
+                    panic!("the stalled client's connection is still open after {left} bytes")
+                }
+            }
+        }
+        assert!(
+            left < SENT * EACH,
+            "the stalled client was sent everything: {left} bytes"
+        );
+    }
+
+    /// A way to the test broker that passes what a client sends at `rate` bytes
+    /// a second and what the broker sends as it comes: a slow link, the broker
+    /// at its end answering throughout, until the test says otherwise.
+    struct SlowWay {
+        /// Its URL, under the test credential.
+        url: String,
+        /// The bytes a second it passes of what a client sends.
+        rate: Arc<AtomicUsize>,
+        /// How many connections have been made through it.
+        made: Arc<AtomicU64>,
+        /// The connections, counted as made, whose server went silent: what the
+        /// client sends is still read at `rate` and dropped, and nothing comes
+        /// back ([`carry`]'s silence, on a slow link).
+        silent: Arc<AtomicU64>,
+        /// The connections whose server stopped: nothing more is read from the
+        /// client and nothing comes back, the socket left open -- a node that
+        /// stopped, which sends no reset and no error.
+        stopped: Arc<AtomicU64>,
+    }
+
+    impl SlowWay {
+        /// The server of every connection made so far goes silent, and
+        /// `reading` says whether what its clients send is still read. A
+        /// connection made after this is carried as before: another server.
+        /// Where the server stopped, the way to the next is not slow: what a
+        /// client had queued for the one that stopped reaches the next at once,
+        /// so a test that counts the connections made after counts those the
+        /// stopping made, and none made for a slow way.
+        fn stops_answering(&self, reading: bool) {
+            let so_far = self.made.load(Ordering::SeqCst);
+            self.silent.store(so_far, Ordering::SeqCst);
+            if !reading {
+                self.stopped.store(so_far, Ordering::SeqCst);
+                self.rate.store(usize::MAX, Ordering::SeqCst);
+            }
+        }
+
+        /// How long until a connection past the first `had` is made through
+        /// this, waited for no longer than `most`.
+        async fn another_after(&self, had: u64, most: Duration) -> Option<Duration> {
+            let from = std::time::Instant::now();
+            while from.elapsed() < most {
+                if self.made.load(Ordering::SeqCst) > had {
+                    return Some(from.elapsed());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            None
+        }
+    }
+
+    async fn a_slow_way_to_the_broker(rate: usize) -> SlowWay {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url =
+            std::env::var("MERIDIAN_TEST_BROKER_URL").expect("MERIDIAN_TEST_BROKER_URL is not set");
+        let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+        let (credential, host) = rest.rsplit_once('@').expect("the test URL names its user");
+        let (credential, host) = (credential.to_string(), host.to_string());
+        // A small receive buffer, so what a client has written and the broker
+        // has not yet been passed is held by the client, not by the kernel.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(8).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let way = SlowWay {
+            url: format!("nats://{credential}@127.0.0.1:{port}"),
+            rate: Arc::new(AtomicUsize::new(rate)),
+            made: Arc::new(AtomicU64::new(0)),
+            silent: Arc::new(AtomicU64::new(0)),
+            stopped: Arc::new(AtomicU64::new(0)),
+        };
+        let (made, silent, stopped) = (way.made.clone(), way.silent.clone(), way.stopped.clone());
+        let rate = way.rate.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let this = made.fetch_add(1, Ordering::SeqCst) + 1;
+                let Ok(broker) = tokio::net::TcpStream::connect(&host).await else {
+                    continue;
+                };
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_broker, mut to_broker) = broker.into_split();
+                let quiet = silent.clone();
+                tokio::spawn(async move {
+                    let mut passing = vec![0u8; 16 * 1024];
+                    loop {
+                        match from_broker.read(&mut passing).await {
+                            // The broker closes a client it hears nothing from;
+                            // a server that stopped closes nothing, so the
+                            // client's side is kept open.
+                            Ok(0) | Err(_) if this <= quiet.load(Ordering::SeqCst) => {
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if this <= quiet.load(Ordering::SeqCst) => {}
+                            Ok(read) => {
+                                if to_client.write_all(&passing[..read]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (quiet, still, rate) = (silent.clone(), stopped.clone(), rate.clone());
+                tokio::spawn(async move {
+                    // Each read passed, and the next held off for as long as
+                    // `rate` gives its bytes: no faster than `rate`, a timer
+                    // that woke late made up for, and no more than that saved
+                    // up while the client sent less.
+                    const LATE: Duration = Duration::from_millis(50);
+                    let mut passing = vec![0u8; 64 * 1024];
+                    let mut free = tokio::time::Instant::now();
+                    loop {
+                        if this <= still.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            continue;
+                        }
+                        let read = match from_client.read(&mut passing).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => read,
+                        };
+                        if this > quiet.load(Ordering::SeqCst)
+                            && to_broker.write_all(&passing[..read]).await.is_err()
+                        {
+                            break;
+                        }
+                        let now = tokio::time::Instant::now();
+                        free = free.max(now.checked_sub(LATE).unwrap_or(now))
+                            + Duration::from_secs_f64(
+                                read as f64 / rate.load(Ordering::SeqCst) as f64,
+                            );
+                        tokio::time::sleep_until(free).await;
+                    }
+                });
+            }
+        });
+        way
+    }
+
+    #[tokio::test]
+    async fn a_publisher_still_sending_at_its_heartbeat_keeps_its_connection_and_loses_nothing() {
+        // CI 48930736324: a publisher whose own writes took longer than the
+        // heartbeat waits ([`NatsBackend::HEARTBEAT`] and then
+        // [`NatsBackend::UNANSWERED`]) counted its server silent, though the
+        // heartbeat's message was still queued behind those writes and had not
+        // been sent; it gave the connection up, and the last message it was
+        // sending went with it, counted by nobody. Here the way to the broker
+        // takes three and three eighths seconds to pass what is published, and
+        // the broker answers throughout.
+        //
+        // What it proves is the connection kept: before the change it failed on
+        // the count of connections, (108, [], 2) against (108, [], 1), nothing
+        // missed either way; what is missed, where the connection is given up
+        // mid-message, is the end of what was being written (the CI run above).
+        //
+        // It holds only for writes that end within the heartbeat's whole wait,
+        // twice UNANSWERED: a server is still left by then whatever its client
+        // is sending (the tests after this), so a publisher whose writes take
+        // longer still gives its connection up, and what it was writing with it,
+        // as before. A bound on real time, so it runs alone
+        // (.config/nextest.toml).
+        const EACH: usize = 256 * 1024;
+        const SENT: usize = 108; // 27 MiB
+        const RATE: usize = 8 * 1024 * 1024;
+        let passing = Duration::from_millis((SENT * EACH * 1000 / RATE) as u64);
+        assert!(
+            passing > NatsBackend::HEARTBEAT + NatsBackend::UNANSWERED
+                && passing < NatsBackend::HEARTBEAT + NatsBackend::UNANSWERED * 2,
+            "the publishing must outlast the wait for an answer, within the heartbeat's whole wait, \
+             for this to test it"
+        );
+        let subject = topic("event.published-slowly");
+        let subscriber = backend().await;
+        let mut hearing = subscriber.subscribe(&subject);
+        settle().await;
+
+        let slowly = a_slow_way_to_the_broker(RATE).await;
+        let publisher = NatsBackend::connect(&slowly.url)
+            .await
+            .expect("could not reach the test broker the slow way");
+        for sent in 0..SENT {
+            let mut message = envelope(&format!("slow-{sent}"));
+            message.payload = vec![7u8; EACH];
+            publisher.publish(&subject, message).unwrap();
+        }
+        let mut heard = Vec::new();
+        while heard.len() < SENT {
+            match next(&mut hearing).await {
+                Some(delivery) => heard.push(delivery.envelope.meta.unwrap().message_id),
                 None => break,
             }
         }
-        (heard, healthy)
-    });
+        let wanted: Vec<String> = (0..SENT).map(|sent| format!("slow-{sent}")).collect();
+        let missed: Vec<&String> = wanted.iter().filter(|id| !heard.contains(id)).collect();
+        assert_eq!(
+            (heard.len(), missed, slowly.made.load(Ordering::SeqCst)),
+            (SENT, Vec::new(), 1),
+            "what was heard, what was missed, and the connections the publisher made"
+        );
+        assert_eq!(hearing.dropped(), 0, "the subscriber counted a loss");
+    }
 
-    let publisher = backend().await;
-    for sent in 0..SENT {
-        let mut message = envelope(&format!("bulk-{sent}"));
-        message.payload = vec![7u8; EACH];
-        publisher.publish(&subject, message).unwrap();
-    }
-    let (heard, healthy) = hearing.await.unwrap();
-    assert_eq!(heard, SENT, "the healthy subscriber missed messages");
-    assert_eq!(
-        healthy.dropped(),
-        0,
-        "the healthy subscriber counted a loss"
-    );
+    #[tokio::test]
+    async fn a_publisher_a_little_faster_than_its_way_to_the_broker_keeps_its_connection() {
+        // The heartbeat's message counts when it comes back, though the client
+        // is still writing and what it had queued never leaves it: 8 MiB at
+        // once, more than the kernel holds for the client, and then a little
+        // more each second than the way passes, for ten seconds, so the client
+        // has always more to write, and each heartbeat's message comes back
+        // about a second behind what was queued before it. A heartbeat that
+        // looked for its message only once the client had written everything
+        // would count this server silent; so would a client's own ping that
+        // went by what was written and not by what was heard. A bound on real
+        // time, so it runs alone (.config/nextest.toml).
+        const EACH: usize = 256 * 1024;
+        const AT_ONCE: usize = 32; // 8 MiB
+        const AFTER: usize = 322; // one every 31 ms, 8.26 MiB a second, for ten seconds
+        const SENT: usize = AT_ONCE + AFTER;
+        const RATE: usize = 8 * 1024 * 1024;
+        let subject = topic("event.published-a-little-faster");
+        let subscriber = backend().await;
+        let mut hearing = subscriber.subscribe(&subject);
+        settle().await;
 
-    // The stalled one was closed by the broker as a slow consumer, not
-    // dropped as stale.
-    let mut reason = String::new();
-    for _ in 0..50 {
-        let closed = monitored(&format!("/connz?state=closed&cid={cid}")).await;
-        if let Some(said) = said_text(&closed, "reason") {
-            reason = said;
-            break;
+        let slowly = a_slow_way_to_the_broker(RATE).await;
+        let publisher = NatsBackend::connect(&slowly.url)
+            .await
+            .expect("could not reach the test broker the slow way");
+        let began = tokio::time::Instant::now();
+        let to = subject.clone();
+        let sender = tokio::spawn(async move {
+            for sent in 0..SENT {
+                if sent >= AT_ONCE {
+                    let due = began + Duration::from_millis(31) * (sent - AT_ONCE + 1) as u32;
+                    tokio::time::sleep_until(due).await;
+                }
+                let mut message = envelope(&format!("faster-{sent}"));
+                message.payload = vec![7u8; EACH];
+                publisher.publish(&to, message).unwrap();
+            }
+            publisher
+        });
+        let mut heard = Vec::new();
+        while heard.len() < SENT {
+            match next(&mut hearing).await {
+                Some(delivery) => heard.push(delivery.envelope.meta.unwrap().message_id),
+                None => break,
+            }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _publisher = sender.await.expect("the publisher ended");
+        let wanted: Vec<String> = (0..SENT).map(|sent| format!("faster-{sent}")).collect();
+        let missed: Vec<&String> = wanted.iter().filter(|id| !heard.contains(id)).collect();
+        assert_eq!(
+            (heard.len(), missed, slowly.made.load(Ordering::SeqCst)),
+            (SENT, Vec::new(), 1),
+            "what was heard, what was missed, and the connections the publisher made"
+        );
+        assert_eq!(hearing.dropped(), 0, "the subscriber counted a loss");
     }
-    assert!(
-        reason.contains("Slow Consumer"),
-        "the stalled client was not cut off as a slow consumer: {reason:?}"
-    );
-    // And what it was sent ends: closed, short of what was published.
-    let mut left = 0usize;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        match tokio::time::timeout(Duration::from_secs(5), reading.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => left += n,
-            Err(_) => panic!("the stalled client's connection is still open after {left} bytes"),
+
+    /// How long a publisher still sending -- messages of 256 KiB, a little
+    /// faster than its way to the broker passes them, or `queued` of 8 KiB at
+    /// once -- is left on a server that stopped answering, before it makes
+    /// another connection (`None`: not within twenty seconds); and, where the
+    /// server stopped, how many connections it had made fifteen seconds after
+    /// that one.
+    async fn left_while_still_sending(reading: bool, queued: usize) -> (Option<Duration>, u64) {
+        const RATE: usize = 8 * 1024 * 1024;
+        let subject = topic("event.published-to-a-server-that-stops");
+        let slowly = a_slow_way_to_the_broker(RATE).await;
+        let publisher = Arc::new(
+            NatsBackend::connect(&slowly.url)
+                .await
+                .expect("could not reach the test broker the slow way"),
+        );
+        let (sending, to) = (publisher.clone(), subject.clone());
+        let sender = tokio::spawn(async move {
+            let mut message = envelope("to-a-server-that-stops");
+            if queued > 0 {
+                // More than the client library holds to be taken (2048), still,
+                // when the server stops: 500 are passed by then, and the kernel
+                // holds no more than as many again.
+                message.payload = vec![7u8; 8 * 1024];
+                for _ in 0..queued {
+                    sending.publish(&to, message.clone()).unwrap();
+                }
+                return;
+            }
+            // 5 MiB at once, more than the kernel holds for the client, and
+            // then 9 MiB a second through a way that passes 8: the client has
+            // always more to write than has been taken.
+            message.payload = vec![7u8; 256 * 1024];
+            for _ in 0..20 {
+                sending.publish(&to, message.clone()).unwrap();
+            }
+            let began = std::time::Instant::now();
+            loop {
+                // To a server that stopped, which takes nothing, a sixteenth
+                // of it is as much more than is taken.
+                if !reading && began.elapsed() > Duration::from_millis(500) {
+                    message.payload.truncate(16 * 1024);
+                }
+                sending.publish(&to, message.clone()).unwrap();
+                tokio::time::sleep(Duration::from_micros(27_700)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slowly.stops_answering(reading);
+        let left = slowly.another_after(1, Duration::from_secs(20)).await;
+        sender.abort();
+        if !reading && left.is_some() {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+        (left, slowly.made.load(Ordering::SeqCst))
+    }
+
+    /// What these tests give a client to have made another connection, from
+    /// its server's silence: the heartbeat's whole wait
+    /// ([`NatsBackend::HEARTBEAT`] and twice [`NatsBackend::UNANSWERED`]), and
+    /// two seconds. The heartbeat's wait bounds the deciding, not the leaving.
+    /// A server that still reads is left when the client library takes the
+    /// asking, which waits its turn behind everything the client had queued
+    /// before it: within this at what these tests queue, and later behind
+    /// more (a known gap). A server that stopped is left by the library's own
+    /// third ping, four and a half seconds after the last thing it took, or,
+    /// where the library still took what it was asked at the heartbeat's
+    /// verdict, by the heartbeat's asking.
+    const LEFT_WITHIN: Duration = Duration::from_secs(7);
+
+    #[tokio::test]
+    async fn a_publisher_still_sending_to_a_server_gone_silent_decides_to_leave_it_within_the_heartbeat(
+    ) {
+        // Review 231, finding 1: the wait for what the client had queued was
+        // held for as long as bytes went on leaving, so a server that still
+        // read and never answered was kept for as long as its client published.
+        // The asking is behind about 10 MiB here, a second and a half of this
+        // way.
+        assert_eq!(
+            LEFT_WITHIN,
+            NatsBackend::HEARTBEAT + NatsBackend::UNANSWERED * 2 + Duration::from_secs(2)
+        );
+        let (left, _) = left_while_still_sending(true, 0).await;
+        assert!(
+            left.is_some_and(|after| after < LEFT_WITHIN),
+            "a publisher still sending left its silent server after {left:?} (at most {LEFT_WITHIN:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publisher_with_more_queued_than_its_client_holds_leaves_a_server_that_stopped() {
+        // Review 231, finding 2: the heartbeat's own message waited, outside
+        // every bound, for room among what the client had queued, and a server
+        // that stopped makes none. Nor does the client library take being asked
+        // to move while it holds more than it can write: it gives the server up
+        // itself, at its third ping unanswered. So the heartbeat does not ask:
+        // asked, the library would take the asking on its next connection and
+        // give that one up for it -- three connections, where this counts two.
+        let (left, made) = left_while_still_sending(false, 4000).await;
+        assert!(
+            left.is_some_and(|after| after < LEFT_WITHIN),
+            "a publisher with 4000 messages queued left its stopped server after {left:?} \
+             (at most {LEFT_WITHIN:?})"
+        );
+        assert_eq!(
+            made, 2,
+            "the connections made fifteen seconds after it left its stopped server"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publisher_still_sending_to_a_server_that_stopped_leaves_it_at_its_clients_third_ping(
+    ) {
+        // The same without the queue: before, a server that stopped under a
+        // publisher still sending was not left at all (not within twenty
+        // seconds; the library's own ping would have, after three minutes).
+        let (left, made) = left_while_still_sending(false, 0).await;
+        assert!(
+            left.is_some_and(|after| after < LEFT_WITHIN),
+            "a publisher still sending left its stopped server after {left:?} (at most {LEFT_WITHIN:?})"
+        );
+        assert_eq!(
+            made, 2,
+            "the connections made fifteen seconds after it left its stopped server"
+        );
+    }
+
+    /// A client of its own the slow way, its heartbeat with it, whose server
+    /// then stopped with the kernel holding all it will for the client, filled
+    /// with messages of `each` bytes: what the client publishes after this
+    /// stays in the client library, which holds less than one of them and
+    /// takes more only while it holds under 64 KiB. The client, the way, and
+    /// when the server stopped.
+    async fn a_client_whose_server_stopped_with_the_kernel_full(
+        subject: &str,
+        each: usize,
+    ) -> (async_nats::Client, SlowWay, tokio::time::Instant) {
+        let slowly = a_slow_way_to_the_broker(8 * 1024 * 1024).await;
+        let client = NatsBackend::client(&slowly.url)
+            .await
+            .expect("could not reach the test broker the slow way");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slowly.stops_answering(false);
+        let stopped = tokio::time::Instant::now();
+        the_kernel_filled(&client, subject, each).await;
+        (client, slowly, stopped)
+    }
+
+    /// Messages of `each` bytes published by `client` until the kernel holds
+    /// all it will for it: until one is not taken whole within a tenth of a
+    /// second.
+    async fn the_kernel_filled(client: &async_nats::Client, subject: &str, each: usize) {
+        // The library counts a message's bytes when it takes it and again as
+        // the kernel takes them: one counted once is one the kernel did not
+        // take.
+        let counted = client.statistics();
+        for _ in 0..16 * 1024 * 1024 / each {
+            let before = counted.out_bytes.load(Ordering::Relaxed);
+            client
+                .publish(subject.to_string(), vec![7u8; each].into())
+                .await
+                .expect("the client is closed");
+            let within = std::time::Instant::now() + Duration::from_millis(100);
+            while counted.out_bytes.load(Ordering::Relaxed) < before + 2 * each as u64 {
+                if std::time::Instant::now() > within {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        panic!("the kernel took 16 MiB for a server that takes none of it");
+    }
+
+    #[tokio::test]
+    async fn a_client_filling_its_buffer_to_a_server_that_stopped_leaves_it_once() {
+        // Review 231b, finding 4. The client publishes 4 KiB at a time to a
+        // server that stopped, and the library takes each until it holds
+        // 64 KiB: after the heartbeat that began within a second of the stop
+        // had its message taken, and before that heartbeat gives its server up.
+        // Asked then to move, the library takes the asking only on its next
+        // connection, the one its own ping makes, and gives that one up for it:
+        // three connections, and what the client was writing to the second
+        // lost with it. Counted fifteen seconds after the stop.
+        //
+        // The heartbeat gives its server up at the end of its first wait where
+        // the library says what it held has left it, which it does of a kernel
+        // that took none of its last write, and at the end of its second where
+        // the kernel took part of it; which, is the kernel's. So the library is
+        // filled once within each: in a second and a half, and in three and a
+        // half.
+        for every in [Duration::from_millis(100), Duration::from_millis(220)] {
+            let subject = topic("event.published-until-its-client-is-full");
+            let (client, slowly, stopped) =
+                a_client_whose_server_stopped_with_the_kernel_full(&subject, 4 * 1024).await;
+            let sender = tokio::spawn(async move {
+                loop {
+                    if client
+                        .publish(subject.clone(), vec![7u8; 4 * 1024].into())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(every).await;
+                }
+            });
+            tokio::time::sleep_until(stopped + Duration::from_secs(15)).await;
+            sender.abort();
+            assert_eq!(
+                slowly.made.load(Ordering::SeqCst),
+                2,
+                "the connections a client publishing 4 KiB every {every:?} had made fifteen seconds \
+                 after its server stopped"
+            );
         }
     }
-    assert!(
-        left < SENT * EACH,
-        "the stalled client was sent everything: {left} bytes"
-    );
+
+    #[tokio::test]
+    async fn a_client_still_asking_a_server_that_stopped_leaves_it_within_the_heartbeat() {
+        // Review 231b, finding 5. A request, as the bus makes them, is counted
+        // by the client library as a message and not in its bytes, and each one
+        // taken puts off the library's own ping. A client that only asks, five
+        // times a second, of a server that stopped -- the kernel having taken
+        // part of its last write, so the library does not say what it held has
+        // left it -- was counted as writing nothing and left to that ping,
+        // which never came: not left within twenty seconds. The library holds
+        // under 64 KiB here and takes what it is asked, so the heartbeat asks
+        // it to move, and it does.
+        let subject = topic("event.asked-of-a-server-that-stopped");
+        let (client, slowly, stopped) =
+            a_client_whose_server_stopped_with_the_kernel_full(&subject, 32 * 1024).await;
+        let asker = tokio::spawn(async move {
+            loop {
+                let (client, subject) = (client.clone(), subject.clone());
+                tokio::spawn(async move {
+                    let _ = client.request(subject, "asked".into()).await;
+                });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let left = slowly
+            .another_after(1, Duration::from_secs(20))
+            .await
+            .map(|_| stopped.elapsed());
+        asker.abort();
+        assert!(
+            left.is_some_and(|after| after < LEFT_WITHIN),
+            "a client still asking left its stopped server after {left:?} (at most {LEFT_WITHIN:?})"
+        );
+    }
+
+    /// The connections a client had made fifteen seconds after its server went
+    /// silent, on a way that passes 512 KiB a second and goes on reading. The
+    /// kernel is filled first, so what the client publishes after waits in the
+    /// client library, in its turn. Two and a half seconds after it connected
+    /// the client queues `queued` messages of 16 KiB and twenty of a byte: the
+    /// heartbeat's asking, about half a second later, waits behind them for as
+    /// long as the way takes to pass them. From its second connection on it
+    /// publishes three quarters of a second of the way's passing at once and
+    /// then as much as it passes, for two seconds and a third: a connection
+    /// that answers, three quarters of a second late.
+    async fn made_on_a_slow_way_gone_silent(queued: usize) -> u64 {
+        const RATE: usize = 512 * 1024;
+        const EACH: usize = 16 * 1024;
+        let subject = topic("event.published-across-a-reconnect");
+        let slowly = a_slow_way_to_the_broker(RATE).await;
+        let client = NatsBackend::client(&slowly.url)
+            .await
+            .expect("could not reach the test broker the slow way");
+        let connected = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slowly.stops_answering(true);
+        let silenced = tokio::time::Instant::now();
+        the_kernel_filled(&client, &subject, 128 * 1024).await;
+        let publish = |bytes: usize| {
+            let (client, subject) = (client.clone(), subject.clone());
+            async move {
+                client
+                    .publish(subject, vec![7u8; bytes].into())
+                    .await
+                    .expect("the client is closed");
+            }
+        };
+        tokio::time::sleep_until(connected + Duration::from_millis(2500)).await;
+        for _ in 0..queued {
+            publish(EACH).await;
+        }
+        // The last the library takes before the asking, and with it: sixteen
+        // at a time, and no more once it holds 64 KiB.
+        for _ in 0..20 {
+            publish(1).await;
+        }
+        slowly
+            .another_after(1, Duration::from_secs(12))
+            .await
+            .expect("the client never left its silent server");
+        let again = tokio::time::Instant::now();
+        for _ in 0..RATE * 3 / 4 / EACH {
+            publish(EACH).await;
+        }
+        let every = Duration::from_secs_f64(EACH as f64 / RATE as f64);
+        while again.elapsed() < Duration::from_millis(2300) {
+            publish(EACH).await;
+            tokio::time::sleep(every).await;
+        }
+        tokio::time::sleep_until(silenced + Duration::from_secs(15)).await;
+        slowly.made.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_connection_made_while_the_heartbeat_waited_is_not_given_up_for_the_one_before_it() {
+        // Review 231c, finding 4. The asking waits two seconds behind what the
+        // client had queued, and the next heartbeat's message is queued behind
+        // the asking. The library takes both together and drops the message
+        // with the connection it gives up; what the heartbeat then sees is the
+        // next connection writing, and no message back: handed once more, it
+        // comes back three quarters of a second later, the client still
+        // publishing. That connection answers, and was given up for it: three
+        // connections, where this counts two. A bound on real time, so it runs
+        // alone (.config/nextest.toml).
+        assert_eq!(
+            made_on_a_slow_way_gone_silent(80).await,
+            2,
+            "the connections made fifteen seconds after the server went silent, the second answering"
+        );
+    }
 }
 
 /// Step 3d (section 6.7): a write the request says another writer group

@@ -2056,7 +2056,7 @@ test-broker: network runtime-image tests-image
 	$(COMPOSE_TEST) exec -T nats sh -c 'for i in $$(seq 1 30); do nc -z localhost 4222 && exit 0; sleep 0.5; done; exit 1' \
 		|| { echo "test-broker FAILED: the broker did not come back without allow_responses" >&2; exit 1; }; \
 	$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-bus --test nats \
+		run-tests -p meridian-bus --test nats -- --skip heartbeat:: \
 		>.test-broker-no-fallback.log 2>&1 \
 		|| { echo "test-broker FAILED: an answer needs allow_responses, the fallback alone. The last 40 lines, and the whole of it in .test-broker-no-fallback.log:" >&2; \
 		     tail -40 .test-broker-no-fallback.log >&2; exit 1; }; \

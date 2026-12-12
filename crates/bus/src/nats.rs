@@ -37,6 +37,10 @@ use tokio::sync::Notify;
 use crate::backend::{Answer, Backend, BusError, Delivery, DropCount, Handler, Subscription};
 use crate::topic;
 
+mod address;
+pub use address::INTERNAL_TLS_CA;
+use address::{credential_in, redacted};
+
 /// Same bound as the in-memory backend, and for the same reason: a subscriber
 /// that has stopped consuming is noticed rather than hidden behind a backlog.
 const SUBSCRIBER_QUEUE: usize = 1024;
@@ -63,13 +67,25 @@ pub(crate) const TIMEOUT_HEADER: &str = "Meridian-Timeout-Ms";
 /// long it waits for it before moving to another server (step 3b): the
 /// servers' 2 s rule for a client, said from the client's side. A server
 /// cut off from its clients, or on a node that stopped, sends no reset and
-/// no error, and the library's own ping waits a minute -- and is put off by
-/// every message the client sends, so a client that publishes often never
-/// pings at all. Meanwhile its subscriptions, a writer's change log among
+/// no error, and the library's own ping is put off by every message the
+/// client sends, so a client that publishes often never pings at all
+/// ([`UNWRITTEN`] is what is left for it). Meanwhile its subscriptions, a writer's change log among
 /// them, are served by nobody. The round trip is on an inbox of its own,
 /// under its credential's prefix ([`crate::inbox`]).
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const UNANSWERED: Duration = Duration::from_secs(2);
+
+/// How long the client library waits, having taken nothing from this client
+/// and heard nothing from its server, before it pings the server itself; at
+/// the third ping unanswered it gives the connection up. The heartbeat
+/// cannot: it moves the client by asking the library to, which takes
+/// nothing it is asked while it holds more than it can write -- a
+/// publisher's messages, to a server that stopped. Three are within
+/// [`HEARTBEAT`] and twice [`UNANSWERED`]; one outlasts a heartbeat.
+/// Counted from the last thing the library took or heard, not from the
+/// server's stopping: a client whose library goes on taking what it is
+/// asked is the heartbeat's to move.
+const UNWRITTEN: Duration = Duration::from_millis(1500);
 
 /// How long [`Backend::subscribed`] waits for the subscriptions to be made,
 /// and then for the broker's answer: a caller asks again.
@@ -348,17 +364,27 @@ impl NatsBackend {
 }
 
 /// Hand a message to this client by its server every [`HEARTBEAT`]; where
-/// none comes back within [`UNANSWERED`], move to another server. Ends when
-/// the client does.
+/// none comes back ([`answered`]), move to another server. Ends when the
+/// client does.
+///
+/// What is bounded is the deciding: within [`HEARTBEAT`] and twice
+/// [`UNANSWERED`] of a server's silence. The moving is the client
+/// library's. Asked to, it moves when it takes the asking, in its turn
+/// behind everything the client had queued before it; unasked
+/// ([`Heard::Unwritten`]), at its own third ping ([`UNWRITTEN`]). Either
+/// way it drops all it held to write -- up to 64 KiB and the sixteen
+/// messages it takes at a time on top, whole messages and no mere end of
+/// one -- which nothing counts: a known gap.
 async fn heartbeat(client: async_nats::Client) {
     use async_nats::connection::State;
-    use futures_util::StreamExt as _;
 
     let inbox = client.new_inbox();
     let Ok(mut back) = client.subscribe(inbox.clone()).await else {
         return;
     };
     let mut sent: u64 = 0;
+    // The connection last asked to move, by the library's count of them.
+    let mut asked = None;
     loop {
         tokio::time::sleep(HEARTBEAT).await;
         // Already moving: the library reconnects, and resubscribes this.
@@ -366,28 +392,18 @@ async fn heartbeat(client: async_nats::Client) {
             continue;
         }
         sent += 1;
-        if client
-            .publish(inbox.clone(), sent.to_be_bytes().to_vec().into())
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        // This one back, past any a slow server handed back late.
-        let heard = tokio::time::timeout(UNANSWERED, async {
-            while let Some(message) = back.next().await {
-                if message.payload.as_ref() == sent.to_be_bytes() {
-                    return true;
+        match answered(&client, &inbox, &mut back, sent).await {
+            Heard::Back => {}
+            Heard::Gone => return,
+            Heard::Silent(connection) if client.connection_state() == State::Connected => {
+                // Asked once, the library has the asking, in its turn. A
+                // second, behind what the client queued since, is taken
+                // by its next connection (review 231c, finding 4). Nor is
+                // one made since the verdict asked for the one judged.
+                let now = client.statistics().connects.load(Ordering::Relaxed);
+                if now != connection || asked.replace(connection) == Some(connection) {
+                    continue;
                 }
-            }
-            false
-        })
-        .await;
-        match heard {
-            Ok(true) => {}
-            // The client is gone, and with it what this watched.
-            Ok(false) => return,
-            Err(_) if client.connection_state() == State::Connected => {
                 tracing::warn!(
                     server = %client.server_info().server_name,
                     "the broker's server did not answer within {} s: moving to another",
@@ -397,88 +413,167 @@ async fn heartbeat(client: async_nats::Client) {
                     return;
                 }
             }
+            // Asked now, the library would take the asking on its next
+            // connection, and give that one up for it.
+            Heard::Unwritten if client.connection_state() == State::Connected => {
+                tracing::warn!(
+                    server = %client.server_info().server_name,
+                    "the broker's server takes nothing of what this client has to write: \
+                     the client library gives it up at its third ping unanswered"
+                );
+            }
+            Heard::Silent(_) | Heard::Unwritten => {}
+        }
+    }
+}
+
+/// What became of one heartbeat.
+enum Heard {
+    Back,
+    /// The client is gone, and with it what this watched.
+    Gone,
+    /// The message did not come back, and the client library takes what
+    /// it is asked, or is still writing what it took: on the connection
+    /// of this number, by the library's count of them.
+    Silent(u64),
+    /// The message did not come back, and the client library takes nothing
+    /// and writes nothing: it holds more than it can write, to a server
+    /// that stopped ([`UNWRITTEN`]).
+    Unwritten,
+}
+
+/// What became of heartbeat `sent`, looked for in `back`.
+///
+/// The heartbeat's message is queued behind whatever the client was already
+/// sending. Counting [`UNANSWERED`] from the queueing gave up a connection
+/// whose server was answering, and the client drops what it had not
+/// finished writing when it does, counted by nobody (CI 48930736324, the
+/// last of 512 messages). So the message is given [`UNANSWERED`] from when
+/// the library's flush says what the client had queued left it, where that
+/// is within [`UNANSWERED`] of the heartbeat's start. That is not to say
+/// reached the server, nor even written: the library's flush also resolves
+/// where its last write wrote nothing, with the message still held.
+///
+/// Twice [`UNANSWERED`] bounds all of it, the queueing included, whatever
+/// the client is sending, the message watched for throughout: one that
+/// comes back while the client is still writing counts at once. What was
+/// queued leaving within the first [`UNANSWERED`] begins the second there;
+/// leaving later, the message has what is left of the second, which may be
+/// nothing. A server that reads and never answers is given up by the end
+/// (review 231), and so is one whose client takes longer than that to
+/// write what it had queued, though it answers.
+///
+/// Where the message did not come back, the client library is asked to
+/// move only if it took a published message, or the kernel took any of
+/// what it holds, in the last eighth of the second [`UNANSWERED`] (a
+/// sixteenth of the whole wait), at whose start it is handed this one once
+/// more, so that a client sending nothing else, or only asking, gives it
+/// one to take (review 231b, finding 5). That it took one then does not
+/// say it will take the asking: the one taken may be the one that filled
+/// it, a known gap, narrowed and not closed. Asked to move, the library moves when it
+/// takes the asking. One that holds more than it can write, to a server
+/// that takes none of it, takes nothing, and an asking left queued is taken
+/// by its next connection, which it then gives up, and what the client was
+/// writing to it (review 231b, finding 4). That it took a message earlier
+/// in the wait does not say it takes one now: it may have filled since.
+///
+/// A wait in which the library made another connection judges neither:
+/// the one before dropped this message with what it held, and the one
+/// made is not to be given up for it (review 231c, finding 4).
+async fn answered(
+    client: &async_nats::Client,
+    inbox: &str,
+    back: &mut async_nats::Subscriber,
+    sent: u64,
+) -> Heard {
+    use futures_util::StreamExt as _;
+
+    // What the library has taken of the client's published messages, and
+    // what the kernel has taken from the library, counted in the same
+    // bytes. A request is not in them, and its count is not read: where
+    // requests alone were taken late, the library has just filled, and
+    // would not take the asking. What moves a client that only asks is
+    // the message handed once more below, a publish (review 231b, finding
+    // 5; review 231c, finding 2).
+    let moved = || client.statistics().out_bytes.load(Ordering::Relaxed);
+    let connects = || client.statistics().connects.load(Ordering::Relaxed);
+    let connection = connects();
+    let message = || sent.to_be_bytes().to_vec().into();
+    // This one back, past any a slow server handed back late.
+    let back = async {
+        while let Some(message) = back.next().await {
+            if message.payload.as_ref() == sent.to_be_bytes() {
+                return Heard::Back;
+            }
+        }
+        Heard::Gone
+    };
+    let leaving = async {
+        let queued = client.publish(inbox.to_string(), message()).await.is_ok();
+        if queued {
+            let _ = client.flush().await;
+        }
+        queued
+    };
+    // Waits for room among what the client had queued, where that is full:
+    // a library that takes any of it makes room.
+    let once_more = async {
+        let _ = client.publish(inbox.to_string(), message()).await;
+    };
+    tokio::pin!(back, leaving, once_more);
+    let late = UNANSWERED / 8;
+    let (mut left, mut handed, before) = (false, false, moved());
+    let mut lately = before;
+    for (wait, within) in [UNANSWERED, UNANSWERED - late, late]
+        .into_iter()
+        .enumerate()
+    {
+        let last = wait == 2;
+        if last {
+            lately = moved();
+        }
+        let waited = tokio::time::timeout(within, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    heard = &mut back => break Some(heard),
+                    queued = &mut leaving, if !left => {
+                        // Not sent, so not judged: the next heartbeat is.
+                        if !queued {
+                            break Some(Heard::Back);
+                        }
+                        left = true;
+                        if wait == 0 {
+                            break None;
+                        }
+                    }
+                    _ = &mut once_more, if last && !handed => handed = true,
+                }
+            }
+        })
+        .await;
+        match waited {
+            Ok(Some(heard)) => return heard,
+            Ok(None) => {}
+            // Nothing taken and nothing written for the whole of it, the
+            // heartbeat's own message among what was not.
+            Err(_) if wait == 0 && !left && moved() == before => {
+                return if connects() == connection {
+                    Heard::Unwritten
+                } else {
+                    Heard::Back
+                };
+            }
             Err(_) => {}
         }
     }
-}
-
-/// The internal CA's certificate, a PEM file, where the deployment's
-/// internal TLS is on (the chart's `tls.internal.enabled`; ruling 1084).
-/// Every client in the runtime reads it: the broker's here, the database's
-/// and a front door's through meridian-changes' `tls`.
-pub const INTERNAL_TLS_CA: &str = "MERIDIAN_INTERNAL_TLS_CA";
-
-/// Split `nats://user:password@host` into what to present and where.
-///
-/// Taken from the URL rather than from a second setting, because that is where
-/// a broker's client expects it and a second way to pass a credential is a
-/// second place for it to be wrong. The client library does not read it from
-/// there itself, which is the kind of thing that fails as an authentication
-/// error naming no user at all.
-///
-/// A cluster of servers (step 3b, `broker.replicas: 3`) is every server, by
-/// its name, after the one credential: `nats://user:password@a:4222,b:4222`,
-/// each tried in turn and reconnected to when one is lost.
-///
-/// Its inboxes are made under its user's prefix, the only inboxes the broker
-/// grants that user (v31a, item 2; [`crate::inbox`]).
-fn credential_in(url: &str) -> (async_nats::ConnectOptions, Vec<String>) {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("nats", url));
-
-    let (options, hosts): (async_nats::ConnectOptions, &str) = match rest.rsplit_once('@') {
-        None => (async_nats::ConnectOptions::new(), rest),
-        Some((credential, hosts)) => {
-            let (user, password) = credential.split_once(':').unwrap_or((credential, ""));
-            (
-                async_nats::ConnectOptions::with_user_and_password(
-                    user.to_string(),
-                    password.to_string(),
-                )
-                .custom_inbox_prefix(crate::inbox::prefix(user)),
-                hosts,
-            )
-        }
-    };
-    let servers = hosts
-        .split(',')
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(|host| match host.split_once("://") {
-            Some(_) => host.to_string(),
-            None => format!("{scheme}://{host}"),
-        })
-        .collect();
-    // A server that does not answer is given as long as the heartbeat
-    // gives one, before the next is tried.
-    let options = options.connection_timeout(UNANSWERED);
-    (
-        with_internal_tls(options, std::env::var(INTERNAL_TLS_CA).ok()),
-        servers,
-    )
-}
-
-/// Over TLS, and only over TLS, where the deployment's internal TLS is on:
-/// each server verified against the internal CA by the name it was given.
-/// Only those names: a cluster's servers also tell a client each other's
-/// addresses, by IP, which no certificate names, and every server is named
-/// in the URL already.
-fn with_internal_tls(
-    options: async_nats::ConnectOptions,
-    ca: Option<String>,
-) -> async_nats::ConnectOptions {
-    match ca.filter(|path| !path.trim().is_empty()) {
-        None => options,
-        Some(ca) => options
-            .require_tls(true)
-            .add_root_certificates(std::path::PathBuf::from(ca))
-            .ignore_discovered_servers(),
+    if connects() != connection {
+        Heard::Back
+    } else if moved() == lately {
+        Heard::Unwritten
+    } else {
+        Heard::Silent(connection)
     }
-}
-
-/// The address without its credential, for anything anybody will read.
-fn redacted(url: &str) -> String {
-    let (_, servers) = credential_in(url);
-    servers.join(",")
 }
 
 impl Backend for NatsBackend {
@@ -1374,35 +1469,5 @@ mod bounded_tests {
             "{most} answered at once"
         );
         assert!(most > 1, "answered concurrently all the same: {most}");
-    }
-}
-
-#[cfg(test)]
-mod address_tests {
-    use super::*;
-
-    #[test]
-    fn one_server_or_every_server_of_a_cluster_with_one_credential() {
-        assert_eq!(
-            credential_in("nats://lake:pw@broker.ns.svc:4222").1,
-            vec!["nats://broker.ns.svc:4222".to_string()]
-        );
-        assert_eq!(
-            credential_in("nats://lake:pw@b-0.m:4222,b-1.m:4222,b-2.m:4222").1,
-            vec![
-                "nats://b-0.m:4222".to_string(),
-                "nats://b-1.m:4222".to_string(),
-                "nats://b-2.m:4222".to_string()
-            ]
-        );
-        assert_eq!(
-            credential_in("nats://127.0.0.1:4222").1,
-            vec!["nats://127.0.0.1:4222".to_string()]
-        );
-        // Never the credential, in anything said.
-        assert_eq!(
-            redacted("nats://lake:pw@b-0.m:4222,b-1.m:4222"),
-            "nats://b-0.m:4222,nats://b-1.m:4222"
-        );
     }
 }
