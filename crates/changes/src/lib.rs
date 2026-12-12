@@ -782,6 +782,10 @@ pub fn take_schema_lock(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the tests call the bus and wait on it with no transaction open (rule 1 binds transactions)"
+)]
 mod tests;
 
 /// A store's member's position in its record, for `read_after` (contract

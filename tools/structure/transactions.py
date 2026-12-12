@@ -6,12 +6,15 @@ text anywhere else, counted per file against the ratchet
 (`transactions_baseline`) while the stores move onto it: a file not listed
 may have none, and no row rises. And rule 1, a connection is held only
 while its own statements run: the helper module uses no bus, HTTP or timer,
-and a closure handed to it (`transaction::write(..)`, `transaction::read(..)`,
-their `_ending` forms) neither sleeps nor calls the bus."""
+a closure handed to it (`transaction::write(..)`, `transaction::read(..)`,
+their `_ending` and `_async` forms) neither sleeps nor calls the bus, and the
+helper's crate holds clippy's `disallowed-methods` to the same (its
+`clippy.toml` names each of `RULE_1`)."""
 
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 from .blocking import read_rows
@@ -24,7 +27,10 @@ STATEMENT = re.compile(r'"\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPO
 HELD = ("std::thread::sleep", "tokio::time::", "meridian_bus::", "async_nats::", "reqwest::", "hyper::")
 # A bus reached through a value (`bus.call(..)`, `self.bus.publish(..)`).
 BUS_VALUE = re.compile(r"\bbus\s*\.\s*\w+\s*\(")
-CALL = re.compile(r"\btransaction\s*::\s*(?:write|read)(?:_ending)?\s*\(")
+CALL = re.compile(r"\btransaction\s*::\s*(?:write|read)(?:_ending|_async)?\s*\(")
+# Rule 1's clippy half, crate-wide in the helper's crate (coordinator,
+# 2026-12-11): what its `clippy.toml` disallows, at the least.
+RULE_1 = ("std::thread::sleep", "tokio::time::sleep", "meridian_bus::Bus::call")
 HEADER = ("# S6: each file's transactions opened outside the one helper "
           "(tools/code_structure.py transactions).\n# Lowered as each store moves onto it; never raised, "
           "and a file not listed has none (CLAUDE.md, \"Code structure\").\n")
@@ -161,6 +167,7 @@ def check_transactions(root: Path, cfg: dict, write: bool = False) -> list[str]:
             failures.append(f"S6: {path} opens {found.get(path, 0)} transactions itself, below its {n}: lower "
                             f"{cfg['transactions_baseline']} (`python3 tools/code_structure.py transactions "
                             "--write`) with a `Baseline-Change:` trailer")
+    failures += check_clippy(root, helper)
     files = shipped_code(root)
     code = files.get(helper, ("", ""))[1]
     named = sorted(set(bindings(code)[0].values()))
@@ -175,3 +182,20 @@ def check_transactions(root: Path, cfg: dict, write: bool = False) -> list[str]:
                 failures.append(f"S6: {path}:{line} uses {site} inside a transaction: a connection is held "
                                 "only while its own statements run; wait, sleep or call the bus before or after")
     return failures
+
+
+def check_clippy(root: Path, helper: str) -> list[str]:
+    """Rule 1's clippy half: the helper's crate's `clippy.toml` (beside its
+    manifest, the file clippy reads for that crate) disallows each of
+    `RULE_1`."""
+    at = Path(helper.split("/src/")[0]) / "clippy.toml"
+    if not (root / at).is_file():
+        return [f"S6: {at} is not a file here: the helper's crate holds clippy's disallowed-methods to rule 1 "
+                f"({', '.join(RULE_1)})"]
+    try:
+        named = tomllib.loads((root / at).read_text(encoding="utf-8")).get("disallowed-methods", [])
+    except tomllib.TOMLDecodeError as failed:
+        return [f"S6: {at} does not parse: {failed}"]
+    held = {entry if isinstance(entry, str) else entry.get("path") for entry in named}
+    return [f"S6: {at} does not disallow {path}: a held connection waits on nothing but its own statements (rule 1)"
+            for path in RULE_1 if path not in held]

@@ -187,6 +187,10 @@ fn own_login_answers(config: &postgres::Config, serving: &Serving) -> bool {
                 );
                 return false;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "waiting at start for the component's own login, before any connection is held"
+            )]
             std::thread::sleep(Duration::from_secs(2));
         }
     })
