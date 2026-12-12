@@ -840,6 +840,8 @@ fn listing_line_json(listing: &meridian_domain::v1::PluginListing) -> Value {
         // Contract v26 (W8.10; ruling 274): in place of the notice.
         "reviewed": listing.reviewed || listing.versions.iter().any(|v| v.reviewed),
         "terms_url": crate::notice::terms_url(&listing.terms_url),
+        // v32 item 20: its installs under way and the last failed.
+        "install_jobs": listing.install_jobs.iter().map(crate::registry::install_jobs::install_json).collect::<Vec<_>>(),
     })
 }
 
@@ -2728,17 +2730,28 @@ impl Context<'_> {
         if !problems.is_empty() {
             return (problems.refusal(), DEPLOYMENT_ADMIN.into());
         }
+        // A job (v32 item 20): answered once started; read_registry_plugin
+        // shows it under way, then ended or failed.
         match self
-            .deployment_act::<PluginVersion>(
+            .deployment_act::<meridian_domain::v1::PluginInstall>(
                 crate::registry::INSTALL_PLUGIN,
                 "meridian.v1.InstallPluginRequest",
                 request,
-                crate::registry::INSTALLING,
+                crate::registry::install_jobs::STARTING,
             )
             .await
         {
-            Ok(version) => (
-                json!({"outcome": "made", "data": version_json(&version)}),
+            Ok(install) => (
+                json!({
+                    "outcome": if install.state
+                        == meridian_domain::v1::PluginInstallState::Installed as i32
+                    {
+                        "unchanged"
+                    } else {
+                        "made"
+                    },
+                    "data": crate::registry::install_jobs::install_json(&install),
+                }),
                 DEPLOYMENT_ADMIN.into(),
             ),
             Err(refusal) => (refusal, DEPLOYMENT_ADMIN.into()),
