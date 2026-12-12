@@ -11,6 +11,7 @@ use meridian_domain::v1::{
     InstallPackRequest, ListRegistryPacksReply, ListRegistryPacksRequest, PackInstall,
     PackMemberState, PackStatus, ReadPackRequest, RemovePackRequest, UpdatePackRequest,
 };
+use prost::Message;
 use serde_json::json;
 
 use super::*;
@@ -826,4 +827,137 @@ async fn a_pack_job_carried_on_after_a_restart_keeps_the_bound_it_began_with() {
         snaptrade.reason
     );
     assert_eq!(catalogue(&after).await.versions.len(), 1);
+}
+
+/// A single install of `version` asked, answered at once with its job.
+async fn single_install(h: &Harness, version: &str) {
+    let _: meridian_domain::v1::PluginInstall = ask(
+        h,
+        crate::plugins::registry::INSTALL_PLUGIN,
+        "meridian.v1.InstallPluginRequest",
+        meridian_domain::v1::InstallPluginRequest {
+            listing: LISTING.into(),
+            version: version.into(),
+            registry: "community".into(),
+            note: NOTE.into(),
+            pack: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// The first copy held let go (the stand-in's hold is first come, first
+/// served), and its single install followed to its end.
+async fn first_copy_ends(h: &Harness) {
+    h.platform
+        .copy_held
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .add_permits(1);
+    for _ in 0..150 {
+        if tokio::task::block_in_place(|| h.store.plugin_install_jobs())
+            .unwrap()
+            .is_empty()
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the single install never ended");
+}
+
+async fn until_copies_asked(h: &Harness, copies: usize) {
+    for _ in 0..150 {
+        if h.platform.copies_asked() >= copies {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{copies} copies were never asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_another_install_recorded_meanwhile_reads_installed_not_failed() {
+    // review-d4-pr1 F6: a pack's member copying the version a single install
+    // was copying lost the record and was failed "installed already".
+    let h = harness();
+    publish(&h, 1, members_v1());
+    pull(&h).await;
+    h.platform.hold_copies();
+    single_install(&h, "1.4.0").await;
+    install(&h, 1, &[LISTING]).await.unwrap();
+    until_copies_asked(&h, 2).await;
+    first_copy_ends(&h).await;
+    h.platform.release_copies();
+    let status = settled(&h).await;
+    let snaptrade = member(&status, LISTING);
+    assert_eq!(
+        snaptrade.state,
+        PackMemberState::Installed as i32,
+        "{}",
+        snaptrade.reason
+    );
+    let held = changes(&h).await;
+    assert_eq!(
+        held[0]
+            .members
+            .iter()
+            .find(|m| m.listing == LISTING)
+            .unwrap()
+            .state,
+        PackMemberState::Installed as i32,
+        "the record names it installed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_all_s_fetch_another_install_recorded_meanwhile_is_not_a_failure() {
+    // review-d4-pr1 F6, UpdatePack's fetch.
+    let h = harness();
+    installed(&h).await;
+    list_version_1_5(&h, &["custody"]);
+    pull(&h).await;
+    h.platform.hold_copies();
+    single_install(&h, "1.5.0").await;
+    let asking = Arc::clone(&h.bus);
+    let update = tokio::spawn(async move {
+        asking
+            .call_for(
+                UPDATE_PACK,
+                "meridian.v1.UpdatePackRequest",
+                UpdatePackRequest {
+                    pack: PACK.into(),
+                    note: "Monthly update.".into(),
+                }
+                .encode_to_vec(),
+                None,
+                None,
+                ADA,
+            )
+            .await
+    });
+    until_copies_asked(&h, 3).await;
+    first_copy_ends(&h).await;
+    h.platform.release_copies();
+    let (_, bytes) = update.await.unwrap().unwrap();
+    let updated = PackStatus::decode(&bytes[..]).unwrap();
+    assert_eq!(member(&updated, LISTING).installed_version, "1.5.0");
+    let held = changes(&h).await;
+    let recorded = held
+        .last()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.listing == LISTING)
+        .unwrap()
+        .clone();
+    assert_ne!(
+        recorded.state,
+        PackMemberState::Failed as i32,
+        "the pack_updated record: {}",
+        recorded.reason
+    );
 }

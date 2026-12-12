@@ -905,7 +905,7 @@ impl Plugins {
         if held_already {
             return installed;
         }
-        match self.install_version(
+        let outcome = self.install_version(
             &member.listing,
             &version.version,
             &version.registry,
@@ -913,8 +913,9 @@ impl Plugins {
             envelope,
             &pack.pack,
             within,
-        ) {
-            Ok(_) => installed,
+        );
+        match self.or_installed_meanwhile(&member.listing, &version.version, outcome.map(|_| ())) {
+            Ok(()) => installed,
             Err(why) => {
                 tracing::warn!(
                     pack = pack.pack,
@@ -1129,8 +1130,10 @@ impl Plugins {
                 // only a version installed here).
                 let fetched = match self.listed_version_held(&member.listing, &target.version) {
                     Ok(Some(_)) => Ok(()),
-                    _ => self
-                        .install_version(
+                    _ => self.or_installed_meanwhile(
+                        &member.listing,
+                        &target.version,
+                        self.install_version(
                             &member.listing,
                             &target.version,
                             &target.registry,
@@ -1140,6 +1143,7 @@ impl Plugins {
                             self.install_most(),
                         )
                         .map(|_| ()),
+                    ),
                 };
                 match fetched.and_then(|()| {
                     self.update(
@@ -1193,17 +1197,19 @@ impl Plugins {
         if !newer(&target.version, &status.installed_version) {
             return None;
         }
+        let outcome = self.install_version(
+            &member.listing,
+            &target.version,
+            &target.registry,
+            note,
+            envelope,
+            pack,
+            self.install_most(),
+        );
         Some(
-            match self.install_version(
-                &member.listing,
-                &target.version,
-                &target.registry,
-                note,
-                envelope,
-                pack,
-                self.install_most(),
-            ) {
-                Ok(_) => PackMemberStatus {
+            match self.or_installed_meanwhile(&member.listing, &target.version, outcome.map(|_| ()))
+            {
+                Ok(()) => PackMemberStatus {
                     installed_version: target.version.clone(),
                     reason: String::new(),
                     ..status.clone()

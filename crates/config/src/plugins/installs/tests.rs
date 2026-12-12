@@ -420,7 +420,11 @@ async fn a_restart_carries_on_every_job_at_once_each_ending_in_one_record() {
         ],
         "the second job ran while the first's copy was held"
     );
-    assert!(!others[1].reason.contains("bound"), "{:?}", others[1].reason);
+    assert!(
+        !others[1].reason.contains("bound"),
+        "{:?}",
+        others[1].reason
+    );
     after.platform.release_copies();
     ended(&after).await;
     assert_eq!(after.platform.copies_asked(), 1, "one copy");
@@ -432,7 +436,10 @@ async fn a_restart_carries_on_every_job_at_once_each_ending_in_one_record() {
 }
 
 /// The listing's installs once `ready` holds of them, or as they last read.
-async fn installs_until(h: &Harness, ready: impl Fn(&[PluginInstall]) -> bool) -> Vec<PluginInstall> {
+async fn installs_until(
+    h: &Harness,
+    ready: impl Fn(&[PluginInstall]) -> bool,
+) -> Vec<PluginInstall> {
     let mut shown = installs(h).await;
     for _ in 0..100 {
         if ready(&shown) {

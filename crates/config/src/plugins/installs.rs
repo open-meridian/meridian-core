@@ -206,6 +206,21 @@ impl Plugins {
             .cloned())
     }
 
+    /// An install that failed while another path recorded the version
+    /// meanwhile -- a single install, a pack's member, an update's fetch, a
+    /// bundle -- is installed, not failed: every install path reads it so.
+    pub(super) fn or_installed_meanwhile(
+        &self,
+        listing: &str,
+        version: &str,
+        outcome: Result<(), String>,
+    ) -> Result<(), String> {
+        outcome.or_else(|why| match self.listed_version_held(listing, version) {
+            Ok(Some(_)) => Ok(()),
+            _ => Err(why),
+        })
+    }
+
     /// The longest a whole install may take here.
     pub(super) fn install_most(&self) -> Duration {
         self.registries
@@ -411,15 +426,7 @@ impl Plugins {
                 )
                 .map(|_| ()),
         };
-        // An install that completed meanwhile by another path -- a pack's
-        // member, a bundle -- is installed, not failed.
-        let outcome =
-            outcome.or_else(
-                |why| match self.listed_version_held(&job.listing, &job.version) {
-                    Ok(Some(_)) => Ok(()),
-                    _ => Err(why),
-                },
-            );
+        let outcome = self.or_installed_meanwhile(&job.listing, &job.version, outcome);
         let now_ns = self.clock.now_ns();
         let (owed, ended) = match outcome {
             Ok(()) => (
@@ -529,13 +536,14 @@ impl Plugins {
             None if stale(job, most, now_ns) => Some(PluginInstall {
                 state: PluginInstallState::Failed as i32,
                 reason: no_job_carries_it(most),
-                finished_at_ns: job.started_at_ns.saturating_add(
-                    i64::try_from(most.as_nanos()).unwrap_or(i64::MAX),
-                ),
+                finished_at_ns: job
+                    .started_at_ns
+                    .saturating_add(i64::try_from(most.as_nanos()).unwrap_or(i64::MAX)),
                 ..as_answered(job)
             }),
-            None => (job.under_way() || !held(&job.listing, &job.version))
-                .then(|| as_answered(job)),
+            None => {
+                (job.under_way() || !held(&job.listing, &job.version)).then(|| as_answered(job))
+            }
         };
         for listing in listings.iter_mut() {
             listing.install_jobs = jobs
