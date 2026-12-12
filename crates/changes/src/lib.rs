@@ -42,6 +42,7 @@ pub mod captured;
 #[cfg(feature = "scratch")]
 pub mod conformance;
 pub mod databases;
+pub mod generation;
 pub mod group_commit;
 pub mod groups;
 pub mod integrity;
