@@ -302,7 +302,7 @@ async fn authorize(
     }
     let field = |name: &str| asked.get(name).map(String::as_str).unwrap_or_default();
     if let Some(instance) = field("client_id").strip_prefix(AGENT_CLIENT_PREFIX) {
-        return agent::authorize(&app, instance, now).await;
+        return agent::authorize(&app, instance, now);
     }
     let client = match app.delegations.client(field("client_id")).await {
         Ok(Some(client)) => client,
@@ -538,6 +538,11 @@ pub(super) async fn signed_in(
     };
     record_sign_in(app, subject, display_name, groups.clone(), now);
     super::afresh(app, subject, groups, now).await;
+    if let Some(instance) = asked.client.agent_of() {
+        if let Err(page) = agent::after_sign_in(app, instance).await {
+            return page;
+        }
+    }
     tracing::info!(subject, client_id = %asked.client.client_id, "signed in to consent to a client");
     consent_shown(app, id, &confirm, &asked, &person, false, now).await
 }
@@ -1491,8 +1496,8 @@ async fn decide(
     } else {
         None
     };
-    if asked.client.agent_of().is_some() {
-        return agent::decided(&app, &id, &confirm, consent, now).await;
+    if let Some(instance) = asked.client.agent_of() {
+        return agent::decided(&app, instance, &id, &confirm, consent, now).await;
     }
     let decided = match app.delegations.decide(&id, &confirm, consent, now).await {
         Ok(decided) => decided,
@@ -1528,48 +1533,21 @@ async fn decide(
 /// is issued on it, so at most ten minutes apart while the client works.
 async fn fresh(
     app: &App,
-    mut delegation: Delegation,
+    delegation: Delegation,
     now: i64,
 ) -> Result<Result<Delegation, Refusal>, Response> {
-    let id = delegation.id.clone();
-    let gone = |why: &'static str| {
-        let id = id.clone();
-        async move {
-            app.delegations
-                .revoke(&id, "dashboard", why, now)
-                .await
-                .map_err(unavailable)?;
-            Ok::<_, Response>(Err(Refusal::Revoked))
-        }
-    };
-    match crate::present::of(app, &delegation.subject).await {
-        crate::present::Present::Found(groups) => {
-            if groups != delegation.directory_groups || app.directory.is_some() {
-                app.delegations
-                    .groups_read(&id, groups.clone(), now)
-                    .await
-                    .map_err(unavailable)?;
-                if app.directory.is_some() {
-                    delegation.groups_read_at_ns = now;
-                }
-                delegation.directory_groups = groups;
-            }
-        }
-        crate::present::Present::Gone(why) => return gone(why).await,
-        crate::present::Present::Unreachable(failed) => {
+    match crate::present::delegation_now(app, delegation, groups_bound(app), now).await {
+        Ok(decided) => Ok(decided),
+        Err(crate::present::NotRead::Store(failed)) => Err(unavailable(failed)),
+        Err(crate::present::NotRead::Directory(failed)) => {
             tracing::warn!(%failed, "a delegation's groups could not be read again");
-            return Err(oauth_error(
+            Err(oauth_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
                 &failed,
-            ));
+            ))
         }
-        crate::present::Present::NotAsked => {}
     }
-    Ok(match delegation.refusal(now, groups_bound(app)) {
-        Some(refusal) => Err(refusal),
-        None => Ok(delegation),
-    })
 }
 
 /// RFC 6749's token endpoint, for a code or a refresh token. Every answer

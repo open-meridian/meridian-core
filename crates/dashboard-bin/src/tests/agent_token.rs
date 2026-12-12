@@ -38,7 +38,10 @@ use tower::ServiceExt;
 
 use crate::accounts::Accounts as _;
 use crate::admin::App;
-use crate::delegation::{Covers, Grant, Refusal as Refused, Resource, DAY_NS};
+use crate::delegation::{
+    CallsOf, Client, Covers, Delegation, DelegationChange, DelegationStore, Delegations, Grant,
+    InMemory, Refusal as Refused, Resource, Token, ToolCall, DAY_NS,
+};
 use crate::plugins::Plugins;
 use crate::records::RecordsCache;
 use crate::router::router;
@@ -135,6 +138,11 @@ fn catalogue(bus: &Bus, declares: Arc<AtomicBool>, fails: Arc<AtomicBool>) {
 }
 
 async fn harness() -> Harness {
+    harness_keeping(Delegations::default()).await
+}
+
+/// The harness, its delegations kept by `delegations`.
+async fn harness_keeping(delegations: Delegations) -> Harness {
     let key = SigningKey::from_bytes(&rand::random());
     // One bus: the sidecar sends as desk-1, and the dashboard answers it.
     let bus = Arc::new(Bus::single(
@@ -201,7 +209,7 @@ async fn harness() -> Harness {
                 wizard: Arc::new(crate::first_run::WizardSession::default()),
                 records,
                 sessions: Arc::default(),
-                delegations: Arc::new(crate::delegation::Delegations::default()),
+                delegations: Arc::new(delegations),
                 public_url: String::new(),
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
                 bus: Arc::clone(&bus),
@@ -719,11 +727,11 @@ async fn told_to_connect(h: &Harness) -> String {
     }
 }
 
-/// Ada follows `connect_url` and signs in: the consent page, its request
-/// and its confirm.
-async fn consenting(app: &Arc<App>, connect_url: &str) -> (String, String, String) {
-    let (status, _, page) = get(app, connect_url).await;
-    assert_eq!(status, 200, "{page}");
+/// Ada follows `connect_url`, is answered the sign-in page as for any
+/// client, and signs in: what she is answered then.
+async fn signed_in_at(app: &Arc<App>, connect_url: &str) -> (u16, String) {
+    let (status, sent_to, page) = get(app, connect_url).await;
+    assert_eq!((status, sent_to), (200, None), "{connect_url}: {page}");
     assert!(page.contains("Sign in to allow a client"), "{page}");
     let id = hidden(&page, "authorize");
     let (status, _, page) = post(
@@ -732,6 +740,13 @@ async fn consenting(app: &Arc<App>, connect_url: &str) -> (String, String, Strin
         format!("name=ada&password=correct+horse+battery&authorize={id}"),
     )
     .await;
+    (status, page)
+}
+
+/// Ada follows `connect_url` and signs in: the consent page, its request
+/// and its confirm.
+async fn consenting(app: &Arc<App>, connect_url: &str) -> (String, String, String) {
+    let (status, page) = signed_in_at(app, connect_url).await;
     assert_eq!(status, 200, "{page}");
     (hidden(&page, "request"), hidden(&page, "confirm"), page)
 }
@@ -812,10 +827,13 @@ async fn a_swept_agent_client_is_registered_again_at_consent_and_at_the_next_iss
     // A day and more on, nobody consented: swept.
     h.app.delegations.sweep(now() + 2 * DAY_NS).await.unwrap();
     assert!(agent_client(&h).await.is_none(), "swept");
-    // The day-old connect_url still leads to the sign-in and the consent.
-    let (status, _, page) = get(&h.app, &connect_url).await;
-    assert_eq!(status, 200, "{page}");
-    assert!(page.contains("Sign in to allow a client"), "{page}");
+    // The day-old connect_url still leads to the sign-in and the consent,
+    // which registers it again once Ada has signed in.
+    let (_, _, page) = consenting(&h.app, &connect_url).await;
+    assert!(
+        page.contains("The agent of the plugin <strong>desk-1</strong>"),
+        "{page}"
+    );
     assert!(
         agent_client(&h).await.is_some(),
         "registered again at the consent"
@@ -840,9 +858,9 @@ async fn an_id_for_an_instance_with_no_agent_registers_nothing() {
         "/oauth/authorize?client_id=mdc_agent.Not%20One",
         "/oauth/authorize?client_id=mdc_agent.",
     ] {
-        let (status, sent_to, page) = get(&h.app, typed).await;
+        // Answered as for any agent before the sign-in (G6); told after it.
+        let (status, page) = signed_in_at(&h.app, typed).await;
         assert_eq!(status, 400, "{typed}: {page}");
-        assert_eq!(sent_to, None);
         assert!(page.contains("no agent to connect"), "{page}");
     }
     assert!(agent_client(&h).await.is_none());
@@ -951,4 +969,208 @@ async fn the_catalogue_unread_is_unavailable_with_no_reason_and_a_retry_after_of
     assert_eq!(status.code(), Code::Unavailable, "{status:?}");
     let said = refusal(&status);
     assert_eq!((said.reason, said.retry_after_seconds), (0, 1), "{said:?}");
+}
+
+// ── The second review's points (G1, G2, G5, G6) ───────────────────────────
+
+/// G6: before anybody signs in, the GET answers every `mdc_agent.` ID alike
+/// -- an instance running an agent, an ID naming no instance, one naming
+/// nothing, the catalogue away -- and registers nothing; the agent check
+/// runs once a person has signed in.
+#[tokio::test(flavor = "multi_thread")]
+async fn before_sign_in_every_agent_id_is_answered_alike_and_nothing_is_registered() {
+    let h = harness().await;
+    for typed in [
+        "mdc_agent.desk-1",
+        "mdc_agent.ops-9",
+        "mdc_agent.Not%20One",
+        "mdc_agent.",
+    ] {
+        let (status, sent_to, page) =
+            get(&h.app, &format!("/oauth/authorize?client_id={typed}")).await;
+        assert_eq!((status, sent_to), (200, None), "{typed}: {page}");
+        assert!(
+            page.contains("Sign in to allow a client"),
+            "{typed}: {page}"
+        );
+    }
+    h.catalogue_fails.store(true, Ordering::SeqCst);
+    let (status, _, page) = get(&h.app, "/oauth/authorize?client_id=mdc_agent.desk-1").await;
+    assert_eq!(
+        status, 200,
+        "the catalogue is not read before a sign-in: {page}"
+    );
+    assert!(
+        agent_client(&h).await.is_none(),
+        "nothing registered before a sign-in"
+    );
+}
+
+/// G1: the client registered at the first issue, a day ago less a minute
+/// when Ada signs in, is swept before she presses Allow: Allow registers it
+/// again before spending her authorisation, and the agent is connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_registers_the_agents_client_again_where_the_sweep_took_it_after_sign_in() {
+    let h = harness().await;
+    let connect_url = told_to_connect(&h).await;
+    let registered = now();
+    let at = |offset_ns: i64| {
+        h.clock.0.store(offset_ns, Ordering::SeqCst);
+        h.app.records.store(ada_records(), h.clock.now_ns());
+    };
+    at(DAY_NS - 60 * SECOND_NS);
+    let (request, confirm, _) = consenting(&h.app, &connect_url).await;
+    // The day is out: nobody consented to it, so the sweep removes it.
+    h.app
+        .delegations
+        .sweep(registered + DAY_NS + SECOND_NS)
+        .await
+        .unwrap();
+    assert!(agent_client(&h).await.is_none(), "swept");
+    at(DAY_NS + 60 * SECOND_NS);
+    let (status, sent_to, page) = post(
+        &h.app,
+        "/oauth/authorize",
+        format!("request={request}&confirm={confirm}&decision=allow&covers=everything&days=30"),
+    )
+    .await;
+    assert_eq!((status, sent_to), (200, None), "{page}");
+    assert!(page.contains("desk-1's agent is connected"), "{page}");
+    let client = agent_client(&h).await.expect("registered again at Allow");
+    assert!(client.consented);
+    assert!(h
+        .app
+        .delegations
+        .standing(ADA, "mdc_agent.desk-1", h.clock.now_ns())
+        .await
+        .unwrap()
+        .is_some_and(|delegation| delegation.live(h.clock.now_ns())));
+}
+
+/// G2 (requirement 7): an agent token issued on a delegation reads the
+/// person again, as `/oauth/token` does: their groups now are the
+/// delegation's, and a person no longer found has it revoked and is told to
+/// connect again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issue_reads_the_person_again_and_revokes_a_delegation_whose_person_is_gone() {
+    let h = harness().await;
+    let ada = connected(&h, ADA).await;
+    // Ada is put in the desk group since she consented.
+    h.app
+        .accounts
+        .as_ref()
+        .expect("accounts")
+        .put(&crate::accounts::LocalAccount {
+            name: "ada".into(),
+            display_name: "Ada".into(),
+            password_hash: crate::accounts::hash_password(PASSWORD).expect("hashed"),
+            groups: vec!["desk".into()],
+            created_at_ns: now(),
+            ..Default::default()
+        })
+        .expect("stored");
+    ask(&h, Some(&page_assertion(&h)), None)
+        .await
+        .expect("issued");
+    let read = h.app.delegations.delegation(&ada).await.unwrap().unwrap();
+    assert_eq!(read.directory_groups, vec!["desk".to_string()]);
+    // Bea's delegation, whose account this deployment no longer holds.
+    let bea = connected(&h, BEA).await;
+    let status = ask(&h, Some(&page(&h.key, BEA, INSTANCE, 0, |_| {})), None)
+        .await
+        .expect_err("refused: Bea is no longer found");
+    assert_eq!(
+        refusal(&status).reason,
+        RefusalReason::DelegationRequired as i32,
+        "{status:?}"
+    );
+    let gone = h.app.delegations.delegation(&bea).await.unwrap().unwrap();
+    assert!(gone.revoked.is_some(), "revoked");
+}
+
+/// What the delegations' table's driver says while one of its calls is
+/// away: never a reader's (batch o, o3).
+const DRIVER_SAID: &str = "connection to 10.0.0.7 reset by the table's host";
+
+/// The delegations' table in memory, whose call named in `away` fails with
+/// the driver's words.
+#[derive(Default)]
+struct Switched {
+    kept: InMemory,
+    away: Mutex<&'static str>,
+}
+
+macro_rules! switched {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        impl DelegationStore for Switched {
+            $(fn $name(&self, $($arg: $ty),*) -> $ret {
+                if *self.away.lock().unwrap() == stringify!($name) {
+                    return Err(DRIVER_SAID.into());
+                }
+                self.kept.$name($($arg),*)
+            })*
+        }
+    };
+}
+
+switched! {
+    register(client: &Client, max: usize) -> Result<bool, String>;
+    client(client_id: &str) -> Result<Option<Client>, String>;
+    grant(grant: &Grant, now_ns: i64) -> Result<Delegation, String>;
+    delegation(id: &str) -> Result<Option<Delegation>, String>;
+    issue(token: &Token) -> Result<(), String>;
+    token(fingerprint: &str) -> Result<Option<Token>, String>;
+    spend(fingerprint: &str, now_ns: i64) -> Result<bool, String>;
+    revoke(id: &str, by: &str, why: &str, now_ns: i64) -> Result<bool, String>;
+    revoke_person(subject: &str, by: &str, why: &str, now_ns: i64) -> Result<usize, String>;
+    of_person(subject: &str, now_ns: i64) -> Result<Vec<Delegation>, String>;
+    holders(now_ns: i64) -> Result<Vec<(String, String, usize)>, String>;
+    used(id: &str, now_ns: i64) -> Result<(), String>;
+    refused(id: &str, why: &str, now_ns: i64) -> Result<(), String>;
+    backfill_acting(id: &str, acting: &[String], now_ns: i64) -> Result<(), String>;
+    narrowed() -> Result<Vec<Delegation>, String>;
+    rewrite(id: &str, from: &Covers, to: &Covers, now_ns: i64) -> Result<bool, String>;
+    changes(id: &str) -> Result<Vec<DelegationChange>, String>;
+    groups_read(id: &str, groups: &[String], now_ns: i64) -> Result<(), String>;
+    signed_in(subject: &str, groups: &[String], now_ns: i64) -> Result<(), String>;
+    sweep(now_ns: i64) -> Result<(), String>;
+    removals_owed(now_ns: i64) -> Result<usize, String>;
+    record_call(call: &ToolCall) -> Result<(), String>;
+    calls(of: &CallsOf, limit: usize) -> Result<Vec<ToolCall>, String>;
+}
+
+/// A page refusing for now: 503, in the fixed sentence, and never the
+/// driver's words.
+fn refused_for_now(status: u16, page: &str) {
+    assert_eq!(status, 503, "{page}");
+    assert!(page.contains("could not be read just now"), "{page}");
+    assert!(!page.contains(DRIVER_SAID), "the driver's words: {page}");
+}
+
+/// G5: the consent's two error pages -- the client not read, the consent
+/// not kept -- say the store is away in the fixed sentence, never what its
+/// driver said.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_consents_error_pages_never_show_the_stores_words() {
+    let table = Arc::new(Switched::default());
+    let h = harness_keeping(Delegations::keeping(
+        Arc::clone(&table) as Arc<dyn DelegationStore>
+    ))
+    .await;
+    let connect_url = told_to_connect(&h).await;
+    // The client not read, once Ada has signed in.
+    *table.away.lock().unwrap() = "client";
+    let (status, page) = signed_in_at(&h.app, &connect_url).await;
+    refused_for_now(status, &page);
+    // The consent not kept, at Allow.
+    *table.away.lock().unwrap() = "";
+    let (request, confirm, _) = consenting(&h.app, &connect_url).await;
+    *table.away.lock().unwrap() = "grant";
+    let (status, _, page) = post(
+        &h.app,
+        "/oauth/authorize",
+        format!("request={request}&confirm={confirm}&decision=allow&covers=everything&days=30"),
+    )
+    .await;
+    refused_for_now(status, &page);
 }
