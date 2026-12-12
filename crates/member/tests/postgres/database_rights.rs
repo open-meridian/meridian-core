@@ -372,6 +372,10 @@ fn differences(
             if *owner == login {
                 continue;
             }
+            // INTERIM(v32): the ownership record's tables, sequence and functions are narrowed to its functions for the seat holders (B1 PR 2), which the contract's table does not say yet; compared again once contract 32's rights row is vendored
+            if of_the_ownership_record(object) {
+                continue;
+            }
             let privileges = KINDS.iter().find(|(k, _)| k == kind).unwrap().1;
             let given = grants.get(kind.as_str()).cloned().unwrap_or_default();
             let holds = held.get(&(kind.clone(), object.clone()));
@@ -404,6 +408,14 @@ fn differences(
             )
         })
         .collect()
+}
+
+/// Whether `object` (a table, sequence or function, as `objects` names it)
+/// is the ownership record's: named `ownership_`, in any schema.
+fn of_the_ownership_record(object: &str) -> bool {
+    let name = object.split('(').next().unwrap_or(object);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.starts_with("ownership_")
 }
 
 /// The table and the provisioned database agree: every login's effective
@@ -647,5 +659,42 @@ fn a_components_login_cannot_write_the_ownership_record() {
         called.err().and_then(|failed| failed.code().cloned()),
         Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
         "the dashboard, no seat holder, called the raise"
+    );
+}
+
+/// review-b1-pr1 F1, ruled (B1 PR 2): no component's login holds a right on
+/// the ownership record's tables or its epoch sequence; a seat holder's
+/// login reads and raises it through its functions only, and the
+/// dashboard's, no seat holder, cannot call them.
+#[test]
+fn a_seat_holders_login_reaches_the_record_only_through_its_functions() {
+    use meridian_changes::generation::{generation, landed};
+    let deployed = deployed("seat");
+    let refused = |said: Result<u64, postgres::Error>| {
+        said.err().and_then(|failed| failed.code().cloned())
+            == Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    };
+    for holder in meridian_changes::serving::SEAT_HOLDERS {
+        let name = meridian_changes::serving::login_of(holder);
+        let mut client = deployed.login(&name, SERVING_PASSWORD);
+        assert_eq!(
+            generation(&mut client).ok(),
+            Some(1),
+            "{name} reads the generation"
+        );
+        assert_eq!(landed(&mut client, 2, None), Ok(false), "{name} reads back");
+        assert!(
+            refused(client.execute("SELECT generation FROM ownership_generation", &[])),
+            "{name} read the record's table"
+        );
+        assert!(
+            refused(client.execute("SELECT nextval('ownership_epoch')", &[])),
+            "{name} minted an epoch outside the record's functions"
+        );
+    }
+    let mut dashboard = deployed.login("meridian_dashboard", SERVING_PASSWORD);
+    assert!(
+        refused(dashboard.execute("SELECT ownership_generation_read()", &[])),
+        "the dashboard, no seat holder, read the record"
     );
 }

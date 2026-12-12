@@ -1726,6 +1726,9 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
         })?;
     }
 
+    // The ownership record is no component's to write: its functions only.
+    meridian_changes::serving::narrow_the_record(&mut client, &role)?;
+
     tracing::info!(%role, %schema, "the serving role may read and write what was migrated");
     Ok(())
 }

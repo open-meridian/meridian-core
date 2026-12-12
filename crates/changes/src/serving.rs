@@ -50,6 +50,11 @@ pub const COMPONENTS: [&str; 6] = [
     "dashboard",
 ];
 
+/// The components whose logins hold a seat in the ownership record (M2 2.1,
+/// decision 18): each may call the record's functions, and none holds a
+/// right on its tables. The dashboard holds no seat.
+pub const SEAT_HOLDERS: [&str; 5] = ["lake", "bor", "instrument", "street", "conductor"];
+
 /// How long a serving session's statement runs before it is cancelled.
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -272,6 +277,77 @@ pub fn ensure_logins(
                 STATEMENT_TIMEOUT.as_secs()
             ))
             .map_err(|failed| format!("{login} could not be made: {}", described(&failed)))?;
+    }
+    Ok(())
+}
+
+/// The ownership record's rights narrowed (review-b1-pr1 F1, ruled for B1
+/// PR 2; M2 2.1; the restore orchestrator 5.1): after the serving role is
+/// granted every table, sequence and function of `client`'s current schema,
+/// every right on the record's tables and sequence (`ownership_*`) and
+/// EXECUTE on its functions are taken from `serving_role`, and EXECUTE on
+/// the functions is granted to each seat holder's login the database holds
+/// (one somebody else's administrator has not made yet raises nothing, and
+/// connects as the serving role, which cannot). Run by the record's owner,
+/// the migrating role; `serving_role` is an identifier the caller quoted.
+/// Idempotent, and a no-op where the schema holds no record.
+pub fn narrow_the_record(client: &mut postgres::Client, serving_role: &str) -> Result<(), String> {
+    let read = |client: &mut postgres::Client, query: &str| -> Result<Vec<String>, String> {
+        client
+            .query(query, &[])
+            .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+            .map_err(|failed| {
+                format!(
+                    "the ownership record's objects could not be read: {}",
+                    described(&failed)
+                )
+            })
+    };
+    let relations = read(
+        client,
+        "SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE ' ELSE 'TABLE ' END
+                || format('%I.%I', n.nspname, c.relname)
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema() AND c.relname LIKE 'ownership\\_%'
+            AND c.relkind IN ('r', 'p', 'S')
+          ORDER BY 1",
+    )?;
+    let functions = read(
+        client,
+        "SELECT format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid))
+           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = current_schema() AND p.proname LIKE 'ownership\\_%'
+          ORDER BY 1",
+    )?;
+    let holders: Vec<String> = SEAT_HOLDERS.iter().map(|c| login_of(c)).collect();
+    let held: Vec<String> = client
+        .query(
+            "SELECT rolname::text FROM pg_roles WHERE rolname = ANY($1) ORDER BY 1",
+            &[&holders],
+        )
+        .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+        .map_err(|failed| {
+            format!(
+                "the seat holders' logins could not be looked for: {}",
+                described(&failed)
+            )
+        })?;
+    let mut statements: Vec<String> = relations
+        .iter()
+        .map(|relation| format!("REVOKE ALL ON {relation} FROM {serving_role}"))
+        .collect();
+    for function in &functions {
+        statements.push(format!(
+            "REVOKE ALL ON FUNCTION {function} FROM {serving_role}"
+        ));
+        for login in &held {
+            statements.push(format!("GRANT EXECUTE ON FUNCTION {function} TO {login}"));
+        }
+    }
+    for statement in statements {
+        client
+            .batch_execute(&statement)
+            .map_err(|failed| format!("{statement}: {}", described(&failed)))?;
     }
     Ok(())
 }
