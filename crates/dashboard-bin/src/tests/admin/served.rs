@@ -1449,6 +1449,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
             move |envelope| {
                 let asked = SetAccountAttributeRequest::decode(&envelope.payload[..])
                     .map_err(|e| e.to_string())?;
+                keyed(&asked.idempotency_key)?;
                 let mut held = book.lock().unwrap();
                 if !held.iter().any(|a| a.account_id == asked.account_id) {
                     held.push(AccountAttributes {
@@ -1533,6 +1534,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
                 let asked =
                     meridian_domain::v1::SetLocalRecordOrdersRequest::decode(&envelope.payload[..])
                         .map_err(|e| e.to_string())?;
+                keyed(&asked.idempotency_key)?;
                 let mut held = local.lock().unwrap();
                 held.allows_local_record_orders = asked.allows_local_record_orders;
                 Ok(("".into(), held.encode_to_vec()))
@@ -2698,6 +2700,7 @@ async fn serve_a_plugins_settings_pages_for_a_browser() {
         bus.serve(crate::tools::resilience::MOVE_ACCOUNT, move |envelope| {
             let asked = meridian_domain::v1::MoveAccountRequest::decode(&envelope.payload[..])
                 .map_err(|e| e.to_string())?;
+            keyed(&asked.idempotency_key)?;
             Ok((
                 "meridian.v1.MoveAccountReply".into(),
                 MoveAccountReply {
@@ -3792,4 +3795,13 @@ fn registry_listings() -> Vec<meridian_domain::v1::PluginListing> {
         ));
     }
     listings
+}
+
+/// The book refuses a command with no key (M8 3.7): the fake book does so
+/// already, so a page or tool that sends one unkeyed fails here.
+fn keyed(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("idempotency_key: a book command carries its key".into());
+    }
+    Ok(())
 }

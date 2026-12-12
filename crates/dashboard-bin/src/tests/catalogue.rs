@@ -1308,6 +1308,9 @@ async fn the_moves_the_split_and_the_resilience_read_are_a_deployment_admins_fro
         .serve("platform.book.command.move-account", move |envelope| {
             stamped(&envelope)?;
             let request = domain::MoveAccountRequest::decode(&envelope.payload[..]).unwrap();
+            if request.idempotency_key.is_empty() {
+                return Err("idempotency_key: a book command carries its key (M8 3.7)".into());
+            }
             note(
                 &accounting,
                 "account move",

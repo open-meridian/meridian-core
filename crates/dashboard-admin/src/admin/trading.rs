@@ -429,7 +429,7 @@ pub fn request(
         value: value as i32,
         reason: reason.to_string(),
         setter_level: level as i32,
-        idempotency_key: String::new(),
+        idempotency_key: crate::act_key(),
     })
 }
 
@@ -678,6 +678,25 @@ mod tests {
             deployment_admin: true,
             ..Default::default()
         }
+    }
+
+    /// M8 open point 20: each act's request carries a key of its own,
+    /// composed from nothing about who acts.
+    #[test]
+    fn each_instruction_request_carries_a_key_of_its_own() {
+        let target = TradingInstructionTarget {
+            all_accounts: true,
+            ..Default::default()
+        };
+        let keys: Vec<String> = (0..2)
+            .map(|_| {
+                request(&admin(), target.clone(), TradingInstructionValue::Stop, "halt")
+                    .unwrap()
+                    .idempotency_key
+            })
+            .collect();
+        assert_eq!(keys[0].len(), 32, "{keys:?}");
+        assert_ne!(keys[0], keys[1]);
     }
 
     #[test]

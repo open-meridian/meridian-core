@@ -1160,7 +1160,7 @@ async fn move_account(
             account_id,
             target_partition,
             reason: asked.note,
-            idempotency_key: String::new(),
+            idempotency_key: crate::act_key(),
         },
         Duration::from_secs(20),
     )
