@@ -383,7 +383,7 @@ impl PostgresStore {
     ) -> Result<()> {
         let mut conn = self.conn()?;
         meridian_changes::integrity::record(
-            &mut *conn,
+            &mut conn,
             "book",
             scrubbed,
             member,

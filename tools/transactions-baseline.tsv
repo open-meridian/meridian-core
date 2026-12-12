@@ -1,7 +1,5 @@
 # S6: each file's transactions opened outside the one helper (tools/code_structure.py transactions).
 # Lowered as each store moves onto it; never raised, and a file not listed has none (CLAUDE.md, "Code structure").
-crates/changes/src/captured.rs	5
-crates/changes/src/integrity.rs	1
 crates/dashboard-admin/src/data_use/store.rs	2
 crates/dashboard-admin/src/latency/notices.rs	1
 crates/dashboard-admin/src/prepared/store.rs	6

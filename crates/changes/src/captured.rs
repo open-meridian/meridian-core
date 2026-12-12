@@ -453,14 +453,17 @@ impl Spec {
     /// old one fails.
     pub fn take_over(
         &self,
-        client: &mut impl GenericClient,
+        client: &mut postgres::Client,
         by: &crate::TookOver,
     ) -> Result<u64, postgres::Error> {
-        let mut tx = client.transaction()?;
-        crate::end_deposed_writers(&mut tx, &[self.head])?;
-        let epoch = self.raise(&mut tx, by)?;
-        tx.commit()?;
-        Ok(epoch)
+        crate::transaction::write(
+            client,
+            |failed| failed,
+            |tx| {
+                crate::end_deposed_writers(&mut **tx, &[self.head])?;
+                self.raise(tx, by)
+            },
+        )
     }
 
     /// Follow the database's timeline for the writer at epoch `mine`
@@ -472,27 +475,31 @@ impl Spec {
     /// identity now.
     pub fn follow_timeline(
         &self,
-        client: &mut impl GenericClient,
+        client: &mut postgres::Client,
         fence: &crate::Fence,
         member: &str,
     ) -> Result<(crate::timeline::Timeline, String), postgres::Error> {
         let mine = fence.epoch();
-        let mut tx = client.transaction()?;
         let by = crate::TookOver {
             member: member.to_string(),
             previous: String::new(),
             why: crate::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: crate::now_ns(),
         };
-        let found =
-            crate::timeline::follow(&mut tx, self.head, CONTROL, mine, |tx| self.raise(tx, &by))?;
-        match &found.0 {
-            crate::timeline::Timeline::Moved(epoch) => {
-                fence.adopt_committing(*epoch, || tx.commit())
-            }
-            _ => tx.commit(),
-        }?;
-        Ok(found)
+        crate::transaction::write_ending(
+            client,
+            |failed| failed,
+            |tx| crate::timeline::follow(tx, self.head, CONTROL, mine, |tx| self.raise(tx, &by)),
+            |found, commit| {
+                match &found.0 {
+                    crate::timeline::Timeline::Moved(epoch) => {
+                        fence.adopt_committing(*epoch, || commit.commit())
+                    }
+                    _ => commit.commit(),
+                }?;
+                Ok(found)
+            },
+        )
     }
 
     /// Raise the epoch of the partition and its control partition, and
@@ -587,7 +594,7 @@ impl Spec {
     /// reads that reach its rows, and the scrub records it.
     pub fn read(
         &self,
-        client: &mut impl GenericClient,
+        client: &mut postgres::Client,
         partition: &str,
         after: u64,
         most_bytes: usize,
@@ -596,12 +603,10 @@ impl Spec {
             return Err(ReadError::UnknownPartition(partition.to_string()));
         }
         let unavailable = |failed: postgres::Error| ReadError::Unavailable(failed.to_string());
-        let mut tx = client.transaction().map_err(unavailable)?;
-        tx.batch_execute("SET LOCAL enable_seqscan = off")
-            .map_err(unavailable)?;
-        let page = self.read_by_key(&mut tx, partition, after, most_bytes)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(page)
+        crate::transaction::write(client, unavailable, |tx| {
+            tx.batch_execute(BY_KEY).map_err(unavailable)?;
+            self.read_by_key(&mut **tx, partition, after, most_bytes)
+        })
     }
 
     fn read_by_key(
@@ -1017,26 +1022,30 @@ fn split_array(array: &str) -> Vec<String> {
     out
 }
 
+/// What [`Spec::read`] sets for its transaction: the log read by its key
+/// alone (its doc says why).
+const BY_KEY: &str = "SET LOCAL enable_seqscan = off";
+
 impl Spec {
     /// The partition's head and the tables' state, read in one snapshot:
     /// what a follower reloads before following from that head.
     pub fn snapshot(&self, client: &mut postgres::Client) -> Result<Snapshot, String> {
-        let mut tx = client
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(|e| e.to_string())?;
-        let head: i64 = tx
-            .query_one(
-                &format!("SELECT sequence FROM {} WHERE partition = $1", self.head),
-                &[&self.partition],
-            )
-            .map_err(|e| e.to_string())?
-            .get(0);
-        let state = self.state(&mut tx).map_err(|e| e.to_string())?;
-        let held = self.held(&mut tx).map_err(|e| e.to_string())?;
-        Ok((head as u64, state, held))
+        crate::transaction::read(
+            client,
+            |e| e.to_string(),
+            |tx| {
+                let head: i64 = tx
+                    .query_one(
+                        &format!("SELECT sequence FROM {} WHERE partition = $1", self.head),
+                        &[&self.partition],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .get(0);
+                let state = self.state(&mut **tx).map_err(|e| e.to_string())?;
+                let held = self.held(&mut **tx).map_err(|e| e.to_string())?;
+                Ok((head as u64, state, held))
+            },
+        )
     }
 
     /// What every store's tests hold its log to (step 3a's done-when): a
@@ -1051,74 +1060,77 @@ impl Spec {
         client: &mut postgres::Client,
         from: &Snapshot,
     ) -> Result<u64, String> {
-        let mut tx = client
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(|e| e.to_string())?;
-        let keys = self.keys(&mut tx).map_err(|e| e.to_string())?;
-        // A captured table there at the reload and gone now is an error,
-        // even an empty one, which the comparison below would pass over
-        // (review-core-3c N7). One made since is not: a migration made it,
-        // and each of its rows must then be in the log, which the
-        // comparison checks. One missing at both is passed over: a store a
-        // release before left, before the migration that makes it.
-        let now = self.held(&mut tx).map_err(|e| e.to_string())?;
-        if let Some(gone) = from.2.difference(&now).next() {
-            return Err(format!(
-                "the captured table {gone} was there at {} and is gone",
-                from.0
-            ));
-        }
-        let held = self.state(&mut tx).map_err(|e| e.to_string())?;
-        let mut followed_changes = 0;
-        for page in [1usize, 700, 4096, crate::PAGE_MOST] {
-            let mut followed = from.1.clone();
-            let mut changes = 0u64;
-            let mut last = from.0;
-            let mut holed = None;
-            let reached = crate::catch_up(
-                |after| self.read(&mut tx, self.partition, after, page),
-                from.0,
-                |change| {
-                    if change.sequence != last + 1 && holed.is_none() {
-                        holed = Some(change.sequence);
+        crate::transaction::read(
+            client,
+            |e| e.to_string(),
+            |tx| {
+                let keys = self.keys(&mut **tx).map_err(|e| e.to_string())?;
+                // A captured table there at the reload and gone now is an error,
+                // even an empty one, which the comparison below would pass over
+                // (review-core-3c N7). One made since is not: a migration made it,
+                // and each of its rows must then be in the log, which the
+                // comparison checks. One missing at both is passed over: a store a
+                // release before left, before the migration that makes it.
+                let now = self.held(&mut **tx).map_err(|e| e.to_string())?;
+                if let Some(gone) = from.2.difference(&now).next() {
+                    return Err(format!(
+                        "the captured table {gone} was there at {} and is gone",
+                        from.0
+                    ));
+                }
+                let held = self.state(&mut **tx).map_err(|e| e.to_string())?;
+                // Each page read as `read` reads it, by key (in `read`'s own
+                // transaction, there; in this snapshot, here).
+                tx.batch_execute(BY_KEY).map_err(|e| e.to_string())?;
+                let mut followed_changes = 0;
+                for page in [1usize, 700, 4096, crate::PAGE_MOST] {
+                    let mut followed = from.1.clone();
+                    let mut changes = 0u64;
+                    let mut last = from.0;
+                    let mut holed = None;
+                    let reached = crate::catch_up(
+                        |after| self.read_by_key(&mut **tx, self.partition, after, page),
+                        from.0,
+                        |change| {
+                            if change.sequence != last + 1 && holed.is_none() {
+                                holed = Some(change.sequence);
+                            }
+                            last = change.sequence;
+                            changes += 1;
+                            self.apply(&keys, &mut followed, change);
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(at) = holed {
+                        return Err(format!("the log has a hole before {at} (page {page})"));
                     }
-                    last = change.sequence;
-                    changes += 1;
-                    self.apply(&keys, &mut followed, change);
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            if let Some(at) = holed {
-                return Err(format!("the log has a hole before {at} (page {page})"));
-            }
-            if followed != held {
-                let missing: Vec<_> = held
-                    .keys()
-                    .filter(|k| !followed.contains_key(*k))
-                    .take(3)
-                    .collect();
-                let extra: Vec<_> = followed
-                    .keys()
-                    .filter(|k| !held.contains_key(*k))
-                    .take(3)
-                    .collect();
-                let differ: Vec<_> = held
-                    .iter()
-                    .filter(|(k, v)| followed.get(*k).is_some_and(|f| f != *v))
-                    .map(|(k, _)| k)
-                    .take(3)
-                    .collect();
-                return Err(format!(
-                    "page {page}: the follower's state at {reached} is not the tables': \
+                    if followed != held {
+                        let missing: Vec<_> = held
+                            .keys()
+                            .filter(|k| !followed.contains_key(*k))
+                            .take(3)
+                            .collect();
+                        let extra: Vec<_> = followed
+                            .keys()
+                            .filter(|k| !held.contains_key(*k))
+                            .take(3)
+                            .collect();
+                        let differ: Vec<_> = held
+                            .iter()
+                            .filter(|(k, v)| followed.get(*k).is_some_and(|f| f != *v))
+                            .map(|(k, _)| k)
+                            .take(3)
+                            .collect();
+                        return Err(format!(
+                            "page {page}: the follower's state at {reached} is not the tables': \
                      missing {missing:?}, extra {extra:?}, different {differ:?}"
-                ));
-            }
-            followed_changes = changes;
-        }
-        Ok(followed_changes)
+                        ));
+                    }
+                    followed_changes = changes;
+                }
+                Ok(followed_changes)
+            },
+        )
     }
 
     /// The store's tables, each held to one list or the other: every table
