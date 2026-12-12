@@ -386,53 +386,48 @@ impl PostgresStore {
     /// (sdk-contract/asset-class-is-an-enum). Rewrites each class the columns
     /// hold that is not already the enum's name: to the class it plainly
     /// meant, or to none when it meant nothing plainly, reported rather than
-    /// guessed. A re-run finds nothing. Each table in a transaction of its
-    /// own, its changes dated by `clock` as it runs and naming no writer:
-    /// they are the migration's, at the time it ran (decisions/031 rule 3).
+    /// guessed. A re-run finds nothing. Each class in a transaction of its
+    /// own, so no one change grows with the table and the log's head is held
+    /// for one statement (review A1c N4), its changes dated by `clock` as it
+    /// runs and naming no writer: they are the migration's, at the time it
+    /// ran (decisions/031 rule 3).
     fn classes_to_the_enum(conn: &mut Connection, clock: &dyn meridian_clock::Clock) -> Result<()> {
         for table in ["instrument", "instrument_placeholder"] {
-            transaction::write(&mut *conn, unavailable, |tx| {
-                CHANGES
-                    .prepare(&mut **tx, 0, clock.now_ns())
-                    .map_err(unavailable)?;
-                Self::classes_of_to_the_enum(tx, table)
-            })?;
-        }
-        Ok(())
-    }
-
-    /// [`Self::classes_to_the_enum`] for one table, in its transaction.
-    fn classes_of_to_the_enum(tx: &mut transaction::Tx<'_>, table: &str) -> Result<()> {
-        let held = tx
-            .query(
-                &format!(
-                    "SELECT DISTINCT asset_class FROM {table} \
-                      WHERE asset_class <> '' AND asset_class NOT LIKE 'ASSET\\_CLASS\\_%'"
-                ),
-                &[],
-            )
-            .map_err(unavailable)?;
-        for row in held {
-            let was: String = row.get(0);
-            let class = asset_class::legacy(&was);
-            let now = asset_class::name(class.unwrap_or(AssetClass::Unspecified));
-            let changed = tx
-                .execute(
-                    &format!("UPDATE {table} SET asset_class = $1 WHERE asset_class = $2"),
-                    &[&now, &was],
+            let held = conn
+                .query(
+                    &format!(
+                        "SELECT DISTINCT asset_class FROM {table} \
+                          WHERE asset_class <> '' AND asset_class NOT LIKE 'ASSET\\_CLASS\\_%'"
+                    ),
+                    &[],
                 )
                 .map_err(unavailable)?;
-            match class {
-                Some(_) => {
-                    tracing::info!(table, was, now, changed, "asset class mapped to the enum")
+            for row in held {
+                let was: String = row.get(0);
+                let class = asset_class::legacy(&was);
+                let now = asset_class::name(class.unwrap_or(AssetClass::Unspecified));
+                let changed = transaction::write(&mut *conn, unavailable, |tx| {
+                    CHANGES
+                        .prepare(&mut **tx, 0, clock.now_ns())
+                        .map_err(unavailable)?;
+                    tx.execute(
+                        &format!("UPDATE {table} SET asset_class = $1 WHERE asset_class = $2"),
+                        &[&now, &was],
+                    )
+                    .map_err(unavailable)
+                })?;
+                match class {
+                    Some(_) => {
+                        tracing::info!(table, was, now, changed, "asset class mapped to the enum")
+                    }
+                    None => tracing::warn!(
+                        table,
+                        was,
+                        changed,
+                        "asset class is not one the enum defines and was cleared; \
+                         complete it at the dashboard's Instruments page"
+                    ),
                 }
-                None => tracing::warn!(
-                    table,
-                    was,
-                    changed,
-                    "asset class is not one the enum defines and was cleared; \
-                     complete it at the dashboard's Instruments page"
-                ),
             }
         }
         Ok(())

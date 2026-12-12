@@ -754,3 +754,46 @@ fn each_of_a_migrations_transactions_is_dated_as_it_runs() {
         );
     }
 }
+
+/// Review A1c N4: the class rewrites are a transaction per class, so no
+/// one change grows with the table and the log's head is held for one
+/// class's statement at a time. Two free-text classes, two changes.
+#[test]
+fn a_migration_rewrites_each_class_in_a_transaction_of_its_own() {
+    let (url, store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for class in ["EQUITY", "BOND"] {
+        let id = unique("LCL-CLASSED");
+        client
+            .execute(
+                "INSERT INTO instrument_placeholder (placeholder_id, identifier_key, asset_class, \
+                 as_of_ns, minted_at_ns) VALUES ($1, $1, $2, 0, 0)",
+                &[&id, &class],
+            )
+            .unwrap();
+    }
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    store.migrate(&meridian_clock::SystemClock).unwrap();
+    let rewrites: Vec<i64> = client
+        .query(
+            "SELECT DISTINCT sequence FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1
+                AND kind = 'instrument_placeholder.update' ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        rewrites.len(),
+        2,
+        "two classes rewritten, a change each: sequences {rewrites:?}"
+    );
+}
