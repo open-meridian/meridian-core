@@ -4403,3 +4403,8 @@ async fn an_unplaced_charge_re_sent_under_its_key_posts_once() {
     )
     .await;
 }
+
+// ── v32.10 conditions 1 and 2: fill keys ────────────────────────────────────
+
+#[path = "fill_key_tests.rs"]
+mod fill_key_tests;

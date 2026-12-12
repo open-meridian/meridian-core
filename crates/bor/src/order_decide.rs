@@ -3560,7 +3560,9 @@ fn fee_line(
 }
 
 /// A superseded execution's lines, negated: the position it moved reversed
-/// by the superseding entry (W11.13).
+/// by the superseding entry (W11.13). For a fill moved between finality
+/// levels (v32.10 condition 1), the lines its position stands on: the
+/// entry of the move that posted them, or none where its level holds none.
 pub(crate) fn reversal_lines(book: &Book, superseded: &str) -> Result<Vec<MovementLine>> {
     let Some(held) = book.ledger.executions.get(superseded) else {
         return Ok(Vec::new());
@@ -3568,6 +3570,53 @@ pub(crate) fn reversal_lines(book: &Book, superseded: &str) -> Result<Vec<Moveme
     if held.superseded_by.is_some() {
         return Ok(Vec::new());
     }
+    match stands_on(book, held) {
+        Some(held) => lines_reversed(book, held),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The fill whose own entry posted the lines a held fill's position stands
+/// on (v32.10 condition 1): back along its finality moves while each level
+/// moves the position, as a move between two such levels posts nothing.
+/// None where it was moved to a level that holds no position.
+fn stands_on<'a>(
+    book: &'a Book,
+    held: &'a orders::ExecutionHeld,
+) -> Option<&'a orders::ExecutionHeld> {
+    let mut at = held;
+    loop {
+        let Some(before) = moved_from(book, at) else {
+            return Some(at);
+        };
+        if !orders::moves_position(&at.execution) {
+            return None;
+        }
+        if !orders::moves_position(&before.execution) {
+            return Some(at);
+        }
+        at = before;
+    }
+}
+
+/// What a held fill's finality move superseded: the fill the book named
+/// under the same sender and venue execution ID. None for any other
+/// superseding fact (a correction or a bust names its own ID, M8 section 9
+/// item 7) and for a fill that supersedes nothing.
+fn moved_from<'a>(
+    book: &'a Book,
+    held: &orders::ExecutionHeld,
+) -> Option<&'a orders::ExecutionHeld> {
+    let before = book.ledger.executions.get(&held.execution.supersedes)?;
+    (!held.execution.venue_execution_id.is_empty()
+        && !held.is_bust()
+        && before.sender == held.sender
+        && before.execution.venue_execution_id == held.execution.venue_execution_id)
+        .then_some(before)
+}
+
+/// An execution's own lines, negated.
+fn lines_reversed(book: &Book, held: &orders::ExecutionHeld) -> Result<Vec<MovementLine>> {
     // An accepted execution moved its position by the accept's entry, its
     // own lines alone of the several the accept may have moved (W11.23).
     let (entry_id, range) = match &held.accepted_lines {
@@ -3873,17 +3922,29 @@ pub fn report_execution(
             return Err(StoreError::Repeated(repeated_fact(book, &execution)?));
         }
     }
+    // A finality move supersedes the fill the book holds under the same
+    // venue execution ID, named by the book (v32.10 condition 1).
+    let moved = match held_under(book, &sender, &execution)? {
+        HeldUnder::Same(held) => return Err(StoreError::Repeated(repeated_fact(book, &held)?)),
+        HeldUnder::Moved(held) => Some(held),
+        HeldUnder::None => None,
+    };
     let from = state_of(book, &order_id)?;
     let mut lines = Vec::new();
-    if !execution.supersedes.is_empty() {
-        lines.extend(reroute_reliefs(
-            book,
-            reversal_lines(book, &execution.supersedes)?,
-        )?);
-    }
-    if !bust && orders::moves_position(&execution) {
-        let own = trade_lines(book, ctx, &order_id, &execution, &lines)?;
-        lines.extend(own);
+    if let Some(held) = &moved {
+        execution.supersedes = held.clone();
+        lines = moved_lines(book, ctx, &order_id, held, &execution)?;
+    } else {
+        if !execution.supersedes.is_empty() {
+            lines.extend(reroute_reliefs(
+                book,
+                reversal_lines(book, &execution.supersedes)?,
+            )?);
+        }
+        if !bust && orders::moves_position(&execution) {
+            let own = trade_lines(book, ctx, &order_id, &execution, &lines)?;
+            lines.extend(own);
+        }
     }
     let mut acts = vec![Act::Executed {
         execution: execution.clone(),
@@ -3918,6 +3979,12 @@ pub fn report_execution(
         format!(
             "execution {} was busted after booking",
             execution.supersedes
+        )
+    } else if moved.is_some() {
+        format!(
+            "execution {} moved to {} after booking",
+            execution.supersedes,
+            orders::finality_of(&execution).as_str_name()
         )
     } else if !execution.supersedes.is_empty() {
         format!(
@@ -4286,6 +4353,94 @@ fn package_execution_held(
     Ok(first.execution.execution_id.clone())
 }
 
+/// What the book holds live under a fact's (sender, venue execution ID)
+/// (v32.10 condition 1).
+enum HeldUnder {
+    /// Nothing, or the fact names what it supersedes itself.
+    None,
+    /// The fill at the fact's own finality level: a repeat, as it stands.
+    Same(Execution),
+    /// The fill at another level, which the fact's move supersedes.
+    Moved(String),
+}
+
+/// v32.10 condition 1 (M8 section 9 item 6; ruling (a), coordinator
+/// 2026-12-12): a fact under a (sender, venue execution ID) the book holds
+/// live -- neither superseded nor a bust -- at another finality level is
+/// that fill's finality move, and supersedes it. The book names the level
+/// superseded from the fill it holds, never from the incoming fact; where a
+/// book written before this rule holds several live, the latest its journal
+/// recorded. At the same level it is a repeat. A fact naming its own
+/// `supersedes` (a correction or a bust, under its own ID, item 7) is no
+/// move.
+fn held_under(book: &Book, sender: &str, execution: &Execution) -> Result<HeldUnder> {
+    if execution.venue_execution_id.is_empty() || !execution.supersedes.is_empty() {
+        return Ok(HeldUnder::None);
+    }
+    // venue_key's first two parts: the fact under every finality and every
+    // `supersedes` it was recorded with.
+    let prefix = key_of(&[sender, &execution.venue_execution_id, ""]);
+    let live: Vec<&orders::ExecutionHeld> = book
+        .ledger
+        .venue_facts
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(_, id)| book.ledger.executions.get(id))
+        .filter(|held| {
+            held.sender == sender
+                && held.execution.venue_execution_id == execution.venue_execution_id
+                && held.superseded_by.is_none()
+                && !held.is_bust()
+        })
+        .collect();
+    let latest = match live.as_slice() {
+        [] => return Ok(HeldUnder::None),
+        [one] => *one,
+        several => {
+            let at = |held: &orders::ExecutionHeld| {
+                book.entries
+                    .iter()
+                    .position(|entry| entry.entry_id == held.entry_id)
+            };
+            several
+                .iter()
+                .copied()
+                .max_by_key(|held| at(held))
+                .expect("several held")
+        }
+    };
+    Ok(
+        if orders::finality_of(&latest.execution) == orders::finality_of(execution) {
+            HeldUnder::Same(latest.execution.clone())
+        } else {
+            HeldUnder::Moved(latest.execution.execution_id.clone())
+        },
+    )
+}
+
+/// A finality move's lines (v32.10 condition 1): none between two levels
+/// that both move the position, which stands as the earlier one moved it;
+/// to a level that holds none (failed, awaiting acceptance), the lines it
+/// stands on reversed; from such a level to one that moves it, the fill's
+/// own trade lines.
+fn moved_lines(
+    book: &Book,
+    ctx: &Context,
+    order_id: &str,
+    superseded: &str,
+    execution: &Execution,
+) -> Result<Vec<MovementLine>> {
+    let held = &book.ledger.executions[superseded].execution;
+    match (
+        orders::moves_position(held),
+        orders::moves_position(execution),
+    ) {
+        (true, false) => reroute_reliefs(book, reversal_lines(book, superseded)?),
+        (false, true) => trade_lines(book, ctx, order_id, execution, &[]),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// A later record claiming an unplaced fact of the same venue execution.
 fn claimed_unplaced(book: &Book, sender: &str, execution: &Execution) -> Option<Act> {
     if execution.venue_execution_id.is_empty() {
@@ -4447,7 +4602,22 @@ fn report_unmatched(
             return Err(StoreError::Repeated(repeated_fact(book, &held)?));
         }
     }
-    let from = superseded.and_then(|held| ExecutionState::try_from(held.execution.state).ok());
+    // A finality move of a fill still unmatched supersedes it, named by the
+    // book (v32.10 condition 1); it posts nothing, as neither level does.
+    let moved = match held_under(book, &sender, &execution)? {
+        HeldUnder::Same(held) => return Err(StoreError::Repeated(repeated_fact(book, &held)?)),
+        HeldUnder::Moved(held)
+            if book.ledger.executions[&held].execution.state
+                == ExecutionState::Unmatched as i32 =>
+        {
+            execution.supersedes = held.clone();
+            book.ledger.executions.get(&held)
+        }
+        _ => None,
+    };
+    let from = superseded
+        .or(moved)
+        .and_then(|held| ExecutionState::try_from(held.execution.state).ok());
     let execution_id = execution.execution_id.clone();
     let (taken, factor_row) = factor_taken(ctx, request, &execution.instrument_id);
     let mut acts = vec![Act::Executed {
@@ -4472,7 +4642,7 @@ fn report_unmatched(
     match from {
         None => execution_fact_reached(&made, &execution_id, &["e2"], None),
         Some(_) => {
-            let superseded_id = request.supersedes.as_str();
+            let superseded_id = execution.supersedes.as_str();
             let rows: &[&str] = if bust { &["e6", "e7"] } else { &["e5", "e7"] };
             execution_fact_reached(&made, superseded_id, rows, from);
         }
@@ -4888,17 +5058,34 @@ fn kept_unplaced(
         // Contract v25 (W11.32): a give-up naming nothing the book holds.
         unplaced_fact::Fact::GiveUp(_) => "give-up",
     };
-    // A repeat of an unplaced execution is the same fact, kept once.
+    // A repeat of an unplaced execution is the same fact, kept once: the
+    // same venue execution ID at the same finality level, superseding the
+    // same. Its finality move is a fact of its own (v32.10 condition 1).
     if let unplaced_fact::Fact::Execution(execution) = &fact {
-        if !execution.venue_execution_id.is_empty()
-            && book
-                .ledger
-                .unplaced_executions
-                .contains_key(&key_of(&[&ctx.instance_id, &execution.venue_execution_id]))
-        {
-            let id = &book.ledger.unplaced_executions
-                [&key_of(&[&ctx.instance_id, &execution.venue_execution_id])];
-            let kept = book.ledger.unplaced[id].clone();
+        let level = |request: &ReportExecutionRequest| {
+            request
+                .finality
+                .as_ref()
+                .map_or(0, |finality| finality.level)
+        };
+        let kept = (!execution.venue_execution_id.is_empty())
+            .then(|| {
+                book.ledger
+                    .unplaced_executions
+                    .get(&key_of(&[&ctx.instance_id, &execution.venue_execution_id]))
+            })
+            .flatten()
+            .map(|id| &book.ledger.unplaced[id])
+            .filter(|kept| {
+                matches!(
+                    &kept.fact,
+                    Some(unplaced_fact::Fact::Execution(earlier))
+                        if level(earlier) == level(execution)
+                            && earlier.supersedes == execution.supersedes
+                )
+            });
+        if let Some(kept) = kept {
+            let kept = kept.clone();
             use prost::Message;
             return Err(StoreError::Repeated(
                 meridian_domain::v1::FactReply {
