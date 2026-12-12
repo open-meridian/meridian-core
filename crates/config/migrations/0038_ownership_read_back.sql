@@ -58,5 +58,87 @@ $body$);
 END
 $do$;
 
+-- The raise checks the caller's login against the cause (M2 2.1, "functions
+-- that check the login"; review-b1-pr2-4a F5): a seat holder's login
+-- (`meridian_changes::serving::SEAT_HOLDERS`, named here as the logins
+-- are) raises for a new control timeline (M2 6.4) and never for a restore,
+-- which sets the newest restore's generation and ID the stores read to tell
+-- a restore from a 6.4 raise. The restore's own login comes with the
+-- restore (the restore orchestrator 5.1). Otherwise the function is 0036's.
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE OR REPLACE FUNCTION ownership_raise_generation(cause text, restore_id text, expected bigint,
+                                                    floor bigint)
+         RETURNS integer
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    held    integer;
+    numbered bigint;
+BEGIN
+    IF cause = 'restore' THEN
+        IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                                  'meridian_street', 'meridian_conductor') THEN
+            RAISE EXCEPTION 'generation raise refused: %, a seat holder''s login, raises for a new control timeline only, never for a restore',
+                session_user;
+        END IF;
+        IF restore_id IS NULL OR restore_id = '' THEN
+            RAISE EXCEPTION 'generation raise refused: a restore''s raise names its restore';
+        END IF;
+    ELSIF cause = 'control-timeline' THEN
+        IF restore_id IS NOT NULL THEN
+            RAISE EXCEPTION 'generation raise refused: a raise for a new control timeline names no restore (given %)',
+                restore_id;
+        END IF;
+    ELSE
+        RAISE EXCEPTION 'generation raise refused: % is not a cause of a raise (restore, control-timeline)',
+            coalesce(cause, 'no cause');
+    END IF;
+    IF floor IS NULL OR floor < 1 THEN
+        RAISE EXCEPTION 'generation raise refused: generation %: 0 means absent and is never minted',
+            coalesce(floor::text, 'none');
+    END IF;
+    IF floor > 2147483647 THEN
+        RAISE EXCEPTION 'generation raise refused: generation % is past the ceiling 2147483647; a generation never wraps',
+            floor;
+    END IF;
+
+    SELECT g.generation INTO STRICT held FROM ownership_generation g FOR UPDATE;
+    IF expected IS NULL OR expected <> held THEN
+        RAISE EXCEPTION 'generation raise refused: the record''s generation is % now, not the % this raise read; another raise moved it',
+            held, coalesce(expected::text, 'none');
+    END IF;
+    IF floor <= held THEN
+        RAISE EXCEPTION 'generation raise refused: generation % is not above the record''s generation %',
+            floor, held;
+    END IF;
+
+    UPDATE ownership_generation g
+       SET generation = floor,
+           last_restore_generation = CASE WHEN cause = 'restore' THEN floor::integer
+                                          ELSE g.last_restore_generation END,
+           last_restore_id = CASE WHEN cause = 'restore' THEN restore_id
+                                  ELSE g.last_restore_id END
+     WHERE g.generation = held;
+
+    UPDATE ownership_seat s SET holder = NULL, taken_at = NULL WHERE s.holder IS NOT NULL;
+    UPDATE ownership_shard s SET holder = NULL, taken_at = NULL WHERE s.holder IS NOT NULL;
+
+    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+     RETURNING h.last_sequence INTO STRICT numbered;
+    INSERT INTO ownership_change (sequence, at, what, was, became, who, cause, restore_id)
+    VALUES (numbered, clock_timestamp(), 'generation', held::text, floor::text, session_user,
+            cause, restore_id);
+
+    RETURN floor::integer;
+END
+$body$);
+END
+$do$;
+
 REVOKE ALL ON FUNCTION ownership_generation_read() FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_raise_landed(bigint) FROM PUBLIC;

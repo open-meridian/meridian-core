@@ -218,7 +218,7 @@ pub enum Raised {
 pub async fn raise_for_new_timeline(
     floors: &impl Floors,
     record: &mut impl ControlRecord,
-    timeline: u32,
+    identity: &str,
     by: &str,
     at: &str,
 ) -> Result<Raised, String> {
