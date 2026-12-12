@@ -4101,3 +4101,5 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
 mod conformance;
 #[path = "postgres/raise.rs"]
 mod raise;
+#[path = "postgres/ownership.rs"]
+mod ownership;
