@@ -1445,9 +1445,8 @@ impl Store for PostgresStore {
         // not know (found on dev 2026-10-26: a v27 pod kept v28's templates
         // without their model bindings during a rolling upgrade). This
         // build's whole copy replaces it; an equal one changes nothing.
-        let kept = self
-            .conn()?
-            .query(
+        let kept = self.write_named(&mut *self.conn()?, |tx| {
+            tx.query(
                 "INSERT INTO instrument_template (template_id, template_version, record, kept_at_ns)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (template_id, template_version) DO UPDATE
@@ -1461,7 +1460,8 @@ impl Store for PostgresStore {
                     &now_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         if kept.first().is_some_and(|row| !row.get::<_, bool>(0)) {
             tracing::warn!(
                 template_id = %template.template_id,
@@ -1495,15 +1495,14 @@ impl Store for PostgresStore {
         now_ns: i64,
     ) -> Result<bool> {
         use prost::Message;
-        Ok(self
-            .conn()?
-            .execute(
+        Ok(self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO instrument_licence_list (version, record, kept_at_ns)
                  VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
                 &[&list.version, &list.encode_to_vec(), &now_ns],
             )
-            .map_err(unavailable)?
-            == 1)
+            .map_err(unavailable)
+        })? == 1)
     }
 
     fn licence_list(&self) -> Result<Option<meridian_domain::v1::LicenceList>> {
@@ -1555,9 +1554,8 @@ impl Store for PostgresStore {
 
     fn keep_venue(&self, venue: &meridian_domain::v1::VenueRecord, now_ns: i64) -> Result<bool> {
         use prost::Message;
-        let kept = self
-            .conn()?
-            .execute(
+        let kept = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO instrument_venue (venue_id, version, record, kept_at_ns)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (venue_id) DO UPDATE
@@ -1571,7 +1569,8 @@ impl Store for PostgresStore {
                     &now_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(kept > 0)
     }
 
@@ -1581,9 +1580,8 @@ impl Store for PostgresStore {
         now_ns: i64,
     ) -> Result<bool> {
         use prost::Message;
-        let kept = self
-            .conn()?
-            .execute(
+        let kept = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO instrument_calendar_version (calendar_id, version, record, kept_at_ns)
                  VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
                 &[
@@ -1593,7 +1591,8 @@ impl Store for PostgresStore {
                     &now_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(kept > 0)
     }
 
@@ -1603,9 +1602,8 @@ impl Store for PostgresStore {
         now_ns: i64,
     ) -> Result<bool> {
         use prost::Message;
-        let kept = self
-            .conn()?
-            .execute(
+        let kept = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO instrument_date_rule_version (kind, subject, version, rule, kept_at_ns)
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
                 &[
@@ -1616,7 +1614,8 @@ impl Store for PostgresStore {
                     &now_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(kept > 0)
     }
 
