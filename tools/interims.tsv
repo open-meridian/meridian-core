@@ -96,6 +96,7 @@ v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum w
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/member.rs	a heuristic for a writer-group count no record holds
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/member/tests/postgres/database_rights.rs	F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	crates/sidecar/src/typed.rs	relayed to the plugin for a write that may already be recorded, its first answer lost: a wrong answer to a plugin being stood down, nothing lost or doubled (M5 5.4), until v32 item 2's sidecar answers its plugin only with the owner's answer (M4 3.2)
