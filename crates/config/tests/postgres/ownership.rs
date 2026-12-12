@@ -1,6 +1,6 @@
 //! The ownership record's one raise function (spec M2 2.2, 3.2; the restore
-//! orchestrator 5.1): `ownership_raise_generation(cause, restore_id, floor)`,
-//! in the conductor's database. Every raise, a restore's and a new control
+//! orchestrator 5.1): `ownership_raise_generation(cause, restore_id,
+//! expected, floor)`, in the conductor's database. Every raise, a restore's and a new control
 //! timeline's (M2 6.4), takes this one path.
 
 use super::*;
@@ -9,16 +9,30 @@ fn client(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
 }
 
+/// A raise from the generation the record holds now, as a caller that has
+/// just read it.
 fn raise(
     client: &mut postgres::Client,
     cause: &str,
     restore_id: Option<&str>,
     floor: i64,
 ) -> Result<i32, String> {
+    let read = i64::from(generation(client).0);
+    raise_from(client, cause, restore_id, read, floor)
+}
+
+/// A raise from the generation `read`, as the caller read it.
+fn raise_from(
+    client: &mut postgres::Client,
+    cause: &str,
+    restore_id: Option<&str>,
+    read: i64,
+    floor: i64,
+) -> Result<i32, String> {
     client
         .query_one(
-            "SELECT ownership_raise_generation($1, $2, $3)",
-            &[&cause, &restore_id, &floor],
+            "SELECT ownership_raise_generation($1, $2, $3, $4)",
+            &[&cause, &restore_id, &read, &floor],
         )
         .map(|row| row.get(0))
         .map_err(|failed| {
@@ -222,6 +236,50 @@ fn a_raise_not_above_the_record_is_refused_and_changes_nothing() {
     );
 }
 
+/// M2 6.4's one compare-and-set (review-b1-pr1 F3): two raisers that read
+/// one generation both write the floor, each one higher, and both call; the
+/// first to land wins and the other is refused, because the row has moved
+/// from the generation it read. One raise, one change row, holders cleared
+/// once: the second reads the row again and finds it already raised.
+#[test]
+fn a_raise_from_a_generation_the_record_has_left_is_refused() {
+    let (url, _store) = store_at("own_moved");
+    let mut client = client(&url);
+    held_everywhere(&mut client);
+
+    assert_eq!(
+        raise_from(&mut client, "control-timeline", None, 1, 3),
+        Ok(3),
+        "the first raiser, from the generation it read"
+    );
+    // The seats taken again at 3.
+    client
+        .batch_execute(
+            "UPDATE ownership_seat SET holder = store || '-again', taken_at = now();
+             UPDATE ownership_shard SET holder = instance || '-again', taken_at = now();",
+        )
+        .unwrap();
+    let refused = raise_from(&mut client, "control-timeline", None, 1, 4).unwrap_err();
+    assert!(
+        refused.contains("the record's generation is 3 now, not the 1 this raise read"),
+        "{refused}"
+    );
+    assert_eq!(
+        generation(&mut client).0,
+        3,
+        "the second raise changed nothing"
+    );
+    assert_eq!(
+        holders(&mut client),
+        5,
+        "nor cleared the holders taken at 3"
+    );
+    assert_eq!(changes(&mut client).len(), 1, "one raise, one change row");
+
+    let refused = raise_from(&mut client, "control-timeline", None, 0, 4).unwrap_err();
+    assert!(refused.contains("not the 0 this raise read"), "{refused}");
+}
+
 #[test]
 fn a_raise_past_the_32_bit_ceiling_is_refused_never_wrapped() {
     let (url, _store) = store_at("own_ceiling");
@@ -298,13 +356,23 @@ fn the_callers_raise_tells_won_from_refused() {
     let (url, _store) = store_at("own_call");
     let mut client = client(&url);
 
-    assert_eq!(call(&mut client, CONTROL_TIMELINE, None, 2), Raise::Won(2));
-    match call(&mut client, CONTROL_TIMELINE, None, 2) {
+    assert_eq!(
+        call(&mut client, CONTROL_TIMELINE, None, 1, 2),
+        Raise::Won(2)
+    );
+    match call(&mut client, CONTROL_TIMELINE, None, 2, 2) {
         Raise::Refused(words) => assert!(
             words.starts_with(REFUSED) && words.contains("not above"),
             "the function's own words: {words}"
         ),
         other => panic!("a raise not above the record is refused, not {other:?}"),
+    }
+    match call(&mut client, CONTROL_TIMELINE, None, 1, 3) {
+        Raise::Refused(words) => assert!(
+            words.starts_with(REFUSED) && words.contains("another raise moved it"),
+            "the function's own words: {words}"
+        ),
+        other => panic!("a raise from a generation left behind is refused, not {other:?}"),
     }
     assert_eq!(generation(&mut client).0, 2, "the refusal changed nothing");
 }
@@ -317,7 +385,10 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
     use meridian_changes::generation::{call, landed, Raise, CONTROL_TIMELINE};
     let (url, _store) = store_at("own_not_known");
     let mut client = client(&url);
-    assert_eq!(call(&mut client, CONTROL_TIMELINE, None, 3), Raise::Won(3));
+    assert_eq!(
+        call(&mut client, CONTROL_TIMELINE, None, 1, 3),
+        Raise::Won(3)
+    );
     assert!(landed(&mut client, 3).unwrap(), "the raise to 3 landed");
     assert!(!landed(&mut client, 4).unwrap(), "no raise to 4 was made");
     assert!(
@@ -333,7 +404,7 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
     client
         .execute("SELECT pg_terminate_backend($1)", &[&pid])
         .unwrap();
-    match call(&mut ended, CONTROL_TIMELINE, None, 4) {
+    match call(&mut ended, CONTROL_TIMELINE, None, 3, 4) {
         Raise::NotKnown(_) => {}
         other => panic!("a call on an ended session is not known, not {other:?}"),
     }

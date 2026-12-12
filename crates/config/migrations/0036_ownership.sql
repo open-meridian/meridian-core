@@ -84,18 +84,25 @@ CREATE TRIGGER config_append_only_truncate BEFORE TRUNCATE ON ownership_change
 -- new timeline both call it; only the cause differs. The caller has written
 -- g' to the generation floor outside the databases first (5.2, 5.3) and
 -- passes it as `floor`; the function writes g' = floor, so "the floor at or
--- above the value written" holds by construction. In one transaction it
--- sets the generation by compare-and-set from the row, clears every seat
--- and shard of its holder, and writes one change row naming the cause. It
--- writes nothing else.
+-- above the value written" holds by construction. The caller passes too the
+-- generation it read (`expected`), and the raise is one compare-and-set
+-- against it (M2 6.4): where the row has moved since, another raise got
+-- there first and this one is refused, so two raisers that read one
+-- generation raise it once. In one transaction it sets the generation,
+-- clears every seat and shard of its holder, and writes one change row
+-- naming the cause. It writes nothing else.
 --
 -- SECURITY DEFINER, so a caller needs EXECUTE and no table grant; its
 -- search path is pinned to this schema, pg_temp last, so no caller's object
--- stands in for the record's.
+-- stands in for the record's. Known gap (review-b1-pr1 F1): on a provisioned
+-- install every component's login still holds the serving role's table
+-- rights and EXECUTE on every function (grant_serving), so the REVOKE below
+-- does not yet hold; narrowed by the contract-32 rights row.
 DO $do$
 BEGIN
     EXECUTE
-        'CREATE FUNCTION ownership_raise_generation(cause text, restore_id text, floor bigint)
+        'CREATE FUNCTION ownership_raise_generation(cause text, restore_id text, expected bigint,
+                                                    floor bigint)
          RETURNS integer
          LANGUAGE plpgsql
          SECURITY DEFINER
@@ -129,6 +136,10 @@ BEGIN
     END IF;
 
     SELECT g.generation INTO STRICT held FROM ownership_generation g FOR UPDATE;
+    IF expected IS NULL OR expected <> held THEN
+        RAISE EXCEPTION 'generation raise refused: the record''s generation is % now, not the % this raise read; another raise moved it',
+            held, coalesce(expected::text, 'none');
+    END IF;
     IF floor <= held THEN
         RAISE EXCEPTION 'generation raise refused: generation % is not above the record''s generation %',
             floor, held;
@@ -157,4 +168,4 @@ $body$);
 END
 $do$;
 
-REVOKE ALL ON FUNCTION ownership_raise_generation(text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_raise_generation(text, text, bigint, bigint) FROM PUBLIC;

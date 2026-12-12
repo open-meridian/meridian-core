@@ -97,8 +97,14 @@ impl ControlRecord for Record<'_> {
         Ok(self.read_as.take().unwrap_or(self.generation))
     }
 
-    fn raise(&mut self, generation: u32) -> Raise {
+    fn raise(&mut self, expected: u32, generation: u32) -> Raise {
         self.floor_at_call.push(self.api.floor());
+        if expected != self.generation {
+            return Raise::Refused(format!(
+                "generation raise refused: the record's generation is {} now, not the {expected} this raise read; another raise moved it",
+                self.generation
+            ));
+        }
         if generation <= self.generation {
             return Raise::Refused(format!(
                 "generation raise refused: generation {generation} is not above the record's generation {}",
@@ -188,6 +194,30 @@ async fn a_floor_written_first_by_another_raise_is_read_again() {
         1,
         "the lost write was not forced"
     );
+    // The other raise, which wrote 20 first and read the row at 3, calls
+    // now: refused, the row having moved. One raise for the timeline, not
+    // two (review-b1-pr1 F3).
+    match record.raise(3, 20) {
+        Raise::Refused(words) => assert!(words.contains("not the 3"), "{words}"),
+        other => panic!("the other raise is refused, not {other:?}"),
+    }
+    assert_eq!(record.generation, 21);
+}
+
+/// M2 6.4's one compare-and-set (review-b1-pr1 F3): this member read the
+/// row at 3 before another member's raise to 4 landed (its floor written
+/// first). Its own raise, one above the floor, is refused: the row has
+/// moved from what it read. The timeline is raised once, not twice.
+#[tokio::test]
+async fn a_second_member_finds_the_timeline_already_raised() {
+    let api = Api::holding(4);
+    let mut record = Record::at(&api, 4);
+    record.read_as = Some(3);
+    match raised(&api, &mut record).await {
+        Ok(Raised::Refused(words)) => assert!(words.contains("not the 3"), "{words}"),
+        other => panic!("refused: the timeline was already raised, not {other:?}"),
+    }
+    assert_eq!(record.generation, 4, "raised once");
 }
 
 #[tokio::test]
@@ -212,7 +242,7 @@ async fn a_refusal_is_said_with_the_functions_words() {
     let mut record = Record::at(&api, 7);
     record.read_as = Some(3);
     match raised(&api, &mut record).await {
-        Ok(Raised::Refused(words)) => assert!(words.contains("not above"), "{words}"),
+        Ok(Raised::Refused(words)) => assert!(words.contains("another raise moved it"), "{words}"),
         other => panic!("refused, with the function's words: {other:?}"),
     }
     assert_eq!(record.generation, 7, "the refusal changed nothing");

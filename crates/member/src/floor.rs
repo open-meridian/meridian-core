@@ -9,7 +9,9 @@
 //! update that one object. A raise reads the floor and the record's row,
 //! takes g' one above the greater, writes g' to the floor conditional on
 //! the `resourceVersion` it read (lost the race: read again), and only then
-//! calls the one raise function with g' as its floor. Where the API server
+//! calls the one raise function with g' as its floor, from the row it read:
+//! one compare-and-set, so where another member's raise landed first this
+//! one is refused and the timeline is raised once. Where the API server
 //! does not answer, the raise waits and says so ([`WAITING`]), failing
 //! closed: no seat is taken at g' until its floor is written.
 //!
@@ -60,8 +62,9 @@ pub trait Floors: Send + Sync {
 pub trait ControlRecord {
     /// The record's generation now.
     fn generation(&mut self) -> Result<u32, String>;
-    /// Call the one raise function, cause `control-timeline`, floor g'.
-    fn raise(&mut self, generation: u32) -> Raise;
+    /// Call the one raise function, cause `control-timeline`, floor g',
+    /// from the generation this raise read (`expected`).
+    fn raise(&mut self, expected: u32, generation: u32) -> Raise;
     /// Whether a raise to `generation` landed (M2 2.3's read-back).
     fn landed(&mut self, generation: u32) -> Result<bool, String>;
 }
@@ -102,7 +105,7 @@ impl<C: FnMut() -> Result<postgres::Client, String>> ControlRecord for Reconnect
         self.with(meridian_changes::generation::generation)
     }
 
-    fn raise(&mut self, generation: u32) -> Raise {
+    fn raise(&mut self, expected: u32, generation: u32) -> Raise {
         let mut client = match self.client.take() {
             Some(client) if !client.is_closed() => client,
             _ => match (self.connect)() {
@@ -111,8 +114,13 @@ impl<C: FnMut() -> Result<postgres::Client, String>> ControlRecord for Reconnect
                 Err(failed) => return Raise::NotKnown(format!("not sent: {failed}")),
             },
         };
-        let raised =
-            meridian_changes::generation::call(&mut client, CONTROL_TIMELINE, None, generation);
+        let raised = meridian_changes::generation::call(
+            &mut client,
+            CONTROL_TIMELINE,
+            None,
+            expected,
+            generation,
+        );
         if !matches!(raised, Raise::NotKnown(_)) {
             self.client = Some(client);
         }
@@ -130,7 +138,8 @@ pub enum Raised {
     /// The record's generation is g' now, read back where the call's outcome
     /// was not known.
     Won(u32),
-    /// The function refused it (another raise got there first): its words.
+    /// The function refused it: another raise got there first (the row
+    /// moved from what this one read), its words.
     Refused(String),
 }
 
@@ -169,7 +178,7 @@ pub async fn raise_for_new_timeline(
             Wrote::Conflict => continue,
             Wrote::Done(_) => {}
         }
-        return match record.raise(raised) {
+        return match record.raise(row, raised) {
             Raise::Won(written) => Ok(Raised::Won(written)),
             Raise::Refused(words) => Ok(Raised::Refused(words)),
             Raise::NotKnown(why) => match record.landed(raised) {

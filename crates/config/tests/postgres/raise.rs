@@ -39,7 +39,10 @@ fn a_raise_begun_while_another_is_uncommitted_takes_the_epoch_past_it() {
     let mut first = first.transaction().unwrap();
     assert_eq!(
         meridian_config::postgres::CHANGES
-            .raise(&mut first, &meridian_changes::TookOver::unnamed("the first"))
+            .raise(
+                &mut first,
+                &meridian_changes::TookOver::unnamed("the first")
+            )
             .unwrap(),
         2,
         "the first raise, not yet committed"

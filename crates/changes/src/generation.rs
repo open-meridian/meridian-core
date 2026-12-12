@@ -3,15 +3,15 @@
 //! call whose outcome is not known.
 //!
 //! The caller has written g' to the generation floor outside the databases
-//! first (5.2, 5.3). The call is one statement, its own transaction, and
-//! comes back one of three ways (M2 2.3): won, refused (the function's
-//! refusal, SQLSTATE P0001 with [`REFUSED`] before its words), or not known
-//! (anything else: the connection lost or the session ended during the
-//! COMMIT, which can leave the raise committed). A caller never retries a
-//! not-known call blind: it reads back ([`landed`]) and holds nothing until
-//! it has.
-
-use postgres::GenericClient;
+//! first (5.2, 5.3). The call is one statement, its own transaction (a
+//! client, never a transaction of the caller's), and one compare-and-set
+//! against the generation the caller read (M2 6.4): where the row has moved
+//! since, another raise got there first and this one is refused. It comes
+//! back one of three ways (M2 2.3): won, refused (the function's refusal,
+//! SQLSTATE P0001 with [`REFUSED`] before its words), or not known (anything
+//! else: the connection lost or the session ended during the COMMIT, which
+//! can leave the raise committed). A caller never retries a not-known call
+//! blind: it reads back ([`landed`]) and holds nothing until it has.
 
 /// Every refusal of the raise function begins with this.
 pub const REFUSED: &str = "generation raise refused:";
@@ -31,18 +31,20 @@ pub enum Raise {
     NotKnown(String),
 }
 
-/// Call the raise function for `cause` (and a restore's ID) with g' as its
-/// floor.
+/// Call the raise function for `cause` (and a restore's ID) from the
+/// generation the caller read, `expected`, with g' as its floor.
 pub fn call(
-    client: &mut impl GenericClient,
+    client: &mut postgres::Client,
     cause: &str,
     restore_id: Option<&str>,
+    expected: u32,
     generation: u32,
 ) -> Raise {
+    let expected = i64::from(expected);
     let floor = i64::from(generation);
     match client.query_one(
-        "SELECT ownership_raise_generation($1, $2, $3)",
-        &[&cause, &restore_id, &floor],
+        "SELECT ownership_raise_generation($1, $2, $3, $4)",
+        &[&cause, &restore_id, &expected, &floor],
     ) {
         Ok(row) => match row.try_get::<_, i32>(0) {
             Ok(written) => match u32::try_from(written) {
@@ -64,7 +66,7 @@ pub fn call(
 }
 
 /// The record's generation now.
-pub fn generation(client: &mut impl GenericClient) -> Result<u32, postgres::Error> {
+pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error> {
     let held: i32 = client
         .query_one("SELECT generation FROM ownership_generation", &[])?
         .get(0);
@@ -74,7 +76,7 @@ pub fn generation(client: &mut impl GenericClient) -> Result<u32, postgres::Erro
 
 /// Whether a raise to `generation` landed: the row holds it or more, and a
 /// change row says the generation became it.
-pub fn landed(client: &mut impl GenericClient, generation: u32) -> Result<bool, postgres::Error> {
+pub fn landed(client: &mut postgres::Client, generation: u32) -> Result<bool, postgres::Error> {
     let floor = i64::from(generation);
     client
         .query_one(
