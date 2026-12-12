@@ -505,8 +505,15 @@ pub const DEPOSED_GONE_WITHIN_MS: i64 = 5_000;
 /// moves again, and the server never hears it go (the frozen node's kernel
 /// still answers TCP). The takeover's raise waited on it for 35 s in CI
 /// (#99's ha run 42496994613, node-freeze, under the write driver's load),
-/// past the component tier (1048). Its transaction was never acknowledged
-/// and is aborted; a commit it had made already stays. Readers, which take
+/// past the component tier (1048). A transaction ended before its COMMIT is
+/// aborted. One whose COMMIT was waiting on a synchronous standby is not:
+/// the wait is cancelled and the commit stays, committed locally and seen
+/// once its session has gone, and perhaps not on the standby (debug-234,
+/// 2026-12-12; Postgres `syncrep.c`). Its writer never hears it answered.
+/// What a writer does with that outcome is not settled here: a known gap,
+/// M4 stage 1's commit outcomes (v32 A2). Each raise takes its head rows
+/// before it reads the epoch, so a raise committed this way is seen, never
+/// raised to again. Readers, which take
 /// no row lock, are left alone. A session of the store's own role may end
 /// another of that role, so no new right is needed. Answers how many ended.
 pub fn end_deposed_writers(
