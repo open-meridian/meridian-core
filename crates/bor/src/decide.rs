@@ -88,6 +88,10 @@ pub struct Context {
     pub reference_unavailable: bool,
     /// The control partition's sequence in force (decisions/024's note).
     pub control_sequence: u64,
+    /// A covered act's read of the control partition's trading
+    /// instructions, before the lock (M8 7.2): what the kill gate refuses
+    /// by, failing closed where it is not a read.
+    pub control: crate::kill_gate::ControlRead,
     /// The write scope stamped on a command naming its record by ID alone
     /// (contract v22, W4.9): the accounts it may write, marked as applying;
     /// `None` where none was stamped.

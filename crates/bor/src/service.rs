@@ -312,6 +312,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         records: Default::default(),
         reference_unavailable: false,
         control_sequence: 0,
+        control: Default::default(),
         account_marks: Default::default(),
         members: Default::default(),
         local_record_orders: None,
@@ -677,11 +678,17 @@ pub(crate) fn command_store(
         });
     }
     ctx.idempotency_key = idempotency_key.to_string();
-    ctx.control_sequence = store
-        .heads()?
-        .get(crate::store::CONTROL_PARTITION)
-        .copied()
-        .unwrap_or(0);
+    // A covered act's entry records the control sequence its gate read
+    // (M8 7.2; K9): that read's head was taken before its instructions, and
+    // a missing head refused it. Every other act records the head in force.
+    ctx.control_sequence = match &ctx.control {
+        crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
+        _ => store
+            .heads()?
+            .get(crate::store::CONTROL_PARTITION)
+            .copied()
+            .unwrap_or(0),
+    };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.
     let shard = envelope.meta.as_ref().and_then(|meta| {

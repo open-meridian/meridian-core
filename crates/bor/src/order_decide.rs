@@ -13,8 +13,11 @@
 //!
 //! **Core records; it does not police** (step 5's Q1). The gate, the
 //! claim, the ownership-transfer equality and the connectivity link are the
-//! book's; limits, approvals by policy and every trading instruction are a
-//! plugin's, recorded here.
+//! book's; limits and approvals by policy are a plugin's, recorded here. A
+//! trading instruction's pause or stop is the book's to hold too (M8
+//! section 7, [`crate::kill_gate`]): a release, a placement, a pick and a
+//! raise it covers are refused; honouring a stop by cancelling stays each
+//! plugin's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1690,6 +1693,9 @@ pub fn request_order_change(
                 return Err(claim_refused(order));
             }
             let ordered = book.ledger.ordered(order);
+            if crate::kill_gate::raises(ordered, quantity) {
+                crate::kill_gate::refuse(book, ctx, crate::kill_gate::Covered::AmendUp, "")?;
+            }
             let mut terms = order.order.clone();
             if terms.quantity.is_some() || terms.cash_quantity.is_none() {
                 terms.quantity = numbers::wire(quantity);
@@ -1995,6 +2001,7 @@ pub fn release_order(
     let order_id = request.order_id.clone();
     let state = state_of(book, &order_id)?;
     command_from("1", state, "a release")?;
+    crate::kill_gate::refuse(book, ctx, crate::kill_gate::Covered::Release, "")?;
     gate(book, order)?;
     // The gate's fourth step (Q5): where the account waits for compliance
     // and no verdict stands on this version, the order stays proposed,
@@ -2136,6 +2143,12 @@ pub fn create_placement(
     let order = held(book, &request.order_id)?;
     in_scope(ctx, &order.order.account_id)?;
     user_required(ctx, "creating a placement")?;
+    crate::kill_gate::refuse(
+        book,
+        ctx,
+        crate::kill_gate::Covered::Place,
+        &request.connectivity_instance_id,
+    )?;
     let manual = placement_type_holds(order, request)?;
     let order_id = request.order_id.clone();
     let ems = if request.ems_instance_id.is_empty() {
@@ -2588,6 +2601,12 @@ pub fn pick_placement_quote(
         )));
     }
     user_required(ctx, "picking a quote")?;
+    crate::kill_gate::refuse(
+        book,
+        ctx,
+        crate::kill_gate::Covered::Pick,
+        &placed.placement.connectivity_instance_id,
+    )?;
     let order_id = order.order.order_id.clone();
     // The agents' guard applies as to a placement (W11.8, W11.38).
     if crate::booking::agent_live_refused(ctx) {
@@ -2758,6 +2777,20 @@ pub fn request_placement_change(
             ));
         }
         user_required(ctx, "asking for a change to a placement")?;
+        if kind == PlacementChangeKind::Replace {
+            let held = decimal("placement.quantity", placed.placement.quantity.as_ref())?;
+            let asked = decimal("change.quantity", change.quantity.as_ref())?;
+            if let (Some(held), Some(asked)) = (held, asked) {
+                if crate::kill_gate::raises(held, asked) {
+                    crate::kill_gate::refuse(
+                        book,
+                        ctx,
+                        crate::kill_gate::Covered::AmendUp,
+                        &placed.placement.connectivity_instance_id,
+                    )?;
+                }
+            }
+        }
         if !claim_allows(order, ctx) {
             return Err(claim_refused(order));
         }

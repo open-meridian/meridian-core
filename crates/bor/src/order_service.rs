@@ -25,14 +25,15 @@ use meridian_domain::v1::{
     CreatePlacementRequest, DecideApprovalRequest, DontKnowExecutionReply,
     DontKnowExecutionRequest, ExecutionRecordedEvent, FactReply, ListLocatesReply,
     ListLocatesRequest, ListOrdersReply, ListOrdersRequest, ListTradingInstructionsReply,
-    ListTradingInstructionsRequest, LocateChangedEvent, LocateReply, OrderChangedEvent, OrderReply,
-    PickPlacementQuoteRequest, PlacementChangedEvent, PlacementReply, ProposeOrderRequest,
-    ReadOrderHistoryReply, ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest,
-    RecordLocateUseRequest, RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest,
-    ReportExecutionRequest, ReportPlacementQuoteRequest, ReportPlacementRequest,
-    ReportValueDateRollRequest, RequestOrderChangeRequest, RequestPlacementChangeRequest,
-    SetTradingInstructionRequest, SetWorkingConditionRequest, TradingInstructionChangedEvent,
-    TradingInstructionReply, UnplacedFactRecordedEvent, UnplacedReason,
+    ListTradingInstructionsRequest, LocateChangedEvent, LocateReply, OrderChangeKind,
+    OrderChangedEvent, OrderReply, PickPlacementQuoteRequest, PlacementChangeKind,
+    PlacementChangedEvent, PlacementReply, ProposeOrderRequest, ReadOrderHistoryReply,
+    ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest, RecordLocateUseRequest,
+    RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest, ReportExecutionRequest,
+    ReportPlacementQuoteRequest, ReportPlacementRequest, ReportValueDateRollRequest,
+    RequestOrderChangeRequest, RequestPlacementChangeRequest, SetTradingInstructionRequest,
+    SetWorkingConditionRequest, TradingInstructionChangedEvent, TradingInstructionReply,
+    UnplacedFactRecordedEvent, UnplacedReason,
 };
 use meridian_pb::bounds;
 use prost::Message;
@@ -617,7 +618,15 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &meridian_domain::money::codes(&request),
                 clock.now_ns(),
             );
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            // A quantity change may raise it: the kill gate's read (M8 7.2).
+            if request
+                .change
+                .as_ref()
+                .is_some_and(|change| change.kind == OrderChangeKind::Quantity as i32)
+            {
+                ctx.control = crate::kill_gate::read_control(store.as_ref());
+            }
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -704,7 +713,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RELEASE_ORDER, move |envelope| {
             let request: ReleaseOrderRequest =
                 decode(&envelope, "meridian.v1.ReleaseOrderRequest")?;
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -764,6 +774,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Contract v26 (W11.8, W11.38): the agents' guard in force.
             ctx.agent_orders_demo_only =
                 crate::booking_service::agent_orders_demo_only(store.as_ref());
+            ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -806,7 +817,15 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &meridian_domain::money::codes(&request),
                 clock.now_ns(),
             );
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            // A replace may raise the placed quantity: the kill gate's read.
+            if request
+                .change
+                .as_ref()
+                .is_some_and(|change| change.kind == PlacementChangeKind::Replace as i32)
+            {
+                ctx.control = crate::kill_gate::read_control(store.as_ref());
+            }
             let account = owner_of(store.as_ref(), Record::Placement, &request.placement_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -1140,6 +1159,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             ctx.agent_orders_demo_only =
                 crate::booking_service::agent_orders_demo_only(store.as_ref());
+            ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Placement, &request.placement_id)
                 .map_err(|f| f.on_the_bus())?;
             act(

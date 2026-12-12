@@ -49,6 +49,10 @@ pub struct MemoryStore {
     /// account and idempotency key, fails as a writer gone mid-way would.
     #[cfg(test)]
     crash: Mutex<Option<Crash>>,
+    /// A test's unreadable book (M8 7.2's fail-closed read): reading the
+    /// book this key names fails as an unanswering database's would.
+    #[cfg(test)]
+    unreadable: Mutex<Option<String>>,
 }
 
 /// Which acts a test's crash fails: by account and idempotency key.
@@ -60,6 +64,16 @@ impl MemoryStore {
     /// Fail each act `crash` names until it is lifted with `None`.
     pub(crate) fn crash_when(&self, crash: Option<Crash>) {
         *self.crash.lock().expect("unpoisoned") = crash;
+    }
+
+    /// Fail every read of `key`'s book until it is lifted with `None`.
+    pub(crate) fn unreadable(&self, key: Option<&str>) {
+        *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
+    }
+
+    /// `partition`'s head gone, as a database missing its row has it.
+    pub(crate) fn forget_head(&self, partition: &str) {
+        self.state().heads.remove(partition);
     }
 
     /// `partition` as a restore to a time leaves it (step 3d; section 6.4):
@@ -122,6 +136,8 @@ impl MemoryStore {
             partitions: 1,
             #[cfg(test)]
             crash: Mutex::new(None),
+            #[cfg(test)]
+            unreadable: Mutex::new(None),
         }
     }
 
@@ -348,6 +364,12 @@ impl Store for MemoryStore {
     }
 
     fn book(&self, account_id: &str) -> Result<Book> {
+        #[cfg(test)]
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(account_id) {
+            return Err(StoreError::Unavailable(format!(
+                "{account_id}'s book did not answer"
+            )));
+        }
         // Every entry's book is kept, which is a snapshot at every entry.
         Ok(self
             .state()

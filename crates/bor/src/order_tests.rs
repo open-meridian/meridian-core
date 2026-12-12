@@ -4294,13 +4294,15 @@ async fn an_order_path_act_re_sent_after_a_lost_reply_posts_once() {
         SET_TRADING_INSTRUCTION,
         "meridian.v1.SetTradingInstructionRequest",
         &SetTradingInstructionRequest {
+            // Another plugin's: a pause on this desk's would refuse its
+            // release (M8 7.1).
             target: Some(TradingInstructionTarget {
-                account_id: ACC.into(),
+                instance_id: "snaptrade-1".into(),
                 ..Default::default()
             }),
             value: TradingInstructionValue::Pause as i32,
             reason: "the desk is checking a break".into(),
-            setter_level: SetterLevel::DeploymentAdmin as i32,
+            setter_level: SetterLevel::PluginAdmin as i32,
             idempotency_key: "instruct-1".into(),
         },
         &admin,

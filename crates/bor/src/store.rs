@@ -60,6 +60,16 @@ pub enum StoreError {
         words: String,
     },
 
+    /// A refusal whose reason carries facts (contract 31's `Refusal.facts`):
+    /// the kill gate's REFUSAL_REASON_TRADING_INSTRUCTION, naming the
+    /// instruction in force (M8 7.4).
+    #[error("{words}")]
+    RefusedWithFacts {
+        reason: RefusalReason,
+        facts: meridian_pb::v1::RefusalFacts,
+        words: String,
+    },
+
     #[error("{words}")]
     Refused {
         reason: RefusalReason,
@@ -338,6 +348,11 @@ impl StoreError {
                 },
                 words,
             ),
+            StoreError::RefusedWithFacts {
+                reason,
+                facts,
+                words,
+            } => meridian_bus::refusal_with_facts(*reason as i32, facts, words),
             StoreError::Malformed { fields, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::InvalidArgument,
                 fields,
