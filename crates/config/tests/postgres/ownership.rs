@@ -413,3 +413,74 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
         "read back: it did not land"
     );
 }
+
+/// Polls `query` (one row, one bool) until it answers true or `done` says
+/// to stop, for at most ten seconds; whether it answered true.
+fn waits(
+    client: &mut postgres::Client,
+    query: &str,
+    params: &[&(dyn postgres::types::ToSql + Sync)],
+    done: impl Fn() -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if client.query_one(query, params).unwrap().get::<_, bool>(0) {
+            return true;
+        }
+        if done() {
+            return false;
+        }
+        assert!(std::time::Instant::now() < deadline, "never: {query}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// M2 2.3: on not known the caller reads its row back and holds nothing
+/// until it has; a read taken while the raise is still in flight has not
+/// settled it (review-b1-pr1 F5). The read-back waits for a raise not yet
+/// committed, and answers by what it became.
+#[test]
+fn the_read_back_waits_for_a_raise_still_in_flight() {
+    use meridian_changes::generation::landed;
+    let (url, _store) = store_at("own_in_flight");
+    let mut watch = client(&url);
+    let mut raiser = client(&url);
+    let mut in_flight = raiser.transaction().unwrap();
+    let raised: i32 = in_flight
+        .query_one(
+            "SELECT ownership_raise_generation('control-timeline', NULL, 1, 3)",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(raised, 3, "the raise, not yet committed");
+
+    let (pid_sent, pid) = std::sync::mpsc::channel();
+    let reading = {
+        let url = url.clone();
+        std::thread::spawn(move || {
+            let mut reader = self::client(&url);
+            let own: i32 = reader
+                .query_one("SELECT pg_backend_pid()", &[])
+                .unwrap()
+                .get(0);
+            pid_sent.send(own).unwrap();
+            landed(&mut reader, 3).unwrap()
+        })
+    };
+    let reader_pid: i32 = pid.recv().unwrap();
+    let waited = waits(
+        &mut watch,
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE pid = $1 AND wait_event_type = 'Lock')",
+        &[&reader_pid],
+        || reading.is_finished(),
+    );
+    in_flight.commit().unwrap();
+    let answered = reading.join().unwrap();
+    assert!(
+        waited,
+        "the read-back answered ({answered}) before the raise in flight settled"
+    );
+    assert!(answered, "read back once settled: the raise to 3 landed");
+}

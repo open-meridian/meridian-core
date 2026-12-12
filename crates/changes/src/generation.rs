@@ -76,12 +76,24 @@ pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error>
 
 /// Whether a raise to `generation` landed: the row holds it or more, and a
 /// change row says the generation became it.
+///
+/// The row is read `FOR SHARE` first, which waits for a raise still in
+/// flight (its COMMIT not yet answered) to settle, within the session's
+/// statement timeout; a timeout is an error, so the raise stays not known.
+/// The change row is read in a statement of its own after, so it sees what
+/// that raise committed (M2 2.3: hold nothing until it has; review-b1-pr1
+/// F5).
 pub fn landed(client: &mut postgres::Client, generation: u32) -> Result<bool, postgres::Error> {
     let floor = i64::from(generation);
+    let held: i32 = client
+        .query_one("SELECT generation FROM ownership_generation FOR SHARE", &[])?
+        .get(0);
+    if i64::from(held) < floor {
+        return Ok(false);
+    }
     client
         .query_one(
-            "SELECT (SELECT generation FROM ownership_generation) >= $1::bigint
-                AND EXISTS (SELECT 1 FROM ownership_change
+            "SELECT EXISTS (SELECT 1 FROM ownership_change
                              WHERE what = 'generation' AND became = $1::bigint::text)",
             &[&floor],
         )
