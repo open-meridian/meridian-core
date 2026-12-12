@@ -831,6 +831,31 @@ fn a_login_holding_execute_only_ends_its_own_lost_session() {
     assert_eq!(generation(&mut reader).unwrap(), 1);
 }
 
+/// review-b1-pr2-4a F6: a login refused EXECUTE on the raise is refused
+/// before the function runs, so nothing was written and the outcome is
+/// known: answered as refused, naming the right it lacks, never "not known".
+#[test]
+fn a_login_without_execute_on_the_raise_is_refused_naming_the_right() {
+    use meridian_changes::generation::{call, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_no_execute");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    client(&url)
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION ownership_raise_generation(text, text, bigint, bigint) FROM {}",
+            login.name
+        ))
+        .unwrap();
+    match call(&mut login.client(), CONTROL_TIMELINE, None, 1, 2) {
+        Raise::Refused(words) => assert!(
+            words.contains("EXECUTE"),
+            "the right the login lacks: {words}"
+        ),
+        other => panic!("a call refused for a right is refused, not {other:?}"),
+    }
+    assert_eq!(generation(&mut client(&url)).0, 1, "nothing written");
+}
+
 /// review-b1-pr2-4a F11: the record without its generation row is an error
 /// that says so, never a panic.
 #[test]

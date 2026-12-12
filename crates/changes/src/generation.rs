@@ -93,6 +93,15 @@ pub fn call(
             {
                 Raise::Refused(db.message().to_string())
             }
+            // Refused before the function ran, so nothing was written and
+            // the outcome is known (review-b1-pr2-4a F6): said as the right
+            // the login lacks.
+            Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
+                Raise::Refused(format!(
+                    "{REFUSED} this login holds no EXECUTE on ownership_raise_generation: {}",
+                    db.message()
+                ))
+            }
             _ => Raise::NotKnown(format!("{CALLED}: {}", said(&failed))),
         },
     }

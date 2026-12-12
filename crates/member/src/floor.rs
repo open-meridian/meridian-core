@@ -200,7 +200,7 @@ pub enum Raised {
     /// The function refused it: another raise got there first (the row
     /// moved from what this one read), its words.
     Refused(String),
-    /// This timeline was answered already: the floor lists a raise for it,
+    /// This identity was answered already: the floor lists a raise for it,
     /// to this generation, and the record holds that generation or more.
     Answered(u32),
 }
