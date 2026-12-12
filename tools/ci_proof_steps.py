@@ -31,12 +31,15 @@ READY_RED_ONLY = '[ "$rc" != 1 ]'
 # (`steps.answers.outputs.stalled != 'true'`, or success(), false once the
 # proof failed). A bound alone is no guarantee: run 48916808030's subnet
 # probe, which reads `ip`, hung past its one minute to the job's 40, since
-# a process stuck in the kernel outlives every signal. So a step that asks
-# ip, docker or the cluster is skipped, and these, which read files or ask
-# the network through curl alone, are bounded: the job reaches its end step
-# in minutes.
-STALLED_PATH = ("Say what the watchdog saw", "Probe: names resolve", "Probe: Docker Hub answers",
-                "Probe: the results' blob store answers", "The failed assertion", "End a stalled runner's job")
+# a step whose stuck child holds its output outlives its bound. So every
+# step that asks ip, docker, the cluster or the network is skipped there,
+# the network probes too (review of ci-theme-1, finding 3): the evidence,
+# which asks through the watchdog's `bounded`, detached and written to a
+# file, has sent what they would say in its check run. These read files,
+# and none runs one of ASKS itself: the job reaches its end step in minutes.
+STALLED_PATH = ("Say what the watchdog saw", "The failed assertion", "End a stalled runner's job")
+ASKS = re.compile(r"(?m)(?:^|[;&|(]\s*|\b(?:timeout [0-9]+|then|do|&&|\|\|)\s+)"
+                  r"(?:ip|docker|kubectl|k3d|curl|wget|getent|nslookup|dig|ping|helm|gh)\b")
 STALLED_STEP_MINUTES = 2
 STALLED_ID, MAKE_ID = "answers", "make"
 STALLED_SKIP = "steps.answers.outputs.stalled != 'true'"
@@ -115,6 +118,10 @@ def stalled_path_check(text: str) -> list[str]:
             elif not bound or bound[0] > STALLED_STEP_MINUTES:
                 missed.append(f"ci.yaml's {job} runs \"{name}\" on a runner the proof found stalled with no bound of "
                               f"{STALLED_STEP_MINUTES} minutes or less (timeout-minutes)")
+            elif ASKS.search(run_of(step)):
+                missed.append(f"ci.yaml's {job} runs \"{name}\" on a runner the proof found stalled, and it asks "
+                              f"\"{ASKS.search(run_of(step)).group(0).strip()}\" itself: ask through the watchdog, "
+                              "detached, or skip it there")
     return missed
 
 
