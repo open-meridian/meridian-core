@@ -15,6 +15,11 @@
   `get` and `update` on that one name go to the seat holders: the
   conductor, the stores' members where any runs a standby (their account;
   alone, a store runs under none of its own), and the launcher.
+
+  A store running alone is not bound (a known gap, review-b1-pr1 F8): it
+  runs under the namespace's `default`, and binding that would give the
+  floor to every pod under it. Its 6.4 raise waits on the API server, failing
+  closed; the conductor, always bound, raises.
 */}}
 {{- $full := include "meridian-runtime.fullname" . -}}
 {{- $name := printf "%s-generation-floor" $full -}}
