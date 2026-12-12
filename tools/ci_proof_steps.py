@@ -38,6 +38,7 @@ READY_RED_ONLY = '[ "$rc" != 1 ]'
 STALLED_PATH = ("Say what the watchdog saw", "Probe: names resolve", "Probe: Docker Hub answers",
                 "Probe: the results' blob store answers", "The failed assertion", "End a stalled runner's job")
 STALLED_STEP_MINUTES = 2
+STALLED_ID, MAKE_ID = "answers", "make"
 STALLED_SKIP = "steps.answers.outputs.stalled != 'true'"
 END_STEP = "End a stalled runner's job"
 END_IF = "always() && steps.answers.outputs.stalled == 'true'"
@@ -77,10 +78,16 @@ def step_if(step: str) -> str:
     return found.group(1) if found else ""
 
 
+def step_id(step: str) -> str:
+    found = re.search(r"(?m)^(?:        )?id: (\S+)[ \t]*$", step)
+    return found.group(1) if found else ""
+
+
 def stalled_path_check(text: str) -> list[str]:
     """Every step after "ip and docker answer" that a stalled runner still
     runs is one of STALLED_PATH, bounded at STALLED_STEP_MINUTES; the rest
-    are skipped there; and the last step ends the job (gap in #228)."""
+    are skipped there; and the last step ends the job (gap in #228). The
+    ids every skip and the end step read are the proof's and the make's."""
     missed = []
     jobs = jobs_of(text)
     for job in S1_JOBS:
@@ -89,6 +96,10 @@ def stalled_path_check(text: str) -> list[str]:
         if ANSWERS_PROOF not in names:
             missed.append(f"ci.yaml's {job} has no step \"{ANSWERS_PROOF}\"")
             continue
+        for name, wanted in ((ANSWERS_PROOF, STALLED_ID), (CLUSTER_MAKE, MAKE_ID)):
+            if step_id(dict(steps).get(name, "")) != wanted:
+                missed.append(f"ci.yaml's {job} step \"{name}\" is not id: {wanted}, which every skip on a stalled "
+                              "runner and its end step read")
         after = steps[names.index(ANSWERS_PROOF) + 1:]
         if not after or after[-1][0] != END_STEP or step_if(after[-1][1]) != END_IF:
             missed.append(f"ci.yaml's {job} does not end with \"{END_STEP}\" (if: {END_IF}), so a stalled runner's "
@@ -140,6 +151,10 @@ def second_attempt_check(text: str, makefile: str, watchdog: str) -> list[str]:
     installed = makefile.find("$(MAKE) --no-print-directory $(E2E_CLUSTER_TARGET)")
     if printed < 0 or installed < 0 or printed > installed:
         missed.append(f"the Makefile's e2e-cluster-k3d does not say \"{READY_LINE}\" before it installs and tests")
+    answers = re.search(r"(?ms)^      answers\)\n(.*?)^        ;;", watchdog)
+    if not answers or 'echo "stalled=$stalled" >>"$GITHUB_OUTPUT"' not in answers.group(1):
+        missed.append("tools/ci-watchdog.sh's `proof answers` does not write stalled= to the step's outputs, which "
+                      "every skip on a stalled runner and its end step read")
     if f"'^{READY_LINE}'" not in watchdog:
         missed.append(f"tools/ci-watchdog.sh's `proof ready` does not look for \"{READY_LINE}\" at a line's start")
     for job, block in jobs.items():
