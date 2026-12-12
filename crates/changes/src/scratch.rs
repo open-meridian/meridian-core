@@ -98,6 +98,10 @@ impl Drop for Made {
                     Ok(()) => return,
                     Err(failed) => eprintln!("{statement}: {failed}; trying again"),
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a test's scratch drop trying again, its failed connection gone"
+                )]
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         })

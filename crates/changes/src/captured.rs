@@ -364,6 +364,11 @@ impl Spec {
                 Err(failed) if attempt < 30 && contended(&failed) => {
                     let _ = client.batch_execute("RESET lock_timeout");
                     attempt += 1;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a migration's retry on a contended lock, between statements on a \
+                                  session client: no transaction is open across it"
+                    )]
                     std::thread::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)));
                 }
                 Err(failed) => {
@@ -792,6 +797,10 @@ impl Tail {
                 if let Err(failed) = Self::run(&url, &spec, &bus, domain) {
                     tracing::warn!(%failed, prefix = spec.prefix, "the change log's tail stopped; starting it again");
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the tail's thread, before it starts again: its connection is closed"
+                )]
                 std::thread::sleep(std::time::Duration::from_secs(1));
             })
             .expect("a thread for the tail")

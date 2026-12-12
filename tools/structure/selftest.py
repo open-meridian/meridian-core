@@ -700,8 +700,10 @@ def self_test() -> int:
         moved = ("use meridian_changes::transaction;\nfn g(c: &mut C) {\n    std::thread::sleep(d);\n"
                  "    transaction::write(c, fail, |tx| {\n        tx.execute(\"SELECT 'https://x' -- BEGIN\", &[])\n"
                  "    })\n}\n// c.transaction(); \"BEGIN\"\n")
+        clippy = ('disallowed-methods = [\n  "std::thread::sleep",\n  { path = "tokio::time::sleep", reason = "r" },\n'
+                  '  { path = "meridian_bus::Bus::call", reason = "r" },\n]\n')
         change({"crates/h/src/transaction.rs": helper, "crates/x/src/s.rs": held_one, "crates/x/src/m.rs": moved,
-                "tools/transactions.tsv": "crates/x/src/s.rs\t1\n"},
+                "crates/h/clippy.toml": clippy, "tools/transactions.tsv": "crates/x/src/s.rs\t1\n"},
                "the helper\n\nBaseline-Change: the transactions opened outside it, today's")
         expect("S6 holds at its baseline; the helper, a test module, a comment and SQL text are not counted",
                check_transactions(root, tx) == [])
@@ -727,7 +729,11 @@ def self_test() -> int:
                                "a bus call"),
                               ("    transaction::write(c, fail, |tx| {\n        tokio::time::sleep(d);\n", "a timer"),
                               ("    transaction::write_ending(c, fail, |tx| Ok(()), |_, commit| {\n"
-                               "        std::thread::sleep(d);\n", "a sleep where the caller ends it")):
+                               "        std::thread::sleep(d);\n", "a sleep where the caller ends it"),
+                              ("    transaction::write_async(pool, fail, async |tx| {\n"
+                               "        tokio::time::sleep(d).await;\n", "an async timer"),
+                              ("    transaction::read_async(pool, fail, async |tx| {\n"
+                               "        bus.call_stamped(&topic, &ask).await;\n", "an async bus call")):
             write("crates/x/src/m.rs", "fn g(c: &mut C) {\n" + planted + "        Ok(())\n    })\n}\n")
             expect(f"S6: {said} inside a transaction fails",
                    any("crates/x/src/m.rs:3" in f and "inside a transaction" in f for f in check_transactions(root, tx)))
@@ -739,6 +745,13 @@ def self_test() -> int:
         expect("S6: the helper sleeping fails",
                any("transaction.rs:3 uses std::thread::sleep" in f for f in check_transactions(root, tx)))
         write("crates/h/src/transaction.rs", helper)
+        write("crates/h/clippy.toml", clippy.replace('  { path = "tokio::time::sleep", reason = "r" },\n', ""))
+        expect("S6: the helper's crate not disallowing a timer in clippy fails",
+               any("crates/h/clippy.toml does not disallow tokio::time::sleep" in f for f in check_transactions(root, tx)))
+        (root / "crates/h/clippy.toml").unlink()
+        expect("S6: the helper's crate with no clippy.toml fails",
+               any("crates/h/clippy.toml is not a file here" in f for f in check_transactions(root, tx)))
+        write("crates/h/clippy.toml", clippy)
         write("crates/x/src/b.rs", "fn f(c: &mut C) { c.transaction(); }\n")
         check_transactions(root, tx, write=True)
         expect("S6: --write never raises or adds a row",
