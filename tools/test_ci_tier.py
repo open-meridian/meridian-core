@@ -433,6 +433,13 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
             ("the pull request changes the Makefile", None, ["Makefile"]),
             ("the pull request changes tools/ci-watchdog.sh", None, ["crates/x.rs", "tools/ci-watchdog.sh"]),
             ("the pull request changes e2e/cluster/stuck-sandbox.sh", None, ["e2e/cluster/stuck-sandbox.sh"]),
+            # What the same runner runs before the bring-up (review of
+            # ci-theme-1, finding 4): its disk, k3s's images, our images'
+            # load, and the arm64 run's image build.
+            ("the pull request changes tools/free-runner-disk.sh", None, ["tools/free-runner-disk.sh"]),
+            ("the pull request changes tools/ci-k3s-images.sh", None, ["tools/ci-k3s-images.sh"]),
+            ("the pull request changes tools/ci-images.sh", None, ["tools/ci-images.sh"]),
+            ("the pull request changes the Dockerfile the arm64 run builds", None, ["Dockerfile"]),
             ("it names no matched job", {k: v for k, v in good.items() if not k.endswith(".matched")}, None),
             ("it names a signature not listed", {**good, PROOF_PREFIX + "matched": f"S-3 {HA2}"}, None),
             ("it names a matched job by no name", {**good, PROOF_PREFIX + "matched": "S-1"}, None),
@@ -509,6 +516,23 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
              watchdog.replace('echo "stalled=$stalled"', 'echo "stall=$stalled"'), "stalled=")):
         assert planted != workflow or planted_dog != watchdog, case
         missed = stalled_path_check(planted) + second_attempt_check(planted, makefile, planted_dog)
+        assert any(said_ in m for m in missed), (case, missed)
+    # Every script the bring-up runs before the ready line, and every script
+    # a cluster job's steps run before the make, is one SIGNATURE_FILES holds
+    # (review of ci-theme-1, finding 4). A new one, refused.
+    ready_echo = f'\t&& echo "{READY_LINE}'
+    for case, planted, planted_make, said_ in (
+            ("a new script in the bring-up's recipe before the ready line", workflow,
+             makefile.replace(ready_echo, "\t&& e2e/cluster/new-wait.sh \\\n" + ready_echo, 1), "e2e/cluster/new-wait.sh"),
+            ("a new script in a variable the recipe expands before the ready line", workflow,
+             makefile.replace("K3D_READY = ready() { \\\n", "K3D_READY = ready() { \\\n\t  e2e/cluster/pre-ready.sh; \\\n", 1),
+             "e2e/cluster/pre-ready.sh"),
+            ("a new script a cluster job's step runs before the make",
+             workflow.replace("        run: tools/free-runner-disk.sh\n",
+                              "        run: tools/free-runner-disk.sh && tools/fill-the-disk.sh\n"), makefile,
+             "tools/fill-the-disk.sh")):
+        assert planted != workflow or planted_make != makefile, case
+        missed = second_attempt_check(planted, planted_make, watchdog)
         assert any(said_ in m for m in missed), (case, missed)
     for case, planted_make, planted_dog in (
             ("the Makefile no longer prints the ready line",
