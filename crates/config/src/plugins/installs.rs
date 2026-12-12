@@ -204,15 +204,40 @@ impl Plugins {
         }
         // The row and its began record, committed before the answer: an
         // "installing" is never answered for a job a restart would lose.
-        // A row found under way is a job not yet carried on here: this
-        // start carries it on.
         let began = record(&job, PluginInstallChangeKind::Began, "", job.started_at_ns);
-        if let Err(failed) = self.store.begin_plugin_install(&job, &began) {
-            self.installs.end(&job.listing, &job.version);
-            return Err(format!("the install was not started: {failed}"));
+        match self.store.begin_plugin_install(&job, &began) {
+            Ok(true) => {}
+            // A row found under way is a job not yet carried on here (a
+            // restart's, its resume not yet reached): answered as it
+            // stands. Starting a stored row is the resume path's alone.
+            Ok(false) => {
+                self.installs.end(&job.listing, &job.version);
+                return Ok(self
+                    .stored_install(&job.listing, &job.version)?
+                    .map(|row| as_answered(&row))
+                    .unwrap_or(answer));
+            }
+            Err(failed) => {
+                self.installs.end(&job.listing, &job.version);
+                return Err(format!("the install was not started: {failed}"));
+            }
         }
         self.run_in_background(job);
         Ok(answer)
+    }
+
+    /// The stored row of one listing and version, under way or failed.
+    fn stored_install(
+        &self,
+        listing: &str,
+        version: &str,
+    ) -> Result<Option<PluginInstallJob>, String> {
+        Ok(self
+            .store
+            .plugin_install_jobs()
+            .map_err(|failed| failed.to_string())?
+            .into_iter()
+            .find(|row| row.listing == listing && row.version == version))
     }
 
     /// The job on a thread of its own (407): the answer does not wait.
@@ -261,10 +286,8 @@ impl Plugins {
                     _ => Err(why),
                 },
             );
-        // The job ends here before its row is ended, so a row no longer
-        // under way is never a job still running: a new start is answered
-        // from the store's state.
-        self.installs.end(&job.listing, &job.version);
+        // The job ends here only once its row is ended: until then a start
+        // is answered with the job, never begins a second copy beside it.
         match outcome {
             Ok(()) => {
                 if let Err(failed) = self.store.end_plugin_install(&job.listing, &job.version) {
@@ -299,6 +322,7 @@ impl Plugins {
                 }
             }
         }
+        self.installs.end(&job.listing, &job.version);
     }
 
     /// At start (616): each single install a restart interrupted, carried

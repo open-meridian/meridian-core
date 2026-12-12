@@ -353,3 +353,29 @@ async fn an_install_whose_job_cannot_be_kept_is_refused_and_starts_nothing() {
     store.install_jobs.refusing.store(false, Ordering::SeqCst);
     assert!(installs(&h).await.is_empty());
 }
+
+/// A row under way that no job here carries yet (written by the conductor
+/// before a restart, its resume not yet reached), begun straight in the
+/// store after this conductor started.
+fn begun_in_the_store(h: &Harness, job: &PluginInstallJob, began: &PluginInstallChange) {
+    assert!(tokio::task::block_in_place(|| h.store.begin_plugin_install(job, began)).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_finds_a_row_under_way_answers_the_stored_row_and_copies_nothing() {
+    // review-d4-pr1 F2: begin's "under way" was ignored, and a second copy
+    // ran with no row, no began record and a bound begun again.
+    let h = harness();
+    pull(&h).await;
+    let (job, began) = job_at(NOW_NS - 10 * 1_000_000_000);
+    begun_in_the_store(&h, &job, &began);
+    let answer = start(&h, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(answer.state, PluginInstallState::Installing as i32);
+    assert_eq!(
+        answer.started_at_ns, job.started_at_ns,
+        "the stored row as it stands"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.platform.copies_asked(), 0, "no second copy");
+    assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
+}
