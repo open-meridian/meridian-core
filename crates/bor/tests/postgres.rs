@@ -13176,3 +13176,60 @@ fn the_gates_control_read_fails_closed_with_the_control_head_missing() {
     let read = read_control(store.as_ref());
     assert!(matches!(read, ControlRead::Unreadable(_)), "{read:?}");
 }
+
+// ── M8 section 8: the second pair of eyes ──
+
+/// T24's PR half on Postgres (8.2 rule 3): a gated entry's preparer is kept
+/// and read back from the journal; an entry with the gate off records none.
+#[test]
+fn a_gated_entry_keeps_its_preparer_in_postgres() {
+    use meridian_bor::decide::{set_attribute, Context};
+    use meridian_bor::store::Decided;
+    let store = store();
+    let preparer = Actor {
+        kind: Some(actor::Kind::Person(PersonActor {
+            subject: "local|preparer".into(),
+            ..Default::default()
+        })),
+    };
+    let act = |account: &str, second_pair: bool| {
+        let request = SetAccountAttributeRequest {
+            account_id: account.into(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
+            reason: "the second pair of eyes' test".into(),
+            idempotency_key: String::new(),
+        };
+        let ctx = Context {
+            acting_for: PERSON.into(),
+            second_pair,
+            preparer: Some(preparer.clone()),
+            ..Default::default()
+        };
+        Store::act(
+            store.as_ref(),
+            account,
+            "",
+            &format!("{account}-key"),
+            &request.encode_to_vec(),
+            &mut |book, head| {
+                let made = set_attribute(book, head, &ctx, &request)?;
+                Ok(Decided {
+                    entry: made.entry,
+                    book: made.book,
+                    changes: made.changes,
+                    reply: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        Store::journal(store.as_ref(), account)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .meta
+            .preparer
+    };
+    let (gated, open) = (unique("ACC-gated"), unique("ACC-open"));
+    assert_eq!(act(&gated, true), Some(preparer.clone()));
+    assert_eq!(act(&open, false), None);
+}
