@@ -156,3 +156,64 @@ fn an_undone_transaction_keeps_nothing_and_an_answered_one_is_kept() {
     drop(client);
     assert!(!left_open(&pool));
 }
+
+/// A statement whose error the store's closure swallowed aborts the
+/// transaction; COMMIT then completes with the tag `ROLLBACK` and no error,
+/// so a helper that sent it would report the write kept when nothing was
+/// (M3 3.3 step 6). The helper refuses to commit an aborted transaction and
+/// answers an error; an error rolled back to a savepoint leaves the
+/// transaction whole, and its write is kept.
+#[test]
+fn a_transaction_a_swallowed_statement_error_aborted_is_never_reported_kept() {
+    let pool = one_connection();
+    let mut client = pool.get().unwrap();
+    let table = format!(
+        "s6_{}",
+        super::unique("swallowed").replace('-', "_").to_lowercase()
+    );
+    client
+        .batch_execute(&format!("CREATE TEMP TABLE {table} (n int)"))
+        .unwrap();
+    let swallowed = transaction::write(
+        &mut client,
+        |e| e,
+        |tx| {
+            tx.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])?;
+            // The store's own mistake: the statement's error dropped.
+            let _ = tx.execute("SELECT no_such_column FROM pg_class", &[]);
+            Ok(())
+        },
+    );
+    assert!(
+        swallowed.is_err(),
+        "a transaction aborted by a swallowed statement error is answered an error, not Ok"
+    );
+    let rolled_back_to_savepoint = transaction::write(
+        &mut client,
+        |e| e,
+        |tx| {
+            tx.execute(&format!("INSERT INTO {table} VALUES (2)"), &[])?;
+            let mut inner = tx.savepoint("swallowed")?;
+            let _ = inner.execute("SELECT no_such_column FROM pg_class", &[]);
+            inner.rollback()?;
+            Ok(())
+        },
+    );
+    assert!(
+        rolled_back_to_savepoint.is_ok(),
+        "an error rolled back to a savepoint leaves the transaction whole: {rolled_back_to_savepoint:?}"
+    );
+    let kept: Vec<i32> = client
+        .query(&format!("SELECT n FROM {table}"), &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![2],
+        "the aborted write is not kept; the one whose error was rolled back to its savepoint is"
+    );
+    drop(client);
+    assert!(!left_open(&pool));
+}
