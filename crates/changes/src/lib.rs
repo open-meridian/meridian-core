@@ -54,6 +54,7 @@ pub mod serving;
 pub mod shard_fence;
 pub mod timeline;
 pub mod tls;
+pub mod token;
 pub mod transaction;
 
 /// The most a page of changes holds, encoded (1056: 512 KiB pages).
