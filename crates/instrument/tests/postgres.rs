@@ -34,16 +34,24 @@ fn unique(tag: &str) -> String {
     format!("{tag}-{now}-{seq}")
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> PostgresStore {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect(
         "MERIDIAN_TEST_DATABASE_URL is not set. These tests need a real Postgres; \
          run them with `make test-store`.",
     );
 
     let store = PostgresStore::connect(&url, 4).expect("could not reach the test database");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not create the schema");
+    meridian_changes::scratch::migrate_once("instrument", &url, || {
+        store.migrate(&meridian_clock::SystemClock)
+    })
+    .expect("could not create the schema");
     store
 }
 
@@ -1065,3 +1073,15 @@ fn every_company_version_is_kept_once_and_an_identifier_it_carried_finds_it() {
 
 #[path = "postgres/change_log.rs"]
 mod change_log;
+
+#[path = "postgres/transaction.rs"]
+mod transaction;
+
+#[path = "postgres/transaction_async.rs"]
+mod transaction_async;
+
+#[path = "postgres/migrate_once.rs"]
+mod migrate_once;
+
+#[path = "postgres/conformance.rs"]
+mod conformance;

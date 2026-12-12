@@ -42,15 +42,23 @@ fn usd(text: &str) -> Money {
     Money::new(text.parse().unwrap(), "USD")
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> PostgresStore {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect(
         "MERIDIAN_TEST_DATABASE_URL is not set. These tests need a real Postgres; \
          run them with `make test-store`.",
     );
     let store = PostgresStore::connect(&url, 4).expect("could not reach the test database");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not create the schema");
+    meridian_changes::scratch::migrate_once("street", &url, || {
+        store.migrate(&meridian_clock::SystemClock)
+    })
+    .expect("could not create the schema");
     store
 }
 
@@ -2283,6 +2291,7 @@ fn a_codes_resolution_is_kept_once_and_the_codes_held_are_read() {
 /// raises no other test's epoch. The schema is dropped with the URL's last
 /// clone (PO 65).
 fn isolated() -> (Scratch, PostgresStore) {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
     let url = Scratch::schema(&url, &unique("street_log").replace('-', "_").to_lowercase());
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
@@ -2448,6 +2457,58 @@ fn a_migration_on_a_logged_store_leaves_its_rows_in_the_log() {
     apply_each(&mut client, &ours, Some(last), &meridian_clock::SystemClock).unwrap();
     CHANGES.install(&mut client).unwrap();
     CHANGES.check_follows(&mut client, &before).unwrap();
+}
+
+/// Review A1c N1 (decisions/031 rule 3): on a store whose log is installed,
+/// a migration through the store's own loop that rewrites a captured row
+/// dates each change it leaves by the deployment's clock, never 0, as
+/// instrument's and config's migrations do.
+#[test]
+fn a_migrations_rewrite_of_captured_rows_is_dated() {
+    use meridian_street::migrations::{Migration, MIGRATIONS};
+    use meridian_street::postgres::apply_each;
+    let (url, _store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO street_cash_instrument
+             VALUES ('USD', 'INS-01JAD000000000000000000001', 1, true)",
+        )
+        .unwrap();
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM street_change WHERE partition = 'street'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let last = MIGRATIONS.last().unwrap().version;
+    let ours = [Migration {
+        version: last + 1,
+        name: "rewrites_a_captured_row",
+        sql: "UPDATE street_cash_instrument SET backfilled = false WHERE currency_code = 'USD'",
+    }];
+    apply_each(&mut client, &ours, Some(last), &meridian_clock::SystemClock).unwrap();
+    let made: Vec<(i64, String)> = client
+        .query(
+            "SELECT committed_at_ns, kind FROM street_change
+              WHERE partition = 'street' AND sequence > $1 ORDER BY sequence, ordinal",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert!(
+        made.iter()
+            .any(|(_, kind)| kind == "street_cash_instrument.update"),
+        "the migration rewrote the row: {made:?}"
+    );
+    let undated: Vec<_> = made.iter().filter(|(at, _)| *at == 0).collect();
+    assert!(
+        undated.is_empty(),
+        "the migration's changes are dated 0: {undated:?}"
+    );
 }
 
 /// Review-core-3c N7: a follower's reload names the captured tables it
@@ -2809,3 +2870,6 @@ fn both_stores_record_a_new_rows_flags_as_false() {
         "a new row's flags read true: {true_readings:#?}"
     );
 }
+
+#[path = "postgres/conformance.rs"]
+mod conformance;

@@ -93,6 +93,9 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("migrate") {
+        // The changes the migration's own writes leave dated by the
+        // deployment's clock, as a serving process's are (re-review R2).
+        meridian_changes::set_clock(clock());
         meridian_member::migrate_once_it_answers(
             "the instrument store's database",
             &url,

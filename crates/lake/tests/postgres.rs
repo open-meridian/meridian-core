@@ -32,14 +32,20 @@ fn own_schema(name: &str) -> Scratch {
     Scratch::schema(&test_database(), name)
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> PostgresStore {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect(
         "MERIDIAN_TEST_DATABASE_URL is not set. These tests need a real Postgres; run them with \
          `make test-store`.",
     );
     let store = PostgresStore::connect(&url, 4).expect("could not reach the test database");
-    store
-        .migrate(&SystemClock)
+    meridian_changes::scratch::migrate_once("lake", &url, || store.migrate(&SystemClock))
         .expect("could not create the schema");
     store.verify().expect("the schema verifies once migrated");
     store
@@ -2208,11 +2214,12 @@ fn a_read_of_the_latest_is_chosen_in_sql_per_series_keeping_the_last_valid_row()
     // before during a rolling upgrade): each a key of its own, then filled
     // in by the next migrate.
     //
-    // Under migrate's own lock until they are read: every other test's
-    // store() migrates, and its backfill fills in every row with no key, so
-    // one running between the keys taken away and the read had the read
-    // choose as if they were never gone (a flake; ruling 1069, 448). Taking
-    // the lock waits for a migrate under way and holds off the next.
+    // Under migrate's own lock until they are read: another test's migrate
+    // (the run's first store(), or one of its own) fills in every row with
+    // no key, so one running between the keys taken away and the read had
+    // the read choose as if they were never gone (a flake; ruling 1069,
+    // 448). Taking the lock waits for a migrate under way and holds off the
+    // next.
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
     let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     raw.execute("SELECT pg_advisory_lock($1)", &[&SCHEMA_LOCK])
@@ -4362,6 +4369,7 @@ fn a_held_answer_is_counted_at_what_it_holds() {
 /// epoch: the lake's tables made there, as `migrate` makes them anywhere.
 /// The schema is dropped with the last clone of its URL.
 fn isolated(tag: &str) -> (Scratch, PostgresStore) {
+    clocked();
     let schema = unique(tag).replace(['-', ':'], "_").to_lowercase();
     let url = own_schema(&schema);
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
@@ -15234,8 +15242,8 @@ fn a_count_lowered_from_three_to_two_fences_group_twos_own_row() {
 /// go it is taken, and the session's lock_timeout is as it was.
 #[test]
 fn a_schema_lock_a_cut_off_session_holds_is_waited_for_a_bounded_while() {
-    // A key of this test's own: every other test's store() migrates under
-    // the lake's.
+    // A key of this test's own: the other tests' migrations take the
+    // lake's.
     const KEY: i64 = 0x6c61_6b65_6c6f_636b_u64 as i64;
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
     let mut cut_off = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -16699,3 +16707,6 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
         "{done:?}"
     );
 }
+
+#[path = "postgres/conformance.rs"]
+mod conformance;

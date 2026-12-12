@@ -39,6 +39,8 @@ use prost::Message;
 
 pub mod busy;
 pub mod captured;
+#[cfg(feature = "scratch")]
+pub mod conformance;
 pub mod databases;
 pub mod group_commit;
 pub mod groups;
@@ -52,6 +54,7 @@ pub mod serving;
 pub mod shard_fence;
 pub mod timeline;
 pub mod tls;
+pub mod transaction;
 
 /// The most a page of changes holds, encoded (1056: 512 KiB pages).
 pub const PAGE_MOST: usize = 512 * 1024;
@@ -781,6 +784,10 @@ pub fn take_schema_lock(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the tests call the bus and wait on it with no transaction open (rule 1 binds transactions)"
+)]
 mod tests;
 
 /// A store's member's position in its record, for `read_after` (contract

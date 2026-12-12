@@ -113,11 +113,20 @@ fn url() -> String {
     )
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> Arc<PostgresStore> {
-    let store = PostgresStore::connect(&url(), 8).expect("could not reach the test database");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not create the schema");
+    clocked();
+    let url = url();
+    let store = PostgresStore::connect(&url, 8).expect("could not reach the test database");
+    meridian_changes::scratch::migrate_once("bor", &url, || {
+        store.migrate(&meridian_clock::SystemClock)
+    })
+    .expect("could not create the schema");
     store
         .verify()
         .expect("the schema is not the one this binary expects");
@@ -1462,6 +1471,7 @@ fn small() -> Arc<PostgresStore> {
 /// database's, not a schema's, and the suite's tests run at once. The
 /// database is dropped with the last clone of its URL (PO 65).
 fn isolated() -> (Scratch, Arc<PostgresStore>) {
+    clocked();
     let url = Scratch::database(&url(), &unique("bor_fence").replace('-', "_"));
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
     store
@@ -9624,6 +9634,24 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
             .filter(|e| e.idempotency_key.starts_with("account-open:"))
             .count();
         assert_eq!(opens, 1);
+        // The sweep's open is dated, never 0, and not before its close
+        // (decisions/031 rule 3; re-review R1): the open's entry and change
+        // carry the time of the Context the sweep builds.
+        let journal = zero.journal(&account).unwrap();
+        let time_of = |found: &dyn Fn(&meridian_bor::journal::Entry) -> bool| {
+            journal
+                .iter()
+                .find(|e| found(e))
+                .map(|e| e.cause.committed_at_ns)
+                .expect("in the account's journal")
+        };
+        let closed_at = time_of(&|e| meridian_bor::journal::closes(e).is_some());
+        let opened_at = time_of(&|e| meridian_bor::journal::opens(e));
+        assert!(opened_at != 0, "the sweep's open is dated 0");
+        assert!(
+            opened_at >= closed_at,
+            "the sweep's open ({opened_at}) is dated before its close ({closed_at})"
+        );
         for member in [&zero, &one] {
             assert!(!member.positions(&read).unwrap().records.is_empty());
         }
@@ -12271,3 +12299,6 @@ async fn a_callers_command_keyed_as_a_moves_close_is_refused() {
         .expect_err("a key the book keeps for its own");
     assert!(refused.contains("idempotency_key"), "{refused}");
 }
+
+#[path = "postgres/conformance.rs"]
+mod conformance;

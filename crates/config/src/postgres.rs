@@ -11,7 +11,7 @@
 //! concurrent pair cannot both pass the check. Permissions change rarely, and
 //! a queue of two is a small price for never having no administrator.
 
-use postgres::IsolationLevel;
+use meridian_changes::transaction;
 use r2d2_postgres::PostgresConnectionManager;
 
 use meridian_domain::v1::{
@@ -145,9 +145,8 @@ impl PostgresStore {
         ending: &Ending,
     ) -> Result<Option<PluginLaunch>> {
         let state = ending.state as i16;
-        let ended = self
-            .conn()?
-            .query_opt(
+        let ended = self.write_named(&mut *self.conn()?, |tx| {
+            tx.query_opt(
                 &format!(
                     "UPDATE config_plugin_launch
                         SET state = $2, stopped_by = $3, stopped_at_ns = $4, failure = $5,
@@ -170,7 +169,8 @@ impl PostgresStore {
                     &launched_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(ended.as_ref().map(launch_from))
     }
 
@@ -212,56 +212,57 @@ impl PostgresStore {
     /// conductors starting at once write each record once.
     pub fn backfill_group_records(&self, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let users: Vec<UserGroup> = tx
-            .query(
-                "SELECT user_group_id, name, directory_groups, logins FROM config_user_group
-                  ORDER BY user_group_id FOR UPDATE",
-                &[],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| UserGroup {
-                user_group_id: row.get(0),
-                name: row.get(1),
-                directory_groups: row.get(2),
-                logins: row.get(3),
-            })
-            .collect();
-        for group in &users {
-            caught_up(
-                &mut tx,
-                GroupKind::User,
-                &group.user_group_id,
-                &described_user_group(group),
-                at_ns,
-            )?;
-        }
-        let accounts: Vec<AccountGroup> = tx
-            .query(
-                "SELECT account_group_id, name, account_ids, built_in FROM config_account_group
-                  ORDER BY account_group_id FOR UPDATE",
-                &[],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| AccountGroup {
-                account_group_id: row.get(0),
-                name: row.get(1),
-                account_ids: row.get(2),
-                built_in: row.get(3),
-            })
-            .collect();
-        for group in &accounts {
-            caught_up(
-                &mut tx,
-                GroupKind::Account,
-                &group.account_group_id,
-                &described_account_group(group),
-                at_ns,
-            )?;
-        }
-        tx.commit().map_err(unavailable)
+        self.write_named(&mut conn, |tx| {
+            let users: Vec<UserGroup> = tx
+                .query(
+                    "SELECT user_group_id, name, directory_groups, logins FROM config_user_group
+                      ORDER BY user_group_id FOR UPDATE",
+                    &[],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| UserGroup {
+                    user_group_id: row.get(0),
+                    name: row.get(1),
+                    directory_groups: row.get(2),
+                    logins: row.get(3),
+                })
+                .collect();
+            for group in &users {
+                caught_up(
+                    tx,
+                    GroupKind::User,
+                    &group.user_group_id,
+                    &described_user_group(group),
+                    at_ns,
+                )?;
+            }
+            let accounts: Vec<AccountGroup> = tx
+                .query(
+                    "SELECT account_group_id, name, account_ids, built_in FROM config_account_group
+                      ORDER BY account_group_id FOR UPDATE",
+                    &[],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| AccountGroup {
+                    account_group_id: row.get(0),
+                    name: row.get(1),
+                    account_ids: row.get(2),
+                    built_in: row.get(3),
+                })
+                .collect();
+            for group in &accounts {
+                caught_up(
+                    tx,
+                    GroupKind::Account,
+                    &group.account_group_id,
+                    &described_account_group(group),
+                    at_ns,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Take the store over: raise its epoch, record who took it over and
@@ -269,7 +270,7 @@ impl PostgresStore {
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.take_over(&mut *conn, by).map_err(unavailable)?;
+        let epoch = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
         self.fence.adopt(epoch);
         Ok(epoch)
     }
@@ -296,7 +297,7 @@ impl PostgresStore {
             return Ok(Timeline::Same);
         }
         let (found, identity) = CHANGES
-            .follow_timeline(&mut **conn, &self.fence, meridian_changes::member())
+            .follow_timeline(conn, &self.fence, meridian_changes::member())
             .map_err(unavailable)?;
         if let Timeline::Moved(epoch) = found {
             tracing::warn!(
@@ -332,7 +333,7 @@ impl PostgresStore {
     ) -> Result<()> {
         let mut conn = self.conn()?;
         meridian_changes::integrity::record(
-            &mut *conn,
+            &mut conn,
             CHANGES.prefix,
             scrubbed,
             member,
@@ -380,8 +381,9 @@ impl PostgresStore {
         migrations::verify(applied)
     }
 
-    /// A connection, named with the writer's epoch and the deployment's
-    /// time for the change log its writes are captured in.
+    /// A connection from the pool, on the database's current timeline. It
+    /// names nothing: a write names its epoch in its own transaction
+    /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
@@ -392,10 +394,26 @@ impl PostgresStore {
                 return Err(failed);
             }
         }
-        CHANGES
-            .prepare(&mut *conn, self.fence.epoch(), meridian_changes::now_ns())
-            .map_err(unavailable)?;
         Ok(conn)
+    }
+
+    /// One write transaction through the helper, its first statement naming
+    /// the writer's epoch and the deployment's time for the change log its
+    /// writes are captured in: named in the transaction, never on the
+    /// session, so a pooler in front of the store changes nothing (the
+    /// record-store interface, 3.7).
+    fn write_named<T>(
+        &self,
+        conn: &mut postgres::Client,
+        run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let epoch = self.fence.epoch();
+        transaction::write(conn, unavailable, |tx| {
+            CHANGES
+                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .map_err(unavailable)?;
+            run(tx)
+        })
     }
 
     /// Writes the group and its permissions, each recorded as granted by
@@ -411,36 +429,40 @@ impl PostgresStore {
         held: &str,
     ) -> Result<bool> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute("LOCK TABLE config_permission IN SHARE ROW EXCLUSIVE MODE")
+        self.write_named(&mut conn, |tx| {
+            tx.batch_execute("LOCK TABLE config_permission IN SHARE ROW EXCLUSIVE MODE")
+                .map_err(unavailable)?;
+            let exists = tx
+                .query_opt(held, &[&DEPLOYMENT_ADMIN])
+                .map_err(unavailable)?
+                .is_some();
+            if exists {
+                tx.undo();
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO config_user_group (user_group_id, name, directory_groups, logins)
+                 VALUES ($1, $2, $3, $4)",
+                &[
+                    &group.user_group_id,
+                    &group.name,
+                    &group.directory_groups,
+                    &group.logins,
+                ],
+            )
             .map_err(unavailable)?;
-        let exists = tx
-            .query_opt(held, &[&DEPLOYMENT_ADMIN])
-            .map_err(unavailable)?
-            .is_some();
-        if exists {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO config_user_group (user_group_id, name, directory_groups, logins)
-             VALUES ($1, $2, $3, $4)",
-            &[
-                &group.user_group_id,
-                &group.name,
-                &group.directory_groups,
-                &group.logins,
-            ],
-        )
-        .map_err(unavailable)?;
-        if let Some(record) = user_group_change(None, group, author, at_ns) {
-            insert_group_change(&mut tx, &record)?;
-        }
-        for permission in permissions {
-            insert_permission(&mut tx, permission)?;
-            insert_access_change(&mut tx, &permission_change(permission, true, author, at_ns))?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(true)
+            if let Some(record) = user_group_change(None, group, author, at_ns) {
+                insert_group_change(&mut **tx, &record)?;
+            }
+            for permission in permissions {
+                insert_permission(&mut **tx, permission)?;
+                insert_access_change(
+                    &mut **tx,
+                    &permission_change(permission, true, author, at_ns),
+                )?;
+            }
+            Ok(true)
+        })
     }
 }
 
@@ -460,500 +482,496 @@ impl Store for PostgresStore {
 
     fn snapshot(&self) -> Result<Snapshot> {
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        // The whole configuration, at start: without the serving session's
-        // statement_timeout (section 10a).
-        meridian_changes::serving::unbounded(&mut tx).map_err(unavailable)?;
+        transaction::read(&mut conn, unavailable, |tx| {
+            // The whole configuration, at start: without the serving session's
+            // statement_timeout (section 10a).
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
 
-        let mut snapshot = Snapshot::default();
-        let records = &mut snapshot.records;
+            let mut snapshot = Snapshot::default();
+            let records = &mut snapshot.records;
 
-        for row in tx
-            .query(
-                "SELECT account_id, name, state, created_at_ns,
-                        custodian, account_type, owner, note
-                   FROM config_account
-                  ORDER BY account_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            records.accounts.push(AccountRecord {
-                account_id: row.get(0),
-                name: row.get(1),
-                state: i32::from(row.get::<_, i16>(2)),
-                created_at_ns: row.get(3),
-                custodian: row.get::<_, Option<String>>(4).unwrap_or_default(),
-                account_type: row.get::<_, Option<String>>(5).unwrap_or_default(),
-                owner: row.get::<_, Option<String>>(6).unwrap_or_default(),
-                note: row.get::<_, Option<String>>(7).unwrap_or_default(),
-            });
-        }
-
-        for row in tx
-            .query(
-                "SELECT user_group_id, name, directory_groups, logins FROM config_user_group
-                  ORDER BY user_group_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            records.user_groups.push(UserGroup {
-                user_group_id: row.get(0),
-                name: row.get(1),
-                directory_groups: row.get(2),
-                logins: row.get(3),
-            });
-        }
-
-        for row in tx
-            .query(
-                "SELECT account_group_id, name, account_ids, built_in FROM config_account_group
-                  ORDER BY account_group_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            records.account_groups.push(AccountGroup {
-                account_group_id: row.get(0),
-                name: row.get(1),
-                account_ids: row.get(2),
-                built_in: row.get(3),
-            });
-        }
-
-        let entries = tx
-            .query(
-                "SELECT access_group_id, plugin_instance_id, level, role FROM config_access_entry
-                  ORDER BY access_group_id, position",
-                &[],
-            )
-            .map_err(unavailable)?;
-        for row in tx
-            .query(
-                "SELECT access_group_id, name, built_in FROM config_access_group
-                  ORDER BY access_group_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let id: String = row.get(0);
-            let group_entries = entries
-                .iter()
-                .filter(|entry| entry.get::<_, String>(0) == id)
-                .map(|entry| AccessEntry {
-                    plugin_instance_id: entry.get(1),
-                    level: i32::from(entry.get::<_, i16>(2)),
-                    role: entry.get(3),
-                })
-                .collect();
-            records.access_groups.push(AccessGroup {
-                access_group_id: id,
-                name: row.get(1),
-                entries: group_entries,
-                built_in: row.get(2),
-            });
-        }
-
-        for row in tx
-            .query(
-                "SELECT permission_id, user_group_id, account_group_id, access_group_id
-                   FROM config_permission ORDER BY permission_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            records.permissions.push(Permission {
-                permission_id: row.get(0),
-                user_group_id: row.get(1),
-                account_group_id: row.get::<_, Option<String>>(2).unwrap_or_default(),
-                access_group_id: row.get(3),
-            });
-        }
-
-        for row in tx
-            .query(
-                "SELECT subject, display_name, directory_groups, signed_in_at_ns
-                   FROM config_sign_in ORDER BY subject",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            records.people.push(SignInRecord {
-                subject: row.get(0),
-                display_name: row.get(1),
-                directory_groups: row.get(2),
-                signed_in_at_ns: row.get(3),
-            });
-        }
-
-        for row in tx
-            .query(
-                "SELECT plugin_instance_id, external_account_id, account_id
-                   FROM config_external_account_link
-                  ORDER BY plugin_instance_id, external_account_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.links.push(ExternalAccountLink {
-                plugin_instance_id: row.get(0),
-                external_account_id: row.get(1),
-                account_id: row.get(2),
-            });
-        }
-
-        for row in tx
-            .query(
-                "SELECT plugin_instance_id, roles, last_reported_at_ns
-                   FROM config_known_plugin ORDER BY plugin_instance_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.plugins.push(KnownPlugin {
-                plugin_instance_id: row.get(0),
-                roles: row.get(1),
-                last_reported_at_ns: row.get(2),
-            });
-        }
-        // Each known plugin's roles on the records, so access is folded per
-        // plugin and role wherever it is evaluated (W6.1, contract v15).
-        snapshot.records.known_plugins = known_plugins(&snapshot.plugins);
-
-        for row in tx
-            .query(
-                "SELECT plugin_instance_id, name, type, required, secret, description, declared
-                   FROM config_plugin_setting_declaration
-                  ORDER BY plugin_instance_id, position",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            // Whole where it was kept whole; from the columns for a row
-            // written before it was, which the plugin's next report replaces.
-            let whole = row
-                .get::<_, Option<Vec<u8>>>(6)
-                .map(|bytes| SettingDeclaration::decode(&bytes[..]))
-                .transpose()
-                .map_err(|failed| {
-                    StoreError::Unavailable(format!(
-                        "a setting declaration does not decode: {failed}"
-                    ))
-                })?;
-            let declaration = whole.unwrap_or_else(|| SettingDeclaration {
-                name: row.get(1),
-                r#type: i32::from(row.get::<_, i16>(2)),
-                required: row.get(3),
-                secret: row.get(4),
-                description: row.get(5),
-                ..Default::default()
-            });
-            snapshot
-                .declared_settings
-                .entry(row.get(0))
-                .or_default()
-                .push(declaration);
-        }
-
-        for row in tx
-            .query(
-                "SELECT plugin_instance_id, name, value, sealed, set_by, set_at_ns
-                   FROM config_plugin_setting ORDER BY plugin_instance_id, name",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let held = match (
-                row.get::<_, Option<String>>(2),
-                row.get::<_, Option<Vec<u8>>>(3),
-            ) {
-                (_, Some(sealed)) => Held::Sealed(sealed),
-                (value, None) => Held::Plain(value.unwrap_or_default()),
-            };
-            snapshot.settings.push(StoredSetting {
-                plugin_instance_id: row.get(0),
-                name: row.get(1),
-                held,
-                set_by: row.get(4),
-                set_at_ns: row.get(5),
-            });
-        }
-
-        // Each plugin's latest change, a clear included: not a gap, which
-        // changes nothing, nor a redaction, which blanks a record's value.
-        for row in tx
-            .query(
-                "SELECT DISTINCT ON (plugin_instance_id) plugin_instance_id, changed_by,
-                        changed_at_ns
-                   FROM config_plugin_setting_change
-                  WHERE action IN (1, 2)
-                  ORDER BY plugin_instance_id, change_id DESC",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.settings_changed.insert(
-                row.get(0),
-                LastChange {
-                    by: row.get(1),
-                    at_ns: row.get(2),
-                },
-            );
-        }
-
-        // And each setting's latest, a secret's included, never a value
-        // (contract v17).
-        for row in tx
-            .query(
-                "SELECT DISTINCT ON (plugin_instance_id, name) plugin_instance_id, name,
-                        changed_by, changed_at_ns, through_delegation, client_name, note,
-                        prepared_call_id, hint
-                   FROM config_plugin_setting_change
-                  WHERE action IN (1, 2)
-                  ORDER BY plugin_instance_id, name, change_id DESC",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot
-                .setting_changes
-                .entry(row.get(0))
-                .or_default()
-                .push(SettingLastChange {
+            for row in tx
+                .query(
+                    "SELECT account_id, name, state, created_at_ns,
+                            custodian, account_type, owner, note
+                       FROM config_account
+                      ORDER BY account_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                records.accounts.push(AccountRecord {
+                    account_id: row.get(0),
                     name: row.get(1),
-                    changed_by: row.get(2),
-                    changed_at_ns: row.get(3),
-                    acting_through_delegation: row.get(4),
-                    client_name: row.get(5),
-                    note: row.get(6),
-                    prepared_call_id: row.get(7),
-                    hint: row.get(8),
+                    state: i32::from(row.get::<_, i16>(2)),
+                    created_at_ns: row.get(3),
+                    custodian: row.get::<_, Option<String>>(4).unwrap_or_default(),
+                    account_type: row.get::<_, Option<String>>(5).unwrap_or_default(),
+                    owner: row.get::<_, Option<String>>(6).unwrap_or_default(),
+                    note: row.get::<_, Option<String>>(7).unwrap_or_default(),
                 });
-        }
+            }
 
-        for row in tx
-            .query(
-                "SELECT name, version, roles, interface, sdk_version, image_digest,
-                        uploaded_by, uploaded_at_ns, declaration, source_registry, listing,
-                        key_status_issued_at_ns, retired_by, retired_at_ns, retired_note,
-                        uploaded_note
-                   FROM config_plugin_version ORDER BY name, version",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.catalogue.versions.push(PluginVersion {
-                metadata: Some(PluginMetadata {
-                    name: row.get(0),
-                    version: row.get(1),
-                    roles: row.get(2),
-                    interface: row.get(3),
-                    sdk_version: row.get(4),
-                    declaration: row
-                        .get::<_, Option<Vec<u8>>>(8)
-                        .map(|bytes| PluginDeclaration::decode(bytes.as_slice()))
-                        .transpose()
-                        .map_err(|failed| {
-                            StoreError::Unavailable(format!(
-                                "a version's declaration did not read: {failed}"
-                            ))
-                        })?,
-                }),
-                image_digest: row.get(5),
-                uploaded_by: row.get(6),
-                uploaded_at_ns: row.get(7),
-                source_registry: row.get(9),
-                listing: row.get(10),
-                key_status_issued_at_ns: row.get(11),
-                retired_by: row.get(12),
-                retired_at_ns: row.get(13),
-                retired_note: row.get(14),
-                uploaded_note: row.get(15),
-            });
-        }
+            for row in tx
+                .query(
+                    "SELECT user_group_id, name, directory_groups, logins FROM config_user_group
+                      ORDER BY user_group_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                records.user_groups.push(UserGroup {
+                    user_group_id: row.get(0),
+                    name: row.get(1),
+                    directory_groups: row.get(2),
+                    logins: row.get(3),
+                });
+            }
 
-        // Each instance's latest launch alone, in the order made (stage M;
-        // audit item 8): every launch ever is `launches`.
-        for row in tx
-            .query(
-                &format!(
-                    "SELECT {LAUNCH_COLUMNS} FROM config_plugin_launch
-                      WHERE launch_id IN (SELECT max(launch_id) FROM config_plugin_launch
-                                           GROUP BY instance_id)
-                      ORDER BY launch_id"
-                ),
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.catalogue.launches.push(launch_from(&row));
-        }
+            for row in tx
+                .query(
+                    "SELECT account_group_id, name, account_ids, built_in FROM config_account_group
+                      ORDER BY account_group_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                records.account_groups.push(AccountGroup {
+                    account_group_id: row.get(0),
+                    name: row.get(1),
+                    account_ids: row.get(2),
+                    built_in: row.get(3),
+                });
+            }
 
-        // Each role's latest hold, a cleared one left out, and each
-        // instance's latest archive (W6.25, W8.7, contract v16).
-        for row in tx
-            .query(
-                &format!(
-                    "SELECT {HOLD_COLUMNS} FROM (
-                         SELECT DISTINCT ON (role) * FROM config_hold_change
-                          ORDER BY role, change_id DESC) latest
-                      WHERE days > 0 ORDER BY role"
-                ),
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.holds.push(hold_from(&row).0);
-        }
-        for row in tx
-            .query(
-                &format!(
-                    "SELECT DISTINCT ON (instance_id) {ARCHIVE_COLUMNS}
-                       FROM config_archive_change ORDER BY instance_id, change_id DESC"
-                ),
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.archives.push(archive_from(&row).0);
-        }
-        // The data configuration (contract v18): each catalogue, each
-        // dataset's latest licence and each entitlement's latest.
-        for row in tx
-            .query(
-                "SELECT plugin_instance_id, catalogue FROM config_plugin_catalogue
-                  ORDER BY plugin_instance_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let bytes: Vec<u8> = row.get(1);
-            snapshot.catalogues.insert(
-                row.get(0),
-                meridian_pb::v1::Catalogue::decode(&bytes[..]).map_err(unavailable)?,
-            );
-        }
-        for row in tx
-            .query(
-                "SELECT DISTINCT ON (dataset) licence FROM config_dataset_licence_change
-                  ORDER BY dataset, change_id DESC",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let bytes: Vec<u8> = row.get(0);
-            snapshot
-                .licences
-                .push(meridian_pb::v1::DatasetLicence::decode(&bytes[..]).map_err(unavailable)?);
-        }
-        for row in tx
-            .query(
-                "SELECT DISTINCT ON (dataset, instance) entitlement
-                   FROM config_dataset_entitlement_change
-                  ORDER BY dataset, instance, change_id DESC",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let bytes: Vec<u8> = row.get(0);
-            snapshot.entitlements.push(
-                meridian_domain::v1::DatasetEntitlement::decode(&bytes[..]).map_err(unavailable)?,
-            );
-        }
+            let entries = tx
+                .query(
+                    "SELECT access_group_id, plugin_instance_id, level, role FROM config_access_entry
+                      ORDER BY access_group_id, position",
+                    &[],
+                )
+                .map_err(unavailable)?;
+            for row in tx
+                .query(
+                    "SELECT access_group_id, name, built_in FROM config_access_group
+                      ORDER BY access_group_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let id: String = row.get(0);
+                let group_entries = entries
+                    .iter()
+                    .filter(|entry| entry.get::<_, String>(0) == id)
+                    .map(|entry| AccessEntry {
+                        plugin_instance_id: entry.get(1),
+                        level: i32::from(entry.get::<_, i16>(2)),
+                        role: entry.get(3),
+                    })
+                    .collect();
+                records.access_groups.push(AccessGroup {
+                    access_group_id: id,
+                    name: row.get(1),
+                    entries: group_entries,
+                    built_in: row.get(2),
+                });
+            }
 
-        // Each instance's linkable accounts and its latest change (W6.30,
-        // contract v20).
-        for row in tx
-            .query(
-                "SELECT DISTINCT ON (plugin_instance_id) plugin_instance_id, changed_by,
-                        changed_at_ns, through_delegation, client_name
-                   FROM config_linkable_accounts_change
-                  ORDER BY plugin_instance_id, change_id DESC",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let instance: String = row.get(0);
-            snapshot.linkable.insert(
-                instance.clone(),
-                LinkableAccounts {
-                    plugin_instance_id: instance,
-                    account_ids: Vec::new(),
-                    updated_by: row.get(1),
-                    updated_at_ns: row.get(2),
-                    acting_through_delegation: row.get(3),
-                    client_name: row.get(4),
-                },
-            );
-        }
-        for row in tx
-            .query(
-                "SELECT plugin_instance_id, account_id FROM config_linkable_account
-                  ORDER BY plugin_instance_id, account_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let instance: String = row.get(0);
-            snapshot
-                .linkable
-                .entry(instance.clone())
-                .or_insert_with(|| LinkableAccounts {
-                    plugin_instance_id: instance,
-                    ..LinkableAccounts::default()
-                })
-                .account_ids
-                .push(row.get(1));
-        }
+            for row in tx
+                .query(
+                    "SELECT permission_id, user_group_id, account_group_id, access_group_id
+                       FROM config_permission ORDER BY permission_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                records.permissions.push(Permission {
+                    permission_id: row.get(0),
+                    user_group_id: row.get(1),
+                    account_group_id: row.get::<_, Option<String>>(2).unwrap_or_default(),
+                    access_group_id: row.get(3),
+                });
+            }
 
-        // Each connectivity plugin's link and each venue account mapping
-        // standing (W11.21, W11.22, contract v22).
-        for row in tx
-            .query(
-                "SELECT connectivity_instance_id, link FROM config_connectivity_link
-                  ORDER BY connectivity_instance_id",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let bytes: Vec<u8> = row.get(1);
-            snapshot.connectivity.insert(
-                row.get(0),
-                meridian_pb::v1::ConnectivityLink::decode(&bytes[..]).map_err(unavailable)?,
-            );
-        }
-        for row in tx
-            .query(
-                "SELECT ems_instance_id, connectivity_instance_id, venue_account_code, account_id
-                   FROM config_venue_account_mapping
-                  ORDER BY connectivity_instance_id, venue_account_code",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            snapshot.venue_mappings.push(HeldMapping {
-                ems_instance_id: row.get(0),
-                mapping: meridian_pb::v1::VenueAccountMapping {
-                    connectivity_instance_id: row.get(1),
-                    venue_account_code: row.get(2),
-                    account_id: row.get(3),
-                },
-            });
-        }
+            for row in tx
+                .query(
+                    "SELECT subject, display_name, directory_groups, signed_in_at_ns
+                       FROM config_sign_in ORDER BY subject",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                records.people.push(SignInRecord {
+                    subject: row.get(0),
+                    display_name: row.get(1),
+                    directory_groups: row.get(2),
+                    signed_in_at_ns: row.get(3),
+                });
+            }
 
-        tx.commit().map_err(unavailable)?;
-        Ok(snapshot)
+            for row in tx
+                .query(
+                    "SELECT plugin_instance_id, external_account_id, account_id
+                       FROM config_external_account_link
+                      ORDER BY plugin_instance_id, external_account_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.links.push(ExternalAccountLink {
+                    plugin_instance_id: row.get(0),
+                    external_account_id: row.get(1),
+                    account_id: row.get(2),
+                });
+            }
+
+            for row in tx
+                .query(
+                    "SELECT plugin_instance_id, roles, last_reported_at_ns
+                       FROM config_known_plugin ORDER BY plugin_instance_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.plugins.push(KnownPlugin {
+                    plugin_instance_id: row.get(0),
+                    roles: row.get(1),
+                    last_reported_at_ns: row.get(2),
+                });
+            }
+            // Each known plugin's roles on the records, so access is folded per
+            // plugin and role wherever it is evaluated (W6.1, contract v15).
+            snapshot.records.known_plugins = known_plugins(&snapshot.plugins);
+
+            for row in tx
+                .query(
+                    "SELECT plugin_instance_id, name, type, required, secret, description, declared
+                       FROM config_plugin_setting_declaration
+                      ORDER BY plugin_instance_id, position",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                // Whole where it was kept whole; from the columns for a row
+                // written before it was, which the plugin's next report replaces.
+                let whole = row
+                    .get::<_, Option<Vec<u8>>>(6)
+                    .map(|bytes| SettingDeclaration::decode(&bytes[..]))
+                    .transpose()
+                    .map_err(|failed| {
+                        StoreError::Unavailable(format!(
+                            "a setting declaration does not decode: {failed}"
+                        ))
+                    })?;
+                let declaration = whole.unwrap_or_else(|| SettingDeclaration {
+                    name: row.get(1),
+                    r#type: i32::from(row.get::<_, i16>(2)),
+                    required: row.get(3),
+                    secret: row.get(4),
+                    description: row.get(5),
+                    ..Default::default()
+                });
+                snapshot
+                    .declared_settings
+                    .entry(row.get(0))
+                    .or_default()
+                    .push(declaration);
+            }
+
+            for row in tx
+                .query(
+                    "SELECT plugin_instance_id, name, value, sealed, set_by, set_at_ns
+                       FROM config_plugin_setting ORDER BY plugin_instance_id, name",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let held = match (
+                    row.get::<_, Option<String>>(2),
+                    row.get::<_, Option<Vec<u8>>>(3),
+                ) {
+                    (_, Some(sealed)) => Held::Sealed(sealed),
+                    (value, None) => Held::Plain(value.unwrap_or_default()),
+                };
+                snapshot.settings.push(StoredSetting {
+                    plugin_instance_id: row.get(0),
+                    name: row.get(1),
+                    held,
+                    set_by: row.get(4),
+                    set_at_ns: row.get(5),
+                });
+            }
+
+            // Each plugin's latest change, a clear included: not a gap, which
+            // changes nothing, nor a redaction, which blanks a record's value.
+            for row in tx
+                .query(
+                    "SELECT DISTINCT ON (plugin_instance_id) plugin_instance_id, changed_by,
+                            changed_at_ns
+                       FROM config_plugin_setting_change
+                      WHERE action IN (1, 2)
+                      ORDER BY plugin_instance_id, change_id DESC",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.settings_changed.insert(
+                    row.get(0),
+                    LastChange {
+                        by: row.get(1),
+                        at_ns: row.get(2),
+                    },
+                );
+            }
+
+            // And each setting's latest, a secret's included, never a value
+            // (contract v17).
+            for row in tx
+                .query(
+                    "SELECT DISTINCT ON (plugin_instance_id, name) plugin_instance_id, name,
+                            changed_by, changed_at_ns, through_delegation, client_name, note,
+                            prepared_call_id, hint
+                       FROM config_plugin_setting_change
+                      WHERE action IN (1, 2)
+                      ORDER BY plugin_instance_id, name, change_id DESC",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot
+                    .setting_changes
+                    .entry(row.get(0))
+                    .or_default()
+                    .push(SettingLastChange {
+                        name: row.get(1),
+                        changed_by: row.get(2),
+                        changed_at_ns: row.get(3),
+                        acting_through_delegation: row.get(4),
+                        client_name: row.get(5),
+                        note: row.get(6),
+                        prepared_call_id: row.get(7),
+                        hint: row.get(8),
+                    });
+            }
+
+            for row in tx
+                .query(
+                    "SELECT name, version, roles, interface, sdk_version, image_digest,
+                            uploaded_by, uploaded_at_ns, declaration, source_registry, listing,
+                            key_status_issued_at_ns, retired_by, retired_at_ns, retired_note,
+                            uploaded_note
+                       FROM config_plugin_version ORDER BY name, version",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.catalogue.versions.push(PluginVersion {
+                    metadata: Some(PluginMetadata {
+                        name: row.get(0),
+                        version: row.get(1),
+                        roles: row.get(2),
+                        interface: row.get(3),
+                        sdk_version: row.get(4),
+                        declaration: row
+                            .get::<_, Option<Vec<u8>>>(8)
+                            .map(|bytes| PluginDeclaration::decode(bytes.as_slice()))
+                            .transpose()
+                            .map_err(|failed| {
+                                StoreError::Unavailable(format!(
+                                    "a version's declaration did not read: {failed}"
+                                ))
+                            })?,
+                    }),
+                    image_digest: row.get(5),
+                    uploaded_by: row.get(6),
+                    uploaded_at_ns: row.get(7),
+                    source_registry: row.get(9),
+                    listing: row.get(10),
+                    key_status_issued_at_ns: row.get(11),
+                    retired_by: row.get(12),
+                    retired_at_ns: row.get(13),
+                    retired_note: row.get(14),
+                    uploaded_note: row.get(15),
+                });
+            }
+
+            // Each instance's latest launch alone, in the order made (stage M;
+            // audit item 8): every launch ever is `launches`.
+            for row in tx
+                .query(
+                    &format!(
+                        "SELECT {LAUNCH_COLUMNS} FROM config_plugin_launch
+                          WHERE launch_id IN (SELECT max(launch_id) FROM config_plugin_launch
+                                               GROUP BY instance_id)
+                          ORDER BY launch_id"
+                    ),
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.catalogue.launches.push(launch_from(&row));
+            }
+
+            // Each role's latest hold, a cleared one left out, and each
+            // instance's latest archive (W6.25, W8.7, contract v16).
+            for row in tx
+                .query(
+                    &format!(
+                        "SELECT {HOLD_COLUMNS} FROM (
+                             SELECT DISTINCT ON (role) * FROM config_hold_change
+                              ORDER BY role, change_id DESC) latest
+                          WHERE days > 0 ORDER BY role"
+                    ),
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.holds.push(hold_from(&row).0);
+            }
+            for row in tx
+                .query(
+                    &format!(
+                        "SELECT DISTINCT ON (instance_id) {ARCHIVE_COLUMNS}
+                           FROM config_archive_change ORDER BY instance_id, change_id DESC"
+                    ),
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.archives.push(archive_from(&row).0);
+            }
+            // The data configuration (contract v18): each catalogue, each
+            // dataset's latest licence and each entitlement's latest.
+            for row in tx
+                .query(
+                    "SELECT plugin_instance_id, catalogue FROM config_plugin_catalogue
+                      ORDER BY plugin_instance_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let bytes: Vec<u8> = row.get(1);
+                snapshot.catalogues.insert(
+                    row.get(0),
+                    meridian_pb::v1::Catalogue::decode(&bytes[..]).map_err(unavailable)?,
+                );
+            }
+            for row in tx
+                .query(
+                    "SELECT DISTINCT ON (dataset) licence FROM config_dataset_licence_change
+                      ORDER BY dataset, change_id DESC",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let bytes: Vec<u8> = row.get(0);
+                snapshot.licences.push(
+                    meridian_pb::v1::DatasetLicence::decode(&bytes[..]).map_err(unavailable)?,
+                );
+            }
+            for row in tx
+                .query(
+                    "SELECT DISTINCT ON (dataset, instance) entitlement
+                       FROM config_dataset_entitlement_change
+                      ORDER BY dataset, instance, change_id DESC",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let bytes: Vec<u8> = row.get(0);
+                snapshot.entitlements.push(
+                    meridian_domain::v1::DatasetEntitlement::decode(&bytes[..])
+                        .map_err(unavailable)?,
+                );
+            }
+
+            // Each instance's linkable accounts and its latest change (W6.30,
+            // contract v20).
+            for row in tx
+                .query(
+                    "SELECT DISTINCT ON (plugin_instance_id) plugin_instance_id, changed_by,
+                            changed_at_ns, through_delegation, client_name
+                       FROM config_linkable_accounts_change
+                      ORDER BY plugin_instance_id, change_id DESC",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let instance: String = row.get(0);
+                snapshot.linkable.insert(
+                    instance.clone(),
+                    LinkableAccounts {
+                        plugin_instance_id: instance,
+                        account_ids: Vec::new(),
+                        updated_by: row.get(1),
+                        updated_at_ns: row.get(2),
+                        acting_through_delegation: row.get(3),
+                        client_name: row.get(4),
+                    },
+                );
+            }
+            for row in tx
+                .query(
+                    "SELECT plugin_instance_id, account_id FROM config_linkable_account
+                      ORDER BY plugin_instance_id, account_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let instance: String = row.get(0);
+                snapshot
+                    .linkable
+                    .entry(instance.clone())
+                    .or_insert_with(|| LinkableAccounts {
+                        plugin_instance_id: instance,
+                        ..LinkableAccounts::default()
+                    })
+                    .account_ids
+                    .push(row.get(1));
+            }
+
+            // Each connectivity plugin's link and each venue account mapping
+            // standing (W11.21, W11.22, contract v22).
+            for row in tx
+                .query(
+                    "SELECT connectivity_instance_id, link FROM config_connectivity_link
+                      ORDER BY connectivity_instance_id",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                let bytes: Vec<u8> = row.get(1);
+                snapshot.connectivity.insert(
+                    row.get(0),
+                    meridian_pb::v1::ConnectivityLink::decode(&bytes[..]).map_err(unavailable)?,
+                );
+            }
+            for row in tx
+                .query(
+                    "SELECT ems_instance_id, connectivity_instance_id, venue_account_code, account_id
+                       FROM config_venue_account_mapping
+                      ORDER BY connectivity_instance_id, venue_account_code",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                snapshot.venue_mappings.push(HeldMapping {
+                    ems_instance_id: row.get(0),
+                    mapping: meridian_pb::v1::VenueAccountMapping {
+                        connectivity_instance_id: row.get(1),
+                        venue_account_code: row.get(2),
+                        account_id: row.get(3),
+                    },
+                });
+            }
+
+            Ok(snapshot)
+        })
     }
 
     fn put_account(&self, account: &AccountRecord) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_account
                         (account_id, name, state, created_at_ns,
                          custodian, account_type, owner, note)
@@ -973,21 +991,62 @@ impl Store for PostgresStore {
                     &unless_empty(&account.note),
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
     fn put_user_group(&self, group: &UserGroup, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // A new group inserted, or nothing where one stands: of two puts of
-        // one new ID at once, the second waits for the first and finds it,
-        // so one records it defined and the other changed (review-core-3 6).
-        let defined = tx
-            .execute(
-                "INSERT INTO config_user_group (user_group_id, name, directory_groups, logins)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (user_group_id) DO NOTHING",
+        self.write_named(&mut conn, |tx| {
+            // A new group inserted, or nothing where one stands: of two puts of
+            // one new ID at once, the second waits for the first and finds it,
+            // so one records it defined and the other changed (review-core-3 6).
+            let defined = tx
+                .execute(
+                    "INSERT INTO config_user_group (user_group_id, name, directory_groups, logins)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (user_group_id) DO NOTHING",
+                    &[
+                        &group.user_group_id,
+                        &group.name,
+                        &group.directory_groups,
+                        &group.logins,
+                    ],
+                )
+                .map_err(unavailable)?
+                == 1;
+            if defined {
+                if let Some(record) = user_group_change(None, group, author, at_ns) {
+                    insert_group_change(&mut **tx, &record)?;
+                }
+                return Ok(());
+            }
+            // The group as it stood, read and held in the transaction that
+            // replaces it, so its record says what it was.
+            let before = tx
+                .query_one(
+                    "SELECT name, directory_groups, logins FROM config_user_group
+                      WHERE user_group_id = $1 FOR UPDATE",
+                    &[&group.user_group_id],
+                )
+                .map_err(unavailable)
+                .map(|row| UserGroup {
+                    user_group_id: group.user_group_id.clone(),
+                    name: row.get(0),
+                    directory_groups: row.get(1),
+                    logins: row.get(2),
+                })?;
+            caught_up(
+                tx,
+                GroupKind::User,
+                &before.user_group_id,
+                &described_user_group(&before),
+                at_ns,
+            )?;
+            tx.execute(
+                "UPDATE config_user_group SET name = $2, directory_groups = $3, logins = $4
+                  WHERE user_group_id = $1",
                 &[
                     &group.user_group_id,
                     &group.name,
@@ -995,154 +1054,160 @@ impl Store for PostgresStore {
                     &group.logins,
                 ],
             )
-            .map_err(unavailable)?
-            == 1;
-        if defined {
-            if let Some(record) = user_group_change(None, group, author, at_ns) {
-                insert_group_change(&mut tx, &record)?;
+            .map_err(unavailable)?;
+            if let Some(record) = user_group_change(Some(&before), group, author, at_ns) {
+                insert_group_change(&mut **tx, &record)?;
             }
-            return tx.commit().map_err(unavailable);
-        }
-        // The group as it stood, read and held in the transaction that
-        // replaces it, so its record says what it was.
-        let before = tx
-            .query_one(
-                "SELECT name, directory_groups, logins FROM config_user_group
-                  WHERE user_group_id = $1 FOR UPDATE",
-                &[&group.user_group_id],
-            )
-            .map_err(unavailable)
-            .map(|row| UserGroup {
-                user_group_id: group.user_group_id.clone(),
-                name: row.get(0),
-                directory_groups: row.get(1),
-                logins: row.get(2),
-            })?;
-        caught_up(
-            &mut tx,
-            GroupKind::User,
-            &before.user_group_id,
-            &described_user_group(&before),
-            at_ns,
-        )?;
-        tx.execute(
-            "UPDATE config_user_group SET name = $2, directory_groups = $3, logins = $4
-              WHERE user_group_id = $1",
-            &[
-                &group.user_group_id,
-                &group.name,
-                &group.directory_groups,
-                &group.logins,
-            ],
-        )
-        .map_err(unavailable)?;
-        if let Some(record) = user_group_change(Some(&before), group, author, at_ns) {
-            insert_group_change(&mut tx, &record)?;
-        }
-        tx.commit().map_err(unavailable)
+            Ok(())
+        })
     }
 
     fn put_account_group(&self, group: &AccountGroup, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // As a user group: inserted new, or held and replaced.
-        let defined = tx
-            .execute(
-                "INSERT INTO config_account_group (account_group_id, name, account_ids)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (account_group_id) DO NOTHING",
+        self.write_named(&mut conn, |tx| {
+            // As a user group: inserted new, or held and replaced.
+            let defined = tx
+                .execute(
+                    "INSERT INTO config_account_group (account_group_id, name, account_ids)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (account_group_id) DO NOTHING",
+                    &[&group.account_group_id, &group.name, &group.account_ids],
+                )
+                .map_err(unavailable)?
+                == 1;
+            if defined {
+                if let Some(record) = account_group_change(None, group, author, at_ns) {
+                    insert_group_change(&mut **tx, &record)?;
+                }
+                return Ok(());
+            }
+            let before = tx
+                .query_one(
+                    "SELECT name, account_ids, built_in FROM config_account_group
+                      WHERE account_group_id = $1 FOR UPDATE",
+                    &[&group.account_group_id],
+                )
+                .map_err(unavailable)
+                .map(|row| AccountGroup {
+                    account_group_id: group.account_group_id.clone(),
+                    name: row.get(0),
+                    account_ids: row.get(1),
+                    built_in: row.get(2),
+                })?;
+            caught_up(
+                tx,
+                GroupKind::Account,
+                &before.account_group_id,
+                &described_account_group(&before),
+                at_ns,
+            )?;
+            tx.execute(
+                "UPDATE config_account_group SET name = $2, account_ids = $3
+                  WHERE account_group_id = $1",
                 &[&group.account_group_id, &group.name, &group.account_ids],
             )
-            .map_err(unavailable)?
-            == 1;
-        if defined {
-            if let Some(record) = account_group_change(None, group, author, at_ns) {
-                insert_group_change(&mut tx, &record)?;
+            .map_err(unavailable)?;
+            if let Some(record) = account_group_change(Some(&before), group, author, at_ns) {
+                insert_group_change(&mut **tx, &record)?;
             }
-            return tx.commit().map_err(unavailable);
-        }
-        let before = tx
-            .query_one(
-                "SELECT name, account_ids, built_in FROM config_account_group
-                  WHERE account_group_id = $1 FOR UPDATE",
-                &[&group.account_group_id],
-            )
-            .map_err(unavailable)
-            .map(|row| AccountGroup {
-                account_group_id: group.account_group_id.clone(),
-                name: row.get(0),
-                account_ids: row.get(1),
-                built_in: row.get(2),
-            })?;
-        caught_up(
-            &mut tx,
-            GroupKind::Account,
-            &before.account_group_id,
-            &described_account_group(&before),
-            at_ns,
-        )?;
-        tx.execute(
-            "UPDATE config_account_group SET name = $2, account_ids = $3
-              WHERE account_group_id = $1",
-            &[&group.account_group_id, &group.name, &group.account_ids],
-        )
-        .map_err(unavailable)?;
-        if let Some(record) = account_group_change(Some(&before), group, author, at_ns) {
-            insert_group_change(&mut tx, &record)?;
-        }
-        tx.commit().map_err(unavailable)
+            Ok(())
+        })
     }
 
     fn put_access_group(&self, group: &AccessGroup, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The group as it stood, read in the transaction that replaces it, so
-        // its record says what it was.
-        let before = read_access_group(&mut tx, &group.access_group_id)?;
-        tx.execute(
-            "INSERT INTO config_access_group (access_group_id, name, built_in)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (access_group_id) DO UPDATE SET name = excluded.name",
-            &[&group.access_group_id, &group.name, &group.built_in],
-        )
-        .map_err(unavailable)?;
-        tx.execute(
-            "DELETE FROM config_access_entry WHERE access_group_id = $1",
-            &[&group.access_group_id],
-        )
-        .map_err(unavailable)?;
-        for (position, entry) in group.entries.iter().enumerate() {
+        self.write_named(&mut conn, |tx| {
+            // The group as it stood, read in the transaction that replaces it, so
+            // its record says what it was.
+            let before = read_access_group(&mut **tx, &group.access_group_id)?;
             tx.execute(
-                "INSERT INTO config_access_entry
-                        (access_group_id, position, plugin_instance_id, level, role)
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &group.access_group_id,
-                    &(position as i32),
-                    &entry.plugin_instance_id,
-                    &(entry.level as i16),
-                    &entry.role,
-                ],
+                "INSERT INTO config_access_group (access_group_id, name, built_in)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (access_group_id) DO UPDATE SET name = excluded.name",
+                &[&group.access_group_id, &group.name, &group.built_in],
             )
             .map_err(unavailable)?;
-        }
-        if let Some(record) = group_change(before.as_ref(), group, author, at_ns) {
-            insert_access_change(&mut tx, &record)?;
-        }
-        tx.commit().map_err(unavailable)
+            tx.execute(
+                "DELETE FROM config_access_entry WHERE access_group_id = $1",
+                &[&group.access_group_id],
+            )
+            .map_err(unavailable)?;
+            for (position, entry) in group.entries.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO config_access_entry
+                            (access_group_id, position, plugin_instance_id, level, role)
+                     VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        &group.access_group_id,
+                        &(position as i32),
+                        &entry.plugin_instance_id,
+                        &(entry.level as i16),
+                        &entry.role,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            if let Some(record) = group_change(before.as_ref(), group, author, at_ns) {
+                insert_access_change(&mut **tx, &record)?;
+            }
+            Ok(())
+        })
     }
 
     fn put_link(&self, link: &ExternalAccountLink) -> Result<()> {
         let mut conn = self.conn()?;
-        if link.account_id.is_empty() {
-            conn.execute(
-                "DELETE FROM config_external_account_link
+        self.write_named(&mut conn, |conn| {
+            if link.account_id.is_empty() {
+                conn.execute(
+                    "DELETE FROM config_external_account_link
                   WHERE plugin_instance_id = $1 AND external_account_id = $2",
-                &[&link.plugin_instance_id, &link.external_account_id],
+                    &[&link.plugin_instance_id, &link.external_account_id],
+                )
+                .map_err(unavailable)?;
+            } else {
+                conn.execute(
+                    "INSERT INTO config_external_account_link
+                        (plugin_instance_id, external_account_id, account_id)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (plugin_instance_id, external_account_id)
+                 DO UPDATE SET account_id = excluded.account_id",
+                    &[
+                        &link.plugin_instance_id,
+                        &link.external_account_id,
+                        &link.account_id,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn put_account_and_link(
+        &self,
+        account: &AccountRecord,
+        link: &ExternalAccountLink,
+    ) -> Result<()> {
+        let mut conn = self.conn()?;
+        self.write_named(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO config_account
+                        (account_id, name, state, created_at_ns,
+                         custodian, account_type, owner, note)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &account.account_id,
+                    &account.name,
+                    &(account.state as i16),
+                    &account.created_at_ns,
+                    &unless_empty(&account.custodian),
+                    &unless_empty(&account.account_type),
+                    &unless_empty(&account.owner),
+                    &unless_empty(&account.note),
+                ],
             )
             .map_err(unavailable)?;
-        } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO config_external_account_link
                         (plugin_instance_id, external_account_id, account_id)
                  VALUES ($1, $2, $3)
@@ -1155,57 +1220,20 @@ impl Store for PostgresStore {
                 ],
             )
             .map_err(unavailable)?;
-        }
-        Ok(())
-    }
-
-    fn put_account_and_link(
-        &self,
-        account: &AccountRecord,
-        link: &ExternalAccountLink,
-    ) -> Result<()> {
-        let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO config_account
-                    (account_id, name, state, created_at_ns,
-                     custodian, account_type, owner, note)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[
-                &account.account_id,
-                &account.name,
-                &(account.state as i16),
-                &account.created_at_ns,
-                &unless_empty(&account.custodian),
-                &unless_empty(&account.account_type),
-                &unless_empty(&account.owner),
-                &unless_empty(&account.note),
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO config_external_account_link
-                    (plugin_instance_id, external_account_id, account_id)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (plugin_instance_id, external_account_id)
-             DO UPDATE SET account_id = excluded.account_id",
-            &[
-                &link.plugin_instance_id,
-                &link.external_account_id,
-                &link.account_id,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn add_permission(&self, permission: &Permission, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        insert_permission(&mut tx, permission)?;
-        insert_access_change(&mut tx, &permission_change(permission, true, author, at_ns))?;
-        tx.commit().map_err(unavailable)
+        self.write_named(&mut conn, |tx| {
+            insert_permission(&mut **tx, permission)?;
+            insert_access_change(
+                &mut **tx,
+                &permission_change(permission, true, author, at_ns),
+            )?;
+            Ok(())
+        })
     }
 
     fn withdraw_permission(
@@ -1215,50 +1243,52 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Withdrawal> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute("LOCK TABLE config_permission IN SHARE ROW EXCLUSIVE MODE")
-            .map_err(unavailable)?;
+        self.write_named(&mut conn, |tx| {
+            tx.batch_execute("LOCK TABLE config_permission IN SHARE ROW EXCLUSIVE MODE")
+                .map_err(unavailable)?;
 
-        let Some(row) = tx
-            .query_opt(
-                "SELECT access_group_id, user_group_id, account_group_id FROM config_permission
-                  WHERE permission_id = $1",
-                &[&permission_id],
-            )
-            .map_err(unavailable)?
-        else {
-            return Ok(Withdrawal::Unknown);
-        };
-        let access_group: String = row.get(0);
-        let withdrawn = Permission {
-            permission_id: permission_id.to_string(),
-            user_group_id: row.get(1),
-            account_group_id: row.get::<_, Option<String>>(2).unwrap_or_default(),
-            access_group_id: access_group.clone(),
-        };
-        if access_group == DEPLOYMENT_ADMIN {
-            let admins: i64 = tx
-                .query_one(
-                    "SELECT count(*) FROM config_permission WHERE access_group_id = $1",
-                    &[&DEPLOYMENT_ADMIN],
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT access_group_id, user_group_id, account_group_id FROM config_permission
+                      WHERE permission_id = $1",
+                    &[&permission_id],
                 )
                 .map_err(unavailable)?
-                .get(0);
-            if admins == 1 {
-                return Ok(Withdrawal::LastAdmin);
+            else {
+                tx.undo();
+                return Ok(Withdrawal::Unknown);
+            };
+            let access_group: String = row.get(0);
+            let withdrawn = Permission {
+                permission_id: permission_id.to_string(),
+                user_group_id: row.get(1),
+                account_group_id: row.get::<_, Option<String>>(2).unwrap_or_default(),
+                access_group_id: access_group.clone(),
+            };
+            if access_group == DEPLOYMENT_ADMIN {
+                let admins: i64 = tx
+                    .query_one(
+                        "SELECT count(*) FROM config_permission WHERE access_group_id = $1",
+                        &[&DEPLOYMENT_ADMIN],
+                    )
+                    .map_err(unavailable)?
+                    .get(0);
+                if admins == 1 {
+                    tx.undo();
+                    return Ok(Withdrawal::LastAdmin);
+                }
             }
-        }
-        tx.execute(
-            "DELETE FROM config_permission WHERE permission_id = $1",
-            &[&permission_id],
-        )
-        .map_err(unavailable)?;
-        insert_access_change(
-            &mut tx,
-            &permission_change(&withdrawn, false, author, at_ns),
-        )?;
-        tx.commit().map_err(unavailable)?;
-        Ok(Withdrawal::Withdrawn)
+            tx.execute(
+                "DELETE FROM config_permission WHERE permission_id = $1",
+                &[&permission_id],
+            )
+            .map_err(unavailable)?;
+            insert_access_change(
+                &mut **tx,
+                &permission_change(&withdrawn, false, author, at_ns),
+            )?;
+            Ok(Withdrawal::Withdrawn)
+        })
     }
 
     fn install_first_admin(
@@ -1369,8 +1399,7 @@ impl Store for PostgresStore {
     }
 
     fn record_sign_in(&self, record: &SignInRecord) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| tx.execute(
                 "INSERT INTO config_sign_in (subject, display_name, directory_groups, signed_in_at_ns)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (subject) DO UPDATE
@@ -1384,14 +1413,13 @@ impl Store for PostgresStore {
                     &record.directory_groups,
                     &record.signed_in_at_ns,
                 ],
-            )
-            .map_err(unavailable)?;
+            ).map_err(unavailable))?;
         Ok(())
     }
 
     fn record_plugin(&self, plugin: &KnownPlugin) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 // Written when it is first heard and when its roles change,
                 // never for a report that says what is kept already: a
                 // report comes every 30 s, and each rewrite was a change
@@ -1408,7 +1436,8 @@ impl Store for PostgresStore {
                     &plugin.last_reported_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -1419,172 +1448,172 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Vec<String>> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // One instance's declarations in turn: two conductors hearing the
-        // same report never interleave their rows.
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('config_plugin_setting_declaration:' || $1))",
-            &[&plugin_instance_id],
-        )
-        .map_err(unavailable)?;
-        // What it declared before, each row as it is kept, in its order.
-        let kept: Vec<KeptDeclaration> = tx
-            .query(
-                "SELECT position, name, type, required, secret, description, declared
-                   FROM config_plugin_setting_declaration
-                  WHERE plugin_instance_id = $1 ORDER BY position",
+        self.write_named(&mut conn, |tx| {
+            // One instance's declarations in turn: two conductors hearing the
+            // same report never interleave their rows.
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('config_plugin_setting_declaration:' || $1))",
                 &[&plugin_instance_id],
             )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| KeptDeclaration {
-                position: row.get(0),
-                name: row.get(1),
-                r#type: row.get(2),
-                required: row.get(3),
-                secret: row.get(4),
-                description: row.get(5),
-                declared: row.get(6),
-            })
-            .collect();
-        // As far as a held value is concerned: each setting's type and
-        // whether it is secret.
-        let before: Vec<SettingDeclaration> = kept
-            .iter()
-            .map(|row| SettingDeclaration {
-                name: row.name.clone(),
-                r#type: i32::from(row.r#type),
-                secret: row.secret,
-                ..Default::default()
-            })
-            .collect();
-        let held: Vec<String> = tx
-            .query(
-                "SELECT name FROM config_plugin_setting WHERE plugin_instance_id = $1 FOR UPDATE",
-                &[&plugin_instance_id],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        // Only what differs is written (item 210): a plugin reports what it
-        // declared every 30 s, and replacing the rows whole each time left a
-        // delete and an insert in the change log for every setting of every
-        // report, nothing having changed. A row that stands is not touched,
-        // so it leaves no record; and each record names the setting it is
-        // about (decisions/031): a row is one setting's for as long as it is
-        // kept, updated in place only under the same name, so a setting no
-        // longer declared leaves a delete naming it and one newly declared
-        // an insert naming it. Positions order the rows and need not be
-        // consecutive: a setting keeps its position while the order allows,
-        // and one that must move is deleted there and inserted where it goes.
-        let mut placed: Vec<(i32, KeptDeclaration, Option<&KeptDeclaration>)> = Vec::new();
-        let mut next = 0i32;
-        for declaration in declared {
-            let stays = kept
+            .map_err(unavailable)?;
+            // What it declared before, each row as it is kept, in its order.
+            let kept: Vec<KeptDeclaration> = tx
+                .query(
+                    "SELECT position, name, type, required, secret, description, declared
+                       FROM config_plugin_setting_declaration
+                      WHERE plugin_instance_id = $1 ORDER BY position",
+                    &[&plugin_instance_id],
+                )
+                .map_err(unavailable)?
                 .iter()
-                .find(|row| row.position >= next && row.name == declaration.name);
-            let position = stays.map_or(next, |row| row.position);
-            next = position + 1;
-            placed.push((
-                position,
-                KeptDeclaration {
-                    position,
-                    name: declaration.name.clone(),
-                    r#type: declaration.r#type as i16,
-                    required: declaration.required,
-                    secret: declaration.secret,
-                    description: declaration.description.clone(),
-                    declared: Some(declaration.encode_to_vec()),
-                },
-                stays,
-            ));
-        }
-        // First every row that does not stay, so no position is taken twice.
-        let gone: Vec<i32> = kept
-            .iter()
-            .filter(|row| {
-                !placed
+                .map(|row| KeptDeclaration {
+                    position: row.get(0),
+                    name: row.get(1),
+                    r#type: row.get(2),
+                    required: row.get(3),
+                    secret: row.get(4),
+                    description: row.get(5),
+                    declared: row.get(6),
+                })
+                .collect();
+            // As far as a held value is concerned: each setting's type and
+            // whether it is secret.
+            let before: Vec<SettingDeclaration> = kept
+                .iter()
+                .map(|row| SettingDeclaration {
+                    name: row.name.clone(),
+                    r#type: i32::from(row.r#type),
+                    secret: row.secret,
+                    ..Default::default()
+                })
+                .collect();
+            let held: Vec<String> = tx
+                .query(
+                    "SELECT name FROM config_plugin_setting WHERE plugin_instance_id = $1 FOR UPDATE",
+                    &[&plugin_instance_id],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            // Only what differs is written (item 210): a plugin reports what it
+            // declared every 30 s, and replacing the rows whole each time left a
+            // delete and an insert in the change log for every setting of every
+            // report, nothing having changed. A row that stands is not touched,
+            // so it leaves no record; and each record names the setting it is
+            // about (decisions/031): a row is one setting's for as long as it is
+            // kept, updated in place only under the same name, so a setting no
+            // longer declared leaves a delete naming it and one newly declared
+            // an insert naming it. Positions order the rows and need not be
+            // consecutive: a setting keeps its position while the order allows,
+            // and one that must move is deleted there and inserted where it goes.
+            let mut placed: Vec<(i32, KeptDeclaration, Option<&KeptDeclaration>)> = Vec::new();
+            let mut next = 0i32;
+            for declaration in declared {
+                let stays = kept
                     .iter()
-                    .any(|(position, _, stays)| stays.is_some() && *position == row.position)
-            })
-            .map(|row| row.position)
-            .collect();
-        if !gone.is_empty() {
-            tx.execute(
-                "DELETE FROM config_plugin_setting_declaration
-                  WHERE plugin_instance_id = $1 AND position = ANY($2)",
-                &[&plugin_instance_id, &gone],
-            )
-            .map_err(unavailable)?;
-        }
-        for (_, now, stays) in &placed {
-            let statement = match stays {
-                Some(row) if *row == now => continue,
-                Some(_) => {
-                    "UPDATE config_plugin_setting_declaration
-                        SET name = $3, type = $4, required = $5, secret = $6, description = $7,
-                            declared = $8
-                      WHERE plugin_instance_id = $1 AND position = $2"
-                }
-                None => {
-                    "INSERT INTO config_plugin_setting_declaration
-                            (plugin_instance_id, position, name, type, required, secret,
-                             description, declared)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
-                }
-            };
-            tx.execute(
-                statement,
-                &[
-                    &plugin_instance_id,
-                    &now.position,
-                    &now.name,
-                    &now.r#type,
-                    &now.required,
-                    &now.secret,
-                    &now.description,
-                    &now.declared,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        let mut cleared = Vec::new();
-        for now in declared {
-            let earlier = before.iter().find(|d| d.name == now.name);
-            if let (true, Some(why)) = (held.contains(&now.name), redeclared(earlier, now)) {
+                    .find(|row| row.position >= next && row.name == declaration.name);
+                let position = stays.map_or(next, |row| row.position);
+                next = position + 1;
+                placed.push((
+                    position,
+                    KeptDeclaration {
+                        position,
+                        name: declaration.name.clone(),
+                        r#type: declaration.r#type as i16,
+                        required: declaration.required,
+                        secret: declaration.secret,
+                        description: declaration.description.clone(),
+                        declared: Some(declaration.encode_to_vec()),
+                    },
+                    stays,
+                ));
+            }
+            // First every row that does not stay, so no position is taken twice.
+            let gone: Vec<i32> = kept
+                .iter()
+                .filter(|row| {
+                    !placed
+                        .iter()
+                        .any(|(position, _, stays)| stays.is_some() && *position == row.position)
+                })
+                .map(|row| row.position)
+                .collect();
+            if !gone.is_empty() {
                 tx.execute(
-                    "DELETE FROM config_plugin_setting WHERE plugin_instance_id = $1 AND name = $2",
-                    &[&plugin_instance_id, &now.name],
+                    "DELETE FROM config_plugin_setting_declaration
+                      WHERE plugin_instance_id = $1 AND position = ANY($2)",
+                    &[&plugin_instance_id, &gone],
                 )
                 .map_err(unavailable)?;
+            }
+            for (_, now, stays) in &placed {
+                let statement = match stays {
+                    Some(row) if *row == now => continue,
+                    Some(_) => {
+                        "UPDATE config_plugin_setting_declaration
+                            SET name = $3, type = $4, required = $5, secret = $6, description = $7,
+                                declared = $8
+                          WHERE plugin_instance_id = $1 AND position = $2"
+                    }
+                    None => {
+                        "INSERT INTO config_plugin_setting_declaration
+                                (plugin_instance_id, position, name, type, required, secret,
+                                 description, declared)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+                    }
+                };
                 tx.execute(
-                    "INSERT INTO config_plugin_setting_change
-                            (plugin_instance_id, name, action, changed_by, changed_at_ns, note)
-                     VALUES ($1, $2, $3, '', $4, $5)",
+                    statement,
                     &[
                         &plugin_instance_id,
+                        &now.position,
                         &now.name,
-                        &ChangeKind::Cleared.code(),
-                        &at_ns,
-                        &why,
+                        &now.r#type,
+                        &now.required,
+                        &now.secret,
+                        &now.description,
+                        &now.declared,
                     ],
                 )
                 .map_err(unavailable)?;
-                cleared.push(now.name.clone());
             }
-            if now.secret {
-                migrations::redact_values(
-                    &mut tx,
-                    plugin_instance_id,
-                    &now.name,
-                    at_ns,
-                    REDACTED_BY_REDECLARATION,
-                )?;
+            let mut cleared = Vec::new();
+            for now in declared {
+                let earlier = before.iter().find(|d| d.name == now.name);
+                if let (true, Some(why)) = (held.contains(&now.name), redeclared(earlier, now)) {
+                    tx.execute(
+                        "DELETE FROM config_plugin_setting WHERE plugin_instance_id = $1 AND name = $2",
+                        &[&plugin_instance_id, &now.name],
+                    )
+                    .map_err(unavailable)?;
+                    tx.execute(
+                        "INSERT INTO config_plugin_setting_change
+                                (plugin_instance_id, name, action, changed_by, changed_at_ns, note)
+                         VALUES ($1, $2, $3, '', $4, $5)",
+                        &[
+                            &plugin_instance_id,
+                            &now.name,
+                            &ChangeKind::Cleared.code(),
+                            &at_ns,
+                            &why,
+                        ],
+                    )
+                    .map_err(unavailable)?;
+                    cleared.push(now.name.clone());
+                }
+                if now.secret {
+                    migrations::redact_values(
+                        tx,
+                        plugin_instance_id,
+                        &now.name,
+                        at_ns,
+                        REDACTED_BY_REDECLARATION,
+                    )?;
+                }
             }
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(cleared)
+            Ok(cleared)
+        })
     }
 
     fn put_plugin_settings(
@@ -1596,79 +1625,81 @@ impl Store for PostgresStore {
     ) -> Result<()> {
         let by = author.by.as_str();
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        for change in changes {
-            let (kind, recorded, secret): (ChangeKind, Option<&str>, bool) = match &change.held {
-                None => {
-                    tx.execute(
-                        "DELETE FROM config_plugin_setting
-                          WHERE plugin_instance_id = $1 AND name = $2",
-                        &[&plugin_instance_id, &change.name],
-                    )
-                    .map_err(unavailable)?;
-                    (ChangeKind::Cleared, None, false)
+        self.write_named(&mut conn, |tx| {
+            for change in changes {
+                let (kind, recorded, secret): (ChangeKind, Option<&str>, bool) = match &change.held
+                {
+                    None => {
+                        tx.execute(
+                            "DELETE FROM config_plugin_setting
+                              WHERE plugin_instance_id = $1 AND name = $2",
+                            &[&plugin_instance_id, &change.name],
+                        )
+                        .map_err(unavailable)?;
+                        (ChangeKind::Cleared, None, false)
+                    }
+                    Some(held) => {
+                        let (value, sealed) = match held {
+                            Held::Plain(value) => (Some(value.as_str()), None),
+                            Held::Sealed(sealed) => (None, Some(sealed.as_slice())),
+                        };
+                        tx.execute(
+                            "INSERT INTO config_plugin_setting
+                                    (plugin_instance_id, name, value, sealed, set_by, set_at_ns)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                             ON CONFLICT (plugin_instance_id, name) DO UPDATE
+                                SET value = excluded.value, sealed = excluded.sealed,
+                                    set_by = excluded.set_by, set_at_ns = excluded.set_at_ns",
+                            &[
+                                &plugin_instance_id,
+                                &change.name,
+                                &value,
+                                &sealed,
+                                &by,
+                                &at_ns,
+                            ],
+                        )
+                        .map_err(unavailable)?;
+                        // The value of a setting that is not secret; a secret's,
+                        // never: only that one was set.
+                        (ChangeKind::Set, value, sealed.is_some())
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO config_plugin_setting_change
+                            (plugin_instance_id, name, action, changed_by, changed_at_ns,
+                             value, secret, through_delegation, client_name, note,
+                             prepared_call_id, hint)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    &[
+                        &plugin_instance_id,
+                        &change.name,
+                        &kind.code(),
+                        &by,
+                        &at_ns,
+                        &recorded,
+                        &secret,
+                        &author.delegation,
+                        &author.client,
+                        &author.note,
+                        &author.prepared_call_id,
+                        // A secret's hint, only where one was set.
+                        &if secret { change.hint.as_str() } else { "" },
+                    ],
+                )
+                .map_err(unavailable)?;
+                if secret {
+                    migrations::redact_values(
+                        tx,
+                        plugin_instance_id,
+                        &change.name,
+                        at_ns,
+                        REDACTED_BY_SEALING,
+                    )?;
                 }
-                Some(held) => {
-                    let (value, sealed) = match held {
-                        Held::Plain(value) => (Some(value.as_str()), None),
-                        Held::Sealed(sealed) => (None, Some(sealed.as_slice())),
-                    };
-                    tx.execute(
-                        "INSERT INTO config_plugin_setting
-                                (plugin_instance_id, name, value, sealed, set_by, set_at_ns)
-                         VALUES ($1, $2, $3, $4, $5, $6)
-                         ON CONFLICT (plugin_instance_id, name) DO UPDATE
-                            SET value = excluded.value, sealed = excluded.sealed,
-                                set_by = excluded.set_by, set_at_ns = excluded.set_at_ns",
-                        &[
-                            &plugin_instance_id,
-                            &change.name,
-                            &value,
-                            &sealed,
-                            &by,
-                            &at_ns,
-                        ],
-                    )
-                    .map_err(unavailable)?;
-                    // The value of a setting that is not secret; a secret's,
-                    // never: only that one was set.
-                    (ChangeKind::Set, value, sealed.is_some())
-                }
-            };
-            tx.execute(
-                "INSERT INTO config_plugin_setting_change
-                        (plugin_instance_id, name, action, changed_by, changed_at_ns,
-                         value, secret, through_delegation, client_name, note,
-                         prepared_call_id, hint)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-                &[
-                    &plugin_instance_id,
-                    &change.name,
-                    &kind.code(),
-                    &by,
-                    &at_ns,
-                    &recorded,
-                    &secret,
-                    &author.delegation,
-                    &author.client,
-                    &author.note,
-                    &author.prepared_call_id,
-                    // A secret's hint, only where one was set.
-                    &if secret { change.hint.as_str() } else { "" },
-                ],
-            )
-            .map_err(unavailable)?;
-            if secret {
-                migrations::redact_values(
-                    &mut tx,
-                    plugin_instance_id,
-                    &change.name,
-                    at_ns,
-                    REDACTED_BY_SEALING,
-                )?;
             }
-        }
-        tx.commit().map_err(unavailable)
+            Ok(())
+        })
     }
 
     fn plugin_setting_changes(&self, plugin_instance_id: &str) -> Result<Vec<SettingChangeRecord>> {
@@ -1716,56 +1747,57 @@ impl Store for PostgresStore {
     ) -> Result<bool> {
         let metadata = version.metadata.clone().unwrap_or_default();
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let written = tx
-            .execute(
-                "INSERT INTO config_plugin_version
-                        (name, version, roles, interface, sdk_version, image_digest,
-                         uploaded_by, uploaded_at_ns, declaration, source_registry, listing,
-                         key_status_issued_at_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                 ON CONFLICT (name, version) DO NOTHING",
-                &[
-                    &metadata.name,
-                    &metadata.version,
-                    &metadata.roles,
-                    &metadata.interface,
-                    &metadata.sdk_version,
-                    &version.image_digest,
-                    &version.uploaded_by,
-                    &version.uploaded_at_ns,
-                    &metadata.declaration.as_ref().map(Message::encode_to_vec),
-                    &if version.source_registry.is_empty() {
-                        "local"
-                    } else {
-                        version.source_registry.as_str()
-                    },
-                    &version.listing,
-                    &version.key_status_issued_at_ns,
-                ],
-            )
-            .map_err(unavailable)?;
-        if written != 1 {
-            return Ok(false);
-        }
-        // The vendor's texts, in the order given, with the version (W8.1,
-        // contract v25); never replaced, since the version is not.
-        for (ordinal, text) in documentation.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO config_plugin_documentation (name, version, section, ordinal, markdown)
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &metadata.name,
-                    &metadata.version,
-                    &text.section,
-                    &(ordinal as i32),
-                    &text.markdown,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(true)
+        self.write_named(&mut conn, |tx| {
+            let written = tx
+                .execute(
+                    "INSERT INTO config_plugin_version
+                            (name, version, roles, interface, sdk_version, image_digest,
+                             uploaded_by, uploaded_at_ns, declaration, source_registry, listing,
+                             key_status_issued_at_ns)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     ON CONFLICT (name, version) DO NOTHING",
+                    &[
+                        &metadata.name,
+                        &metadata.version,
+                        &metadata.roles,
+                        &metadata.interface,
+                        &metadata.sdk_version,
+                        &version.image_digest,
+                        &version.uploaded_by,
+                        &version.uploaded_at_ns,
+                        &metadata.declaration.as_ref().map(Message::encode_to_vec),
+                        &if version.source_registry.is_empty() {
+                            "local"
+                        } else {
+                            version.source_registry.as_str()
+                        },
+                        &version.listing,
+                        &version.key_status_issued_at_ns,
+                    ],
+                )
+                .map_err(unavailable)?;
+            if written != 1 {
+                tx.undo();
+                return Ok(false);
+            }
+            // The vendor's texts, in the order given, with the version (W8.1,
+            // contract v25); never replaced, since the version is not.
+            for (ordinal, text) in documentation.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO config_plugin_documentation (name, version, section, ordinal, markdown)
+                     VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        &metadata.name,
+                        &metadata.version,
+                        &text.section,
+                        &(ordinal as i32),
+                        &text.markdown,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            Ok(true)
+        })
     }
 
     fn plugin_documentation(
@@ -1797,9 +1829,8 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Option<PluginVersion>> {
         // Written once: a version retired already is left as it is.
-        let written = self
-            .conn()?
-            .execute(
+        let written = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_version
                     SET retired_by = $3, retired_at_ns = $4, retired_note = $5,
                         retired_through_delegation = $6, retired_client_name = $7,
@@ -1816,7 +1847,8 @@ impl Store for PostgresStore {
                     &author.prepared_call_id,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         if written != 1 {
             return Ok(None);
         }
@@ -1853,9 +1885,8 @@ impl Store for PostgresStore {
     }
 
     fn begin_launch(&self, launch: &PluginLaunch, note: &str) -> Result<bool> {
-        let written = self
-            .conn()?
-            .execute(
+        let written = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_plugin_launch
                         (instance_id, name, version, image_digest, roles, launched_by,
                          launched_at_ns, state, live, launched_through_delegation,
@@ -1881,30 +1912,33 @@ impl Store for PostgresStore {
                     &launch.standby,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(written == 1)
     }
 
     fn pend_storage_copy(&self, instance_id: &str, from_claim: &str, after_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_launch
                     SET storage_copied_from = $2, storage_copied_after_ns = $3
                   WHERE instance_id = $1 AND state = 1",
                 &[&instance_id, &from_claim, &after_ns],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
     fn keep_ran_shared(&self, instance_id: &str) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_launch SET ran_shared = true
                   WHERE instance_id = $1 AND state = 1",
                 &[&instance_id],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -1946,8 +1980,8 @@ impl Store for PostgresStore {
         let (launched_at_ns, from_claim): (i64, String) = (pending.get(0), pending.get(1));
         let to_claim = crate::store::shared_claim_of(&from_claim, instance_id);
         // Once, across conductors: the launch's own key.
-        let row = conn
-            .query_opt(
+        let row = self.write_named(&mut conn, |tx| {
+            tx.query_opt(
                 "INSERT INTO config_plugin_storage_copied
                         (instance_id, launched_at_ns, from_claim, to_claim, at_ns, launched_by)
                  SELECT instance_id, launched_at_ns, storage_copied_from, $3, $4, launched_by
@@ -1957,7 +1991,8 @@ impl Store for PostgresStore {
                  RETURNING launched_by",
                 &[&instance_id, &launched_at_ns, &to_claim, &at_ns],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(row.map(|row| PluginStorageCopied {
             instance_id: instance_id.to_string(),
             from_claim,
@@ -2022,8 +2057,8 @@ impl Store for PostgresStore {
         let days = i32::try_from(hold.days).map_err(|_| {
             StoreError::Unavailable(format!("a hold of {} days does not fit", hold.days))
         })?;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_hold_change
                         (role, days, write_once, changed_by, through_delegation, changed_at_ns,
                          client_name, note, prepared_call_id)
@@ -2040,7 +2075,8 @@ impl Store for PostgresStore {
                     &hold.prepared_call_id,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2080,8 +2116,8 @@ impl Store for PostgresStore {
                 archive.most_bytes
             ))
         })?;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_archive_change
                         (instance_id, allowed, most_bytes, changed_by, through_delegation,
                          changed_at_ns, client_name, note, prepared_call_id)
@@ -2098,7 +2134,8 @@ impl Store for PostgresStore {
                     &archive.prepared_call_id,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2109,50 +2146,51 @@ impl Store for PostgresStore {
         })?;
         let outcome = i16::try_from(moved.outcome).unwrap_or_default();
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // One unit's moves in turn, so a retry and its original never both
-        // pass the check.
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1::text || '/' || $2::text || '/' || $3::text))",
-            &[&instance_id, &moved.record_kind, &moved.unit],
-        )
-        .map_err(unavailable)?;
-        let latest = tx
-            .query_opt(
-                "SELECT outcome FROM config_record_move
-                  WHERE instance_id = $1 AND record_kind = $2 AND unit = $3
-                  ORDER BY move_id DESC LIMIT 1",
+        self.write_named(&mut conn, |tx| {
+            // One unit's moves in turn, so a retry and its original never both
+            // pass the check.
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1::text || '/' || $2::text || '/' || $3::text))",
                 &[&instance_id, &moved.record_kind, &moved.unit],
             )
-            .map_err(unavailable)?
-            .map(|row| row.get::<_, i16>(0));
-        if latest == Some(outcome) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO config_record_move
-                    (instance_id, record_kind, unit, record_count, first_received_ns,
-                     last_received_ns, outcome, rule, person, through_delegation, recorded_at_ns,
-                    client_name)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-            &[
-                &instance_id,
-                &moved.record_kind,
-                &moved.unit,
-                &count,
-                &moved.first_received_ns,
-                &moved.last_received_ns,
-                &outcome,
-                &moved.rule,
-                &record.person,
-                &record.acting_through_delegation,
-                &record.at_ns,
-                &record.client_name,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(true)
+            .map_err(unavailable)?;
+            let latest = tx
+                .query_opt(
+                    "SELECT outcome FROM config_record_move
+                      WHERE instance_id = $1 AND record_kind = $2 AND unit = $3
+                      ORDER BY move_id DESC LIMIT 1",
+                    &[&instance_id, &moved.record_kind, &moved.unit],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get::<_, i16>(0));
+            if latest == Some(outcome) {
+                tx.undo();
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO config_record_move
+                        (instance_id, record_kind, unit, record_count, first_received_ns,
+                         last_received_ns, outcome, rule, person, through_delegation, recorded_at_ns,
+                        client_name)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                &[
+                    &instance_id,
+                    &moved.record_kind,
+                    &moved.unit,
+                    &count,
+                    &moved.first_received_ns,
+                    &moved.last_received_ns,
+                    &outcome,
+                    &moved.rule,
+                    &record.person,
+                    &record.acting_through_delegation,
+                    &record.at_ns,
+                    &record.client_name,
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(true)
+        })
     }
 
     fn latest_move(
@@ -2218,9 +2256,8 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<bool> {
         let bytes = catalogue.encode_to_vec();
-        let changed = self
-            .conn()?
-            .execute(
+        let changed = self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_plugin_catalogue (plugin_instance_id, catalogue, recorded_at_ns)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (plugin_instance_id) DO UPDATE
@@ -2228,13 +2265,14 @@ impl Store for PostgresStore {
                   WHERE config_plugin_catalogue.catalogue IS DISTINCT FROM excluded.catalogue",
                 &[&instance_id, &bytes, &at_ns],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(changed > 0)
     }
 
     fn set_dataset_licence(&self, licence: &meridian_pb::v1::DatasetLicence) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_dataset_licence_change (dataset, licence, changed_at_ns)
                  VALUES ($1, $2, $3)",
                 &[
@@ -2243,7 +2281,8 @@ impl Store for PostgresStore {
                     &licence.updated_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2251,8 +2290,8 @@ impl Store for PostgresStore {
         &self,
         entitlement: &meridian_domain::v1::DatasetEntitlement,
     ) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_dataset_entitlement_change
                         (dataset, instance, entitlement, changed_at_ns)
                  VALUES ($1, $2, $3, $4)",
@@ -2263,7 +2302,8 @@ impl Store for PostgresStore {
                     &entitlement.updated_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2312,63 +2352,63 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Vec<String>> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let instances: Vec<String> = tx
-            .query(
-                "SELECT plugin_instance_id FROM config_linkable_account WHERE account_id = $1
-                  ORDER BY plugin_instance_id",
-                &[&account.account_id],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let mut withdrawn_from = Vec::new();
-        for instance in &instances {
-            // Each instance's grants in turn, as a grant's change takes them.
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('config_linkable_account:' || $1))",
-                &[instance],
-            )
-            .map_err(unavailable)?;
-            let removed = tx
-                .execute(
-                    "DELETE FROM config_linkable_account
-                      WHERE plugin_instance_id = $1 AND account_id = $2",
-                    &[instance, &account.account_id],
+        self.write_named(&mut conn, |tx| {
+            let instances: Vec<String> = tx
+                .query(
+                    "SELECT plugin_instance_id FROM config_linkable_account WHERE account_id = $1
+                      ORDER BY plugin_instance_id",
+                    &[&account.account_id],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            let mut withdrawn_from = Vec::new();
+            for instance in &instances {
+                // Each instance's grants in turn, as a grant's change takes them.
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('config_linkable_account:' || $1))",
+                    &[instance],
                 )
                 .map_err(unavailable)?;
-            if removed != 1 {
-                continue;
+                let removed = tx
+                    .execute(
+                        "DELETE FROM config_linkable_account
+                          WHERE plugin_instance_id = $1 AND account_id = $2",
+                        &[instance, &account.account_id],
+                    )
+                    .map_err(unavailable)?;
+                if removed != 1 {
+                    continue;
+                }
+                let withdrawn = vec![account.account_id.clone()];
+                let granted: Vec<String> = Vec::new();
+                tx.execute(
+                    "INSERT INTO config_linkable_accounts_change
+                            (plugin_instance_id, granted, withdrawn, changed_by, through_delegation,
+                             client_name, changed_at_ns, note)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    &[
+                        instance,
+                        &granted,
+                        &withdrawn,
+                        &author.by,
+                        &author.delegation,
+                        &author.client,
+                        &at_ns,
+                        &author.note,
+                    ],
+                )
+                .map_err(unavailable)?;
+                withdrawn_from.push(instance.clone());
             }
-            let withdrawn = vec![account.account_id.clone()];
-            let granted: Vec<String> = Vec::new();
             tx.execute(
-                "INSERT INTO config_linkable_accounts_change
-                        (plugin_instance_id, granted, withdrawn, changed_by, through_delegation,
-                         client_name, changed_at_ns, note)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                &[
-                    instance,
-                    &granted,
-                    &withdrawn,
-                    &author.by,
-                    &author.delegation,
-                    &author.client,
-                    &at_ns,
-                    &author.note,
-                ],
+                "UPDATE config_account SET state = $2 WHERE account_id = $1",
+                &[&account.account_id, &(account.state as i16)],
             )
             .map_err(unavailable)?;
-            withdrawn_from.push(instance.clone());
-        }
-        tx.execute(
-            "UPDATE config_account SET state = $2 WHERE account_id = $1",
-            &[&account.account_id, &(account.state as i16)],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(withdrawn_from)
+            Ok(withdrawn_from)
+        })
     }
 
     fn set_linkable_accounts(
@@ -2380,84 +2420,84 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<LinkableAccounts> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // One instance's grants in turn, so two changes never interleave.
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('config_linkable_account:' || $1))",
-            &[&plugin_instance_id],
-        )
-        .map_err(unavailable)?;
-        let mut granted = Vec::new();
-        for account in grant {
-            let added = tx
-                .execute(
-                    "INSERT INTO config_linkable_account (plugin_instance_id, account_id)
-                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                    &[&plugin_instance_id, account],
-                )
-                .map_err(unavailable)?;
-            if added == 1 {
-                granted.push(account.clone());
-            }
-        }
-        let mut withdrawn = Vec::new();
-        for account in withdraw {
-            let removed = tx
-                .execute(
-                    "DELETE FROM config_linkable_account
-                      WHERE plugin_instance_id = $1 AND account_id = $2",
-                    &[&plugin_instance_id, account],
-                )
-                .map_err(unavailable)?;
-            if removed == 1 {
-                withdrawn.push(account.clone());
-            }
-        }
-        if !granted.is_empty() || !withdrawn.is_empty() {
+        self.write_named(&mut conn, |tx| {
+            // One instance's grants in turn, so two changes never interleave.
             tx.execute(
-                "INSERT INTO config_linkable_accounts_change
-                        (plugin_instance_id, granted, withdrawn, changed_by, through_delegation,
-                         client_name, changed_at_ns, note)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                &[
-                    &plugin_instance_id,
-                    &granted,
-                    &withdrawn,
-                    &author.by,
-                    &author.delegation,
-                    &author.client,
-                    &at_ns,
-                    &author.note,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        let account_ids: Vec<String> = tx
-            .query(
-                "SELECT account_id FROM config_linkable_account WHERE plugin_instance_id = $1
-                  ORDER BY account_id",
-                &[&plugin_instance_id],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let latest = tx
-            .query_opt(
-                "SELECT changed_by, changed_at_ns, through_delegation, client_name
-                   FROM config_linkable_accounts_change WHERE plugin_instance_id = $1
-                  ORDER BY change_id DESC LIMIT 1",
+                "SELECT pg_advisory_xact_lock(hashtext('config_linkable_account:' || $1))",
                 &[&plugin_instance_id],
             )
             .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(LinkableAccounts {
-            plugin_instance_id: plugin_instance_id.to_string(),
-            account_ids,
-            updated_by: latest.as_ref().map(|r| r.get(0)).unwrap_or_default(),
-            updated_at_ns: latest.as_ref().map(|r| r.get(1)).unwrap_or_default(),
-            acting_through_delegation: latest.as_ref().map(|r| r.get(2)).unwrap_or_default(),
-            client_name: latest.as_ref().map(|r| r.get(3)).unwrap_or_default(),
+            let mut granted = Vec::new();
+            for account in grant {
+                let added = tx
+                    .execute(
+                        "INSERT INTO config_linkable_account (plugin_instance_id, account_id)
+                         VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                        &[&plugin_instance_id, account],
+                    )
+                    .map_err(unavailable)?;
+                if added == 1 {
+                    granted.push(account.clone());
+                }
+            }
+            let mut withdrawn = Vec::new();
+            for account in withdraw {
+                let removed = tx
+                    .execute(
+                        "DELETE FROM config_linkable_account
+                          WHERE plugin_instance_id = $1 AND account_id = $2",
+                        &[&plugin_instance_id, account],
+                    )
+                    .map_err(unavailable)?;
+                if removed == 1 {
+                    withdrawn.push(account.clone());
+                }
+            }
+            if !granted.is_empty() || !withdrawn.is_empty() {
+                tx.execute(
+                    "INSERT INTO config_linkable_accounts_change
+                            (plugin_instance_id, granted, withdrawn, changed_by, through_delegation,
+                             client_name, changed_at_ns, note)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    &[
+                        &plugin_instance_id,
+                        &granted,
+                        &withdrawn,
+                        &author.by,
+                        &author.delegation,
+                        &author.client,
+                        &at_ns,
+                        &author.note,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            let account_ids: Vec<String> = tx
+                .query(
+                    "SELECT account_id FROM config_linkable_account WHERE plugin_instance_id = $1
+                      ORDER BY account_id",
+                    &[&plugin_instance_id],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            let latest = tx
+                .query_opt(
+                    "SELECT changed_by, changed_at_ns, through_delegation, client_name
+                       FROM config_linkable_accounts_change WHERE plugin_instance_id = $1
+                      ORDER BY change_id DESC LIMIT 1",
+                    &[&plugin_instance_id],
+                )
+                .map_err(unavailable)?;
+            Ok(LinkableAccounts {
+                plugin_instance_id: plugin_instance_id.to_string(),
+                account_ids,
+                updated_by: latest.as_ref().map(|r| r.get(0)).unwrap_or_default(),
+                updated_at_ns: latest.as_ref().map(|r| r.get(1)).unwrap_or_default(),
+                acting_through_delegation: latest.as_ref().map(|r| r.get(2)).unwrap_or_default(),
+                client_name: latest.as_ref().map(|r| r.get(3)).unwrap_or_default(),
+            })
         })
     }
 
@@ -2507,70 +2547,69 @@ impl Store for PostgresStore {
         >,
     > {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let instance = instance_id.to_string();
-        // One instance's link in turn, so two changes never interleave.
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('config_connectivity_link:' || $1))",
-            &[&instance],
-        )
-        .map_err(unavailable)?;
-        let from: Option<Vec<u8>> = tx
-            .query_opt(
-                "SELECT link FROM config_connectivity_link WHERE connectivity_instance_id = $1",
+        self.write_named(&mut conn, |tx| {
+            let instance = instance_id.to_string();
+            // One instance's link in turn, so two changes never interleave.
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('config_connectivity_link:' || $1))",
                 &[&instance],
             )
-            .map_err(unavailable)?
-            .map(|row| row.get(0));
-        let standing = match &from {
-            Some(bytes) => {
-                meridian_pb::v1::ConnectivityLink::decode(&bytes[..]).map_err(unavailable)?
+            .map_err(unavailable)?;
+            let from: Option<Vec<u8>> = tx
+                .query_opt(
+                    "SELECT link FROM config_connectivity_link WHERE connectivity_instance_id = $1",
+                    &[&instance],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0));
+            let standing = match &from {
+                Some(bytes) => {
+                    meridian_pb::v1::ConnectivityLink::decode(&bytes[..]).map_err(unavailable)?
+                }
+                None => meridian_pb::v1::ConnectivityLink {
+                    connectivity_instance_id: instance.clone(),
+                    ..Default::default()
+                },
+            };
+            // The change made of the link as it stands under the lock, never of
+            // one read before it (review-f6-writes).
+            let link = match change(standing.clone()) {
+                Ok(link) => link,
+                Err(refused) => {
+                    tx.undo();
+                    return Ok(Err(refused));
+                }
+            };
+            if standing == link {
+                return Ok(Ok((standing, link)));
             }
-            None => meridian_pb::v1::ConnectivityLink {
-                connectivity_instance_id: instance.clone(),
-                ..Default::default()
-            },
-        };
-        // The change made of the link as it stands under the lock, never of
-        // one read before it (review-f6-writes).
-        let link = match change(standing.clone()) {
-            Ok(link) => link,
-            Err(refused) => {
-                tx.rollback().map_err(unavailable)?;
-                return Ok(Err(refused));
-            }
-        };
-        if standing == link {
-            tx.commit().map_err(unavailable)?;
-            return Ok(Ok((standing, link)));
-        }
-        let to = link.encode_to_vec();
-        tx.execute(
-            "INSERT INTO config_connectivity_link (connectivity_instance_id, link)
-             VALUES ($1, $2)
-             ON CONFLICT (connectivity_instance_id) DO UPDATE SET link = excluded.link",
-            &[&instance, &to],
-        )
-        .map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO config_connectivity_link_change
-                    (connectivity_instance_id, from_link, to_link, changed_by,
-                     through_delegation, client_name, changed_at_ns, note)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[
-                &instance,
-                &from,
-                &to,
-                &author.by,
-                &author.delegation,
-                &author.client,
-                &at_ns,
-                &author.note,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(Ok((standing, link)))
+            let to = link.encode_to_vec();
+            tx.execute(
+                "INSERT INTO config_connectivity_link (connectivity_instance_id, link)
+                 VALUES ($1, $2)
+                 ON CONFLICT (connectivity_instance_id) DO UPDATE SET link = excluded.link",
+                &[&instance, &to],
+            )
+            .map_err(unavailable)?;
+            tx.execute(
+                "INSERT INTO config_connectivity_link_change
+                        (connectivity_instance_id, from_link, to_link, changed_by,
+                         through_delegation, client_name, changed_at_ns, note)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &instance,
+                    &from,
+                    &to,
+                    &author.by,
+                    &author.delegation,
+                    &author.client,
+                    &at_ns,
+                    &author.note,
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(Ok((standing, link)))
+        })
     }
 
     fn connectivity_link_changes(&self, instance_id: &str) -> Result<Vec<ConnectivityLinkChange>> {
@@ -2622,74 +2661,73 @@ impl Store for PostgresStore {
             return Ok(());
         };
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('config_venue_account_mapping:' || $1))",
-            &[&instance],
-        )
-        .map_err(unavailable)?;
-        let standing = tx
-            .query_opt(
-                "SELECT ems_instance_id, account_id FROM config_venue_account_mapping
-                  WHERE connectivity_instance_id = $1 AND venue_account_code = $2",
-                &[&instance, &code],
+        self.write_named(&mut conn, |tx| {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('config_venue_account_mapping:' || $1))",
+                &[&instance],
             )
-            .map_err(unavailable)?
-            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)));
-        let unchanged = match (&standing, to) {
-            (None, None) => true,
-            (Some((ems, account)), Some(mapping)) => {
-                ems == ems_instance_id && account == &mapping.account_id
+            .map_err(unavailable)?;
+            let standing = tx
+                .query_opt(
+                    "SELECT ems_instance_id, account_id FROM config_venue_account_mapping
+                      WHERE connectivity_instance_id = $1 AND venue_account_code = $2",
+                    &[&instance, &code],
+                )
+                .map_err(unavailable)?
+                .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)));
+            let unchanged = match (&standing, to) {
+                (None, None) => true,
+                (Some((ems, account)), Some(mapping)) => {
+                    ems == ems_instance_id && account == &mapping.account_id
+                }
+                _ => false,
+            };
+            if unchanged {
+                return Ok(());
             }
-            _ => false,
-        };
-        if unchanged {
-            tx.commit().map_err(unavailable)?;
-            return Ok(());
-        }
-        match to {
-            Some(mapping) => tx.execute(
-                "INSERT INTO config_venue_account_mapping
-                        (connectivity_instance_id, venue_account_code, ems_instance_id, account_id)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (connectivity_instance_id, venue_account_code)
-                 DO UPDATE SET ems_instance_id = excluded.ems_instance_id,
-                               account_id = excluded.account_id",
-                &[&instance, &code, &ems_instance_id, &mapping.account_id],
-            ),
-            None => tx.execute(
-                "DELETE FROM config_venue_account_mapping
-                  WHERE connectivity_instance_id = $1 AND venue_account_code = $2",
-                &[&instance, &code],
-            ),
-        }
-        .map_err(unavailable)?;
-        let from_account = standing.map(|(_, account)| account).unwrap_or_default();
-        let to_account = to
-            .map(|mapping| mapping.account_id.clone())
-            .unwrap_or_default();
-        tx.execute(
-            "INSERT INTO config_venue_account_map_change
-                    (ems_instance_id, connectivity_instance_id, venue_account_code,
-                     from_account_id, to_account_id, changed_by, through_delegation,
-                     client_name, changed_at_ns, note)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            &[
-                &ems_instance_id,
-                &instance,
-                &code,
-                &from_account,
-                &to_account,
-                &author.by,
-                &author.delegation,
-                &author.client,
-                &at_ns,
-                &author.note,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+            match to {
+                Some(mapping) => tx.execute(
+                    "INSERT INTO config_venue_account_mapping
+                            (connectivity_instance_id, venue_account_code, ems_instance_id, account_id)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (connectivity_instance_id, venue_account_code)
+                     DO UPDATE SET ems_instance_id = excluded.ems_instance_id,
+                                   account_id = excluded.account_id",
+                    &[&instance, &code, &ems_instance_id, &mapping.account_id],
+                ),
+                None => tx.execute(
+                    "DELETE FROM config_venue_account_mapping
+                      WHERE connectivity_instance_id = $1 AND venue_account_code = $2",
+                    &[&instance, &code],
+                ),
+            }
+            .map_err(unavailable)?;
+            let from_account = standing.map(|(_, account)| account).unwrap_or_default();
+            let to_account = to
+                .map(|mapping| mapping.account_id.clone())
+                .unwrap_or_default();
+            tx.execute(
+                "INSERT INTO config_venue_account_map_change
+                        (ems_instance_id, connectivity_instance_id, venue_account_code,
+                         from_account_id, to_account_id, changed_by, through_delegation,
+                         client_name, changed_at_ns, note)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                &[
+                    &ems_instance_id,
+                    &instance,
+                    &code,
+                    &from_account,
+                    &to_account,
+                    &author.by,
+                    &author.delegation,
+                    &author.client,
+                    &at_ns,
+                    &author.note,
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(())
+        })
     }
 
     fn venue_account_map_changes(
@@ -2736,43 +2774,42 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<bool> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('config_venue_catalogue:' || $1))",
-            &[&catalogue.connectivity_instance_id],
-        )
-        .map_err(unavailable)?;
-        let bytes = catalogue.encode_to_vec();
-        let latest: Option<Vec<u8>> = tx
-            .query_opt(
-                "SELECT catalogue FROM config_venue_catalogue
-                  WHERE connectivity_instance_id = $1 AND venue_account_code = $2
-                  ORDER BY catalogue_id DESC LIMIT 1",
+        self.write_named(&mut conn, |tx| {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('config_venue_catalogue:' || $1))",
+                &[&catalogue.connectivity_instance_id],
+            )
+            .map_err(unavailable)?;
+            let bytes = catalogue.encode_to_vec();
+            let latest: Option<Vec<u8>> = tx
+                .query_opt(
+                    "SELECT catalogue FROM config_venue_catalogue
+                      WHERE connectivity_instance_id = $1 AND venue_account_code = $2
+                      ORDER BY catalogue_id DESC LIMIT 1",
+                    &[
+                        &catalogue.connectivity_instance_id,
+                        &catalogue.venue_account_code,
+                    ],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0));
+            if latest.as_deref() == Some(bytes.as_slice()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO config_venue_catalogue
+                        (connectivity_instance_id, venue_account_code, catalogue, heard_at_ns)
+                 VALUES ($1, $2, $3, $4)",
                 &[
                     &catalogue.connectivity_instance_id,
                     &catalogue.venue_account_code,
+                    &bytes,
+                    &at_ns,
                 ],
             )
-            .map_err(unavailable)?
-            .map(|row| row.get(0));
-        if latest.as_deref() == Some(bytes.as_slice()) {
-            tx.commit().map_err(unavailable)?;
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO config_venue_catalogue
-                    (connectivity_instance_id, venue_account_code, catalogue, heard_at_ns)
-             VALUES ($1, $2, $3, $4)",
-            &[
-                &catalogue.connectivity_instance_id,
-                &catalogue.venue_account_code,
-                &bytes,
-                &at_ns,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(true)
+            .map_err(unavailable)?;
+            Ok(true)
+        })
     }
 
     fn venue_catalogue(
@@ -2796,8 +2833,8 @@ impl Store for PostgresStore {
     }
 
     fn set_deployment_time_zone(&self, zone: &str, author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_time_zone_change
                         (deployment_time_zone, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2812,7 +2849,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2823,8 +2861,8 @@ impl Store for PostgresStore {
         author: &Author,
         at_ns: i64,
     ) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_model_routing_change
                         (model_id, implementation, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2840,7 +2878,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2886,8 +2925,8 @@ impl Store for PostgresStore {
         author: &Author,
         at_ns: i64,
     ) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_fx_pivot_change
                         (fx_pivot_currencies, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2902,7 +2941,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2923,8 +2963,8 @@ impl Store for PostgresStore {
     }
 
     fn set_setting(&self, setting: &str, value: &[u8], author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_setting_change
                         (setting, value, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2940,7 +2980,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2961,8 +3002,8 @@ impl Store for PostgresStore {
     }
 
     fn set_reports_usage(&self, reports_usage: bool, author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_reports_usage_change
                         (reports_usage, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2977,7 +3018,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2994,8 +3036,8 @@ impl Store for PostgresStore {
     }
 
     fn set_licensed_schemes(&self, schemes: &[String], author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_licensed_schemes_change
                         (licensed_schemes, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -3010,7 +3052,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3029,12 +3072,13 @@ impl Store for PostgresStore {
 
     fn record_usage_report(&self, report: &meridian_domain::v1::SentUsageReport) -> Result<()> {
         use prost::Message;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_usage_report (sent_at_ns, report) VALUES ($1, $2)",
                 &[&report.sent_at_ns, &report.encode_to_vec()],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3121,8 +3165,8 @@ impl Store for PostgresStore {
             return Ok(false);
         }
         let metadata = version.metadata.clone().unwrap_or_default();
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_version
                     SET listing_statement = $3, uploaded_through_delegation = $4,
                         uploaded_client_name = $5, uploaded_prepared_call_id = $6,
@@ -3139,7 +3183,8 @@ impl Store for PostgresStore {
                     &pack,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(true)
     }
 
@@ -3163,8 +3208,8 @@ impl Store for PostgresStore {
             ..Default::default()
         }
         .encode_to_vec();
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_pack_change
                         (pack, kind, revision, held, members, changed_by, through_delegation,
                          client_name, prepared_call_id, changed_at_ns, note)
@@ -3183,7 +3228,8 @@ impl Store for PostgresStore {
                     &change.by.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3235,8 +3281,8 @@ impl Store for PostgresStore {
             ..Default::default()
         }
         .encode_to_vec();
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_pack_job (pack, held, members, envelope, note, began_at_ns)
                  VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (pack) DO UPDATE
@@ -3252,7 +3298,8 @@ impl Store for PostgresStore {
                     &job.began_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3287,9 +3334,10 @@ impl Store for PostgresStore {
     }
 
     fn end_pack_job(&self, pack: &str) -> Result<()> {
-        self.conn()?
-            .execute("DELETE FROM config_pack_job WHERE pack = $1", &[&pack])
-            .map_err(unavailable)?;
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute("DELETE FROM config_pack_job WHERE pack = $1", &[&pack])
+                .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3332,9 +3380,8 @@ impl Store for PostgresStore {
         acknowledgement: &meridian_domain::v1::PullAcknowledgement,
     ) -> Result<Option<PluginLaunch>> {
         use prost::Message;
-        let row = self
-            .conn()?
-            .query_opt(
+        let row = self.write_named(&mut *self.conn()?, |tx| {
+            tx.query_opt(
                 &format!(
                     "UPDATE config_plugin_launch SET pull_acknowledgement = $2
                       WHERE instance_id = $1 AND state = 1
@@ -3342,13 +3389,14 @@ impl Store for PostgresStore {
                 ),
                 &[&instance_id, &acknowledgement.encode_to_vec()],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(row.as_ref().map(launch_from))
     }
 
     fn set_reports_plugin_usage(&self, on: bool, author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_reports_plugin_usage_change
                         (reports_plugin_usage, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -3363,7 +3411,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3384,12 +3433,13 @@ impl Store for PostgresStore {
         report: &meridian_domain::v1::SentPluginUsageReport,
     ) -> Result<()> {
         use prost::Message;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_plugin_usage_report (sent_at_ns, report) VALUES ($1, $2)",
                 &[&report.sent_at_ns, &report.encode_to_vec()],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3705,20 +3755,25 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
             continue;
         }
         // The migration and the row recording it commit together.
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute(migration.sql).map_err(unavailable)?;
-        // A table it made captured before it writes rows of its own, so a
-        // backfill is in the change log (review-core-3 8). Not rows its SQL
-        // writes into a table that SQL also makes: those escape the log, so
-        // a migration that makes a captured table and fills it fills it in
-        // its `then`, or in a migration after it (review-core-3c N5).
-        CHANGES.capture_new_tables(&mut tx).map_err(unavailable)?;
-        let at_ns = clock.now_ns();
-        if let Some(then) = migration.then {
-            then(&mut tx, at_ns)?;
-        }
-        migrations::record(&mut tx, migration, at_ns)?;
-        tx.commit().map_err(unavailable)?;
+        transaction::write(&mut *conn, unavailable, |tx| {
+            let at_ns = clock.now_ns();
+            // What it writes to a captured table dated by the deployment's
+            // clock, naming no writer: its changes are the migration's, at
+            // the time it ran (decisions/031 rule 3; re-review R2).
+            CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
+            tx.batch_execute(migration.sql).map_err(unavailable)?;
+            // A table it made captured before it writes rows of its own, so a
+            // backfill is in the change log (review-core-3 8). Not rows its SQL
+            // writes into a table that SQL also makes: those escape the log, so
+            // a migration that makes a captured table and fills it fills it in
+            // its `then`, or in a migration after it (review-core-3c N5).
+            CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
+            if let Some(then) = migration.then {
+                then(tx, at_ns)?;
+            }
+            migrations::record(tx, migration, at_ns)?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -3762,6 +3817,6 @@ impl meridian_changes::ChangeLog for PostgresStore {
             .pool
             .get()
             .map_err(|failed| meridian_changes::ReadError::Unavailable(failed.to_string()))?;
-        CHANGES.read(&mut *conn, partition, after, most_bytes)
+        CHANGES.read(&mut conn, partition, after, most_bytes)
     }
 }

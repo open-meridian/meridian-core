@@ -17,6 +17,7 @@ use postgres::{GenericClient, IsolationLevel, Transaction};
 use prost::Message;
 use r2d2_postgres::PostgresConnectionManager;
 
+use meridian_changes::transaction;
 use meridian_domain::date::Date;
 use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
@@ -523,7 +524,7 @@ impl PostgresStore {
     ) -> Result<()> {
         let mut conn = self.conn()?;
         meridian_changes::integrity::record(
-            &mut *conn,
+            &mut conn,
             "lake",
             scrubbed,
             member,
@@ -858,8 +859,11 @@ impl PostgresStore {
     #[doc(hidden)]
     pub fn head_taken(&self, partition: &str) -> Result<u64> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        self.head(&mut tx, partition)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let head = self.head(tx, partition)?;
+            tx.undo();
+            Ok(head)
+        })
     }
 
     /// The partition's head, taken under its lock, its epoch checked against
@@ -1805,46 +1809,49 @@ fn backfill_latest_keys(conn: &mut Connection) -> Result<u64> {
     let mut after: (String, i64) = (String::new(), 0);
     let mut filled = 0u64;
     loop {
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let rows = tx
-            .query(
-                "SELECT dataset, sequence, data_type, body FROM lake_row
+        let batch = transaction::write(conn, unavailable, |tx| {
+            let rows = tx
+                .query(
+                    "SELECT dataset, sequence, data_type, body FROM lake_row
                   WHERE (dataset, sequence) > ($1, $2) AND latest_key IS NULL
                   ORDER BY dataset, sequence
                   LIMIT $3",
-                &[&after.0, &after.1, &BACKFILL_BATCH],
-            )
-            .map_err(unavailable)?;
-        let Some(last) = rows.last() else {
-            tx.commit().map_err(unavailable)?;
-            break;
-        };
-        after = (last.get(0), last.get(1));
-        let (mut datasets, mut sequences, mut keys, mut states) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for row in &rows {
-            let code: i16 = row.get(2);
-            let body: Vec<u8> = row.get(3);
-            let Some(observation) = crate::row::DataType::from_code(code)
-                .and_then(|data_type| Observation::decode(data_type, &body).ok())
-            else {
-                continue;
+                    &[&after.0, &after.1, &BACKFILL_BATCH],
+                )
+                .map_err(unavailable)?;
+            let Some(last) = rows.last() else {
+                return Ok(None);
             };
-            datasets.push(row.get::<_, String>(0));
-            sequences.push(row.get::<_, i64>(1));
-            keys.push(observation.latest_key());
-            states.push(observation.meta().quality as i16);
-        }
-        filled += tx
-            .execute(
+            after = (last.get(0), last.get(1));
+            let (mut datasets, mut sequences, mut keys, mut states) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for row in &rows {
+                let code: i16 = row.get(2);
+                let body: Vec<u8> = row.get(3);
+                let Some(observation) = crate::row::DataType::from_code(code)
+                    .and_then(|data_type| Observation::decode(data_type, &body).ok())
+                else {
+                    continue;
+                };
+                datasets.push(row.get::<_, String>(0));
+                sequences.push(row.get::<_, i64>(1));
+                keys.push(observation.latest_key());
+                states.push(observation.meta().quality as i16);
+            }
+            tx.execute(
                 "UPDATE lake_row r SET latest_key = f.latest_key, quality = f.quality
                    FROM unnest($1::text[], $2::bigint[], $3::text[], $4::smallint[])
                         AS f(dataset, sequence, latest_key, quality)
                   WHERE r.dataset = f.dataset AND r.sequence = f.sequence",
                 &[&datasets, &sequences, &keys, &states],
             )
-            .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+            .map_err(unavailable)
+            .map(Some)
+        })?;
+        let Some(batch) = batch else {
+            break;
+        };
+        filled += batch;
         // Progress, batch by batch (as the listing's backfill logs it).
         tracing::info!(
             filled,
@@ -1863,47 +1870,50 @@ fn backfill_listing(conn: &mut Connection) -> Result<u64> {
     let mut after: (String, i64) = (String::new(), 0);
     let mut filled = 0u64;
     loop {
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let rows = tx
-            .query(
-                "SELECT dataset, sequence, body FROM lake_row
+        let batch = transaction::write(conn, unavailable, |tx| {
+            let rows = tx
+                .query(
+                    "SELECT dataset, sequence, body FROM lake_row
                   WHERE (dataset, sequence) > ($1, $2)
                     AND data_type = 9 AND listed_type IS NULL
                   ORDER BY dataset, sequence
                   LIMIT $3",
-                &[&after.0, &after.1, &BACKFILL_BATCH],
-            )
-            .map_err(unavailable)?;
-        let Some(last) = rows.last() else {
-            tx.commit().map_err(unavailable)?;
-            break;
-        };
-        after = (last.get(0), last.get(1));
-        let (mut datasets, mut sequences, mut expiries, mut types) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for row in &rows {
-            let body: Vec<u8> = row.get(2);
-            let Some((expires, kind)) = Observation::decode(DataType::Series, &body)
-                .ok()
-                .and_then(|observation| observation.listing())
-            else {
-                continue;
+                    &[&after.0, &after.1, &BACKFILL_BATCH],
+                )
+                .map_err(unavailable)?;
+            let Some(last) = rows.last() else {
+                return Ok(None);
             };
-            datasets.push(row.get::<_, String>(0));
-            sequences.push(row.get::<_, i64>(1));
-            expiries.push(expires);
-            types.push(kind as i16);
-        }
-        filled += tx
-            .execute(
+            after = (last.get(0), last.get(1));
+            let (mut datasets, mut sequences, mut expiries, mut types) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for row in &rows {
+                let body: Vec<u8> = row.get(2);
+                let Some((expires, kind)) = Observation::decode(DataType::Series, &body)
+                    .ok()
+                    .and_then(|observation| observation.listing())
+                else {
+                    continue;
+                };
+                datasets.push(row.get::<_, String>(0));
+                sequences.push(row.get::<_, i64>(1));
+                expiries.push(expires);
+                types.push(kind as i16);
+            }
+            tx.execute(
                 "UPDATE lake_row r SET expires = f.expires::date, listed_type = f.listed_type
                    FROM unnest($1::text[], $2::bigint[], $3::text[], $4::smallint[])
                         AS f(dataset, sequence, expires, listed_type)
                   WHERE r.dataset = f.dataset AND r.sequence = f.sequence",
                 &[&datasets, &sequences, &expiries, &types],
             )
-            .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+            .map_err(unavailable)
+            .map(Some)
+        })?;
+        let Some(batch) = batch else {
+            break;
+        };
+        filled += batch;
         // Progress, batch by batch, so a large lake's first migrate after
         // migration 7 says how far it has come.
         tracing::info!(
@@ -1923,45 +1933,48 @@ fn backfill_published(conn: &mut Connection) -> Result<u64> {
     let mut after: (String, i64) = (String::new(), 0);
     let mut filled = 0u64;
     loop {
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let rows = tx
-            .query(
-                "SELECT dataset, sequence, body FROM lake_row
+        let batch = transaction::write(conn, unavailable, |tx| {
+            let rows = tx
+                .query(
+                    "SELECT dataset, sequence, body FROM lake_row
                   WHERE (dataset, sequence) > ($1, $2)
                     AND data_type = 6 AND published_at_ns IS NULL
                   ORDER BY dataset, sequence
                   LIMIT $3",
-                &[&after.0, &after.1, &BACKFILL_BATCH],
-            )
-            .map_err(unavailable)?;
-        let Some(last) = rows.last() else {
-            tx.commit().map_err(unavailable)?;
-            break;
-        };
-        after = (last.get(0), last.get(1));
-        let (mut datasets, mut sequences, mut published) = (Vec::new(), Vec::new(), Vec::new());
-        for row in &rows {
-            let body: Vec<u8> = row.get(2);
-            let Some(at) = Observation::decode(DataType::Rate, &body)
-                .ok()
-                .and_then(|observation| crate::store::published_order(&observation))
-            else {
-                continue;
+                    &[&after.0, &after.1, &BACKFILL_BATCH],
+                )
+                .map_err(unavailable)?;
+            let Some(last) = rows.last() else {
+                return Ok(None);
             };
-            datasets.push(row.get::<_, String>(0));
-            sequences.push(row.get::<_, i64>(1));
-            published.push(at);
-        }
-        filled += tx
-            .execute(
+            after = (last.get(0), last.get(1));
+            let (mut datasets, mut sequences, mut published) = (Vec::new(), Vec::new(), Vec::new());
+            for row in &rows {
+                let body: Vec<u8> = row.get(2);
+                let Some(at) = Observation::decode(DataType::Rate, &body)
+                    .ok()
+                    .and_then(|observation| crate::store::published_order(&observation))
+                else {
+                    continue;
+                };
+                datasets.push(row.get::<_, String>(0));
+                sequences.push(row.get::<_, i64>(1));
+                published.push(at);
+            }
+            tx.execute(
                 "UPDATE lake_row r SET published_at_ns = f.published_at_ns
                    FROM unnest($1::text[], $2::bigint[], $3::bigint[])
                         AS f(dataset, sequence, published_at_ns)
                   WHERE r.dataset = f.dataset AND r.sequence = f.sequence",
                 &[&datasets, &sequences, &published],
             )
-            .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+            .map_err(unavailable)
+            .map(Some)
+        })?;
+        let Some(batch) = batch else {
+            break;
+        };
+        filled += batch;
         tracing::info!(filled, "rate rows given their published time so far");
     }
     Ok(filled)
@@ -2783,8 +2796,7 @@ impl PostgresStore {
             }
         }
         needed.retain(|(partition, _)| made_ranges[partition]);
-        let made =
-            crate::leaves::make_months(&mut **conn, &needed, unbounded).map_err(unavailable)?;
+        let made = crate::leaves::make_months(conn, &needed, unbounded).map_err(unavailable)?;
         if made > 0 {
             tracing::info!(made, "the lake made month tables before their batch");
         }
@@ -2911,18 +2923,18 @@ impl PostgresStore {
         let mut tries = 0;
         let made = loop {
             tries += 1;
-            let mut tx = conn.transaction().map_err(unavailable)?;
-            match crate::leaves::ensure_ranges(&mut tx, &wanted) {
-                Ok(made) => {
-                    tx.commit().map_err(unavailable)?;
-                    break made;
-                }
+            let ensured = transaction::write(
+                conn,
+                |failed| failed,
+                |tx| crate::leaves::ensure_ranges(&mut **tx, &wanted),
+            );
+            match ensured {
+                Ok(made) => break made,
                 Err(failed)
                     if tries < 15
                         && failed.code()
                             == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) =>
                 {
-                    drop(tx);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 Err(failed) => return Err(unavailable(failed)),
@@ -2976,15 +2988,15 @@ impl PostgresStore {
         if picked.is_empty() {
             // Empty: the default let go, under a short wait for its lock, and
             // tried again later where a read holds it.
-            let mut tx = conn.transaction().map_err(unavailable)?;
             // Let go by lake_row's owner (migration 23).
-            tx.batch_execute(
-                "SET LOCAL lock_timeout = '2s';
-                 SELECT lake_drop_legacy();
-                 UPDATE lake_conversion SET latest_all = true;",
-            )
-            .map_err(unavailable)?;
-            tx.commit().map_err(unavailable)?;
+            transaction::write(&mut conn, unavailable, |tx| {
+                tx.batch_execute(
+                    "SET LOCAL lock_timeout = '2s';
+                     SELECT lake_drop_legacy();
+                     UPDATE lake_conversion SET latest_all = true;",
+                )
+                .map_err(unavailable)
+            })?;
             self.latest_all
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::info!("the lake's rows kept before its ranges are all in their months");
@@ -3007,25 +3019,25 @@ impl PostgresStore {
         }
         let ranges: std::collections::BTreeSet<String> =
             needed.iter().map(|(range, _)| range.clone()).collect();
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        crate::leaves::ensure_ranges(&mut tx, &ranges).map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            crate::leaves::ensure_ranges(&mut **tx, &ranges).map_err(unavailable)
+        })?;
         // A few months a transaction, before the page's own (v31a.17).
-        crate::leaves::make_months(&mut *conn, &needed, false).map_err(unavailable)?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let columns: String = tx
-            .query_one(
-                "SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+        crate::leaves::make_months(&mut conn, &needed, false).map_err(unavailable)?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let columns: String = tx
+                .query_one(
+                    "SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
                    FROM information_schema.columns
                   WHERE table_schema = current_schema() AND table_name = 'lake_row_legacy'
                     AND column_name NOT IN ('partition', 'anchor')",
-                &[],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        tx.execute(
-            &format!(
-                "WITH moved AS (
+                    &[],
+                )
+                .map_err(unavailable)?
+                .get(0);
+            tx.execute(
+                &format!(
+                    "WITH moved AS (
                         DELETE FROM lake_row_legacy WHERE ctid = ANY($1::text[]::tid[])
                         RETURNING *),
                      kept AS (
@@ -3052,14 +3064,15 @@ impl PostgresStore {
                             f.subject, f.kind, f.venue_id, f.interval_ns, f.latest_key, f.quality
                        FROM last l JOIN force f USING (dataset, data_type, row_key)
                      ON CONFLICT (dataset, data_type, row_key) DO UPDATE SET {set}",
-                anchor = anchor_of("subject"),
-                l_anchor = anchor_of("l.subject"),
-                set = *LATEST_SET
-            ),
-            &[&places],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+                    anchor = anchor_of("subject"),
+                    l_anchor = anchor_of("l.subject"),
+                    set = *LATEST_SET
+                ),
+                &[&places],
+            )
+            .map_err(unavailable)?;
+            Ok(())
+        })?;
         Ok(places.len() as u64)
     }
 }
@@ -3303,119 +3316,118 @@ impl PostgresStore {
             true,
         )?;
         let mut months = MonthsMade::default();
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The stream's batch is written whatever its size, and waits on its
-        // position's lock: without the serving session's statement_timeout
-        // (the resilience spec's section 10a).
-        meridian_changes::serving::unbounded(&mut tx).map_err(unavailable)?;
-        // The position first, under its lock: a batch that does not follow
-        // the position the store holds is refused, never recorded past a
-        // gap -- after a failover lost the commits since the one it holds,
-        // the writer goes back to it, so nothing it acknowledged is lost.
-        let at = tx
-            .query_opt(
-                "SELECT sequence, at_ns FROM lake_write_ahead WHERE stream = $1 FOR UPDATE",
-                &[&batch.stream],
-            )
-            .map_err(unavailable)?
-            .map(|row| WriteAheadPosition {
-                sequence: row.get::<_, i64>(0) as u64,
-                at_ns: row.get(1),
-            });
-        if at != batch.after {
-            return Err(StoreError::PositionMoved(format!(
-                "the lake's place in {} is {at:?}, not {:?}",
-                batch.stream, batch.after
-            )));
-        }
-        let mut answered: Vec<Result<Recorded>> = batch
-            .parts
-            .iter()
-            .map(|_| Ok(Recorded::default()))
-            .collect();
-        // Each dataset's parts as one batch of it, the datasets taken in
-        // their names' order: every batch takes the heads' locks in one order.
-        let mut by_dataset: BTreeMap<String, Vec<(usize, Vec<Observation>)>> = BTreeMap::new();
-        let part_datasets: Vec<String> = batch
-            .parts
-            .iter()
-            .map(|(dataset, _)| dataset.clone())
-            .collect();
-        let part_sizes: Vec<usize> = batch.parts.iter().map(|(_, rows)| rows.len()).collect();
-        // Every part's plugin shard's epoch checked at once, in one order,
-        // before any head's lock (step 3d, checkpoint 5, item 32).
-        let fenced = shards_checked(
-            &mut tx,
-            (0..batch.parts.len()).map(|at| shard_at(&batch.shards, at)),
-        )?;
-        for (place, (dataset, rows)) in batch.parts.into_iter().enumerate() {
-            by_dataset.entry(dataset).or_default().push((place, rows));
-        }
-        for (dataset, parts) in by_dataset {
-            let (places, rows): (Vec<usize>, Vec<Vec<Observation>>) = parts.into_iter().unzip();
-            let theirs: Vec<Option<ShardFenced>> = places
-                .iter()
-                .map(|place| fenced.get(*place).cloned().flatten())
-                .collect();
-            let done =
-                self.record_dataset(&mut tx, &dataset, rows, &theirs, now_ns, &mut months)?;
-            for (place, part) in places.into_iter().zip(done) {
-                answered[place] = part;
+        let answered = transaction::write(&mut conn, unavailable, |tx| {
+            // The stream's batch is written whatever its size, and waits on its
+            // position's lock: without the serving session's statement_timeout
+            // (the resilience spec's section 10a).
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            // The position first, under its lock: a batch that does not follow
+            // the position the store holds is refused, never recorded past a
+            // gap -- after a failover lost the commits since the one it holds,
+            // the writer goes back to it, so nothing it acknowledged is lost.
+            let at = tx
+                .query_opt(
+                    "SELECT sequence, at_ns FROM lake_write_ahead WHERE stream = $1 FOR UPDATE",
+                    &[&batch.stream],
+                )
+                .map_err(unavailable)?
+                .map(|row| WriteAheadPosition {
+                    sequence: row.get::<_, i64>(0) as u64,
+                    at_ns: row.get(1),
+                });
+            if at != batch.after {
+                return Err(StoreError::PositionMoved(format!(
+                    "the lake's place in {} is {at:?}, not {:?}",
+                    batch.stream, batch.after
+                )));
             }
-        }
-        // A range held by a move's switch, or another group's since this
-        // member's view was read (step 3d; spec 6.1 and 6.8): the batch is
-        // refused whole, nothing committed, and taken again -- once the
-        // switch is done, or at once on the view the refusal corrected. A
-        // part is one write's rows of a dataset, all its ranges together:
-        // committed past, a held range's rows would be left to nobody if the
-        // switch aborted, and a refused part's rows of this group's own
-        // ranges to nobody at all.
-        if let Some(refused) = write_ahead_refusal(
-            answered.iter().filter_map(|part| part.as_ref().err()),
-            self.groups.mine(),
-        ) {
-            return Err(refused);
-        }
-        // What this group's rows of each write split across groups did
-        // (step 3d; spec 6.7): with its rows and its position, for the
-        // group answering the write to add. A row found unchanged is
-        // counted but where another take counted it already: the source of
-        // a range moved in (`taken_from`), or this group's own earlier take
-        // of a write taken again -- as many rows as its part holds
-        // already, each of which this take found unchanged.
-        let taken_from = if batch.counted.is_empty() {
-            BTreeMap::new()
-        } else {
-            let ranges: Vec<String> = answered
+            let mut answered: Vec<Result<Recorded>> = batch
+                .parts
                 .iter()
-                .flatten()
-                .flat_map(|part| part.unchanged_in.iter().map(|(range, _)| range.clone()))
-                .chain(part_datasets.iter().cloned())
+                .map(|_| Ok(Recorded::default()))
                 .collect();
-            moves::taken_from_of(&mut tx, &ranges, self.stream_identity())?
-        };
-        for counted in &mut batch.counted {
-            let mut did = counted.already;
-            for place in counted.parts.clone() {
-                match (answered.get_mut(place), part_datasets.get(place)) {
-                    (Some(Ok(part)), Some(dataset)) => {
-                        did.add(counted.did_and_answers(dataset, part, &|range| {
-                            taken_from.get(range).copied()
-                        }));
-                    }
-                    // Refused by the lake's rule 5: kept with the part, for
-                    // the group answering the write (ruled 2026-11-15).
-                    (Some(Err(failed)), _) => {
-                        counted.refuse(failed, part_sizes.get(place).copied().unwrap_or(0));
-                    }
-                    _ => {}
+            // Each dataset's parts as one batch of it, the datasets taken in
+            // their names' order: every batch takes the heads' locks in one order.
+            let mut by_dataset: BTreeMap<String, Vec<(usize, Vec<Observation>)>> = BTreeMap::new();
+            let part_datasets: Vec<String> = batch
+                .parts
+                .iter()
+                .map(|(dataset, _)| dataset.clone())
+                .collect();
+            let part_sizes: Vec<usize> = batch.parts.iter().map(|(_, rows)| rows.len()).collect();
+            // Every part's plugin shard's epoch checked at once, in one order,
+            // before any head's lock (step 3d, checkpoint 5, item 32).
+            let fenced = shards_checked(
+                tx,
+                (0..batch.parts.len()).map(|at| shard_at(&batch.shards, at)),
+            )?;
+            for (place, (dataset, rows)) in batch.parts.into_iter().enumerate() {
+                by_dataset.entry(dataset).or_default().push((place, rows));
+            }
+            for (dataset, parts) in by_dataset {
+                let (places, rows): (Vec<usize>, Vec<Vec<Observation>>) = parts.into_iter().unzip();
+                let theirs: Vec<Option<ShardFenced>> = places
+                    .iter()
+                    .map(|place| fenced.get(*place).cloned().flatten())
+                    .collect();
+                let done = self.record_dataset(tx, &dataset, rows, &theirs, now_ns, &mut months)?;
+                for (place, part) in places.into_iter().zip(done) {
+                    answered[place] = part;
                 }
             }
-            if did.none() && counted.refused == 0 {
-                continue;
+            // A range held by a move's switch, or another group's since this
+            // member's view was read (step 3d; spec 6.1 and 6.8): the batch is
+            // refused whole, nothing committed, and taken again -- once the
+            // switch is done, or at once on the view the refusal corrected. A
+            // part is one write's rows of a dataset, all its ranges together:
+            // committed past, a held range's rows would be left to nobody if the
+            // switch aborted, and a refused part's rows of this group's own
+            // ranges to nobody at all.
+            if let Some(refused) = write_ahead_refusal(
+                answered.iter().filter_map(|part| part.as_ref().err()),
+                self.groups.mine(),
+            ) {
+                return Err(refused);
             }
-            let held: i64 = tx
+            // What this group's rows of each write split across groups did
+            // (step 3d; spec 6.7): with its rows and its position, for the
+            // group answering the write to add. A row found unchanged is
+            // counted but where another take counted it already: the source of
+            // a range moved in (`taken_from`), or this group's own earlier take
+            // of a write taken again -- as many rows as its part holds
+            // already, each of which this take found unchanged.
+            let taken_from = if batch.counted.is_empty() {
+                BTreeMap::new()
+            } else {
+                let ranges: Vec<String> = answered
+                    .iter()
+                    .flatten()
+                    .flat_map(|part| part.unchanged_in.iter().map(|(range, _)| range.clone()))
+                    .chain(part_datasets.iter().cloned())
+                    .collect();
+                moves::taken_from_of(&mut **tx, &ranges, self.stream_identity())?
+            };
+            for counted in &mut batch.counted {
+                let mut did = counted.already;
+                for place in counted.parts.clone() {
+                    match (answered.get_mut(place), part_datasets.get(place)) {
+                        (Some(Ok(part)), Some(dataset)) => {
+                            did.add(counted.did_and_answers(dataset, part, &|range| {
+                                taken_from.get(range).copied()
+                            }));
+                        }
+                        // Refused by the lake's rule 5: kept with the part, for
+                        // the group answering the write (ruled 2026-11-15).
+                        (Some(Err(failed)), _) => {
+                            counted.refuse(failed, part_sizes.get(place).copied().unwrap_or(0));
+                        }
+                        _ => {}
+                    }
+                }
+                if did.none() && counted.refused == 0 {
+                    continue;
+                }
+                let held: i64 = tx
                 .query_opt(
                     "SELECT (recorded + restated + unchanged)::bigint FROM lake_write_ahead_part
                       WHERE stream = $1 AND sequence = $2",
@@ -3423,13 +3435,13 @@ impl PostgresStore {
                 )
                 .map_err(unavailable)?
                 .map_or(0, |row| row.get(0));
-            did.unchanged = did.unchanged.saturating_sub(held.max(0) as u32);
-            if did.none() && counted.refused == 0 {
-                continue;
-            }
-            // A part taken again refuses the same rows again: said once.
-            tx.execute(
-                "INSERT INTO lake_write_ahead_part
+                did.unchanged = did.unchanged.saturating_sub(held.max(0) as u32);
+                if did.none() && counted.refused == 0 {
+                    continue;
+                }
+                // A part taken again refuses the same rows again: said once.
+                tx.execute(
+                    "INSERT INTO lake_write_ahead_part
                         (stream, sequence, recorded, restated, unchanged, committed_at_ns,
                          refused, refused_detail)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -3440,31 +3452,31 @@ impl PostgresStore {
                         committed_at_ns = EXCLUDED.committed_at_ns,
                         refused = EXCLUDED.refused,
                         refused_detail = EXCLUDED.refused_detail",
-                &[
-                    &batch.stream,
-                    &(counted.sequence as i64),
-                    &(did.recorded as i32),
-                    &(did.restated as i32),
-                    &(did.unchanged as i32),
-                    &now_ns,
-                    &(counted.refused as i32),
-                    &counted.refused_detail,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        if !batch.counted.is_empty() && self.parts_let_go(now_ns) {
-            tx.execute(
-                "DELETE FROM lake_write_ahead_part WHERE stream = $1 AND committed_at_ns < $2",
-                &[&batch.stream, &(now_ns - crate::store::PART_KEPT_NS)],
-            )
-            .map_err(unavailable)?;
-        }
-        // What the batch found the stream dropped, each dataset's latest
-        // valid time it recorded, and each gap it found: with its rows and
-        // its position, or not at all (W10.14).
-        for dropped in &batch.dropped {
-            tx.execute(
+                    &[
+                        &batch.stream,
+                        &(counted.sequence as i64),
+                        &(did.recorded as i32),
+                        &(did.restated as i32),
+                        &(did.unchanged as i32),
+                        &now_ns,
+                        &(counted.refused as i32),
+                        &counted.refused_detail,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            if !batch.counted.is_empty() && self.parts_let_go(now_ns) {
+                tx.execute(
+                    "DELETE FROM lake_write_ahead_part WHERE stream = $1 AND committed_at_ns < $2",
+                    &[&batch.stream, &(now_ns - crate::store::PART_KEPT_NS)],
+                )
+                .map_err(unavailable)?;
+            }
+            // What the batch found the stream dropped, each dataset's latest
+            // valid time it recorded, and each gap it found: with its rows and
+            // its position, or not at all (W10.14).
+            for dropped in &batch.dropped {
+                tx.execute(
                 "INSERT INTO lake_write_ahead_dropped
                         (stream, first_sequence, last_sequence, after_at_ns, until_at_ns, noted_at_ns,
                          gap_id)
@@ -3480,44 +3492,45 @@ impl PostgresStore {
                 ],
             )
             .map_err(unavailable)?;
-        }
-        for (dataset, valid_ns) in &batch.valid {
-            tx.execute(
+            }
+            for (dataset, valid_ns) in &batch.valid {
+                tx.execute(
                 "INSERT INTO lake_write_ahead_dataset (stream, dataset, valid_ns) VALUES ($1, $2, $3)
                  ON CONFLICT (stream, dataset) DO UPDATE
                     SET valid_ns = greatest(lake_write_ahead_dataset.valid_ns, EXCLUDED.valid_ns)",
                 &[&batch.stream, dataset, valid_ns],
             )
             .map_err(unavailable)?;
-        }
-        Self::gaps_kept(&mut tx, &batch.gaps)?;
-        let logged: Vec<(&str, Vec<u8>, i64)> = batch
-            .gaps
-            .iter()
-            .map(|gap| {
-                (
-                    crate::store::CONTROL_GAP,
-                    gap.encode_to_vec(),
-                    gap.recorded_at_ns,
-                )
-            })
-            .collect();
-        self.log_control(&mut tx, &logged)?;
-        tx.execute(
-            "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
+            }
+            Self::gaps_kept(tx, &batch.gaps)?;
+            let logged: Vec<(&str, Vec<u8>, i64)> = batch
+                .gaps
+                .iter()
+                .map(|gap| {
+                    (
+                        crate::store::CONTROL_GAP,
+                        gap.encode_to_vec(),
+                        gap.recorded_at_ns,
+                    )
+                })
+                .collect();
+            self.log_control(tx, &logged)?;
+            tx.execute(
+                "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (stream) DO UPDATE
                 SET sequence = EXCLUDED.sequence, at_ns = EXCLUDED.at_ns,
                     committed_at_ns = EXCLUDED.committed_at_ns",
-            &[
-                &batch.stream,
-                &(batch.through.sequence as i64),
-                &batch.through.at_ns,
-                &now_ns,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+                &[
+                    &batch.stream,
+                    &(batch.through.sequence as i64),
+                    &batch.through.at_ns,
+                    &now_ns,
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(answered)
+        })?;
         self.analyse_months(&mut *conn);
         Ok(answered)
     }
@@ -3637,58 +3650,58 @@ impl Store for PostgresStore {
 
     fn write_ahead_carried(&self, from: &str, to: &str, made_ns: i64) -> Result<bool> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The position under the name locked first, as a batch under it
-        // locks it: a lake before item 191 still writing commits before
-        // this or after it, never in between.
-        let at: Option<i64> = tx
-            .query_opt(
-                "SELECT at_ns FROM lake_write_ahead WHERE stream = $1 FOR UPDATE",
-                &[&from],
-            )
-            .map_err(unavailable)?
-            .map(|row| row.get(0));
-        let kept = tx
-            .query_opt("SELECT 1 FROM lake_write_ahead WHERE stream = $1", &[&to])
-            .map_err(unavailable)?
-            .is_some();
-        if kept || at.is_none_or(|at_ns| at_ns < made_ns) {
-            return Ok(false);
-        }
-        for carry in [
-            "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
+        transaction::write(&mut conn, unavailable, |tx| {
+            // The position under the name locked first, as a batch under it
+            // locks it: a lake before item 191 still writing commits before
+            // this or after it, never in between.
+            let at: Option<i64> = tx
+                .query_opt(
+                    "SELECT at_ns FROM lake_write_ahead WHERE stream = $1 FOR UPDATE",
+                    &[&from],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0));
+            let kept = tx
+                .query_opt("SELECT 1 FROM lake_write_ahead WHERE stream = $1", &[&to])
+                .map_err(unavailable)?
+                .is_some();
+            if kept || at.is_none_or(|at_ns| at_ns < made_ns) {
+                return Ok(false);
+            }
+            for carry in [
+                "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
              SELECT $2, sequence, at_ns, committed_at_ns FROM lake_write_ahead WHERE stream = $1
              ON CONFLICT DO NOTHING",
-            "INSERT INTO lake_write_ahead_dropped
+                "INSERT INTO lake_write_ahead_dropped
                     (stream, first_sequence, last_sequence, after_at_ns, until_at_ns, noted_at_ns,
                      gap_id)
              SELECT $2, first_sequence, last_sequence, after_at_ns, until_at_ns, noted_at_ns, gap_id
                FROM lake_write_ahead_dropped WHERE stream = $1
              ON CONFLICT DO NOTHING",
-            "INSERT INTO lake_write_ahead_dataset (stream, dataset, valid_ns)
+                "INSERT INTO lake_write_ahead_dataset (stream, dataset, valid_ns)
              SELECT $2, dataset, valid_ns FROM lake_write_ahead_dataset WHERE stream = $1
              ON CONFLICT DO NOTHING",
-            "INSERT INTO lake_write_ahead_part
+                "INSERT INTO lake_write_ahead_part
                     (stream, sequence, recorded, restated, unchanged, committed_at_ns, refused,
                      refused_detail)
              SELECT $2, sequence, recorded, restated, unchanged, committed_at_ns, refused,
                     refused_detail
                FROM lake_write_ahead_part WHERE stream = $1
              ON CONFLICT DO NOTHING",
-        ] {
-            tx.execute(carry, &[&from, &to]).map_err(unavailable)?;
-        }
-        // Where each range's source stood at its last move, kept before
-        // `taken_in`: a place in this stream, the one the position was
-        // taken in (item 202).
-        tx.execute(
-            "UPDATE lake_partition SET taken_in = $1
+            ] {
+                tx.execute(carry, &[&from, &to]).map_err(unavailable)?;
+            }
+            // Where each range's source stood at its last move, kept before
+            // `taken_in`: a place in this stream, the one the position was
+            // taken in (item 202).
+            tx.execute(
+                "UPDATE lake_partition SET taken_in = $1
               WHERE taken_in IS NULL AND taken_from IS NOT NULL",
-            &[&made_ns],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(true)
+                &[&made_ns],
+            )
+            .map_err(unavailable)?;
+            Ok(true)
+        })
     }
 
     fn write_ahead_part(
@@ -3775,17 +3788,18 @@ impl Store for PostgresStore {
     fn record_gap(&self, gap: &meridian_domain::v1::DatasetGap) -> Result<()> {
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        Self::gaps_kept(&mut tx, std::slice::from_ref(gap))?;
-        self.log_control(
-            &mut tx,
-            &[(
-                crate::store::CONTROL_GAP,
-                gap.encode_to_vec(),
-                gap.recorded_at_ns,
-            )],
-        )?;
-        tx.commit().map_err(unavailable)
+        transaction::write(&mut conn, unavailable, |tx| {
+            Self::gaps_kept(tx, std::slice::from_ref(gap))?;
+            self.log_control(
+                tx,
+                &[(
+                    crate::store::CONTROL_GAP,
+                    gap.encode_to_vec(),
+                    gap.recorded_at_ns,
+                )],
+            )?;
+            Ok(())
+        })
     }
 
     fn take_shard(
@@ -3800,23 +3814,23 @@ impl Store for PostgresStore {
         }
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // Numbered by its row, committed on the synchronous standby (review
-        // c5a2 N1); recorded only once every group raised it (c5a M4).
-        let numbered = meridian_changes::shard_fence::take(
-            &mut tx,
-            meridian_changes::shard_fence::LAKE,
-            &took.instance,
-            took.shard,
-            taking,
-        )
-        .map_err(unavailable)?;
-        took.epoch = match numbered {
-            Ok(epoch) => epoch,
-            Err(refused) => return Err(take_refused(&took, taking, refused)),
-        };
-        tx.commit().map_err(unavailable)?;
-        Ok(took)
+        transaction::write(&mut conn, unavailable, |tx| {
+            // Numbered by its row, committed on the synchronous standby (review
+            // c5a2 N1); recorded only once every group raised it (c5a M4).
+            let numbered = meridian_changes::shard_fence::take(
+                tx,
+                meridian_changes::shard_fence::LAKE,
+                &took.instance,
+                took.shard,
+                taking,
+            )
+            .map_err(unavailable)?;
+            took.epoch = match numbered {
+                Ok(epoch) => epoch,
+                Err(refused) => return Err(take_refused(&took, taking, refused)),
+            };
+            Ok(took)
+        })
     }
 
     fn record_shard_take(&self, took: &meridian_domain::v1::ShardTookOver) -> Result<()> {
@@ -3827,17 +3841,18 @@ impl Store for PostgresStore {
         }
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // On the synchronous standby, as the take's numbering (c5a2 N1).
-        tx.batch_execute("SET LOCAL synchronous_commit = on")
-            .map_err(unavailable)?;
-        let entry = (
-            crate::store::CONTROL_SHARD_TOOK_OVER,
-            took.encode_to_vec(),
-            took.took_over_at_ns,
-        );
-        self.log_control(&mut tx, &[entry])?;
-        tx.commit().map_err(unavailable)
+        transaction::write(&mut conn, unavailable, |tx| {
+            // On the synchronous standby, as the take's numbering (c5a2 N1).
+            tx.batch_execute("SET LOCAL synchronous_commit = on")
+                .map_err(unavailable)?;
+            let entry = (
+                crate::store::CONTROL_SHARD_TOOK_OVER,
+                took.encode_to_vec(),
+                took.took_over_at_ns,
+            );
+            self.log_control(tx, &[entry])?;
+            Ok(())
+        })
     }
 
     fn raise_shard(
@@ -3848,32 +3863,32 @@ impl Store for PostgresStore {
         admit: Option<meridian_changes::shard_fence::Admit>,
     ) -> Result<u64> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let held = meridian_changes::shard_fence::raise_to(
-            &mut tx,
-            meridian_changes::shard_fence::LAKE,
-            instance,
-            shard,
-            epoch,
-            admit,
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(held)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let held = meridian_changes::shard_fence::raise_to(
+                tx,
+                meridian_changes::shard_fence::LAKE,
+                instance,
+                shard,
+                epoch,
+                admit,
+            )
+            .map_err(unavailable)?;
+            Ok(held)
+        })
     }
 
     fn reseat_shards(&self) -> Result<usize> {
         let numbered = self.numbered_shards()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let made = meridian_changes::shard_fence::seat(
-            &mut tx,
-            meridian_changes::shard_fence::LAKE,
-            &numbered,
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(made)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let made = meridian_changes::shard_fence::seat(
+                tx,
+                meridian_changes::shard_fence::LAKE,
+                &numbered,
+            )
+            .map_err(unavailable)?;
+            Ok(made)
+        })
     }
 
     fn record_switches(&self, switches: &[meridian_domain::v1::SourceSwitched]) -> Result<()> {
@@ -3882,19 +3897,20 @@ impl Store for PostgresStore {
         }
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let logged: Vec<(&str, Vec<u8>, i64)> = switches
-            .iter()
-            .map(|switch| {
-                (
-                    crate::store::CONTROL_SWITCH,
-                    switch.encode_to_vec(),
-                    switch.switched_at_ns,
-                )
-            })
-            .collect();
-        self.log_control(&mut tx, &logged)?;
-        tx.commit().map_err(unavailable)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let logged: Vec<(&str, Vec<u8>, i64)> = switches
+                .iter()
+                .map(|switch| {
+                    (
+                        crate::store::CONTROL_SWITCH,
+                        switch.encode_to_vec(),
+                        switch.switched_at_ns,
+                    )
+                })
+                .collect();
+            self.log_control(tx, &logged)?;
+            Ok(())
+        })
     }
 
     fn record_assignments(
@@ -4094,73 +4110,73 @@ impl Store for PostgresStore {
             self.owned(dataset)?;
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The write's plugin shard's epoch, first (step 3d, checkpoint 5,
-        // item 32).
-        if let Some(Some(fenced)) = shards_checked(&mut tx, std::iter::once(shard))?.pop() {
-            return Err(StoreError::ShardFenced(fenced));
-        }
-        lock_dataset(&mut tx, dataset)?;
-        // Each row in the open range of its first subject's hash, as a kept
-        // row is placed (step 3d): numbered there, its values kept nowhere.
-        // With several groups, each range's row taken as a batch takes it,
-        // and the rows refused whole where one is held by a move's switch
-        // or another group's: the lake routes them again (section 6.8).
-        let (ranges, states) = if several {
-            open_ranges_taken(&mut tx, dataset)?
-        } else {
-            (open_ranges(&mut tx, dataset)?, BTreeMap::new())
-        };
-        let mut by_range: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
-        for row in rows {
-            let anchor = crate::range::hash(row.subject());
-            by_range
-                .entry(crate::range::placed(dataset, &ranges, anchor).into_owned())
-                .or_default()
-                .push(row);
-        }
-        if several {
-            let mut parts: BTreeMap<String, Vec<(usize, Vec<Observation>)>> = by_range
-                .keys()
-                .map(|partition| (partition.clone(), vec![(0, Vec::new())]))
-                .collect();
-            let mut answered = [Ok(Recorded::default())];
-            self.refuse_not_ours(dataset, &states, &mut parts, &mut answered);
-            let [answered] = answered;
-            answered?;
-        }
-        let mut answer = Recorded::default();
-        for (partition, rows) in by_range {
-            let mut head = self.head(&mut tx, &partition)?;
-            let epoch = self.fence.epoch();
-            let first = head + 1;
-            let done = number(rows, &mut head, now_ns, |_| None, |_| 0);
-            if !done.rows.is_empty() {
-                let served = served_of(dataset, &done.rows, first, head, readers, now_ns);
-                tx.execute(
-                    "INSERT INTO lake_served
+        transaction::write(&mut conn, unavailable, |tx| {
+            // The write's plugin shard's epoch, first (step 3d, checkpoint 5,
+            // item 32).
+            if let Some(Some(fenced)) = shards_checked(tx, std::iter::once(shard))?.pop() {
+                return Err(StoreError::ShardFenced(fenced));
+            }
+            lock_dataset(tx, dataset)?;
+            // Each row in the open range of its first subject's hash, as a kept
+            // row is placed (step 3d): numbered there, its values kept nowhere.
+            // With several groups, each range's row taken as a batch takes it,
+            // and the rows refused whole where one is held by a move's switch
+            // or another group's: the lake routes them again (section 6.8).
+            let (ranges, states) = if several {
+                open_ranges_taken(&mut **tx, dataset)?
+            } else {
+                (open_ranges(&mut **tx, dataset)?, BTreeMap::new())
+            };
+            let mut by_range: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
+            for row in rows {
+                let anchor = crate::range::hash(row.subject());
+                by_range
+                    .entry(crate::range::placed(dataset, &ranges, anchor).into_owned())
+                    .or_default()
+                    .push(row);
+            }
+            if several {
+                let mut parts: BTreeMap<String, Vec<(usize, Vec<Observation>)>> = by_range
+                    .keys()
+                    .map(|partition| (partition.clone(), vec![(0, Vec::new())]))
+                    .collect();
+                let mut answered = [Ok(Recorded::default())];
+                self.refuse_not_ours(dataset, &states, &mut parts, &mut answered);
+                let [answered] = answered;
+                answered?;
+            }
+            let mut answer = Recorded::default();
+            for (partition, rows) in by_range {
+                let mut head = self.head(tx, &partition)?;
+                let epoch = self.fence.epoch();
+                let first = head + 1;
+                let done = number(rows, &mut head, now_ns, |_| None, |_| 0);
+                if !done.rows.is_empty() {
+                    let served = served_of(dataset, &done.rows, first, head, readers, now_ns);
+                    tx.execute(
+                        "INSERT INTO lake_served
                             (dataset, first_sequence, last_sequence, subjects, fields, readers,
                              at_ns, epoch, partition)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                    &[
-                        &served.dataset,
-                        &(served.first_sequence as i64),
-                        &(served.last_sequence as i64),
-                        &served.subjects,
-                        &served.fields,
-                        &served.readers,
-                        &served.at_ns,
-                        &(epoch as i64),
-                        &partition,
-                    ],
-                )
-                .map_err(unavailable)?;
+                        &[
+                            &served.dataset,
+                            &(served.first_sequence as i64),
+                            &(served.last_sequence as i64),
+                            &served.subjects,
+                            &served.fields,
+                            &served.readers,
+                            &served.at_ns,
+                            &(epoch as i64),
+                            &partition,
+                        ],
+                    )
+                    .map_err(unavailable)?;
+                }
+                Self::move_head(tx, &partition, head, 0)?;
+                answer.joined(dataset, done, &partition);
             }
-            Self::move_head(&mut tx, &partition, head, 0)?;
-            answer.joined(dataset, done, &partition);
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(answer)
+            Ok(answer)
+        })
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
@@ -4656,50 +4672,50 @@ impl Store for PostgresStore {
     ) -> Result<std::result::Result<SourcePriority, Stale>> {
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // One change to a priority at a time, so two against one read cannot
-        // both pass the guard.
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&(SCHEMA_LOCK + 1)])
-            .map_err(unavailable)?;
-        let standing = tx
-            .query_opt(
-                "SELECT priority FROM lake_priority_change
+        transaction::write(&mut conn, unavailable, |tx| {
+            // One change to a priority at a time, so two against one read cannot
+            // both pass the guard.
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&(SCHEMA_LOCK + 1)])
+                .map_err(unavailable)?;
+            let standing = tx
+                .query_opt(
+                    "SELECT priority FROM lake_priority_change
                   WHERE data_type = $1 AND kind = $2 ORDER BY change_id DESC LIMIT 1",
-                &[&priority.data_type, &priority.kind],
-            )
-            .map_err(unavailable)?
-            .map(|r| {
-                let body: Vec<u8> = r.get(0);
-                SourcePriority::decode(&body[..]).map_err(unreadable)
-            })
-            .transpose()?
-            .map_or(0, |p| p.updated_at_ns);
-        if standing != against_updated_at_ns {
-            return Ok(Err(Stale {
-                standing_at_ns: standing,
-            }));
-        }
-        tx.execute(
-            "INSERT INTO lake_priority_change (data_type, kind, priority, changed_at_ns)
+                    &[&priority.data_type, &priority.kind],
+                )
+                .map_err(unavailable)?
+                .map(|r| {
+                    let body: Vec<u8> = r.get(0);
+                    SourcePriority::decode(&body[..]).map_err(unreadable)
+                })
+                .transpose()?
+                .map_or(0, |p| p.updated_at_ns);
+            if standing != against_updated_at_ns {
+                return Ok(Err(Stale {
+                    standing_at_ns: standing,
+                }));
+            }
+            tx.execute(
+                "INSERT INTO lake_priority_change (data_type, kind, priority, changed_at_ns)
              VALUES ($1, $2, $3, $4)",
-            &[
-                &priority.data_type,
-                &priority.kind,
-                &priority.encode_to_vec(),
-                &priority.updated_at_ns,
-            ],
-        )
-        .map_err(unavailable)?;
-        self.log_control(
-            &mut tx,
-            &[(
-                crate::store::CONTROL_PRIORITY,
-                priority.encode_to_vec(),
-                priority.updated_at_ns,
-            )],
-        )?;
-        tx.commit().map_err(unavailable)?;
-        Ok(Ok(priority.clone()))
+                &[
+                    &priority.data_type,
+                    &priority.kind,
+                    &priority.encode_to_vec(),
+                    &priority.updated_at_ns,
+                ],
+            )
+            .map_err(unavailable)?;
+            self.log_control(
+                tx,
+                &[(
+                    crate::store::CONTROL_PRIORITY,
+                    priority.encode_to_vec(),
+                    priority.updated_at_ns,
+                )],
+            )?;
+            Ok(Ok(priority.clone()))
+        })
     }
 
     fn priorities(&self) -> Result<Vec<SourcePriority>> {
@@ -4819,63 +4835,63 @@ impl Store for PostgresStore {
         }
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // A dataset's rows before a time, however many: without the
-        // serving session's statement_timeout (section 10a).
-        meridian_changes::serving::unbounded(&mut tx).map_err(unavailable)?;
-        // The partition held as a batch holds it, so no row key's next
-        // version is recorded between finding a key left with none and
-        // counting it out of the rows in force (contract v29, ruling 619
-        // (2); migration 8).
-        // Every range of the dataset held as a batch holds it (step 3d).
-        lock_dataset(&mut tx, dataset)?;
-        let partitions = partitions_of(&mut tx, &[dataset.to_string()])?;
-        // With several groups, each group's own ranges, as this database's
-        // rows name them (step 3d; section 6.4): a dataset whose ranges sit
-        // in several groups and databases has each range's retention kept
-        // by its own writer, in the database where it is read.
-        let mut ours: Vec<String> = Vec::new();
-        for held in tx
-            .query(
-                "SELECT dataset, epoch, writer_group FROM lake_partition
+        transaction::write(&mut conn, unavailable, |tx| {
+            // A dataset's rows before a time, however many: without the
+            // serving session's statement_timeout (section 10a).
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            // The partition held as a batch holds it, so no row key's next
+            // version is recorded between finding a key left with none and
+            // counting it out of the rows in force (contract v29, ruling 619
+            // (2); migration 8).
+            // Every range of the dataset held as a batch holds it (step 3d).
+            lock_dataset(tx, dataset)?;
+            let partitions = partitions_of(&mut **tx, &[dataset.to_string()])?;
+            // With several groups, each group's own ranges, as this database's
+            // rows name them (step 3d; section 6.4): a dataset whose ranges sit
+            // in several groups and databases has each range's retention kept
+            // by its own writer, in the database where it is read.
+            let mut ours: Vec<String> = Vec::new();
+            for held in tx
+                .query(
+                    "SELECT dataset, epoch, writer_group FROM lake_partition
                   WHERE dataset = ANY($1) ORDER BY dataset FOR UPDATE",
-                &[&partitions],
-            )
-            .map_err(unavailable)?
-        {
-            let partition: String = held.get(0);
-            if several {
-                let group = self.group_named(&partition, held.get(2));
-                if group != self.groups.mine() {
-                    // A lineage's range a move copied here, read where it
-                    // stays: its copies go by the same retention, with it.
-                    if !self.serves(&partition, held.get(2)) {
-                        ours.push(partition);
+                    &[&partitions],
+                )
+                .map_err(unavailable)?
+            {
+                let partition: String = held.get(0);
+                if several {
+                    let group = self.group_named(&partition, held.get(2));
+                    if group != self.groups.mine() {
+                        // A lineage's range a move copied here, read where it
+                        // stays: its copies go by the same retention, with it.
+                        if !self.serves(&partition, held.get(2)) {
+                            ours.push(partition);
+                        }
+                        continue;
                     }
-                    continue;
                 }
+                self.fence.admits(held.get::<_, i64>(1) as u64)?;
+                ours.push(partition);
             }
-            self.fence.admits(held.get::<_, i64>(1) as u64)?;
-            ours.push(partition);
-        }
-        if several && ours.is_empty() {
-            return Ok(0);
-        }
-        // The rows removed, and the row keys left with no version kept: a
-        // key whose later version stays is still in force at it. Each range
-        // its own: its last row removed, and its keys gone where their last
-        // version was. With several groups, only this group's ranges' rows,
-        // a key kept where another range keeps any version of it.
-        let (only, kept) = if several {
-            (
-                "AND coalesce(partition, dataset) = ANY($3)",
-                "(k.recorded_at_ns >= $2 OR NOT coalesce(k.partition, k.dataset) = ANY($3))",
-            )
-        } else {
-            ("", "k.recorded_at_ns >= $2")
-        };
-        let sql = format!(
-            "WITH gone AS (
+            if several && ours.is_empty() {
+                return Ok(0);
+            }
+            // The rows removed, and the row keys left with no version kept: a
+            // key whose later version stays is still in force at it. Each range
+            // its own: its last row removed, and its keys gone where their last
+            // version was. With several groups, only this group's ranges' rows,
+            // a key kept where another range keeps any version of it.
+            let (only, kept) = if several {
+                (
+                    "AND coalesce(partition, dataset) = ANY($3)",
+                    "(k.recorded_at_ns >= $2 OR NOT coalesce(k.partition, k.dataset) = ANY($3))",
+                )
+            } else {
+                ("", "k.recorded_at_ns >= $2")
+            };
+            let sql = format!(
+                "WITH gone AS (
                 DELETE FROM lake_row WHERE dataset = $1 AND recorded_at_ns < $2 {only}
                 RETURNING coalesce(partition, dataset) AS partition, data_type, row_key,
                           sequence, version),
@@ -4894,45 +4910,45 @@ impl Store for PostgresStore {
                  GROUP BY partition)
              SELECT r.partition, r.n, r.last, coalesce(k.n, 0)
                FROM rows_gone r LEFT JOIN keys_gone k USING (partition)"
-        );
-        let gone = if several {
-            tx.query(&sql, &[&dataset, &recorded_before_ns, &ours])
-        } else {
-            tx.query(&sql, &[&dataset, &recorded_before_ns])
-        }
-        .map_err(unavailable)?;
-        let mut removed = 0u64;
-        for range in &gone {
-            let partition: String = range.get(0);
-            removed += range.get::<_, i64>(1) as u64;
-            let last_gone: Option<i64> = range.get(2);
-            let keys_gone = range.get::<_, i64>(3);
-            // The log reaches no lower than the rows removed (step 3a): a
-            // follower behind them reloads the partition at its head.
-            tx.execute(
-                "UPDATE lake_partition SET in_force = greatest(in_force - $2, 0),
+            );
+            let gone = if several {
+                tx.query(&sql, &[&dataset, &recorded_before_ns, &ours])
+            } else {
+                tx.query(&sql, &[&dataset, &recorded_before_ns])
+            }
+            .map_err(unavailable)?;
+            let mut removed = 0u64;
+            for range in &gone {
+                let partition: String = range.get(0);
+                removed += range.get::<_, i64>(1) as u64;
+                let last_gone: Option<i64> = range.get(2);
+                let keys_gone = range.get::<_, i64>(3);
+                // The log reaches no lower than the rows removed (step 3a): a
+                // follower behind them reloads the partition at its head.
+                tx.execute(
+                    "UPDATE lake_partition SET in_force = greatest(in_force - $2, 0),
                         kept_from = greatest(kept_from, $3)
                   WHERE dataset = $1",
-                &[&partition, &keys_gone, &(last_gone.unwrap_or(0) + 1)],
-            )
-            .map_err(unavailable)?;
-        }
-        if removed > 0 {
-            // `lake_latest` kept with the rows (step 3d): a key whose latest
-            // version went is gone whole, its earlier versions recorded
-            // before it; a key whose version in force went (a rate's, by
-            // published time) is in force at the one left that takes it.
-            tx.execute(
-                "DELETE FROM lake_latest l
+                    &[&partition, &keys_gone, &(last_gone.unwrap_or(0) + 1)],
+                )
+                .map_err(unavailable)?;
+            }
+            if removed > 0 {
+                // `lake_latest` kept with the rows (step 3d): a key whose latest
+                // version went is gone whole, its earlier versions recorded
+                // before it; a key whose version in force went (a rate's, by
+                // published time) is in force at the one left that takes it.
+                tx.execute(
+                    "DELETE FROM lake_latest l
                   WHERE l.dataset = $1
                     AND NOT EXISTS (SELECT 1 FROM lake_row r
                                      WHERE r.dataset = l.dataset AND r.data_type = l.data_type
                                        AND r.row_key = l.row_key AND r.version = l.version)",
-                &[&dataset],
-            )
-            .map_err(unavailable)?;
-            tx.execute(
-                "UPDATE lake_latest l
+                    &[&dataset],
+                )
+                .map_err(unavailable)?;
+                tx.execute(
+                    "UPDATE lake_latest l
                     SET (force_partition, force_sequence, force_version, force_published,
                          force_valid_from, subject, kind, venue_id, interval_ns, latest_key,
                          quality) =
@@ -4949,10 +4965,10 @@ impl Store for PostgresStore {
                                      WHERE f.dataset = l.dataset AND f.data_type = l.data_type
                                        AND f.row_key = l.row_key
                                        AND f.version = l.force_version)",
-                &[&dataset],
-            )
-            .map_err(unavailable)?;
-            tx.execute(
+                    &[&dataset],
+                )
+                .map_err(unavailable)?;
+                tx.execute(
                 "INSERT INTO lake_removal (dataset, rows_removed, recorded_before_ns, why, at_ns)
                  VALUES ($1, $2, $3, $4, $5)",
                 &[
@@ -4964,9 +4980,9 @@ impl Store for PostgresStore {
                 ],
             )
             .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(removed)
+            }
+            Ok(removed)
+        })
     }
 
     fn removals(&self) -> Result<Vec<Removal>> {
@@ -5014,27 +5030,27 @@ impl Store for PostgresStore {
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let kept = tx
-            .execute(
-                "INSERT INTO lake_alias (replaced, stays, heard_at_ns) VALUES ($1, $2, $3)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let kept = tx
+                .execute(
+                    "INSERT INTO lake_alias (replaced, stays, heard_at_ns) VALUES ($1, $2, $3)
                  ON CONFLICT (replaced) DO NOTHING",
-                &[&replaced, &stays, &at_ns],
-            )
-            .map_err(unavailable)?;
-        // Logged once, when first kept: an alias heard again changes nothing.
-        if kept == 1 {
-            self.log_control(
-                &mut tx,
-                &[(
-                    crate::store::CONTROL_ALIAS,
-                    crate::store::alias_body(replaced, stays, at_ns),
-                    at_ns,
-                )],
-            )?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+                    &[&replaced, &stays, &at_ns],
+                )
+                .map_err(unavailable)?;
+            // Logged once, when first kept: an alias heard again changes nothing.
+            if kept == 1 {
+                self.log_control(
+                    tx,
+                    &[(
+                        crate::store::CONTROL_ALIAS,
+                        crate::store::alias_body(replaced, stays, at_ns),
+                        at_ns,
+                    )],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn anchors(
@@ -5212,16 +5228,11 @@ impl Store for PostgresStore {
         let cut_off = if as_of_ns == 0 { i64::MAX } else { as_of_ns };
         let code = data_type.code();
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let partitions = self.served_partitions(&mut tx, &[dataset.to_string()])?;
-        let portal = tx
-            .bind(
-                "SELECT body FROM (
+        transaction::read(&mut conn, unavailable, |tx| {
+            let partitions = self.served_partitions(&mut **tx, &[dataset.to_string()])?;
+            let portal = tx
+                .bind(
+                    "SELECT body FROM (
                      SELECT DISTINCT ON (row_key) body, sequence AS at_sequence
                        FROM lake_row
                       WHERE dataset = $1 AND data_type = $2 AND recorded_at_ns <= $3
@@ -5229,27 +5240,27 @@ impl Store for PostgresStore {
                       ORDER BY row_key, COALESCE(published_at_ns, 0) DESC, version DESC
                  ) AS in_force
                  ORDER BY at_sequence",
-                &[&dataset, &code, &cut_off, &partitions],
-            )
-            .map_err(unavailable)?;
-        loop {
-            let rows = tx.query_portal(&portal, READ_CHUNK).map_err(unavailable)?;
-            if rows.is_empty() {
-                break;
+                    &[&dataset, &code, &cut_off, &partitions],
+                )
+                .map_err(unavailable)?;
+            loop {
+                let rows = tx.query_portal(&portal, READ_CHUNK).map_err(unavailable)?;
+                if rows.is_empty() {
+                    break;
+                }
+                let mut chunk = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let body: &[u8] = row.get(0);
+                    chunk.push(Observation::decode(data_type, body).map_err(unreadable)?);
+                }
+                let assessments = assessments_of(&mut **tx, &chunk)?;
+                as_assessed(&mut chunk, &assessments, as_of_ns);
+                for row in chunk {
+                    each(row)?;
+                }
             }
-            let mut chunk = Vec::with_capacity(rows.len());
-            for row in rows {
-                let body: &[u8] = row.get(0);
-                chunk.push(Observation::decode(data_type, body).map_err(unreadable)?);
-            }
-            let assessments = assessments_of(&mut tx, &chunk)?;
-            as_assessed(&mut chunk, &assessments, as_of_ns);
-            for row in chunk {
-                each(row)?;
-            }
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn read_dataset_versions(
@@ -5353,40 +5364,40 @@ impl Store for PostgresStore {
     fn amend_closed_day(&self, amendments: &[ClosedDayAmendment]) -> Result<()> {
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        for amendment in amendments {
-            tx.execute(
-                "INSERT INTO lake_closed_day
+        transaction::write(&mut conn, unavailable, |tx| {
+            for amendment in amendments {
+                tx.execute(
+                    "INSERT INTO lake_closed_day
                         (dataset, sequence, reason, closed_day, why, at_ns, row_key)
                  VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''))",
-                &[
-                    &amendment.dataset,
-                    &(amendment.sequence as i64),
-                    &closed_reason(amendment.closed_day.as_ref()),
-                    &amendment
-                        .closed_day
-                        .as_ref()
-                        .map(|check| check.encode_to_vec()),
-                    &amendment.why,
-                    &amendment.at_ns,
-                    &amendment.row_key,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        let logged: Vec<(&str, Vec<u8>, i64)> = amendments
-            .iter()
-            .map(|a| {
-                (
-                    crate::store::CONTROL_CLOSED_DAY,
-                    crate::store::amendment_body(a),
-                    a.at_ns,
+                    &[
+                        &amendment.dataset,
+                        &(amendment.sequence as i64),
+                        &closed_reason(amendment.closed_day.as_ref()),
+                        &amendment
+                            .closed_day
+                            .as_ref()
+                            .map(|check| check.encode_to_vec()),
+                        &amendment.why,
+                        &amendment.at_ns,
+                        &amendment.row_key,
+                    ],
                 )
-            })
-            .collect();
-        self.log_control(&mut tx, &logged)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+                .map_err(unavailable)?;
+            }
+            let logged: Vec<(&str, Vec<u8>, i64)> = amendments
+                .iter()
+                .map(|a| {
+                    (
+                        crate::store::CONTROL_CLOSED_DAY,
+                        crate::store::amendment_body(a),
+                        a.at_ns,
+                    )
+                })
+                .collect();
+            self.log_control(tx, &logged)?;
+            Ok(())
+        })
     }
 
     fn closed_day_amendments(&self) -> Result<Vec<ClosedDayAmendment>> {
@@ -5409,37 +5420,32 @@ impl Store for PostgresStore {
         // key's version in force (SUPERSEDED, by lake_row_version): never
         // every row kept (ruling 816). One snapshot, so the two agree.
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let superseded = self.superseded(&mut tx)?;
-        let served = self.served_everywhere(&mut tx)?;
-        let mut counts: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
-        for row in tx
-            .query(
-                "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            // A dataset's ranges summed (step 3d), each where it is read.
-            let partition: String = row.get(0);
-            if served.as_ref().is_some_and(|served| !served(&partition)) {
-                continue;
+        transaction::read(&mut conn, unavailable, |tx| {
+            let superseded = self.superseded(&mut **tx)?;
+            let served = self.served_everywhere(&mut **tx)?;
+            let mut counts: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+            for row in tx
+                .query(
+                    "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0",
+                    &[],
+                )
+                .map_err(unavailable)?
+            {
+                // A dataset's ranges summed (step 3d), each where it is read.
+                let partition: String = row.get(0);
+                if served.as_ref().is_some_and(|served| !served(&partition)) {
+                    continue;
+                }
+                counts
+                    .entry(crate::range::dataset_of(&partition).to_string())
+                    .or_default()
+                    .0 += row.get::<_, i64>(1) as u64;
             }
-            counts
-                .entry(crate::range::dataset_of(&partition).to_string())
-                .or_default()
-                .0 += row.get::<_, i64>(1) as u64;
-        }
-        // Once `lake_latest` holds every key (step 3d), a flagged row or an
-        // escalation counts where its version is its key's in force there:
-        // no row's every month read to find it.
-        let flagged = if superseded == SUPERSEDED_NOW {
-            "SELECT l.dataset,
+            // Once `lake_latest` holds every key (step 3d), a flagged row or an
+            // escalation counts where its version is its key's in force there:
+            // no row's every month read to find it.
+            let flagged = if superseded == SUPERSEDED_NOW {
+                "SELECT l.dataset,
                     count(*) FILTER (WHERE e.state = 2),
                     count(*) FILTER (WHERE e.state = 3)
                FROM (SELECT dataset, row_key, version, max(state) AS state
@@ -5452,10 +5458,10 @@ impl Store for PostgresStore {
                JOIN lake_latest l ON l.dataset = e.dataset AND l.row_key = e.row_key
                                  AND l.force_version = e.version
               GROUP BY l.dataset"
-                .to_string()
-        } else {
-            format!(
-                "SELECT r.dataset,
+                    .to_string()
+            } else {
+                format!(
+                    "SELECT r.dataset,
                     count(*) FILTER (WHERE e.state = 2),
                     count(*) FILTER (WHERE e.state = 3)
                FROM (SELECT dataset, sequence, row_key, max(state) AS state
@@ -5469,18 +5475,19 @@ impl Store for PostgresStore {
                               AND r.row_key = e.row_key
               WHERE NOT {superseded}
               GROUP BY r.dataset"
-            )
-        };
-        for row in tx.query(&flagged, &[]).map_err(unavailable)? {
-            let dataset = row.get::<_, String>(0);
-            let (suspicious, invalid) = (row.get::<_, i64>(1) as u64, row.get::<_, i64>(2) as u64);
-            let count = counts.entry(dataset).or_default();
-            count.0 = count.0.saturating_sub(suspicious + invalid);
-            count.1 = suspicious;
-            count.2 = invalid;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(counts)
+                )
+            };
+            for row in tx.query(&flagged, &[]).map_err(unavailable)? {
+                let dataset = row.get::<_, String>(0);
+                let (suspicious, invalid) =
+                    (row.get::<_, i64>(1) as u64, row.get::<_, i64>(2) as u64);
+                let count = counts.entry(dataset).or_default();
+                count.0 = count.0.saturating_sub(suspicious + invalid);
+                count.1 = suspicious;
+                count.2 = invalid;
+            }
+            Ok(counts)
+        })
     }
 
     fn closed_day_counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -5529,39 +5536,39 @@ impl Store for PostgresStore {
     fn assess(&self, assessments: &[Assessment]) -> Result<()> {
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        for assessment in assessments {
-            let reasons: Vec<i16> = assessment.reasons.iter().map(|r| *r as i16).collect();
-            tx.execute(
-                "INSERT INTO lake_quality_assessment
+        transaction::write(&mut conn, unavailable, |tx| {
+            for assessment in assessments {
+                let reasons: Vec<i16> = assessment.reasons.iter().map(|r| *r as i16).collect();
+                tx.execute(
+                    "INSERT INTO lake_quality_assessment
                         (dataset, sequence, row_key, version, state, reasons, by_instance, at_ns)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                &[
-                    &assessment.dataset,
-                    &(assessment.sequence as i64),
-                    &assessment.row_key,
-                    &(assessment.version as i64),
-                    &(assessment.state as i16),
-                    &reasons,
-                    &assessment.by_instance,
-                    &assessment.at_ns,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        let logged: Vec<(&str, Vec<u8>, i64)> = assessments
-            .iter()
-            .map(|a| {
-                (
-                    crate::store::CONTROL_ASSESSMENT,
-                    crate::store::assessment_body(a),
-                    a.at_ns,
+                    &[
+                        &assessment.dataset,
+                        &(assessment.sequence as i64),
+                        &assessment.row_key,
+                        &(assessment.version as i64),
+                        &(assessment.state as i16),
+                        &reasons,
+                        &assessment.by_instance,
+                        &assessment.at_ns,
+                    ],
                 )
-            })
-            .collect();
-        self.log_control(&mut tx, &logged)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+                .map_err(unavailable)?;
+            }
+            let logged: Vec<(&str, Vec<u8>, i64)> = assessments
+                .iter()
+                .map(|a| {
+                    (
+                        crate::store::CONTROL_ASSESSMENT,
+                        crate::store::assessment_body(a),
+                        a.at_ns,
+                    )
+                })
+                .collect();
+            self.log_control(tx, &logged)?;
+            Ok(())
+        })
     }
 
     fn assessments(&self) -> Result<Vec<Assessment>> {
@@ -6611,35 +6618,35 @@ impl PostgresStore {
             return Ok(0);
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let mut copied = 0;
-        for amendment in amendments {
-            copied += tx
-                .execute(
-                    "INSERT INTO lake_closed_day
+        transaction::write(&mut conn, unavailable, |tx| {
+            let mut copied = 0;
+            for amendment in amendments {
+                copied += tx
+                    .execute(
+                        "INSERT INTO lake_closed_day
                             (dataset, sequence, reason, closed_day, why, at_ns, row_key)
                      SELECT $1, $2, $3, $4, $5, $6, NULLIF($7, '')
                       WHERE NOT EXISTS (
                             SELECT 1 FROM lake_closed_day
                              WHERE dataset = $1 AND sequence = $2 AND at_ns = $6 AND why = $5
                                AND coalesce(row_key, '') = $7)",
-                    &[
-                        &amendment.dataset,
-                        &(amendment.sequence as i64),
-                        &closed_reason(amendment.closed_day.as_ref()),
-                        &amendment
-                            .closed_day
-                            .as_ref()
-                            .map(|check| check.encode_to_vec()),
-                        &amendment.why,
-                        &amendment.at_ns,
-                        &amendment.row_key,
-                    ],
-                )
-                .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(copied)
+                        &[
+                            &amendment.dataset,
+                            &(amendment.sequence as i64),
+                            &closed_reason(amendment.closed_day.as_ref()),
+                            &amendment
+                                .closed_day
+                                .as_ref()
+                                .map(|check| check.encode_to_vec()),
+                            &amendment.why,
+                            &amendment.at_ns,
+                            &amendment.row_key,
+                        ],
+                    )
+                    .map_err(unavailable)?;
+            }
+            Ok(copied)
+        })
     }
 
     /// Quality assessments database 0 kept, copied here where missing:
@@ -6649,11 +6656,11 @@ impl PostgresStore {
             return Ok(0);
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let mut copied = 0;
-        for a in assessments {
-            let reasons: Vec<i16> = a.reasons.iter().map(|r| *r as i16).collect();
-            copied += tx
+        transaction::write(&mut conn, unavailable, |tx| {
+            let mut copied = 0;
+            for a in assessments {
+                let reasons: Vec<i16> = a.reasons.iter().map(|r| *r as i16).collect();
+                copied += tx
                 .execute(
                     "INSERT INTO lake_quality_assessment
                             (dataset, sequence, row_key, version, state, reasons, by_instance, at_ns)
@@ -6674,9 +6681,9 @@ impl PostgresStore {
                     ],
                 )
                 .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(copied)
+            }
+            Ok(copied)
+        })
     }
 
     /// Every entry of this database's own control journal, in order: `(kind,
@@ -6706,38 +6713,38 @@ impl PostgresStore {
         }
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let kinds: Vec<&str> = {
-            let mut kinds: Vec<&str> = entries.iter().map(|(k, _, _)| k.as_str()).collect();
-            kinds.sort_unstable();
-            kinds.dedup();
-            kinds
-        };
-        let held: std::collections::HashSet<(String, Vec<u8>)> = tx
-            .query(
-                "SELECT kind, body FROM lake_control_change WHERE kind = ANY($1)",
-                &[&kinds],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| {
-                let body: Vec<u8> = row.get(1);
-                (row.get(0), meridian_changes::integrity::digest(&body))
-            })
-            .collect();
-        let owed: Vec<(&str, Vec<u8>, i64)> = entries
-            .iter()
-            .filter(|(kind, body, _)| {
-                !held.contains(&(kind.clone(), meridian_changes::integrity::digest(body)))
-            })
-            .map(|(kind, body, at)| (kind.as_str(), body.clone(), *at))
-            .collect();
-        if owed.is_empty() {
-            return Ok(0);
-        }
-        self.log_control(&mut tx, &owed)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(owed.len())
+        transaction::write(&mut conn, unavailable, |tx| {
+            let kinds: Vec<&str> = {
+                let mut kinds: Vec<&str> = entries.iter().map(|(k, _, _)| k.as_str()).collect();
+                kinds.sort_unstable();
+                kinds.dedup();
+                kinds
+            };
+            let held: std::collections::HashSet<(String, Vec<u8>)> = tx
+                .query(
+                    "SELECT kind, body FROM lake_control_change WHERE kind = ANY($1)",
+                    &[&kinds],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| {
+                    let body: Vec<u8> = row.get(1);
+                    (row.get(0), meridian_changes::integrity::digest(&body))
+                })
+                .collect();
+            let owed: Vec<(&str, Vec<u8>, i64)> = entries
+                .iter()
+                .filter(|(kind, body, _)| {
+                    !held.contains(&(kind.clone(), meridian_changes::integrity::digest(body)))
+                })
+                .map(|(kind, body, at)| (kind.as_str(), body.clone(), *at))
+                .collect();
+            if owed.is_empty() {
+                return Ok(0);
+            }
+            self.log_control(tx, &owed)?;
+            Ok(owed.len())
+        })
     }
 }
 
@@ -6782,41 +6789,41 @@ impl PostgresStore {
     ) -> Result<usize> {
         self.epoch_now()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // Each dataset's group as last recorded: none, group 0.
-        let mut recorded: BTreeMap<String, u32> = BTreeMap::new();
-        for row in tx
-            .query(
-                "SELECT body FROM lake_control_change WHERE kind = $1 ORDER BY sequence",
-                &[&crate::store::CONTROL_OWNER],
-            )
-            .map_err(unavailable)?
-        {
-            let body: Vec<u8> = row.get(0);
-            let owner =
-                meridian_domain::v1::PartitionOwner::decode(&body[..]).map_err(unreadable)?;
-            recorded.insert(owner.partition, owner.group);
-        }
-        let mut changed = Vec::new();
-        for (dataset, epoch) in held {
-            // A range is its dataset's group's.
-            let group = groups.owner(crate::range::dataset_of(dataset));
-            if recorded.get(dataset).copied().unwrap_or(0) != group {
-                let owner = meridian_domain::v1::PartitionOwner {
-                    component: "lake".into(),
-                    partition: dataset.clone(),
-                    group,
-                    writer: String::new(),
-                    epoch: (*epoch as u64).max(1),
-                };
-                changed.push((crate::store::CONTROL_OWNER, owner.encode_to_vec(), at_ns));
+        transaction::write(&mut conn, unavailable, |tx| {
+            // Each dataset's group as last recorded: none, group 0.
+            let mut recorded: BTreeMap<String, u32> = BTreeMap::new();
+            for row in tx
+                .query(
+                    "SELECT body FROM lake_control_change WHERE kind = $1 ORDER BY sequence",
+                    &[&crate::store::CONTROL_OWNER],
+                )
+                .map_err(unavailable)?
+            {
+                let body: Vec<u8> = row.get(0);
+                let owner =
+                    meridian_domain::v1::PartitionOwner::decode(&body[..]).map_err(unreadable)?;
+                recorded.insert(owner.partition, owner.group);
             }
-        }
-        if changed.is_empty() {
-            return Ok(0);
-        }
-        self.log_control(&mut tx, &changed)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(changed.len())
+            let mut changed = Vec::new();
+            for (dataset, epoch) in held {
+                // A range is its dataset's group's.
+                let group = groups.owner(crate::range::dataset_of(dataset));
+                if recorded.get(dataset).copied().unwrap_or(0) != group {
+                    let owner = meridian_domain::v1::PartitionOwner {
+                        component: "lake".into(),
+                        partition: dataset.clone(),
+                        group,
+                        writer: String::new(),
+                        epoch: (*epoch as u64).max(1),
+                    };
+                    changed.push((crate::store::CONTROL_OWNER, owner.encode_to_vec(), at_ns));
+                }
+            }
+            if changed.is_empty() {
+                return Ok(0);
+            }
+            self.log_control(tx, &changed)?;
+            Ok(changed.len())
+        })
     }
 }

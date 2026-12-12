@@ -23,7 +23,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use meridian_changes::groups::Groups;
-use postgres::{GenericClient, IsolationLevel, Row, Transaction};
+use meridian_changes::transaction;
+use postgres::{GenericClient, Row, Transaction};
 use prost::Message;
 use r2d2_postgres::PostgresConnectionManager;
 
@@ -300,30 +301,30 @@ impl PostgresStore {
         let names: Vec<String> = (0..count.max(1))
             .map(crate::store::partition_named)
             .collect();
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The control head held while the heads are made at its epoch, as a
-        // move's open holds its group's (`group_epoch_held`): a takeover
-        // either waits and reads the heads made, or commits first and they
-        // are made at the epoch it raised (the review of 6ff9564e, finding
-        // 4: made at the epoch before it, at one group its writer was
-        // refused on them). The lock order (`raise`): the control
-        // head, step 1, then the heads made, step 3.
-        tx.execute(
-            "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR SHARE",
-            &[&CONTROL_PARTITION],
-        )
-        .map_err(unavailable)?;
-        let made = tx
-            .execute(
-                "INSERT INTO book_partition_head (partition, sequence, epoch)
-                 SELECT p, 0, (SELECT epoch FROM book_partition_head WHERE partition = 'control')
-                   FROM unnest($1::text[]) AS p
-                 ON CONFLICT (partition) DO NOTHING",
-                &[&names],
+        transaction::write(&mut conn, unavailable, |tx| {
+            // The control head held while the heads are made at its epoch, as a
+            // move's open holds its group's (`group_epoch_held`): a takeover
+            // either waits and reads the heads made, or commits first and they
+            // are made at the epoch it raised (the review of 6ff9564e, finding
+            // 4: made at the epoch before it, at one group its writer was
+            // refused on them). The lock order (`raise`): the control
+            // head, step 1, then the heads made, step 3.
+            tx.execute(
+                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR SHARE",
+                &[&CONTROL_PARTITION],
             )
             .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(made as usize)
+            let made = tx
+                .execute(
+                    "INSERT INTO book_partition_head (partition, sequence, epoch)
+                     SELECT p, 0, (SELECT epoch FROM book_partition_head WHERE partition = 'control')
+                       FROM unnest($1::text[]) AS p
+                     ON CONFLICT (partition) DO NOTHING",
+                    &[&names],
+                )
+                .map_err(unavailable)?;
+            Ok(made as usize)
+        })
     }
 
     /// The same store, writing for writer group `groups` (step 3d; section
@@ -382,7 +383,7 @@ impl PostgresStore {
     ) -> Result<()> {
         let mut conn = self.conn()?;
         meridian_changes::integrity::record(
-            &mut *conn,
+            &mut conn,
             "book",
             scrubbed,
             member,
@@ -465,98 +466,121 @@ impl PostgresStore {
             why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: meridian_changes::now_ns(),
         };
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let anchor = match seen {
-            Some(seen) => Some(seen.to_string()),
-            None => anchor_of(&mut tx, self.groups, Some(mine))?,
-        };
-        let Some(anchor) = anchor else {
-            return Ok(Timeline::Same);
-        };
-        // A group past the first anchors on a partition it writes: held
-        // here against a move's switch while it is followed, and read again
-        // under that hold (step 3d; CI 43621875619). A partition moved away
-        // after it was read carries its new group's epoch, which is never
-        // this member's deposer: looked at again at the next look.
-        if !self.groups.holds_control() {
-            // As it is, with no lock: the same, as it nearly always is,
-            // takes none, as the first group's look takes none
-            // (`timeline::follow`). One statement reads whose it is, its
-            // epoch and the identity kept, so a move's switch is wholly
-            // before it or after it.
-            let identity =
-                meridian_changes::timeline::database_identity(&mut tx).map_err(unavailable)?;
-            let as_it_is = tx
-                .query_opt(
-                    "SELECT partition, writer_group, epoch, database_identity
+        // How a look ends: nothing kept, or committed, an epoch adopted
+        // around the commit where the look raised it.
+        enum Looked {
+            Left,
+            Same(String),
+            Found(Timeline, String),
+        }
+        transaction::write_ending(
+            conn,
+            unavailable,
+            |tx| {
+                let anchor = match seen {
+                    Some(seen) => Some(seen.to_string()),
+                    None => anchor_of(&mut **tx, self.groups, Some(mine))?,
+                };
+                let Some(anchor) = anchor else {
+                    return Ok(Looked::Left);
+                };
+                // A group past the first anchors on a partition it writes: held
+                // here against a move's switch while it is followed, and read again
+                // under that hold (step 3d; CI 43621875619). A partition moved away
+                // after it was read carries its new group's epoch, which is never
+                // this member's deposer: looked at again at the next look.
+                if !self.groups.holds_control() {
+                    // As it is, with no lock: the same, as it nearly always is,
+                    // takes none, as the first group's look takes none
+                    // (`timeline::follow`). One statement reads whose it is, its
+                    // epoch and the identity kept, so a move's switch is wholly
+                    // before it or after it.
+                    let identity = meridian_changes::timeline::database_identity(&mut **tx)
+                        .map_err(unavailable)?;
+                    let as_it_is = tx
+                        .query_opt(
+                            "SELECT partition, writer_group, epoch, database_identity
                        FROM book_partition_head WHERE partition = $1 AND epoch <> -1",
-                    &[&anchor],
-                )
-                .map_err(unavailable)?
-                .filter(|row| owned_in_row(self.groups, row));
-            let Some(as_it_is) = as_it_is else {
-                return Ok(Timeline::Same);
-            };
-            if !identity.is_empty()
-                && as_it_is.get::<_, i64>(2) as u64 == mine
-                && as_it_is.get::<_, String>(3) == identity
-            {
-                tx.commit().map_err(unavailable)?;
-                self.watch.settled(&identity);
-                return Ok(Timeline::Same);
-            }
-            // Not the same: this look may raise, and `raise` takes the
-            // control head, then this group's own row, then the heads. So
-            // both are taken here, in the lock order (`raise`), before
-            // the anchor, a head, is held (the review of 6ff9564e, finding
-            // 1, case D: the look held the anchor and waited for the
-            // group's row, its group's takeover the other way round).
-            tx.execute(
-                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
-                &[&CONTROL_PARTITION],
-            )
-            .map_err(unavailable)?;
-            tx.execute(
-                "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
-                &[&(self.groups.mine() as i32)],
-            )
-            .map_err(unavailable)?;
-            let still = tx
-                .query_opt(
-                    "SELECT partition, writer_group FROM book_partition_head
+                            &[&anchor],
+                        )
+                        .map_err(unavailable)?
+                        .filter(|row| owned_in_row(self.groups, row));
+                    let Some(as_it_is) = as_it_is else {
+                        return Ok(Looked::Left);
+                    };
+                    if !identity.is_empty()
+                        && as_it_is.get::<_, i64>(2) as u64 == mine
+                        && as_it_is.get::<_, String>(3) == identity
+                    {
+                        return Ok(Looked::Same(identity));
+                    }
+                    // Not the same: this look may raise, and `raise` takes the
+                    // control head, then this group's own row, then the heads. So
+                    // both are taken here, in the lock order (`raise`), before
+                    // the anchor, a head, is held (the review of 6ff9564e, finding
+                    // 1, case D: the look held the anchor and waited for the
+                    // group's row, its group's takeover the other way round).
+                    tx.execute(
+                        "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                        &[&CONTROL_PARTITION],
+                    )
+                    .map_err(unavailable)?;
+                    tx.execute(
+                        "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
+                        &[&(self.groups.mine() as i32)],
+                    )
+                    .map_err(unavailable)?;
+                    let still = tx
+                        .query_opt(
+                            "SELECT partition, writer_group FROM book_partition_head
                       WHERE partition = $1 AND epoch <> -1 FOR SHARE",
-                    &[&anchor],
+                            &[&anchor],
+                        )
+                        .map_err(unavailable)?
+                        .is_some_and(|row| owned_in_row(self.groups, &row));
+                    if !still {
+                        return Ok(Looked::Left);
+                    }
+                }
+                let groups = self.groups;
+                let (found, identity) = meridian_changes::timeline::follow(
+                    tx,
+                    "book_partition_head",
+                    &anchor,
+                    mine,
+                    |tx| raise(tx, &by, groups),
                 )
-                .map_err(unavailable)?
-                .is_some_and(|row| owned_in_row(self.groups, &row));
-            if !still {
-                return Ok(Timeline::Same);
-            }
-        }
-        let groups = self.groups;
-        let (found, identity) = meridian_changes::timeline::follow(
-            &mut tx,
-            "book_partition_head",
-            &anchor,
-            mine,
-            |tx| raise(tx, &by, groups),
+                .map_err(unavailable)?;
+                Ok(Looked::Found(found, identity))
+            },
+            |looked, commit| match looked {
+                Looked::Left => Ok(Timeline::Same),
+                Looked::Same(identity) => {
+                    commit.commit().map_err(unavailable)?;
+                    self.watch.settled(&identity);
+                    Ok(Timeline::Same)
+                }
+                Looked::Found(found, identity) => {
+                    // Its own raise is its epoch before the raise can be read.
+                    match &found {
+                        Timeline::Moved(epoch) => {
+                            self.fence.adopt_committing(*epoch, || commit.commit())
+                        }
+                        _ => commit.commit(),
+                    }
+                    .map_err(unavailable)?;
+                    if let Timeline::Moved(epoch) = found {
+                        tracing::warn!(
+                            epoch,
+                            identity,
+                            "the book's database is on a new timeline: the epoch is raised, and followers past it reload"
+                        );
+                    }
+                    self.watch.settled(&identity);
+                    Ok(found)
+                }
+            },
         )
-        .map_err(unavailable)?;
-        // Its own raise is its epoch before the raise can be read.
-        match &found {
-            Timeline::Moved(epoch) => self.fence.adopt_committing(*epoch, || tx.commit()),
-            _ => tx.commit(),
-        }
-        .map_err(unavailable)?;
-        if let Timeline::Moved(epoch) = found {
-            tracing::warn!(
-                epoch,
-                identity,
-                "the book's database is on a new timeline: the epoch is raised, and followers past it reload"
-            );
-        }
-        self.watch.settled(&identity);
-        Ok(found)
     }
 
     /// The start-up's snapshots (v26's core; W9.10's note "when a snapshot
@@ -569,11 +593,11 @@ impl PostgresStore {
         // Every account's, at start: without the serving session's
         // statement_timeout (section 10a).
         let mut conn = self.conn()?;
-        let mut looking = conn.transaction().map_err(unavailable)?;
-        meridian_changes::serving::unbounded(&mut looking).map_err(unavailable)?;
-        let due: Vec<(String, String)> = looking
-            .query(
-                "SELECT a.account_id, a.partition FROM book_account a
+        let due: Vec<(String, String)> = transaction::read(&mut conn, unavailable, |looking| {
+            meridian_changes::serving::unbounded(looking).map_err(unavailable)?;
+            Ok(looking
+                .query(
+                    "SELECT a.account_id, a.partition FROM book_account a
                    LEFT JOIN LATERAL (
                         SELECT s.last_sequence FROM book_snapshot s
                           JOIN book_entry e
@@ -586,35 +610,36 @@ impl PostgresStore {
                           WHERE e.account_id = a.account_id
                             AND e.first_sequence > COALESCE(s.last_sequence, -1)) >= $2
                   ORDER BY a.account_id COLLATE \"C\"",
-                &[
-                    &crate::snapshot::FORMAT,
-                    &(self.snapshot_interval as i64),
-                    &only,
-                ],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
-        looking.commit().map_err(unavailable)?;
+                    &[
+                        &crate::snapshot::FORMAT,
+                        &(self.snapshot_interval as i64),
+                        &only,
+                    ],
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect())
+        })?;
         drop(conn);
         let mut kept = 0;
         // Each writer group its own partitions' (step 3d).
         for (account, partition) in due.into_iter().filter(|(_, p)| self.groups.owns(p)) {
             let mut conn = self.conn()?;
-            let mut tx = conn.transaction().map_err(unavailable)?;
-            meridian_changes::serving::unbounded(&mut tx).map_err(unavailable)?;
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1)",
-                &[&partition_lock(&partition)],
-            )
-            .map_err(unavailable)?;
-            let (book, replayed) = book_from(&mut tx, &account, &partition)?;
-            if replayed.entries as u64 >= self.snapshot_interval {
-                keep_snapshot(&mut tx, &book, replayed.last_committed_at_ns)?;
-                kept += 1;
-            }
-            tx.commit().map_err(unavailable)?;
+            transaction::write(&mut conn, unavailable, |tx| {
+                meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock($1)",
+                    &[&partition_lock(&partition)],
+                )
+                .map_err(unavailable)?;
+                let (book, replayed) = book_from(&mut **tx, &account, &partition)?;
+                if replayed.entries as u64 >= self.snapshot_interval {
+                    keep_snapshot(&mut **tx, &book, replayed.last_committed_at_ns)?;
+                    kept += 1;
+                }
+                Ok(())
+            })?;
         }
         Ok(kept)
     }
@@ -622,19 +647,13 @@ impl PostgresStore {
     /// A read's transaction: every record and the heads as of one snapshot.
     fn reading<T>(&self, read: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        // Its heads from this snapshot, where its thread asked (stage C2).
-        if stamping() {
-            note_snapshot(&mut tx)?;
-        }
-        let out = read(&mut tx)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(out)
+        transaction::read(&mut conn, unavailable, |tx| {
+            // Its heads from this snapshot, where its thread asked (stage C2).
+            if stamping() {
+                note_snapshot(tx)?;
+            }
+            read(tx)
+        })
     }
 }
 
@@ -751,55 +770,56 @@ fn chain(conn: &mut Connection) -> Result<()> {
         .map(|row| row.get(0))
         .collect();
     for partition in partitions {
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE partition = $1
-                      ORDER BY first_sequence"
-                ),
-                &[&partition],
+        transaction::write(&mut *conn, unavailable, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE partition = $1
+                          ORDER BY first_sequence"
+                    ),
+                    &[&partition],
+                )
+                .map_err(unavailable)?;
+            let mut previous: Vec<u8> = Vec::new();
+            // Each entry as it is stored, never decoded: an entry the book could
+            // not read is chained all the same, and never stops the upgrade.
+            for row in &rows {
+                let entry_id: String = row.get(0);
+                let digest: Option<Vec<u8>> = row.get(11);
+                let digest = match digest {
+                    Some(digest) => digest,
+                    None => {
+                        let canonical = crate::journal::Stored {
+                            entry_id: &entry_id,
+                            account_id: row.get(1),
+                            first_sequence: row.get::<_, i64>(3) as u64,
+                            last_sequence: row.get::<_, i64>(4) as u64,
+                            message_id: row.get(5),
+                            idempotency_key: row.get(6),
+                            meta: row.get(7),
+                            cause: row.get(8),
+                            body: row.get(9),
+                            previous_digest: &previous,
+                        }
+                        .canonical();
+                        let digest = meridian_changes::integrity::chained(&previous, &canonical);
+                        tx.execute(
+                            "UPDATE book_entry SET previous_digest = $2, digest = $3 WHERE entry_id = $1",
+                            &[&entry_id, &previous, &digest],
+                        )
+                        .map_err(unavailable)?;
+                        digest
+                    }
+                };
+                previous = digest;
+            }
+            tx.execute(
+                "UPDATE book_partition_head SET last_digest = $2 WHERE partition = $1",
+                &[&partition, &previous],
             )
             .map_err(unavailable)?;
-        let mut previous: Vec<u8> = Vec::new();
-        // Each entry as it is stored, never decoded: an entry the book could
-        // not read is chained all the same, and never stops the upgrade.
-        for row in &rows {
-            let entry_id: String = row.get(0);
-            let digest: Option<Vec<u8>> = row.get(11);
-            let digest = match digest {
-                Some(digest) => digest,
-                None => {
-                    let canonical = crate::journal::Stored {
-                        entry_id: &entry_id,
-                        account_id: row.get(1),
-                        first_sequence: row.get::<_, i64>(3) as u64,
-                        last_sequence: row.get::<_, i64>(4) as u64,
-                        message_id: row.get(5),
-                        idempotency_key: row.get(6),
-                        meta: row.get(7),
-                        cause: row.get(8),
-                        body: row.get(9),
-                        previous_digest: &previous,
-                    }
-                    .canonical();
-                    let digest = meridian_changes::integrity::chained(&previous, &canonical);
-                    tx.execute(
-                        "UPDATE book_entry SET previous_digest = $2, digest = $3 WHERE entry_id = $1",
-                        &[&entry_id, &previous, &digest],
-                    )
-                    .map_err(unavailable)?;
-                    digest
-                }
-            };
-            previous = digest;
-        }
-        tx.execute(
-            "UPDATE book_partition_head SET last_digest = $2 WHERE partition = $1",
-            &[&partition, &previous],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1986,13 +2006,18 @@ impl PostgresStore {
             .pool
             .get_timeout(HEAD_CHECKOUT)
             .map_err(|refused| failed(&refused))?;
-        let mut tx = conn.transaction().map_err(|refused| failed(&refused))?;
-        tx.batch_execute(&format!(
-            "SET LOCAL statement_timeout = {}",
-            HEAD_CHECKOUT.as_millis()
-        ))
-        .map_err(|refused| failed(&refused))?;
-        read(&mut tx).map_err(|refused| failed(&refused))
+        transaction::read(
+            &mut conn,
+            |refused| failed(&refused),
+            |tx| {
+                tx.batch_execute(&format!(
+                    "SET LOCAL statement_timeout = {}",
+                    HEAD_CHECKOUT.as_millis()
+                ))
+                .map_err(|refused| failed(&refused))?;
+                read(tx).map_err(|refused| failed(&refused))
+            },
+        )
     }
 
     /// [`Self::account_row`], asked for another database's act.
@@ -2158,16 +2183,19 @@ impl PostgresStore {
     ) -> std::result::Result<Vec<Result<Acted>>, Unbatched> {
         let whole = |failed: postgres::Error| Unbatched::Whole(unavailable(failed));
         let mut conn = self.conn().map_err(Unbatched::Whole)?;
-        let mut tx = conn.transaction().map_err(whole)?;
-        // Held while a move switches the partition (step 3d; section 6.8):
-        // its switch holds the lock, and a batch waits for it at most
-        // `moves.holdSeconds`, then is answered OVERLOADED with a
-        // retry-after.
-        // The bound set in the same statement as the lock, so a batch takes
-        // no more round trips than it did.
-        // Never past the caller's deadline (section 6.8).
-        let hold_ms = crate::moves::hold_now().as_millis().max(1).to_string();
-        tx.execute(
+        transaction::write_ending(
+            &mut conn,
+            whole,
+            |tx| {
+                // Held while a move switches the partition (step 3d; section 6.8):
+                // its switch holds the lock, and a batch waits for it at most
+                // `moves.holdSeconds`, then is answered OVERLOADED with a
+                // retry-after.
+                // The bound set in the same statement as the lock, so a batch takes
+                // no more round trips than it did.
+                // Never past the caller's deadline (section 6.8).
+                let hold_ms = crate::moves::hold_now().as_millis().max(1).to_string();
+                tx.execute(
             "SELECT pg_advisory_xact_lock($1)
                FROM (SELECT set_config('lock_timeout', $2, true)) AS bounded",
             &[&partition_lock(partition), &hold_ms],
@@ -2180,145 +2208,157 @@ impl PostgresStore {
             }
             _ => whole(failed),
         })?;
-        // The head under its lock, its epoch the writer's (step 3a), checked
-        // once for the batch (section 6.5): a batch commits only while the
-        // head row's epoch is its own.
-        let held = tx
-            .query_opt(
-                "SELECT sequence, epoch, last_digest, writer_group FROM book_partition_head
+                // The head under its lock, its epoch the writer's (step 3a), checked
+                // once for the batch (section 6.5): a batch commits only while the
+                // head row's epoch is its own.
+                let held = tx
+                    .query_opt(
+                        "SELECT sequence, epoch, last_digest, writer_group FROM book_partition_head
                   WHERE partition = $1 FOR UPDATE",
-                &[&partition],
-            )
-            .map_err(whole)?
-            .ok_or_else(|| {
-                Unbatched::Whole(StoreError::Unavailable(format!(
-                    "the book has no partition {partition}"
-                )))
-            })?;
-        // Another writer group named the partition's owner (step 3d; ruled
-        // 2026-11-14): moved to it, so the batch is handed to it -- read
-        // before the epoch, as a move is never a fence.
-        let named = held.get::<_, Option<i32>>(3).map(|group| group as u32);
-        self.groups.assign(partition, named);
-        if let Some(group) = named.filter(|group| *group != self.groups.mine()) {
-            if group < self.groups.count() {
-                return Err(Unbatched::Whole(StoreError::NotOwned {
-                    partition: partition.to_string(),
-                    group,
-                }));
-            }
-        }
-        // Written where its head is (step 3d; ruled 2026-11-14): another
-        // of the book's databases holding it further on under this group --
-        // the database count was raised and it is not moved home yet, or a
-        // move home has just switched it -- and the batch is this group's
-        // to write there: NotOwned naming this group, which its book routes
-        // again by head, never begun or committed twice.
-        if self.headed_elsewhere(partition, held.get::<_, i64>(0).max(0) as u64)? {
-            return Err(Unbatched::Whole(StoreError::NotOwned {
-                partition: partition.to_string(),
-                group: self.groups.mine(),
-            }));
-        }
-        let mut epoch = held.get::<_, i64>(1) as u64;
-        // A pointer (its epoch `POINTER_EPOCH`): a move between databases let it go here and
-        // its target has not opened it yet, or opened it elsewhere -- never
-        // written under, never a fence (the review's C3). The write waits.
-        if epoch == meridian_changes::moves::POINTER {
-            return Err(Unbatched::Whole(StoreError::Held(format!(
-                "partition {partition} is moving between databases: ask again in a moment"
-            ))));
-        }
-        // A head never written, made at the control partition's epoch for
-        // a partition another group owns (make_partitions, a raised
-        // `bor.partitions`): taken at its owner's epoch by its first batch,
-        // where this writer holds its group's epoch now (step 3d; CI
-        // 43626539705, an account's move into P1 refused "fenced ... this
-        // writer's 2, the partition's 1"). No entry is under it to protect,
-        // and a deposed writer of the group, its epoch not the group's, is
-        // still fenced. So is this writer by a head another group's
-        // takeover raised (`raised_by_a_takeover`): that writer's now. And
-        // by a head that names another group, one past this member's count
-        // (a raised count's rollout, section 6.3; below it, the batch was
-        // handed on above): the switch gave it that group, at its epoch.
-        let mine = self.fence.epoch();
-        if held.get::<_, i64>(0) == 0
-            && epoch != mine
-            && self.groups.several()
-            && self.groups.owns(partition)
-            && named.is_none_or(|group| group == self.groups.mine())
-            && own_epoch(&mut tx, self.groups.mine()).map_err(Unbatched::Whole)? == Some(mine)
-            && !raised_by_a_takeover(&mut tx, partition, epoch).map_err(Unbatched::Whole)?
-        {
-            tx.execute(
-                "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
-                &[&partition, &(mine as i64)],
-            )
-            .map_err(whole)?;
-            epoch = mine;
-        }
-        self.fence
-            .admits(epoch)
-            .map_err(|fenced| Unbatched::Whole(fenced.into()))?;
-        // The epoch the entries are committed under: the head row's, which
-        // the fence has just admitted as the writer's own -- never one read
-        // before the connection was taken, which a connection opened on a
-        // new database timeline raises (contract v30, stage C; failover-
-        // repeat 43015006850, torn-write).
-        let mut head = held.get::<_, i64>(0).max(0) as u64;
-        // The partition's last digest, its chain's end (step 3b).
-        let mut last_digest: Vec<u8> = held.get::<_, Option<Vec<u8>>>(2).unwrap_or_default();
-        let began = head;
-        // Each command's plugin shard's epoch, checked once for the batch
-        // under the head's lock (step 3d, checkpoint 5, item 32): a command
-        // under a lower one refused alone, its row held for the batch.
-        let stamps: Vec<Option<&crate::store::ShardStamp>> = batch
-            .iter()
-            .map(|pending| pending.command.shard.as_ref())
-            .collect();
-        let mut fenced = if stamps.iter().all(Option::is_none) {
-            vec![Ok(()); batch.len()]
-        } else {
-            meridian_changes::shard_fence::check(
-                &mut tx,
-                meridian_changes::shard_fence::BOOK,
-                &stamps,
-            )
-            .map_err(whole)?
-        }
-        .into_iter();
-        let mut outcomes = Vec::with_capacity(batch.len());
-        for pending in batch {
-            if let Some(Err(refused)) = fenced.next() {
-                tracing::warn!(
-                    detail = refused.detail(),
-                    "a command refused by its shard's epoch"
-                );
-                outcomes.push(Err(StoreError::ShardFenced(refused)));
-                continue;
-            }
-            let outcome = self
-                .one(
-                    &mut tx,
-                    partition,
-                    epoch,
-                    (&mut head, &mut last_digest),
-                    pending,
-                    decider,
-                )
-                .map_err(Unbatched::Broken)?;
-            outcomes.push(outcome);
-        }
-        if head != began {
-            tx.execute(
+                        &[&partition],
+                    )
+                    .map_err(whole)?
+                    .ok_or_else(|| {
+                        Unbatched::Whole(StoreError::Unavailable(format!(
+                            "the book has no partition {partition}"
+                        )))
+                    })?;
+                // Another writer group named the partition's owner (step 3d; ruled
+                // 2026-11-14): moved to it, so the batch is handed to it -- read
+                // before the epoch, as a move is never a fence.
+                let named = held.get::<_, Option<i32>>(3).map(|group| group as u32);
+                self.groups.assign(partition, named);
+                if let Some(group) = named.filter(|group| *group != self.groups.mine()) {
+                    if group < self.groups.count() {
+                        return Err(Unbatched::Whole(StoreError::NotOwned {
+                            partition: partition.to_string(),
+                            group,
+                        }));
+                    }
+                }
+                // Written where its head is (step 3d; ruled 2026-11-14): another
+                // of the book's databases holding it further on under this group --
+                // the database count was raised and it is not moved home yet, or a
+                // move home has just switched it -- and the batch is this group's
+                // to write there: NotOwned naming this group, which its book routes
+                // again by head, never begun or committed twice.
+                if self.headed_elsewhere(partition, held.get::<_, i64>(0).max(0) as u64)? {
+                    return Err(Unbatched::Whole(StoreError::NotOwned {
+                        partition: partition.to_string(),
+                        group: self.groups.mine(),
+                    }));
+                }
+                let mut epoch = held.get::<_, i64>(1) as u64;
+                // A pointer (its epoch `POINTER_EPOCH`): a move between databases let it go here and
+                // its target has not opened it yet, or opened it elsewhere -- never
+                // written under, never a fence (the review's C3). The write waits.
+                if epoch == meridian_changes::moves::POINTER {
+                    return Err(Unbatched::Whole(StoreError::Held(format!(
+                        "partition {partition} is moving between databases: ask again in a moment"
+                    ))));
+                }
+                // A head never written, made at the control partition's epoch for
+                // a partition another group owns (make_partitions, a raised
+                // `bor.partitions`): taken at its owner's epoch by its first batch,
+                // where this writer holds its group's epoch now (step 3d; CI
+                // 43626539705, an account's move into P1 refused "fenced ... this
+                // writer's 2, the partition's 1"). No entry is under it to protect,
+                // and a deposed writer of the group, its epoch not the group's, is
+                // still fenced. So is this writer by a head another group's
+                // takeover raised (`raised_by_a_takeover`): that writer's now. And
+                // by a head that names another group, one past this member's count
+                // (a raised count's rollout, section 6.3; below it, the batch was
+                // handed on above): the switch gave it that group, at its epoch.
+                let mine = self.fence.epoch();
+                if held.get::<_, i64>(0) == 0
+                    && epoch != mine
+                    && self.groups.several()
+                    && self.groups.owns(partition)
+                    && named.is_none_or(|group| group == self.groups.mine())
+                    && own_epoch(&mut **tx, self.groups.mine()).map_err(Unbatched::Whole)?
+                        == Some(mine)
+                    && !raised_by_a_takeover(&mut **tx, partition, epoch)
+                        .map_err(Unbatched::Whole)?
+                {
+                    tx.execute(
+                        "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
+                        &[&partition, &(mine as i64)],
+                    )
+                    .map_err(whole)?;
+                    epoch = mine;
+                }
+                self.fence
+                    .admits(epoch)
+                    .map_err(|fenced| Unbatched::Whole(fenced.into()))?;
+                // The epoch the entries are committed under: the head row's, which
+                // the fence has just admitted as the writer's own -- never one read
+                // before the connection was taken, which a connection opened on a
+                // new database timeline raises (contract v30, stage C; failover-
+                // repeat 43015006850, torn-write).
+                let mut head = held.get::<_, i64>(0).max(0) as u64;
+                // The partition's last digest, its chain's end (step 3b).
+                let mut last_digest: Vec<u8> =
+                    held.get::<_, Option<Vec<u8>>>(2).unwrap_or_default();
+                let began = head;
+                // Each command's plugin shard's epoch, checked once for the batch
+                // under the head's lock (step 3d, checkpoint 5, item 32): a command
+                // under a lower one refused alone, its row held for the batch.
+                let stamps: Vec<Option<&crate::store::ShardStamp>> = batch
+                    .iter()
+                    .map(|pending| pending.command.shard.as_ref())
+                    .collect();
+                let mut fenced = if stamps.iter().all(Option::is_none) {
+                    vec![Ok(()); batch.len()]
+                } else {
+                    meridian_changes::shard_fence::check(
+                        tx,
+                        meridian_changes::shard_fence::BOOK,
+                        &stamps,
+                    )
+                    .map_err(whole)?
+                }
+                .into_iter();
+                let mut outcomes = Vec::with_capacity(batch.len());
+                for pending in batch {
+                    if let Some(Err(refused)) = fenced.next() {
+                        tracing::warn!(
+                            detail = refused.detail(),
+                            "a command refused by its shard's epoch"
+                        );
+                        outcomes.push(Err(StoreError::ShardFenced(refused)));
+                        continue;
+                    }
+                    let outcome = self
+                        .one(
+                            tx,
+                            partition,
+                            epoch,
+                            (&mut head, &mut last_digest),
+                            pending,
+                            decider,
+                        )
+                        .map_err(Unbatched::Broken)?;
+                    outcomes.push(outcome);
+                }
+                if head != began {
+                    tx.execute(
                 "UPDATE book_partition_head SET sequence = $1, last_digest = $3 WHERE partition = $2",
                 &[&(head as i64), &partition, &last_digest],
             )
             .map_err(|failed| Unbatched::Broken(unavailable(failed)))?;
-        }
-        // INTERIM(v32): a COMMIT that fails here is answered unavailable, in words, and reaches the plugin as ABORTED, a final refusal, though the entry may be recorded (the record-store spec's section 13, row 3), until v32 item 2 codes it, with v32 item 10
-        tx.commit().map_err(whole)?;
-        Ok(outcomes)
+                }
+                Ok(outcomes)
+            },
+            // The batch's COMMIT, its outcome its own: what C2a maps (the
+            // record-store spec's 3.5, "the sync helper maps a COMMIT error to
+            // not known"). Reached only once every statement answered and the
+            // transaction is whole.
+            |outcomes, commit| {
+                // INTERIM(v32): a COMMIT that fails here is answered unavailable, in words, and reaches the plugin as ABORTED, a final refusal, though the entry may be recorded (the record-store spec's section 13, row 3), until v32 item 2 codes it, with v32 item 10
+                commit.commit().map_err(whole)?;
+                Ok(outcomes)
+            },
+        )
     }
 
     /// One command of a batch, in its transaction: its outcome, or the
@@ -2537,18 +2577,19 @@ impl PostgresStore {
                 .map_err(unavailable)?
                 .get::<_, bool>(0);
         if unstamped {
-            let mut tx = conn.transaction().map_err(unavailable)?;
-            tx.execute(
-                "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
-                &[&CONTROL_PARTITION],
-            )
-            .map_err(unavailable)?;
-            tx.execute(
-                "UPDATE book_partition_head SET origin = $1 WHERE origin = ''",
-                &[&origin],
-            )
-            .map_err(unavailable)?;
-            tx.commit().map_err(unavailable)?;
+            transaction::write(&mut conn, unavailable, |tx| {
+                tx.execute(
+                    "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                    &[&CONTROL_PARTITION],
+                )
+                .map_err(unavailable)?;
+                tx.execute(
+                    "UPDATE book_partition_head SET origin = $1 WHERE origin = ''",
+                    &[&origin],
+                )
+                .map_err(unavailable)?;
+                Ok(())
+            })?;
         }
         if !self.groups.several() {
             let epoch: i64 = conn
@@ -2789,19 +2830,19 @@ impl Store for PostgresStore {
 
     fn raise_shard(&self, instance: &str, shard: u32, epoch: u64) -> Result<u64> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let held = meridian_changes::shard_fence::raise_to(
-            &mut tx,
-            meridian_changes::shard_fence::BOOK,
-            instance,
-            shard,
-            epoch,
-            // The book takes no write from a stream (review c5a H2).
-            None,
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(held)
+        transaction::write(&mut conn, unavailable, |tx| {
+            let held = meridian_changes::shard_fence::raise_to(
+                tx,
+                meridian_changes::shard_fence::BOOK,
+                instance,
+                shard,
+                epoch,
+                // The book takes no write from a stream (review c5a H2).
+                None,
+            )
+            .map_err(unavailable)?;
+            Ok(held)
+        })
     }
 
     fn writes(&self, account_id: &str) -> bool {
@@ -3038,18 +3079,19 @@ impl Store for PostgresStore {
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // A deposed writer stopped mid-entry holds the head row it took.
-        if self.groups.several() {
-            // Only its own group's deposed writer: another group's sessions
-            // hold their own partitions, never this group's.
-            end_deposed_holders(&mut tx, self.groups).map_err(unavailable)?;
-        } else {
-            meridian_changes::end_deposed_writers(&mut tx, &["book_partition_head"])
-                .map_err(unavailable)?;
-        }
-        let epoch = raise(&mut tx, by, self.groups).map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+        let epoch = transaction::write(&mut conn, unavailable, |tx| {
+            // A deposed writer stopped mid-entry holds the head row it took.
+            if self.groups.several() {
+                // Only its own group's deposed writer: another group's sessions
+                // hold their own partitions, never this group's.
+                end_deposed_holders(tx, self.groups).map_err(unavailable)?;
+            } else {
+                meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
+                    .map_err(unavailable)?;
+            }
+            let epoch = raise(tx, by, self.groups).map_err(unavailable)?;
+            Ok(epoch)
+        })?;
         self.fence.adopt(epoch);
         Ok(epoch)
     }
@@ -3088,58 +3130,63 @@ impl Store for PostgresStore {
         use meridian_changes::{ReadChangesReply, ReadError};
         let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
         let mut conn = self.conn().map_err(failed)?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(|e| failed(unavailable(e)))?;
-        let held = tx
+        let (page, head, lowest_kept, epoch) = transaction::read_ending(
+            &mut conn,
+            |e| failed(unavailable(e)),
+            |tx| {
+                let held = tx
             .query_opt(
                 "SELECT sequence, epoch, origin FROM book_partition_head WHERE partition = $1",
                 &[&partition],
             )
             .map_err(|e| failed(unavailable(e)))?
             .ok_or_else(|| ReadError::UnknownPartition(partition.to_string()))?;
-        let head = held.get::<_, i64>(0) as u64;
-        let epoch = held.get::<_, i64>(1) as u64;
-        let own_origin: String = held.get(2);
-        // The journal is kept for good: nothing is ever behind it.
-        let lowest_kept = u64::from(head > 0);
-        const BATCH: i64 = 256;
-        let mut page = meridian_changes::Page::new(most_bytes);
-        let mut from = after;
-        'pages: while from < head {
-            let rows = tx
-                .query(
-                    &format!(
-                        "SELECT {ENTRY_COLUMNS}, epoch, origin FROM book_entry
+                let head = held.get::<_, i64>(0) as u64;
+                let epoch = held.get::<_, i64>(1) as u64;
+                let own_origin: String = held.get(2);
+                // The journal is kept for good: nothing is ever behind it.
+                let lowest_kept = u64::from(head > 0);
+                const BATCH: i64 = 256;
+                let mut page = meridian_changes::Page::new(most_bytes);
+                let mut from = after;
+                'pages: while from < head {
+                    let rows = tx
+                        .query(
+                            &format!(
+                                "SELECT {ENTRY_COLUMNS}, epoch, origin FROM book_entry
                           WHERE partition = $1 AND last_sequence > $2
                           ORDER BY last_sequence LIMIT $3"
-                    ),
-                    &[&partition, &(from as i64), &BATCH],
-                )
-                .map_err(|e| failed(unavailable(e)))?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in &rows {
-                let entry = entry_of(row).map_err(failed)?;
-                let origin: Option<String> = row.get(13);
-                let change = entry.to_change(
-                    row.get::<_, i64>(12) as u64,
-                    &origin.unwrap_or_else(|| own_origin.clone()),
-                );
-                from = change.sequence;
-                if !page.take(change) {
-                    break 'pages;
+                            ),
+                            &[&partition, &(from as i64), &BATCH],
+                        )
+                        .map_err(|e| failed(unavailable(e)))?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in &rows {
+                        let entry = entry_of(row).map_err(failed)?;
+                        let origin: Option<String> = row.get(13);
+                        let change = entry.to_change(
+                            row.get::<_, i64>(12) as u64,
+                            &origin.unwrap_or_else(|| own_origin.clone()),
+                        );
+                        from = change.sequence;
+                        if !page.take(change) {
+                            break 'pages;
+                        }
+                    }
+                    if page.is_full() {
+                        break;
+                    }
                 }
-            }
-            if page.is_full() {
-                break;
-            }
-        }
-        let _ = tx.commit();
+                Ok((page, head, lowest_kept, epoch))
+            },
+            // What the snapshot read stands whatever its end answers.
+            |read, commit| {
+                let _ = commit.commit();
+                Ok(read)
+            },
+        )?;
         Ok(ReadChangesReply {
             changes: page.changes,
             head,
@@ -3509,109 +3556,109 @@ impl Store for PostgresStore {
             self.adopt_epoch(false)?;
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        // The whole book, however large: without the serving session's
-        // statement_timeout (section 10a).
-        meridian_changes::serving::unbounded(&mut tx).map_err(unavailable)?;
-        // Every partition's writer held off for the length of it.
-        let partitions: Vec<String> = tx
-            .query(
-                "SELECT partition FROM book_partition_head ORDER BY partition",
-                &[],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| row.get(0))
-            .collect();
-        for partition in &partitions {
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1)",
-                &[&partition_lock(partition)],
-            )
-            .map_err(unavailable)?;
-        }
-        // Rebuilt only by the writer whose epoch every partition holds.
-        let epochs = tx
-            // The lock order (`raise`): the control head first, by
-            // name, then the other heads by partition, as `raise` takes
-            // them.
-            .query(
-                "SELECT epoch FROM book_partition_head
-                  ORDER BY partition <> $1, partition FOR UPDATE",
-                &[&CONTROL_PARTITION],
-            )
-            .map_err(unavailable)?;
-        for row in epochs {
-            self.fence.admits(row.get::<_, i64>(0) as u64)?;
-        }
-        tx.batch_execute(
-            "DELETE FROM book_snapshot;
-             DELETE FROM book_position; DELETE FROM book_lot; DELETE FROM book_pending;
-             DELETE FROM book_break; DELETE FROM book_figures; DELETE FROM book_attributes;
-             DELETE FROM book_order; DELETE FROM book_placement; DELETE FROM book_execution;
-             DELETE FROM book_unplaced; DELETE FROM book_locate; DELETE FROM book_instruction;
-             DELETE FROM book_change_request; DELETE FROM book_order_entry;
-             DELETE FROM book_booking; DELETE FROM book_alert; DELETE FROM book_block_member;",
-        )
-        .map_err(unavailable)?;
-        let accounts: Vec<(String, String)> = tx
-            .query("SELECT account_id, partition FROM book_account", &[])
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
-        let mut replayed = 0;
-        for (account, partition) in accounts {
-            let entries = journal_of(&mut tx, &account)?;
-            replayed += entries.len();
-            let book = Book::replay_lean(&account, &partition, &entries)?;
-            project(&mut tx, &account, &all_changes(&book)?)?;
-            // Snapshots made again from the journal (contract v25, W9.10):
-            // as at the latest entry, where the journal reaches the interval.
-            if entries.len() as u64 >= self.snapshot_interval {
-                let taken = entries
-                    .last()
-                    .map(|entry| entry.cause.committed_at_ns)
-                    .unwrap_or_default();
-                keep_snapshot(&mut tx, &book, taken)?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            // The whole book, however large: without the serving session's
+            // statement_timeout (section 10a).
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            // Every partition's writer held off for the length of it.
+            let partitions: Vec<String> = tx
+                .query(
+                    "SELECT partition FROM book_partition_head ORDER BY partition",
+                    &[],
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect();
+            for partition in &partitions {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock($1)",
+                    &[&partition_lock(partition)],
+                )
+                .map_err(unavailable)?;
             }
-            // Each order's history, entry by entry, as the journal holds it.
-            for (order_id, entry_ids) in &book.ledger.order_entries {
-                for entry in entries
-                    .iter()
-                    .filter(|entry| entry_ids.contains(&entry.entry_id))
-                {
-                    tx.execute(
-                        "INSERT INTO book_order_entry (account_id, order_id, entry_id, first_sequence)
-                         VALUES ($1, $2, $3, $4) ON CONFLICT (order_id, entry_id) DO NOTHING",
-                        &[&account, order_id, &entry.entry_id, &(entry.first_sequence as i64)],
-                    )
-                    .map_err(unavailable)?;
+            // Rebuilt only by the writer whose epoch every partition holds.
+            let epochs = tx
+                // The lock order (`raise`): the control head first, by
+                // name, then the other heads by partition, as `raise` takes
+                // them.
+                .query(
+                    "SELECT epoch FROM book_partition_head
+                      ORDER BY partition <> $1, partition FOR UPDATE",
+                    &[&CONTROL_PARTITION],
+                )
+                .map_err(unavailable)?;
+            for row in epochs {
+                self.fence.admits(row.get::<_, i64>(0) as u64)?;
+            }
+            tx.batch_execute(
+                "DELETE FROM book_snapshot;
+                 DELETE FROM book_position; DELETE FROM book_lot; DELETE FROM book_pending;
+                 DELETE FROM book_break; DELETE FROM book_figures; DELETE FROM book_attributes;
+                 DELETE FROM book_order; DELETE FROM book_placement; DELETE FROM book_execution;
+                 DELETE FROM book_unplaced; DELETE FROM book_locate; DELETE FROM book_instruction;
+                 DELETE FROM book_change_request; DELETE FROM book_order_entry;
+                 DELETE FROM book_booking; DELETE FROM book_alert; DELETE FROM book_block_member;",
+            )
+            .map_err(unavailable)?;
+            let accounts: Vec<(String, String)> = tx
+                .query("SELECT account_id, partition FROM book_account", &[])
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+            let mut replayed = 0;
+            for (account, partition) in accounts {
+                let entries = journal_of(&mut **tx, &account)?;
+                replayed += entries.len();
+                let book = Book::replay_lean(&account, &partition, &entries)?;
+                project(tx, &account, &all_changes(&book)?)?;
+                // Snapshots made again from the journal (contract v25, W9.10):
+                // as at the latest entry, where the journal reaches the interval.
+                if entries.len() as u64 >= self.snapshot_interval {
+                    let taken = entries
+                        .last()
+                        .map(|entry| entry.cause.committed_at_ns)
+                        .unwrap_or_default();
+                    keep_snapshot(&mut **tx, &book, taken)?;
+                }
+                // Each order's history, entry by entry, as the journal holds it.
+                for (order_id, entry_ids) in &book.ledger.order_entries {
+                    for entry in entries
+                        .iter()
+                        .filter(|entry| entry_ids.contains(&entry.entry_id))
+                    {
+                        tx.execute(
+                            "INSERT INTO book_order_entry (account_id, order_id, entry_id, first_sequence)
+                             VALUES ($1, $2, $3, $4) ON CONFLICT (order_id, entry_id) DO NOTHING",
+                            &[&account, order_id, &entry.entry_id, &(entry.first_sequence as i64)],
+                        )
+                        .map_err(unavailable)?;
+                    }
                 }
             }
-        }
-        // The heads stand where the journal ends: a head behind its journal
-        // would number a change twice.
-        let ends: Vec<(String, i64, i64)> = tx
-            .query(
-                "SELECT h.partition, h.sequence, COALESCE(max(e.last_sequence), 0)
-                   FROM book_partition_head h LEFT JOIN book_entry e USING (partition)
-                  GROUP BY h.partition, h.sequence",
-                &[],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2)))
-            .collect();
-        for (partition, head, end) in ends {
-            if head != end {
-                return Err(StoreError::Unavailable(format!(
-                    "partition {partition}'s head is {head} and its journal ends at {end}"
-                )));
+            // The heads stand where the journal ends: a head behind its journal
+            // would number a change twice.
+            let ends: Vec<(String, i64, i64)> = tx
+                .query(
+                    "SELECT h.partition, h.sequence, COALESCE(max(e.last_sequence), 0)
+                       FROM book_partition_head h LEFT JOIN book_entry e USING (partition)
+                      GROUP BY h.partition, h.sequence",
+                    &[],
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect();
+            for (partition, head, end) in ends {
+                if head != end {
+                    return Err(StoreError::Unavailable(format!(
+                        "partition {partition}'s head is {head} and its journal ends at {end}"
+                    )));
+                }
             }
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(replayed)
+            Ok(replayed)
+        })
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
@@ -4114,10 +4161,11 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
         if applied.is_some_and(|at| at >= migration.version) {
             continue;
         }
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute(migration.sql).map_err(unavailable)?;
-        migrations::record(&mut tx, migration, clock.now_ns())?;
-        tx.commit().map_err(unavailable)?;
+        transaction::write(&mut *conn, unavailable, |tx| {
+            tx.batch_execute(migration.sql).map_err(unavailable)?;
+            migrations::record(tx, migration, clock.now_ns())?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -4792,54 +4840,50 @@ impl PostgresStore {
     ) -> Result<u64> {
         use std::io::{Read, Write};
         let mut source = from.conn()?;
-        let mut snapshot = source
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let copied: i64 = snapshot
-            .query_one(
-                "SELECT coalesce(max(last_sequence), $2) FROM book_entry WHERE partition = $1",
-                &[&partition, &(after as i64)],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        meridian_changes::moves::points::reached("book.copy.accounts", partition)
-            .and_then(|_| meridian_changes::moves::points::reached("book.copy.read", partition))
-            .map_err(StoreError::Unavailable)?;
-        let mut rows = Vec::new();
-        snapshot
-            .copy_out(&format!(
+        let (copied, rows) = transaction::read(&mut source, unavailable, |snapshot| {
+            let copied: i64 = snapshot
+                .query_one(
+                    "SELECT coalesce(max(last_sequence), $2) FROM book_entry WHERE partition = $1",
+                    &[&partition, &(after as i64)],
+                )
+                .map_err(unavailable)?
+                .get(0);
+            meridian_changes::moves::points::reached("book.copy.accounts", partition)
+                .and_then(|_| meridian_changes::moves::points::reached("book.copy.read", partition))
+                .map_err(StoreError::Unavailable)?;
+            let mut rows = Vec::new();
+            snapshot
+                .copy_out(&format!(
                 "COPY (SELECT * FROM book_entry WHERE partition = '{}' AND last_sequence > {after}
                         AND last_sequence <= {copied}) TO STDOUT (FORMAT binary)",
                 partition.replace('\'', "''")
             ))
-            .map_err(unavailable)?
-            .read_to_end(&mut rows)
-            .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-        snapshot.commit().map_err(unavailable)?;
+                .map_err(unavailable)?
+                .read_to_end(&mut rows)
+                .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
+            Ok((copied, rows))
+        })?;
         drop(source);
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute(
-            "CREATE TEMP TABLE IF NOT EXISTS moving_partition (LIKE book_entry) ON COMMIT DROP",
-        )
-        .map_err(unavailable)?;
-        let mut writer = tx
-            .copy_in("COPY moving_partition FROM STDIN (FORMAT binary)")
+        transaction::write(&mut conn, unavailable, |tx| {
+            tx.batch_execute(
+                "CREATE TEMP TABLE IF NOT EXISTS moving_partition (LIKE book_entry) ON COMMIT DROP",
+            )
             .map_err(unavailable)?;
-        writer
-            .write_all(&rows)
-            .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-        writer.finish().map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO book_entry SELECT * FROM moving_partition ON CONFLICT DO NOTHING",
-            &[],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(copied as u64)
+            let mut writer = tx
+                .copy_in("COPY moving_partition FROM STDIN (FORMAT binary)")
+                .map_err(unavailable)?;
+            writer
+                .write_all(&rows)
+                .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
+            writer.finish().map_err(unavailable)?;
+            tx.execute(
+                "INSERT INTO book_entry SELECT * FROM moving_partition ON CONFLICT DO NOTHING",
+                &[],
+            )
+            .map_err(unavailable)?;
+            Ok(copied as u64)
+        })
     }
 
     /// What `source` reads of `accounts` in each of `tables` copied into
@@ -5074,7 +5118,6 @@ impl PostgresStore {
         let left = |began: std::time::Instant| bound.saturating_sub(began.elapsed());
         let same = std::ptr::eq(self, to);
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
         let timed_out = |failed: &postgres::Error| {
             matches!(
                 failed.code(),
@@ -5082,86 +5125,382 @@ impl PostgresStore {
                     | Some(&postgres::error::SqlState::QUERY_CANCELED)
             )
         };
-        // Before the hold, between databases, what grows with the
-        // partition (growth is configuration: the hold stays short whatever
-        // its size): the target's chain taken again as far as warmed; then
-        // its accounts' projections, as one snapshot of the source holds
-        // them at its sequence `at`, copied into a transaction of the
-        // target's left open -- nothing of them is in the target for any
-        // read or any other writer until the switch commits it under the
-        // lock, and a switch that ends any other way leaves nothing (the
-        // review's C5); then the change log again, and the chain on to it,
-        // so the hold begins with a short tail.
-        let mut verified = None;
-        let mut warmed = warmed;
-        let mut at = 0u64;
-        let mut warmed_accounts: Vec<String> = Vec::new();
         let copied_tables: Vec<&str> = ACCOUNT_TABLES
             .iter()
             .copied()
             .filter(|table| *table != "book_account")
             .collect();
-        let mut target_conn = if same { None } else { Some(to.conn()?) };
-        let mut warm = match target_conn.as_mut() {
-            Some(conn) => Some(conn.transaction().map_err(unavailable)?),
-            None => None,
-        };
-        if let Some(warm) = warm.as_mut() {
-            let upto = warmed.min(to.tip(partition)?.map_or(0, |tip| tip.held));
-            verified = to
-                .chain_of(partition, 0, &[], upto)?
-                .ok()
-                .map(|digest| (upto, digest));
-            let part = std::time::Instant::now();
-            // The whole partition's accounts, however many: without the
-            // serving session's statement_timeout (section 10a).
-            meridian_changes::serving::unbounded(warm).map_err(unavailable)?;
-            let mut reading = self.conn()?;
-            let mut snapshot = reading
-                .build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .map_err(unavailable)?;
-            meridian_changes::serving::unbounded(&mut snapshot).map_err(unavailable)?;
-            at = snapshot
-                .query_one(
-                    "SELECT coalesce(max(last_sequence), 0) FROM book_entry WHERE partition = $1",
-                    &[&partition],
-                )
-                .map_err(unavailable)?
-                .get::<_, i64>(0) as u64;
-            warmed_accounts = snapshot
-                .query(
-                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
-                    &[&partition],
-                )
-                .map_err(unavailable)?
-                .iter()
-                .map(|row| row.get(0))
-                .collect();
-            Self::copy_accounts(
-                &mut snapshot,
-                warm,
-                &warmed_accounts,
-                &copied_tables,
-                partition,
-                "warmed",
-            )?;
-            snapshot.commit().map_err(unavailable)?;
-            drop(reading);
-            times.warming = part.elapsed();
-            warmed = to.copy_partition_from(self, partition, warmed)?;
-            if let Some((after, previous)) = verified.take() {
-                verified = to
-                    .chain_of(partition, after, &previous, warmed)?
-                    .ok()
-                    .map(|digest| (warmed, digest));
-            }
+        // How the source's transaction ends: answered before its commit,
+        // nothing of it kept; or committed, its COMMIT's outcome read.
+        enum Ending {
+            Answered(Switched),
+            Same {
+                closing: u64,
+                epoch: u64,
+            },
+            Home {
+                closing: u64,
+                epoch: u64,
+            },
+            Away {
+                closing: u64,
+                epoch: u64,
+                head_digest: Vec<u8>,
+            },
         }
-        times.before = began.elapsed();
+        transaction::write_ending(
+            &mut conn,
+            unavailable,
+            |tx| {
+                if same {
+                    times.before = began.elapsed();
+                    let Some(source) =
+                        Self::hold_partition(tx, partition, left(began), times, locked, timed_out)?
+                    else {
+                        return Ok(Ending::Answered(Switched::TimedOut));
+                    };
+                    let closing = source.head;
+                    let mut target_digest = source.held_digest.clone();
+                    if differ {
+                        target_digest.push(0xff);
+                    }
+                    if source.held != closing || target_digest != source.head_digest {
+                        return Ok(Ending::Answered(Switched::DigestDiffers {
+                            closing,
+                            source: source.head_digest,
+                            target: target_digest,
+                            at_ns: meridian_changes::now_ns(),
+                        }));
+                    }
+                    let epoch = group_epoch(&mut **tx, target)?;
+                    tx.execute(
+                        "UPDATE book_partition_head SET writer_group = $2, epoch = $3 WHERE partition = $1",
+                        &[&partition, &(target as i32), &(epoch as i64)],
+                    )
+                    .map_err(unavailable)?;
+                    return Ok(Ending::Same { closing, epoch });
+                }
+                // Before the hold, between databases, what grows with the
+                // partition (growth is configuration: the hold stays short
+                // whatever its size): the target's chain taken again as far
+                // as warmed; then its accounts' projections, as one snapshot
+                // of the source holds them at its sequence `at`, copied into
+                // a transaction of the target's left open -- nothing of them
+                // is in the target for any read or any other writer until the
+                // switch commits it under the lock, and a switch that ends any
+                // other way leaves nothing (the review's C5); then the change
+                // log again, and the chain on to it, so the hold begins with a
+                // short tail. The target's transaction nests in the source's,
+                // and commits before it, as it always did.
+                let mut target_conn = to.conn()?;
+                let copied = transaction::write(&mut target_conn, unavailable, |warm| {
+                    let mut warmed = warmed;
+                    let upto = warmed.min(to.tip(partition)?.map_or(0, |tip| tip.held));
+                    let mut verified = to
+                        .chain_of(partition, 0, &[], upto)?
+                        .ok()
+                        .map(|digest| (upto, digest));
+                    let part = std::time::Instant::now();
+                    // The whole partition's accounts, however many: without
+                    // the serving session's statement_timeout (section 10a).
+                    meridian_changes::serving::unbounded(warm).map_err(unavailable)?;
+                    let mut reading = self.conn()?;
+                    let (at, warmed_accounts) = transaction::read(
+                        &mut reading,
+                        unavailable,
+                        |snapshot| {
+                            meridian_changes::serving::unbounded(snapshot).map_err(unavailable)?;
+                            let at = snapshot
+                                .query_one(
+                                    "SELECT coalesce(max(last_sequence), 0) FROM book_entry WHERE partition = $1",
+                                    &[&partition],
+                                )
+                                .map_err(unavailable)?
+                                .get::<_, i64>(0) as u64;
+                            let warmed_accounts: Vec<String> = snapshot
+                                .query(
+                                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
+                                    &[&partition],
+                                )
+                                .map_err(unavailable)?
+                                .iter()
+                                .map(|row| row.get(0))
+                                .collect();
+                            Self::copy_accounts(
+                                snapshot,
+                                warm,
+                                &warmed_accounts,
+                                &copied_tables,
+                                partition,
+                                "warmed",
+                            )?;
+                            Ok((at, warmed_accounts))
+                        },
+                    )?;
+                    drop(reading);
+                    times.warming = part.elapsed();
+                    warmed = to.copy_partition_from(self, partition, warmed)?;
+                    if let Some((after, previous)) = verified.take() {
+                        verified = to
+                            .chain_of(partition, after, &previous, warmed)?
+                            .ok()
+                            .map(|digest| (warmed, digest));
+                    }
+                    times.before = began.elapsed();
+                    let Some(source) =
+                        Self::hold_partition(tx, partition, left(began), times, locked, timed_out)?
+                    else {
+                        warm.undo();
+                        return Ok(Err(Switched::TimedOut));
+                    };
+                    let closing = source.head;
+                    // The target at N: the change log copied up to N while the
+                    // source is held, its chain taken again from where it was
+                    // before the hold.
+                    let part = std::time::Instant::now();
+                    to.copy_partition_from(self, partition, warmed)?;
+                    times.tail = part.elapsed();
+                    let part = std::time::Instant::now();
+                    let (after, previous) = verified.unwrap_or((0, Vec::new()));
+                    let chained = to.chain_of(partition, after, &previous, closing)?;
+                    times.chain = part.elapsed();
+                    let mut target_digest = match chained {
+                        Ok(digest) => digest,
+                        Err(broken) => {
+                            tracing::warn!(
+                                partition,
+                                broken,
+                                "a move's target holds the partition broken"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    if differ {
+                        target_digest.push(0xff);
+                    }
+                    if target_digest != source.head_digest {
+                        warm.undo();
+                        return Ok(Err(Switched::DigestDiffers {
+                            closing,
+                            source: source.head_digest,
+                            target: target_digest,
+                            at_ns: meridian_changes::now_ns(),
+                        }));
+                    }
+                    if left(began).is_zero() {
+                        warm.undo();
+                        return Ok(Err(Switched::TimedOut));
+                    }
+                    // Its accounts as the source holds them at N: those with
+                    // an entry since the sequence their projections were
+                    // copied at, and any placed in it since, copied again;
+                    // what was copied of one that left it since taken out;
+                    // and each one's row, with which the target holds the
+                    // account. Committed here, under the lock: none stale (the
+                    // review's C6), and none in the target before.
+                    let part = std::time::Instant::now();
+                    let mut reading = self.conn()?;
+                    let (stale, placed) = transaction::read(
+                        &mut reading,
+                        unavailable,
+                        |current| {
+                            let placed: Vec<String> = current
+                                .query(
+                                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
+                                    &[&partition],
+                                )
+                                .map_err(unavailable)?
+                                .iter()
+                                .map(|row| row.get(0))
+                                .collect();
+                            let written: std::collections::BTreeSet<String> = current
+                                .query(
+                                    "SELECT DISTINCT account_id FROM book_entry
+                                      WHERE partition = $1 AND first_sequence > $2",
+                                    &[&partition, &(at as i64)],
+                                )
+                                .map_err(unavailable)?
+                                .iter()
+                                .map(|row| row.get(0))
+                                .collect();
+                            let stale: Vec<String> = placed
+                                .iter()
+                                .filter(|account| {
+                                    written.contains(*account) || !warmed_accounts.contains(account)
+                                })
+                                .cloned()
+                                .collect();
+                            let gone: Vec<String> = warmed_accounts
+                                .iter()
+                                .filter(|account| !placed.contains(account))
+                                .cloned()
+                                .collect();
+                            if !gone.is_empty() {
+                                // Its entries stay, as an account's warmed for
+                                // its own move do.
+                                for table in
+                                    copied_tables.iter().filter(|table| **table != "book_entry")
+                                {
+                                    warm.execute(
+                                        &format!("DELETE FROM {table} WHERE account_id = ANY($1)"),
+                                        &[&gone],
+                                    )
+                                    .map_err(unavailable)?;
+                                }
+                            }
+                            Self::copy_accounts(
+                                current,
+                                warm,
+                                &stale,
+                                &copied_tables,
+                                partition,
+                                "switched",
+                            )?;
+                            Self::copy_accounts(
+                                current,
+                                warm,
+                                &placed,
+                                &["book_account"],
+                                partition,
+                                "switched",
+                            )?;
+                            Ok((stale, placed))
+                        },
+                    )?;
+                    drop(reading);
+                    Ok(Ok((source, part, stale, placed)))
+                })?;
+                // The target's transaction committed: its accounts are there.
+                let (source, part, stale, placed) = match copied {
+                    Ok(copied) => copied,
+                    Err(answered) => return Ok(Ending::Answered(answered)),
+                };
+                let closing = source.head;
+                let from = source.writer_group.unwrap_or_else(|| {
+                    meridian_changes::groups::owner(partition, self.groups.count())
+                });
+                for account in &placed {
+                    to.place(account, partition);
+                }
+                times.accounts = part.elapsed();
+                times.copied = stale.len();
+                times.placed = placed.len();
+                meridian_changes::moves::points::reached("book.switch.copied", partition)
+                    .map_err(StoreError::Unavailable)?;
+                if left(began).is_zero() {
+                    return Ok(Ending::Answered(Switched::TimedOut));
+                }
+                if from == target {
+                    // The same group, home: the target opened first; the
+                    // source a pointer after, so a write routed there goes
+                    // home.
+                    let epoch = to.open_at(partition, closing, target, &source.head_digest)?;
+                    tx.execute(
+                        "UPDATE book_partition_head SET epoch = -1 WHERE partition = $1",
+                        &[&partition],
+                    )
+                    .map_err(unavailable)?;
+                    return Ok(Ending::Home { closing, epoch });
+                }
+                // Another group's: the target's head a pointer to it first,
+                // so a write that finds it there waits, never committed or
+                // fenced; then the source lets go.
+                let epoch = group_epoch(&mut *to.conn()?, target)?;
+                to.point_to(partition, target)?;
+                tx.execute(
+                    "UPDATE book_partition_head SET writer_group = $2, epoch = -1 WHERE partition = $1",
+                    &[&partition, &(target as i32)],
+                )
+                .map_err(unavailable)?;
+                Ok(Ending::Away {
+                    closing,
+                    epoch,
+                    head_digest: source.head_digest,
+                })
+            },
+            |ending, commit| match ending {
+                Ending::Answered(switched) => Ok(switched),
+                Ending::Same { closing, epoch } => match commit.commit() {
+                    Ok(()) => {
+                        self.groups.assign(partition, Some(target));
+                        Ok(Switched::Moved { closing, epoch })
+                    }
+                    Err(failed) if timed_out(&failed) => Ok(Switched::TimedOut),
+                    Err(failed) => Err(unavailable(failed)),
+                },
+                Ending::Home { closing, epoch } => {
+                    if let Err(failed) = commit.commit() {
+                        tracing::warn!(partition, %failed, "a partition moved home: its old head stays its group's, level with home");
+                    }
+                    Ok(Switched::Moved { closing, epoch })
+                }
+                Ending::Away {
+                    closing,
+                    epoch,
+                    head_digest,
+                } => {
+                    let committed = commit
+                        .commit()
+                        .map_err(|failed| (timed_out(&failed), unavailable(failed)))
+                        .and_then(|_| {
+                            meridian_changes::moves::points::reached(
+                                "book.switch.committed",
+                                partition,
+                            )
+                            .map_err(|lost| (false, StoreError::Unavailable(lost)))
+                        });
+                    if let Err((timed_out, failed)) = committed {
+                        // Committed, its answer lost, or not: as the source's
+                        // head says now (the review's A1), never undone on the
+                        // target's side.
+                        let let_go = self.tip(partition)?.is_some_and(|tip| {
+                            tip.writer_group == Some(target)
+                                && tip.epoch == meridian_changes::moves::POINTER
+                        });
+                        if !let_go {
+                            return if timed_out {
+                                Ok(Switched::TimedOut)
+                            } else {
+                                Err(failed)
+                            };
+                        }
+                    }
+                    self.groups.assign(partition, Some(target));
+                    if let Err(failed) =
+                        meridian_changes::moves::points::reached("book.switch.between", partition)
+                    {
+                        tracing::warn!(
+                            partition,
+                            failed,
+                            "a partition let go: its target opens on the sweep"
+                        );
+                        return Ok(Switched::LetGo { closing, epoch });
+                    }
+                    match to.open_at(partition, closing, target, &head_digest) {
+                        Ok(epoch) => Ok(Switched::Moved { closing, epoch }),
+                        Err(failed) => {
+                            tracing::warn!(partition, %failed, "a partition let go: its target opens on the sweep");
+                            Ok(Switched::LetGo { closing, epoch })
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /// The switch's hold on its source: the partition's lock, waited for no
+    /// longer than `bound`, and its head as held under it -- none where the
+    /// wait ran out.
+    fn hold_partition(
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        bound: std::time::Duration,
+        times: &mut SwitchTimes,
+        locked: &mut Option<std::time::Instant>,
+        timed_out: impl Fn(&postgres::Error) -> bool,
+    ) -> Result<Option<Tip>> {
         let asked = std::time::Instant::now();
-        let bounded = left(began).as_millis().max(1).to_string();
+        let bounded = bound.as_millis().max(1).to_string();
         if let Err(failed) = tx.execute(
             "SELECT pg_advisory_xact_lock($1)
                FROM (SELECT set_config('lock_timeout', $2, true),
@@ -5169,14 +5508,14 @@ impl PostgresStore {
             &[&partition_lock(partition), &bounded],
         ) {
             return if timed_out(&failed) {
-                Ok(Switched::TimedOut)
+                Ok(None)
             } else {
                 Err(unavailable(failed))
             };
         }
         times.waited = asked.elapsed();
         *locked = Some(std::time::Instant::now());
-        let source = tip_of(&mut tx, partition)?.ok_or_else(|| {
+        let source = tip_of(tx, partition)?.ok_or_else(|| {
             StoreError::Unavailable(format!("the book has no partition {partition}"))
         })?;
         tx.execute(
@@ -5184,219 +5523,7 @@ impl PostgresStore {
             &[&partition],
         )
         .map_err(unavailable)?;
-        let closing = source.head;
-        let from = source
-            .writer_group
-            .unwrap_or_else(|| meridian_changes::groups::owner(partition, self.groups.count()));
-        let differs = |target_digest: Vec<u8>| {
-            Ok(Switched::DigestDiffers {
-                closing,
-                source: source.head_digest.clone(),
-                target: target_digest,
-                at_ns: meridian_changes::now_ns(),
-            })
-        };
-        if same {
-            let mut target_digest = source.held_digest.clone();
-            if differ {
-                target_digest.push(0xff);
-            }
-            if source.held != closing || target_digest != source.head_digest {
-                return differs(target_digest);
-            }
-            let epoch = group_epoch(&mut tx, target)?;
-            tx.execute(
-                "UPDATE book_partition_head SET writer_group = $2, epoch = $3 WHERE partition = $1",
-                &[&partition, &(target as i32), &(epoch as i64)],
-            )
-            .map_err(unavailable)?;
-            return match tx.commit() {
-                Ok(()) => {
-                    self.groups.assign(partition, Some(target));
-                    Ok(Switched::Moved { closing, epoch })
-                }
-                Err(failed) if timed_out(&failed) => Ok(Switched::TimedOut),
-                Err(failed) => Err(unavailable(failed)),
-            };
-        }
-        // The target at N: the change log copied up to N while the source
-        // is held, its chain taken again from where it was before the hold.
-        let part = std::time::Instant::now();
-        to.copy_partition_from(self, partition, warmed)?;
-        times.tail = part.elapsed();
-        let part = std::time::Instant::now();
-        let (after, previous) = verified.unwrap_or((0, Vec::new()));
-        let chained = to.chain_of(partition, after, &previous, closing)?;
-        times.chain = part.elapsed();
-        let mut target_digest = match chained {
-            Ok(digest) => digest,
-            Err(broken) => {
-                tracing::warn!(
-                    partition,
-                    broken,
-                    "a move's target holds the partition broken"
-                );
-                Vec::new()
-            }
-        };
-        if differ {
-            target_digest.push(0xff);
-        }
-        if target_digest != source.head_digest {
-            return differs(target_digest);
-        }
-        if left(began).is_zero() {
-            return Ok(Switched::TimedOut);
-        }
-        // Its accounts as the source holds them at N: those with an entry
-        // since the sequence their projections were copied at, and any
-        // placed in it since, copied again; what was copied of one that
-        // left it since taken out; and each one's row, with which the
-        // target holds the account. Committed here, under the lock: none
-        // stale (the review's C6), and none in the target before.
-        let part = std::time::Instant::now();
-        let mut warm = warm
-            .take()
-            .expect("between databases: the target's transaction");
-        let mut reading = self.conn()?;
-        let mut current = reading
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let placed: Vec<String> = current
-            .query(
-                "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
-                &[&partition],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let written: std::collections::BTreeSet<String> = current
-            .query(
-                "SELECT DISTINCT account_id FROM book_entry
-                  WHERE partition = $1 AND first_sequence > $2",
-                &[&partition, &(at as i64)],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let stale: Vec<String> = placed
-            .iter()
-            .filter(|account| written.contains(*account) || !warmed_accounts.contains(account))
-            .cloned()
-            .collect();
-        let gone: Vec<String> = warmed_accounts
-            .iter()
-            .filter(|account| !placed.contains(account))
-            .cloned()
-            .collect();
-        if !gone.is_empty() {
-            // Its entries stay, as an account's warmed for its own move do.
-            for table in copied_tables.iter().filter(|table| **table != "book_entry") {
-                warm.execute(
-                    &format!("DELETE FROM {table} WHERE account_id = ANY($1)"),
-                    &[&gone],
-                )
-                .map_err(unavailable)?;
-            }
-        }
-        Self::copy_accounts(
-            &mut current,
-            &mut warm,
-            &stale,
-            &copied_tables,
-            partition,
-            "switched",
-        )?;
-        Self::copy_accounts(
-            &mut current,
-            &mut warm,
-            &placed,
-            &["book_account"],
-            partition,
-            "switched",
-        )?;
-        current.commit().map_err(unavailable)?;
-        drop(reading);
-        warm.commit().map_err(unavailable)?;
-        for account in &placed {
-            to.place(account, partition);
-        }
-        times.accounts = part.elapsed();
-        times.copied = stale.len();
-        times.placed = placed.len();
-        meridian_changes::moves::points::reached("book.switch.copied", partition)
-            .map_err(StoreError::Unavailable)?;
-        if left(began).is_zero() {
-            return Ok(Switched::TimedOut);
-        }
-        if from == target {
-            // The same group, home: the target opened first; the source a
-            // pointer after, so a write routed there goes home.
-            let epoch = to.open_at(partition, closing, target, &source.head_digest)?;
-            tx.execute(
-                "UPDATE book_partition_head SET epoch = -1 WHERE partition = $1",
-                &[&partition],
-            )
-            .map_err(unavailable)?;
-            if let Err(failed) = tx.commit() {
-                tracing::warn!(partition, %failed, "a partition moved home: its old head stays its group's, level with home");
-            }
-            return Ok(Switched::Moved { closing, epoch });
-        }
-        // Another group's: the target's head a pointer to it first, so a
-        // write that finds it there waits, never committed or fenced; then
-        // the source lets go.
-        let epoch = group_epoch(&mut *to.conn()?, target)?;
-        to.point_to(partition, target)?;
-        tx.execute(
-            "UPDATE book_partition_head SET writer_group = $2, epoch = -1 WHERE partition = $1",
-            &[&partition, &(target as i32)],
-        )
-        .map_err(unavailable)?;
-        let committed = tx
-            .commit()
-            .map_err(|failed| (timed_out(&failed), unavailable(failed)))
-            .and_then(|_| {
-                meridian_changes::moves::points::reached("book.switch.committed", partition)
-                    .map_err(|lost| (false, StoreError::Unavailable(lost)))
-            });
-        if let Err((timed_out, failed)) = committed {
-            // Committed, its answer lost, or not: as the source's head says
-            // now (the review's A1), never undone on the target's side.
-            let let_go = self.tip(partition)?.is_some_and(|tip| {
-                tip.writer_group == Some(target) && tip.epoch == meridian_changes::moves::POINTER
-            });
-            if !let_go {
-                return if timed_out {
-                    Ok(Switched::TimedOut)
-                } else {
-                    Err(failed)
-                };
-            }
-        }
-        self.groups.assign(partition, Some(target));
-        if let Err(failed) =
-            meridian_changes::moves::points::reached("book.switch.between", partition)
-        {
-            tracing::warn!(
-                partition,
-                failed,
-                "a partition let go: its target opens on the sweep"
-            );
-            return Ok(Switched::LetGo { closing, epoch });
-        }
-        match to.open_at(partition, closing, target, &source.head_digest) {
-            Ok(epoch) => Ok(Switched::Moved { closing, epoch }),
-            Err(failed) => {
-                tracing::warn!(partition, %failed, "a partition let go: its target opens on the sweep");
-                Ok(Switched::LetGo { closing, epoch })
-            }
-        }
+        Ok(Some(source))
     }
 
     /// Each account move's close this database holds with no open of it
@@ -5473,36 +5600,36 @@ impl PostgresStore {
     /// partition go for the sweep to open.
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute(&format!(
-            "SET LOCAL lock_timeout = {bound};
-             SET LOCAL idle_in_transaction_session_timeout = {bound}",
-            bound = OPEN_BOUND.as_millis()
-        ))
-        .map_err(unavailable)?;
-        let epoch = group_epoch_held(&mut tx, group)?;
-        meridian_changes::moves::points::reached("book.open.epoch", partition)
-            .map_err(StoreError::Unavailable)?;
-        tx.execute(
-            "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
-                                              last_digest, writer_group)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (partition) DO UPDATE
-                SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
-                    last_digest = EXCLUDED.last_digest,
-                    writer_group = EXCLUDED.writer_group",
-            &[
-                &partition,
-                &(closing as i64),
-                &(epoch as i64),
-                &meridian_changes::origin(),
-                &digest,
-                &(group as i32),
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(epoch)
+        transaction::write(&mut conn, unavailable, |tx| {
+            tx.batch_execute(&format!(
+                "SET LOCAL lock_timeout = {bound};
+                 SET LOCAL idle_in_transaction_session_timeout = {bound}",
+                bound = OPEN_BOUND.as_millis()
+            ))
+            .map_err(unavailable)?;
+            let epoch = group_epoch_held(tx, group)?;
+            meridian_changes::moves::points::reached("book.open.epoch", partition)
+                .map_err(StoreError::Unavailable)?;
+            tx.execute(
+                "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
+                                                  last_digest, writer_group)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (partition) DO UPDATE
+                    SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
+                        last_digest = EXCLUDED.last_digest,
+                        writer_group = EXCLUDED.writer_group",
+                &[
+                    &partition,
+                    &(closing as i64),
+                    &(epoch as i64),
+                    &meridian_changes::origin(),
+                    &digest,
+                    &(group as i32),
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(epoch)
+        })
     }
 
     /// What this database projected of the accounts `partition` places let
@@ -5779,87 +5906,84 @@ impl PostgresStore {
         use std::io::{Read, Write};
         let quoted = format!("'{}'", account_id.replace('\'', "''"));
         let mut source = from.conn()?;
-        let mut snapshot = source
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let theirs: Vec<(String, Vec<u8>)> = snapshot
-            .query(
-                "SELECT entry_id, digest FROM book_entry WHERE account_id = $1
+        let (theirs, last_entry, rows) = transaction::read(&mut source, unavailable, |snapshot| {
+            let theirs: Vec<(String, Vec<u8>)> = snapshot
+                .query(
+                    "SELECT entry_id, digest FROM book_entry WHERE account_id = $1
                   ORDER BY partition, first_sequence",
-                &[&account_id],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| {
-                (
-                    row.get(0),
-                    row.get::<_, Option<Vec<u8>>>(1).unwrap_or_default(),
+                    &[&account_id],
                 )
-            })
-            .collect();
-        let last_entry: String = snapshot
-            .query_opt(
-                "SELECT e.entry_id FROM book_entry e
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| {
+                    (
+                        row.get(0),
+                        row.get::<_, Option<Vec<u8>>>(1).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let last_entry: String = snapshot
+                .query_opt(
+                    "SELECT e.entry_id FROM book_entry e
                    JOIN book_account a ON a.account_id = e.account_id AND a.partition = e.partition
                   WHERE e.account_id = $1
                   ORDER BY e.first_sequence DESC LIMIT 1",
-                &[&account_id],
-            )
-            .map_err(unavailable)?
-            .map(|row| row.get(0))
-            .unwrap_or_default();
-        let mut rows = Vec::new();
-        snapshot
+                    &[&account_id],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0))
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            snapshot
             .copy_out(&format!(
                 "COPY (SELECT * FROM book_entry WHERE account_id = {quoted}) TO STDOUT (FORMAT binary)"
             ))
             .map_err(unavailable)?
             .read_to_end(&mut rows)
             .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-        snapshot.commit().map_err(unavailable)?;
+            Ok((theirs, last_entry, rows))
+        })?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute(
-            "CREATE TEMP TABLE IF NOT EXISTS warming_book_entry (LIKE book_entry) ON COMMIT DROP",
-        )
-        .map_err(unavailable)?;
-        let mut writer = tx
-            .copy_in("COPY warming_book_entry FROM STDIN (FORMAT binary)")
-            .map_err(unavailable)?;
-        writer
-            .write_all(&rows)
-            .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-        writer.finish().map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO book_entry SELECT * FROM warming_book_entry ON CONFLICT DO NOTHING",
-            &[],
-        )
-        .map_err(unavailable)?;
-        // The copy's digest of each entry, taken again of what it holds.
-        let ours: Vec<(String, Vec<u8>)> = tx
-            .query(
-                &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1
-                      ORDER BY partition, first_sequence"
-                ),
-                &[&account_id],
+        let ours = transaction::write(&mut conn, unavailable, |tx| {
+            tx.batch_execute(
+                "CREATE TEMP TABLE IF NOT EXISTS warming_book_entry (LIKE book_entry) ON COMMIT DROP",
             )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| {
-                let (canonical, previous, digest) = stored_of(row);
-                let taken = if digest.is_empty() {
-                    digest
-                } else {
-                    meridian_changes::integrity::chained(&previous, &canonical)
-                };
-                (row.get(0), taken)
-            })
-            .collect();
-        tx.commit().map_err(unavailable)?;
+            .map_err(unavailable)?;
+            let mut writer = tx
+                .copy_in("COPY warming_book_entry FROM STDIN (FORMAT binary)")
+                .map_err(unavailable)?;
+            writer
+                .write_all(&rows)
+                .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
+            writer.finish().map_err(unavailable)?;
+            tx.execute(
+                "INSERT INTO book_entry SELECT * FROM warming_book_entry ON CONFLICT DO NOTHING",
+                &[],
+            )
+            .map_err(unavailable)?;
+            // The copy's digest of each entry, taken again of what it holds.
+            let ours: Vec<(String, Vec<u8>)> = tx
+                .query(
+                    &format!(
+                        "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1
+                          ORDER BY partition, first_sequence"
+                    ),
+                    &[&account_id],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| {
+                    let (canonical, previous, digest) = stored_of(row);
+                    let taken = if digest.is_empty() {
+                        digest
+                    } else {
+                        meridian_changes::integrity::chained(&previous, &canonical)
+                    };
+                    (row.get(0), taken)
+                })
+                .collect();
+            Ok(ours)
+        })?;
         let fold = |entries: &[(String, Vec<u8>)]| {
             entries.iter().fold(Vec::new(), |sum, (id, digest)| {
                 let mut named = id.as_bytes().to_vec();
@@ -5891,41 +6015,42 @@ impl PostgresStore {
         let quoted = format!("'{}'", account_id.replace('\'', "''"));
         let mut source = from.conn()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let mut added = 0;
-        for table in ACCOUNT_TABLES {
-            let mut rows = Vec::new();
-            source
-                .copy_out(&format!(
-                    "COPY (SELECT * FROM {table} WHERE account_id = {quoted}) TO STDOUT (FORMAT binary)"
+        let added = transaction::write(&mut conn, unavailable, |tx| {
+            let mut added = 0;
+            for table in ACCOUNT_TABLES {
+                let mut rows = Vec::new();
+                source
+                    .copy_out(&format!(
+                        "COPY (SELECT * FROM {table} WHERE account_id = {quoted}) TO STDOUT (FORMAT binary)"
+                    ))
+                    .map_err(unavailable)?
+                    .read_to_end(&mut rows)
+                    .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
+                tx.batch_execute(&format!(
+                    "CREATE TEMP TABLE IF NOT EXISTS moving_{table} (LIKE {table}) ON COMMIT DROP"
                 ))
-                .map_err(unavailable)?
-                .read_to_end(&mut rows)
-                .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-            tx.batch_execute(&format!(
-                "CREATE TEMP TABLE IF NOT EXISTS moving_{table} (LIKE {table}) ON COMMIT DROP"
-            ))
-            .map_err(unavailable)?;
-            let mut writer = tx
-                .copy_in(&format!("COPY moving_{table} FROM STDIN (FORMAT binary)"))
                 .map_err(unavailable)?;
-            writer
-                .write_all(&rows)
-                .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
-            writer.finish().map_err(unavailable)?;
-            let on_conflict = if *table == "book_account" {
-                "ON CONFLICT (account_id) DO UPDATE SET partition = EXCLUDED.partition"
-            } else {
-                "ON CONFLICT DO NOTHING"
-            };
-            added += tx
-                .execute(
-                    &format!("INSERT INTO {table} SELECT * FROM moving_{table} {on_conflict}"),
-                    &[],
-                )
-                .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
+                let mut writer = tx
+                    .copy_in(&format!("COPY moving_{table} FROM STDIN (FORMAT binary)"))
+                    .map_err(unavailable)?;
+                writer
+                    .write_all(&rows)
+                    .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
+                writer.finish().map_err(unavailable)?;
+                let on_conflict = if *table == "book_account" {
+                    "ON CONFLICT (account_id) DO UPDATE SET partition = EXCLUDED.partition"
+                } else {
+                    "ON CONFLICT DO NOTHING"
+                };
+                added += tx
+                    .execute(
+                        &format!("INSERT INTO {table} SELECT * FROM moving_{table} {on_conflict}"),
+                        &[],
+                    )
+                    .map_err(unavailable)?;
+            }
+            Ok(added)
+        })?;
         if let Some(partition) = from.account_row(account_id)? {
             self.place(account_id, &partition);
         }
@@ -5939,20 +6064,21 @@ impl PostgresStore {
     /// Says how many rows went.
     pub fn forget_moved_out(&self, account_id: &str) -> Result<u64> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let mut gone = 0;
-        for table in ACCOUNT_TABLES
-            .iter()
-            .filter(|table| **table != "book_entry")
-        {
-            gone += tx
-                .execute(
-                    &format!("DELETE FROM {table} WHERE account_id = $1"),
-                    &[&account_id],
-                )
-                .map_err(unavailable)?;
-        }
-        tx.commit().map_err(unavailable)?;
+        let gone = transaction::write(&mut conn, unavailable, |tx| {
+            let mut gone = 0;
+            for table in ACCOUNT_TABLES
+                .iter()
+                .filter(|table| **table != "book_entry")
+            {
+                gone += tx
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE account_id = $1"),
+                        &[&account_id],
+                    )
+                    .map_err(unavailable)?;
+            }
+            Ok(gone)
+        })?;
         self.placed
             .lock()
             .expect("placements poisoned")

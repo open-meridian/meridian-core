@@ -22,8 +22,9 @@
 //! parsed back by it. Check constraints refuse a value the wire could not have
 //! carried, 18 places and 38 digits, whoever writes it.
 
+use meridian_changes::transaction;
 use postgres::types::ToSql;
-use postgres::{GenericClient, IsolationLevel, Row, Transaction};
+use postgres::{GenericClient, Row, Transaction};
 use r2d2_postgres::PostgresConnectionManager;
 
 use crate::amounts::{Exact, Money, Quantity};
@@ -124,7 +125,7 @@ impl PostgresStore {
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.take_over(&mut *conn, by).map_err(unavailable)?;
+        let epoch = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
         self.fence.adopt(epoch);
         Ok(epoch)
     }
@@ -151,7 +152,7 @@ impl PostgresStore {
             return Ok(Timeline::Same);
         }
         let (found, identity) = CHANGES
-            .follow_timeline(&mut **conn, &self.fence, meridian_changes::member())
+            .follow_timeline(conn, &self.fence, meridian_changes::member())
             .map_err(unavailable)?;
         if let Timeline::Moved(epoch) = found {
             tracing::warn!(
@@ -187,7 +188,7 @@ impl PostgresStore {
     ) -> Result<()> {
         let mut conn = self.conn()?;
         meridian_changes::integrity::record(
-            &mut *conn,
+            &mut conn,
             CHANGES.prefix,
             scrubbed,
             member,
@@ -246,8 +247,9 @@ impl PostgresStore {
         migrations::verify(applied)
     }
 
-    /// A connection, named with the writer's epoch and the deployment's
-    /// time for the change log its writes are captured in.
+    /// A connection from the pool, on the database's current timeline. It
+    /// names nothing: a write names its epoch in its own transaction
+    /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
@@ -258,10 +260,26 @@ impl PostgresStore {
                 return Err(failed);
             }
         }
-        CHANGES
-            .prepare(&mut *conn, self.fence.epoch(), meridian_changes::now_ns())
-            .map_err(unavailable)?;
         Ok(conn)
+    }
+
+    /// One write transaction through the helper, its first statement naming
+    /// the writer's epoch and the deployment's time for the change log its
+    /// writes are captured in: named in the transaction, never on the
+    /// session, so a pooler in front of the store changes nothing (the
+    /// record-store interface, 3.7).
+    fn write_named<T>(
+        &self,
+        conn: &mut postgres::Client,
+        run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let epoch = self.fence.epoch();
+        transaction::write(conn, unavailable, |tx| {
+            CHANGES
+                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .map_err(unavailable)?;
+            run(tx)
+        })
     }
 }
 
@@ -303,97 +321,95 @@ const SYNC_STATUS_COLUMNS: &str = "account_id, external_account_id, source, stat
 impl Store for PostgresStore {
     fn open(&self, statement: Statement, cause: &Cause) -> Result<(Statement, Opened, Completion)> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-
-        // Inserted first and conditionally, so the decision is Postgres' under
-        // the unique index rather than ours across a read and a write. Two
-        // connectors sending the same statement at once cannot both open it.
-        // `currency_assumed` is not written: its request field is removed at
-        // contract 31 (C7), so a new row takes the column's default, and a
-        // row recorded before contract 31 keeps its own.
-        let inserted = tx
-            .execute(
-                "INSERT INTO statement
-                        (statement_id, source, external_statement_id, as_of_date, read_at_ns,
-                         expected_rows, account_id, external_account_id, institution,
-                         security_interest, raw_instance, raw_key)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                 ON CONFLICT (source, external_statement_id) DO NOTHING",
-                &[
-                    &statement.statement_id,
-                    &statement.source,
-                    &statement.external_statement_id,
-                    &statement.as_of_date,
-                    &statement.read_at_ns,
-                    &(statement.expected_rows as i32),
-                    &statement.account_id,
-                    &statement.external_account_id,
-                    &statement.institution,
-                    &statement.security_interest,
-                    &raw_instance(&statement.raw_record),
-                    &raw_key(&statement.raw_record),
-                ],
-            )
-            .map_err(unavailable)?;
-
-        if inserted == 1 {
-            insert_figures(&mut tx, &statement)?;
-            for (ordinal, held) in statement.provenance.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO statement_provenance (statement_id, ordinal, field, kind,
-                                                       raw_instance, raw_key, source, person, rule,
-                                                       date_basis)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        self.write_named(&mut conn, |tx| {
+            // Inserted first and conditionally, so the decision is Postgres' under
+            // the unique index rather than ours across a read and a write. Two
+            // connectors sending the same statement at once cannot both open it.
+            // `currency_assumed` is not written: its request field is removed at
+            // contract 31 (C7), so a new row takes the column's default, and a
+            // row recorded before contract 31 keeps its own.
+            let inserted = tx
+                .execute(
+                    "INSERT INTO statement
+                            (statement_id, source, external_statement_id, as_of_date, read_at_ns,
+                             expected_rows, account_id, external_account_id, institution,
+                             security_interest, raw_instance, raw_key)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     ON CONFLICT (source, external_statement_id) DO NOTHING",
                     &[
                         &statement.statement_id,
-                        &(ordinal as i32),
-                        &held.field,
-                        &held.kind,
-                        &raw_instance(&held.raw_record),
-                        &raw_key(&held.raw_record),
-                        &held.source,
-                        &held.person,
-                        &held.rule,
-                        &held.date_basis,
+                        &statement.source,
+                        &statement.external_statement_id,
+                        &statement.as_of_date,
+                        &statement.read_at_ns,
+                        &(statement.expected_rows as i32),
+                        &statement.account_id,
+                        &statement.external_account_id,
+                        &statement.institution,
+                        &statement.security_interest,
+                        &raw_instance(&statement.raw_record),
+                        &raw_key(&statement.raw_record),
                     ],
                 )
                 .map_err(unavailable)?;
+
+            if inserted == 1 {
+                insert_figures(tx, &statement)?;
+                for (ordinal, held) in statement.provenance.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO statement_provenance (statement_id, ordinal, field, kind,
+                                                           raw_instance, raw_key, source, person, rule,
+                                                           date_basis)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                        &[
+                            &statement.statement_id,
+                            &(ordinal as i32),
+                            &held.field,
+                            &held.kind,
+                            &raw_instance(&held.raw_record),
+                            &raw_key(&held.raw_record),
+                            &held.source,
+                            &held.person,
+                            &held.rule,
+                            &held.date_basis,
+                        ],
+                    )
+                    .map_err(unavailable)?;
+                }
+                let mut statement = statement;
+                // Not written (above): a statement recorded now reads false.
+                statement.currency_assumed = false;
+                // Nothing is coming, so nothing is outstanding. Marked here, in the
+                // same transaction that decides it, so a redelivery finds it done.
+                let completion = if statement.expected_rows == 0 {
+                    let change = next_change(tx, Chain::Statement, &statement.account_id)?;
+                    complete(tx, &statement.statement_id, change, cause)?;
+                    statement.completed = Some(Completed {
+                        change,
+                        cause: cause.clone(),
+                    });
+                    Completion::JustCompleted(change)
+                } else {
+                    Completion::Nothing
+                };
+                return Ok((statement, Opened::Opened, completion));
             }
-            let mut statement = statement;
-            // Not written (above): a statement recorded now reads false.
-            statement.currency_assumed = false;
-            // Nothing is coming, so nothing is outstanding. Marked here, in the
-            // same transaction that decides it, so a redelivery finds it done.
-            let completion = if statement.expected_rows == 0 {
-                let change = next_change(&mut tx, Chain::Statement, &statement.account_id)?;
-                complete(&mut tx, &statement.statement_id, change, cause)?;
-                statement.completed = Some(Completed {
-                    change,
-                    cause: cause.clone(),
-                });
-                Completion::JustCompleted(change)
-            } else {
-                Completion::Nothing
-            };
-            tx.commit().map_err(unavailable)?;
-            return Ok((statement, Opened::Opened, completion));
-        }
 
-        let row = tx
-            .query_one(
-                &format!(
-                    "SELECT {STATEMENT_COLUMNS}
-                       FROM statement WHERE source = $1 AND external_statement_id = $2"
-                ),
-                &[&statement.source, &statement.external_statement_id],
-            )
-            .map_err(unavailable)?;
-        let mut held = statement_of(&row)?;
-        held.figures = figures_of(&mut tx, &held.statement_id)?;
-        held.provenance = statement_provenance_of(&mut tx, &held.statement_id)?;
-        tx.commit().map_err(unavailable)?;
+            let row = tx
+                .query_one(
+                    &format!(
+                        "SELECT {STATEMENT_COLUMNS}
+                           FROM statement WHERE source = $1 AND external_statement_id = $2"
+                    ),
+                    &[&statement.source, &statement.external_statement_id],
+                )
+                .map_err(unavailable)?;
+            let mut held = statement_of(&row)?;
+            held.figures = figures_of(&mut **tx, &held.statement_id)?;
+            held.provenance = statement_provenance_of(&mut **tx, &held.statement_id)?;
 
-        Ok((held, Opened::AlreadyRecorded, Completion::Nothing))
+            Ok((held, Opened::AlreadyRecorded, Completion::Nothing))
+        })
     }
 
     fn statement(&self, statement_id: &str) -> Result<Option<Statement>> {
@@ -417,163 +433,162 @@ impl Store for PostgresStore {
         holding.validate()?;
 
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
+        self.write_named(&mut conn, |tx| {
+            // Locked for the length of the transaction, so two rows landing at
+            // once cannot both see themselves as the one that completed it.
+            let statement = tx
+                .query_opt(
+                    "SELECT as_of_date, expected_rows, completed_at_ns, account_id
+                       FROM statement WHERE statement_id = $1 FOR UPDATE",
+                    &[&holding.statement_id],
+                )
+                .map_err(unavailable)?
+                .ok_or_else(|| StoreError::UnknownStatement(holding.statement_id.clone()))?;
 
-        // Locked for the length of the transaction, so two rows landing at
-        // once cannot both see themselves as the one that completed it.
-        let statement = tx
-            .query_opt(
-                "SELECT as_of_date, expected_rows, completed_at_ns, account_id
-                   FROM statement WHERE statement_id = $1 FOR UPDATE",
-                &[&holding.statement_id],
-            )
-            .map_err(unavailable)?
-            .ok_or_else(|| StoreError::UnknownStatement(holding.statement_id.clone()))?;
+            let as_of: String = statement.get(0);
+            let expected: i32 = statement.get(1);
+            let already_completed: Option<i64> = statement.get(2);
+            let mut account_id: String = statement.get(3);
 
-        let as_of: String = statement.get(0);
-        let expected: i32 = statement.get(1);
-        let already_completed: Option<i64> = statement.get(2);
-        let mut account_id: String = statement.get(3);
+            // A statement is one account's: one from a plugin before v7 takes its
+            // first row's, and a row naming another is refused (W2.2).
+            if account_id.is_empty() {
+                tx.execute(
+                    "UPDATE statement SET account_id = $1 WHERE statement_id = $2",
+                    &[&holding.account_id, &holding.statement_id],
+                )
+                .map_err(unavailable)?;
+                account_id = holding.account_id.clone();
+            } else if account_id != holding.account_id {
+                return Err(StoreError::AnotherAccount {
+                    row: holding.account_id.clone(),
+                    statement: account_id,
+                });
+            }
 
-        // A statement is one account's: one from a plugin before v7 takes its
-        // first row's, and a row naming another is refused (W2.2).
-        if account_id.is_empty() {
+            let identifiers = to_json(&holding.unresolved_identifiers);
+            let (market_value, currency) = money_columns(&holding.market_value);
+            let (cost_basis, cost_basis_currency) = money_columns(&holding.cost.cost_basis);
+            let (average_cost, average_cost_currency) = money_columns(&holding.cost.average_cost);
+            let (margin_requirement, margin_requirement_currency) =
+                money_columns(&holding.cost.margin_requirement);
+            let settle_date_quantity = holding.settle_date_quantity.map(|q| q.to_string());
+            let available = holding.cost.available_quantity.map(|q| q.to_string());
+            let not_available = holding.cost.not_available_quantity.map(|q| q.to_string());
+            let raw_instance_column = raw_instance(&holding.cost.raw_record);
+            let raw_key_column = raw_key(&holding.cost.raw_record);
+            // `currency_assumed` and `also_counted_in_cash` are not written: their
+            // request fields are removed at contract 31 (C7), so a new row takes
+            // the columns' defaults, and a row recorded before contract 31 keeps
+            // its own.
+            let parameters: [&(dyn ToSql + Sync); 22] = [
+                &holding.holding_id,
+                &holding.statement_id,
+                &holding.account_id,
+                &holding.instrument_id,
+                &holding.side.as_str(),
+                &holding.quantity.to_string(),
+                &settle_date_quantity,
+                &market_value,
+                &currency,
+                &holding.escalated,
+                &identifiers,
+                &cost_basis,
+                &cost_basis_currency,
+                &average_cost,
+                &average_cost_currency,
+                &margin_requirement,
+                &margin_requirement_currency,
+                &available,
+                &not_available,
+                &holding.cost.available_basis,
+                &raw_instance_column,
+                &raw_key_column,
+            ];
             tx.execute(
-                "UPDATE statement SET account_id = $1 WHERE statement_id = $2",
-                &[&holding.account_id, &holding.statement_id],
+                "INSERT INTO holding (holding_id, statement_id, account_id, instrument_id, side,
+                                      quantity, settle_date_quantity, market_value, currency,
+                                      escalated, identifiers,
+                                      cost_basis, cost_basis_currency, average_cost,
+                                      average_cost_currency, margin_requirement,
+                                      margin_requirement_currency, available_quantity,
+                                      not_available_quantity, available_basis, raw_instance, raw_key)
+                 VALUES ($1, $2, $3, $4, $5, $6::text::numeric, $7::text::numeric,
+                         $8::text::numeric, $9, $10, $11::text::jsonb,
+                         $12::text::numeric, $13, $14::text::numeric, $15, $16::text::numeric, $17,
+                         $18::text::numeric, $19::text::numeric, $20, $21, $22)",
+                &parameters,
             )
             .map_err(unavailable)?;
-            account_id = holding.account_id.clone();
-        } else if account_id != holding.account_id {
-            return Err(StoreError::AnotherAccount {
-                row: holding.account_id.clone(),
-                statement: account_id,
-            });
-        }
+            insert_edge(
+                tx,
+                &holding.holding_id,
+                "",
+                &holding.cost.provenance,
+                &holding.cost.pending,
+            )?;
+            for (ordinal, lot) in holding.cost.lots.iter().enumerate() {
+                let (cost, cost_currency) = money_columns(&lot.cost);
+                tx.execute(
+                    "INSERT INTO holding_lot (holding_id, ordinal, quantity, cost, cost_currency,
+                                              acquired_date)
+                     VALUES ($1, $2, $3::text::numeric, $4::text::numeric, $5, $6)",
+                    &[
+                        &holding.holding_id,
+                        &(ordinal as i32),
+                        &lot.quantity.to_string(),
+                        &cost,
+                        &cost_currency,
+                        &lot.acquired_date,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            for (ordinal, held) in holding.cost.encumbrances.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO holding_encumbrance (holding_id, ordinal, kind, quantity, available,
+                                                      source_code, pledgee, held_at, segment, detail)
+                     VALUES ($1, $2, $3, $4::text::numeric, $5, $6, $7, $8, $9, $10)",
+                    &[
+                        &holding.holding_id,
+                        &(ordinal as i32),
+                        &held.kind,
+                        &held.quantity.to_string(),
+                        &held.available,
+                        &held.source_code,
+                        &held.pledgee,
+                        &held.held_at,
+                        &held.segment,
+                        &held.detail,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
 
-        let identifiers = to_json(&holding.unresolved_identifiers);
-        let (market_value, currency) = money_columns(&holding.market_value);
-        let (cost_basis, cost_basis_currency) = money_columns(&holding.cost.cost_basis);
-        let (average_cost, average_cost_currency) = money_columns(&holding.cost.average_cost);
-        let (margin_requirement, margin_requirement_currency) =
-            money_columns(&holding.cost.margin_requirement);
-        let settle_date_quantity = holding.settle_date_quantity.map(|q| q.to_string());
-        let available = holding.cost.available_quantity.map(|q| q.to_string());
-        let not_available = holding.cost.not_available_quantity.map(|q| q.to_string());
-        let raw_instance_column = raw_instance(&holding.cost.raw_record);
-        let raw_key_column = raw_key(&holding.cost.raw_record);
-        // `currency_assumed` and `also_counted_in_cash` are not written: their
-        // request fields are removed at contract 31 (C7), so a new row takes
-        // the columns' defaults, and a row recorded before contract 31 keeps
-        // its own.
-        let parameters: [&(dyn ToSql + Sync); 22] = [
-            &holding.holding_id,
-            &holding.statement_id,
-            &holding.account_id,
-            &holding.instrument_id,
-            &holding.side.as_str(),
-            &holding.quantity.to_string(),
-            &settle_date_quantity,
-            &market_value,
-            &currency,
-            &holding.escalated,
-            &identifiers,
-            &cost_basis,
-            &cost_basis_currency,
-            &average_cost,
-            &average_cost_currency,
-            &margin_requirement,
-            &margin_requirement_currency,
-            &available,
-            &not_available,
-            &holding.cost.available_basis,
-            &raw_instance_column,
-            &raw_key_column,
-        ];
-        tx.execute(
-            "INSERT INTO holding (holding_id, statement_id, account_id, instrument_id, side,
-                                  quantity, settle_date_quantity, market_value, currency,
-                                  escalated, identifiers,
-                                  cost_basis, cost_basis_currency, average_cost,
-                                  average_cost_currency, margin_requirement,
-                                  margin_requirement_currency, available_quantity,
-                                  not_available_quantity, available_basis, raw_instance, raw_key)
-             VALUES ($1, $2, $3, $4, $5, $6::text::numeric, $7::text::numeric,
-                     $8::text::numeric, $9, $10, $11::text::jsonb,
-                     $12::text::numeric, $13, $14::text::numeric, $15, $16::text::numeric, $17,
-                     $18::text::numeric, $19::text::numeric, $20, $21, $22)",
-            &parameters,
-        )
-        .map_err(unavailable)?;
-        insert_edge(
-            &mut tx,
-            &holding.holding_id,
-            "",
-            &holding.cost.provenance,
-            &holding.cost.pending,
-        )?;
-        for (ordinal, lot) in holding.cost.lots.iter().enumerate() {
-            let (cost, cost_currency) = money_columns(&lot.cost);
-            tx.execute(
-                "INSERT INTO holding_lot (holding_id, ordinal, quantity, cost, cost_currency,
-                                          acquired_date)
-                 VALUES ($1, $2, $3::text::numeric, $4::text::numeric, $5, $6)",
-                &[
-                    &holding.holding_id,
-                    &(ordinal as i32),
-                    &lot.quantity.to_string(),
-                    &cost,
-                    &cost_currency,
-                    &lot.acquired_date,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        for (ordinal, held) in holding.cost.encumbrances.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO holding_encumbrance (holding_id, ordinal, kind, quantity, available,
-                                                  source_code, pledgee, held_at, segment, detail)
-                 VALUES ($1, $2, $3, $4::text::numeric, $5, $6, $7, $8, $9, $10)",
-                &[
-                    &holding.holding_id,
-                    &(ordinal as i32),
-                    &held.kind,
-                    &held.quantity.to_string(),
-                    &held.available,
-                    &held.source_code,
-                    &held.pledgee,
-                    &held.held_at,
-                    &held.segment,
-                    &held.detail,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-
-        let settled = match holding.instrument_id.clone() {
-            None => Settled::Unresolved,
-            Some(instrument_id) => settle(&mut tx, &holding, instrument_id, &as_of, cause)?,
-        };
-
-        let received: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM holding WHERE statement_id = $1",
-                &[&holding.statement_id],
-            )
-            .map_err(unavailable)?
-            .get(0);
-
-        let completion =
-            if already_completed.is_none() && expected > 0 && received >= expected as i64 {
-                let change = next_change(&mut tx, Chain::Statement, &account_id)?;
-                complete(&mut tx, &holding.statement_id, change, cause)?;
-                Completion::JustCompleted(change)
-            } else {
-                Completion::Nothing
+            let settled = match holding.instrument_id.clone() {
+                None => Settled::Unresolved,
+                Some(instrument_id) => settle(tx, &holding, instrument_id, &as_of, cause)?,
             };
 
-        tx.commit().map_err(unavailable)?;
-        Ok((settled, completion))
+            let received: i64 = tx
+                .query_one(
+                    "SELECT count(*) FROM holding WHERE statement_id = $1",
+                    &[&holding.statement_id],
+                )
+                .map_err(unavailable)?
+                .get(0);
+
+            let completion =
+                if already_completed.is_none() && expected > 0 && received >= expected as i64 {
+                    let change = next_change(tx, Chain::Statement, &account_id)?;
+                    complete(tx, &holding.statement_id, change, cause)?;
+                    Completion::JustCompleted(change)
+                } else {
+                    Completion::Nothing
+                };
+
+            Ok((settled, completion))
+        })
     }
 
     fn counts(&self, statement_id: &str) -> Result<Counts> {
@@ -602,110 +617,105 @@ impl Store for PostgresStore {
         };
         let mut conn = self.conn()?;
         // One snapshot, so the page and the number it answers agree.
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let as_of = head(&mut tx)?;
-        let wanted = (read.limit as i64) + 1;
-        let within = within(&read.scope);
-        let since = read.since.map(|since| since as i64);
+        transaction::read(&mut conn, unavailable, |tx| {
+            let as_of = head(&mut **tx)?;
+            let wanted = (read.limit as i64) + 1;
+            let within = within(&read.scope);
+            let since = read.since.map(|since| since as i64);
 
-        // After the cursor's whole key, compared as a row, which is the order
-        // the rows come back in: a cursor of the instrument alone skipped every
-        // row in a later account whose instrument sorted before it.
-        let (after_account, after_instrument, after_side) = match &after {
-            None => (String::new(), String::new(), String::new()),
-            Some(key) => (
-                key.account_id.clone(),
-                key.instrument_id.clone(),
-                key.side.as_str().to_string(),
-            ),
-        };
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {POSITION_COLUMNS}
-                       FROM custodial_position
-                      WHERE ($1 = '' OR account_id = $1)
-                        AND ($7::text[] IS NULL OR account_id = ANY($7))
-                        AND (($8::bigint IS NULL AND NOT removed) OR sequence > $8)
-                        AND (NOT $2 OR (account_id, instrument_id, side) > ($3, $4, $5))
-                      ORDER BY account_id, instrument_id, side
-                      LIMIT $6"
+            // After the cursor's whole key, compared as a row, which is the order
+            // the rows come back in: a cursor of the instrument alone skipped every
+            // row in a later account whose instrument sorted before it.
+            let (after_account, after_instrument, after_side) = match &after {
+                None => (String::new(), String::new(), String::new()),
+                Some(key) => (
+                    key.account_id.clone(),
+                    key.instrument_id.clone(),
+                    key.side.as_str().to_string(),
                 ),
-                &[
-                    &read.account_id,
-                    &after.is_some(),
-                    &after_account,
-                    &after_instrument,
-                    &after_side,
-                    &wanted,
-                    &within,
-                    &since,
-                ],
-            )
-            .map_err(unavailable)?;
+            };
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT {POSITION_COLUMNS}
+                           FROM custodial_position
+                          WHERE ($1 = '' OR account_id = $1)
+                            AND ($7::text[] IS NULL OR account_id = ANY($7))
+                            AND (($8::bigint IS NULL AND NOT removed) OR sequence > $8)
+                            AND (NOT $2 OR (account_id, instrument_id, side) > ($3, $4, $5))
+                          ORDER BY account_id, instrument_id, side
+                          LIMIT $6"
+                    ),
+                    &[
+                        &read.account_id,
+                        &after.is_some(),
+                        &after_account,
+                        &after_instrument,
+                        &after_side,
+                        &wanted,
+                        &within,
+                        &since,
+                    ],
+                )
+                .map_err(unavailable)?;
 
-        let held: Vec<Held> = rows.iter().map(position_of).collect::<Result<_>>()?;
-        let mut positions = with_lots(&mut tx, held)?;
+            let held: Vec<Held> = rows.iter().map(position_of).collect::<Result<_>>()?;
+            let mut positions = with_lots(&mut **tx, held)?;
 
-        let more = positions.len() > read.limit;
-        positions.truncate(read.limit);
-        let next_cursor = match positions.last() {
-            Some(last) if more => last.key().cursor(),
-            _ => String::new(),
-        };
+            let more = positions.len() > read.limit;
+            positions.truncate(read.limit);
+            let next_cursor = match positions.last() {
+                Some(last) if more => last.key().cursor(),
+                _ => String::new(),
+            };
 
-        // With the first page only, so a reader going page by page sees each
-        // once.
-        let unresolved = if read.include_unresolved && after.is_none() {
-            tx.query(
-                "SELECT holding_id, statement_id, account_id, side, quantity::text,
-                        settle_date_quantity::text, market_value::text, currency,
-                        currency_assumed, escalated, identifiers::text, also_counted_in_cash,
-                        raw_instance, raw_key
-                   FROM holding
-                  WHERE instrument_id IS NULL AND ($1 = '' OR account_id = $1)
-                    AND ($2::text[] IS NULL OR account_id = ANY($2))
-                  ORDER BY holding_id",
-                &[&read.account_id, &within],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| {
-                Ok(Holding {
-                    holding_id: row.get(0),
-                    statement_id: row.get(1),
-                    account_id: row.get(2),
-                    instrument_id: None,
-                    unresolved_identifiers: from_json(row.get(10)),
-                    side: side_of(row, 3)?,
-                    quantity: quantity_of(row, 4)?,
-                    settle_date_quantity: reported_quantity_of(row, 5)?,
-                    market_value: money_of(row, 6, 7)?,
-                    currency_assumed: row.get(8),
-                    also_counted_in_cash: row.get(11),
-                    cost: Cost {
-                        raw_record: raw_of(row, 12, 13),
-                        ..Cost::default()
-                    },
-                    escalated: row.get(9),
+            // With the first page only, so a reader going page by page sees each
+            // once.
+            let unresolved = if read.include_unresolved && after.is_none() {
+                tx.query(
+                    "SELECT holding_id, statement_id, account_id, side, quantity::text,
+                            settle_date_quantity::text, market_value::text, currency,
+                            currency_assumed, escalated, identifiers::text, also_counted_in_cash,
+                            raw_instance, raw_key
+                       FROM holding
+                      WHERE instrument_id IS NULL AND ($1 = '' OR account_id = $1)
+                        AND ($2::text[] IS NULL OR account_id = ANY($2))
+                      ORDER BY holding_id",
+                    &[&read.account_id, &within],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| {
+                    Ok(Holding {
+                        holding_id: row.get(0),
+                        statement_id: row.get(1),
+                        account_id: row.get(2),
+                        instrument_id: None,
+                        unresolved_identifiers: from_json(row.get(10)),
+                        side: side_of(row, 3)?,
+                        quantity: quantity_of(row, 4)?,
+                        settle_date_quantity: reported_quantity_of(row, 5)?,
+                        market_value: money_of(row, 6, 7)?,
+                        currency_assumed: row.get(8),
+                        also_counted_in_cash: row.get(11),
+                        cost: Cost {
+                            raw_record: raw_of(row, 12, 13),
+                            ..Cost::default()
+                        },
+                        escalated: row.get(9),
+                    })
                 })
-            })
-            .collect::<Result<_>>()?
-        } else {
-            Vec::new()
-        };
-        tx.commit().map_err(unavailable)?;
+                .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
 
-        Ok(Page {
-            positions,
-            unresolved,
-            next_cursor,
-            as_of,
+            Ok(Page {
+                positions,
+                unresolved,
+                next_cursor,
+                as_of,
+            })
         })
     }
 
@@ -718,60 +728,55 @@ impl Store for PostgresStore {
             (sequence as i64, statement_id)
         };
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let as_of = head(&mut tx)?;
-        let wanted = (read.limit as i64) + 1;
-        let since = read.since.map(|since| since as i64);
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {STATEMENT_COLUMNS}
-                       FROM statement
-                      WHERE completed_at_ns IS NOT NULL
-                        AND ($1 = '' OR account_id = $1)
-                        AND ($2::text[] IS NULL OR account_id = ANY($2))
-                        AND ($3 = '' OR as_of_date = $3)
-                        AND ($4::bigint IS NULL OR completion_sequence > $4)
-                        AND (completion_sequence, statement_id) > ($5, $6)
-                      ORDER BY completion_sequence, statement_id
-                      LIMIT $7"
-                ),
-                &[
-                    &read.account_id,
-                    &within(&read.scope),
-                    &read.as_of_date,
-                    &since,
-                    &after_sequence,
-                    &after_statement,
-                    &wanted,
-                ],
-            )
-            .map_err(unavailable)?;
-        let mut statements: Vec<Statement> =
-            rows.iter().map(statement_of).collect::<Result<_>>()?;
-        let more = statements.len() > read.limit;
-        statements.truncate(read.limit);
-        let next_cursor = match statements.last() {
-            Some(last) if more => statement_cursor(last),
-            _ => String::new(),
-        };
-        let mut page = Vec::with_capacity(statements.len());
-        for mut statement in statements {
-            statement.figures = figures_of(&mut tx, &statement.statement_id)?;
-            statement.provenance = statement_provenance_of(&mut tx, &statement.statement_id)?;
-            let counts = counts_of(&mut tx, &statement.statement_id)?;
-            page.push((statement, counts));
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(StatementPage {
-            statements: page,
-            next_cursor,
-            as_of,
+        transaction::read(&mut conn, unavailable, |tx| {
+            let as_of = head(&mut **tx)?;
+            let wanted = (read.limit as i64) + 1;
+            let since = read.since.map(|since| since as i64);
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT {STATEMENT_COLUMNS}
+                           FROM statement
+                          WHERE completed_at_ns IS NOT NULL
+                            AND ($1 = '' OR account_id = $1)
+                            AND ($2::text[] IS NULL OR account_id = ANY($2))
+                            AND ($3 = '' OR as_of_date = $3)
+                            AND ($4::bigint IS NULL OR completion_sequence > $4)
+                            AND (completion_sequence, statement_id) > ($5, $6)
+                          ORDER BY completion_sequence, statement_id
+                          LIMIT $7"
+                    ),
+                    &[
+                        &read.account_id,
+                        &within(&read.scope),
+                        &read.as_of_date,
+                        &since,
+                        &after_sequence,
+                        &after_statement,
+                        &wanted,
+                    ],
+                )
+                .map_err(unavailable)?;
+            let mut statements: Vec<Statement> =
+                rows.iter().map(statement_of).collect::<Result<_>>()?;
+            let more = statements.len() > read.limit;
+            statements.truncate(read.limit);
+            let next_cursor = match statements.last() {
+                Some(last) if more => statement_cursor(last),
+                _ => String::new(),
+            };
+            let mut page = Vec::with_capacity(statements.len());
+            for mut statement in statements {
+                statement.figures = figures_of(&mut **tx, &statement.statement_id)?;
+                statement.provenance = statement_provenance_of(&mut **tx, &statement.statement_id)?;
+                let counts = counts_of(&mut **tx, &statement.statement_id)?;
+                page.push((statement, counts));
+            }
+            Ok(StatementPage {
+                statements: page,
+                next_cursor,
+                as_of,
+            })
         })
     }
 
@@ -806,281 +811,275 @@ impl Store for PostgresStore {
         cause: &Cause,
     ) -> Result<Vec<Settled>> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
+        self.write_named(&mut conn, |tx| {
+            // Locked, so a row recorded against the placeholder while this runs
+            // waits for it rather than landing beside a position already moved.
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT {POSITION_COLUMNS}
+                           FROM custodial_position WHERE instrument_id = $1 AND NOT removed
+                          ORDER BY account_id, side
+                            FOR UPDATE"
+                    ),
+                    &[&replaced_id],
+                )
+                .map_err(unavailable)?;
+            let held: Vec<Held> = rows.iter().map(position_of).collect::<Result<_>>()?;
+            let placeholders = with_lots(&mut **tx, held.clone())?
+                .into_iter()
+                .zip(held.into_iter().map(|(_, holding)| holding))
+                .collect::<Vec<_>>();
 
-        // Locked, so a row recorded against the placeholder while this runs
-        // waits for it rather than landing beside a position already moved.
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {POSITION_COLUMNS}
-                       FROM custodial_position WHERE instrument_id = $1 AND NOT removed
-                      ORDER BY account_id, side
-                        FOR UPDATE"
-                ),
-                &[&replaced_id],
-            )
-            .map_err(unavailable)?;
-        let held: Vec<Held> = rows.iter().map(position_of).collect::<Result<_>>()?;
-        let placeholders = with_lots(&mut tx, held.clone())?
-            .into_iter()
-            .zip(held.into_iter().map(|(_, holding)| holding))
-            .collect::<Vec<_>>();
+            let mut settled = Vec::new();
+            for (placeholder, holding_id) in placeholders {
+                let mut moved = CustodialPosition {
+                    instrument_id: instrument_id.to_string(),
+                    updated_at_ns: cause.committed_at_ns,
+                    ..placeholder.clone()
+                };
 
-        let mut settled = Vec::new();
-        for (placeholder, holding_id) in placeholders {
-            let mut moved = CustodialPosition {
-                instrument_id: instrument_id.to_string(),
-                updated_at_ns: cause.committed_at_ns,
-                ..placeholder.clone()
-            };
+                // Inserted first and conditionally, as `settle` does, so whether
+                // the account already holds the instrument on that side is
+                // Postgres' decision under the key rather than ours across a read
+                // and a write.
+                if insert_position(tx, &moved, holding_id.as_deref(), cause)? {
+                    moved.last_change = number(tx, &moved, cause)?;
+                    settled.push(Settled::Changed {
+                        position: moved,
+                        previous_quantity: Quantity::ZERO,
+                    });
+                } else {
+                    let row = tx
+                        .query_one(
+                            &format!(
+                                "SELECT {POSITION_COLUMNS}
+                                   FROM custodial_position
+                                  WHERE account_id = $1 AND instrument_id = $2 AND side = $3
+                                    FOR UPDATE"
+                            ),
+                            &[
+                                &moved.account_id,
+                                &moved.instrument_id,
+                                &moved.side.as_str(),
+                            ],
+                        )
+                        .map_err(unavailable)?;
+                    let standing = with_lots(&mut **tx, vec![position_of(&row)?])?
+                        .pop()
+                        .expect("one position read");
 
-            // Inserted first and conditionally, as `settle` does, so whether
-            // the account already holds the instrument on that side is
-            // Postgres' decision under the key rather than ours across a read
-            // and a write.
-            if insert_position(&mut tx, &moved, holding_id.as_deref(), cause)? {
-                moved.last_change = number(&mut tx, &moved, cause)?;
-                settled.push(Settled::Changed {
-                    position: moved,
-                    previous_quantity: Quantity::ZERO,
-                });
-            } else {
-                let row = tx
-                    .query_one(
-                        &format!(
-                            "SELECT {POSITION_COLUMNS}
-                               FROM custodial_position
-                              WHERE account_id = $1 AND instrument_id = $2 AND side = $3
-                                FOR UPDATE"
-                        ),
-                        &[
-                            &moved.account_id,
-                            &moved.instrument_id,
-                            &moved.side.as_str(),
-                        ],
-                    )
-                    .map_err(unavailable)?;
-                let standing = with_lots(&mut tx, vec![position_of(&row)?])?
-                    .pop()
-                    .expect("one position read");
-
-                if standing.removed || moved.stated_later_than(&standing) {
-                    moved.last_change = standing.last_change;
-                    update_position(&mut tx, &moved, holding_id.as_deref())?;
-                    if standing.removed || moved.differs_from(&standing) {
-                        moved.last_change = number(&mut tx, &moved, cause)?;
-                        settled.push(Settled::Changed {
-                            position: moved,
-                            previous_quantity: if standing.removed {
-                                Quantity::ZERO
-                            } else {
-                                standing.quantity
-                            },
-                        });
-                    } else {
-                        settled.push(Settled::Unchanged { position: moved });
+                    if standing.removed || moved.stated_later_than(&standing) {
+                        moved.last_change = standing.last_change;
+                        update_position(tx, &moved, holding_id.as_deref())?;
+                        if standing.removed || moved.differs_from(&standing) {
+                            moved.last_change = number(tx, &moved, cause)?;
+                            settled.push(Settled::Changed {
+                                position: moved,
+                                previous_quantity: if standing.removed {
+                                    Quantity::ZERO
+                                } else {
+                                    standing.quantity
+                                },
+                            });
+                        } else {
+                            settled.push(Settled::Unchanged { position: moved });
+                        }
                     }
                 }
+
+                // The placeholder's stays as a tombstone, numbered, so a reader of
+                // changes learns it is gone (W2.6, W3.9).
+                let mut removed = placeholder.tombstone();
+                removed.updated_at_ns = cause.committed_at_ns;
+                update_position(tx, &removed, None)?;
+                removed.last_change = number(tx, &removed, cause)?;
+                settled.push(Settled::Changed {
+                    position: removed,
+                    previous_quantity: placeholder.quantity,
+                });
             }
 
-            // The placeholder's stays as a tombstone, numbered, so a reader of
-            // changes learns it is gone (W2.6, W3.9).
-            let mut removed = placeholder.tombstone();
-            removed.updated_at_ns = cause.committed_at_ns;
-            update_position(&mut tx, &removed, None)?;
-            removed.last_change = number(&mut tx, &removed, cause)?;
-            settled.push(Settled::Changed {
-                position: removed,
-                previous_quantity: placeholder.quantity,
-            });
-        }
-
-        tx.commit().map_err(unavailable)?;
-        Ok(settled)
+            Ok(settled)
+        })
     }
 
     fn amend(&self, amendment: Amendment, cause: &Cause) -> Result<Amended> {
         amendment.validate()?;
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        if tx
-            .query_opt(
-                "SELECT 1 FROM statement WHERE statement_id = $1 FOR UPDATE",
-                &[&amendment.statement_id],
-            )
-            .map_err(unavailable)?
-            .is_none()
-        {
-            return Err(StoreError::UnknownStatement(amendment.statement_id.clone()));
-        }
-        let identifiers = to_json(&amendment.unresolved_identifiers);
-        let row = tx
-            .query_opt(
-                "SELECT holding_id FROM holding
-                  WHERE statement_id = $1 AND account_id = $2 AND side = $3
-                    AND (($4::text IS NOT NULL AND instrument_id = $4)
-                         OR ($4::text IS NULL AND instrument_id IS NULL
-                             AND identifiers = $5::text::jsonb))
-                  ORDER BY holding_id DESC LIMIT 1",
+        self.write_named(&mut conn, |tx| {
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM statement WHERE statement_id = $1 FOR UPDATE",
+                    &[&amendment.statement_id],
+                )
+                .map_err(unavailable)?
+                .is_none()
+            {
+                return Err(StoreError::UnknownStatement(amendment.statement_id.clone()));
+            }
+            let identifiers = to_json(&amendment.unresolved_identifiers);
+            let row = tx
+                .query_opt(
+                    "SELECT holding_id FROM holding
+                      WHERE statement_id = $1 AND account_id = $2 AND side = $3
+                        AND (($4::text IS NOT NULL AND instrument_id = $4)
+                             OR ($4::text IS NULL AND instrument_id IS NULL
+                                 AND identifiers = $5::text::jsonb))
+                      ORDER BY holding_id DESC LIMIT 1",
+                    &[
+                        &amendment.statement_id,
+                        &amendment.account_id,
+                        &amendment.side.as_str(),
+                        &amendment.instrument_id,
+                        &identifiers,
+                    ],
+                )
+                .map_err(unavailable)?
+                .ok_or_else(|| StoreError::NoSuchRow(amendment.describes()))?;
+            let holding_id: String = row.get(0);
+
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM holding_amendment
+                      WHERE holding_id = $1 AND contract_version = $2 AND field = $3",
+                    &[&holding_id, &amendment.contract_version, &amendment.field],
+                )
+                .map_err(unavailable)?
+                .is_some()
+            {
+                return Ok(Amended::Nothing);
+            }
+            let (raw_record, provenance, pending) =
+                edges_of(&mut **tx, std::slice::from_ref(&holding_id))?
+                    .remove(&holding_id)
+                    .unwrap_or_default();
+            let carried = Cost {
+                raw_record,
+                provenance,
+                pending,
+                ..Cost::default()
+            };
+            if amendment.already_carried(&carried) {
+                return Ok(Amended::Nothing);
+            }
+
+            // The position the row last stated, read before the amendment joins
+            // it, so what it said before is what the change is measured against.
+            let before = match &amendment.instrument_id {
+                None => None,
+                Some(instrument_id) => {
+                    let found = tx
+                        .query_opt(
+                            &format!(
+                                "SELECT {POSITION_COLUMNS}
+                                   FROM custodial_position
+                                  WHERE account_id = $1 AND instrument_id = $2 AND side = $3
+                                    AND last_holding_id = $4 AND NOT removed
+                                    FOR UPDATE"
+                            ),
+                            &[
+                                &amendment.account_id,
+                                instrument_id,
+                                &amendment.side.as_str(),
+                                &holding_id,
+                            ],
+                        )
+                        .map_err(unavailable)?;
+                    match found {
+                        None => None,
+                        Some(row) => with_lots(&mut **tx, vec![position_of(&row)?])?.pop(),
+                    }
+                }
+            };
+
+            // The record it was re-converted from, which for a raw record's
+            // backfill is the value itself.
+            let raw = amendment.raw_record.clone();
+            tx.execute(
+                "INSERT INTO holding_amendment (holding_id, contract_version, field, raw_instance,
+                                                raw_key, cause_instance_id, cause_acting_for_subject,
+                                                cause_correlation_id, cause_causation_id,
+                                                committed_at_ns)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                 &[
-                    &amendment.statement_id,
-                    &amendment.account_id,
-                    &amendment.side.as_str(),
-                    &amendment.instrument_id,
-                    &identifiers,
+                    &holding_id,
+                    &amendment.contract_version,
+                    &amendment.field,
+                    &raw_instance(&raw),
+                    &raw_key(&raw),
+                    &cause.instance_id,
+                    &cause.acting_for_subject,
+                    &cause.correlation_id,
+                    &cause.causation_id,
+                    &cause.committed_at_ns,
                 ],
             )
-            .map_err(unavailable)?
-            .ok_or_else(|| StoreError::NoSuchRow(amendment.describes()))?;
-        let holding_id: String = row.get(0);
-
-        if tx
-            .query_opt(
-                "SELECT 1 FROM holding_amendment
-                  WHERE holding_id = $1 AND contract_version = $2 AND field = $3",
-                &[&holding_id, &amendment.contract_version, &amendment.field],
-            )
-            .map_err(unavailable)?
-            .is_some()
-        {
-            tx.commit().map_err(unavailable)?;
-            return Ok(Amended::Nothing);
-        }
-        let (raw_record, provenance, pending) =
-            edges_of(&mut tx, std::slice::from_ref(&holding_id))?
-                .remove(&holding_id)
-                .unwrap_or_default();
-        let carried = Cost {
-            raw_record,
-            provenance,
-            pending,
-            ..Cost::default()
-        };
-        if amendment.already_carried(&carried) {
-            tx.commit().map_err(unavailable)?;
-            return Ok(Amended::Nothing);
-        }
-
-        // The position the row last stated, read before the amendment joins
-        // it, so what it said before is what the change is measured against.
-        let before = match &amendment.instrument_id {
-            None => None,
-            Some(instrument_id) => {
-                let found = tx
-                    .query_opt(
-                        &format!(
-                            "SELECT {POSITION_COLUMNS}
-                               FROM custodial_position
-                              WHERE account_id = $1 AND instrument_id = $2 AND side = $3
-                                AND last_holding_id = $4 AND NOT removed
-                                FOR UPDATE"
-                        ),
-                        &[
-                            &amendment.account_id,
-                            instrument_id,
-                            &amendment.side.as_str(),
-                            &holding_id,
-                        ],
-                    )
-                    .map_err(unavailable)?;
-                match found {
-                    None => None,
-                    Some(row) => with_lots(&mut tx, vec![position_of(&row)?])?.pop(),
-                }
+            .map_err(unavailable)?;
+            match amendment.field.as_str() {
+                "pending" => insert_edge(
+                    tx,
+                    &holding_id,
+                    &amendment.contract_version,
+                    &[],
+                    &amendment.pending,
+                )?,
+                "provenance" => insert_edge(
+                    tx,
+                    &holding_id,
+                    &amendment.contract_version,
+                    &amendment.provenance,
+                    &[],
+                )?,
+                _ => {}
             }
-        };
 
-        // The record it was re-converted from, which for a raw record's
-        // backfill is the value itself.
-        let raw = amendment.raw_record.clone();
-        tx.execute(
-            "INSERT INTO holding_amendment (holding_id, contract_version, field, raw_instance,
-                                            raw_key, cause_instance_id, cause_acting_for_subject,
-                                            cause_correlation_id, cause_causation_id,
-                                            committed_at_ns)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            &[
-                &holding_id,
-                &amendment.contract_version,
-                &amendment.field,
-                &raw_instance(&raw),
-                &raw_key(&raw),
-                &cause.instance_id,
-                &cause.acting_for_subject,
-                &cause.correlation_id,
-                &cause.causation_id,
-                &cause.committed_at_ns,
-            ],
-        )
-        .map_err(unavailable)?;
-        match amendment.field.as_str() {
-            "pending" => insert_edge(
-                &mut tx,
-                &holding_id,
-                &amendment.contract_version,
-                &[],
-                &amendment.pending,
-            )?,
-            "provenance" => insert_edge(
-                &mut tx,
-                &holding_id,
-                &amendment.contract_version,
-                &amendment.provenance,
-                &[],
-            )?,
-            _ => {}
-        }
-
-        let settled = match before {
-            None if amendment.instrument_id.is_none() => Settled::Unresolved,
-            None => {
-                // Not the row that last stated its position: what it says now
-                // stands beside it, and the position is unchanged.
-                let position = match &amendment.instrument_id {
-                    Some(instrument_id) => self_position(
-                        &mut tx,
-                        &amendment.account_id,
-                        instrument_id,
-                        amendment.side,
-                    )?,
-                    None => None,
-                };
-                match position {
-                    Some(position) => Settled::Unchanged { position },
-                    None => Settled::Unresolved,
-                }
-            }
-            Some(before) => {
-                let mut position = CustodialPosition {
-                    cost: amendment.applied_to(&before.cost),
-                    updated_at_ns: cause.committed_at_ns,
-                    ..before.clone()
-                };
-                if position.differs_from(&before) {
-                    tx.execute(
-                        "UPDATE custodial_position SET updated_at_ns = $1
-                          WHERE account_id = $2 AND instrument_id = $3 AND side = $4",
-                        &[
-                            &cause.committed_at_ns,
-                            &position.account_id,
-                            &position.instrument_id,
-                            &position.side.as_str(),
-                        ],
-                    )
-                    .map_err(unavailable)?;
-                    position.last_change = number(&mut tx, &position, cause)?;
-                    Settled::Changed {
-                        previous_quantity: before.quantity,
-                        position,
+            let settled = match before {
+                None if amendment.instrument_id.is_none() => Settled::Unresolved,
+                None => {
+                    // Not the row that last stated its position: what it says now
+                    // stands beside it, and the position is unchanged.
+                    let position = match &amendment.instrument_id {
+                        Some(instrument_id) => {
+                            self_position(tx, &amendment.account_id, instrument_id, amendment.side)?
+                        }
+                        None => None,
+                    };
+                    match position {
+                        Some(position) => Settled::Unchanged { position },
+                        None => Settled::Unresolved,
                     }
-                } else {
-                    Settled::Unchanged { position: before }
                 }
-            }
-        };
-        tx.commit().map_err(unavailable)?;
-        Ok(Amended::Amended(settled))
+                Some(before) => {
+                    let mut position = CustodialPosition {
+                        cost: amendment.applied_to(&before.cost),
+                        updated_at_ns: cause.committed_at_ns,
+                        ..before.clone()
+                    };
+                    if position.differs_from(&before) {
+                        tx.execute(
+                            "UPDATE custodial_position SET updated_at_ns = $1
+                              WHERE account_id = $2 AND instrument_id = $3 AND side = $4",
+                            &[
+                                &cause.committed_at_ns,
+                                &position.account_id,
+                                &position.instrument_id,
+                                &position.side.as_str(),
+                            ],
+                        )
+                        .map_err(unavailable)?;
+                        position.last_change = number(tx, &position, cause)?;
+                        Settled::Changed {
+                            previous_quantity: before.quantity,
+                            position,
+                        }
+                    } else {
+                        Settled::Unchanged { position: before }
+                    }
+                }
+            };
+            Ok(Amended::Amended(settled))
+        })
     }
 
     fn instruments_held(&self) -> Result<Vec<String>> {
@@ -1111,49 +1110,53 @@ impl Store for PostgresStore {
         // orders this against every other change: a second delivery racing
         // this one waits on the lock, then meets the unique constraint and
         // rolls back, its number with it, so there is no hole.
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let change = next_change(&mut tx, Chain::Activity, &activity.account_id)?;
-        let activity_id = activity.activity_id.clone();
-        let units = activity.units.map(|units| units.to_string());
-        let inserted = tx
-            .execute(
-                "INSERT INTO activity
-                        (activity_id, source, account_id, external_account_id,
-                         external_activity_id, trade_date, kind, instrument_id, units, record,
-                         recorded_at_ns, sequence, previous_sequence, cause_instance_id,
-                         cause_acting_for_subject, cause_correlation_id, cause_causation_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::numeric, $10, $11, $12, $13,
-                         $14, $15, $16, $17)
-                 ON CONFLICT (source, account_id, external_activity_id) DO NOTHING",
-                &[
-                    &activity_id,
-                    &activity.source,
-                    &activity.account_id,
-                    &activity.external_account_id,
-                    &activity.external_activity_id,
-                    &activity.trade_date,
-                    &activity.kind,
-                    &activity.instrument_id,
-                    &units,
-                    &activity.record,
-                    &cause.committed_at_ns,
-                    &(change.sequence as i64),
-                    &(change.previous as i64),
-                    &cause.instance_id,
-                    &cause.acting_for_subject,
-                    &cause.correlation_id,
-                    &cause.causation_id,
-                ],
-            )
-            .map_err(unavailable)?;
-        if inserted == 0 {
-            tx.rollback().map_err(unavailable)?;
+        let recorded = self.write_named(&mut conn, |tx| {
+            let change = next_change(tx, Chain::Activity, &activity.account_id)?;
+            let activity_id = activity.activity_id.clone();
+            let units = activity.units.map(|units| units.to_string());
+            let inserted = tx
+                .execute(
+                    "INSERT INTO activity
+                            (activity_id, source, account_id, external_account_id,
+                             external_activity_id, trade_date, kind, instrument_id, units, record,
+                             recorded_at_ns, sequence, previous_sequence, cause_instance_id,
+                             cause_acting_for_subject, cause_correlation_id, cause_causation_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::numeric, $10, $11, $12, $13,
+                             $14, $15, $16, $17)
+                     ON CONFLICT (source, account_id, external_activity_id) DO NOTHING",
+                    &[
+                        &activity_id,
+                        &activity.source,
+                        &activity.account_id,
+                        &activity.external_account_id,
+                        &activity.external_activity_id,
+                        &activity.trade_date,
+                        &activity.kind,
+                        &activity.instrument_id,
+                        &units,
+                        &activity.record,
+                        &cause.committed_at_ns,
+                        &(change.sequence as i64),
+                        &(change.previous as i64),
+                        &cause.instance_id,
+                        &cause.acting_for_subject,
+                        &cause.correlation_id,
+                        &cause.causation_id,
+                    ],
+                )
+                .map_err(unavailable)?;
+            if inserted == 0 {
+                tx.undo();
+                return Ok(None);
+            }
+            Ok(Some(change))
+        })?;
+        let Some(change) = recorded else {
             let held = held_activity(&mut *conn, &activity)?.ok_or_else(|| {
                 StoreError::Unavailable("an activity refused as held already is not held".into())
             })?;
             return Ok((held, Kept::AlreadyRecorded));
-        }
-        tx.commit().map_err(unavailable)?;
+        };
         Ok((
             Activity {
                 recorded: Completed {
@@ -1175,173 +1178,169 @@ impl Store for PostgresStore {
             (trade_date, sequence as i64)
         };
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
+        transaction::read(&mut conn, unavailable, |tx| {
+            let as_of = head(&mut **tx)?;
+            let wanted = (read.limit as i64) + 1;
+            let since = read.since.map(|since| since as i64);
+            // By trade date, or in the order recorded when read since a
+            // watermark, the cursor's place compared the same way.
+            let rows = match since {
+                Some(since) => tx.query(
+                    &format!(
+                        "SELECT {ACTIVITY_COLUMNS}
+                           FROM activity
+                          WHERE ($1 = '' OR account_id = $1)
+                            AND ($2::text[] IS NULL OR account_id = ANY($2))
+                            AND ($3 = '' OR trade_date >= $3)
+                            AND ($4 = '' OR trade_date <= $4)
+                            AND sequence > $5 AND sequence > $6
+                          ORDER BY sequence
+                          LIMIT $7"
+                    ),
+                    &[
+                        &read.account_id,
+                        &within(&read.scope),
+                        &read.trade_date_from,
+                        &read.trade_date_to,
+                        &since,
+                        &after_sequence,
+                        &wanted,
+                    ],
+                ),
+                None => tx.query(
+                    &format!(
+                        "SELECT {ACTIVITY_COLUMNS}
+                           FROM activity
+                          WHERE ($1 = '' OR account_id = $1)
+                            AND ($2::text[] IS NULL OR account_id = ANY($2))
+                            AND ($3 = '' OR trade_date >= $3)
+                            AND ($4 = '' OR trade_date <= $4)
+                            AND (trade_date > $5 OR (trade_date = $5 AND sequence > $6))
+                          ORDER BY trade_date, sequence
+                          LIMIT $7"
+                    ),
+                    &[
+                        &read.account_id,
+                        &within(&read.scope),
+                        &read.trade_date_from,
+                        &read.trade_date_to,
+                        &after_date,
+                        &after_sequence,
+                        &wanted,
+                    ],
+                ),
+            }
             .map_err(unavailable)?;
-        let as_of = head(&mut tx)?;
-        let wanted = (read.limit as i64) + 1;
-        let since = read.since.map(|since| since as i64);
-        // By trade date, or in the order recorded when read since a
-        // watermark, the cursor's place compared the same way.
-        let rows = match since {
-            Some(since) => tx.query(
-                &format!(
-                    "SELECT {ACTIVITY_COLUMNS}
-                       FROM activity
-                      WHERE ($1 = '' OR account_id = $1)
-                        AND ($2::text[] IS NULL OR account_id = ANY($2))
-                        AND ($3 = '' OR trade_date >= $3)
-                        AND ($4 = '' OR trade_date <= $4)
-                        AND sequence > $5 AND sequence > $6
-                      ORDER BY sequence
-                      LIMIT $7"
-                ),
-                &[
-                    &read.account_id,
-                    &within(&read.scope),
-                    &read.trade_date_from,
-                    &read.trade_date_to,
-                    &since,
-                    &after_sequence,
-                    &wanted,
-                ],
-            ),
-            None => tx.query(
-                &format!(
-                    "SELECT {ACTIVITY_COLUMNS}
-                       FROM activity
-                      WHERE ($1 = '' OR account_id = $1)
-                        AND ($2::text[] IS NULL OR account_id = ANY($2))
-                        AND ($3 = '' OR trade_date >= $3)
-                        AND ($4 = '' OR trade_date <= $4)
-                        AND (trade_date > $5 OR (trade_date = $5 AND sequence > $6))
-                      ORDER BY trade_date, sequence
-                      LIMIT $7"
-                ),
-                &[
-                    &read.account_id,
-                    &within(&read.scope),
-                    &read.trade_date_from,
-                    &read.trade_date_to,
-                    &after_date,
-                    &after_sequence,
-                    &wanted,
-                ],
-            ),
-        }
-        .map_err(unavailable)?;
-        let mut activities: Vec<Activity> = rows.iter().map(activity_of).collect::<Result<_>>()?;
-        let (re_resolutions, next_cursor) = match since {
-            // Since a watermark: the re-resolutions recorded after it, merged
-            // with the activities in the order recorded, the read's limit of
-            // the two together.
-            Some(since) => {
-                let mut re_resolutions: Vec<ReResolution> = tx
-                    .query(
-                        &format!(
-                            "SELECT {RE_RESOLUTION_COLUMNS}
-                               FROM activity_re_resolution r
-                               JOIN activity a USING (activity_id)
-                              WHERE ($1 = '' OR r.account_id = $1)
-                                AND ($2::text[] IS NULL OR r.account_id = ANY($2))
-                                AND ($3 = '' OR a.trade_date >= $3)
-                                AND ($4 = '' OR a.trade_date <= $4)
-                                AND r.sequence > $5 AND r.sequence > $6
-                              ORDER BY r.sequence
-                              LIMIT $7"
-                        ),
-                        &[
-                            &read.account_id,
-                            &within(&read.scope),
-                            &read.trade_date_from,
-                            &read.trade_date_to,
-                            &since,
-                            &after_sequence,
-                            &wanted,
-                        ],
-                    )
-                    .map_err(unavailable)?
-                    .iter()
-                    .map(re_resolution_of)
-                    .collect();
-                let mut merged: Vec<u64> = activities
-                    .iter()
-                    .map(|activity| activity.recorded.change.sequence)
-                    .chain(re_resolutions.iter().map(|re| re.recorded.change.sequence))
-                    .collect();
-                merged.sort_unstable();
-                let more = merged.len() > read.limit;
-                let last = if more {
-                    merged[read.limit - 1]
-                } else {
-                    u64::MAX
-                };
-                activities.retain(|activity| activity.recorded.change.sequence <= last);
-                re_resolutions.retain(|re| re.recorded.change.sequence <= last);
-                (
-                    re_resolutions,
-                    if more {
-                        sequence_cursor(last)
+            let mut activities: Vec<Activity> =
+                rows.iter().map(activity_of).collect::<Result<_>>()?;
+            let (re_resolutions, next_cursor) = match since {
+                // Since a watermark: the re-resolutions recorded after it, merged
+                // with the activities in the order recorded, the read's limit of
+                // the two together.
+                Some(since) => {
+                    let mut re_resolutions: Vec<ReResolution> = tx
+                        .query(
+                            &format!(
+                                "SELECT {RE_RESOLUTION_COLUMNS}
+                                   FROM activity_re_resolution r
+                                   JOIN activity a USING (activity_id)
+                                  WHERE ($1 = '' OR r.account_id = $1)
+                                    AND ($2::text[] IS NULL OR r.account_id = ANY($2))
+                                    AND ($3 = '' OR a.trade_date >= $3)
+                                    AND ($4 = '' OR a.trade_date <= $4)
+                                    AND r.sequence > $5 AND r.sequence > $6
+                                  ORDER BY r.sequence
+                                  LIMIT $7"
+                            ),
+                            &[
+                                &read.account_id,
+                                &within(&read.scope),
+                                &read.trade_date_from,
+                                &read.trade_date_to,
+                                &since,
+                                &after_sequence,
+                                &wanted,
+                            ],
+                        )
+                        .map_err(unavailable)?
+                        .iter()
+                        .map(re_resolution_of)
+                        .collect();
+                    let mut merged: Vec<u64> = activities
+                        .iter()
+                        .map(|activity| activity.recorded.change.sequence)
+                        .chain(re_resolutions.iter().map(|re| re.recorded.change.sequence))
+                        .collect();
+                    merged.sort_unstable();
+                    let more = merged.len() > read.limit;
+                    let last = if more {
+                        merged[read.limit - 1]
                     } else {
-                        String::new()
-                    },
-                )
-            }
-            // By trade date: every re-resolution of the activities answered.
-            None => {
-                let more = activities.len() > read.limit;
-                activities.truncate(read.limit);
-                let next_cursor = match activities.last() {
-                    Some(last) if more => activity_cursor(last),
-                    _ => String::new(),
-                };
-                let answered: Vec<&str> = activities
-                    .iter()
-                    .map(|activity| activity.activity_id.as_str())
-                    .collect();
-                let re_resolutions = if answered.is_empty() {
-                    Vec::new()
-                } else {
-                    tx.query(
-                        &format!(
-                            "SELECT {RE_RESOLUTION_COLUMNS}
-                               FROM activity_re_resolution r
-                               JOIN activity a USING (activity_id)
-                              WHERE r.activity_id = ANY($1)
-                              ORDER BY r.sequence"
-                        ),
-                        &[&answered],
+                        u64::MAX
+                    };
+                    activities.retain(|activity| activity.recorded.change.sequence <= last);
+                    re_resolutions.retain(|re| re.recorded.change.sequence <= last);
+                    (
+                        re_resolutions,
+                        if more {
+                            sequence_cursor(last)
+                        } else {
+                            String::new()
+                        },
                     )
-                    .map_err(unavailable)?
-                    .iter()
-                    .map(re_resolution_of)
-                    .collect()
-                };
-                (re_resolutions, next_cursor)
-            }
-        };
-        let history_from = if read.account_id.is_empty() {
-            String::new()
-        } else {
-            tx.query_opt(
-                "SELECT history_from FROM sync_status WHERE account_id = $1
-                  ORDER BY sequence DESC LIMIT 1",
-                &[&read.account_id],
-            )
-            .map_err(unavailable)?
-            .map(|row| row.get(0))
-            .unwrap_or_default()
-        };
-        tx.commit().map_err(unavailable)?;
-        Ok(ActivityPage {
-            activities,
-            re_resolutions,
-            next_cursor,
-            as_of,
-            history_from,
+                }
+                // By trade date: every re-resolution of the activities answered.
+                None => {
+                    let more = activities.len() > read.limit;
+                    activities.truncate(read.limit);
+                    let next_cursor = match activities.last() {
+                        Some(last) if more => activity_cursor(last),
+                        _ => String::new(),
+                    };
+                    let answered: Vec<&str> = activities
+                        .iter()
+                        .map(|activity| activity.activity_id.as_str())
+                        .collect();
+                    let re_resolutions = if answered.is_empty() {
+                        Vec::new()
+                    } else {
+                        tx.query(
+                            &format!(
+                                "SELECT {RE_RESOLUTION_COLUMNS}
+                                   FROM activity_re_resolution r
+                                   JOIN activity a USING (activity_id)
+                                  WHERE r.activity_id = ANY($1)
+                                  ORDER BY r.sequence"
+                            ),
+                            &[&answered],
+                        )
+                        .map_err(unavailable)?
+                        .iter()
+                        .map(re_resolution_of)
+                        .collect()
+                    };
+                    (re_resolutions, next_cursor)
+                }
+            };
+            let history_from = if read.account_id.is_empty() {
+                String::new()
+            } else {
+                tx.query_opt(
+                    "SELECT history_from FROM sync_status WHERE account_id = $1
+                      ORDER BY sequence DESC LIMIT 1",
+                    &[&read.account_id],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0))
+                .unwrap_or_default()
+            };
+            Ok(ActivityPage {
+                activities,
+                re_resolutions,
+                next_cursor,
+                as_of,
+                history_from,
+            })
         })
     }
 
@@ -1361,125 +1360,125 @@ impl Store for PostgresStore {
             record: Vec::new(),
             recorded: Completed::default(),
         };
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let Some(activity) = held_activity(&mut tx, &named)? else {
-            tx.rollback().map_err(unavailable)?;
-            return Err(StoreError::NoSuchActivity(activity_named(&re)));
-        };
-        re.activity_id = activity.activity_id.clone();
+        self.write_named(&mut conn, |tx| {
+            let Some(activity) = held_activity(&mut **tx, &named)? else {
+                tx.undo();
+                return Err(StoreError::NoSuchActivity(activity_named(&re)));
+            };
+            re.activity_id = activity.activity_id.clone();
 
-        // Numbered first, which takes the partition head's row lock and so
-        // orders this against every other change: the latest resolution is
-        // read under it, so two re-resolutions naming the same cannot both be
-        // recorded. One already recorded rolls back, its number with it.
-        let change = next_change(&mut tx, Chain::ReResolution, &re.account_id)?;
-        let latest = tx
-            .query_opt(
-                &format!(
-                    "SELECT {RE_RESOLUTION_COLUMNS}
-                       FROM activity_re_resolution r
-                       JOIN activity a USING (activity_id)
-                      WHERE r.activity_id = $1
-                      ORDER BY r.sequence DESC
-                      LIMIT 1"
-                ),
-                &[&re.activity_id],
+            // Numbered first, which takes the partition head's row lock and so
+            // orders this against every other change: the latest resolution is
+            // read under it, so two re-resolutions naming the same cannot both be
+            // recorded. One already recorded rolls back, its number with it.
+            let change = next_change(tx, Chain::ReResolution, &re.account_id)?;
+            let latest = tx
+                .query_opt(
+                    &format!(
+                        "SELECT {RE_RESOLUTION_COLUMNS}
+                           FROM activity_re_resolution r
+                           JOIN activity a USING (activity_id)
+                          WHERE r.activity_id = $1
+                          ORDER BY r.sequence DESC
+                          LIMIT 1"
+                    ),
+                    &[&re.activity_id],
+                )
+                .map_err(unavailable)?
+                .as_ref()
+                .map(re_resolution_of);
+            if already_resolved(&activity, latest.as_ref(), &re) {
+                tx.undo();
+                return Ok((re, Kept::AlreadyRecorded));
+            }
+            tx.execute(
+                "INSERT INTO activity_re_resolution
+                        (sequence, previous_sequence, activity_id, account_id, instrument_id,
+                         provenance, resolved_at_ns, recorded_at_ns, cause_instance_id,
+                         cause_acting_for_subject, cause_correlation_id, cause_causation_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                &[
+                    &(change.sequence as i64),
+                    &(change.previous as i64),
+                    &re.activity_id,
+                    &re.account_id,
+                    &re.instrument_id,
+                    &re.provenance,
+                    &re.resolved_at_ns,
+                    &cause.committed_at_ns,
+                    &cause.instance_id,
+                    &cause.acting_for_subject,
+                    &cause.correlation_id,
+                    &cause.causation_id,
+                ],
             )
-            .map_err(unavailable)?
-            .as_ref()
-            .map(re_resolution_of);
-        if already_resolved(&activity, latest.as_ref(), &re) {
-            tx.rollback().map_err(unavailable)?;
-            return Ok((re, Kept::AlreadyRecorded));
-        }
-        tx.execute(
-            "INSERT INTO activity_re_resolution
-                    (sequence, previous_sequence, activity_id, account_id, instrument_id,
-                     provenance, resolved_at_ns, recorded_at_ns, cause_instance_id,
-                     cause_acting_for_subject, cause_correlation_id, cause_causation_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-            &[
-                &(change.sequence as i64),
-                &(change.previous as i64),
-                &re.activity_id,
-                &re.account_id,
-                &re.instrument_id,
-                &re.provenance,
-                &re.resolved_at_ns,
-                &cause.committed_at_ns,
-                &cause.instance_id,
-                &cause.acting_for_subject,
-                &cause.correlation_id,
-                &cause.causation_id,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        re.recorded = Completed {
-            change,
-            cause: cause.clone(),
-        };
-        Ok((re, Kept::Recorded))
+            .map_err(unavailable)?;
+            re.recorded = Completed {
+                change,
+                cause: cause.clone(),
+            };
+            Ok((re, Kept::Recorded))
+        })
     }
 
     fn record_sync_status(&self, status: SyncStatus, cause: &Cause) -> Result<SyncStatus> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        let change = next_change(&mut tx, Chain::SyncStatus, &status.account_id)?;
-        // The connection's first: nothing is known of it before this one.
-        // Read after numbering, so under the partition's lock: two first
-        // sync statuses cannot both be the first.
-        let heard_before: bool = tx
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM sync_status
-                                 WHERE account_id = $1 AND source = $2
-                                   AND external_account_id = $3)",
+        self.write_named(&mut conn, |tx| {
+            let change = next_change(tx, Chain::SyncStatus, &status.account_id)?;
+            // The connection's first: nothing is known of it before this one.
+            // Read after numbering, so under the partition's lock: two first
+            // sync statuses cannot both be the first.
+            let heard_before: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM sync_status
+                                     WHERE account_id = $1 AND source = $2
+                                       AND external_account_id = $3)",
+                    &[
+                        &status.account_id,
+                        &status.source,
+                        &status.external_account_id,
+                    ],
+                )
+                .map_err(unavailable)?
+                .get(0);
+            let not_known_before = if heard_before {
+                String::new()
+            } else {
+                SYNC_STATUS_NOT_KNOWN_BEFORE.to_string()
+            };
+            tx.execute(
+                "INSERT INTO sync_status
+                        (sequence, previous_sequence, account_id, external_account_id, source, state,
+                         history_from, record, recorded_at_ns, cause_instance_id,
+                         cause_acting_for_subject, cause_correlation_id, cause_causation_id,
+                         not_known_before)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
                 &[
+                    &(change.sequence as i64),
+                    &(change.previous as i64),
                     &status.account_id,
-                    &status.source,
                     &status.external_account_id,
+                    &status.source,
+                    &status.state,
+                    &status.history_from,
+                    &status.record,
+                    &cause.committed_at_ns,
+                    &cause.instance_id,
+                    &cause.acting_for_subject,
+                    &cause.correlation_id,
+                    &cause.causation_id,
+                    &not_known_before,
                 ],
             )
-            .map_err(unavailable)?
-            .get(0);
-        let not_known_before = if heard_before {
-            String::new()
-        } else {
-            SYNC_STATUS_NOT_KNOWN_BEFORE.to_string()
-        };
-        tx.execute(
-            "INSERT INTO sync_status
-                    (sequence, previous_sequence, account_id, external_account_id, source, state,
-                     history_from, record, recorded_at_ns, cause_instance_id,
-                     cause_acting_for_subject, cause_correlation_id, cause_causation_id,
-                     not_known_before)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-            &[
-                &(change.sequence as i64),
-                &(change.previous as i64),
-                &status.account_id,
-                &status.external_account_id,
-                &status.source,
-                &status.state,
-                &status.history_from,
-                &status.record,
-                &cause.committed_at_ns,
-                &cause.instance_id,
-                &cause.acting_for_subject,
-                &cause.correlation_id,
-                &cause.causation_id,
-                &not_known_before,
-            ],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(SyncStatus {
-            recorded: Completed {
-                change,
-                cause: cause.clone(),
-            },
-            not_known_before,
-            ..status
+            .map_err(unavailable)?;
+            Ok(SyncStatus {
+                recorded: Completed {
+                    change,
+                    cause: cause.clone(),
+                },
+                not_known_before,
+                ..status
+            })
         })
     }
 
@@ -1493,73 +1492,68 @@ impl Store for PostgresStore {
                 (connection, sequence as i64, false)
             };
         let mut conn = self.conn()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
+        transaction::read(&mut conn, unavailable, |tx| {
+            let as_of = head(&mut **tx)?;
+            let wanted = (read.limit as i64) + 1;
+            let rows = match read.since {
+                Some(since) => tx.query(
+                    &format!(
+                        "SELECT {SYNC_STATUS_COLUMNS}
+                           FROM sync_status
+                          WHERE ($1 = '' OR account_id = $1)
+                            AND ($2::text[] IS NULL OR account_id = ANY($2))
+                            AND sequence > $3 AND sequence > $4
+                          ORDER BY sequence
+                          LIMIT $5"
+                    ),
+                    &[
+                        &read.account_id,
+                        &within(&read.scope),
+                        &(since as i64),
+                        &after_sequence,
+                        &wanted,
+                    ],
+                ),
+                // The latest of each connection, in the order of its account,
+                // source and external account.
+                None => tx.query(
+                    &format!(
+                        "SELECT {SYNC_STATUS_COLUMNS}
+                           FROM (SELECT DISTINCT ON (account_id, source, external_account_id) *
+                                   FROM sync_status
+                                  WHERE ($1 = '' OR account_id = $1)
+                                    AND ($2::text[] IS NULL OR account_id = ANY($2))
+                                  ORDER BY account_id, source, external_account_id, sequence DESC)
+                                latest
+                          WHERE $3 OR (account_id, source, external_account_id) > ($4, $5, $6)
+                          ORDER BY account_id, source, external_account_id
+                          LIMIT $7"
+                    ),
+                    &[
+                        &read.account_id,
+                        &within(&read.scope),
+                        &first,
+                        &after_account,
+                        &after_source,
+                        &after_external,
+                        &wanted,
+                    ],
+                ),
+            }
             .map_err(unavailable)?;
-        let as_of = head(&mut tx)?;
-        let wanted = (read.limit as i64) + 1;
-        let rows = match read.since {
-            Some(since) => tx.query(
-                &format!(
-                    "SELECT {SYNC_STATUS_COLUMNS}
-                       FROM sync_status
-                      WHERE ($1 = '' OR account_id = $1)
-                        AND ($2::text[] IS NULL OR account_id = ANY($2))
-                        AND sequence > $3 AND sequence > $4
-                      ORDER BY sequence
-                      LIMIT $5"
-                ),
-                &[
-                    &read.account_id,
-                    &within(&read.scope),
-                    &(since as i64),
-                    &after_sequence,
-                    &wanted,
-                ],
-            ),
-            // The latest of each connection, in the order of its account,
-            // source and external account.
-            None => tx.query(
-                &format!(
-                    "SELECT {SYNC_STATUS_COLUMNS}
-                       FROM (SELECT DISTINCT ON (account_id, source, external_account_id) *
-                               FROM sync_status
-                              WHERE ($1 = '' OR account_id = $1)
-                                AND ($2::text[] IS NULL OR account_id = ANY($2))
-                              ORDER BY account_id, source, external_account_id, sequence DESC)
-                            latest
-                      WHERE $3 OR (account_id, source, external_account_id) > ($4, $5, $6)
-                      ORDER BY account_id, source, external_account_id
-                      LIMIT $7"
-                ),
-                &[
-                    &read.account_id,
-                    &within(&read.scope),
-                    &first,
-                    &after_account,
-                    &after_source,
-                    &after_external,
-                    &wanted,
-                ],
-            ),
-        }
-        .map_err(unavailable)?;
-        let mut statuses: Vec<SyncStatus> =
-            rows.iter().map(sync_status_of).collect::<Result<_>>()?;
-        let more = statuses.len() > read.limit;
-        statuses.truncate(read.limit);
-        let next_cursor = match statuses.last() {
-            Some(last) if more => sync_status_cursor(last),
-            _ => String::new(),
-        };
-        tx.commit().map_err(unavailable)?;
-        Ok(SyncStatusPage {
-            statuses,
-            next_cursor,
-            as_of,
+            let mut statuses: Vec<SyncStatus> =
+                rows.iter().map(sync_status_of).collect::<Result<_>>()?;
+            let more = statuses.len() > read.limit;
+            statuses.truncate(read.limit);
+            let next_cursor = match statuses.last() {
+                Some(last) if more => sync_status_cursor(last),
+                _ => String::new(),
+            };
+            Ok(SyncStatusPage {
+                statuses,
+                next_cursor,
+                as_of,
+            })
         })
     }
 
@@ -1583,8 +1577,8 @@ impl Store for PostgresStore {
     }
 
     fn keep_cash_instrument(&self, resolution: &meridian_domain::money::Resolution) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO street_cash_instrument
                         (currency_code, instrument_id, resolved_at_ns, backfilled)
                  VALUES ($1, $2, $3, $4) ON CONFLICT (currency_code) DO NOTHING",
@@ -1595,7 +1589,8 @@ impl Store for PostgresStore {
                     &resolution.backfilled,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2753,15 +2748,19 @@ pub fn apply_each(
             continue;
         }
 
-        // The migration and the row recording it commit together. A failure
-        // part way leaves everything before it applied and recorded, and the
-        // one that failed neither, so running again resumes rather than
-        // repeats.
-        let mut tx = client.transaction().map_err(unavailable)?;
-        tx.batch_execute(migration.sql).map_err(unavailable)?;
-        CHANGES.capture_new_tables(&mut tx).map_err(unavailable)?;
-        migrations::record(&mut tx, migration, clock.now_ns())?;
-        tx.commit().map_err(unavailable)?;
+        // The migration and the row recording it commit together, its changes
+        // dated by the clock read in it and naming no writer (decisions/031
+        // rule 3; review A1c N1). A failure part way leaves everything before
+        // it applied and recorded, and the one that failed neither, so running
+        // again resumes rather than repeats.
+        transaction::write(&mut *client, unavailable, |tx| {
+            let at_ns = clock.now_ns();
+            CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
+            tx.batch_execute(migration.sql).map_err(unavailable)?;
+            CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
+            migrations::record(tx, migration, at_ns)?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -2796,10 +2795,10 @@ fn adopt_existing_schema(conn: &mut Connection, clock: &dyn meridian_clock::Cloc
     }
 
     let baseline = &migrations::MIGRATIONS[0];
-    let mut tx = conn.transaction().map_err(unavailable)?;
-    migrations::record(&mut tx, baseline, clock.now_ns())?;
-    tx.commit().map_err(unavailable)?;
-    Ok(())
+    transaction::write(&mut *conn, unavailable, |tx| {
+        migrations::record(tx, baseline, clock.now_ns())?;
+        Ok(())
+    })
 }
 
 fn applied_version(conn: &mut Connection) -> Result<Option<i64>> {
@@ -2841,6 +2840,6 @@ impl meridian_changes::ChangeLog for PostgresStore {
             .pool
             .get()
             .map_err(|failed| meridian_changes::ReadError::Unavailable(failed.to_string()))?;
-        CHANGES.read(&mut *conn, partition, after, most_bytes)
+        CHANGES.read(&mut conn, partition, after, most_bytes)
     }
 }

@@ -11,6 +11,11 @@ meridian-bus = { path = "../bus" }
 meridian-clock.workspace = true
 meridian-domain.workspace = true
 postgres.workspace = true
+# The async helpers (transaction.rs): the pool, the driver they run for each
+# connection, and the task COMMIT is sent from.
+deadpool-postgres.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
 prost.workspace = true
 # Integrity at rest (step 3b): each change's digest, and the scrub's report.
 sha2.workspace = true

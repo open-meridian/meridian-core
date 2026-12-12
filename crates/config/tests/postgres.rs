@@ -40,11 +40,18 @@ fn base_url() -> String {
     )
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 /// The URL that reaches a schema of this test's own, to read its tables as a
 /// database dump would, and a migrated store in it. The schema is dropped
 /// with the URL's last clone (PO 65), and answered first so a test's binding
 /// drops it after the store (review c5p L3).
 fn store_at(tag: &str) -> (Scratch, PostgresStore) {
+    clocked();
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1331,6 +1338,66 @@ fn a_database_behind_this_binary_is_waited_for_and_one_ahead_is_refused() {
     assert!(
         matches!(ahead, meridian_config::store::StoreError::SchemaAhead(_)),
         "a schema ahead of this binary is not one waiting fixes: {ahead:?}"
+    );
+}
+
+/// Re-review R2 (decisions/031 rule 3): on a store whose change log the
+/// release before installed, a migration that writes captured rows dates
+/// each change it leaves by the deployment's clock, never 0. Migration 35
+/// gives a group standing before it its backfilled record.
+#[test]
+fn a_migrations_writes_of_captured_rows_are_dated() {
+    clocked();
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let name = format!("config_dated_{}_{seq}", unique());
+    let url = Scratch::schema(&base_url(), &name);
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // The release before: every migration up to the one that gives each
+    // group its records, a user group, and the log installed.
+    client
+        .batch_execute(meridian_config::migrations::HISTORY)
+        .unwrap();
+    for migration in meridian_config::migrations::MIGRATIONS
+        .iter()
+        .take_while(|m| m.name != "each_group_change_its_own_record")
+    {
+        let mut tx = client.transaction().unwrap();
+        tx.batch_execute(migration.sql).unwrap();
+        meridian_config::migrations::record(&mut tx, migration, 1).unwrap();
+        tx.commit().unwrap();
+    }
+    client
+        .batch_execute(
+            "INSERT INTO config_user_group (user_group_id, name, logins) VALUES ('UG-1', 'Admins', '{ada}')",
+        )
+        .unwrap();
+    meridian_config::postgres::CHANGES
+        .install(&mut client)
+        .unwrap();
+
+    let store = PostgresStore::connect(&url, 2).unwrap();
+    store
+        .migrate(&meridian_clock::SystemClock)
+        .expect("migrates to this release");
+    let made: Vec<(i64, String)> = client
+        .query(
+            "SELECT committed_at_ns, kind FROM config_change
+              WHERE partition = 'config' ORDER BY sequence, ordinal",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert!(
+        made.iter()
+            .any(|(_, kind)| kind == "config_group_change.insert"),
+        "the migration backfilled the group's record: {made:?}"
+    );
+    let undated: Vec<_> = made.iter().filter(|(at, _)| *at == 0).collect();
+    assert!(
+        undated.is_empty(),
+        "the migration's changes are dated 0: {undated:?}"
     );
 }
 
@@ -2957,6 +3024,160 @@ fn a_deposed_conductors_commit_is_refused_after_a_takeover_and_takes_no_sequence
     assert_eq!(numbered, vec![(2, 1), (3, 2)]);
 }
 
+/// The `config` partition's changes after `after`: (epoch, time), and its
+/// last sequence.
+fn config_changes_after(url: &str, after: i64) -> (Vec<(i64, i64)>, i64) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let rows = client
+        .query(
+            "SELECT epoch, committed_at_ns FROM config_change
+              WHERE partition = 'config' AND sequence > $1 ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap();
+    let last: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM config_change WHERE partition = 'config'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    (
+        rows.iter().map(|row| (row.get(0), row.get(1))).collect(),
+        last,
+    )
+}
+
+/// Review A1 F1: a launch begun, ended and acknowledged, a version
+/// retired and a catalogue recorded are writes to captured tables like any
+/// other: each names its writer's epoch and the deployment's time in its
+/// own transaction, so a deposed conductor's is refused (FENCED) and the
+/// current one's changes carry its epoch and a time, never 0.
+#[test]
+fn every_launch_and_catalogue_write_names_its_writer_and_is_fenced_after_a_takeover() {
+    use meridian_domain::v1::{PluginPull, PullAcknowledgement};
+    use meridian_pb::v1::{Catalogue, DatasetDeclaration};
+    let (url, writer) = store_at("fence_named");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert!(writer
+        .record_plugin_version(&version("snaptrade", "0.1.0"))
+        .unwrap());
+    assert!(writer
+        .record_plugin_version(&version("snaptrade", "0.2.0"))
+        .unwrap());
+    let author = Author {
+        by: "local|ada".into(),
+        delegation: String::new(),
+        client: String::new(),
+        note: "a test".into(),
+        prepared_call_id: String::new(),
+    };
+    let ending = Ending {
+        prepared_call_id: Default::default(),
+        state: PluginLaunchState::Stopped,
+        by: "local|ada".into(),
+        delegation: String::new(),
+        client: String::new(),
+        note: "a test".into(),
+        at_ns: 3,
+        failure: String::new(),
+    };
+    let catalogue = |key: &str| Catalogue {
+        datasets: vec![DatasetDeclaration {
+            key: key.into(),
+            vendor: "Coinbase".into(),
+            data_types: vec!["meridian.v1.Price".into()],
+            modes: vec![1],
+            ..Default::default()
+        }],
+    };
+    let acknowledgement = PullAcknowledgement {
+        pull: Some(PluginPull {
+            listing: "open-meridian/snaptrade".into(),
+            version: "0.1.0".into(),
+            pulled_at_ns: 9,
+            ..Default::default()
+        }),
+        acknowledged_by: "local|ada".into(),
+        acknowledged_at_ns: 10,
+        note: "Kept.".into(),
+        ..Default::default()
+    };
+    let (_, before) = config_changes_after(&url, 0);
+    assert!(writer.begin_launch(&launch("snaptrade-1"), "").unwrap());
+    assert!(writer.begin_launch(&launch("snaptrade-2"), "").unwrap());
+    assert!(writer.end_launch("snaptrade-2", &ending).unwrap().is_some());
+    assert!(writer
+        .acknowledge_pull("snaptrade-1", &acknowledgement)
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .retire_plugin_version("snaptrade", "0.2.0", &author, 4)
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .record_catalogue("snaptrade-1", &catalogue("daily"), 5)
+        .unwrap());
+    let (stamped, _) = config_changes_after(&url, before);
+    assert_eq!(stamped.len(), 6, "one change each: {stamped:?}");
+    // Each wrong thing said at once, red first: the time and the fence.
+    let mut wrong = Vec::new();
+    if !stamped.iter().all(|&(epoch, at)| epoch == 1 && at != 0) {
+        wrong.push(format!(
+            "every change the writer's epoch and a time: {stamped:?}"
+        ));
+    }
+
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(
+        standby
+            .take_over(&meridian_changes::TookOver::unnamed("a test"))
+            .unwrap(),
+        2
+    );
+    let (_, held) = config_changes_after(&url, 0);
+    let mut fenced = |what: &str, refused: Option<meridian_config::store::StoreError>| match refused
+    {
+        None => wrong.push(format!("{what}: a deposed writer's write was kept")),
+        Some(refused) if !refused.to_string().contains(meridian_changes::FENCED) => {
+            wrong.push(format!("{what}: {refused}"))
+        }
+        Some(_) => {}
+    };
+    fenced(
+        "begin_launch",
+        writer.begin_launch(&launch("snaptrade-3"), "").err(),
+    );
+    // A change: the same acknowledgement again changes no row, and the
+    // trigger (WHEN OLD IS DISTINCT FROM NEW) neither fences nor logs it.
+    let again = PullAcknowledgement {
+        note: "Kept again.".into(),
+        ..acknowledgement.clone()
+    };
+    fenced(
+        "acknowledge_pull",
+        writer.acknowledge_pull("snaptrade-1", &again).err(),
+    );
+    fenced("end_live", writer.end_launch("snaptrade-1", &ending).err());
+    fenced(
+        "retire_plugin_version",
+        writer
+            .retire_plugin_version("snaptrade", "0.1.0", &author, 6)
+            .err(),
+    );
+    fenced(
+        "record_catalogue",
+        writer
+            .record_catalogue("snaptrade-1", &catalogue("hourly"), 7)
+            .err(),
+    );
+    let now = config_changes_after(&url, 0).1;
+    if now != held {
+        wrong.push(format!("nothing of them committed: {held} became {now}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn an_administrative_acts_record_is_kept_as_written() {
     // Audit logging (ruling 1084; step 3b part 4): every change table, the
@@ -3875,3 +4096,6 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
         .get(0);
     assert_eq!(logged, recorded, "every backfilled record is in the log");
 }
+
+#[path = "postgres/conformance.rs"]
+mod conformance;

@@ -18,6 +18,8 @@ from .pins import check_pins
 from .quarantine import check_quarantine
 from .shellouts import check_shellouts
 from .size import check_size
+from .transactions import check_transactions
+from .conformance import check_conformance
 from .write_paths import check_write_paths
 
 
@@ -689,6 +691,227 @@ def self_test() -> int:
                         "no stores\n\nBaseline-Change: meridian-x is no store now"], check=True)
         expect("S13: a crate leaving store_crates named in a trailer holds",
                not any("store_crates" in f for f in check_baselines(root, dict(stores, **cut), "HEAD~1")))
+
+        # S6: transactions open only through the one helper; a ratchet while
+        # the stores move; rule 1 in the helper and in what it is handed.
+        tx = dict(stores, transaction_helper="crates/h/src/transaction.rs",
+                  transactions_baseline="tools/transactions.tsv")
+        helper = "use postgres::Client;\npub fn write() { c.transaction(); c.batch_execute(\"COMMIT\"); }\n"
+        held_one = "fn f(c: &mut C) { c.transaction(); }\n#[cfg(test)]\nmod tests {\n    fn t() { c.transaction(); }\n}\n"
+        moved = ("use meridian_changes::transaction;\nfn g(c: &mut C) {\n    std::thread::sleep(d);\n"
+                 "    transaction::write(c, fail, |tx| {\n        tx.execute(\"SELECT 'https://x' -- BEGIN\", &[])\n"
+                 "    })\n}\n// c.transaction(); \"BEGIN\"\n")
+        clippy = ('disallowed-methods = [\n  "std::thread::sleep",\n  { path = "tokio::time::sleep", reason = "r" },\n'
+                  '  { path = "meridian_bus::Bus::call", reason = "r" },\n]\n')
+        change({"crates/h/src/transaction.rs": helper, "crates/x/src/s.rs": held_one, "crates/x/src/m.rs": moved,
+                "crates/h/clippy.toml": clippy, "tools/transactions.tsv": "crates/x/src/s.rs\t1\n"},
+               "the helper\n\nBaseline-Change: the transactions opened outside it, today's")
+        expect("S6 holds at its baseline; the helper, a test module, a comment and SQL text are not counted",
+               check_transactions(root, tx) == [])
+        for planted, said in (("fn f(c: &mut C) { c.transaction().unwrap(); }\n", "transaction()"),
+                              ("fn f(c: &mut C) { c\n    .build_transaction()\n    .start(); }\n", "build"),
+                              ('fn f(c: &mut C) { c.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE"); }\n', "BEGIN"),
+                              ('fn f(c: &mut C) { c.execute(r#"ROLLBACK"#, &[]); }\n', "a raw ROLLBACK"),
+                              ('fn f(c: &mut C) { let u = "https://x"; c.batch_execute("COMMIT"); }\n',
+                               "a COMMIT after a string holding //"),
+                              # Review A1 F3: any case, any statement of the
+                              # text, END and ABORT, and the path forms.
+                              ('fn f(c: &mut C) { c.batch_execute("begin"); }\n', "a lowercase begin"),
+                              ('fn f(c: &mut C) { c.batch_execute("SET x = 1; BEGIN"); }\n',
+                               "a BEGIN after another statement"),
+                              ('fn f(c: &mut C) { c.batch_execute("SET x = 1;\n  begin isolation level serializable"); }\n',
+                               "a lowercase begin on the text's next line"),
+                              ('fn f(c: &mut C) { c.batch_execute("END"); }\n', "END"),
+                              ('fn f(c: &mut C) { c.batch_execute("abort"); }\n', "a lowercase abort"),
+                              ("fn f(c: &mut C) { postgres::Client::transaction(&mut c).unwrap(); }\n",
+                               "Client::transaction as a path"),
+                              ("fn f(c: &mut C) { GenericClient::transaction(c); }\n",
+                               "GenericClient::transaction as a path"),
+                              ("fn f(t: &mut T) { Transaction::savepoint(t, \"s\"); }\n",
+                               "Transaction::savepoint as a path")):
+            write("crates/x/src/b.rs", planted)
+            expect(f"S6: {said} opened outside the helper fails",
+                   any("crates/x/src/b.rs opens or ends 1 transactions itself, above its 0" in f
+                       for f in check_transactions(root, tx)))
+        write("crates/x/src/b.rs", 'fn f() { let s = "end of the stream"; let t = "SELECT CASE WHEN a THEN 1 END";\n'
+              '    let u = "Commit failed"; let v = "BEGIN_AT"; let w = "a; begin again"; }\n')
+        expect("S6: words that only look like statements are not counted", check_transactions(root, tx) == [])
+        write("crates/x/src/b.rs", "")
+        # Review A1 F1/F3: a captured store's write to a table its log
+        # captures sits in a `write_named` closure, or in a function handed
+        # the transaction whose callers all do; a migration's are its Job's.
+        spec = ('pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured::Spec {\n'
+                '    prefix: "c",\n    tables: &["c_venue", "c_launch"],\n};\n')
+        named = (spec + "impl S {\n"
+                 "    fn write_named<T>(&self, conn: &mut C, run: impl FnOnce(&mut Tx<'_>) -> R) -> R {\n"
+                 "        transaction::write(conn, fail, |tx| { CHANGES.prepare(&mut **tx, 1, 2)?; run(tx) })\n    }\n"
+                 "    fn keep(&self) -> R {\n        self.write_named(&mut *self.conn()?, |tx| {\n"
+                 '            tx.execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n        })\n    }\n'
+                 "    fn end(&self) -> R {\n        self.write_named(&mut conn, |tx| part(tx))\n    }\n"
+                 '    fn state(&self) -> R {\n        self.conn()?.execute("UPDATE c_state SET a = 1", &[])\n    }\n'
+                 "    fn migrate(&self) -> R {\n        transaction::write(&mut conn, fail, |tx| part(tx))\n    }\n"
+                 "    fn keep_each(&self, table: &str) -> R {\n        self.write_named(&mut conn, |tx| {\n"
+                 '            tx.execute(&format!("DELETE FROM {table} WHERE a = 1"), &[])\n        })\n    }\n}\n'
+                 "fn part(tx: &mut Transaction<'_>) -> R {\n"
+                 '    tx.execute("UPDATE c_launch SET a = 2", &[])\n}\n')
+        write("crates/c/src/postgres.rs", named)
+        migrations = ('pub const MIGRATIONS: &[M] = &[M { then: Some(backfill) }];\n'
+                      'fn backfill(tx: &mut C) { tx.execute("DELETE FROM c_venue", &[]); }\n'
+                      "pub fn redact(tx: &mut Transaction<'_>) -> R {\n"
+                      '    tx.execute("UPDATE c_venue SET a = 0", &[])\n}\n')
+        write("crates/c/src/migrations.rs", migrations)
+        expect("S6: a captured store's writes in write_named, its helpers' and its migrations' hold",
+               check_transactions(root, tx) == [])
+        # Review A1c N2: a migrations.rs function is held to the caller walk
+        # as well. Reached from write_named it holds; reached from a
+        # transaction naming no writer it fails; a hook named as a value is
+        # the migration's.
+        write("crates/c/src/postgres.rs", named.replace(
+            "impl S {\n", "impl S {\n    fn hide(&self) -> R {\n"
+            "        self.write_named(&mut conn, |tx| migrations::redact(tx))\n    }\n", 1))
+        expect("S6: a migrations.rs write reached in write_named holds", check_transactions(root, tx) == [])
+        write("crates/c/src/postgres.rs", named.replace(
+            "impl S {\n", "impl S {\n    fn hide(&self) -> R {\n"
+            "        transaction::write(&mut conn, fail, |tx| migrations::redact(tx))\n    }\n", 1))
+        found = check_transactions(root, tx)
+        expect("S6: a migrations.rs write serving code reaches outside write_named fails",
+               any("crates/c/src/migrations.rs:" in f and "outside write_named" in f for f in found)
+               and len(found) == 1)
+        for planted, said in (('    fn keep_venue(&self) -> R {\n        self.conn()?\n'
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n',
+                               "an autocommit write to a captured table"),
+                              ("    fn stop(&self) -> R {\n        transaction::write(&mut conn, fail, |tx| {\n"
+                               '            tx.execute("update c_venue set a = 3", &[])\n        })\n    }\n',
+                               "a captured write in a transaction that names no writer"),
+                              ("    fn stop(&self) -> R {\n        let mut conn = self.conn()?;\n"
+                               "        part(&mut conn)\n    }\n",
+                               "a helper's captured write reached outside write_named"),
+                              # Re-review R4: a name beginning `migrat` is
+                              # exempt only where `migrate` alone reaches it,
+                              # and a table named by format! is checked.
+                              ("    pub fn migrated_venue(&self) -> R {\n        self.conn()?\n"
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n'
+                               "    fn serve(&self) -> R {\n        self.migrated_venue()\n    }\n",
+                               "a write named migrat* that serving code reaches"),
+                              ("    fn keep_any(&self, table: &str) -> R {\n        self.conn()?\n"
+                               '            .execute(&format!("INSERT INTO {table} (a) VALUES ($1)"), &[])\n    }\n',
+                               "an autocommit write to a table format! names"),
+                              # Review A1c N3: the other forms of a write.
+                              ('    fn clear(&self) -> R {\n        self.conn()?.execute("TRUNCATE c_venue", &[])\n    }\n',
+                               "a TRUNCATE of a captured table"),
+                              ('    fn clear(&self) -> R {\n        self.conn()?.execute("truncate table c_state, c_venue", &[])\n    }\n',
+                               "a TRUNCATE naming a captured table second"),
+                              ('    fn only(&self) -> R {\n        self.conn()?.execute("UPDATE ONLY c_venue SET a = 1", &[])\n    }\n',
+                               "an UPDATE ONLY of a captured table"),
+                              ('    fn schema(&self) -> R {\n'
+                               '        self.conn()?.execute("DELETE FROM public.c_venue WHERE a = 1", &[])\n    }\n',
+                               "a write to a schema-qualified captured table"),
+                              ('    fn quoted(&self) -> R {\n'
+                               '        self.conn()?.execute("INSERT INTO \\"c_venue\\" (a) VALUES ($1)", &[])\n    }\n',
+                               "a write to a quoted captured table"),
+                              ('    fn quoted_any(&self, table: &str) -> R {\n'
+                               '        self.conn()?.execute(&format!("UPDATE \\"{table}\\" SET a = 1"), &[])\n    }\n',
+                               "a write to a quoted table format! names"),
+                              ('    fn merge(&self) -> R {\n        self.conn()?\n'
+                               '            .execute("MERGE INTO c_venue USING x ON true WHEN MATCHED THEN DELETE", &[])\n    }\n',
+                               "a MERGE into a captured table"),
+                              # A method named migrate on another type: the
+                              # name is the store's only.
+                              ("    fn serve(&self) -> R {\n        Probe.migrate()\n    }\n}\nimpl Probe {\n"
+                               '    fn migrate(&self) -> R {\n        self.conn()?\n'
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n}\nimpl S {\n',
+                               "a write in a migrate of another type that serving code reaches"),
+                              ("}\nimpl Probe {\n    fn migrate_within(&self) -> R {\n        self.conn()?\n"
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n}\nimpl S {\n',
+                               "a write in a migrate_within of another type")):
+            write("crates/c/src/postgres.rs", named.replace("impl S {\n", "impl S {\n" + planted, 1))
+            found = check_transactions(root, tx)
+            expect(f"S6: {said} fails", any("crates/c/src/postgres.rs:" in f and "outside write_named" in f
+                                             for f in found) and len(found) == 1)
+        (root / "crates/c/src/postgres.rs").unlink()
+        (root / "crates/c/src/migrations.rs").unlink()
+        write("crates/x/src/s.rs", "fn f(c: &mut C) { c.transaction(); c.transaction(); }\n")
+        expect("S6: a listed file's count above its row fails", any("above its 1" in f for f in check_transactions(root, tx)))
+        write("crates/x/src/s.rs", "")
+        expect("S6: a count below its row asks for the row lowered",
+               any("below its 1" in f for f in check_transactions(root, tx)))
+        write("crates/x/src/s.rs", held_one)
+        for planted, said in (("    transaction::write(c, fail, |tx| {\n        std::thread::sleep(d);\n", "a sleep"),
+                              ("    transaction::read(c, fail, |tx| {\n        self.bus.call(&topic, &ask);\n",
+                               "a bus call"),
+                              ("    transaction::write(c, fail, |tx| {\n        tokio::time::sleep(d);\n", "a timer"),
+                              ("    self.write_named(c, |tx| {\n        std::thread::sleep(d);\n",
+                               "a sleep in a captured store's write_named"),
+                              ("    transaction::write_ending(c, fail, |tx| Ok(()), |_, commit| {\n"
+                               "        std::thread::sleep(d);\n", "a sleep where the caller ends it"),
+                              ("    transaction::write_async(pool, fail, async |tx| {\n"
+                               "        tokio::time::sleep(d).await;\n", "an async timer"),
+                              ("    transaction::read_async(pool, fail, async |tx| {\n"
+                               "        bus.call_stamped(&topic, &ask).await;\n", "an async bus call")):
+            write("crates/x/src/m.rs", "fn g(c: &mut C) {\n" + planted + "        Ok(())\n    })\n}\n")
+            expect(f"S6: {said} inside a transaction fails",
+                   any("crates/x/src/m.rs:3" in f and "inside a transaction" in f for f in check_transactions(root, tx)))
+        write("crates/x/src/m.rs", moved)
+        write("crates/h/src/transaction.rs", "use meridian_bus::Bus;\n" + helper)
+        expect("S6: the helper bringing in the bus fails",
+               any("uses meridian_bus::Bus" in f for f in check_transactions(root, tx)))
+        write("crates/h/src/transaction.rs", helper + "fn w() { std::thread::sleep(d); }\n")
+        expect("S6: the helper sleeping fails",
+               any("transaction.rs:3 uses std::thread::sleep" in f for f in check_transactions(root, tx)))
+        write("crates/h/src/transaction.rs", helper)
+        write("crates/h/clippy.toml", clippy.replace('  { path = "tokio::time::sleep", reason = "r" },\n', ""))
+        expect("S6: the helper's crate not disallowing a timer in clippy fails",
+               any("crates/h/clippy.toml does not disallow tokio::time::sleep" in f for f in check_transactions(root, tx)))
+        (root / "crates/h/clippy.toml").unlink()
+        expect("S6: the helper's crate with no clippy.toml fails",
+               any("crates/h/clippy.toml is not a file here" in f for f in check_transactions(root, tx)))
+        write("crates/h/clippy.toml", clippy)
+        write("crates/x/src/b.rs", "fn f(c: &mut C) { c.transaction(); }\n")
+        check_transactions(root, tx, write=True)
+        expect("S6: --write never raises or adds a row",
+               (root / "tools/transactions.tsv").read_text(encoding="utf-8").endswith("crates/x/src/s.rs\t1\n")
+               and "src/b.rs" not in (root / "tools/transactions.tsv").read_text(encoding="utf-8"))
+        write("crates/x/src/b.rs", "")
+        expect("S6: a helper that is not there fails rather than passing unread",
+               any("not a file here" in f for f in check_transactions(root, dict(tx, transaction_helper="crates/h/x.rs"))))
+        write("tools/transactions.tsv", "crates/x/src/s.rs\t2\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "raise\n\nBaseline-Change: a second one"],
+                       check=True)
+        expect("S6: a raised transactions row fails",
+               any("S6: tools/transactions.tsv raises crates/x/src/s.rs to 2" in f
+                   for f in check_baselines(root, tx, "HEAD~1")))
+        write("tools/transactions.tsv", "crates/x/src/s.rs\t1\n")
+        subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "lowered\n\nBaseline-Change: back"], check=True)
+
+        # S7's conformance clause: every store crate's tests run the shared
+        # store suite; one that skips it is red (the planted case).
+        write("crates/x/Cargo.toml", '[package]\nname = "meridian-x"\n')
+        expect("S7: a store crate whose tests do not run the shared suite fails",
+               any("meridian-x (crates/x) does not run the shared store suite" in f
+                   for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres.rs", "// meridian_changes::conformance::suite(&url, None);\n"
+              "fn t() { let s = \"conformance::suite(\"; }\n")
+        expect("S7: the suite named in a comment or a string is not run",
+               any("does not run the shared store suite" in f for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres.rs", "#[test]\nfn shared() {\n    meridian_changes::conformance::suite(&url, None);\n}\n")
+        # Review A1 F2: the suite runs the store's own writes, through the
+        # hook its tests implement; a call with no hook of the store's own
+        # tests the helper alone.
+        expect("S7: a store crate whose tests run the suite with no hook of their own fails",
+               any("meridian-x (crates/x) runs the shared store suite with no hook" in f
+                   for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres/conformance.rs",
+              "// impl conformance::Writes for Hook {}\nfn t() { let s = \"impl Writes for Hook\"; }\n")
+        expect("S7: a hook named in a comment or a string is no hook",
+               any("with no hook" in f for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres/conformance.rs",
+              "use meridian_changes::conformance::{self, Writes};\nstruct Hook;\nimpl Writes for Hook {}\n")
+        expect("S7: a store crate whose tests run the shared suite through its hook holds",
+               check_conformance(root, stores) == [])
+        (root / "crates/x/tests/postgres/conformance.rs").unlink()
+        expect("S7: a store_crates name with no crate fails",
+               any("no crates/*/Cargo.toml has that name" in f
+                   for f in check_conformance(root, dict(stores, store_crates=["meridian-none"]))))
 
         # S11: a non-blocking send on a write path names where its loss is
         # counted and who re-sends it; what nothing re-sends is listed.

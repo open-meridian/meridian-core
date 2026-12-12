@@ -8,6 +8,7 @@ use super::*;
 /// A store over a schema of its own, dropped with the URL's last clone
 /// (PO 65).
 fn isolated() -> (Scratch, PostgresStore) {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
     let url = Scratch::schema(&url, &unique("ins_log").replace('-', "_").to_lowercase());
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
@@ -175,6 +176,126 @@ fn a_deposed_writers_commit_is_refused_after_a_takeover_and_takes_no_sequence() 
     assert!(standby
         .read_changes("elsewhere", 0, meridian_changes::PAGE_MOST)
         .is_err());
+}
+
+/// The changes of the `instrument` partition after `after`: (epoch, time).
+fn stamped_after(url: &str, after: i64) -> Vec<(i64, i64)> {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query(
+            "SELECT epoch, committed_at_ns FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1 ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// The `instrument` partition's last sequence (0 before any).
+fn last_sequence(url: &str) -> i64 {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Review A1 F1: the reference records the store keeps (templates, the
+/// licence list, venues, calendars, date rules) are writes to captured
+/// tables like any other: each names its writer's epoch and the
+/// deployment's time in its own transaction, so a deposed writer's is
+/// refused (FENCED) and the current writer's changes carry its epoch and a
+/// time, never 0.
+#[test]
+fn every_kept_reference_record_names_its_writer_and_is_fenced_after_a_takeover() {
+    use meridian_domain::v1::{
+        CalendarRecord, DateRuleVersion, LicenceList, SecurityTemplate, VenueRecord,
+    };
+    let (url, writer) = isolated();
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let tag = unique("kept");
+    let template = |version: &str| SecurityTemplate {
+        template_id: format!("TPL-{tag}"),
+        template_version: version.into(),
+        name: "a template".into(),
+        ..Default::default()
+    };
+    let list = |version: i64| LicenceList {
+        version,
+        schemes: vec!["figi".into()],
+        ..Default::default()
+    };
+    let venue = |version: i64| VenueRecord {
+        venue_id: format!("VEN-{tag}"),
+        name: "a venue".into(),
+        version,
+        ..Default::default()
+    };
+    let calendar = |version: i64| CalendarRecord {
+        calendar_id: format!("CAL-{tag}"),
+        name: "a calendar".into(),
+        version,
+        ..Default::default()
+    };
+    let rule = |version: i64| DateRuleVersion {
+        kind: meridian_pb::v1::DateRuleKind::Settlement as i32,
+        subject: tag.clone(),
+        version,
+        ..Default::default()
+    };
+    let before = last_sequence(&url);
+    assert!(writer.keep_template(&template("1"), 5).unwrap());
+    assert!(writer.keep_licence_list(&list(1), 5).unwrap());
+    assert!(writer.keep_venue(&venue(1), 5).unwrap());
+    assert!(writer.keep_calendar(&calendar(1), 5).unwrap());
+    assert!(writer.keep_date_rule(&rule(1), 5).unwrap());
+    let stamped = stamped_after(&url, before);
+    assert_eq!(stamped.len(), 5, "one change each: {stamped:?}");
+    // Each wrong thing said at once, red first: the time and the fence.
+    let mut wrong = Vec::new();
+    if !stamped.iter().all(|&(epoch, at)| epoch == 1 && at != 0) {
+        wrong.push(format!(
+            "every change the writer's epoch and a time: {stamped:?}"
+        ));
+    }
+
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(
+        standby
+            .take_over(&meridian_changes::TookOver::unnamed("a test"))
+            .unwrap(),
+        2
+    );
+    let held = last_sequence(&url);
+    let mut fenced =
+        |what: &str, refused: Option<meridian_instrument::store::StoreError>| match refused {
+            None => wrong.push(format!("{what}: a deposed writer's write was kept")),
+            Some(refused) if !refused.to_string().contains(meridian_changes::FENCED) => {
+                wrong.push(format!("{what}: {refused}"))
+            }
+            Some(_) => {}
+        };
+    fenced(
+        "keep_template",
+        writer.keep_template(&template("2"), 6).err(),
+    );
+    fenced(
+        "keep_licence_list",
+        writer.keep_licence_list(&list(2), 6).err(),
+    );
+    fenced("keep_venue", writer.keep_venue(&venue(2), 6).err());
+    fenced("keep_calendar", writer.keep_calendar(&calendar(2), 6).err());
+    fenced("keep_date_rule", writer.keep_date_rule(&rule(2), 6).err());
+    let now = last_sequence(&url);
+    if now != held {
+        wrong.push(format!("nothing of them committed: {held} became {now}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -506,4 +627,173 @@ fn a_migration_on_a_logged_store_leaves_its_rows_in_the_log() {
     .unwrap();
     CHANGES.install(&mut client).unwrap();
     CHANGES.check_follows(&mut client, &before).unwrap();
+}
+
+/// Re-review R2 (decisions/031 rule 3): a migration that rewrites captured
+/// rows dates each change it leaves by the deployment's clock, never 0. A
+/// free-text class is rewritten to the enum's, and the record holding it
+/// sourced, both by the migration.
+#[test]
+fn a_migrations_rewrite_of_captured_rows_is_dated() {
+    let (url, store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let id = unique("INS-CLASSED");
+    client
+        .execute(
+            "INSERT INTO instrument (instrument_id, asset_class, version, valid_from_ns, \
+             record_time_ns) VALUES ($1, 'EQUITY', 1, 0, 0)",
+            &[&id],
+        )
+        .unwrap();
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    store.migrate(&meridian_clock::SystemClock).unwrap();
+    assert_eq!(
+        store.by_id(&id).unwrap().unwrap().asset_class,
+        "ASSET_CLASS_EQUITY"
+    );
+    let made: Vec<(i64, String)> = client
+        .query(
+            "SELECT committed_at_ns, kind FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1 ORDER BY sequence, ordinal",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert!(
+        made.iter().any(|(_, kind)| kind == "instrument.update"),
+        "the migration rewrote the class: {made:?}"
+    );
+    let undated: Vec<_> = made.iter().filter(|(at, _)| *at == 0).collect();
+    assert!(
+        undated.is_empty(),
+        "the migration's changes are dated 0: {undated:?}"
+    );
+}
+
+/// A clock a whole second later at each reading, so a transaction that
+/// reads it is told apart from one that reused an earlier reading.
+struct Ticking(std::sync::atomic::AtomicI64);
+
+impl meridian_clock::Clock for Ticking {
+    fn now_ns(&self) -> i64 {
+        self.0.fetch_add(1_000_000_000, Ordering::SeqCst)
+    }
+}
+
+/// Review A1c N6 (decisions/031 rule 3, never back-dated): each of the
+/// migration's transactions is dated by the clock read in it, so every
+/// change it leaves is dated between a reading taken before `migrate` and
+/// one after, and a transaction that commits later is dated later. Two
+/// free-text classes and two records with no history: the class rewrites
+/// and the sourcing, a transaction each.
+#[test]
+fn each_of_a_migrations_transactions_is_dated_as_it_runs() {
+    let (url, store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for class in ["EQUITY", "BOND"] {
+        client
+            .execute(
+                "INSERT INTO instrument (instrument_id, asset_class, version, valid_from_ns, \
+                 record_time_ns) VALUES ($1, $2, 1, 0, 0)",
+                &[&unique("INS-DATED"), &class],
+            )
+            .unwrap();
+    }
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let clock = Ticking(std::sync::atomic::AtomicI64::new(
+        meridian_clock::Clock::now_ns(&meridian_clock::SystemClock),
+    ));
+    let before = meridian_clock::Clock::now_ns(&clock);
+    store.migrate(&clock).unwrap();
+    let since = meridian_clock::Clock::now_ns(&clock);
+    let made: Vec<(i64, i64, String)> = client
+        .query(
+            "SELECT sequence, committed_at_ns, kind FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1 ORDER BY sequence, ordinal",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert!(
+        made.iter().any(|(_, _, kind)| kind == "instrument.update")
+            && made
+                .iter()
+                .any(|(_, _, kind)| kind == "instrument_version.insert"),
+        "the migration rewrote the classes and sourced the records: {made:?}"
+    );
+    let outside: Vec<_> = made
+        .iter()
+        .filter(|(_, at, _)| *at < before || *at > since)
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "dated outside the migration ({before} to {since}): {outside:?}"
+    );
+    let mut dated: Vec<(i64, i64)> = made.iter().map(|(seq, at, _)| (*seq, *at)).collect();
+    dated.dedup();
+    for pair in dated.windows(2) {
+        assert!(
+            pair[1].1 > pair[0].1,
+            "a later transaction of the migration is dated no later than the one before: {dated:?}"
+        );
+    }
+}
+
+/// Review A1c N4: the class rewrites are a transaction per class, so no
+/// one change grows with the table and the log's head is held for one
+/// class's statement at a time. Two free-text classes, two changes.
+#[test]
+fn a_migration_rewrites_each_class_in_a_transaction_of_its_own() {
+    let (url, store) = isolated();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for class in ["EQUITY", "BOND"] {
+        let id = unique("LCL-CLASSED");
+        client
+            .execute(
+                "INSERT INTO instrument_placeholder (placeholder_id, identifier_key, asset_class, \
+                 as_of_ns, minted_at_ns) VALUES ($1, $1, $2, 0, 0)",
+                &[&id, &class],
+            )
+            .unwrap();
+    }
+    let after: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM instrument_change WHERE partition = 'instrument'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    store.migrate(&meridian_clock::SystemClock).unwrap();
+    let rewrites: Vec<i64> = client
+        .query(
+            "SELECT DISTINCT sequence FROM instrument_change
+              WHERE partition = 'instrument' AND sequence > $1
+                AND kind = 'instrument_placeholder.update' ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        rewrites.len(),
+        2,
+        "two classes rewritten, a change each: sequences {rewrites:?}"
+    );
 }

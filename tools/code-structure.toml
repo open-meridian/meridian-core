@@ -43,6 +43,13 @@ clock_baseline = "tools/clock-baseline.tsv"
 store_crates = ["meridian-bor", "meridian-lake", "meridian-street", "meridian-instrument", "meridian-config"]
 blocking_baseline = "tools/blocking-baseline.tsv"
 
+# S6: transactions open only through the one helper (transaction::write and
+# transaction::read), in every crate's shipped code; each file still opening
+# its own counted in transactions_baseline, a ratchet as blocking_baseline
+# is, lowered as each store moves onto the helper.
+transaction_helper = "crates/changes/src/transaction.rs"
+transactions_baseline = "tools/transactions-baseline.tsv"
+
 # S11: the write paths, where a non-blocking send or acquire names where its
 # loss is counted and who re-sends it (`// S11: counted <where>; re-sent by
 # <who>`). A module leaves the list only with a `Baseline-Change:` line naming

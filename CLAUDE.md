@@ -78,6 +78,14 @@ tools/code-structure.toml and the files it names.
   with `Size-Exception: <path>: <reason>`; a new file over 1,500 lines, or one
   crossing it, is split. A file `size_interim` holds stays at its lines.
   Generated files are exempt.
+- **S6 transactions in one place:** `make check-transactions`. A
+  transaction opens only through `meridian_changes::transaction` (`write`,
+  `read`), which begins and ends it; no other shipped code calls
+  `.transaction()`, `.build_transaction()` or `.savepoint(..)` or sends
+  `BEGIN`, `COMMIT` or `ROLLBACK`. The files that still do are counted in
+  tools/transactions-baseline.tsv, a ratchet lowered as each store moves.
+  The helper uses no bus, HTTP or timer, and no closure handed to it sleeps
+  or calls the bus.
 - **S7 tests carry their weight:** `make check-failing-first`. A `fix-` branch
   carries `Failing-First: <file>::<test name>`; a merge queue's run reads its
   pull request's branch. `make check-quarantine`: a test held out of the runs

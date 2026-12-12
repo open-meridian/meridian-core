@@ -1,0 +1,18 @@
+# Rule 1 of the record-store interface (3.6): a connection is held only while
+# its own statements run, so nothing in a transaction waits on a timer, the
+# bus or HTTP. S6's module check holds it for every closure handed to the
+# helper (tools/structure/transactions.py); this holds it in the helper's own
+# crate, crate-wide (coordinator, 2026-12-11), each site that waits outside a
+# transaction marked with its reason. Clippy reads the file nearest a crate's
+# manifest, so it binds meridian-changes alone.
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "a held connection waits on nothing but its own statements (rule 1)" },
+  { path = "tokio::time::sleep", reason = "a held connection waits on nothing but its own statements (rule 1)" },
+  { path = "tokio::time::sleep_until", reason = "a held connection waits on nothing but its own statements (rule 1)" },
+  { path = "meridian_bus::Bus::call", reason = "a transaction never awaits the bus (rule 1)" },
+  { path = "meridian_bus::Bus::call_for", reason = "a transaction never awaits the bus (rule 1)" },
+  { path = "meridian_bus::Bus::call_stamped", reason = "a transaction never awaits the bus (rule 1)" },
+  { path = "reqwest::Client::execute", reason = "a transaction never awaits HTTP (rule 1)", allow-invalid = true },
+  { path = "reqwest::RequestBuilder::send", reason = "a transaction never awaits HTTP (rule 1)", allow-invalid = true },
+  { path = "reqwest::blocking::RequestBuilder::send", reason = "a transaction never awaits HTTP (rule 1)", allow-invalid = true },
+]

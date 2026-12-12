@@ -417,3 +417,27 @@ fn a_pool_keeps_two_connections_idle_and_still_opens_its_size_under_load() {
     let none = pool::<Counted>(0).build(Counted::default()).unwrap();
     assert_eq!(none.max_size(), 1);
 }
+
+/// Review A1 F4: a COMMIT's error is a refusal only where its SQLSTATE says
+/// nothing committed (M3 5.2): a serialization failure, a deadlock, a
+/// transaction integrity violation, a constraint. Anything else, 40003
+/// (statement completion unknown) among them, is not known: a refusal
+/// there would have the act re-sent under a new key, and a change that
+/// landed doubled.
+#[test]
+fn a_commit_is_refused_only_where_its_sqlstate_says_nothing_committed() {
+    use tokio_postgres::error::SqlState;
+    for refused in ["40001", "40P01", "40002", "23505", "23503", "23514"] {
+        assert!(
+            transaction::not_committed(Some(&SqlState::from_code(refused))),
+            "{refused} is a refusal"
+        );
+    }
+    for not_known in ["40003", "40000", "57P01", "08006", "XX000"] {
+        assert!(
+            !transaction::not_committed(Some(&SqlState::from_code(not_known))),
+            "{not_known} is not known"
+        );
+    }
+    assert!(!transaction::not_committed(None), "no SQLSTATE: not known");
+}
