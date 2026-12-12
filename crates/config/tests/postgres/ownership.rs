@@ -389,10 +389,16 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
         call(&mut client, CONTROL_TIMELINE, None, 1, 3),
         Raise::Won(3)
     );
-    assert!(landed(&mut client, 3).unwrap(), "the raise to 3 landed");
-    assert!(!landed(&mut client, 4).unwrap(), "no raise to 4 was made");
     assert!(
-        !landed(&mut client, 2).unwrap(),
+        landed(&mut client, 3, None).unwrap(),
+        "the raise to 3 landed"
+    );
+    assert!(
+        !landed(&mut client, 4, None).unwrap(),
+        "no raise to 4 was made"
+    );
+    assert!(
+        !landed(&mut client, 2, None).unwrap(),
         "a generation the record skipped never became"
     );
 
@@ -409,7 +415,7 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
         other => panic!("a call on an ended session is not known, not {other:?}"),
     }
     assert!(
-        !landed(&mut client, 4).unwrap(),
+        !landed(&mut client, 4, None).unwrap(),
         "read back: it did not land"
     );
 }
@@ -465,7 +471,7 @@ fn the_read_back_waits_for_a_raise_still_in_flight() {
                 .unwrap()
                 .get(0);
             pid_sent.send(own).unwrap();
-            landed(&mut reader, 3).unwrap()
+            landed(&mut reader, 3, None).unwrap()
         })
     };
     let reader_pid: i32 = pid.recv().unwrap();
@@ -492,6 +498,9 @@ fn the_read_back_waits_for_a_raise_still_in_flight() {
 struct Path {
     port: u16,
     cut: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, what the caller sends is kept here, not passed on.
+    held: Arc<std::sync::atomic::AtomicBool>,
+    kept: Arc<std::sync::Mutex<Vec<u8>>>,
     caller: Arc<std::sync::Mutex<Option<std::net::TcpStream>>>,
     server: Arc<std::sync::Mutex<Option<std::net::TcpStream>>>,
 }
@@ -510,11 +519,14 @@ impl Path {
         let path = Path {
             port: listener.local_addr().unwrap().port(),
             cut: Arc::default(),
+            held: Arc::default(),
+            kept: Arc::default(),
             caller: Arc::default(),
             server: Arc::default(),
         };
         let (cut, caller_kept, server_kept) =
             (path.cut.clone(), path.caller.clone(), path.server.clone());
+        let (held, kept) = (path.held.clone(), path.kept.clone());
         std::thread::spawn(move || {
             let (caller, _) = listener.accept().unwrap();
             let server = std::net::TcpStream::connect((host.as_str(), port)).unwrap();
@@ -525,6 +537,15 @@ impl Path {
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 while let Ok(read @ 1..) = from_caller.read(&mut buf) {
+                    // Held: a statement's prepare is passed on, and from
+                    // its run (a Bind, which begins its own write) on,
+                    // everything is kept.
+                    let mut keeping = kept.lock().unwrap();
+                    if held.load(Ordering::SeqCst) && (!keeping.is_empty() || buf[0] == b'B') {
+                        keeping.extend_from_slice(&buf[..read]);
+                        continue;
+                    }
+                    drop(keeping);
                     if to_server.write_all(&buf[..read]).is_err() {
                         break;
                     }
@@ -562,6 +583,28 @@ impl Path {
         through
     }
 
+    /// Keep what the caller sends from its next statement's run on: sent,
+    /// and not yet run.
+    fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    /// How much the caller has sent while held.
+    fn kept(&self) -> usize {
+        self.kept.lock().unwrap().len()
+    }
+
+    /// Pass on what was kept: it reaches the caller's session, if that
+    /// session is still there.
+    fn release(&self) {
+        use std::io::Write;
+        self.held.store(false, Ordering::SeqCst);
+        let kept = std::mem::take(&mut *self.kept.lock().unwrap());
+        if let Some(mut server) = self.server.lock().unwrap().as_ref() {
+            let _ = server.write_all(&kept);
+        }
+    }
+
     /// Lose every answer from now on: the caller's side closed, the
     /// server's left open.
     fn cut(&self) {
@@ -586,7 +629,7 @@ impl Drop for Path {
 /// known, never won or refused; the read-back says it landed.
 #[test]
 fn a_raise_that_landed_with_its_answer_lost_is_read_back_as_landed() {
-    use meridian_changes::generation::{call, landed, Raise, CONTROL_TIMELINE};
+    use meridian_changes::generation::{call, landed, session, Raise, CONTROL_TIMELINE};
     let (url, _store) = store_at("own_answer_lost");
     let mut watch = client(&url);
     // The row held, so the raise, once sent, waits until the test lets it on.
@@ -597,16 +640,13 @@ fn a_raise_that_landed_with_its_answer_lost_is_read_back_as_landed() {
 
     let path = Path::to(&url);
     let mut caller = self::client(&path.url(&url));
-    let caller_pid: i32 = caller
-        .query_one("SELECT pg_backend_pid()", &[])
-        .unwrap()
-        .get(0);
+    let sent_on = session(&mut caller).unwrap();
     let calling = std::thread::spawn(move || call(&mut caller, CONTROL_TIMELINE, None, 1, 2));
     waits(
         &mut watch,
         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                          WHERE pid = $1 AND wait_event_type = 'Lock')",
-        &[&caller_pid],
+        &[&sent_on.pid],
         || false,
     );
     path.cut();
@@ -614,12 +654,71 @@ fn a_raise_that_landed_with_its_answer_lost_is_read_back_as_landed() {
         Raise::NotKnown(_) => {}
         other => panic!("a call whose answer was lost is not known, not {other:?}"),
     }
-    // Let the raise on: it commits, its answer dropped on the way.
+    // Let the raise on: it commits, its answer dropped on the way. The
+    // read-back ends the session it was sent on, so it is read once that
+    // raise has committed (or its session is gone), never before: a raise
+    // woken and not yet holding the row again would be ended unrun
+    // (review-b1-pr1 F6).
     held.rollback().unwrap();
+    waits(
+        &mut watch,
+        "SELECT EXISTS (SELECT 1 FROM ownership_change
+                         WHERE what = 'generation' AND became = '2')
+             OR NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+        &[&sent_on.pid],
+        || false,
+    );
     assert!(
-        landed(&mut watch, 2).unwrap(),
+        landed(&mut watch, 2, Some(&sent_on)).unwrap(),
         "read back: the raise to 2 landed"
     );
     assert_eq!(generation(&mut watch).0, 2);
     assert_eq!(changes(&mut watch).len(), 1);
+}
+
+/// review-b1-pr1 F5(b): a raise sent whose session has not yet run it, its
+/// answer lost. The read-back cannot be overtaken by it: the read-back
+/// ends the lost session first, so a raise not yet run never runs, and
+/// what the read-back answers stays true.
+#[test]
+fn a_raise_sent_but_not_yet_run_cannot_land_after_its_read_back() {
+    use meridian_changes::generation::{call, landed, session, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_not_yet_run");
+    let mut watch = client(&url);
+    let path = Path::to(&url);
+    let mut caller = self::client(&path.url(&url));
+    let sent_on = session(&mut caller).unwrap();
+    path.hold();
+    let calling = std::thread::spawn(move || call(&mut caller, CONTROL_TIMELINE, None, 1, 2));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while path.kept() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the raise was never sent"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    path.cut();
+    match calling.join().unwrap() {
+        Raise::NotKnown(_) => {}
+        other => panic!("a call whose answer was lost is not known, not {other:?}"),
+    }
+    let answered = landed(&mut watch, 2, Some(&sent_on)).unwrap();
+    // The raise reaches its session now, if the session is still there.
+    path.release();
+    waits(
+        &mut watch,
+        "SELECT EXISTS (SELECT 1 FROM ownership_change
+                         WHERE what = 'generation' AND became = '2')
+             OR NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+        &[&sent_on.pid],
+        || false,
+    );
+    let held = generation(&mut watch).0;
+    assert_eq!(
+        answered,
+        held == 2,
+        "read back as landed: {answered}; the record's generation after: {held}"
+    );
+    assert!(!answered, "the raise was never run before its read-back");
 }

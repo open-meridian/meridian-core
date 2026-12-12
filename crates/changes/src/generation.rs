@@ -11,7 +11,13 @@
 //! SQLSTATE P0001 with [`REFUSED`] before its words), or not known (anything
 //! else: the connection lost or the session ended during the COMMIT, which
 //! can leave the raise committed). A caller never retries a not-known call
-//! blind: it reads back ([`landed`]) and holds nothing until it has.
+//! blind: it reads back ([`landed`]) and holds nothing until it has. It
+//! reads the session the call is sent on first ([`session`]), and the
+//! read-back ends that session before it reads, so a raise sent and not yet
+//! run cannot land after the read-back has answered (review-b1-pr1 F5).
+//!
+//! Every error says which statement it was: a statement timeout is not
+//! known, and names the statement that ran past it.
 
 /// Every refusal of the raise function begins with this.
 pub const REFUSED: &str = "generation raise refused:";
@@ -19,6 +25,32 @@ pub const REFUSED: &str = "generation raise refused:";
 /// The cause of a raise by a member that found the control database on a
 /// new timeline (M2 6.4).
 pub const CONTROL_TIMELINE: &str = "control-timeline";
+
+/// How long a read-back waits for a lost call's session to end once told
+/// to (a candidate figure; within a serving session's statement timeout).
+pub const SESSION_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The session a call is sent on: its backend's process and when it began,
+/// so a read-back ends that session and never another that took its pid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub pid: i32,
+    began: String,
+}
+
+/// The session `client` is on, read before a call is sent on it.
+pub fn session(client: &mut postgres::Client) -> Result<Session, String> {
+    client
+        .query_one(
+            "SELECT pid, backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .map(|row| Session {
+            pid: row.get(0),
+            began: row.get(1),
+        })
+        .map_err(|failed| format!("the read of the call's session: {}", said(&failed)))
+}
 
 /// How a call of the raise function came back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +64,8 @@ pub enum Raise {
 }
 
 /// Call the raise function for `cause` (and a restore's ID) from the
-/// generation the caller read, `expected`, with g' as its floor.
+/// generation the caller read, `expected`, with g' as its floor. Read the
+/// client's [`session`] before, for the read-back of a call not known.
 pub fn call(
     client: &mut postgres::Client,
     cause: &str,
@@ -51,7 +84,7 @@ pub fn call(
                 Ok(written) => Raise::Won(written),
                 Err(_) => Raise::NotKnown(format!("the raise answered generation {written}")),
             },
-            Err(failed) => Raise::NotKnown(said(&failed)),
+            Err(failed) => Raise::NotKnown(format!("{CALLED}: {}", said(&failed))),
         },
         Err(failed) => match failed.as_db_error() {
             Some(db)
@@ -60,10 +93,13 @@ pub fn call(
             {
                 Raise::Refused(db.message().to_string())
             }
-            _ => Raise::NotKnown(said(&failed)),
+            _ => Raise::NotKnown(format!("{CALLED}: {}", said(&failed))),
         },
     }
 }
+
+/// The call's statement, as its errors name it.
+const CALLED: &str = "the raise (SELECT ownership_raise_generation)";
 
 /// The record's generation now.
 pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error> {
@@ -77,16 +113,32 @@ pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error>
 /// Whether a raise to `generation` landed: the row holds it or more, and a
 /// change row says the generation became it.
 ///
-/// The row is read `FOR SHARE` first, which waits for a raise still in
-/// flight (its COMMIT not yet answered) to settle, within the session's
-/// statement timeout; a timeout is an error, so the raise stays not known.
-/// The change row is read in a statement of its own after, so it sees what
-/// that raise committed (M2 2.3: hold nothing until it has; review-b1-pr1
-/// F5).
-pub fn landed(client: &mut postgres::Client, generation: u32) -> Result<bool, postgres::Error> {
+/// Where the call's answer was lost, `lost` is the session it was sent on
+/// ([`session`]), and is ended first, waiting at most
+/// [`SESSION_ENDS_WITHIN`] for it to go: a raise sent and not yet run then
+/// never runs, and one that ran has committed or rolled back (review-b1-pr1
+/// F5). The row is read `FOR SHARE` then, which waits for a raise still in
+/// flight on another session to settle, within the session's statement
+/// timeout. The change row is read in a statement of its own after, so it
+/// sees what that raise committed (M2 2.3: hold nothing until it has). Any
+/// error, a timeout too, leaves the raise not known and names the statement.
+pub fn landed(
+    client: &mut postgres::Client,
+    generation: u32,
+    lost: Option<&Session>,
+) -> Result<bool, String> {
+    if let Some(lost) = lost {
+        end(client, lost)?;
+    }
     let floor = i64::from(generation);
     let held: i32 = client
-        .query_one("SELECT generation FROM ownership_generation FOR SHARE", &[])?
+        .query_one("SELECT generation FROM ownership_generation FOR SHARE", &[])
+        .map_err(|failed| {
+            format!(
+                "the read-back's read of the record (SELECT ... FOR SHARE): {}",
+                said(&failed)
+            )
+        })?
         .get(0);
     if i64::from(held) < floor {
         return Ok(false);
@@ -98,6 +150,38 @@ pub fn landed(client: &mut postgres::Client, generation: u32) -> Result<bool, po
             &[&floor],
         )
         .map(|row| row.get(0))
+        .map_err(|failed| {
+            format!(
+                "the read-back's read of the change row (SELECT ... FROM ownership_change): {}",
+                said(&failed)
+            )
+        })
+}
+
+/// End the lost call's session and wait, bounded, until it has gone: one
+/// already gone is ended.
+fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
+    let within = i64::try_from(SESSION_ENDS_WITHIN.as_millis()).unwrap_or(i64::MAX);
+    let ended = client
+        .query(
+            "SELECT pg_terminate_backend(pid, $3) FROM pg_stat_activity
+              WHERE pid = $1 AND backend_start::text = $2",
+            &[&lost.pid, &lost.began, &within],
+        )
+        .map_err(|failed| {
+            format!(
+                "the end of the lost call's session {} (SELECT pg_terminate_backend): {}",
+                lost.pid,
+                said(&failed)
+            )
+        })?;
+    match ended.first().map(|row| row.get::<_, bool>(0)) {
+        None | Some(true) => Ok(()),
+        Some(false) => Err(format!(
+            "the lost call's session {} did not end within {:?}",
+            lost.pid, SESSION_ENDS_WITHIN
+        )),
+    }
 }
 
 /// A database error with its causes: the client's own word is "db error".

@@ -19,7 +19,7 @@
 //! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by)
 //! as JSON. A floor that does not read as one is never taken as 0.
 
-use meridian_changes::generation::{Raise, CONTROL_TIMELINE};
+use meridian_changes::generation::{Raise, Session, CONTROL_TIMELINE};
 use meridian_changes::token::next_generation;
 
 use crate::lease::{KubeLeases, Wrote};
@@ -80,48 +80,110 @@ pub trait ControlRecord: Send {
 /// made afresh, off the runtime: the raise runs on the member's runtime,
 /// where a blocking client's every call (its connect and its drop too)
 /// would panic (review-b1-pr1 F2). A call whose outcome is not known is so
-/// read back on a new session. Raises are rare, so a session a call is
-/// cheap.
-pub struct Reconnecting<C> {
-    connect: std::sync::Arc<C>,
+/// read back on a new session, which first ends the session the raise was
+/// sent on (F5). Raises are rare, so a session a call is cheap.
+///
+/// Every call is bounded (review-b1-pr1 N2): each session connects within
+/// a store's own bound ([`meridian_changes::DATABASE_GIVE_UP`]) and runs
+/// each statement within a serving session's
+/// ([`meridian_changes::serving::STATEMENT_TIMEOUT`]), and the call as a
+/// whole within [`CALL_WITHIN`]. A call past a bound is not known and says
+/// which statement.
+pub struct Reconnecting {
+    config: postgres::Config,
+    tls: meridian_changes::tls::DatabaseTls,
+    /// The session the last raise was sent on, for its read-back to end.
+    sent: std::sync::Arc<std::sync::Mutex<Sent>>,
 }
 
-impl<C> Reconnecting<C>
-where
-    C: Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
-{
-    pub fn new(connect: C) -> Self {
-        Self {
-            connect: std::sync::Arc::new(connect),
-        }
+/// Where the last raise was sent.
+#[derive(Debug, Default)]
+enum Sent {
+    /// Nowhere yet.
+    #[default]
+    Nothing,
+    /// On this session.
+    On(Session),
+    /// Nowhere, and never will be: the raise was given up before it was
+    /// sent, so a session made late sends nothing.
+    GivenUp,
+}
+
+/// The most a call on the record takes, its session's connect included,
+/// before it is given up and is not known (a candidate figure: past each
+/// of its own statements' bounds, so it is reached only where those fail).
+pub const CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Reconnecting {
+    /// The record at `url`, through a store's own database configuration
+    /// ([`meridian_changes::database_config`]: its connect timeout, its
+    /// TLS).
+    pub fn at(url: &str) -> Result<Self, String> {
+        Ok(Self {
+            config: meridian_changes::database_config(url)
+                .map_err(|failed| format!("the record's database URL: {failed}"))?,
+            tls: meridian_changes::tls::database_tls()
+                .map_err(|failed| format!("the record's database TLS: {failed}"))?,
+            sent: std::sync::Arc::default(),
+        })
     }
 
-    /// `op` on a new session, on a blocking thread.
+    /// `op` on a new session, on a blocking thread, within [`CALL_WITHIN`].
     async fn off_runtime<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let connect = self.connect.clone();
-        tokio::task::spawn_blocking(move || op(&mut connect()?))
-            .await
-            .map_err(|failed| format!("the record's call did not finish: {failed}"))?
+        let (config, tls) = (self.config.clone(), self.tls.clone());
+        let blocking = tokio::task::spawn_blocking(move || op(&mut opened(&config, tls)?));
+        match tokio::time::timeout(CALL_WITHIN, blocking).await {
+            Err(_) => Err(format!(
+                "the record's call did not finish within {CALL_WITHIN:?}"
+            )),
+            Ok(Err(failed)) => Err(format!("the record's call did not finish: {failed}")),
+            Ok(Ok(done)) => done,
+        }
     }
 }
 
-impl<C> ControlRecord for Reconnecting<C>
-where
-    C: Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
-{
+/// A session on the record, its statements bounded.
+fn opened(
+    config: &postgres::Config,
+    tls: meridian_changes::tls::DatabaseTls,
+) -> Result<postgres::Client, String> {
+    let mut client = config
+        .connect(tls)
+        .map_err(|failed| format!("the connect to the record: {failed}"))?;
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}",
+            meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
+        ))
+        .map_err(|failed| format!("the session's SET statement_timeout: {failed}"))?;
+    Ok(client)
+}
+
+impl ControlRecord for Reconnecting {
     async fn generation(&mut self) -> Result<u32, String> {
         self.off_runtime(|client| {
-            meridian_changes::generation::generation(client).map_err(|failed| failed.to_string())
+            meridian_changes::generation::generation(client)
+                .map_err(|failed| format!("the read of the record's generation: {failed}"))
         })
         .await
     }
 
     async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+        *self.sent.lock().unwrap_or_else(|held| held.into_inner()) = Sent::Nothing;
+        let sent = std::sync::Arc::clone(&self.sent);
         let raised = self
             .off_runtime(move |client| {
+                let on = meridian_changes::generation::session(client)?;
+                {
+                    let mut sent = sent.lock().unwrap_or_else(|held| held.into_inner());
+                    if matches!(*sent, Sent::GivenUp) {
+                        return Err("the raise was given up before it was sent".into());
+                    }
+                    *sent = Sent::On(on);
+                }
                 Ok(meridian_changes::generation::call(
                     client,
                     CONTROL_TIMELINE,
@@ -132,14 +194,24 @@ where
             })
             .await;
         // Not connected, or the call did not finish: not known, and read
-        // back like any other, on a session of its own.
-        raised.unwrap_or_else(Raise::NotKnown)
+        // back like any other, on a session of its own. Where it was not
+        // sent yet, it never will be.
+        raised.unwrap_or_else(|why| {
+            let mut sent = self.sent.lock().unwrap_or_else(|held| held.into_inner());
+            if matches!(*sent, Sent::Nothing) {
+                *sent = Sent::GivenUp;
+            }
+            Raise::NotKnown(why)
+        })
     }
 
     async fn landed(&mut self, generation: u32) -> Result<bool, String> {
+        let lost = match &*self.sent.lock().unwrap_or_else(|held| held.into_inner()) {
+            Sent::On(session) => Some(session.clone()),
+            Sent::Nothing | Sent::GivenUp => None,
+        };
         self.off_runtime(move |client| {
-            meridian_changes::generation::landed(client, generation)
-                .map_err(|failed| failed.to_string())
+            meridian_changes::generation::landed(client, generation, lost.as_ref())
         })
         .await
     }

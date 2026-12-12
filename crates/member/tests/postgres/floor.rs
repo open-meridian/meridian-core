@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use meridian_changes::scratch::Scratch;
-use meridian_member::floor::{raise_for_new_timeline, Floor, Floors, Raised, Reconnecting};
+use meridian_member::floor::{
+    raise_for_new_timeline, ControlRecord, Floor, Floors, Raised, Reconnecting,
+};
 use meridian_member::lease::Wrote;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -75,11 +77,7 @@ fn a_members_raise_on_its_runtime_raises_the_real_record() {
         .build()
         .unwrap();
     let raised = runtime.block_on(async {
-        let connect_to = url.to_string();
-        let mut record = Reconnecting::new(move || {
-            postgres::Client::connect(&connect_to, postgres::NoTls)
-                .map_err(|failed| failed.to_string())
-        });
+        let mut record = Reconnecting::at(&url).unwrap();
         raise_for_new_timeline(&floors, &mut record, "bor-0", "2026-12-12T00:00:00Z").await
     });
     drop(runtime);
@@ -91,4 +89,35 @@ fn a_members_raise_on_its_runtime_raises_the_real_record() {
         .unwrap()
         .get(0);
     assert_eq!(held, 2, "the record raised");
+}
+
+/// review-b1-pr1 N2: every call on the record is bounded. A read-back
+/// while another session holds the record's row (a raise whose COMMIT
+/// waits on a standby that is gone) answers within its statement timeout,
+/// naming the statement; before, it waited for ever.
+#[test]
+fn a_read_back_on_a_row_held_elsewhere_answers_within_its_bound() {
+    let url = record_at("bounded");
+    let mut holding = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut held = holding.transaction().unwrap();
+    held.execute("SELECT 1 FROM ownership_generation FOR UPDATE", &[])
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let answered = runtime.block_on(async {
+        let mut record = Reconnecting::at(&url).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), record.landed(2)).await
+    });
+    // Let go before the runtime waits for its blocking threads.
+    held.rollback().unwrap();
+    drop(runtime);
+    let answered = answered.expect("the read-back answered within 30 s");
+    let refused = answered.expect_err("not known while the row is held");
+    assert!(
+        refused.contains("statement timeout") && refused.contains("FOR SHARE"),
+        "names the statement that timed out: {refused}"
+    );
 }
