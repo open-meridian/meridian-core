@@ -3088,11 +3088,15 @@ fn every_launch_and_catalogue_write_names_its_writer_and_is_fenced_after_a_takeo
         "begin_launch",
         writer.begin_launch(&launch("snaptrade-3"), "").err(),
     );
+    // A change: the same acknowledgement again changes no row, and the
+    // trigger (WHEN OLD IS DISTINCT FROM NEW) neither fences nor logs it.
+    let again = PullAcknowledgement {
+        note: "Kept again.".into(),
+        ..acknowledgement.clone()
+    };
     fenced(
         "acknowledge_pull",
-        writer
-            .acknowledge_pull("snaptrade-1", &acknowledgement)
-            .err(),
+        writer.acknowledge_pull("snaptrade-1", &again).err(),
     );
     fenced("end_live", writer.end_launch("snaptrade-1", &ending).err());
     fenced(
