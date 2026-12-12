@@ -646,7 +646,10 @@ impl PostgresStore {
 
     /// The expand's sender backfill (M8 3.8 step 3): every entry kept
     /// before its sender was, its sender from its cause's instance -- the
-    /// book's own keys `book` -- each account's in batches of `batch`, every
+    /// book's own entries `book`, as the book keeps them from the expand on:
+    /// a book-shaped key, or a cause naming `book_member`, the book member's
+    /// instance (review F10) -- `only` those accounts where named, each
+    /// account's in batches of `batch`, every
     /// batch in its own transaction under its account's partition lock, as
     /// a command's commit takes it. Left empty: an entry whose cause names no
     /// instance, and one whose (account, sender, key) or (account, sender,
@@ -657,14 +660,20 @@ impl PostgresStore {
     /// TODO(contract-32 freeze, row 26): journal `SenderBackfilled` on
     /// `~control` per partition, naming what was filled and the rows left
     /// (3.8 step 4); the record has no message until the freeze rules it.
-    pub fn backfill_senders(&self, only: Option<&str>, batch: i64) -> Result<(usize, usize)> {
+    pub fn backfill_senders(
+        &self,
+        only: Option<&[String]>,
+        batch: i64,
+        book_member: &str,
+    ) -> Result<(usize, usize)> {
         let mut conn = self.conn()?;
         let due: Vec<String> = transaction::read(&mut conn, unavailable, |looking| {
             meridian_changes::serving::unbounded(looking).map_err(unavailable)?;
             Ok(looking
                 .query(
-                    "SELECT DISTINCT account_id FROM book_entry
-                      WHERE sender = '' AND ($1::text IS NULL OR account_id = $1)",
+                    "SELECT account_id FROM book_entry
+                      WHERE sender = '' AND ($1::text[] IS NULL OR account_id = ANY($1))
+                      GROUP BY account_id ORDER BY account_id COLLATE \"C\"",
                     &[&only],
                 )
                 .map_err(unavailable)?
@@ -714,9 +723,14 @@ impl PostgresStore {
                         let sender = if crate::store::is_book_key(&key) {
                             crate::store::BOOK_SENDER.to_string()
                         } else {
-                            ChangeCause::decode(cause.as_slice())
+                            let named = ChangeCause::decode(cause.as_slice())
                                 .map_err(unreadable)?
-                                .instance_id
+                                .instance_id;
+                            if !named.is_empty() && named == book_member {
+                                crate::store::BOOK_SENDER.to_string()
+                            } else {
+                                named
+                            }
                         };
                         let taken = !sender.is_empty()
                             && tx

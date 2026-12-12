@@ -373,13 +373,13 @@ async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() 
     });
     let filled = blocking(|| {
         let first = (
-            store.backfill_senders(Some(&named), 1),
-            store.backfill_senders(Some(&unnamed), 1),
+            store.backfill_senders(Some(std::slice::from_ref(&named)), 1, BOOK_MEMBER),
+            store.backfill_senders(Some(std::slice::from_ref(&unnamed)), 1, BOOK_MEMBER),
         );
         let senders = (sender_of(&named), sender_of(&unnamed));
         let again = (
-            store.backfill_senders(Some(&named), 1),
-            store.backfill_senders(Some(&unnamed), 1),
+            store.backfill_senders(Some(std::slice::from_ref(&named)), 1, BOOK_MEMBER),
+            store.backfill_senders(Some(std::slice::from_ref(&unnamed)), 1, BOOK_MEMBER),
         );
         (first, senders, again)
     });
@@ -410,6 +410,10 @@ async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() 
     assert_eq!(unnamed_again.unwrap(), (0, 1));
 }
 
+/// The book member's instance, as a backfill is told it: not the test bus's,
+/// whose commands are a plugin's here.
+const BOOK_MEMBER: &str = "bor-1";
+
 /// An account's entries planted as the upgrade finds them: the sender
 /// empty, with the journal's trigger off for the planting session alone.
 fn planted_empty(account: &str) {
@@ -423,6 +427,53 @@ fn planted_empty(account: &str) {
             &[&account],
         )
         .unwrap();
+}
+
+fn sender_of(account: &str) -> String {
+    let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    client
+        .query_one(
+            "SELECT sender FROM book_entry WHERE account_id = $1",
+            &[&account],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Review F10 (M8 3.8 step 3): the backfill gives `book` to the book's own
+/// entries -- a book-shaped key, or a cause naming the book member -- as the
+/// book keeps them from the expand on, never the member's instance; another
+/// sender's entry takes its own. The test bus stands for the book member
+/// here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_gives_the_books_own_entries_the_book_as_sender() {
+    let (bus, store) = wired();
+    let other = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(other.clone(), store.clone(), other.clock());
+    resolving_equities(&other);
+    let (own, theirs) = (unique("ACC-own"), unique("ACC-theirs"));
+    open(&bus, &own, "INS-AAPL").await;
+    open(&other, &theirs, "INS-AAPL").await;
+    let senders = blocking(|| {
+        planted_empty(&own);
+        planted_empty(&theirs);
+        let filled = store.backfill_senders(
+            Some(&[own.clone(), theirs.clone()]),
+            10,
+            "operations-test-1",
+        );
+        (filled, sender_of(&own), sender_of(&theirs))
+    });
+    assert_eq!(senders.0.unwrap(), (2, 0));
+    assert_eq!(
+        (senders.1.as_str(), senders.2.as_str()),
+        ("book", "operations-test-2"),
+        "the book member's entry is the book's; another sender's its own"
+    );
 }
 
 /// T3, T5 (M8 3.2): a key's scope is (account, sender, key). Another
