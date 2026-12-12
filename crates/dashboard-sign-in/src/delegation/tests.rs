@@ -131,6 +131,19 @@ fn registration_takes_https_and_this_machine_and_the_cli_only_by_literal_address
             "{refused} as {software_id:?}"
         );
     }
+    // W6.13: the loopback by literal address is 127.0.0.1 or [::1], not the
+    // rest of 127.0.0.0/8, for the CLI and for any other client.
+    for software_id in [CLI_SOFTWARE_ID, ""] {
+        for elsewhere in [
+            "http://127.0.0.2:8123/callback",
+            "http://127.9.9.9/callback",
+        ] {
+            assert!(
+                check_registration(&with(elsewhere, software_id)).is_err(),
+                "{elsewhere} as {software_id:?}"
+            );
+        }
+    }
     let mut nameless = cli();
     nameless.name = " ".into();
     assert!(check_registration(&nameless).is_err());
