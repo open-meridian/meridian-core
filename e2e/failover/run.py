@@ -4356,6 +4356,27 @@ def write_ahead_places():
     return places
 
 
+# The generation floor a raise wrote, held over every upgrade the move makes
+# (the restore orchestrator 5.2): the chart renders the ConfigMap with no
+# data, so a merge leaves the live keys alone. 1 is the record's first
+# generation, so a raise after it reads nothing it would not have.
+FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
+
+
+def floor_written(s):
+    floor = f"{FULL}-generation-floor"
+    patched = kubectl("patch", "configmap", floor, "--type", "merge", "-p",
+                      json.dumps({"data": FLOOR_HELD}), check=False)
+    s.check(patched.returncode == 0, "reconfigure: a generation floor written before the moves")
+
+
+def floor_stands(s, target):
+    said = out("get", "configmap", f"{FULL}-generation-floor", "-o", "jsonpath={.data}", check=False)
+    held = json.loads(said) if said.startswith("{") else {}
+    s.check(all(held.get(key) == value for key, value in FLOOR_HELD.items()),
+            f"reconfigure: the generation floor stands over the upgrade to {target} (held {held})")
+
+
 def reconfigure(s):
     global SHAPE
     failed_before = len(s.failures)
@@ -4366,6 +4387,7 @@ def reconfigure(s):
     print("R: the live install moved between the profiles, under the write driver's load", flush=True)
     identities_before = None
     left_ha_ns = 0
+    floor_written(s)
     for target in RECONFIGURE:
         failed_before = len(s.failures)
         # Ended early -- a wait that stopped the move, or a return after a
@@ -4396,6 +4418,7 @@ def reconfigure(s):
             # Each upgrade's migration succeeds, the way back included, where
             # the database's own restart for a start-only setting once cut it.
             migrated(s, f"reconfigure to {target}")
+            floor_stands(s, target)
             if target == "ha" and alone:
                 # A database alone moves under Patroni first, alone, and is given
                 # its standbys by a second upgrade with the same values, as the
