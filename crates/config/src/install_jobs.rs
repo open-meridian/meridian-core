@@ -26,8 +26,15 @@ pub trait InstallJobs {
     fn plugin_install_jobs(&self) -> Result<Vec<PluginInstallJob>>;
 
     /// Ended installed: the row cleared. The version's install record,
-    /// written before, says so.
-    fn end_plugin_install(&self, listing: &str, version: &str) -> Result<()>;
+    /// written before, says so; where the job made no record of its own --
+    /// it found the version recorded -- `found`, its
+    /// `plugin_install_found_installed` record, in the same commit.
+    fn end_plugin_install(
+        &self,
+        listing: &str,
+        version: &str,
+        found: Option<&PluginInstallChange>,
+    ) -> Result<()>;
 
     /// Ended failed: its `plugin_install_failed` record written and its row
     /// marked failed with the record's reason and time, in one commit. The
@@ -68,6 +75,11 @@ impl PluginInstallJob {
 pub enum PluginInstallChangeKind {
     Began,
     Failed,
+    /// Ended because the version was found recorded -- by another start, a
+    /// pack's member, a bundle, or this job before a restart -- with no
+    /// record of the job's own (review-d4-pr1 F10). Its name is a
+    /// candidate.
+    FoundInstalled,
 }
 
 impl PluginInstallChangeKind {
@@ -75,6 +87,7 @@ impl PluginInstallChangeKind {
         match self {
             PluginInstallChangeKind::Began => "plugin_install_began",
             PluginInstallChangeKind::Failed => "plugin_install_failed",
+            PluginInstallChangeKind::FoundInstalled => "plugin_install_found_installed",
         }
     }
 
@@ -82,6 +95,7 @@ impl PluginInstallChangeKind {
         match name {
             "plugin_install_began" => Some(PluginInstallChangeKind::Began),
             "plugin_install_failed" => Some(PluginInstallChangeKind::Failed),
+            "plugin_install_found_installed" => Some(PluginInstallChangeKind::FoundInstalled),
             _ => None,
         }
     }
@@ -157,11 +171,21 @@ impl InstallJobs for Held {
         Ok(jobs)
     }
 
-    fn end_plugin_install(&self, listing: &str, version: &str) -> Result<()> {
-        self.jobs
-            .lock()
-            .expect("store lock poisoned")
-            .remove(&(listing.to_string(), version.to_string()));
+    fn end_plugin_install(
+        &self,
+        listing: &str,
+        version: &str,
+        found: Option<&PluginInstallChange>,
+    ) -> Result<()> {
+        let mut jobs = self.jobs.lock().expect("store lock poisoned");
+        if let Some(found) = found {
+            self.refused()?;
+            self.changes
+                .lock()
+                .expect("store lock poisoned")
+                .push(found.clone());
+        }
+        jobs.remove(&(listing.to_string(), version.to_string()));
         Ok(())
     }
 
@@ -204,8 +228,14 @@ impl InstallJobs for crate::MemoryStore {
         self.install_jobs.plugin_install_jobs()
     }
 
-    fn end_plugin_install(&self, listing: &str, version: &str) -> Result<()> {
-        self.install_jobs.end_plugin_install(listing, version)
+    fn end_plugin_install(
+        &self,
+        listing: &str,
+        version: &str,
+        found: Option<&PluginInstallChange>,
+    ) -> Result<()> {
+        self.install_jobs
+            .end_plugin_install(listing, version, found)
     }
 
     fn fail_plugin_install(&self, failed: &PluginInstallChange) -> Result<()> {

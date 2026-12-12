@@ -80,14 +80,27 @@ fn an_install_job_is_kept_with_its_began_record_and_its_failure_in_one_commit() 
         std::slice::from_ref(&row)
     );
     store
-        .end_plugin_install(&row.listing, &row.version)
+        .end_plugin_install(&row.listing, &row.version, None)
         .unwrap();
     let (row, began) = job("1.5.0");
     assert!(store.begin_plugin_install(&row, &began).unwrap());
+    // Ended because the version was found recorded: its own record, in the
+    // commit that clears the row (review-d4-pr1 F10).
+    let found = PluginInstallChange {
+        kind: PluginInstallChangeKind::FoundInstalled,
+        reason: "found installed, recorded by local|bob".into(),
+        at_ns: 11,
+        ..began.clone()
+    };
     store
-        .end_plugin_install(&row.listing, &row.version)
+        .end_plugin_install(&row.listing, &row.version, Some(&found))
         .unwrap();
     assert!(store.plugin_install_jobs().unwrap().is_empty());
+    assert_eq!(
+        store.plugin_install_changes("").unwrap().last(),
+        Some(&found),
+        "the found-installed record kept"
+    );
 }
 
 #[test]
@@ -114,7 +127,9 @@ fn a_deposed_writer_s_install_job_commits_nothing_and_the_new_writer_finds_it() 
         ("fail", writer.fail_plugin_install(&failed).err()),
         (
             "end",
-            writer.end_plugin_install(&row.listing, &row.version).err(),
+            writer
+                .end_plugin_install(&row.listing, &row.version, None)
+                .err(),
         ),
         (
             "begin",

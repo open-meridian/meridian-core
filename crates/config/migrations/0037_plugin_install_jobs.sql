@@ -8,7 +8,11 @@
 -- for a job a restart would lose. It ends one of two ways: installed, the
 -- version's own install record written and the row cleared; or failed, a
 -- `plugin_install_failed` record naming what failed written in the same
--- commit that marks the row failed. A failed row is the listing's last
+-- commit that marks the row failed. A job that ends finding the version
+-- recorded with no record of its own -- by another start, a pack's member,
+-- a bundle, or itself before a restart -- writes
+-- `plugin_install_found_installed`, naming who recorded it, in the commit
+-- that clears the row (review-d4-pr1 F10). A failed row is the listing's last
 -- failed install of that version until the version installs or is asked
 -- again, which replaces it. A conductor that starts and finds a row under
 -- way carries the job on, or ends it failed where it is past its bound.
@@ -35,7 +39,8 @@ CREATE TABLE IF NOT EXISTS config_plugin_install_job (
 CREATE TABLE IF NOT EXISTS config_plugin_install_change (
     change_id          bigserial PRIMARY KEY,
     kind               text      NOT NULL
-                       CHECK (kind IN ('plugin_install_began', 'plugin_install_failed')),
+                       CHECK (kind IN ('plugin_install_began', 'plugin_install_failed',
+                                       'plugin_install_found_installed')),
     listing            text      NOT NULL,
     version            text      NOT NULL,
     registry           text      NOT NULL DEFAULT '',

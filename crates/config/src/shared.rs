@@ -702,8 +702,13 @@ impl crate::install_jobs::InstallJobs for Shared {
         self.inner.plugin_install_jobs()
     }
 
-    fn end_plugin_install(&self, listing: &str, version: &str) -> Result<()> {
-        let said = self.inner.end_plugin_install(listing, version);
+    fn end_plugin_install(
+        &self,
+        listing: &str,
+        version: &str,
+        found: Option<&crate::install_jobs::PluginInstallChange>,
+    ) -> Result<()> {
+        let said = self.inner.end_plugin_install(listing, version, found);
         self.changed();
         said
     }

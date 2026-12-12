@@ -47,8 +47,9 @@ struct Install {
 /// each read of the installs until it is taken.
 #[derive(Clone)]
 enum Owed {
-    /// Ended installed: the row cleared.
-    Installed,
+    /// Ended installed: the row cleared, with the record of the version
+    /// found recorded where the job made none of its own.
+    Installed(Option<PluginInstallChange>),
     /// Ended failed: its record, and the row marked failed.
     Failed(PluginInstallChange),
 }
@@ -389,7 +390,10 @@ impl Plugins {
 
     fn write_end(&self, listing: &str, version: &str, owed: &Owed) -> Result<(), String> {
         match owed {
-            Owed::Installed => self.store.end_plugin_install(listing, version),
+            Owed::Installed(found) => {
+                self.store
+                    .end_plugin_install(listing, version, found.as_ref())
+            }
             Owed::Failed(failed) => self.store.fail_plugin_install(failed),
         }
         .map_err(|failed| failed.to_string())
@@ -426,9 +430,11 @@ impl Plugins {
     fn run_install(&self, job: &PluginInstallJob) {
         let most = self.install_most();
         let left = left_of(most, job.started_at_ns, self.clock.now_ns());
+        // Whether this run made the version's record (true), or found it
+        // made (false).
         let outcome = match self.listed_version_held(&job.listing, &job.version) {
             // Installed before a restart, its record written: ended here.
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(_)) => Ok(false),
             _ if left.is_zero() => Err(format!(
                 "the install passed its bound of {} s before the conductor restarted; it was \
                  not carried on",
@@ -444,13 +450,16 @@ impl Plugins {
                     &job.pack,
                     left,
                 )
-                .map(|_| ()),
+                .map(|_| true)
+                .or_else(|why| {
+                    self.or_installed_meanwhile(&job.listing, &job.version, Err(why))
+                        .map(|()| false)
+                }),
         };
-        let outcome = self.or_installed_meanwhile(&job.listing, &job.version, outcome);
         let now_ns = self.clock.now_ns();
         let (owed, ended) = match outcome {
-            Ok(()) => (
-                Owed::Installed,
+            Ok(made) => (
+                Owed::Installed((!made).then(|| self.found_installed(job, now_ns))),
                 PluginInstall {
                     state: PluginInstallState::Installed as i32,
                     finished_at_ns: now_ns,
@@ -489,6 +498,24 @@ impl Plugins {
                 self.installs.owe(ended, owed);
             }
         }
+    }
+
+    /// A job's end where it found its version recorded and made no record
+    /// of its own (decisions/031: its began record gets an outcome),
+    /// naming who recorded it.
+    fn found_installed(&self, job: &PluginInstallJob, at_ns: i64) -> PluginInstallChange {
+        let by = self
+            .listed_version_held(&job.listing, &job.version)
+            .ok()
+            .flatten()
+            .map(|held| held.uploaded_by)
+            .unwrap_or_default();
+        record(
+            job,
+            PluginInstallChangeKind::FoundInstalled,
+            &format!("found installed when the job ended, recorded by {by}"),
+            at_ns,
+        )
     }
 
     /// At start (616): each single install a restart interrupted, carried

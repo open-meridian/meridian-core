@@ -1,6 +1,7 @@
 //! A single install's job and records in Postgres (v32 item 20; migration
 //! 37): the row and its began record in one commit, the failed record and
-//! the row marked failed in one commit. Both tables are captured in the change
+//! the row marked failed in one commit, a found-installed record and the
+//! row's clearing in one commit. Both tables are captured in the change
 //! log, so a writer whose epoch has passed commits neither.
 
 use prost::Message;
@@ -101,8 +102,16 @@ impl InstallJobs for PostgresStore {
             .collect()
     }
 
-    fn end_plugin_install(&self, listing: &str, version: &str) -> Result<()> {
+    fn end_plugin_install(
+        &self,
+        listing: &str,
+        version: &str,
+        found: Option<&PluginInstallChange>,
+    ) -> Result<()> {
         self.write_named(&mut *self.conn()?, |tx| {
+            if let Some(found) = found {
+                insert_change(tx, found)?;
+            }
             tx.execute(
                 "DELETE FROM config_plugin_install_job WHERE listing = $1 AND version = $2",
                 &[&listing, &version],

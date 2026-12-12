@@ -586,3 +586,35 @@ async fn a_retired_version_asked_again_is_refused_before_any_copy() {
     assert_eq!(h.platform.copies_asked(), 1, "nothing copied again");
     assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_another_start_installed_meanwhile_ends_in_a_record_of_its_own() {
+    // review-d4-pr1 F10: a job whose version another start recorded was
+    // cleared with no outcome record of its own beside its began record.
+    let before = harness();
+    pull(&before).await;
+    crate::plugins::registry::tests::install(&before, "1.4.0")
+        .await
+        .unwrap();
+    let (job, began) = job_at(NOW_NS);
+    begun_in_the_store(&before, &job, &began);
+    let after = harness_with(Arc::clone(&before.platform), Arc::clone(&before.store));
+    ended(&after).await;
+    let held = records(&after).await;
+    assert_eq!(
+        kinds(&held),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::FoundInstalled
+        ],
+        "{held:?}"
+    );
+    assert_eq!(held[2].by.by, ADA, "the job's own asker");
+    assert!(
+        held[2].reason.contains(ADA),
+        "names who recorded it: {:?}",
+        held[2].reason
+    );
+    assert_eq!(after.platform.copies_asked(), 1, "nothing copied again");
+}
