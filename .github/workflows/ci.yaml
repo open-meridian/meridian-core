@@ -1259,7 +1259,7 @@ jobs:
       # installs the product and tests it starts only after that line, so
       # no test ran. With "ip and docker answer" red as well, and the make
       # failed within three minutes, a second attempt's green proves the
-      # tree (P-5's S-1, tools/ci_tier.py second_attempt). Red only where
+      # tree (P-5's S-1, tools/ci_proof_steps.py second_attempt). Red only where
       # the proof said so (exit 1): its 10 s running out (124), or any other
       # exit, is a warning on a passing step, never "never made ready".
       - name: "Proof: the cluster was made ready"
@@ -1854,7 +1854,7 @@ jobs:
       # installs the product and tests it starts only after that line, so
       # no test ran. With "ip and docker answer" red as well, and the make
       # failed within three minutes, a second attempt's green proves the
-      # tree (P-5's S-1, tools/ci_tier.py second_attempt). Red only where
+      # tree (P-5's S-1, tools/ci_proof_steps.py second_attempt). Red only where
       # the proof said so (exit 1): its 10 s running out (124), or any other
       # exit, is a warning on a passing step, never "never made ready".
       - name: "Proof: the cluster was made ready"
