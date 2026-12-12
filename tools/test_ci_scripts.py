@@ -55,6 +55,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -214,6 +215,32 @@ class Watchdog(unittest.TestCase):
             env["STEPS"] = json.dumps(steps)
         return subprocess.run(["bash", os.path.join(TOOLS, "ci-watchdog.sh"), *args, self.make],
                               capture_output=True, text=True, cwd=self.dir, env=env)
+
+    def ended(self, worker_name):
+        """`end` run as a step's script under a stand-in worker named
+        worker_name, which then sleeps: the stand-in's exit, and what it said."""
+        step = f"bash {shlex.quote(os.path.join(TOOLS, 'ci-watchdog.sh'))} end {shlex.quote(self.make)}"
+        worker = subprocess.Popen(["bash", "-c", f"exec -a {worker_name} bash -c {shlex.quote(step + '; sleep 5')}"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=self.dir)
+        try:
+            said, _ = worker.communicate(timeout=40)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+        return worker.returncode, said
+
+    def test_a_stalled_runner_s_job_ends_with_its_worker_killed(self):
+        # The runs that died from 2026-12-05 hung in their first post step
+        # until the job's limit: `end` kills the Runner.Worker above it, so
+        # the job fails at once and no post step runs.
+        code, said = self.ended("Runner.Worker")
+        self.assertEqual(code, -9, said)
+        self.assertIn("::error title=The job ends here::", said)
+
+    def test_no_worker_above_kills_nothing_and_says_so(self):
+        code, said = self.ended("Other.Process")
+        self.assertEqual(code, 0, said)
+        self.assertIn("::warning title=The job ends at its limit::", said)
 
     def last_line(self, *args, **kwargs):
         done = self.run_watchdog("verdict", *args, **kwargs)

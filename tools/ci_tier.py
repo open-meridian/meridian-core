@@ -62,6 +62,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       every job, today / pull request (fast tier) / merge queue, as Markdown.
   ci_tier.py suites
       every harness suite the groups run, one a line (make ci-mirror-check).
+  ci_tier.py trailer [--head HEAD]
+      fails where the head commit holds a `Ci-Tier:` line that git does not
+      read as its trailer asking for `full` (the gate, before a push).
   ci_tier.py check [--workflow .github/workflows/ci.yaml]
       the merge queue's plan runs every stage of ci-local, every harness
       group and every cluster run; every stage of ci-local runs in a tier;
@@ -78,7 +81,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       its reads inside theirs, and a lookup that fails or runs out of time
       runs everything; the proof is reused, and read again by ci-local, only
       where the files that write and read it are the base's; the queue's run
-      fails where its commit's tree is not its branch's; the last job,
+      fails where its commit's tree is not its branch's; the cluster runs'
+      two jobs run one job's steps, the first five made with the stages and
+      the rest after them (FIRST); the last job,
       always, withdraws the proof of a tree a job of the table failed on;
       and the release candidate's version and publish name the commit by
       the same COMMIT_ABBREV characters; and every job declares the binaries
@@ -259,6 +264,20 @@ def cluster_name(run: dict) -> str:
     return f"e2e-cluster-k3d ({run['target']}{extra})"
 
 
+# The runs made first (CI-1): the five longest, by their medians over 32 full
+# runs of 2026-12-09 to 12-11 (reconfigure 20.2 minutes, ha part 1 19.7, ha
+# part 2 18.7, failover tolerant 17.2, scaled 16.4; the next, the tolerant
+# upgrade, 13.6). As the images job ends a full run wants 25 of GitHub's 20
+# slots, and GitHub starts queued jobs only loosely in the order it made
+# them, so these are made with the stages and the harness (ci.yaml's
+# e2e-cluster-k3d) and every other run only once a job of seconds made with
+# them has ended (e2e-cluster-order, e2e-cluster-k3d-short): those have the
+# slack to wait. The same runs, under the same names.
+FIRST = ["e2e-cluster-k3d (e2e-cluster-reconfigure)", "e2e-cluster-k3d (e2e-cluster-failover, ha, part 1)",
+         "e2e-cluster-k3d (e2e-cluster-failover, ha, part 2)", "e2e-cluster-k3d (e2e-cluster-failover, tolerant)",
+         "e2e-cluster-k3d (e2e-cluster-scaled)"]
+
+
 # ── The pull request's tier ────────────────────────────────────────────────
 
 # Every pull request: the checks and lint, the images and the compile, the
@@ -381,6 +400,20 @@ def asked_tier(head: str) -> str:
     return ",".join(value.strip() for value in done.stdout.split(",") if value.strip())
 
 
+def trailer_check(message: str, asked: str) -> list[str]:
+    """CI-2(a), before a push: a `Ci-Tier:` line in the head commit's
+    message is one git reads as its trailer, asking for `full`, the one value
+    the plan takes. A blank line inside the trailer block, or a line there
+    git does not take as a trailer, leaves it unread: the pull request runs
+    its fast tier and proves nothing the queue could reuse."""
+    written = [line.strip() for line in message.splitlines() if re.match(rf"(?i)\s*{TIER_TRAILER}\s*:", line)]
+    if written and asked != "full":
+        return [f"the head commit says {written[0]!r}, and git reads its {TIER_TRAILER} trailer as "
+                f"{asked or 'nothing'!r}: keep `{TIER_TRAILER}: full` in the message's last paragraph, with no "
+                "blank line inside that trailer block"]
+    return []
+
+
 def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "",
          proved_by: str = "") -> dict[str, str]:
     """The outputs a run's tier job writes: each tiered job's matrix and
@@ -404,6 +437,8 @@ def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "
     clusters = [run for run in CLUSTERS if every or cluster_name(run) in chosen["clusters"]]
     left_harness = [g for g in HARNESS_GROUPS if g not in harness]
     left_clusters = [run for run in CLUSTERS if run not in clusters]
+    first = [run for run in clusters if cluster_name(run) in FIRST]
+    short = [run for run in clusters if run not in first]
     out = {
         "full": "true" if every else "false",
         "unit_tests": "all" if every else unit_tests(paths),
@@ -414,6 +449,10 @@ def plan(event: str, paths: list[str] | None, base_ref: str = "", asked: str = "
         "harness_left": json.dumps({"include": bare(left_harness)}),
         "harness_left_any": "true" if left_harness else "false",
         "clusters": json.dumps({"include": bare(clusters)}),
+        "clusters_first": json.dumps({"include": bare(first)}),
+        "clusters_first_any": "true" if first else "false",
+        "clusters_short": json.dumps({"include": bare(short)}),
+        "clusters_short_any": "true" if short else "false",
         "clusters_left": json.dumps({"include": bare(left_clusters)}),
         "clusters_left_any": "true" if left_clusters else "false",
         "why": json.dumps(chosen["why"]),
@@ -499,8 +538,8 @@ PROOF_FORMAT = "1"
 PROOF_EVENTS = ("pull_request", "merge_group")
 # Every job of the full table, by its id in ci.yaml: `check` holds the
 # workflow's jobs to this list, so a job added there is added here.
-PROOF_JOBS = ["tier", "static", "images", "compile", "stages", "e2e-harness", "e2e-cluster-k3d",
-              "e2e-cluster-arm64", "claims-check", "footprint-judge", "ci-local"]
+PROOF_JOBS = ["tier", "static", "images", "compile", "stages", "e2e-harness", "e2e-cluster-k3d", "e2e-cluster-order",
+              "e2e-cluster-k3d-short", "e2e-cluster-arm64", "claims-check", "footprint-judge", "ci-local"]
 # Jobs that report a check the run leaves to the queue; never in a full run.
 CARRIERS = ["e2e-harness-left", "e2e-cluster-left"]
 WHEN = "%Y-%m-%dT%H:%M:%SZ"
@@ -930,6 +969,51 @@ def legs_check(text: str, needed: dict[str, set[str]]) -> list[str]:
     return missed
 
 
+# The cluster runs' two jobs (CI-1, FIRST above): one job's steps, by a YAML
+# anchor, under one name; the first made as the images job ends, with
+# e2e-cluster-order, and the rest only once that has ended. Either runs where
+# e2e-cluster-order failed or was skipped, to fail by name rather than be
+# skipped: GitHub counts a skipped required check as passed.
+CLUSTER_JOBS = ["e2e-cluster-k3d", "e2e-cluster-k3d-short"]
+ORDER_JOB = "e2e-cluster-order"
+
+
+def order_check(jobs: dict[str, str]) -> list[str]:
+    missed = []
+    first, short, order = (jobs.get(job, "") for job in (*CLUSTER_JOBS, ORDER_JOB))
+    if not FIRST or not set(FIRST) <= set(ALL_CLUSTERS):
+        missed.append(f"FIRST names {sorted(set(FIRST) - set(ALL_CLUSTERS))}, no cluster run's, or none")
+    if job_needs(first) != ["tier", "images"] or job_needs(order) != ["tier", "images"]:
+        missed.append(f"ci.yaml's {CLUSTER_JOBS[0]} and {ORDER_JOB} are not both made as the images job ends "
+                      "(needs: [tier, images])")
+    if job_needs(short) != ["tier", "images", ORDER_JOB]:
+        missed.append(f"ci.yaml's {CLUSTER_JOBS[1]} is not made only once {ORDER_JOB} has ended "
+                      f"(needs: [tier, images, {ORDER_JOB}])")
+    for block, part, job in ((first, "first", CLUSTER_JOBS[0]), (short, "short", CLUSTER_JOBS[1])):
+        for needle in (f"matrix: ${{{{ fromJSON(needs.tier.outputs.clusters_{part}) }}}}",
+                       f"needs.tier.outputs.clusters_{part}_any != 'false'"):
+            if needle not in block:
+                missed.append(f"ci.yaml's {job} does not run the plan's {part} cluster runs ({needle})")
+        if not job_if(block).startswith("${{ !cancelled()"):
+            missed.append(f"ci.yaml's {job} does not run whatever came before it but a cancel (if: !cancelled())")
+    if "\n    steps: &cluster-steps\n" not in first or "\n    steps: *cluster-steps\n" not in short:
+        missed.append(f"ci.yaml's {CLUSTER_JOBS[1]} does not run {CLUSTER_JOBS[0]}'s steps "
+                      "(steps: &cluster-steps, then steps: *cluster-steps)")
+    def head(block: str) -> list[str]:
+        return re.findall(r"(?m)^(?:    (?:name|runs-on|timeout-minutes):|      checks:).*$", block)
+    if not head(first) or head(first) != head(short):
+        missed.append(f"ci.yaml's {CLUSTER_JOBS[1]} differs from {CLUSTER_JOBS[0]} in its name, runner, limit or "
+                      "permissions")
+    for job in GATING:
+        for cluster_job in CLUSTER_JOBS:
+            if cluster_job not in job_needs(jobs.get(job, "")):
+                missed.append(f"ci.yaml's {job} does not wait on {cluster_job}, so it could judge before its runs end")
+    for job in (*CLUSTER_JOBS, ORDER_JOB):
+        if f'.["{job}"]' not in jobs.get("ci-local", ""):
+            missed.append(f"ci.yaml's ci-local does not hold {job} to success or skipped on a pull request")
+    return missed
+
+
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     import job_map
     root = makefile.resolve().parent
@@ -963,7 +1047,6 @@ def check_text(text: str, local_stages: list[str]) -> list[str]:
     for needle, what in (
         ("contains(fromJSON(needs.tier.outputs.stage_names), matrix.stage)", "each stage leg run or left by the plan"),
         ("matrix: ${{ fromJSON(needs.tier.outputs.harness) }}", "the harness groups' matrix from the plan"),
-        ("matrix: ${{ fromJSON(needs.tier.outputs.clusters) }}", "the cluster runs' matrix from the plan"),
         ("tools/ci_tier.py plan", "the tier job running the plan"),
         ('UNIT_TESTS="$UNIT_TESTS"', "the stage legs told the plan's unit tests"),
         ("unit_tests: ${{ steps.plan.outputs.unit_tests }}", "the tier job giving the plan's unit tests"),
@@ -975,6 +1058,7 @@ def check_text(text: str, local_stages: list[str]) -> list[str]:
         if needle not in text:
             missed.append(f"ci.yaml does not hold {what} ({needle})")
     jobs = jobs_of(text)
+    missed += order_check(jobs)
     for job, needle in READS_INPUTS:
         if needle not in jobs.get(job, "") or (job != "tier" and "tier" not in job_needs(jobs.get(job, ""))):
             missed.append(f"ci.yaml's {job} does not read the run's outside inputs from the tier job ({needle})")
@@ -1111,6 +1195,7 @@ def main() -> int:
         pp.add_argument(f"--{name}", default="")
     sub.add_parser("table")
     sub.add_parser("suites")
+    sub.add_parser("trailer").add_argument("--head", default="HEAD")
     c = sub.add_parser("check")
     c.add_argument("--workflow", default=".github/workflows/ci.yaml")
     c.add_argument("--makefile", default="Makefile")
@@ -1124,6 +1209,11 @@ def main() -> int:
         out = plan(asked.event, paths, asked.base_ref, asked_tier(asked.head) if pull else "", asked.proved_by)
         print(left(out) if asked.command == "left" else "\n".join(f"{key}={value}" for key, value in out.items()))
         return 0
+    if asked.command == "trailer":
+        missed = trailer_check(git_out("log", "-1", "--format=%B", asked.head), asked_tier(asked.head))
+        for line in missed:
+            print(f"ci-tier trailer FAILED: {line}", file=sys.stderr)
+        return 1 if missed else 0
     if asked.command == "inputs":
         out = inputs({name: getattr(asked, name) for name in INPUTS}, asked.sdk_ref, asked.cli_ref)
         for key, value in out.items():

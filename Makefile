@@ -1631,10 +1631,13 @@ CLAIMS ?= $(wildcard .e2e-*-claims.jsonl)
 # every cluster run, and ci.yaml takes each tiered job from the plan and
 # fails a queue run where a job did not succeed, unless an earlier run of
 # every job recorded its proof of the tree, and ci-local reads it again
-# (`ci_tier.py reuse`). `ci_tier.py table` lists every job by event.
+# (`ci_tier.py reuse`). `ci_tier.py table` lists every job by event. And,
+# before a push, the head commit's `Ci-Tier:` line read by git as its
+# trailer (`ci_tier.py trailer`; a blank line inside the block hid four).
 ci-tier-check:
 	@$(PY) tools/ci_tier.py --self-test >/dev/null
 	@$(PY) tools/ci_tier.py check
+	@$(PY) tools/ci_tier.py trailer
 
 # The cluster harnesses' own tests, no cluster (PR CI 44604574060): what a
 # finished rollout is (e2e/cluster/rollout.py), and the failover run's waits
