@@ -293,7 +293,16 @@ mod tests {
         bus: Arc<Bus>,
         records: Arc<Mutex<AccessRecords>>,
         log: Arc<Log>,
+        /// A snapshot read before the last change and answered for up to
+        /// the conductor's `FRESH_FOR` (meridian_config::shared): what its
+        /// shared snapshot answers when the change was not marked on it --
+        /// made by another process, or heard before the writer marked it.
+        snapshot: Arc<Mutex<Option<(AccessRecords, std::time::Instant)>>>,
     }
+
+    /// The conductor's `meridian_config::shared::FRESH_FOR`, which this
+    /// crate does not link.
+    const CONDUCTOR_FRESH_FOR: Duration = Duration::from_secs(1);
 
     #[derive(Default)]
     struct Log {
@@ -349,15 +358,37 @@ mod tests {
                 ..Default::default()
             }));
             let answering = Arc::clone(&records);
+            let snapshot: Arc<Mutex<Option<(AccessRecords, std::time::Instant)>>> = Arc::default();
+            let held = Arc::clone(&snapshot);
             bus.serve(ACCESS_RECORDS, move |_| {
-                Ok((
-                    "meridian.v1.AccessRecords".into(),
-                    answering.lock().unwrap().encode_to_vec(),
-                ))
+                let mut held = held.lock().unwrap();
+                let records = match &*held {
+                    Some((records, read_at)) if read_at.elapsed() < CONDUCTOR_FRESH_FOR => {
+                        records.clone()
+                    }
+                    _ => {
+                        *held = None;
+                        answering.lock().unwrap().clone()
+                    }
+                };
+                Ok(("meridian.v1.AccessRecords".into(), records.encode_to_vec()))
             });
             let log = Arc::new(Log::default());
             meridian_changes::serve(&bus, "config", Arc::clone(&log) as _);
-            Conductor { bus, records, log }
+            Conductor {
+                bus,
+                records,
+                log,
+                snapshot,
+            }
+        }
+
+        /// The withdrawal, published on the tail, while the conductor still
+        /// answers the snapshot it read just before it.
+        fn withdraw_answering_the_snapshot_before(&self) {
+            let before = self.records.lock().unwrap().clone();
+            *self.snapshot.lock().unwrap() = Some((before, std::time::Instant::now()));
+            self.withdraw(false);
         }
 
         /// The permission withdrawn and the change committed; published on
@@ -464,6 +495,27 @@ mod tests {
         within(
             "the withdrawal at every replica",
             Duration::from_secs(7),
+            || replicas.iter().all(|cache| !holds(cache)),
+        )
+        .await;
+    }
+
+    /// The conductor's snapshot is read again on its own writes, else at
+    /// most every `FRESH_FOR` (meridian_config::shared), and none of its
+    /// reads honours `read_after`: a replica's read at once on a change can
+    /// be answered from before it (the CTO check of 2026-12-12, "what is
+    /// missing", 2). Each replica reads again past `FRESH_FOR`, so the
+    /// change is held within that and a margin, never left to the 30 s
+    /// read. Within a test's 3 s here: before the next ask of the head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withdrawal_answered_from_the_snapshot_before_it_is_read_again() {
+        let backend = Arc::new(meridian_bus::MemoryBackend::new());
+        let conductor = Conductor::serving(&backend);
+        let replicas = three_replicas(&conductor).await;
+        conductor.withdraw_answering_the_snapshot_before();
+        within(
+            "the withdrawal at every replica",
+            Duration::from_secs(3),
             || replicas.iter().all(|cache| !holds(cache)),
         )
         .await;
