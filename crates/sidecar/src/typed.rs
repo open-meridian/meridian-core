@@ -1614,7 +1614,10 @@ pub(crate) fn refused(failed: BusError) -> Status {
         // The fields it names as left out, where it names any, ride with it.
         // A component's refusal with a status and no code (contract v22): a
         // command it reads as malformed, naming each field, or a record whose
-        // account is outside the write scope stamped on it (W4.9).
+        // account is outside the write scope stamped on it (W4.9). One that
+        // says when to ask again -- bor's placement not yet made, a commit
+        // refused by a fenced writer, the agent token's catalogue unread --
+        // carries that retry-after to the plugin beside its status.
         BusError::HandlerFailed { detail, .. }
             if meridian_bus::read_refusal_status(&detail).is_some() =>
         {
@@ -1633,7 +1636,14 @@ pub(crate) fn refused(failed: BusError) -> Status {
                 // Refusal until v32.
                 meridian_bus::RefusalStatus::Unimplemented => return Status::unimplemented(words),
             };
-            refused_naming(code, words.to_string(), RefusalReason::Unspecified, fields)
+            refused_with(
+                code,
+                words.to_string(),
+                RefusalReason::Unspecified,
+                fields,
+                meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
+                None,
+            )
         }
         BusError::HandlerFailed { detail, .. } => match meridian_bus::read_refusal(&detail)
             .and_then(|(reason, words)| Some((RefusalReason::try_from(reason).ok()?, words)))

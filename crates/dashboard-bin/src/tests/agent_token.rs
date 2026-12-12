@@ -949,5 +949,6 @@ async fn the_catalogue_unread_is_unavailable_with_no_reason_and_a_retry_after_of
         .await
         .expect_err("refused");
     assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-    assert_eq!(refusal(&status).reason, 0);
+    let said = refusal(&status);
+    assert_eq!((said.reason, said.retry_after_seconds), (0, 1), "{said:?}");
 }
