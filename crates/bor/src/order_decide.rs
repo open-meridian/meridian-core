@@ -3562,7 +3562,8 @@ fn fee_line(
 /// A superseded execution's lines, negated: the position it moved reversed
 /// by the superseding entry (W11.13). For a fill moved between finality
 /// levels (v32.10 condition 1), the lines its position stands on: the
-/// entry of the move that posted them, or none where its level holds none.
+/// entries of the moves that posted them, or none where its level holds
+/// none.
 pub(crate) fn reversal_lines(book: &Book, superseded: &str) -> Result<Vec<MovementLine>> {
     let Some(held) = book.ledger.executions.get(superseded) else {
         return Ok(Vec::new());
@@ -3570,30 +3571,39 @@ pub(crate) fn reversal_lines(book: &Book, superseded: &str) -> Result<Vec<Moveme
     if held.superseded_by.is_some() {
         return Ok(Vec::new());
     }
-    match stands_on(book, held) {
-        Some(held) => lines_reversed(book, held),
-        None => Ok(Vec::new()),
+    let mut lines = Vec::new();
+    for posted in stands_on(book, held) {
+        lines.extend(lines_reversed(book, posted)?);
     }
+    Ok(lines)
 }
 
-/// The fill whose own entry posted the lines a held fill's position stands
-/// on (v32.10 condition 1): back along its finality moves while each level
-/// moves the position, as a move between two such levels posts nothing.
-/// None where it was moved to a level that holds no position.
+/// The fills whose own entries posted the lines a held fill's position
+/// stands on (v32.10 condition 1): back along its finality moves while each
+/// level moves the position. A move between two such levels posts nothing,
+/// unless it corrected the quantity or price (review F7), when its entry
+/// posted lines too. None where it was moved to a level that holds no
+/// position.
 fn stands_on<'a>(
     book: &'a Book,
     held: &'a orders::ExecutionHeld,
-) -> Option<&'a orders::ExecutionHeld> {
+) -> Vec<&'a orders::ExecutionHeld> {
+    let mut posted = Vec::new();
     let mut at = held;
     loop {
         let Some(before) = moved_from(book, at) else {
-            return Some(at);
+            posted.push(at);
+            return posted;
         };
         if !orders::moves_position(&at.execution) {
-            return None;
+            return posted;
         }
         if !orders::moves_position(&before.execution) {
-            return Some(at);
+            posted.push(at);
+            return posted;
+        }
+        if !restated(&before.execution, &at.execution) {
+            posted.push(at);
         }
         at = before;
     }
@@ -4502,10 +4512,12 @@ fn accepted_under<'a>(
 }
 
 /// A finality move's lines (v32.10 condition 1): none between two levels
-/// that both move the position, which stands as the earlier one moved it;
-/// to a level that holds none (failed, awaiting acceptance), the lines it
-/// stands on reversed; from such a level to one that moves it, the fill's
-/// own trade lines.
+/// that both move the position, which stands as the earlier one moved it --
+/// unless the move states another quantity or price, when it corrects the
+/// fill held: the lines it stands on reversed and its own posted, so the
+/// lots and filled agree (review F7); to a level that holds none (failed,
+/// awaiting acceptance), the lines it stands on reversed; from such a level
+/// to one that moves it, the fill's own trade lines.
 fn moved_lines(
     book: &Book,
     ctx: &Context,
@@ -4520,8 +4532,31 @@ fn moved_lines(
     ) {
         (true, false) => reroute_reliefs(book, reversal_lines(book, superseded)?),
         (false, true) => trade_lines(book, ctx, order_id, execution, &[]),
+        (true, true) if !restated(held, execution) => {
+            let mut lines = reroute_reliefs(book, reversal_lines(book, superseded)?)?;
+            let own = trade_lines(book, ctx, order_id, execution, &lines)?;
+            lines.extend(own);
+            Ok(lines)
+        }
         _ => Ok(Vec::new()),
     }
+}
+
+/// Whether a finality move states the fill held as it was: the same
+/// quantity and price, each compared as a number (review F7).
+fn restated(held: &Execution, moved: &Execution) -> bool {
+    let exact =
+        |value: Option<&meridian_pb::v1::Decimal>| value.map(|value| Exact::from_wire(value).ok());
+    let price = |execution: &Execution| {
+        execution.price.as_ref().map(|money| {
+            (
+                exact(money.amount.as_ref()),
+                money.currency_code.clone(),
+                money.instrument_id.clone(),
+            )
+        })
+    };
+    exact(held.quantity.as_ref()) == exact(moved.quantity.as_ref()) && price(held) == price(moved)
 }
 
 /// A later record claiming an unplaced fact of the same venue execution.

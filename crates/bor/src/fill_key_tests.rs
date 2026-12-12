@@ -382,3 +382,34 @@ async fn a_bust_naming_a_moved_fills_earlier_level_busts_the_live_fill() {
         ("0".to_string(), "0".to_string())
     );
 }
+
+/// Review F7: a move whose quantity or price differs from the fill held is
+/// a correction of it -- the held lines reversed, the new ones posted -- so
+/// the position, the lots and filled agree; its move to failed after leaves
+/// none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_with_other_economics_corrects_the_held_fill() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "MV:7");
+    fact.finality = at(FinalityLevel::Matched);
+    execute(&w, &fact).await.unwrap();
+    fact.finality = at(FinalityLevel::Final);
+    fact.quantity = d("5");
+    fact.price = usd("228.00");
+    let moved = execute(&w, &fact).await.unwrap();
+    let q = quantities(moved.order.as_ref().unwrap());
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("5".to_string(), "5".to_string())
+    );
+    assert_eq!(held(&w, AAPL), ("5".into(), Exact::from_str("5").unwrap()));
+    fact.finality = at(FinalityLevel::Failed);
+    let failed = execute(&w, &fact).await.unwrap();
+    let q = quantities(failed.order.as_ref().unwrap());
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+}
