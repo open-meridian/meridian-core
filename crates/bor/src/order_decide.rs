@@ -3589,7 +3589,9 @@ pub(crate) fn reversal_lines(book: &Book, superseded: &str) -> Result<Vec<Moveme
 /// level moves the position. A move between two such levels posts nothing,
 /// unless it corrected the quantity or price (review F7), when its entry
 /// posted lines too. None where it was moved to a level that holds no
-/// position.
+/// position. A correction under its own venue execution ID reversed what
+/// the fill it superseded stood on, so the walk goes on to that fill, as
+/// for a move (re-read of review C2a).
 fn stands_on<'a>(
     book: &'a Book,
     held: &'a orders::ExecutionHeld,
@@ -3599,7 +3601,13 @@ fn stands_on<'a>(
     loop {
         let Some(before) = moved_from(book, at) else {
             posted.push(at);
-            return posted;
+            match book.ledger.executions.get(&at.execution.supersedes) {
+                Some(corrected) if !at.is_bust() => {
+                    at = corrected;
+                    continue;
+                }
+                _ => return posted,
+            }
         };
         if !orders::moves_position(&at.execution) {
             return posted;

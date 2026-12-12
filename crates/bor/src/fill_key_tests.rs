@@ -383,6 +383,31 @@ async fn a_bust_naming_a_moved_fills_earlier_level_busts_the_live_fill() {
     );
 }
 
+/// Re-read of review C2a: a bust of a correction under its own venue
+/// execution ID reverses the fill it corrected too, as for a move -- the
+/// correction's entry reversed that fill's lines and posted its own --
+/// so nothing stays held or filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bust_of_a_correction_leaves_none() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let filled = fill(&placement.placement_id, "4", "BC:1");
+    let first = execute(&w, &filled).await.unwrap().execution.unwrap();
+    let mut correction = fill(&placement.placement_id, "5", "BC:2");
+    correction.supersedes = first.execution_id;
+    let corrected = execute(&w, &correction).await.unwrap().execution.unwrap();
+    assert_eq!(held(&w, AAPL), ("5".into(), Exact::from_str("5").unwrap()));
+    let mut bust = fill(&placement.placement_id, "0", "BC:2:busted");
+    bust.supersedes = corrected.execution_id;
+    execute(&w, &bust).await.unwrap();
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+}
+
 /// Review F7: a move whose quantity or price differs from the fill held is
 /// a correction of it -- the held lines reversed, the new ones posted -- so
 /// the position, the lots and filled agree; its move to failed after leaves

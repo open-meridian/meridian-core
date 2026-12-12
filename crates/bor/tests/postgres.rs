@@ -1604,6 +1604,149 @@ async fn an_old_form_at_another_level_is_moved_in_postgres() {
     assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 2);
 }
 
+/// Re-read of review C2a on Postgres, as in memory: a fill, its correction
+/// under its own venue execution ID, then a bust of the correction leave
+/// nothing held -- position, lots and filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bust_of_a_correction_leaves_none_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-bc");
+    let scope = Some(vec![account.clone()]);
+    send_order(
+        &bus,
+        SET_ACCOUNT_ATTRIBUTE,
+        &SetAccountAttributeRequest {
+            account_id: account.clone(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
+            reason: "no compliance plugin in this test".into(),
+            idempotency_key: String::new(),
+        },
+        Some(PERSON),
+        None,
+    )
+    .await
+    .unwrap();
+    let order = OrderReply::decode(
+        &send_order(
+            &bus,
+            PROPOSE_ORDER,
+            &ProposeOrderRequest {
+                account_id: account.clone(),
+                instrument_id: "INS-AAPL".into(),
+                side: Side::Buy as i32,
+                quantity: d("10"),
+                order_type: OrderType::Limit as i32,
+                limit_price: usd("227.50"),
+                time_in_force: TimeInForce::Day as i32,
+                ..Default::default()
+            },
+            Some(PERSON),
+            None,
+        )
+        .await
+        .unwrap()[..],
+    )
+    .unwrap()
+    .order
+    .unwrap();
+    send_order(
+        &bus,
+        RELEASE_ORDER,
+        &ReleaseOrderRequest {
+            order_id: order.order_id.clone(),
+            idempotency_key: String::new(),
+        },
+        Some(PERSON),
+        scope.clone(),
+    )
+    .await
+    .unwrap();
+    let placement = PlacementReply::decode(
+        &send_order(
+            &bus,
+            CREATE_PLACEMENT,
+            &CreatePlacementRequest {
+                order_id: order.order_id.clone(),
+                connectivity_instance_id: "operations-test-1".into(),
+                quantity: d("10"),
+                ..Default::default()
+            },
+            Some(PERSON),
+            scope.clone(),
+        )
+        .await
+        .unwrap()[..],
+    )
+    .unwrap()
+    .placement
+    .unwrap();
+    let id = unique("BC");
+    let fact = |quantity: &str, venue_id: String, supersedes: String| ReportExecutionRequest {
+        placement_id: placement.placement_id.clone(),
+        account_id: account.clone(),
+        venue_execution_id: venue_id,
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d(quantity),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        supersedes,
+        ..Default::default()
+    };
+    let report = |request: ReportExecutionRequest| {
+        let (bus, scope) = (bus.clone(), scope.clone());
+        async move {
+            FactReply::decode(
+                &send_order(&bus, REPORT_EXECUTION, &request, None, scope)
+                    .await
+                    .unwrap()[..],
+            )
+            .unwrap()
+        }
+    };
+    let first = report(fact("4", format!("{id}:1"), String::new()))
+        .await
+        .execution
+        .unwrap();
+    let corrected = report(fact("5", format!("{id}:2"), first.execution_id))
+        .await
+        .execution
+        .unwrap();
+    let busted = report(fact("0", format!("{id}:2:busted"), corrected.execution_id)).await;
+    let status = busted.order.unwrap().status.unwrap();
+    let filled = status.quantities.unwrap();
+    assert_eq!(
+        (read(&filled.reported_filled), read(&filled.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+    let aapl = blocking(|| {
+        store
+            .positions(&PositionsRead {
+                scope: Scope::Within([account.clone()].into_iter().collect()),
+                account_id: account.clone(),
+                since: None,
+                business_date: String::new(),
+                at: None,
+                limit: 100,
+                cursor: String::new(),
+            })
+            .unwrap()
+            .records
+    })
+    .into_iter()
+    .find(|position| position.instrument_id == "INS-AAPL");
+    let (quantity, open) = aapl.map_or(("0".to_string(), Exact::ZERO), |position| {
+        let open = position.lots.iter().fold(Exact::ZERO, |sum, lot| {
+            let quantity = Exact::from_wire(lot.open_quantity.as_ref().unwrap()).unwrap();
+            sum.checked_add(quantity).unwrap()
+        });
+        (read(&position.trade_date_quantity), open)
+    });
+    assert_eq!((quantity, open), ("0".to_string(), Exact::ZERO));
+}
+
 /// Review F15 on Postgres (M8 3.9 with 24.1 item 3): the key -- its old
 /// forms with it -- is checked first, then `message_id`: a fill re-read
 /// under the new form, under the message ID its old form's act was sent
