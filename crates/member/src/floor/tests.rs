@@ -93,11 +93,11 @@ impl<'a> Record<'a> {
 }
 
 impl ControlRecord for Record<'_> {
-    fn generation(&mut self) -> Result<u32, String> {
+    async fn generation(&mut self) -> Result<u32, String> {
         Ok(self.read_as.take().unwrap_or(self.generation))
     }
 
-    fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+    async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
         self.floor_at_call.push(self.api.floor());
         if expected != self.generation {
             return Raise::Refused(format!(
@@ -125,7 +125,7 @@ impl ControlRecord for Record<'_> {
         }
     }
 
-    fn landed(&mut self, generation: u32) -> Result<bool, String> {
+    async fn landed(&mut self, generation: u32) -> Result<bool, String> {
         Ok(self.generation >= generation)
     }
 }
@@ -197,7 +197,7 @@ async fn a_floor_written_first_by_another_raise_is_read_again() {
     // The other raise, which wrote 20 first and read the row at 3, calls
     // now: refused, the row having moved. One raise for the timeline, not
     // two (review-b1-pr1 F3).
-    match record.raise(3, 20) {
+    match record.raise(3, 20).await {
         Raise::Refused(words) => assert!(words.contains("not the 3"), "{words}"),
         other => panic!("the other raise is refused, not {other:?}"),
     }

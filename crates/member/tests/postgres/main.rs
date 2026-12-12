@@ -7,6 +7,7 @@
 //! nowhere (tools/check_test_targets.py).
 
 mod database_rights;
+mod floor;
 mod grants;
 mod probe;
 mod scratch;

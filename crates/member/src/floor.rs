@@ -59,76 +59,89 @@ pub trait Floors: Send + Sync {
 }
 
 /// The control database's record, as a raise needs it.
-pub trait ControlRecord {
+pub trait ControlRecord: Send {
     /// The record's generation now.
-    fn generation(&mut self) -> Result<u32, String>;
+    fn generation(&mut self) -> impl std::future::Future<Output = Result<u32, String>> + Send;
     /// Call the one raise function, cause `control-timeline`, floor g',
     /// from the generation this raise read (`expected`).
-    fn raise(&mut self, expected: u32, generation: u32) -> Raise;
+    fn raise(
+        &mut self,
+        expected: u32,
+        generation: u32,
+    ) -> impl std::future::Future<Output = Raise> + Send;
     /// Whether a raise to `generation` landed (M2 2.3's read-back).
-    fn landed(&mut self, generation: u32) -> Result<bool, String>;
+    fn landed(
+        &mut self,
+        generation: u32,
+    ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
 }
 
-/// The record through a connection made afresh after any failure: a call
-/// whose outcome is not known is read back on a new session.
-pub struct Reconnecting<C: FnMut() -> Result<postgres::Client, String>> {
-    connect: C,
-    client: Option<postgres::Client>,
+/// The record through a blocking client, each call on a session of its own
+/// made afresh, off the runtime: the raise runs on the member's runtime,
+/// where a blocking client's every call (its connect and its drop too)
+/// would panic (review-b1-pr1 F2). A call whose outcome is not known is so
+/// read back on a new session. Raises are rare, so a session a call is
+/// cheap.
+pub struct Reconnecting<C> {
+    connect: std::sync::Arc<C>,
 }
 
-impl<C: FnMut() -> Result<postgres::Client, String>> Reconnecting<C> {
+impl<C> Reconnecting<C>
+where
+    C: Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
+{
     pub fn new(connect: C) -> Self {
         Self {
-            connect,
-            client: None,
+            connect: std::sync::Arc::new(connect),
         }
     }
 
-    fn with<T>(
-        &mut self,
-        op: impl FnOnce(&mut postgres::Client) -> Result<T, postgres::Error>,
+    /// `op` on a new session, on a blocking thread.
+    async fn off_runtime<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let mut client = match self.client.take() {
-            Some(client) if !client.is_closed() => client,
-            _ => (self.connect)()?,
-        };
-        let done = op(&mut client).map_err(|failed| failed.to_string());
-        if done.is_ok() {
-            self.client = Some(client);
-        }
-        done
+        let connect = self.connect.clone();
+        tokio::task::spawn_blocking(move || op(&mut connect()?))
+            .await
+            .map_err(|failed| format!("the record's call did not finish: {failed}"))?
     }
 }
 
-impl<C: FnMut() -> Result<postgres::Client, String>> ControlRecord for Reconnecting<C> {
-    fn generation(&mut self) -> Result<u32, String> {
-        self.with(meridian_changes::generation::generation)
+impl<C> ControlRecord for Reconnecting<C>
+where
+    C: Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
+{
+    async fn generation(&mut self) -> Result<u32, String> {
+        self.off_runtime(|client| {
+            meridian_changes::generation::generation(client).map_err(|failed| failed.to_string())
+        })
+        .await
     }
 
-    fn raise(&mut self, expected: u32, generation: u32) -> Raise {
-        let mut client = match self.client.take() {
-            Some(client) if !client.is_closed() => client,
-            _ => match (self.connect)() {
-                Ok(client) => client,
-                // Not sent: read back like any other, on a session of its own.
-                Err(failed) => return Raise::NotKnown(format!("not sent: {failed}")),
-            },
-        };
-        let raised = meridian_changes::generation::call(
-            &mut client,
-            CONTROL_TIMELINE,
-            None,
-            expected,
-            generation,
-        );
-        if !matches!(raised, Raise::NotKnown(_)) {
-            self.client = Some(client);
-        }
-        raised
+    async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+        let raised = self
+            .off_runtime(move |client| {
+                Ok(meridian_changes::generation::call(
+                    client,
+                    CONTROL_TIMELINE,
+                    None,
+                    expected,
+                    generation,
+                ))
+            })
+            .await;
+        // Not connected, or the call did not finish: not known, and read
+        // back like any other, on a session of its own.
+        raised.unwrap_or_else(Raise::NotKnown)
     }
 
-    fn landed(&mut self, generation: u32) -> Result<bool, String> {
-        self.with(|client| meridian_changes::generation::landed(client, generation))
+    async fn landed(&mut self, generation: u32) -> Result<bool, String> {
+        self.off_runtime(move |client| {
+            meridian_changes::generation::landed(client, generation)
+                .map_err(|failed| failed.to_string())
+        })
+        .await
     }
 }
 
@@ -162,7 +175,7 @@ pub async fn raise_for_new_timeline(
                 "{WAITING}: the generation floor is not there (the chart makes it)"
             ));
         };
-        let row = record.generation()?;
+        let row = record.generation().await?;
         let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
         floor.floor = raised;
         floor.raises.push(serde_json::json!({
@@ -178,10 +191,10 @@ pub async fn raise_for_new_timeline(
             Wrote::Conflict => continue,
             Wrote::Done(_) => {}
         }
-        return match record.raise(row, raised) {
+        return match record.raise(row, raised).await {
             Raise::Won(written) => Ok(Raised::Won(written)),
             Raise::Refused(words) => Ok(Raised::Refused(words)),
-            Raise::NotKnown(why) => match record.landed(raised) {
+            Raise::NotKnown(why) => match record.landed(raised).await {
                 Ok(true) => Ok(Raised::Won(raised)),
                 // The floor is ahead of the row: harmless, generations may
                 // skip (M2 2.3).
