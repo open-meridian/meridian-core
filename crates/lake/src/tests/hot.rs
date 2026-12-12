@@ -1045,11 +1045,14 @@ async fn a_restated_row_held_as_its_keys_latest_is_applied_in_place_answering_as
     }
     assert!(loaded() > 0, "fewer subjects: evicted");
 
-    // A load raced by a restatement that is applied in place.
+    // A load raced by a restatement that is applied in place. The race is
+    // armed before the commit that evicts the key: the loader's own thread
+    // is woken by that commit and may read the record at once, and nothing
+    // reads the record's rows between the arming and the commit.
     let mut bad = quote_of(USDC, "u", NOW, "0");
     bad.meta_mut().quality = QualityState::Invalid as i32;
-    commit(vec![bad]);
     *racing.lock().unwrap() = Some(quote_of(USDC, "u", NOW, "2"));
+    commit(vec![bad]);
     assert!(loaded() > 0, "loaded, raced");
     assert!(racing.lock().unwrap().is_none(), "the race ran");
     for subject in SUBJECTS {
@@ -1096,6 +1099,7 @@ fn answer(store: &dyn Store, query: &crate::store::Query) -> String {
 /// keeps the held one in force -- and memory answers as the record does.
 #[test]
 fn a_rate_restated_is_never_applied_in_place_and_answers_as_the_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let record = Arc::new(MemoryStore::new());
     let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
     let query = crate::store::Query {
@@ -1107,18 +1111,38 @@ fn a_rate_restated_is_never_applied_in_place_and_answers_as_the_record() {
     versions(&hot, &query);
     hot.load_wanted();
     assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+    // The loads of the key from the record: each read of the record's rows
+    // that is not this test's own comparing. A restatement that evicts
+    // causes one, on the loader's thread or this one, whichever is first;
+    // one applied in place causes none. (Whether the first read after it
+    // is the record's depends on which thread is first, so says neither.)
+    thread_local! {
+        static COMPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loaded = loads.clone();
+    record.on_rows_read(move || {
+        if !COMPARING.with(|comparing| comparing.get()) {
+            loaded.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let same = |said: &str| {
+        COMPARING.with(|comparing| comparing.set(true));
+        assert_eq!(answer(&*hot, &query), answer(&*record, &query), "{said}");
+        COMPARING.with(|comparing| comparing.set(false));
+    };
     for (published, at) in [(NOW - 10, NOW + 1), (NOW + 10, NOW + 2)] {
+        let before = loads.load(Ordering::SeqCst);
         hot.record(LIVE, vec![rate_of(BTC, "fix", published)], at)
             .unwrap();
-        let (_, answered) = versions(&hot, &query);
-        assert_eq!(answered, (false, "record"), "evicted, not applied in place");
-        assert_eq!(answer(&*hot, &query), answer(&*record, &query));
+        same("as it commits");
         hot.load_wanted();
-        assert_eq!(
-            answer(&*hot, &query),
-            answer(&*record, &query),
-            "loaded again"
+        assert!(
+            loads.load(Ordering::SeqCst) > before,
+            "evicted and loaded again, not applied in place"
         );
+        assert_eq!(versions(&hot, &query).1, (true, "latest"), "held again");
+        same("loaded again");
     }
 }
 
