@@ -63,13 +63,22 @@ pub(crate) const TIMEOUT_HEADER: &str = "Meridian-Timeout-Ms";
 /// long it waits for it before moving to another server (step 3b): the
 /// servers' 2 s rule for a client, said from the client's side. A server
 /// cut off from its clients, or on a node that stopped, sends no reset and
-/// no error, and the library's own ping waits a minute -- and is put off by
-/// every message the client sends, so a client that publishes often never
-/// pings at all. Meanwhile its subscriptions, a writer's change log among
+/// no error, and the library's own ping is put off by every message the
+/// client sends, so a client that publishes often never pings at all
+/// ([`UNWRITTEN`] is what is left for it). Meanwhile its subscriptions, a writer's change log among
 /// them, are served by nobody. The round trip is on an inbox of its own,
 /// under its credential's prefix ([`crate::inbox`]).
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const UNANSWERED: Duration = Duration::from_secs(2);
+
+/// How long the client library waits, having taken nothing from this client
+/// and heard nothing from its server, before it pings the server itself; at
+/// the third ping unanswered it gives the connection up. The heartbeat
+/// cannot: it moves the client by asking the library to, which takes
+/// nothing it is asked while it holds more than it can write -- a
+/// publisher's messages, to a server that stopped. Three are within
+/// [`HEARTBEAT`] and twice [`UNANSWERED`]; one outlasts a heartbeat.
+const UNWRITTEN: Duration = Duration::from_millis(1500);
 
 /// How long [`Backend::subscribed`] waits for the subscriptions to be made,
 /// and then for the broker's answer: a caller asks again.
@@ -348,11 +357,10 @@ impl NatsBackend {
 }
 
 /// Hand a message to this client by its server every [`HEARTBEAT`]; where
-/// none comes back within [`UNANSWERED`], move to another server. Ends when
-/// the client does.
+/// none comes back ([`answered`]), move to another server. Ends when the
+/// client does.
 async fn heartbeat(client: async_nats::Client) {
     use async_nats::connection::State;
-    use futures_util::StreamExt as _;
 
     let inbox = client.new_inbox();
     let Ok(mut back) = client.subscribe(inbox.clone()).await else {
@@ -366,33 +374,10 @@ async fn heartbeat(client: async_nats::Client) {
             continue;
         }
         sent += 1;
-        if client
-            .publish(inbox.clone(), sent.to_be_bytes().to_vec().into())
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        // This one back, past any a slow server handed back late; waited
-        // for from when it left, not from when it was queued.
-        let heard = if taken(&client).await {
-            answered(async {
-                while let Some(message) = back.next().await {
-                    if message.payload.as_ref() == sent.to_be_bytes() {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await
-        } else {
-            None
-        };
-        match heard {
-            Some(true) => {}
-            // The client is gone, and with it what this watched.
-            Some(false) => return,
-            None if client.connection_state() == State::Connected => {
+        match answered(&client, &inbox, &mut back, sent).await {
+            Heard::Back => {}
+            Heard::Gone => return,
+            Heard::Silent if client.connection_state() == State::Connected => {
                 tracing::warn!(
                     server = %client.server_info().server_name,
                     "the broker's server did not answer within {} s: moving to another",
@@ -402,41 +387,109 @@ async fn heartbeat(client: async_nats::Client) {
                     return;
                 }
             }
-            None => {}
+            // Asked now, the library would move on its next connection.
+            Heard::Unwritten if client.connection_state() == State::Connected => {
+                tracing::warn!(
+                    server = %client.server_info().server_name,
+                    "the broker's server takes nothing of what this client has to write: \
+                     the client library gives it up at its third ping unanswered"
+                );
+            }
+            Heard::Silent | Heard::Unwritten => {}
         }
     }
 }
 
-/// What the server is waited for, for [`UNANSWERED`] and no longer.
-async fn answered<F: std::future::Future>(waited: F) -> Option<F::Output> {
-    tokio::time::timeout(UNANSWERED, waited).await.ok()
+/// What became of one heartbeat.
+enum Heard {
+    Back,
+    /// The client is gone, and with it what this watched.
+    Gone,
+    /// The message did not come back.
+    Silent,
+    /// The client wrote nothing for [`UNANSWERED`] with the message still
+    /// to write: its server stopped ([`UNWRITTEN`]).
+    Unwritten,
 }
 
-/// Whether what this client has queued for its server has left for it. The
-/// heartbeat's message is queued behind whatever the client was already
-/// sending, and a server still being sent that has been asked nothing yet:
-/// counting its wait from the queueing gave up a connection whose server
-/// was answering, and the client drops what it had not finished writing
-/// when it does, counted by nobody (CI 48930736324, the last of 512
-/// messages). Waited for as long as the server goes on taking bytes, and
-/// [`UNANSWERED`] once it takes none: a server that stopped fills its
-/// socket and takes no more.
-async fn taken(client: &async_nats::Client) -> bool {
+/// What became of heartbeat `sent`, looked for in `back`.
+///
+/// The heartbeat's message is queued behind whatever the client was already
+/// sending. Counting [`UNANSWERED`] from the queueing gave up a connection
+/// whose server was answering, and the client drops what it had not
+/// finished writing when it does, counted by nobody (CI 48930736324, the
+/// last of 512 messages). So [`UNANSWERED`] is counted from when what the
+/// client had queued left its own buffer -- which is not yet to say reached
+/// the server -- and until then for as long as the client goes on writing.
+///
+/// Two waits of [`UNANSWERED`] bound all of it, the queueing included,
+/// whatever the client is sending, the message watched for throughout: what
+/// was queued leaving in the first begins the second there. A server that
+/// reads and never answers is counted silent by the end (review 231).
+async fn answered(
+    client: &async_nats::Client,
+    inbox: &str,
+    back: &mut async_nats::Subscriber,
+    sent: u64,
+) -> Heard {
+    use futures_util::StreamExt as _;
+
     let written = || client.statistics().out_bytes.load(Ordering::Relaxed);
-    let left = client.flush();
-    tokio::pin!(left);
-    let mut before = written();
-    loop {
-        // An error is the client gone, which the wait for the message says.
-        if answered(&mut left).await.is_some() {
-            return true;
+    // This one back, past any a slow server handed back late.
+    let back = async {
+        while let Some(message) = back.next().await {
+            if message.payload.as_ref() == sent.to_be_bytes() {
+                return Heard::Back;
+            }
         }
-        let now = written();
-        if now == before {
-            return false;
+        Heard::Gone
+    };
+    let leaving = async {
+        let queued = client
+            .publish(inbox.to_string(), sent.to_be_bytes().to_vec().into())
+            .await
+            .is_ok();
+        if queued {
+            let _ = client.flush().await;
         }
-        before = now;
+        queued
+    };
+    tokio::pin!(back, leaving);
+    let (mut left, mut before) = (false, written());
+    for last in [false, true] {
+        let waited = tokio::time::timeout(UNANSWERED, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    heard = &mut back => break Some(heard),
+                    queued = &mut leaving, if !left => {
+                        // Not sent, so not judged: the next heartbeat is.
+                        if !queued {
+                            break Some(Heard::Back);
+                        }
+                        left = true;
+                        if !last {
+                            break None;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        match waited {
+            Ok(Some(heard)) => return heard,
+            Ok(None) => {}
+            Err(_) if left => return Heard::Silent,
+            Err(_) => {
+                let now = written();
+                if now == before {
+                    return Heard::Unwritten;
+                }
+                before = now;
+            }
+        }
     }
+    Heard::Silent
 }
 
 /// The internal CA's certificate, a PEM file, where the deployment's
@@ -487,7 +540,9 @@ fn credential_in(url: &str) -> (async_nats::ConnectOptions, Vec<String>) {
         .collect();
     // A server that does not answer is given as long as the heartbeat
     // gives one, before the next is tried.
-    let options = options.connection_timeout(UNANSWERED);
+    let options = options
+        .connection_timeout(UNANSWERED)
+        .ping_interval(UNWRITTEN);
     (
         with_internal_tls(options, std::env::var(INTERNAL_TLS_CA).ok()),
         servers,
