@@ -398,16 +398,16 @@ async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() 
             .unwrap();
     });
     let ((named_filled, unnamed_filled), senders, (named_again, unnamed_again)) = filled;
-    assert_eq!(named_filled.unwrap(), (1, 0));
+    assert_eq!(named_filled.unwrap(), (1, 0, 0));
     assert_eq!(
         unnamed_filled.unwrap(),
-        (0, 1),
+        (0, 1, 0),
         "no instance in its cause: a gap"
     );
     assert_eq!(senders, ("operations-test-1".to_string(), String::new()));
     // Run again: nothing more to fill, the gap still named.
-    assert_eq!(named_again.unwrap(), (0, 0));
-    assert_eq!(unnamed_again.unwrap(), (0, 1));
+    assert_eq!(named_again.unwrap(), (0, 0, 0));
+    assert_eq!(unnamed_again.unwrap(), (0, 1, 0));
 }
 
 /// The book member's instance, as a backfill is told it: not the test bus's,
@@ -468,11 +468,159 @@ async fn the_backfill_gives_the_books_own_entries_the_book_as_sender() {
         );
         (filled, sender_of(&own), sender_of(&theirs))
     });
-    assert_eq!(senders.0.unwrap(), (2, 0));
+    assert_eq!(senders.0.unwrap(), (2, 0, 0));
     assert_eq!(
         (senders.1.as_str(), senders.2.as_str()),
         ("book", "operations-test-2"),
         "the book member's entry is the book's; another sender's its own"
+    );
+}
+
+/// Review F12 (M8 3.8 step 3; 1051): a row the backfill cannot read is left
+/// and counted, and the run goes on to every other account: one failure
+/// never ends the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_counts_a_row_it_cannot_read_and_goes_on() {
+    // An unreadable cause is planted, which its digest covers: no rebuild
+    // runs until it is put back.
+    let _alone = blocking(rebuilding);
+    let (bus, store) = wired();
+    let base = unique("ACC-bf");
+    let (bad, good) = (format!("{base}-a"), format!("{base}-b"));
+    open(&bus, &bad, "INS-AAPL").await;
+    open(&bus, &good, "INS-AAPL").await;
+    let cause: Vec<u8> = blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .query_one(
+                "SELECT cause FROM book_entry WHERE account_id = $1",
+                &[&bad],
+            )
+            .unwrap()
+            .get(0)
+    });
+    let put = |account: &str, cause: &[u8], sender: &str| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        client
+            .execute(
+                "UPDATE book_entry SET sender = $2, cause = $3 WHERE account_id = $1",
+                &[&account, &sender, &cause],
+            )
+            .unwrap();
+    };
+    let ran = blocking(|| {
+        put(&bad, &[0xff, 0xff], "");
+        planted_empty(&good);
+        let ran = store.backfill_senders(Some(&[bad.clone(), good.clone()]), 10, BOOK_MEMBER);
+        let senders = (sender_of(&bad), sender_of(&good));
+        // Put back as it was kept before any assertion, so the shared book
+        // replays whatever they find.
+        put(&bad, &cause, "operations-test-1");
+        (ran, senders)
+    });
+    assert_eq!(
+        ran.0.expect("the run goes on past a row it cannot read"),
+        (1, 1, 0)
+    );
+    assert_eq!(ran.1, (String::new(), "operations-test-1".to_string()));
+}
+
+/// Review F12 (M8 3.8 step 3, "under the partition lock per batch"): an
+/// account moved to another partition between the backfill's read of its
+/// partition and its lock is skipped and counted, never filled under the
+/// lock of a partition it has left; the next start fills it. In a database
+/// of its own, whose partition locks no other test waits on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_skips_an_account_moved_while_it_waited_for_the_lock() {
+    let (url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let account = unique("ACC-moving");
+    open(&bus, &account, "INS-AAPL").await;
+    let mut admin = blocking(|| postgres::Client::connect(&url, postgres::NoTls).unwrap());
+    // A second partition beside P0, as `bor.partitions` makes one (stage B);
+    // the account's entries planted as the upgrade finds them.
+    blocking(|| {
+        admin
+            .batch_execute(
+                "INSERT INTO book_partition_head (partition, sequence, epoch, origin)
+                 SELECT 'P1', 0, epoch, origin FROM book_partition_head WHERE partition = 'P0'",
+            )
+            .unwrap();
+        admin
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        admin
+            .execute(
+                "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap();
+    });
+    let placed = |admin: &mut postgres::Client, partition: &str| {
+        admin
+            .execute(
+                "UPDATE book_account SET partition = $2 WHERE account_id = $1",
+                &[&account, &partition],
+            )
+            .unwrap();
+    };
+    let key = meridian_bor::postgres::partition_lock_key("P0");
+    blocking(|| admin.execute("SELECT pg_advisory_lock($1)", &[&key])).unwrap();
+    let running = {
+        let (store, account) = (Arc::clone(&store), account.clone());
+        std::thread::spawn(move || {
+            store.backfill_senders(Some(std::slice::from_ref(&account)), 10, BOOK_MEMBER)
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    blocking(|| loop {
+        let waiting: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND classid = ($1::bigint >> 32)::oid AND objid = ($1::bigint & 4294967295)::oid
+                   AND objsubid = 1",
+                &[&key],
+            )
+            .unwrap()
+            .get(0);
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the backfill never waited for its partition's lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
+    blocking(|| {
+        placed(&mut admin, "P1");
+        admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&key])
+            .unwrap();
+    });
+    let ran = running.join().unwrap();
+    let sender: String = blocking(|| {
+        admin
+            .query_one(
+                "SELECT sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap()
+            .get(0)
+    });
+    // A blocking client is dropped off the async runtime's workers.
+    blocking(|| drop(admin));
+    assert_eq!(ran.unwrap(), (0, 0, 1), "skipped and counted");
+    assert_eq!(sender, "", "not filled under a lock it no longer needs");
+    // The next start fills it, in the partition it is in now.
+    assert_eq!(
+        blocking(|| store.backfill_senders(Some(std::slice::from_ref(&account)), 10, BOOK_MEMBER))
+            .unwrap(),
+        (1, 0, 0)
     );
 }
 

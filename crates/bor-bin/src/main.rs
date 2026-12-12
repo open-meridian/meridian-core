@@ -654,9 +654,12 @@ fn run() -> Result<(), String> {
             // before their sender was, each batch under its partition's lock;
             // this member's own, the book's.
             match postgres.backfill_senders(None, SENDER_BACKFILL_BATCH, &book_member) {
-                Ok((filled, left)) => {
-                    tracing::info!(filled, left, "entries kept before their sender are filled")
-                }
+                Ok((filled, left, skipped)) => tracing::info!(
+                    filled,
+                    left,
+                    skipped,
+                    "entries kept before their sender are filled"
+                ),
                 Err(failed) => tracing::warn!(%failed, "the book's sender backfill stopped"),
             }
         });
