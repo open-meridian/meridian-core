@@ -42,7 +42,14 @@ fn usd(text: &str) -> Money {
     Money::new(text.parse().unwrap(), "USD")
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 fn store() -> PostgresStore {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect(
         "MERIDIAN_TEST_DATABASE_URL is not set. These tests need a real Postgres; \
          run them with `make test-store`.",
@@ -2284,6 +2291,7 @@ fn a_codes_resolution_is_kept_once_and_the_codes_held_are_read() {
 /// raises no other test's epoch. The schema is dropped with the URL's last
 /// clone (PO 65).
 fn isolated() -> (Scratch, PostgresStore) {
+    clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
     let url = Scratch::schema(&url, &unique("street_log").replace('-', "_").to_lowercase());
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");

@@ -40,11 +40,18 @@ fn base_url() -> String {
     )
 }
 
+/// The change log's clock, handed over once a process as each process's main
+/// hands it over, so every change a test commits is dated (decisions/031).
+fn clocked() {
+    meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
+}
+
 /// The URL that reaches a schema of this test's own, to read its tables as a
 /// database dump would, and a migrated store in it. The schema is dropped
 /// with the URL's last clone (PO 65), and answered first so a test's binding
 /// drops it after the store (review c5p L3).
 fn store_at(tag: &str) -> (Scratch, PostgresStore) {
+    clocked();
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
