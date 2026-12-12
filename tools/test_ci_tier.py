@@ -495,6 +495,21 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
         assert planted != workflow, case
         missed = second_attempt_check(planted, makefile, watchdog)
         assert any(said_ in m for m in missed), (case, missed)
+    # What every skip and the end step read: the proof's `id: answers`, the
+    # make's `id: make`, and the watchdog's stalled= output (review of
+    # ci-theme-1, finding 2). Each renamed, refused.
+    for case, planted, planted_dog, said_ in (
+            ("the stall proof's id renamed", workflow.replace("        id: answers\n", "        id: answered\n", 1),
+             watchdog, "id: answers"),
+            ("the arm64 run's stall proof's id renamed", "        id: answered\n".join(
+                workflow.rsplit("        id: answers\n", 1)), watchdog, "id: answers"),
+            ("the make's id renamed", workflow.replace("        id: make\n", "        id: made\n", 1), watchdog,
+             "id: make"),
+            ("the watchdog no longer writes stalled=", workflow,
+             watchdog.replace('echo "stalled=$stalled"', 'echo "stall=$stalled"'), "stalled=")):
+        assert planted != workflow or planted_dog != watchdog, case
+        missed = stalled_path_check(planted) + second_attempt_check(planted, makefile, planted_dog)
+        assert any(said_ in m for m in missed), (case, missed)
     for case, planted_make, planted_dog in (
             ("the Makefile no longer prints the ready line",
              makefile.replace(f'echo "{READY_LINE}', 'echo "e2e-cluster-k3d: made', 1), watchdog),
