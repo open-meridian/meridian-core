@@ -430,3 +430,84 @@ async fn a_restart_carries_on_every_job_at_once_each_ending_in_one_record() {
     );
     assert_eq!(catalogue(&after).await.versions.len(), 1);
 }
+
+/// The listing's installs once `ready` holds of them, or as they last read.
+async fn installs_until(h: &Harness, ready: impl Fn(&[PluginInstall]) -> bool) -> Vec<PluginInstall> {
+    let mut shown = installs(h).await;
+    for _ in 0..100 {
+        if ready(&shown) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shown = installs(h).await;
+    }
+    shown
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_whose_end_is_not_written_reads_as_it_ended_and_is_written_once_it_can_be() {
+    // review-d4-pr1 F5: a failed end write left the row under way, shown
+    // installing with no job, until a restart.
+    let store = Arc::new(MemoryStore::new());
+    let h = harness_with(Platform::new(), Arc::clone(&store) as Arc<dyn crate::Store>);
+    pull(&h).await;
+    h.platform.hold_copies();
+    *h.platform.copy_fails.lock().unwrap() = Some("the registry answered 503".into());
+    start(&h, Duration::from_secs(3)).await.unwrap();
+    store.install_jobs.refusing.store(true, Ordering::SeqCst);
+    h.platform.release_copies();
+    let shown = installs_until(&h, |shown| {
+        shown
+            .first()
+            .is_some_and(|s| s.state == PluginInstallState::Failed as i32)
+    })
+    .await;
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(
+        shown[0].state,
+        PluginInstallState::Failed as i32,
+        "read as it ended, not installing"
+    );
+    assert!(shown[0].reason.contains("503"), "{:?}", shown[0].reason);
+    store.install_jobs.refusing.store(false, Ordering::SeqCst);
+    installs(&h).await;
+    assert_eq!(
+        kinds(&records(&h).await),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed
+        ],
+        "written once it could be"
+    );
+    assert!(!jobs(&h).await[0].under_way());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_under_way_past_its_bound_with_no_job_reads_failed_and_a_start_begins_again() {
+    // review-d4-pr1 F5: an under-way row past its bound that no job here
+    // carries is failed, never "installing".
+    let h = harness();
+    pull(&h).await;
+    let (job, began) = job_at(NOW_NS - 301 * 1_000_000_000);
+    begun_in_the_store(&h, &job, &began);
+    let shown = installs(&h).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].state, PluginInstallState::Failed as i32);
+    assert!(shown[0].reason.contains("bound"), "{:?}", shown[0].reason);
+    h.platform.hold_copies();
+    let answer = start(&h, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(answer.state, PluginInstallState::Installing as i32);
+    assert_eq!(answer.started_at_ns, NOW_NS, "a job of its own");
+    assert_eq!(
+        kinds(&records(&h).await),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed,
+            PluginInstallChangeKind::Began
+        ],
+        "the stale one ended failed, then the new one began"
+    );
+    h.platform.release_copies();
+    ended(&h).await;
+    assert_eq!(catalogue(&h).await.versions.len(), 1);
+}

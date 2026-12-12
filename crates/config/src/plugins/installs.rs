@@ -26,28 +26,56 @@ use crate::registries::{floor_refused, offered, INSTALL_MOST_SECONDS};
 use crate::service::author;
 use crate::store::{note_refused, Author};
 
-/// The single installs under way here, by listing and version: what a
-/// repeat start is answered with until each ends.
+type Key = (String, String);
+
+fn key(listing: &str, version: &str) -> Key {
+    (listing.to_string(), version.to_string())
+}
+
+/// The single installs here, by listing and version: what a repeat start
+/// is answered with until each ends. A job that ended and whose end the
+/// store has not yet taken stays, read as it ended, its end owed.
 #[derive(Default)]
-pub(super) struct Installs(Mutex<BTreeMap<(String, String), PluginInstall>>);
+pub(super) struct Installs(Mutex<BTreeMap<Key, Install>>);
+
+struct Install {
+    answer: PluginInstall,
+    owed: Option<Owed>,
+}
+
+/// An ended job's write the store refused, tried again at each start and
+/// each read of the installs until it is taken.
+#[derive(Clone)]
+enum Owed {
+    /// Ended installed: the row cleared.
+    Installed,
+    /// Ended failed: its record, and the row marked failed.
+    Failed(PluginInstallChange),
+}
 
 impl Installs {
     fn get(&self, listing: &str, version: &str) -> Option<PluginInstall> {
         self.0
             .lock()
             .expect("installs lock poisoned")
-            .get(&(listing.to_string(), version.to_string()))
-            .cloned()
+            .get(&key(listing, version))
+            .map(|held| held.answer.clone())
     }
 
     /// Begin one, unless it is under way.
     fn begin(&self, install: &PluginInstall) -> bool {
         let mut held = self.0.lock().expect("installs lock poisoned");
-        let key = (install.listing.clone(), install.version.clone());
+        let key = key(&install.listing, &install.version);
         if held.contains_key(&key) {
             return false;
         }
-        held.insert(key, install.clone());
+        held.insert(
+            key,
+            Install {
+                answer: install.clone(),
+                owed: None,
+            },
+        );
         true
     }
 
@@ -55,7 +83,35 @@ impl Installs {
         self.0
             .lock()
             .expect("installs lock poisoned")
-            .remove(&(listing.to_string(), version.to_string()));
+            .remove(&key(listing, version));
+    }
+
+    /// An ended job kept, read as it ended, until its end is written.
+    fn owe(&self, answer: PluginInstall, owed: Owed) {
+        self.0.lock().expect("installs lock poisoned").insert(
+            key(&answer.listing, &answer.version),
+            Install {
+                answer,
+                owed: Some(owed),
+            },
+        );
+    }
+
+    /// The ends owed, each taken while it is tried, so no two threads write
+    /// one twice.
+    fn take_owed(&self) -> Vec<(Key, Owed)> {
+        self.0
+            .lock()
+            .expect("installs lock poisoned")
+            .iter_mut()
+            .filter_map(|(key, held)| held.owed.take().map(|owed| (key.clone(), owed)))
+            .collect()
+    }
+
+    fn put_back(&self, key: &Key, owed: Owed) {
+        if let Some(held) = self.0.lock().expect("installs lock poisoned").get_mut(key) {
+            held.owed = Some(owed);
+        }
     }
 }
 
@@ -80,6 +136,19 @@ fn as_answered(job: &PluginInstallJob) -> PluginInstall {
         started_at_ns: job.started_at_ns,
         finished_at_ns: job.finished_at_ns,
     }
+}
+
+/// A row under way that no job here carries, past its bound: it can no
+/// longer end any other way than failed (review-d4-pr1 F5).
+fn stale(job: &PluginInstallJob, most: Duration, now_ns: i64) -> bool {
+    job.under_way() && left_of(most, job.started_at_ns, now_ns).is_zero()
+}
+
+fn no_job_carries_it(most: Duration) -> String {
+    format!(
+        "the install passed its bound of {} s with no job carrying it on; it was not carried on",
+        most.as_secs_f64()
+    )
 }
 
 fn installed(version: &PluginVersion) -> PluginInstall {
@@ -155,6 +224,7 @@ impl Plugins {
         if let Some(refusal) = note_refused(&request.note) {
             return Err(refusal);
         }
+        self.settle_owed();
         // A repeat start (M3 5.6, by its natural key): the job as it stands.
         if let Some(under_way) = self.installs.get(&request.listing, &request.version) {
             return Ok(under_way);
@@ -205,7 +275,7 @@ impl Plugins {
         // The row and its began record, committed before the answer: an
         // "installing" is never answered for a job a restart would lose.
         let began = record(&job, PluginInstallChangeKind::Began, "", job.started_at_ns);
-        match self.store.begin_plugin_install(&job, &began) {
+        match self.begin_stored(&job, &began) {
             Ok(true) => {}
             // A row found under way is a job not yet carried on here (a
             // restart's, its resume not yet reached): answered as it
@@ -224,6 +294,70 @@ impl Plugins {
         }
         self.run_in_background(job);
         Ok(answer)
+    }
+
+    /// The row and its began record. A row under way past its bound, which
+    /// no job here carries (this start holds the listing and version), is
+    /// ended failed first, recorded, and the start begins its own.
+    fn begin_stored(
+        &self,
+        job: &PluginInstallJob,
+        began: &PluginInstallChange,
+    ) -> Result<bool, String> {
+        if self
+            .store
+            .begin_plugin_install(job, began)
+            .map_err(|failed| failed.to_string())?
+        {
+            return Ok(true);
+        }
+        let most = self.install_most();
+        let now_ns = self.clock.now_ns();
+        match self.stored_install(&job.listing, &job.version)? {
+            Some(row) if stale(&row, most, now_ns) => {
+                let failed = record(
+                    &row,
+                    PluginInstallChangeKind::Failed,
+                    &no_job_carries_it(most),
+                    now_ns,
+                );
+                self.store
+                    .fail_plugin_install(&failed)
+                    .map_err(|unkept| unkept.to_string())?;
+                self.store
+                    .begin_plugin_install(job, began)
+                    .map_err(|failed| failed.to_string())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Each ended job's end the store refused, tried again: written, the
+    /// job ends here; refused again, it stays owed.
+    fn settle_owed(&self) {
+        for (key, owed) in self.installs.take_owed() {
+            match self.write_end(&key.0, &key.1, &owed) {
+                Ok(()) => self.installs.end(&key.0, &key.1),
+                Err(failed) => {
+                    tracing::warn!(
+                        listing = key.0,
+                        version = key.1,
+                        %failed,
+                        "an ended install's end is still not written; tried again at the next \
+                         start or read"
+                    );
+                    self.installs.put_back(&key, owed);
+                }
+            }
+        }
+    }
+
+    fn write_end(&self, listing: &str, version: &str, owed: &Owed) -> Result<(), String> {
+        match owed {
+            Owed::Installed => self.store.end_plugin_install(listing, version),
+            Owed::Failed(failed) => self.store.fail_plugin_install(failed),
+        }
+        .map_err(|failed| failed.to_string())
     }
 
     /// The stored row of one listing and version, under way or failed.
@@ -286,19 +420,16 @@ impl Plugins {
                     _ => Err(why),
                 },
             );
-        // The job ends here only once its row is ended: until then a start
-        // is answered with the job, never begins a second copy beside it.
-        match outcome {
-            Ok(()) => {
-                if let Err(failed) = self.store.end_plugin_install(&job.listing, &job.version) {
-                    tracing::warn!(
-                        listing = job.listing,
-                        version = job.version,
-                        %failed,
-                        "an install ended, and its job's row was not cleared; the next start ends it"
-                    );
-                }
-            }
+        let now_ns = self.clock.now_ns();
+        let (owed, ended) = match outcome {
+            Ok(()) => (
+                Owed::Installed,
+                PluginInstall {
+                    state: PluginInstallState::Installed as i32,
+                    finished_at_ns: now_ns,
+                    ..as_answered(job)
+                },
+            ),
             Err(why) => {
                 tracing::warn!(
                     listing = job.listing,
@@ -306,23 +437,31 @@ impl Plugins {
                     %why,
                     "a plugin install failed"
                 );
-                let failed = record(
-                    job,
-                    PluginInstallChangeKind::Failed,
-                    &why,
-                    self.clock.now_ns(),
+                let failed = record(job, PluginInstallChangeKind::Failed, &why, now_ns);
+                let ended = as_answered(&PluginInstallJob {
+                    finished_at_ns: now_ns,
+                    reason: why,
+                    ..job.clone()
+                });
+                (Owed::Failed(failed), ended)
+            }
+        };
+        // The job ends here only once its end is written: until then a
+        // start is answered with it as it ended, never begins a copy beside
+        // it, and each start and read tries the write again.
+        match self.write_end(&job.listing, &job.version, &owed) {
+            Ok(()) => self.installs.end(&job.listing, &job.version),
+            Err(unkept) => {
+                tracing::error!(
+                    listing = job.listing,
+                    version = job.version,
+                    %unkept,
+                    "an install ended and its end was not written; tried again at the next start \
+                     or read"
                 );
-                if let Err(unkept) = self.store.fail_plugin_install(&failed) {
-                    tracing::error!(
-                        listing = job.listing,
-                        version = job.version,
-                        %unkept,
-                        "a failed install was not recorded; the next start ends it again"
-                    );
-                }
+                self.installs.owe(ended, owed);
             }
         }
-        self.installs.end(&job.listing, &job.version);
     }
 
     /// At start (616): each single install a restart interrupted, carried
@@ -364,6 +503,7 @@ impl Plugins {
     /// Each listing's installs (`PluginListing.install_jobs`): those under
     /// way, and the last failed one per version until it installs.
     pub(super) fn with_installs(&self, listings: &mut [PluginListing]) -> Result<(), String> {
+        self.settle_owed();
         let jobs = self
             .store
             .plugin_install_jobs()
@@ -379,12 +519,29 @@ impl Plugins {
                     && v.metadata.as_ref().is_some_and(|m| m.version == version)
             })
         };
+        let most = self.install_most();
+        let now_ns = self.clock.now_ns();
+        // A job here is read as it stands, one ended with its end owed as
+        // it ended; a row under way past its bound that no job here carries,
+        // as failed.
+        let shown = |job: &PluginInstallJob| match self.installs.get(&job.listing, &job.version) {
+            Some(here) => (here.state != PluginInstallState::Installed as i32).then_some(here),
+            None if stale(job, most, now_ns) => Some(PluginInstall {
+                state: PluginInstallState::Failed as i32,
+                reason: no_job_carries_it(most),
+                finished_at_ns: job.started_at_ns.saturating_add(
+                    i64::try_from(most.as_nanos()).unwrap_or(i64::MAX),
+                ),
+                ..as_answered(job)
+            }),
+            None => (job.under_way() || !held(&job.listing, &job.version))
+                .then(|| as_answered(job)),
+        };
         for listing in listings.iter_mut() {
             listing.install_jobs = jobs
                 .iter()
                 .filter(|job| job.listing == listing.listing)
-                .filter(|job| job.under_way() || !held(&job.listing, &job.version))
-                .map(as_answered)
+                .filter_map(shown)
                 .collect();
         }
         Ok(())
