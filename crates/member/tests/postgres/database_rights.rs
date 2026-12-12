@@ -281,6 +281,17 @@ fn deployed(tag: &str) -> Deployed {
 /// One of the Job's containers: `binary migrate`, with only what the Job
 /// gives it.
 fn migrate(binary: &str, variable: &str, migrating: &str, serving: &str) {
+    migrate_saying(binary, variable, migrating, serving, &[]);
+}
+
+/// `binary migrate`, with what the Job gives it and `more`: what it said.
+fn migrate_saying(
+    binary: &str,
+    variable: &str,
+    migrating: &str,
+    serving: &str,
+    more: &[(&str, &str)],
+) -> String {
     let log = std::env::temp_dir().join(format!(
         "rights-{}-{}.log",
         std::process::id(),
@@ -293,6 +304,7 @@ fn migrate(binary: &str, variable: &str, migrating: &str, serving: &str) {
         .env("RUST_LOG", "info")
         .env(variable, migrating)
         .env("MERIDIAN_SERVING_DATABASE_URL", serving)
+        .envs(more.iter().copied())
         .stdout(Stdio::from(file.try_clone().unwrap()))
         .stderr(Stdio::from(file))
         .spawn()
@@ -314,6 +326,7 @@ fn migrate(binary: &str, variable: &str, migrating: &str, serving: &str) {
         exited.success(),
         "{binary} migrate exited {exited}:\n{said}"
     );
+    said
 }
 
 /// (kind, object, owner) for every object the table's kinds name.
@@ -729,46 +742,47 @@ fn a_seat_holders_login_cannot_raise_for_a_restore() {
     }
 }
 
-/// review-b1-pr2-4a F5: the raise checks the caller's login against the
-/// cause (M2 2.1): a seat holder's login raises for a new control timeline
-/// and never for a restore, which sets the newest restore's generation and
-/// ID the stores read.
+/// review-b1-pr2-4a F4 (a): the conductor's migrate makes the components'
+/// logins on the database this chart brings before it narrows the record,
+/// so a seat holder's login made by that migrate is granted the record's
+/// functions by the same migrate, not the next. (A login missing from the
+/// server cannot be shown here: the server's logins are every test's.)
 #[test]
-fn a_seat_holders_login_cannot_raise_for_a_restore() {
-    use meridian_changes::generation::{call, generation, Raise};
-    let deployed = deployed("restore");
-    for holder in meridian_changes::serving::SEAT_HOLDERS {
-        let name = meridian_changes::serving::login_of(holder);
-        let mut client = deployed.login(&name, SERVING_PASSWORD);
-        match call(&mut client, "restore", Some("RST-forged"), 1, 2) {
-            Raise::Refused(words) => assert!(
-                words.contains("seat holder"),
-                "{name}'s restore raise refused by name: {words}"
+fn the_conductors_migrate_makes_the_logins_before_it_narrows_the_record() {
+    let deployed = deployed("order");
+    let base: postgres::Config = base_url().parse().expect("a postgres url");
+    let host = match &base.get_hosts()[0] {
+        postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
+        other => panic!("the test database is not on TCP: {other:?}"),
+    };
+    let superuser = base.get_user().unwrap().to_string();
+    let password = String::from_utf8(base.get_password().unwrap().to_vec()).unwrap();
+    // Roles are the server's: made or kept under the provisioning lock.
+    let mut serial = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    serial
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
+    let said = migrate_saying(
+        &crate::binary("meridian-conductor"),
+        "MERIDIAN_CONFIG_DATABASE_URL",
+        &deployed.migrating,
+        &deployed.serving,
+        &[
+            ("MERIDIAN_FIRST_RUN_BROUGHT_HOST", &host),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER", &superuser),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER_PASSWORD", &password),
+            (
+                "MERIDIAN_FIRST_RUN_BROUGHT_SERVING_PASSWORD",
+                SERVING_PASSWORD,
             ),
-            other => panic!("{name} raised for a restore: {other:?}"),
-        }
-        assert_eq!(generation(&mut client).ok(), Some(1), "nothing written");
-    }
-}
-
-/// review-b1-pr2-4a F5: the raise checks the caller's login against the
-/// cause (M2 2.1): a seat holder's login raises for a new control timeline
-/// and never for a restore, which sets the newest restore's generation and
-/// ID the stores read.
-#[test]
-fn a_seat_holders_login_cannot_raise_for_a_restore() {
-    use meridian_changes::generation::{call, generation, Raise};
-    let deployed = deployed("restore");
-    for holder in meridian_changes::serving::SEAT_HOLDERS {
-        let name = meridian_changes::serving::login_of(holder);
-        let mut client = deployed.login(&name, SERVING_PASSWORD);
-        match call(&mut client, "restore", Some("RST-forged"), 1, 2) {
-            Raise::Refused(words) => assert!(
-                words.contains("seat holder"),
-                "{name}'s restore raise refused by name: {words}"
-            ),
-            other => panic!("{name} raised for a restore: {other:?}"),
-        }
-        assert_eq!(generation(&mut client).ok(), Some(1), "nothing written");
-    }
+        ],
+    );
+    drop(serial);
+    let made = said.find("each component's own database login is made or kept");
+    let narrowed = said.find("the serving role may read and write what was migrated");
+    assert!(
+        made.is_some() && narrowed.is_some() && made < narrowed,
+        "the logins made ({made:?}) before the record narrowed ({narrowed:?}):\n{said}"
+    );
 }

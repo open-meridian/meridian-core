@@ -190,3 +190,101 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
     assert_eq!(row.get::<_, String>(0), "5s");
     assert_eq!(row.get::<_, String>(1), "off");
 }
+
+/// A serving role of the test's own, named otherwise than `meridian_app`,
+/// as first run lets the wizard name it: a login that may not create, with
+/// the serving role's password, each component's login a member of it.
+/// Dropped with its memberships.
+struct NamedServing {
+    name: String,
+}
+
+impl NamedServing {
+    fn made(admin: &mut postgres::Client, database: &str) -> Self {
+        let name = format!("serving_named_{}", std::process::id());
+        admin
+            .execute("SELECT pg_advisory_lock(7351042)", &[])
+            .expect("the provisioning lock");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD 'serving-test' NOSUPERUSER"
+            ))
+            .unwrap();
+        meridian_changes::serving::ensure_logins(
+            admin,
+            &name,
+            "serving-test",
+            &format!("\"{database}\""),
+        )
+        .expect("the components' logins are made");
+        admin
+            .execute("SELECT pg_advisory_unlock(7351042)", &[])
+            .expect("the provisioning lock let go");
+        Self { name }
+    }
+}
+
+impl Drop for NamedServing {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) {
+            let _ = admin.execute("SELECT pg_advisory_lock(7351042)", &[]);
+            let _ = admin.batch_execute(&format!("DROP ROLE {}", self.name));
+            let _ = admin.execute("SELECT pg_advisory_unlock(7351042)", &[]);
+        }
+    }
+}
+
+/// review-b1-pr2-4a F4 (c): a serving role named otherwise than
+/// `meridian_app` -- first run lets it be named -- is still the serving
+/// role: a serving component given its URL connects as its own login, a
+/// member of it.
+#[test]
+fn a_component_connects_as_its_own_login_under_a_serving_role_named_otherwise() {
+    let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls)
+        .expect("could not reach the test database");
+    let database: String = admin
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    let named = NamedServing::made(&mut admin, &database);
+
+    meridian_changes::serving::serve_as("street", Some(512 * 1024 * 1024));
+    let url = format!(
+        "postgres://{}:serving-test@{}/{database}",
+        named.name,
+        base_url()
+            .rsplit_once('@')
+            .map(|(_, rest)| rest.split('/').next().unwrap_or_default().to_string())
+            .unwrap()
+    );
+    let mut conn = connect(&url).unwrap();
+    let row = conn
+        .query_one(
+            "SELECT current_user::text, pg_has_role(current_user, $1::text::name, 'MEMBER')",
+            &[&named.name],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "meridian_street");
+    assert!(row.get::<_, bool>(1));
+}
+
+/// A role that may create -- the record's owner, or a deployment's one
+/// login for both -- is no serving role: a serving component given its URL
+/// connects as it, and is not kept waiting for a login of its own.
+#[test]
+fn a_component_given_a_role_that_may_create_connects_as_that_role_at_once() {
+    meridian_changes::serving::serve_as("lake", Some(256 * 1024 * 1024));
+    let began = Instant::now();
+    let mut conn = connect(&base_url()).unwrap();
+    let user: String = conn
+        .query_one("SELECT current_user::text", &[])
+        .unwrap()
+        .get(0);
+    let base: postgres::Config = base_url().parse().unwrap();
+    assert_eq!(Some(user.as_str()), base.get_user());
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "connected after {:?}",
+        began.elapsed()
+    );
+}

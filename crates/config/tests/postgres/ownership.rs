@@ -896,3 +896,33 @@ fn a_record_without_its_generation_row_is_an_error_by_name() {
         .to_string();
     assert!(said.contains("no generation row"), "{said}");
 }
+
+/// review-b1-pr2-4a F4 (b): the administrator's SQL for a seat holder's
+/// login made on a database somebody else runs grants it EXECUTE on each of
+/// the record's functions, run where the record is.
+#[test]
+fn the_administrators_sql_grants_a_login_the_records_functions() {
+    let (url, _store) = store_at("own_admin_sql");
+    let name = format!("own_admin_sql_{}", unique());
+    let mut admin = client(&url);
+    admin
+        .batch_execute(&format!("CREATE ROLE {name} NOLOGIN"))
+        .unwrap();
+    let granted = admin.batch_execute(&meridian_changes::serving::record_grant_sql(
+        std::slice::from_ref(&name),
+    ));
+    let holds: Result<Vec<bool>, _> = admin
+        .query(
+            "SELECT has_function_privilege($1::text, p.oid, 'EXECUTE')
+               FROM pg_proc p
+              WHERE p.pronamespace = current_schema()::regnamespace
+                AND p.proname LIKE 'ownership\\_%'",
+            &[&name],
+        )
+        .map(|rows| rows.iter().map(|row| row.get(0)).collect());
+    let _ = admin.batch_execute(&format!("DROP OWNED BY {name}; DROP ROLE {name}"));
+    granted.expect("the SQL runs");
+    let holds = holds.unwrap();
+    assert_eq!(holds.len(), 3, "the record's three functions");
+    assert!(holds.iter().all(|held| *held), "{holds:?}");
+}
