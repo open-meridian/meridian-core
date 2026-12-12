@@ -20,8 +20,22 @@ from pathlib import Path
 from .blocking import read_rows
 from .rust import TEST_MODULE, bindings, paths, shipped_files
 
-OPENS = re.compile(r"\.\s*(?:build_transaction|transaction)\s*\(\s*\)|\.\s*savepoint\s*\(")
-STATEMENT = re.compile(r'"\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT)\b')
+# A method call, or the same named as a path (`Client::transaction(&mut c)`).
+OPENS = re.compile(r"\.\s*(?:build_transaction|transaction)\s*\(\s*\)|\.\s*savepoint\s*\("
+                   r"|::\s*(?:build_transaction|transaction|savepoint)\s*\(")
+# A statement that opens or ends a transaction, in any case, wherever a
+# statement of a literal's text begins: its start, or after a `;`.
+STATEMENT = re.compile(r"(?i)\b(BEGIN|START\s+TRANSACTION|COMMIT|END|ABORT|ROLLBACK|SAVEPOINT)\b")
+# A word not in capitals is a statement where the text is plainly SQL: a
+# statement of its own after a `;`, SQL's own words after it, or the
+# literal handed straight to a statement call. A lone "commit" or "end" elsewhere is a
+# word (a JSON key, a label).
+STATEMENT_TAIL = re.compile(r"(?i)(?:TRANSACTION|WORK|ISOLATION|READ|NOT|DEFERRABLE|AND|TO|PREPARED)\b.*", re.S)
+SQL_CALL = re.compile(r"\b(?:batch_execute|execute|query|query_one|query_opt|query_raw|simple_query|prepare)"
+                      r"\s*\(\s*(?:&\s*)?(?:r#*)?$")
+# A dollar-quoted body ($$ .. $$, $f$ .. $f$): PL/pgSQL, whose BEGIN and END
+# bound a block, not a transaction.
+DOLLAR = re.compile(r"\$\w*\$")
 # What may not run while a transaction holds its connection: a timer, the
 # bus, an HTTP client, by the path the code names.
 HELD = ("std::thread::sleep", "tokio::time::", "meridian_bus::", "async_nats::", "reqwest::", "hyper::")
@@ -111,10 +125,39 @@ def shipped_code(root: Path) -> dict[str, tuple[str, str]]:
     return found
 
 
+def statements(keep: str, plain: str) -> list[int]:
+    """The lines where a literal's text holds a statement that opens or ends
+    a transaction: the word inside a literal, first in its statement."""
+    found = []
+    for m in STATEMENT.finditer(keep):
+        if plain[m.start()] != " ":
+            continue
+        before = keep[:m.start()].rstrip()
+        at = len(before) - 1
+        first = at >= 0 and before[-1] == '"' and plain[at] == '"'
+        after_another = at >= 0 and before[-1] == ";" and plain[at] == " "
+        if not (first or after_another):
+            continue
+        opened_at = at
+        while opened_at > 0 and not (plain[opened_at] == '"' and keep[opened_at] == '"'):
+            opened_at -= 1
+        if len(DOLLAR.findall(keep[opened_at:m.start()])) % 2:
+            continue
+        end = m.end()
+        while end < len(keep) and keep[end] != ";" and not (plain[end] == '"' and keep[end] == '"'):
+            end += 1
+        tail = keep[m.end():end].strip()
+        word = m.group(1)
+        if (word.isupper() or (after_another and not tail) or STATEMENT_TAIL.fullmatch(tail)
+                or SQL_CALL.search(plain[:opened_at].rstrip("r#"))):
+            found.append(keep.count("\n", 0, m.start()) + 1)
+    return found
+
+
 def opened(keep: str, plain: str) -> list[int]:
     """The lines where the code opens or ends a transaction itself."""
     found = [plain.count("\n", 0, m.start()) + 1 for m in OPENS.finditer(plain)]
-    found += [keep.count("\n", 0, m.start()) + 1 for m in STATEMENT.finditer(keep)]
+    found += statements(keep, plain)
     return sorted(found)
 
 
@@ -177,6 +220,11 @@ def check_transactions(root: Path, cfg: dict, write: bool = False) -> list[str]:
                                           if any(p == h or p.startswith(h) or p + "::" == h for h in HELD)]:
         failures.append(f"S6: {helper}{f':{line}' if line else ''} uses {path}: the helper holds a connection, "
                         "and may not wait on a timer, the bus or HTTP while it does")
+    for site in unnamed_captured_writes(root, files):
+        failures.append(f"S6: {site.replace(' ', ' writes ', 1)}, a table its store's change log captures, outside "
+                        "write_named: it commits with no writer's epoch or time, so a deposed writer's is kept "
+                        "(review A1 F1); write it in the store's `write_named`, or in a function handed that "
+                        "transaction")
     for path, (_, code) in sorted(files.items()):
         spans = closures(code)
         for line, site in held_sites(code):
@@ -201,3 +249,111 @@ def check_clippy(root: Path, helper: str) -> list[str]:
     held = {entry if isinstance(entry, str) else entry.get("path") for entry in named}
     return [f"S6: {at} does not disallow {path}: a held connection waits on nothing but its own statements (rule 1)"
             for path in RULE_1 if path not in held]
+
+
+# A captured store (one whose shipped code declares a `captured::Spec`): a
+# write to a table its log captures names the writer's epoch and the
+# deployment's time in its own transaction, so it sits in a `write_named`
+# closure (review A1 F1), or in a function handed the transaction, every
+# caller of which does; a migration's writes carry no writer and are its
+# Job's, so the migrations module and what only `migrate` reaches are not
+# held to it.
+SPEC_TABLES = re.compile(r"captured\s*::\s*Spec\s*=\s*[\w:]*\s*\{.*?\btables\s*:\s*&\s*\[(.*?)\]", re.S)
+WRITE_SQL = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]\w*)", re.I)
+NAMED = re.compile(r"\bwrite_named\s*\(")
+FN = re.compile(r"(\bpub\b[^\n;{}]*?)?\bfn\s+(\w+)\s*(?:<[^{(]*>)?\s*\(")
+TAKES_TX = re.compile(r"\bTransaction\s*<|\bTx\s*<|\bGenericClient\b")
+
+
+def captured_tables(code: dict[str, tuple[str, str]], crate: str) -> set[str]:
+    return {table for path, (keep, _) in code.items() if path.startswith(crate)
+            for match in SPEC_TABLES.finditer(keep) for table in re.findall(r'"(\w+)"', match.group(1))}
+
+
+def matched(plain: str, at: int, opening: str, closing: str) -> int:
+    """The offset just past the bracket that closes the one at `at`."""
+    depth, at = 1, at + 1
+    while at < len(plain) and depth:
+        depth += {opening: 1, closing: -1}.get(plain[at], 0)
+        at += 1
+    return at
+
+
+def functions(plain: str) -> list[tuple[str, int, int, bool, bool]]:
+    """Each function's name, its body's first and last line, whether a
+    parameter is a transaction (or a client it may be), and whether it is
+    `pub` (reached from the crate's other files)."""
+    found = []
+    for match in FN.finditer(plain):
+        end = matched(plain, match.end() - 1, "(", ")")
+        body = plain.find("{", end)
+        semi = plain.find(";", end)
+        if body == -1 or (semi != -1 and semi < body):
+            continue
+        last = matched(plain, body, "{", "}")
+        found.append((match.group(2), plain.count("\n", 0, match.start(2)) + 1, plain.count("\n", 0, last) + 1,
+                      bool(TAKES_TX.search(plain[match.end():end])), bool(match.group(1))))
+    return found
+
+
+def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None = None) -> list[str]:
+    """Each write to a captured table that commits without its writer's
+    name: `path:line table`."""
+    code = shipped_code(root) if code is None else code
+    found = []
+    crates = sorted({"/".join(path.split("/")[:3]) + "/" for path, (keep, _) in code.items()
+                     if SPEC_TABLES.search(keep)})
+    for crate in crates:
+        tables = captured_tables(code, crate)
+        files = {path: texts for path, texts in code.items() if path.startswith(crate)}
+        spans = {path: (closures_of(plain, NAMED), closures_of(plain, CALL)) for path, (_, plain) in files.items()}
+        fns = {path: functions(plain) for path, (_, plain) in files.items()}
+
+        def enclosing(path: str, line: int):
+            held = [f for f in fns[path] if f[1] <= line <= f[2]]
+            return min(held, key=lambda f: f[2] - f[1]) if held else None
+
+        def callers(f, path: str) -> list[tuple[str, int]]:
+            """Where `f` is called: in its own file, or in the crate's where
+            it is `pub`."""
+            call = re.compile(rf"(?<!fn )\b{re.escape(f[0])}\s*\(")
+            return [(other, plain.count("\n", 0, m.start()) + 1) for other, (_, plain) in files.items()
+                    if f[4] or other == path
+                    for m in call.finditer(plain) if (other, plain.count("\n", 0, m.start()) + 1) != (path, f[1])]
+
+        def migrating(path: str, f, seen: frozenset) -> bool:
+            if f is None or path.endswith("/migrations.rs") or f[0].startswith("migrat"):
+                return path.endswith("/migrations.rs") or f is not None
+            if (path, f[0]) in seen:
+                return False
+            sites = callers(f, path)
+            return bool(sites) and all(migrating(p, enclosing(p, line), seen | {(path, f[0])}) for p, line in sites)
+
+        def named(path: str, line: int, seen: frozenset) -> bool:
+            if path.endswith("/migrations.rs") or any(a <= line <= b for a, b in spans[path][0]):
+                return True
+            f = enclosing(path, line)
+            if f is None or (path, f[0]) in seen:
+                return False
+            if migrating(path, f, frozenset()):
+                return True
+            if not f[3]:
+                return False
+            sites = callers(f, path)
+            return bool(sites) and all(named(p, at, seen | {(path, f[0])}) for p, at in sites)
+
+        for path, (keep, plain) in sorted(files.items()):
+            for match in WRITE_SQL.finditer(keep):
+                table = match.group(1).lower()
+                if plain[match.start()] != " " or table not in tables:
+                    continue
+                line = keep.count("\n", 0, match.start()) + 1
+                if not named(path, line, frozenset()):
+                    found.append(f"{path}:{line} {table}")
+    return found
+
+
+def closures_of(plain: str, call: re.Pattern) -> list[tuple[int, int]]:
+    """The first and last line of the arguments of each call `call` finds."""
+    return [(plain.count("\n", 0, m.start()) + 1, plain.count("\n", 0, matched(plain, m.end() - 1, "(", ")")) + 1)
+            for m in call.finditer(plain)]

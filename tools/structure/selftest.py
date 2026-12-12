@@ -713,12 +713,62 @@ def self_test() -> int:
                               ('fn f(c: &mut C) { c.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE"); }\n', "BEGIN"),
                               ('fn f(c: &mut C) { c.execute(r#"ROLLBACK"#, &[]); }\n', "a raw ROLLBACK"),
                               ('fn f(c: &mut C) { let u = "https://x"; c.batch_execute("COMMIT"); }\n',
-                               "a COMMIT after a string holding //")):
+                               "a COMMIT after a string holding //"),
+                              # Review A1 F3: any case, any statement of the
+                              # text, END and ABORT, and the path forms.
+                              ('fn f(c: &mut C) { c.batch_execute("begin"); }\n', "a lowercase begin"),
+                              ('fn f(c: &mut C) { c.batch_execute("SET x = 1; BEGIN"); }\n',
+                               "a BEGIN after another statement"),
+                              ('fn f(c: &mut C) { c.batch_execute("SET x = 1;\n  begin isolation level serializable"); }\n',
+                               "a lowercase begin on the text's next line"),
+                              ('fn f(c: &mut C) { c.batch_execute("END"); }\n', "END"),
+                              ('fn f(c: &mut C) { c.batch_execute("abort"); }\n', "a lowercase abort"),
+                              ("fn f(c: &mut C) { postgres::Client::transaction(&mut c).unwrap(); }\n",
+                               "Client::transaction as a path"),
+                              ("fn f(c: &mut C) { GenericClient::transaction(c); }\n",
+                               "GenericClient::transaction as a path"),
+                              ("fn f(t: &mut T) { Transaction::savepoint(t, \"s\"); }\n",
+                               "Transaction::savepoint as a path")):
             write("crates/x/src/b.rs", planted)
             expect(f"S6: {said} opened outside the helper fails",
                    any("crates/x/src/b.rs opens or ends 1 transactions itself, above its 0" in f
                        for f in check_transactions(root, tx)))
+        write("crates/x/src/b.rs", 'fn f() { let s = "end of the stream"; let t = "SELECT CASE WHEN a THEN 1 END";\n'
+              '    let u = "Commit failed"; let v = "BEGIN_AT"; let w = "a; begin again"; }\n')
+        expect("S6: words that only look like statements are not counted", check_transactions(root, tx) == [])
         write("crates/x/src/b.rs", "")
+        # Review A1 F1/F3: a captured store's write to a table its log
+        # captures sits in a `write_named` closure, or in a function handed
+        # the transaction whose callers all do; a migration's are its Job's.
+        spec = ('pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured::Spec {\n'
+                '    prefix: "c",\n    tables: &["c_venue", "c_launch"],\n};\n')
+        named = (spec + "impl S {\n"
+                 "    fn keep(&self) -> R {\n        self.write_named(&mut *self.conn()?, |tx| {\n"
+                 '            tx.execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n        })\n    }\n'
+                 "    fn end(&self) -> R {\n        self.write_named(&mut conn, |tx| part(tx))\n    }\n"
+                 '    fn state(&self) -> R {\n        self.conn()?.execute("UPDATE c_state SET a = 1", &[])\n    }\n'
+                 "    fn migrate(&self) -> R {\n        transaction::write(&mut conn, fail, |tx| part(tx))\n    }\n}\n"
+                 "fn part(tx: &mut Transaction<'_>) -> R {\n"
+                 '    tx.execute("UPDATE c_launch SET a = 2", &[])\n}\n')
+        write("crates/c/src/postgres.rs", named)
+        write("crates/c/src/migrations.rs", 'fn backfill(tx: &mut C) { tx.execute("DELETE FROM c_venue", &[]); }\n')
+        expect("S6: a captured store's writes in write_named, its helpers' and its migrations' hold",
+               check_transactions(root, tx) == [])
+        for planted, said in (('    fn keep_venue(&self) -> R {\n        self.conn()?\n'
+                               '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n',
+                               "an autocommit write to a captured table"),
+                              ("    fn stop(&self) -> R {\n        transaction::write(&mut conn, fail, |tx| {\n"
+                               '            tx.execute("update c_venue set a = 3", &[])\n        })\n    }\n',
+                               "a captured write in a transaction that names no writer"),
+                              ("    fn stop(&self) -> R {\n        let mut conn = self.conn()?;\n"
+                               "        part(&mut conn)\n    }\n",
+                               "a helper's captured write reached outside write_named")):
+            write("crates/c/src/postgres.rs", named.replace("impl S {\n", "impl S {\n" + planted, 1))
+            found = check_transactions(root, tx)
+            expect(f"S6: {said} fails", any("crates/c/src/postgres.rs:" in f and "outside write_named" in f
+                                             for f in found) and len(found) == 1)
+        (root / "crates/c/src/postgres.rs").unlink()
+        (root / "crates/c/src/migrations.rs").unlink()
         write("crates/x/src/s.rs", "fn f(c: &mut C) { c.transaction(); c.transaction(); }\n")
         expect("S6: a listed file's count above its row fails", any("above its 1" in f for f in check_transactions(root, tx)))
         write("crates/x/src/s.rs", "")
