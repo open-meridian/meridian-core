@@ -3875,3 +3875,12 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
         .get(0);
     assert_eq!(logged, recorded, "every backfilled record is in the log");
 }
+
+/// S7's conformance clause: the shared store suite
+/// (`meridian_changes::conformance`), on this store's database.
+#[test]
+fn the_store_passes_the_shared_suite() {
+    // Migrated first, in a schema of its own: the store's database as it serves.
+    let (url, _store) = store_at("conformance");
+    meridian_changes::conformance::suite(&url, Some(&meridian_config::postgres::CHANGES));
+}

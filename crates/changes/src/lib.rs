@@ -39,6 +39,8 @@ use prost::Message;
 
 pub mod busy;
 pub mod captured;
+#[cfg(feature = "scratch")]
+pub mod conformance;
 pub mod databases;
 pub mod group_commit;
 pub mod groups;
