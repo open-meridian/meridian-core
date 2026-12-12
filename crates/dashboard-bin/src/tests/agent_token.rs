@@ -143,6 +143,15 @@ async fn harness() -> Harness {
 
 /// The harness, its delegations kept by `delegations`.
 async fn harness_keeping(delegations: Delegations) -> Harness {
+    harness_of(delegations, None).await
+}
+
+/// The harness, its delegations kept by `delegations`, signing people in
+/// through `directory` where one is given.
+async fn harness_of(
+    delegations: Delegations,
+    directory: Option<crate::directory::Directory>,
+) -> Harness {
     let key = SigningKey::from_bytes(&rand::random());
     // One bus: the sidecar sends as desk-1, and the dashboard answers it.
     let bus = Arc::new(Bus::single(
@@ -214,7 +223,7 @@ async fn harness_keeping(delegations: Delegations) -> Harness {
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
                 bus: Arc::clone(&bus),
                 oidc: None,
-                directory: None,
+                directory: directory.map(Arc::new),
                 accounts: Some(Arc::new(accounts)),
                 sign_in_failures: Default::default(),
                 secure_cookies: true,
@@ -1172,5 +1181,52 @@ async fn the_consents_error_pages_never_show_the_stores_words() {
         format!("request={request}&confirm={confirm}&decision=allow&covers=everything&days=30"),
     )
     .await;
+    refused_for_now(status, &page);
+}
+
+// ── The third review's points (F1 to F4) ──────────────────────────────────
+
+/// F1 and F4: the person read again at the issue, from a directory that
+/// answers as a test says.
+mod directory;
+
+/// F2: a refusal for now once Ada has signed in -- the catalogue unread --
+/// comes before her authorisation is marked signed in, so its "try again"
+/// is true: the same sign-in again reaches the consent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_for_now_after_the_sign_in_leaves_the_authorisation_to_sign_in_to_again() {
+    let h = harness().await;
+    let connect_url = told_to_connect(&h).await;
+    let (status, _, page) = get(&h.app, &connect_url).await;
+    assert_eq!(status, 200, "{page}");
+    let signing_in = format!(
+        "name=ada&password=correct+horse+battery&authorize={}",
+        hidden(&page, "authorize")
+    );
+    h.catalogue_fails.store(true, Ordering::SeqCst);
+    let (status, _, page) = post(&h.app, "/sign-in", signing_in.clone()).await;
+    assert_eq!(status, 503, "{page}");
+    assert!(page.contains("try again"), "{page}");
+    h.catalogue_fails.store(false, Ordering::SeqCst);
+    let (status, _, page) = post(&h.app, "/sign-in", signing_in).await;
+    assert_eq!(status, 200, "tried again: {page}");
+    assert!(
+        page.contains("The agent of the plugin <strong>desk-1</strong>"),
+        "{page}"
+    );
+}
+
+/// F3: the consent page, the person's delegations unread, says the store
+/// is away in the fixed sentence, never what its driver said.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_consent_page_never_shows_the_stores_words_when_the_persons_delegations_are_unread() {
+    let table = Arc::new(Switched::default());
+    let h = harness_keeping(Delegations::keeping(
+        Arc::clone(&table) as Arc<dyn DelegationStore>
+    ))
+    .await;
+    let connect_url = told_to_connect(&h).await;
+    *table.away.lock().unwrap() = "of_person";
+    let (status, page) = signed_in_at(&h.app, &connect_url).await;
     refused_for_now(status, &page);
 }
