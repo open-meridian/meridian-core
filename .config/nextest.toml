@@ -60,26 +60,15 @@ success-output = 'immediate'
 junit = { store-success-output = true }
 
 # The bus's heartbeat keeping a connection whose publisher is still sending,
-# and leaving a server that stopped answering once (crates/bus/tests/nats.rs),
-# are bounds on real time, on a broker every other test of its binary is
-# using: each runs alone, as the speed checks do, so what it measures is the
-# heartbeat and not its neighbours (CI 48930736324, a broker that took 5.5 s
-# over what takes it one). So does the client that stops reading, whose
-# publisher's 128 MiB must pass within the heartbeat's wait: the same run's
-# failure. Their bounds are untouched.
+# and leaving a server that stopped answering once (crates/bus/tests/nats.rs,
+# its `heartbeat` module), are bounds on real time, on a broker every other
+# test of its binary is using: each runs alone, as the speed checks do, so
+# what it measures is the heartbeat and not its neighbours (CI 48930736324, a
+# broker that took 5.5 s over what takes it one). So does the client that
+# stops reading, whose publisher's 128 MiB must pass within the heartbeat's
+# wait: the same run's failure. Their bounds are untouched. The module is
+# theirs alone: make test-broker skips it in its pass without allow_responses,
+# where none of them is answered.
 [[profile.default.overrides]]
-filter = '''
-package(meridian-bus) & binary(nats) & (
-    test(=a_publisher_still_sending_at_its_heartbeat_keeps_its_connection_and_loses_nothing)
-  | test(=a_publisher_a_little_faster_than_its_way_to_the_broker_keeps_its_connection)
-  | test(=a_publisher_still_sending_to_a_server_gone_silent_decides_to_leave_it_within_the_heartbeat)
-  | test(=a_publisher_with_more_queued_than_its_client_holds_leaves_a_server_that_stopped)
-  | test(=a_publisher_still_sending_to_a_server_that_stopped_leaves_it_at_its_clients_third_ping)
-  | test(=a_client_filling_its_buffer_to_a_server_that_stopped_leaves_it_once)
-  | test(=a_client_still_asking_a_server_that_stopped_leaves_it_within_the_heartbeat)
-  | test(=a_server_gone_silent_is_left_for_another_within_the_heartbeat)
-  | test(=a_connection_made_while_the_heartbeat_waited_is_not_given_up_for_the_one_before_it)
-  | test(=a_client_that_stops_reading_is_cut_off_alone_and_every_other_keeps_its_deliveries)
-)
-'''
+filter = 'package(meridian-bus) & binary(nats) & test(/^heartbeat::/)'
 threads-required = 'num-test-threads'
