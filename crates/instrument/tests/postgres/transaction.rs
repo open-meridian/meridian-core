@@ -22,14 +22,17 @@ fn one_connection() -> Pool {
 }
 
 /// Whether the pool's connection is inside a transaction an earlier
-/// checkout began: there, `now()` is that transaction's start, before this
-/// statement's; in a transaction of its own the two are one instant.
+/// checkout began, open or aborted: a savepoint is refused only outside one
+/// (SQLSTATE 25P01, `no_active_sql_transaction`). Not `now()` against
+/// `statement_timestamp()`: those are one instant only for a transaction's
+/// first command sent as a simple query, and an extended-protocol statement's
+/// Bind and Execute are timed apart.
 fn left_open(pool: &Pool) -> bool {
-    pool.get()
-        .unwrap()
-        .query_one("SELECT now() <> statement_timestamp()", &[])
-        .unwrap()
-        .get(0)
+    let probed = pool.get().unwrap().batch_execute("SAVEPOINT left_open");
+    !matches!(
+        probed,
+        Err(refused) if refused.code() == Some(&postgres::error::SqlState::NO_ACTIVE_SQL_TRANSACTION)
+    )
 }
 
 /// What a test's statements run on: a transaction, or the planted shape's
