@@ -12512,21 +12512,20 @@ mod conformance;
 /// T20 on Postgres (K9): with the control partition's head row missing, the
 /// gate's read is no read -- a covered act is refused retryably -- never
 /// sequence 0 and no instruction in force.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_gates_control_read_fails_closed_with_the_control_head_missing() {
+#[test]
+fn the_gates_control_read_fails_closed_with_the_control_head_missing() {
     use meridian_bor::kill_gate::{read_control, ControlRead};
-    let (url, store) = blocking(isolated);
-    let read = blocking(|| read_control(store.as_ref()));
+    let (url, store) = isolated();
+    let read = read_control(store.as_ref());
     assert!(matches!(read, ControlRead::Read { .. }), "{read:?}");
-    blocking(|| {
-        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-        client
-            .execute(
-                "DELETE FROM book_partition_head WHERE partition = 'control'",
-                &[],
-            )
-            .unwrap();
-    });
-    let read = blocking(|| read_control(store.as_ref()));
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "DELETE FROM book_partition_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    drop(client);
+    let read = read_control(store.as_ref());
     assert!(matches!(read, ControlRead::Unreadable(_)), "{read:?}");
 }
