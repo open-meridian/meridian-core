@@ -12,6 +12,7 @@
 //! and do not belong here; they are generated from the function matrix and live
 //! above this layer.
 
+pub mod agent_token;
 pub mod contract;
 pub mod daily;
 pub mod figures;

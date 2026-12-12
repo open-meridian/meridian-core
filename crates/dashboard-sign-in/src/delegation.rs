@@ -44,6 +44,7 @@ use crate::in_flight::{kind, InFlightStore, Marked};
 use crate::session::token;
 use crate::terminal::{hashed, same, unreserved, url_safe, verifies, Person, Unavailable};
 
+mod agent;
 pub mod record;
 mod store;
 pub use record::DelegationChange;

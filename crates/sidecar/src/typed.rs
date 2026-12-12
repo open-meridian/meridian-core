@@ -1561,7 +1561,7 @@ pub(crate) fn refused_naming(
     reason: RefusalReason,
     fields: Vec<String>,
 ) -> Status {
-    refused_with(code, words, reason, fields, 0)
+    refused_with(code, words, reason, fields, 0, None)
 }
 
 /// A refusal for load (contract v30; W4.4): RESOURCE_EXHAUSTED, its reason
@@ -1574,6 +1574,7 @@ pub fn refused_for_load(reason: RefusalReason, retry_after_seconds: u32, words: 
         reason,
         Vec::new(),
         retry_after_seconds.max(1),
+        None,
     )
 }
 
@@ -1583,6 +1584,7 @@ fn refused_with(
     reason: RefusalReason,
     fields: Vec<String>,
     retry_after_seconds: u32,
+    facts: Option<meridian_pb::v1::RefusalFacts>,
 ) -> Status {
     let mut metadata = MetadataMap::new();
     metadata.insert_bin(
@@ -1592,7 +1594,7 @@ fn refused_with(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds,
-                facts: None,
+                facts,
             }
             .encode_to_vec(),
         ),
@@ -1673,18 +1675,21 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     reason,
                     meridian_bus::refusal_fields(&detail),
                     crate::refusals::retry_after_seconds(reason).expect("matched above"),
+                    None,
                 )
             }
             // Every other refusal of a component's: the status the
             // contract's refusals table gives its reason (`refusals.json`,
             // generated into [`crate::refusals`]), or `aborted` for the
             // unspecified reason, which a refusal with a reason never
-            // carries.
-            Some((reason, words)) => refused_naming(
+            // carries; and the facts it carried (contract 31).
+            Some((reason, words)) => refused_with(
                 crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
                 words.to_string(),
                 reason,
                 meridian_bus::refusal_fields(&detail),
+                0,
+                meridian_bus::refusal_facts(&detail),
             ),
             // No reason code -- reason 0 is read as none
             // (`meridian_bus::read_refusal`) -- is `aborted`, as the

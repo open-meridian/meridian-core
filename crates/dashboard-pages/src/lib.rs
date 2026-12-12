@@ -1,10 +1,8 @@
 //! The dashboard's pages: signing in, the delegations' pages, the OAuth
-//! endpoints and the password reset ([`web`]), each request's timing line
-//! ([`timing`]), and the operations it does not serve yet ([`not_served`]).
-//! The router, which composes them with the MCP surface, is above; the admin
-//! part, sign-in and the base are below.
+//! endpoints and the password reset ([`web`]), and each request's timing
+//! line ([`timing`]). The router, which composes them with the MCP surface,
+//! is above; the admin part, sign-in and the base are below.
 
-pub mod not_served;
 pub mod timing;
 pub mod web;
 

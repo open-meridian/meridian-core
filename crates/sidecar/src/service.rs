@@ -905,12 +905,12 @@ impl SidecarService for Sidecar {
         Err(not_served("Now"))
     }
 
-    /// Not served yet: answered `UNIMPLEMENTED`.
+    /// Contract 31, v32 item 19 ([`crate::agent_token`]).
     async fn issue_agent_token(
         &self,
-        _request: Request<meridian_pb::v1::IssueAgentTokenRequest>,
+        request: Request<meridian_pb::v1::IssueAgentTokenRequest>,
     ) -> Result<Response<meridian_pb::v1::IssueAgentTokenReply>, Status> {
-        Err(not_served("IssueAgentToken"))
+        self.issue_agent_token_for_person(request).await
     }
 }
 

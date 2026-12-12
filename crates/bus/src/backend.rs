@@ -62,6 +62,11 @@ const REFUSAL_FIELDS: &str = "fields=";
 /// A refusal for load says when to ask again (contract v30; W4.4):
 /// `[refusal-reason 32 retry=3] words`.
 const REFUSAL_RETRY: &str = "retry=";
+/// A refusal whose reason carries facts (contract 31's `Refusal.facts`;
+/// REFUSAL_REASON_DELEGATION_REQUIRED's `connect_url`) carries them as the
+/// serialised meridian.v1.RefusalFacts in hex: `[refusal-reason 47
+/// facts=0a12...] words`. Hex holds no space, `;` or `]`.
+const REFUSAL_FACTS: &str = "facts=";
 
 /// A handler's refusal, carrying `reason` -- a meridian.v1.RefusalReason's
 /// number, never 0 -- beside its words.
@@ -77,6 +82,40 @@ pub fn refusal_naming(reason: i32, fields: &[String], words: impl std::fmt::Disp
     }
     let named = fields.join(";");
     format!("{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FIELDS}{named}] {words}")
+}
+
+/// A handler's refusal carrying `reason` and the facts its reason carries
+/// (meridian.v1.RefusalFacts), beside its words.
+pub fn refusal_with_facts(
+    reason: i32,
+    facts: &meridian_pb::v1::RefusalFacts,
+    words: impl std::fmt::Display,
+) -> String {
+    use prost::Message as _;
+    let hex: String = facts
+        .encode_to_vec()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FACTS}{hex}] {words}")
+}
+
+/// The facts a refusal carries, where it carries any that read.
+pub fn refusal_facts(detail: &str) -> Option<meridian_pb::v1::RefusalFacts> {
+    use prost::Message as _;
+    let rest = detail.strip_prefix(REFUSAL_REASON_PREFIX)?;
+    let (head, _) = rest.split_once("] ")?;
+    let hex = head
+        .split(' ')
+        .find_map(|part| part.strip_prefix(REFUSAL_FACTS))?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    meridian_pb::v1::RefusalFacts::decode(bytes.as_slice()).ok()
 }
 
 /// A refusal for load (contract v30; the resilience spec's section 10a),
@@ -146,7 +185,7 @@ fn refusal_parts(detail: &str) -> Option<(i32, Vec<&str>, Option<u32>, &str)> {
             fields.extend(named.split(';').filter(|field| !field.is_empty()));
         } else if let Some(seconds) = part.strip_prefix(REFUSAL_RETRY) {
             retry = Some(seconds.parse().ok()?);
-        } else {
+        } else if part.strip_prefix(REFUSAL_FACTS).is_none() {
             return None;
         }
     }
@@ -611,6 +650,21 @@ pub fn read_refusal_status(detail: &str) -> Option<(RefusalStatus, Vec<String>, 
 #[cfg(test)]
 mod refusal_status_tests {
     use super::*;
+
+    #[test]
+    fn a_refusals_facts_read_back_beside_its_code_and_words() {
+        use meridian_pb::v1::{refusal_facts::Kind, DelegationRequiredFacts, RefusalFacts};
+        let facts = RefusalFacts {
+            kind: Some(Kind::DelegationRequired(DelegationRequiredFacts {
+                connect_url: "/oauth/authorize?client_id=mdc_agent.desk-1".into(),
+            })),
+        };
+        let said = refusal_with_facts(47, &facts, "connect the agent first");
+        assert_eq!(read_refusal(&said), Some((47, "connect the agent first")));
+        assert_eq!(refusal_facts(&said), Some(facts));
+        assert!(refusal_fields(&said).is_empty());
+        assert_eq!(refusal_facts(&refusal(47, "none")), None);
+    }
 
     #[test]
     fn a_status_and_its_fields_read_back_and_are_never_a_reason_code() {

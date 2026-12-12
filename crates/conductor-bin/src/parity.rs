@@ -592,17 +592,16 @@ fn each_stamped_instance_field_is_held_by_its_store() {
     );
 }
 
-/// The dashboard binary serves the stubs of contract 31's operations whose
-/// build is v32's (F-P6). The dashboard's own test calls
-/// `not_served::serve` itself, so this holds the binary to the call, as
-/// the tests above hold the book's and the lake's to their closures: a
-/// line of code, not a comment.
+/// The dashboard binary answers contract 31's PluginRequestsAgentToken (v32
+/// item 19). The dashboard's own test calls `agent_token::serve` itself, so
+/// this holds the binary to the call, as the tests above hold the book's
+/// and the lake's to their closures: a line of code, not a comment.
 #[test]
-fn the_dashboard_binary_serves_its_operations_not_served_yet() {
+fn the_dashboard_binary_serves_the_agent_token() {
     let dashboard = include_str!("../../dashboard-bin/src/main.rs");
-    let call = squeezed("meridian_dashboard_bin::not_served::serve(&app.bus);");
+    let call = squeezed("meridian_dashboard_bin::agent_token::serve(Arc::clone(&app.admin));");
     assert!(
         dashboard.lines().any(|line| squeezed(line) == call),
-        "the dashboard binary serves meridian_dashboard_bin::not_served's stubs"
+        "the dashboard binary serves meridian_dashboard_bin::agent_token"
     );
 }

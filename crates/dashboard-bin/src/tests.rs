@@ -5,6 +5,8 @@ mod first_run;
 
 /// The admin part's acts and pages, served by the dashboard's router.
 mod admin;
+/// The agent token: the sidecar's rpc and the dashboard's handler, on one bus.
+mod agent_token;
 mod away;
 mod catalogue;
 mod data_use;

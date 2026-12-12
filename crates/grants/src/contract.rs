@@ -226,8 +226,8 @@ pub use meridian_bus::constants::CONTRACT_FLOOR;
 /// restore and its pause; egress approvals and a version's egress hosts; a
 /// version's agent; install jobs; an execution's ID source; an idempotency key
 /// on every book command; a placement's send intent; and `SidecarService`'s
-/// kept state, `Now` and `IssueAgentToken`, which this sidecar answers
-/// `UNIMPLEMENTED`.
+/// kept state and `Now`, which this sidecar answers `UNIMPLEMENTED`, and
+/// `IssueAgentToken` (v32 item 19).
 pub use meridian_bus::constants::CONTRACT_CURRENT;
 
 /// Admit a plugin's declared contract version, or say why not.

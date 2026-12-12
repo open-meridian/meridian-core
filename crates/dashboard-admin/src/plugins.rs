@@ -227,7 +227,7 @@ pub struct Plugins {
     port: Option<u16>,
     /// An instance's sidecar front door, with `{instance}` in it.
     front_door: String,
-    signer: Signer,
+    pub(crate) signer: Signer,
     client: reqwest::Client,
     /// Names answered without asking DNS: a test's sidecars, on loopback.
     pinned: HashMap<String, SocketAddr>,

@@ -186,6 +186,31 @@ impl Signer {
         Ok((key_id, key))
     }
 
+    /// Whether this dashboard signed `assertion` with the key it holds:
+    /// its key named, and its signature over its claims that key's. A
+    /// statement it handed a plugin, believed back only against its own
+    /// signature (the agent-token spec, 1.3 rule 1).
+    pub fn signed_here(&self, assertion: &CallerAssertion) -> Result<(), String> {
+        use ed25519_dalek::Verifier as _;
+        if self.held.read().expect("signer lock poisoned").is_none() {
+            let read = Signer::read(&self.dir)?;
+            *self.held.write().expect("signer lock poisoned") = Some(read);
+        }
+        let held = self.held.read().expect("signer lock poisoned");
+        let (key_id, key) = held.as_ref().expect("read above");
+        if assertion.key_id != *key_id {
+            return Err(format!(
+                "it is signed by key {:?}, which is not this dashboard's",
+                assertion.key_id
+            ));
+        }
+        let signature = ed25519_dalek::Signature::from_slice(&assertion.signature)
+            .map_err(|_| "its signature does not read".to_string())?;
+        key.verifying_key()
+            .verify(&assertion.claims, &signature)
+            .map_err(|_| "its signature is not this dashboard's".to_string())
+    }
+
     /// Sign these claims, or say why there is nothing to sign with yet.
     pub fn sign(&self, claims: &CallerClaims) -> Result<CallerAssertion, String> {
         if self.held.read().expect("signer lock poisoned").is_none() {
