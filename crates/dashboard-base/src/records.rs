@@ -14,6 +14,13 @@
 //! bus lost is found. So a grant or a withdrawal made through one replica is
 //! held by every other within a bus hop and a read, not 30 seconds; the
 //! 30-second read stays as the catch-up for whatever both miss.
+//!
+//! The conductor answers from a snapshot it reads again on its own writes,
+//! else at most every second (`meridian_config::shared::FRESH_FOR`), and
+//! none of its reads waits for a sequence: a read at once on a change can be
+//! answered from before it -- a change another process made, or one heard
+//! before the writer marked it. So each read made on a change is followed by
+//! a second, [`READ_AGAIN_NS`] after it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,6 +42,15 @@ pub const ACCESS_RECORDS: &str = "platform.config.query.read-access-records";
 /// whose page the bus lost waits before it is read. A starting value,
 /// measured at item 13's three-replica run, and not a bound.
 pub const ASK_EVERY_NS: i64 = 5 * SECOND_NS;
+
+/// How long after a read made on a change a replica reads again: past the
+/// conductor's `meridian_config::shared::FRESH_FOR` (1 s), the longest its
+/// snapshot answers from before a change it did not mark, by a margin.
+pub const READ_AGAIN_NS: i64 = 3 * SECOND_NS / 2;
+
+/// How often the loop looks at the time: the ask, the 30-second read and
+/// the read again each fall on a tick, so one timer serves all three.
+const TICK_NS: i64 = SECOND_NS / 2;
 
 /// The configuration store's domain, and its log's partition: the one whose
 /// tail is followed.
@@ -116,15 +132,24 @@ async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), 
 }
 
 /// For as long as the process runs: a read at once on each change the
-/// configuration store publishes, or finds by its head having moved, and
-/// every 30 seconds whatever. A failed read is logged and retried; the
-/// ceiling, not this loop, decides when that becomes a refusal.
+/// configuration store publishes, or finds by its head having moved, a
+/// second [`READ_AGAIN_NS`] after it, and every 30 seconds whatever. A
+/// failed read is logged and retried; the ceiling, not this loop, decides
+/// when that becomes a refusal.
 pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc<dyn Clock>) {
     let mut tail = Some(bus.subscribe_every(&meridian_changes::changes_topic(CONFIG, CONFIG)));
-    let mut every = tokio::time::interval(Duration::from_nanos(ASK_EVERY_NS as u64));
+    let mut every = tokio::time::interval(Duration::from_nanos(TICK_NS as u64));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let reads_every = (REFRESH_NS / ASK_EVERY_NS) as u64;
+    let asks_every = (ASK_EVERY_NS / TICK_NS) as u64;
+    let reads_every = (REFRESH_NS / TICK_NS) as u64;
+    // Whole ticks, so the read again is never sooner than READ_AGAIN_NS:
+    // ticks are never closer than TICK_NS, and the first counted may come
+    // at once.
+    let again_after = (READ_AGAIN_NS / TICK_NS) as u64;
+    // The next tick's number, and the tick a read made on a change is read
+    // again at.
     let mut ticks: u64 = 0;
+    let mut again: Option<u64> = None;
     // The log's head as last heard or asked: None until first known.
     let mut head: Option<u64> = None;
     loop {
@@ -132,7 +157,8 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
             heard = heard(&mut tail) => Came::Heard(heard.map(Box::new)),
             _ = every.tick() => Came::Tick,
         };
-        let read = match came {
+        // Whether to read, and whether a change is why.
+        let (read, on_a_change) = match came {
             Came::Heard(None) => {
                 // The bus is gone: the asks and the 30-second reads go on.
                 tracing::warn!(
@@ -140,7 +166,7 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
                      records are read again every 30 seconds and on each change asked"
                 );
                 tail = None;
-                false
+                (false, false)
             }
             Came::Heard(Some(delivery)) => {
                 // One read for every page waiting, not one each.
@@ -151,21 +177,33 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
                 if let Some(highest) = heads.into_iter().flatten().max() {
                     head = Some(head.map_or(highest, |known| known.max(highest)));
                 }
-                true
+                (true, true)
             }
             Came::Tick => {
-                // The first tick, at once, and each 30 seconds after.
-                let due = ticks.is_multiple_of(reads_every);
+                let tick = ticks;
                 ticks += 1;
-                match ask_head(&bus).await {
-                    Ok(now) => {
-                        let moved = head != Some(now);
-                        head = Some(now);
-                        due || moved
-                    }
-                    Err(failed) => {
-                        tracing::debug!(%failed, "the configuration store's head was not answered");
-                        due
+                let read_again = again.is_some_and(|at| tick >= at);
+                if read_again {
+                    again = None;
+                }
+                // The first tick, at once, and each 30 seconds after.
+                let due = tick.is_multiple_of(reads_every) || read_again;
+                if !tick.is_multiple_of(asks_every) {
+                    (due, false)
+                } else {
+                    match ask_head(&bus).await {
+                        Ok(now) => {
+                            // A head first learned is read for, but is no
+                            // change: nothing was read before it.
+                            let moved = head != Some(now);
+                            let changed = moved && head.is_some();
+                            head = Some(now);
+                            (due || moved, changed)
+                        }
+                        Err(failed) => {
+                            tracing::debug!(%failed, "the configuration store's head was not answered");
+                            (due, false)
+                        }
                     }
                 }
             }
@@ -174,6 +212,10 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
             if let Err(failed) = refresh(&bus, &cache, clock.as_ref()).await {
                 tracing::warn!("the access records could not be read: {failed}");
             }
+        }
+        if on_a_change {
+            // From the last change's read: a later change moves it on.
+            again = Some(ticks + again_after);
         }
     }
 }
@@ -528,10 +570,24 @@ mod tests {
     }
 
     /// A replica asks the log's head often enough that the tail stays
-    /// published (ruling 1062), and the 30-second read falls on an ask.
+    /// published (ruling 1062), and the ask, the 30-second read and the
+    /// read again each fall on a tick.
     #[test]
     fn the_ask_holds_the_tail_and_divides_the_read() {
         assert!(Duration::from_nanos(ASK_EVERY_NS as u64) < meridian_changes::INTEREST_LASTS);
         assert_eq!(REFRESH_NS % ASK_EVERY_NS, 0);
+        for on_a_tick in [ASK_EVERY_NS, REFRESH_NS, READ_AGAIN_NS] {
+            assert_eq!(on_a_tick % TICK_NS, 0);
+        }
+    }
+
+    /// The read again falls past the conductor's snapshot's life, and well
+    /// before the next ask would have read.
+    #[test]
+    fn the_read_again_is_past_the_conductors_snapshot() {
+        assert!(Duration::from_nanos(READ_AGAIN_NS as u64) > CONDUCTOR_FRESH_FOR);
+        assert!(
+            Duration::from_nanos(READ_AGAIN_NS as u64) < Duration::from_nanos(ASK_EVERY_NS as u64)
+        );
     }
 }
