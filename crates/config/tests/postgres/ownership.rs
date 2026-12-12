@@ -318,16 +318,18 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
     let (url, _store) = store_at("own_not_known");
     let mut client = client(&url);
     assert_eq!(call(&mut client, CONTROL_TIMELINE, None, 3), Raise::Won(3));
-    assert_eq!(landed(&mut client, 3).unwrap(), true, "the raise to 3 landed");
-    assert_eq!(landed(&mut client, 4).unwrap(), false, "no raise to 4 was made");
-    assert_eq!(
-        landed(&mut client, 2).unwrap(),
-        false,
+    assert!(landed(&mut client, 3).unwrap(), "the raise to 3 landed");
+    assert!(!landed(&mut client, 4).unwrap(), "no raise to 4 was made");
+    assert!(
+        !landed(&mut client, 2).unwrap(),
         "a generation the record skipped never became"
     );
 
     let mut ended = self::client(&url);
-    let pid: i32 = ended.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+    let pid: i32 = ended
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
     client
         .execute("SELECT pg_terminate_backend($1)", &[&pid])
         .unwrap();
@@ -335,5 +337,8 @@ fn a_raise_whose_outcome_is_not_known_is_read_back() {
         Raise::NotKnown(_) => {}
         other => panic!("a call on an ended session is not known, not {other:?}"),
     }
-    assert_eq!(landed(&mut client, 4).unwrap(), false, "read back: it did not land");
+    assert!(
+        !landed(&mut client, 4).unwrap(),
+        "read back: it did not land"
+    );
 }
