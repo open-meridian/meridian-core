@@ -302,6 +302,9 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         acting_through_delegation: meta.acting_through_delegation,
         acting_through_client: meta.acting_through_client,
         prepared_call_id: meta.prepared_call_id,
+        // INTERIM(v32): the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
+        second_pair: false,
+        preparer: None,
         acting_for_kind: meta.acting_for_kind,
         owner_subject: meta.owner_subject,
         algorithm_id: meta.algorithm_id,

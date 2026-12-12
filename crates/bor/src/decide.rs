@@ -64,6 +64,14 @@ pub struct Context {
     /// The prepared change the person made it from, as the sidecar stamped
     /// it beside them (W4.9, W6.27, contract v20); empty otherwise.
     pub prepared_call_id: String,
+    /// The firm's second pair of eyes applies to this act (M8 8.1,
+    /// `ActClaims.second_pair`), as the dashboard's verified act assertion
+    /// says: the book does not re-decide it. Off where none says so.
+    pub second_pair: bool,
+    /// Who prepared the change `prepared_call_id` names
+    /// (`ActClaims.preparer_subject`, `preparer_subject_kind`), from the
+    /// same assertion; `None` where it names none.
+    pub preparer: Option<Actor>,
     /// The kind of user `acting_for` names, as the sidecar stamped it (W4.9,
     /// contract v21): a service account where it says so, else a person --
     /// unless the subject or its owner says otherwise
@@ -235,6 +243,16 @@ impl Context {
     }
 }
 
+/// The subject a person or a service account actor names; empty for the
+/// system and for an actor naming none.
+pub(crate) fn subject_of(actor: &Actor) -> &str {
+    match &actor.kind {
+        Some(actor::Kind::Person(person)) => &person.subject,
+        Some(actor::Kind::ServiceAccount(account)) => &account.subject,
+        _ => "",
+    }
+}
+
 impl Context {
     /// Whether `acting_for` is a service account (contract v21, W6.32,
     /// W9.8), by the one rule ([`meridian_domain::is_service_account`]):
@@ -287,6 +305,37 @@ impl Context {
                 })
             }),
         }
+    }
+
+    /// M8 8.2 rule 1: with the firm's second pair of eyes on for the act,
+    /// refused when it names no preparer (`SECOND_PAIR_REQUIRED`) or its
+    /// preparer is its actor (`MAKER_IS_CHECKER`). The book does not
+    /// re-decide levels (8.1): the gate and the preparer are the dashboard's.
+    pub(crate) fn second_pair_holds(&self) -> Result<()> {
+        if !self.second_pair {
+            return Ok(());
+        }
+        match self.preparer.as_ref().map(subject_of) {
+            None | Some("") => Err(StoreError::refused(
+                RefusalReason::SecondPairRequired,
+                "the firm's second pair of eyes is on for this act, and it names no preparer: \
+                 someone other than whoever makes it prepares it first",
+            )),
+            Some(preparer) if preparer == self.acting_for => Err(StoreError::refused(
+                RefusalReason::MakerIsChecker,
+                format!(
+                    "{preparer} prepared this act and makes it: under the firm's second pair \
+                     of eyes someone else makes it"
+                ),
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Who prepared a gated act, as its entry records it (M8 8.2 rule 3);
+    /// `None` for every other act.
+    pub(crate) fn recorded_preparer(&self) -> Option<Actor> {
+        self.second_pair.then(|| self.preparer.clone()).flatten()
     }
 
     /// Refused to be tried again when the instrument store did not answer:
@@ -413,6 +462,9 @@ pub(crate) struct Draft {
 /// Number and replay a draft onto a copy of the account, and check what must
 /// hold after it.
 pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Result<Made> {
+    // Every entry an act makes passes here: a gated act is refused before
+    // anything is numbered, and nothing is recorded (M8 8.2 rules 1, 4).
+    ctx.second_pair_holds()?;
     let named: BTreeSet<&str> = draft
         .body
         .lines
@@ -449,7 +501,7 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
         reason: draft.reason,
         break_ids: draft.break_ids,
         idempotency_key: key.clone(),
-        preparer: None,
+        preparer: ctx.recorded_preparer(),
     };
     let mut entry = Entry {
         previous_digest: Vec::new(),
