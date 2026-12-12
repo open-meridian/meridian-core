@@ -625,7 +625,11 @@ fn a_components_login_cannot_write_the_ownership_record() {
         let mut transaction = client.transaction().unwrap();
         let wrote = transaction.batch_execute("UPDATE ownership_generation SET generation = 1");
         let _ = transaction.rollback();
-        let refused = wrote.as_ref().err().and_then(|failed| failed.code()).cloned();
+        let refused = wrote
+            .as_ref()
+            .err()
+            .and_then(|failed| failed.code())
+            .cloned();
         assert_eq!(
             refused,
             Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
