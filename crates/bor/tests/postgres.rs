@@ -1342,6 +1342,54 @@ async fn a_pre_cut_over_fill_re_read_under_the_new_key_is_that_act_in_postgres()
     assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
 }
 
+/// Review F9 on Postgres: a fill kept before the cut-over under `fill:<ID>`
+/// at the matched level, reported final under `fill:4:<ID>`, is that
+/// fill's move -- recorded -- not the matched act answered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_form_at_another_level_is_moved_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-f9");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        finality: Some(Finality {
+            level: FinalityLevel::Matched as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let moved = send_order(&bus, REPORT_EXECUTION, &new, None, scope.clone())
+        .await
+        .unwrap();
+    assert_ne!(moved, first, "the move, recorded");
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 2);
+}
+
 /// Contract v23 (W11.11, W11.17, W11.23, W11.24): fills on no placement kept
 /// unmatched, found by their IDs alone for an accept or a DK, listed by
 /// state in SQL -- a busted fill and its bust left out, a corrected one

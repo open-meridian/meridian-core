@@ -413,3 +413,29 @@ async fn a_move_with_other_economics_corrects_the_held_fill() {
     );
     assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
 }
+
+/// Review F9: a fill kept before the cut-over under `fill:<ID>` at the
+/// matched level, then reported final under `fill:4:<ID>`, is that fill's
+/// move -- recorded -- not the matched act answered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_form_at_another_level_is_moved_not_answered() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut old = fill(&placement.placement_id, "4", "O:9");
+    old.finality = at(FinalityLevel::Matched);
+    old.idempotency_key = "fill:O:9".into();
+    let first = execute(&w, &old).await.unwrap().execution.unwrap();
+    let mut new = old.clone();
+    new.finality = at(FinalityLevel::Final);
+    new.idempotency_key = "fill:4:O:9".into();
+    let moved = execute(&w, &new).await.unwrap();
+    assert_eq!(
+        moved.execution.as_ref().unwrap().supersedes,
+        first.execution_id
+    );
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("4".to_string(), "4".to_string())
+    );
+}

@@ -192,6 +192,7 @@ pub fn canonical_decimal(text: &str) -> Option<String> {
 /// later move -- to failed, say -- is never an old form's act; and none for
 /// an ID that itself begins `<digits>:`, whose `fill:<ID>` reads as a
 /// new-form key.
+// INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 pub fn old_forms(key: &str, venue_execution_id: &str) -> Vec<String> {
     let Some((level, id)) = key
         .strip_prefix("fill:")
@@ -211,6 +212,17 @@ pub fn old_forms(key: &str, venue_execution_id: &str) -> Vec<String> {
         forms.push(format!("bust:{fill}"));
     }
     forms
+}
+
+/// Whether a fact kept under an old form was kept at the level of the new
+/// form it is found for (review F9): the unstated or final one, the only
+/// level [`old_forms`] gives old forms for. Its request is read as a
+/// reported execution; at any other level -- a fill kept matched, say -- it
+/// is not the new form's act, which is decided: a finality move of it.
+pub fn held_at_old_forms_level(request: &[u8]) -> bool {
+    use prost::Message;
+    meridian_domain::v1::ReportExecutionRequest::decode(request)
+        .is_ok_and(|held| matches!(held.finality.map_or(0, |finality| finality.level), 0 | 4))
 }
 
 /// Whether an ID begins as a new-form key's level does: digits, then `:`.

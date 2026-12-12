@@ -227,13 +227,15 @@ impl MemoryStore {
             }
             return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
         }
-        // A key's old form, kept before the cut-over by the same sender, is
-        // the new form's act (M8 24.1 item 3): answered as it was.
-        if let Some(entry_id) = caller
-            .old_keys
-            .iter()
-            .find_map(|old| state.by_key.get(&scoped(old)))
-        {
+        // A key's old form, kept before the cut-over by the same sender at
+        // the new form's level, is the new form's act (M8 24.1 item 3;
+        // review F9): answered as it was.
+        // INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
+        if let Some(entry_id) = caller.old_keys.iter().find_map(|old| {
+            state.by_key.get(&scoped(old)).filter(|entry_id| {
+                crate::execution_id::held_at_old_forms_level(&state.requests[*entry_id])
+            })
+        }) {
             return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
         }
         if let Some(entry_id) = (!message_id.is_empty())
