@@ -12,7 +12,11 @@
 //!   refusal here is a book defect. Sources of value from outside (fills,
 //!   charges, income, opening balances, adjustments, custody) are exempt
 //!   until v36 gives them contras.
-//! - **Across partitions, on a schedule** (rule 3): next.
+//! - **Across partitions, on a schedule** (rule 3, [`check`]): run where the
+//!   scrub runs, every [`CHECK_EVERY_NS`], at one vector of partition
+//!   sequences, holding no lock (`PostgresStore::conservation_run`); each
+//!   finding an `IntegrityFinding`, counted in `status`, journalled in
+//!   `~control`, said loudly in the log.
 //!
 //! Every finding is a record; nothing is repaired.
 
@@ -180,4 +184,152 @@ fn planted(account: &str, body: &Body) -> Option<Body> {
     let mut body = body.clone();
     body.clearing.pop();
     Some(body)
+}
+
+// ── Rule 3: across partitions, on a schedule ──────────────────────────────
+
+/// How often the scheduled check runs where the scrub runs (M8 4.3 rule 3:
+/// a constant, not a chart value): the pending bound's own length, so a
+/// balance open past the bound is found within two bounds.
+pub const CHECK_EVERY_NS: i64 = crate::booking::PENDING_BOUND_NS;
+
+/// The entry kinds that carry a booking's legs, its clearing lines and its
+/// post: what the scheduled check reads.
+pub const LEG_KINDS: [&str; 6] = [
+    crate::booking::BOOKED,
+    crate::booking::CORRECTED,
+    crate::booking::CANCELLED,
+    crate::booking::ALLOCATION_MOVED,
+    crate::booking::POSTED,
+    crate::booking::HELD,
+];
+
+/// One entry as the scheduled check reads it, at the vector of partition
+/// sequences its read stood at, with when it was committed.
+#[derive(Debug, Clone)]
+pub struct Read {
+    pub entry: crate::journal::Entry,
+    pub committed_at_ns: i64,
+}
+
+/// The booking an act belongs to, where one.
+fn booking_of(act: &crate::orders::Act) -> Option<&str> {
+    use crate::orders::Act;
+    match act {
+        Act::BookingOpened { booking, .. } => Some(&booking.booking_id),
+        Act::BookingReplaced { booking_id, .. }
+        | Act::BookingCancelled { booking_id, .. }
+        | Act::BookingPosted { booking_id }
+        | Act::AllocationReceived { booking_id, .. }
+        | Act::AllocationWithdrawn { booking_id, .. } => Some(booking_id),
+        _ => None,
+    }
+}
+
+/// A booking as the check folds it: its clearing lines' sum across every
+/// partition, where its first entry is, and its latest entry's commit.
+#[derive(Default)]
+struct Folded {
+    sums: BTreeMap<Leg, Exact>,
+    home: Option<(String, u64)>,
+    latest_ns: i64,
+    latest: Option<(String, u64)>,
+}
+
+/// Rule 3, as a pure fold over one read (M8 4.3): per booking, its clearing
+/// lines across every partition -- the parent's in its partition, each
+/// child's in its own -- sum per (instrument, bucket, value date) to what
+/// its children still owe, and to zero once none is owed. So the sum of every
+/// `~clearing/<partition>` balance is the legs of the bookings still pending.
+/// A booking whose clearing balance is not zero and whose latest entry is
+/// older than [`crate::booking::PENDING_BOUND_NS`] at `now_ns` is a finding
+/// (a lost child, a one-sided line): open past the bound, never inside it,
+/// as the vector's partitions are read one database at a time. A clearing
+/// line on an entry naming no booking is a finding at once. Findings come
+/// out in a stable order, each worded the same at every run until the
+/// booking changes, so a finding is kept once.
+pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
+    let mut bookings: BTreeMap<String, Folded> = BTreeMap::new();
+    let mut found = Vec::new();
+    for read in reads {
+        let entry = &read.entry;
+        let place = (entry.partition.clone(), entry.first_sequence);
+        let named: Vec<&str> = entry.body.acts.iter().filter_map(booking_of).collect();
+        let Some(booking) = named.first() else {
+            if !entry.body.clearing.is_empty() {
+                found.push(Finding {
+                    partition: place.0,
+                    sequence: place.1,
+                    committed_at_ns: read.committed_at_ns,
+                    what: format!(
+                        "{FOUND}entry {} ({}) in account {} carries clearing lines and names \
+                         no booking",
+                        entry.entry_id, entry.meta.kind, entry.account_id
+                    ),
+                });
+            }
+            continue;
+        };
+        let folded = bookings.entry(booking.to_string()).or_default();
+        add_up(&mut folded.sums, &entry.body.clearing)?;
+        let opens = entry
+            .body
+            .acts
+            .iter()
+            .any(|act| matches!(act, crate::orders::Act::BookingOpened { .. }));
+        if opens || folded.home.is_none() {
+            folded.home = Some(place.clone());
+        }
+        if read.committed_at_ns >= folded.latest_ns {
+            folded.latest_ns = read.committed_at_ns;
+            folded.latest = Some(place);
+        }
+    }
+    for (booking_id, folded) in bookings {
+        let open: Vec<(Leg, Exact)> = folded
+            .sums
+            .into_iter()
+            .filter(|(_, sum)| !sum.is_zero())
+            .collect();
+        if open.is_empty() || now_ns - folded.latest_ns < crate::booking::PENDING_BOUND_NS {
+            continue;
+        }
+        let (partition, sequence) = folded.latest.or(folded.home).unwrap_or_default();
+        let legs: Vec<String> = open
+            .iter()
+            .map(|((instrument, bucket, date), sum)| {
+                format!("{instrument} bucket {bucket} value date {date:?}: {sum}")
+            })
+            .collect();
+        found.push(Finding {
+            partition,
+            sequence,
+            committed_at_ns: folded.latest_ns,
+            what: format!(
+                "{FOUND}booking {booking_id}'s clearing lines do not net to zero across \
+                 partitions past the pending bound ({}): a child lost or a line one-sided",
+                legs.join("; ")
+            ),
+        });
+    }
+    Ok(found)
+}
+
+/// Every account's leg entries as `store` holds them now, each with its
+/// commit as its cause records it: the fold's input from a store with no
+/// snapshot read (the memory store's tests; a harness replaying a journal).
+pub fn read_of(store: &dyn Store) -> Result<Vec<Read>> {
+    let mut reads = Vec::new();
+    for account in store.accounts()? {
+        for entry in store.journal(&account)? {
+            if LEG_KINDS.contains(&entry.meta.kind.as_str()) || !entry.body.clearing.is_empty() {
+                let committed_at_ns = entry.cause.committed_at_ns;
+                reads.push(Read {
+                    entry,
+                    committed_at_ns,
+                });
+            }
+        }
+    }
+    Ok(reads)
 }

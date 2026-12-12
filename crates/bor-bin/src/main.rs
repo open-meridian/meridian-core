@@ -519,6 +519,17 @@ fn run() -> Result<(), String> {
                 )
             });
         }
+        // The conservation check across partitions where the scrub runs (M8 4.3).
+        if groups.holds_control() && meridian_bor::postgres::conservation_is_on() {
+            let (urls, at) = (databases.urls().to_vec(), clock());
+            let every =
+                std::time::Duration::from_nanos(meridian_bor::conservation::CHECK_EVERY_NS as u64);
+            tokio::spawn(meridian_member::again_every(
+                "the conservation check",
+                every,
+                move || meridian_bor::postgres::conservation_once(urls.clone(), Arc::clone(&at)),
+            ));
+        }
         // Every commit, whichever path makes it, told on its partition's
         // tail (step 3a).
         // and each account's book at its head held in memory, bounded by

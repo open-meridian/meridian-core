@@ -13233,3 +13233,169 @@ fn a_gated_entry_keeps_its_preparer_in_postgres() {
     assert_eq!(act(&gated, true), Some(preparer.clone()));
     assert_eq!(act(&open, false), None);
 }
+
+/// One booking leg planted in `account`'s journal as the book's own act,
+/// past rule 1 at decide, as a defect building it would leave it (M8 4.3;
+/// T12): an entry of `kind` with `acts` and `clearing`.
+fn planted_leg(
+    store: &PostgresStore,
+    account: &str,
+    kind: &str,
+    acts: Vec<meridian_bor::orders::Act>,
+    clearing: Vec<MovementLine>,
+) {
+    let key = format!("t12-leg:{}", unique(kind));
+    store
+        .act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            let entry_id = unique("ENT");
+            Ok(meridian_bor::store::Decided {
+                entry: meridian_bor::journal::Entry {
+                    entry_id: entry_id.clone(),
+                    account_id: book.account_id.clone(),
+                    partition: book.partition.clone(),
+                    first_sequence: head + 1,
+                    last_sequence: head + 1,
+                    message_id: String::new(),
+                    idempotency_key: key.clone(),
+                    meta: EntryMeta {
+                        entry_id,
+                        kind: kind.into(),
+                        reason: "planted by T12".into(),
+                        idempotency_key: key.clone(),
+                        ..Default::default()
+                    },
+                    cause: ChangeCause {
+                        committed_at_ns: meridian_changes::now_ns(),
+                        ..Default::default()
+                    },
+                    body: meridian_bor::journal::Body {
+                        acts: acts.clone(),
+                        clearing: clearing.clone(),
+                        ..Default::default()
+                    },
+                    previous_digest: Vec::new(),
+                    digest: Vec::new(),
+                },
+                book: book.clone(),
+                changes: Default::default(),
+                reply: Vec::new(),
+            })
+        })
+        .unwrap();
+}
+
+fn cleared(quantity: &str) -> Vec<MovementLine> {
+    vec![MovementLine {
+        instrument_id: "INS-AAPL".into(),
+        bucket: SettlementBucket::Settled as i32,
+        value_date: "2026-12-14".into(),
+        quantity: d(quantity),
+        ..Default::default()
+    }]
+}
+
+fn booking_opened(booking_id: &str) -> meridian_bor::orders::Act {
+    meridian_bor::orders::Act::BookingOpened {
+        booking: Booking {
+            booking_id: booking_id.into(),
+            ..Default::default()
+        },
+        lines: (0, 0),
+    }
+}
+
+fn allocation_received(booking_id: &str, from: &str) -> meridian_bor::orders::Act {
+    meridian_bor::orders::Act::AllocationReceived {
+        booking_id: booking_id.into(),
+        from_account: from.into(),
+        allocation: Allocation {
+            allocation_id: unique("ALC"),
+            ..Default::default()
+        },
+        member_order_id: String::new(),
+        lines: (0, 0),
+        factor: String::new(),
+        factor_month_awaited: String::new(),
+    }
+}
+
+/// M8 4.3 rule 3 (T12): the scheduled check over two databases, at one
+/// vector of their heads read with no lock. A booking whose parent is in
+/// one database and whose child is in the other nets to zero: nothing is
+/// found. A booking whose child never landed is found once its clearing
+/// balance has been open past the pending bound -- not before -- kept as an
+/// `IntegrityFinding` in database 0, and owed to `~control` as the
+/// conservation check's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
+    use meridian_bor::conservation::{check_of, FOUND};
+    let (_zero_url, zero) = blocking(isolated);
+    let (_one_url, one) = blocking(isolated);
+    let (bus_zero, zero) = wired_with(zero);
+    let (bus_one, one) = wired_with(one);
+    let (block, fund) = (unique("ACC-T12-BLOCK"), unique("ACC-T12-FUND"));
+    open(&bus_zero, &block, "INS-AAPL").await;
+    open(&bus_one, &fund, "INS-AAPL").await;
+    let stores = vec![zero.clone(), one.clone()];
+    let past =
+        || meridian_changes::now_ns() + meridian_bor::booking::PENDING_BOUND_NS + 60_000_000_000;
+
+    // A clean booking: the parent's clearing line in database 0, its
+    // child's reversing it in database 1.
+    let clean = unique("BKG-CLEAN");
+    blocking(|| {
+        planted_leg(
+            &zero,
+            &block,
+            "booking-booked",
+            vec![booking_opened(&clean)],
+            cleared("4"),
+        );
+        planted_leg(
+            &one,
+            &fund,
+            "allocation-moved",
+            vec![allocation_received(&clean, &block)],
+            cleared("-4"),
+        );
+    });
+    let found = blocking(|| PostgresStore::conservation_run(&stores, past())).unwrap();
+    assert_eq!(found, Vec::new(), "a clean run finds nothing");
+
+    // A child lost: the parent's line alone.
+    let lost = unique("BKG-LOST");
+    blocking(|| {
+        planted_leg(
+            &zero,
+            &block,
+            "booking-booked",
+            vec![booking_opened(&lost)],
+            cleared("6"),
+        )
+    });
+    let now = meridian_changes::now_ns();
+    assert_eq!(
+        blocking(|| PostgresStore::conservation_run(&stores, now)).unwrap(),
+        Vec::new(),
+        "inside the pending bound, nothing"
+    );
+    let found = blocking(|| PostgresStore::conservation_run(&stores, past())).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].what.starts_with(FOUND) && found[0].what.contains(&lost),
+        "{found:?}"
+    );
+    // Kept in database 0 once, however often the check runs, and owed to
+    // `~control` as the conservation check's finding.
+    blocking(|| PostgresStore::conservation_run(&stores, past())).unwrap();
+    let owed: Vec<IntegrityFinding> = blocking(|| zero.control_records_owed())
+        .unwrap()
+        .into_iter()
+        .filter(|owed| owed.kind == meridian_changes::records::FINDING)
+        .map(|owed| IntegrityFinding::decode(owed.body.as_slice()).unwrap())
+        .collect();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(owed[0].check, IntegrityCheck::Conservation as i32);
+    assert_eq!(check_of(&owed[0].detail), IntegrityCheck::Conservation);
+    drop((bus_zero, bus_one));
+}

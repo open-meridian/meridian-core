@@ -181,3 +181,39 @@ async fn a_planted_unbalanced_child_is_refused_and_the_booking_is_not_posted() {
     assert_eq!(found[0].0, IntegrityCheck::Conservation as i32);
     assert!(found[0].1.contains(FUND), "{found:?}");
 }
+
+/// Rule 3's fold (M8 4.3; T12's memory half): on a clean run every
+/// booking's clearing lines net to zero across partitions and nothing is
+/// found; a booking whose child was lost is found once its balance has been
+/// open past the pending bound, never before, and named.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_finds_a_lost_child_past_the_bound_and_nothing_on_a_clean_run() {
+    const BLOCK: &str = "ACC-T12-BLOCK";
+    const FUND: &str = "ACC-T12-FUND";
+    const LOST: &str = "ACC-T12-LOST";
+    let w = wired_with(MemoryStore::new().with_partitions(3));
+    booked_across(&w, BLOCK, FUND).await.unwrap();
+    let reads = conservation::read_of(w.store.as_ref()).unwrap();
+    let latest = reads.iter().map(|read| read.committed_at_ns).max().unwrap();
+    let later = latest + crate::booking::PENDING_BOUND_NS + 1;
+    assert_eq!(conservation::check(&reads, later).unwrap(), Vec::new());
+
+    // A child that never lands: its booking's clearing balance stays open.
+    conservation::plant_one_sided(LOST);
+    let lost = booked_across(&w, BLOCK, LOST).await.unwrap();
+    let reads = conservation::read_of(w.store.as_ref()).unwrap();
+    let latest = reads.iter().map(|read| read.committed_at_ns).max().unwrap();
+    assert_eq!(
+        conservation::check(&reads, latest + 1).unwrap(),
+        Vec::new(),
+        "inside the bound, nothing"
+    );
+    let found = conservation::check(&reads, latest + crate::booking::PENDING_BOUND_NS + 1).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].what.starts_with(conservation::FOUND), "{found:?}");
+    assert!(found[0].what.contains(&lost.booking_id), "{found:?}");
+    assert_eq!(
+        conservation::check_of(&found[0].what),
+        IntegrityCheck::Conservation
+    );
+}

@@ -45,6 +45,7 @@ use crate::store::{
 };
 
 mod conservation;
+pub use conservation::{conservation_is_on, conservation_once};
 
 thread_local! {
     /// Whether a read on this thread is to say the heads of its own snapshot
