@@ -38,8 +38,7 @@ fn store() -> PostgresStore {
          `make test-store`.",
     );
     let store = PostgresStore::connect(&url, 4).expect("could not reach the test database");
-    store
-        .migrate(&SystemClock)
+    meridian_changes::scratch::migrate_once("lake", &url, || store.migrate(&SystemClock))
         .expect("could not create the schema");
     store.verify().expect("the schema verifies once migrated");
     store
@@ -2208,11 +2207,12 @@ fn a_read_of_the_latest_is_chosen_in_sql_per_series_keeping_the_last_valid_row()
     // before during a rolling upgrade): each a key of its own, then filled
     // in by the next migrate.
     //
-    // Under migrate's own lock until they are read: every other test's
-    // store() migrates, and its backfill fills in every row with no key, so
-    // one running between the keys taken away and the read had the read
-    // choose as if they were never gone (a flake; ruling 1069, 448). Taking
-    // the lock waits for a migrate under way and holds off the next.
+    // Under migrate's own lock until they are read: another test's migrate
+    // (the run's first store(), or one of its own) fills in every row with
+    // no key, so one running between the keys taken away and the read had
+    // the read choose as if they were never gone (a flake; ruling 1069,
+    // 448). Taking the lock waits for a migrate under way and holds off the
+    // next.
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
     let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     raw.execute("SELECT pg_advisory_lock($1)", &[&SCHEMA_LOCK])
@@ -15234,8 +15234,8 @@ fn a_count_lowered_from_three_to_two_fences_group_twos_own_row() {
 /// go it is taken, and the session's lock_timeout is as it was.
 #[test]
 fn a_schema_lock_a_cut_off_session_holds_is_waited_for_a_bounded_while() {
-    // A key of this test's own: every other test's store() migrates under
-    // the lake's.
+    // A key of this test's own: the other tests' migrations take the
+    // lake's.
     const KEY: i64 = 0x6c61_6b65_6c6f_636b_u64 as i64;
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").unwrap();
     let mut cut_off = postgres::Client::connect(&url, postgres::NoTls).unwrap();

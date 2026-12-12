@@ -41,9 +41,10 @@ fn store() -> PostgresStore {
     );
 
     let store = PostgresStore::connect(&url, 4).expect("could not reach the test database");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not create the schema");
+    meridian_changes::scratch::migrate_once("instrument", &url, || {
+        store.migrate(&meridian_clock::SystemClock)
+    })
+    .expect("could not create the schema");
     store
 }
 
@@ -1071,6 +1072,9 @@ mod transaction;
 
 #[path = "postgres/transaction_async.rs"]
 mod transaction_async;
+
+#[path = "postgres/migrate_once.rs"]
+mod migrate_once;
 
 /// S7's conformance clause: the shared store suite
 /// (`meridian_changes::conformance`), on this store's database.

@@ -114,10 +114,12 @@ fn url() -> String {
 }
 
 fn store() -> Arc<PostgresStore> {
-    let store = PostgresStore::connect(&url(), 8).expect("could not reach the test database");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not create the schema");
+    let url = url();
+    let store = PostgresStore::connect(&url, 8).expect("could not reach the test database");
+    meridian_changes::scratch::migrate_once("bor", &url, || {
+        store.migrate(&meridian_clock::SystemClock)
+    })
+    .expect("could not create the schema");
     store
         .verify()
         .expect("the schema is not the one this binary expects");
