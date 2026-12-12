@@ -5430,8 +5430,36 @@ def properties(s, after):
         recorded, spanned = (int(x) for x in said.split("|"))
         if recorded != spanned:
             broken.append(f"{store}: {recorded} takeovers recorded over {spanned} epochs")
+    if broken:
+        properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
             f"each epoch one recorded takeover{': ' + '; '.join(broken) if broken else ''}")
+
+
+def properties_broken(after):
+    """Where the properties did not hold, what they were read from, printed:
+    every takeover each store recorded (epoch, member, why, at_ns), and how
+    many commits each change log holds at each epoch, so the run's own log
+    names the epoch (PR CI 48976641672: "7 takeovers recorded over 8 epochs",
+    and nothing kept said which). A read that fails is said, never the run's
+    end; nothing is read where the properties held."""
+    for store in ("book", "lake", "config", "street", "instrument"):
+        try:
+            rows = psql(f"select coalesce(string_agg(epoch || ' ' || member || ' ' || why || ' ' || at_ns, "
+                        f"'; ' order by epoch, at_ns), 'none') from {store}_writer_took_over")
+        except (Exception, SystemExit) as failed:
+            rows = f"not read: {failed}"
+        print(f"      properties after {after}: {store}'s takeovers (epoch, member, why, at_ns): {rows}", flush=True)
+    for store, table, partition, first, last, _ in CHANGE_LOGS:
+        if table in CORRUPTED:
+            continue
+        try:
+            rows = psql(f"with d as (select distinct {partition} as p, {first} as f, {last} as l, epoch from {table}) "
+                        f"select coalesce(string_agg(epoch || ': ' || n, ', ' order by epoch), 'none') "
+                        f"from (select epoch, count(*) as n from d group by epoch) e")
+        except (Exception, SystemExit) as failed:
+            rows = f"not read: {failed}"
+        print(f"      properties after {after}: {store}'s commits at each epoch: {rows}", flush=True)
 
 
 # ── Memory and isolation (stage M; the resilience spec's section 10a) ───────
