@@ -1342,6 +1342,44 @@ async fn a_pre_cut_over_fill_re_read_under_the_new_key_is_that_act_in_postgres()
     assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
 }
 
+/// Review F14 (M8 3.2): a command with no sender reusing its key with other
+/// bytes is refused IDEMPOTENCY_CONFLICT on Postgres as in memory, never a
+/// database error its sender re-sends for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_reused_with_other_bytes_and_no_sender_is_a_conflict() {
+    let (_, store) = wired();
+    let nobody = Arc::new(Bus::single(
+        "",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(nobody.clone(), store.clone(), nobody.clock());
+    resolving_equities(&nobody);
+    let account = unique("ACC-nobody");
+    open(&nobody, &account, "INS-AAPL").await;
+    let first = RecordBreakRequest {
+        idempotency_key: unique("key"),
+        ..a_break(&account)
+    };
+    send(&nobody, RECORD_BREAK, &first, Some(PERSON))
+        .await
+        .unwrap();
+    let other = RecordBreakRequest {
+        business_date: "2026-09-10".into(),
+        ..first.clone()
+    };
+    let refused = send(&nobody, RECORD_BREAK, &other, Some(PERSON))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains(&format!(
+            "refusal-reason {}",
+            meridian_pb::v1::RefusalReason::IdempotencyConflict as i32
+        )),
+        "{refused}"
+    );
+}
+
 /// Contract v23 (W11.11, W11.17, W11.23, W11.24): fills on no placement kept
 /// unmatched, found by their IDs alone for an accept or a DK, listed by
 /// state in SQL -- a busted fill and its bust left out, a corrected one

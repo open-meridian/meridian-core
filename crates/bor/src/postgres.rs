@@ -1321,7 +1321,9 @@ fn numeric(value: &Option<meridian_pb::v1::Decimal>) -> Option<String> {
 /// the first's reply, another request or another actor refused; then under
 /// the (account, sender, message) the same request answered, another refused.
 /// An entry kept before its sender was (empty) is matched by the same request
-/// alone, until N+1 (3.8 step 6). The book's own acts compare no actor.
+/// alone, until N+1 (3.8 step 6); for a caller of no sender it is in its own
+/// scope, so other bytes conflict (review F14). The book's own acts compare
+/// no actor.
 fn repeated(
     tx: &mut Transaction<'_>,
     account_id: &str,
@@ -1351,7 +1353,7 @@ fn repeated(
             let held: Vec<u8> = row.get(1);
             let sender: String = row.get(3);
             if held != request {
-                if sender.is_empty() {
+                if sender.is_empty() && !caller.sender.is_empty() {
                     continue;
                 }
                 return Ok(Some(Err(if column == "message_id" {
