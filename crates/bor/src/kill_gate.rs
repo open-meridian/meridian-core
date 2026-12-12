@@ -14,7 +14,11 @@
 //! (M8 7.2; K9, K10). The entry records the control sequence that read saw.
 //!
 //! A refused act leaves no entry, so a plugin looping against a stop cannot
-//! fill the journal (7.4).
+//! fill the journal (7.4). Each refusal is counted by its sender and the
+//! instruction that refused it ([`note`]).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use meridian_domain::exact::Exact;
 use meridian_domain::v1::{
@@ -273,4 +277,45 @@ fn unavailable(account_id: &str, act: Covered, why: &str) -> StoreError {
             capitalised(act.words())
         ),
     )
+}
+
+/// The refusals the gate made in this process, by (sender, instruction
+/// key): what each pair's one standing notice would carry (7.4).
+static REFUSALS: Mutex<BTreeMap<(String, String), u64>> = Mutex::new(BTreeMap::new());
+
+/// One refusal by the gate counted, against the sender and the instruction
+/// that refused it, both by the registry's names: the first of each pair is
+/// said once, a warning naming no value the sender supplied; later ones
+/// only count. Answers the pair's count.
+pub fn note(sender: &str, facts: &TradingInstructionFacts) -> u64 {
+    let target = facts.target.clone().unwrap_or_default();
+    let level = SetterLevel::try_from(facts.setter_level).unwrap_or(SetterLevel::Unspecified);
+    let key = crate::order_decide::instruction_key(&target, level);
+    let mut held = REFUSALS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = held.entry((sender.to_string(), key)).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        tracing::warn!(
+            sender,
+            target = %target_words(&target),
+            level = level_words(level),
+            "the kill gate refused a covered act from this sender under a trading instruction; \
+             later ones are counted"
+        );
+    }
+    *count
+}
+
+/// How many of `sender`'s acts the instruction at `target` and `level`
+/// refused in this process.
+pub fn refusals(sender: &str, target: &TradingInstructionTarget, level: SetterLevel) -> u64 {
+    let key = crate::order_decide::instruction_key(target, level);
+    REFUSALS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(sender.to_string(), key))
+        .copied()
+        .unwrap_or(0)
 }

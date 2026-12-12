@@ -1,7 +1,8 @@
 //! The kill gate (M8 section 7; T18, T20, T21), held over the bus with the
 //! in-memory store: a pause or a stop refuses a release, a placement, a
 //! pick and a raise it covers, and records every fact, cancel and
-//! reduction; its control read fails closed.
+//! reduction; its control read fails closed; a refusal leaves no entry and
+//! is counted.
 
 use super::*;
 
@@ -311,4 +312,46 @@ async fn an_unreadable_control_partition_refuses_covered_acts_retryably() {
     change_placement(&w, &d.routed, PlacementChangeKind::Cancel, None)
         .await
         .unwrap();
+}
+
+/// T21: a refused covered act leaves no entry; each refusal is counted
+/// against its sender and the instruction that refused it, the pair said
+/// once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_act_leaves_no_entry_and_is_counted_once_per_sender_and_instruction() {
+    const LOOPER: &str = "U-looping-desk";
+    let w = wired();
+    let d = desk(&w).await;
+    let target = TradingInstructionTarget {
+        subject: LOOPER.into(),
+        ..Default::default()
+    };
+    instruct(&w, &target, TradingInstructionValue::Stop).await;
+    let before = w.store.journal(ACC).unwrap().len();
+    let counted = crate::kill_gate::refusals(ME, &target, SetterLevel::DeploymentAdmin);
+    for _ in 0..5 {
+        let refused = order_command(
+            &w,
+            RELEASE_ORDER,
+            "meridian.v1.ReleaseOrderRequest",
+            &ReleaseOrderRequest {
+                order_id: d.proposed.clone(),
+                idempotency_key: String::new(),
+            },
+            &person(LOOPER),
+        )
+        .await
+        .unwrap_err();
+        instructed(&refused);
+    }
+    assert_eq!(w.store.journal(ACC).unwrap().len(), before, "no entry");
+    assert_eq!(
+        crate::kill_gate::refusals(ME, &target, SetterLevel::DeploymentAdmin),
+        counted + 5
+    );
+    // Another sender's refusals are its own pair.
+    assert_eq!(
+        crate::kill_gate::refusals("another-ems", &target, SetterLevel::DeploymentAdmin),
+        0
+    );
 }

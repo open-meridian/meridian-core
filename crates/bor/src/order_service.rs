@@ -369,7 +369,17 @@ fn act(
             )
             .map_err(|failed| failed.on_the_bus())
         }
-        (outcome, _) => outcome.map_err(|failed| failed.on_the_bus()),
+        (outcome, _) => outcome.map_err(|failed| {
+            // The kill gate's refusal counted against its sender (M8 7.4).
+            if let StoreError::RefusedWithFacts { facts, .. } = &failed {
+                if let Some(meridian_pb::v1::refusal_facts::Kind::TradingInstruction(facts)) =
+                    &facts.kind
+                {
+                    crate::kill_gate::note(&ctx.instance_id, facts);
+                }
+            }
+            failed.on_the_bus()
+        }),
     }
 }
 
