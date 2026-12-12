@@ -4273,13 +4273,9 @@ async fn sent_twice<M: Message>(
         .await
         .unwrap_or_else(|refused| panic!("{topic} again: {refused}"));
     assert_eq!(entries(w), posted, "{topic}: no second entry");
-    let differs = first.iter().zip(&again).position(|(a, b)| a != b);
     assert!(
         again == first,
-        "{topic}: the re-send is answered as the first ({} and {} bytes, from {differs:?}: {:?})",
-        first.len(),
-        again.len(),
-        differs.map(|at| (&first[at..(at + 12).min(first.len())], &again[at..(at + 12).min(again.len())]))
+        "{topic}: the re-send is answered as the first"
     );
     first
 }

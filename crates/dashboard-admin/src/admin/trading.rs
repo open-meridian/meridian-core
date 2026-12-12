@@ -690,9 +690,14 @@ mod tests {
         };
         let keys: Vec<String> = (0..2)
             .map(|_| {
-                request(&admin(), target.clone(), TradingInstructionValue::Stop, "halt")
-                    .unwrap()
-                    .idempotency_key
+                request(
+                    &admin(),
+                    target.clone(),
+                    TradingInstructionValue::Stop,
+                    "halt",
+                )
+                .unwrap()
+                .idempotency_key
             })
             .collect();
         assert_eq!(keys[0].len(), 32, "{keys:?}");
