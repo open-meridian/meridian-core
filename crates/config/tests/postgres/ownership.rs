@@ -42,7 +42,15 @@ fn generation(client: &mut postgres::Client) -> (i32, Option<i32>, Option<String
 
 /// Every change row, in its order: sequence, what, was, became, cause,
 /// restore ID, and whether it names the login that made it.
-type ChangeRow = (i64, String, Option<String>, String, String, Option<String>, bool);
+type ChangeRow = (
+    i64,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    bool,
+);
 
 fn changes(client: &mut postgres::Client) -> Vec<ChangeRow> {
     client
@@ -110,16 +118,28 @@ fn epochs(client: &mut postgres::Client) -> Vec<i64> {
 fn a_restores_raise_sets_the_generation_clears_every_holder_and_names_its_cause() {
     let (url, _store) = store_at("own_restore");
     let mut client = client(&url);
-    assert_eq!(generation(&mut client), (1, None, None), "the record starts at 1");
+    assert_eq!(
+        generation(&mut client),
+        (1, None, None),
+        "the record starts at 1"
+    );
     held_everywhere(&mut client);
     let before = epochs(&mut client);
-    assert_eq!(before, vec![1, 2, 3, 4, 5], "one sequence mints every epoch, from 1");
+    assert_eq!(
+        before,
+        vec![1, 2, 3, 4, 5],
+        "one sequence mints every epoch, from 1"
+    );
 
     assert_eq!(raise(&mut client, "restore", Some("RST-1"), 4), Ok(4));
 
     assert_eq!(generation(&mut client), (4, Some(4), Some("RST-1".into())));
     assert_eq!(holders(&mut client), 0, "a raise leaves no holder");
-    assert_eq!(epochs(&mut client), before, "a raise mints no epoch and keeps each row's");
+    assert_eq!(
+        epochs(&mut client),
+        before,
+        "a raise mints no epoch and keeps each row's"
+    );
     assert_eq!(
         changes(&mut client),
         vec![(
@@ -176,18 +196,30 @@ fn a_raise_not_above_the_record_is_refused_and_changes_nothing() {
     for floor in [5, 4] {
         let refused = raise(&mut client, "control-timeline", None, floor).unwrap_err();
         assert!(
-            refused.contains(&format!("generation {floor} is not above the record's generation 5")),
+            refused.contains(&format!(
+                "generation {floor} is not above the record's generation 5"
+            )),
             "{refused}"
         );
     }
     let refused = raise(&mut client, "control-timeline", None, 0).unwrap_err();
-    assert!(refused.contains("0 means absent and is never minted"), "{refused}");
+    assert!(
+        refused.contains("0 means absent and is never minted"),
+        "{refused}"
+    );
     let refused = raise(&mut client, "control-timeline", None, -1).unwrap_err();
-    assert!(refused.contains("0 means absent and is never minted"), "{refused}");
+    assert!(
+        refused.contains("0 means absent and is never minted"),
+        "{refused}"
+    );
 
     assert_eq!(generation(&mut client), (5, Some(5), Some("RST-1".into())));
     assert_eq!(holders(&mut client), 5, "a refused raise clears no holder");
-    assert_eq!(changes(&mut client).len(), 1, "a refused raise writes no change row");
+    assert_eq!(
+        changes(&mut client).len(),
+        1,
+        "a refused raise writes no change row"
+    );
 }
 
 #[test]
@@ -203,10 +235,16 @@ fn a_raise_past_the_32_bit_ceiling_is_refused_never_wrapped() {
     );
     assert_eq!(generation(&mut client), (1, None, None));
 
-    assert_eq!(raise(&mut client, "restore", Some("RST-2"), most), Ok(i32::MAX));
+    assert_eq!(
+        raise(&mut client, "restore", Some("RST-2"), most),
+        Ok(i32::MAX)
+    );
     let refused = raise(&mut client, "control-timeline", None, most + 1).unwrap_err();
     assert!(refused.contains("past the ceiling"), "{refused}");
-    assert_eq!(generation(&mut client), (i32::MAX, Some(i32::MAX), Some("RST-2".into())));
+    assert_eq!(
+        generation(&mut client),
+        (i32::MAX, Some(i32::MAX), Some("RST-2".into()))
+    );
 }
 
 #[test]
@@ -216,7 +254,11 @@ fn a_raises_cause_and_restore_must_agree() {
     for (cause, restore_id, says) in [
         ("restore", None, "a restore's raise names its restore"),
         ("restore", Some(""), "a restore's raise names its restore"),
-        ("control-timeline", Some("RST-1"), "a raise for a new control timeline names no restore"),
+        (
+            "control-timeline",
+            Some("RST-1"),
+            "a raise for a new control timeline names no restore",
+        ),
         ("tidy-up", None, "tidy-up is not a cause of a raise"),
     ] {
         let refused = raise(&mut client, cause, restore_id, 2).unwrap_err();
@@ -237,7 +279,11 @@ fn the_records_change_rows_are_append_only() {
     ] {
         let refused = client.batch_execute(statement).unwrap_err();
         assert!(
-            refused.as_db_error().unwrap().message().contains("append-only"),
+            refused
+                .as_db_error()
+                .unwrap()
+                .message()
+                .contains("append-only"),
             "{statement}: {refused}"
         );
     }

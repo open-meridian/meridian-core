@@ -3200,7 +3200,8 @@ fn an_administrative_acts_record_is_kept_as_written() {
     let kept_as_written = tables(
         "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema()
             AND (tablename LIKE 'config\\_%\\_change'
-                 OR tablename IN ('config_record_move', 'config_plugin_storage_copied'))
+                 OR tablename IN ('config_record_move', 'config_plugin_storage_copied',
+                                  'ownership_change'))
           ORDER BY 1",
     );
     let guarded = tables(
@@ -3215,7 +3216,7 @@ fn an_administrative_acts_record_is_kept_as_written() {
     );
     assert_eq!(
         guarded, kept_as_written,
-        "every change table, the moves and the storage copies are append-only"
+        "every change table, the moves, the storage copies and the ownership record's changes are append-only"
     );
 
     client
@@ -4099,7 +4100,7 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
 
 #[path = "postgres/conformance.rs"]
 mod conformance;
-#[path = "postgres/raise.rs"]
-mod raise;
 #[path = "postgres/ownership.rs"]
 mod ownership;
+#[path = "postgres/raise.rs"]
+mod raise;

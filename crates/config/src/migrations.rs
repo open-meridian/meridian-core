@@ -237,6 +237,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0035_each_group_change_its_own_record.sql"),
         then: Some(groups_held_when_records_began),
     },
+    Migration {
+        version: 36,
+        name: "ownership",
+        sql: include_str!("../migrations/0036_ownership.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account
