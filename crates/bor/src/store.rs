@@ -66,7 +66,7 @@ pub enum StoreError {
     #[error("{words}")]
     RefusedWithFacts {
         reason: RefusalReason,
-        facts: meridian_pb::v1::RefusalFacts,
+        facts: Box<meridian_pb::v1::RefusalFacts>,
         words: String,
     },
 

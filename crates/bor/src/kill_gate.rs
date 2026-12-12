@@ -235,7 +235,7 @@ fn refused(instruction: &TradingInstruction, account_id: &str, act: Covered) -> 
     );
     StoreError::RefusedWithFacts {
         reason: RefusalReason::TradingInstruction,
-        facts: RefusalFacts {
+        facts: Box::new(RefusalFacts {
             kind: Some(refusal_facts::Kind::TradingInstruction(
                 TradingInstructionFacts {
                     value: instruction.value,
@@ -245,7 +245,7 @@ fn refused(instruction: &TradingInstruction, account_id: &str, act: Covered) -> 
                     restore_id: String::new(),
                 },
             )),
-        },
+        }),
         words,
     }
 }
