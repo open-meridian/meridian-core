@@ -613,7 +613,7 @@ case $cmd in
         # cluster is ready, ..." at the start of a line, and only then runs
         # the target that installs the product and tests it. Red where the
         # make's log has no such line: nothing was installed and no test
-        # ran (P-5's S-1, tools/ci_tier.py READY_LINE). A log that cannot be
+        # ran (P-5's S-1, tools/ci_proof_steps.py READY_LINE). A log that cannot be
         # read is a warning on a passing step: not known, so never counted.
         # grep's own status decides, before anything is said: 0 the line is
         # there, 1 it is not (the one red), 2 or more the log could not be

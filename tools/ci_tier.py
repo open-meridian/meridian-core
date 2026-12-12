@@ -115,7 +115,6 @@ import argparse
 import datetime
 import fnmatch
 import json
-import os
 import pathlib
 import re
 import subprocess
@@ -583,6 +582,7 @@ def proof_record(event: str, attempt: str, same_repo: bool, full: str, needs: di
               "event": event, "repository": repository, "time": now.strftime(WHEN),
               **{name: read[name] for name in INPUTS}}
     if attempt == "2":
+        from ci_proof_steps import second_attempt
         matched, why = second_attempt(first)
         if matched is None:
             return None, f"attempt 2 proves nothing here: {why}"
@@ -618,51 +618,10 @@ def carried() -> str:
 
 # ── A second attempt's proof (P-5, PO 2026-12-11) ──────────────────────────
 
-# Attempt 2 of a pull request's run from this repository proves its tree as
-# a first attempt does, and only where every job attempt 1 did not pass is
-# one in which no product was installed and no test of ours ran, read from
-# GitHub's own records of attempt 1's steps, never from text our code wrote:
-#   S-1, a runner that died in the cluster's bring-up: an e2e-cluster-k3d
-#     job (the arm64 run's too) whose step `make e2e-cluster-k3d` failed
-#     within BRING_UP_SECONDS of starting, whose proof that the make said the
-#     cluster was ready failed (the target that installs and tests starts
-#     only after that line), and whose proof that ip and docker answer
-#     failed (the runner stalled). How the job ended is not read.
-#   S-2, GitHub's artifact service lost: a stage leg's, a harness group's
-#     or a cluster run's job whose one failed step is the gate-images
-#     action, every make of it skipped, with the download action's own
-#     error as a failure annotation (DOWNLOAD_ERROR).
-# Derived failures: ci-local, the aggregate, where a match failed; and the
-# cluster jobs' judges, claims-check and footprint-judge, where a cluster
-# job matched. Each judges every cluster job's artifacts, so attempt 1's
-# judge failed by name on the dead job's missing ones (run 48916808030:
-# claims-check's make ran, "in the ledger, and this run did not measure
-# it"); attempt 2 runs it again over all of them, and its success there is
-# read from `needs` as every job's is. The evidence's check run, `watchdog:
-# <job>`, listed beside its job as neutral, is not a job of the run.
-# Attempt 1 is read only to refuse: any read that fails, any job not ended,
-# with no steps, or not of these kinds, and any failure that matches
-# nothing, writes no proof. The proof is dated attempt 1's start, so its
-# day counts from its oldest job, and it names each matched job and its
-# signature. The reader refuses one where the pull request changes a file
-# a signature rests on (SIGNATURE_FILES); .github/* and this file are
-# GUARDED already.
-READY_LINE = "e2e-cluster-k3d: the cluster is ready"
-CLUSTER_MAKE = "make e2e-cluster-k3d"
-READY_PROOF = "Proof: the cluster was made ready"
-ANSWERS_PROOF = "Proof: ip and docker answer"
-BRING_UP_SECONDS = 180
-# The ready proof's red counts only where the proof said it, inside its own
-# `timeout 10` (the step reads its 124 as a warning that passes); one that
-# ran on to its step's limit said nothing (whole seconds, and its set-up).
-READY_PROOF_SECONDS = 15
-GATE_IMAGES = re.compile(r"Run \S*\.github/actions/gate-images")
-DOWNLOAD_ERROR = "Unable to download artifact(s)"
-CLUSTER_RUN = "e2e-cluster-k3d ("
-S2_JOBS = ("ci-local (", "e2e-harness (", CLUSTER_RUN)
-AGGREGATE = "ci-local"
-JUDGES = ("claims-check", "footprint-judge")
-EVIDENCE = "watchdog: "
+# Attempt 1 read and classified, the signatures and rule 3's derived
+# failures: tools/ci_proof_steps.py, kept apart for its size (S2). What the
+# queue's reuse reads stays here, under the tier job's blob guard: the
+# signatures' names, the files they rest on, and the reader's refusal.
 SIGNATURES = ("S-1", "S-2")
 # What the cluster's bring-up runs before it says the cluster is ready, the
 # script whose proofs S-1 reads, and what the same runner runs before the
@@ -674,105 +633,6 @@ SIGNATURE_FILES = ("Makefile", "tools/ci-watchdog.sh", "e2e/cluster/stuck-sandbo
                    "e2e/cluster/image-load.sh", "e2e/cluster/node-state.sh", "tools/free-runner-disk.sh",
                    "tools/ci-k3s-images.sh", "tools/ci-images.sh", "tools/ci-tools.sh", "tools/ci-cargo-cache.sh",
                    "Dockerfile")
-
-
-def seconds_of(step: dict) -> float | None:
-    try:
-        began, ended = (datetime.datetime.strptime(step[key], WHEN) for key in ("started_at", "completed_at"))
-    except (KeyError, TypeError, ValueError):
-        return None
-    return (ended - began).total_seconds()
-
-
-def signature(job: dict) -> str:
-    """S-1 or S-2 where attempt 1's job matches one, else nothing."""
-    name, steps = job.get("name") or "", job.get("steps") or []
-    result = {step.get("name"): step.get("conclusion") for step in steps if isinstance(step, dict)}
-    if name.startswith(CLUSTER_RUN) and job.get("conclusion") in ("failure", "cancelled"):
-        make, ready = (next((step for step in steps if step.get("name") == named), None)
-                       for named in (CLUSTER_MAKE, READY_PROOF))
-        took, read = (seconds_of(step) if step else None for step in (make, ready))
-        if (make and make.get("conclusion") == "failure" and took is not None and took <= BRING_UP_SECONDS
-                and result.get(READY_PROOF) == "failure" and read is not None and read <= READY_PROOF_SECONDS
-                and result.get(ANSWERS_PROOF) == "failure"):
-            return "S-1"
-    if name.startswith(S2_JOBS) and job.get("conclusion") == "failure":
-        failed = [step.get("name") or "" for step in steps if step.get("conclusion") != "success"
-                  and step.get("conclusion") != "skipped"]
-        makes = [step for step in steps if (step.get("name") or "").startswith("make ")]
-        said = [a.get("message") or "" for a in job.get("annotations") or [] if isinstance(a, dict)
-                and a.get("annotation_level") == "failure"]
-        if (len(failed) == 1 and GATE_IMAGES.fullmatch(failed[0]) and makes
-                and all(step.get("conclusion") == "skipped" for step in makes)
-                and any(message.startswith(DOWNLOAD_ERROR) for message in said)):
-            return "S-2"
-    return ""
-
-
-def second_attempt(first: dict | None) -> tuple[list[tuple[str, str]] | None, str]:
-    """Attempt 1's jobs that kept a first attempt from proving the tree,
-    each with its signature, or None and why attempt 2 proves nothing."""
-    if not isinstance(first, dict) or not isinstance(first.get("jobs"), list):
-        return None, "attempt 1's jobs could not be read"
-    try:
-        datetime.datetime.strptime(first.get("started") or "", WHEN)
-    except (TypeError, ValueError):
-        return None, f"attempt 1's start {first.get('started')!r} could not be read"
-    matched, derived = [], []
-    for job in first["jobs"]:
-        if not isinstance(job, dict) or job.get("status") != "completed":
-            return None, f"attempt 1's job {job.get('name') if isinstance(job, dict) else job!r} had not ended"
-        name, result = job.get("name") or "", job.get("conclusion")
-        if result in ("success", "skipped") or (result == "neutral" and name.startswith(EVIDENCE)):
-            continue
-        if not job.get("steps"):
-            return None, f"attempt 1's {name} ({result}) has no steps left to read"
-        found = signature(job)
-        if found:
-            matched.append((name, found))
-        elif name == AGGREGATE or name in JUDGES:
-            derived.append(name)
-        else:
-            return None, f"attempt 1's {name} was {result}, and matches no listed signature"
-    if not matched:
-        return None, "attempt 1 failed no job a listed signature matches"
-    if any(name in JUDGES for name in derived) and not any(name.startswith(CLUSTER_RUN) for name, _ in matched):
-        return None, "a judge of the cluster jobs failed on attempt 1, and no cluster job matched a signature"
-    return matched, "; ".join(f"{sig} {name}" for name, sig in matched)
-
-
-def read_attempt_one(repository: str, run: str, fetch, per_page: int = 100) -> dict | None:
-    """Attempt 1 of the run, as second_attempt() reads it: when it started,
-    its jobs and their steps, and the annotations of a job whose gate-images
-    step failed; None on any failure to read. `fetch(path)` is the API's
-    JSON answer for a path under the API's root, or raises."""
-    try:
-        started = fetch(f"repos/{repository}/actions/runs/{run}/attempts/1")["run_started_at"]
-        jobs: list = []
-        for page in range(1, 11):
-            got = fetch(f"repos/{repository}/actions/runs/{run}/attempts/1/jobs?per_page={per_page}&page={page}")
-            jobs += got["jobs"]
-            if len(jobs) >= got["total_count"] or not got["jobs"]:
-                break
-        if len(jobs) != got["total_count"]:
-            return None
-        for job in jobs:
-            if any(GATE_IMAGES.fullmatch(step.get("name") or "") and step.get("conclusion") == "failure"
-                   for step in job.get("steps") or []):
-                job["annotations"] = fetch(f"repos/{repository}/check-runs/{job['id']}/annotations?per_page=100")
-    except (KeyError, TypeError, ValueError, AttributeError, OSError):
-        return None
-    return {"started": started, "jobs": jobs}
-
-
-def api_fetch(path: str):
-    """GET the API's root + path with the run's token, bounded."""
-    import urllib.request
-    request = urllib.request.Request(f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/{path}",
-                                     headers={"Authorization": f"Bearer {os.environ.get('GH_TOKEN', '')}",
-                                              "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(request, timeout=READ_SECONDS) as answer:
-        return json.loads(answer.read().decode("utf-8"))
 
 
 def second_refused(proof: dict[str, str], changed: list[str] | None) -> str:
@@ -790,6 +650,7 @@ def second_refused(proof: dict[str, str], changed: list[str] | None) -> str:
     if touched:
         return f"it is attempt 2's, and the change touches {touched[0]}, which a signature rests on"
     return ""
+
 
 # ── The queue reuses a proof: all or nothing ───────────────────────────────
 
@@ -1465,6 +1326,7 @@ def main() -> int:
             record, why = None, f"the tree checked out here is not {asked.tree}, the tree the images job built"
         else:
             # Attempt 1, read only where a second attempt could prove.
+            from ci_proof_steps import api_fetch, read_attempt_one
             first = (read_attempt_one(asked.repository, asked.run, api_fetch)
                      if asked.attempt == "2" and asked.event == "pull_request" and asked.same_repo == "true" else None)
             record, why = proof_record(asked.event, asked.attempt, asked.same_repo == "true", asked.full, needs,

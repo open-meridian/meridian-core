@@ -16,7 +16,7 @@ import textwrap
 
 import job_map
 from ci_tier import *  # noqa: F403 -- the self-test reads the module whole
-from ci_proof_steps import second_attempt_check, stalled_path_check
+from ci_proof_steps import *  # noqa: F403 -- P-5's classifier and its checks
 
 CI_TIER = str(pathlib.Path(__file__).resolve().parent / "ci_tier.py")
 
@@ -265,6 +265,7 @@ def step_said(workflow: str, job: str, step_id: str, repo: str, aside: str, **en
 STARTED = NOW - datetime.timedelta(hours=2)
 HA2 = "e2e-cluster-k3d (e2e-cluster-failover, ha, part 2)"
 LDAP = "e2e-cluster-k3d (e2e-cluster-ldap)"
+ARM64 = "e2e-cluster-k3d (e2e-cluster, arm64)"
 GATE = "Run ./workspace/meridian-core/.github/actions/gate-images"
 
 
@@ -386,6 +387,11 @@ def planted_second_attempts() -> list[tuple[str, bool]]:
         ("attempt 1's start could not be read", second({**attempt_one(death()), "started": "soon"})[0] is None),
         ("attempt 1 failed nothing", second(attempt_one(derived=()))[0] is None),
         ("only the derived jobs failed", second(attempt_one())[0] is None),
+        # Rule 3 (CTO, 2026-12-12): a judge is forgiven only where a matched
+        # job is one it waits on; the arm64 run keeps nothing they read.
+        ("claims-check failed beside the arm64 run's death alone", second(attempt_one(death(name=ARM64)))[0] is None),
+        ("footprint-judge failed beside the arm64 run's death alone",
+         second(attempt_one(death(name=ARM64), derived=("footprint-judge", "ci-local")))[0] is None),
         ("a judge failed beside a lost download in a stage leg, no cluster job matching",
          second(attempt_one(lost_download(name="ci-local (stores)", make="make ci-stage")))[0] is None),
         ("gate-images failed with our own load's error, not the download's",
@@ -412,8 +418,7 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
     # start, naming each matched job and its signature.
     for first, matched in ((attempt_one(death()), f"S-1 {HA2}"),
                            (attempt_one(death(conclusion="failure")), f"S-1 {HA2}"),
-                           (attempt_one(death(name="e2e-cluster-k3d (e2e-cluster, arm64)")),
-                            "S-1 e2e-cluster-k3d (e2e-cluster, arm64)"),
+                           (attempt_one(death(name=ARM64), derived=("ci-local",)), f"S-1 {ARM64}"),
                            (attempt_one(lost_download(), derived=("ci-local",)), f"S-2 {LDAP}"),
                            (attempt_one(lost_download(name="e2e-harness (orders)", make="make e2e-harness"),
                                         derived=("ci-local",)), "S-2 e2e-harness (orders)"),
@@ -517,6 +522,20 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
         assert planted != workflow or planted_dog != watchdog, case
         missed = stalled_path_check(planted) + second_attempt_check(planted, makefile, planted_dog)
         assert any(said_ in m for m in missed), (case, missed)
+    # Rule 3's other half: every job that keeps what the judges read is in
+    # both judges' `needs`, so a judge either ran again on attempt 2 over
+    # every cluster job's artifacts or passed on attempt 1 with none missing.
+    arm_upload = ("      - name: Keep the arm64 run's claims\n        uses: actions/upload-artifact@v4\n"
+                  "        with:\n          name: {name}\n          path: x.jsonl\n\n"
+                  "      - name: End a stalled runner's job\n")
+    arm = jobs_of(workflow)["e2e-cluster-arm64"]
+    for case, name in (("an arm64 upload of claims, outside the judges' needs", "arm64-claims"),
+                       ("an arm64 upload of a footprint peak, outside the judges' needs", "footprint-peak-arm64")):
+        planted = workflow.replace(arm, arm.replace("      - name: End a stalled runner's job\n",
+                                                    arm_upload.format(name=name), 1))
+        assert planted != workflow, case
+        missed = second_attempt_check(planted, makefile, watchdog)
+        assert any(name in m and "e2e-cluster-arm64" in m for m in missed), (case, missed)
     # Every script the bring-up runs before the ready line, and every script
     # a cluster job's steps run before the make, is one SIGNATURE_FILES holds
     # (review of ci-theme-1, finding 4). A new one, refused.
