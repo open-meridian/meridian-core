@@ -64,6 +64,17 @@ HA_CELLS = sorted(
        for verb in ("list", "create", "get", "delete")]
     + [("{fullname}-launcher", "coordination.k8s.io", "leases", ANY_NAME, verb)
        for verb in ("get", "create", "update")]
+    # The generation floor's Role, bound to the members' account where it renders.
+    + [("{fullname}-member", "", "configmaps", "{fullname}-generation-floor", verb)
+       for verb in ("get", "update")]
+)
+
+# INTERIM(v32): the generation floor's cells (the restore orchestrator 5.2), in
+# every profile, until table L carries its rows (design matrix/kubernetes-rights.tsv).
+FLOOR_CELLS = sorted(
+    (account, "", "configmaps", "{fullname}-generation-floor", verb)
+    for account in ("{fullname}-conductor", "{fullname}-launcher")
+    for verb in ("get", "update")
 )
 
 RULE_KEYS = ("apiGroups", "resources", "resourceNames", "verbs")
@@ -208,7 +219,7 @@ def differences(render: str, table: dict, profile: str, fullname: str) -> list[s
         got = rendered_cells(render, fullname)
     except Unreadable as unreadable:
         return [f"the render is not read as cells: {unreadable}"]
-    want = table_cells(table) | (set(HA_CELLS) if profile == "ha" else set())
+    want = table_cells(table) | set(FLOOR_CELLS) | (set(HA_CELLS) if profile == "ha" else set())
 
     def said(cell: tuple[str, str, str, str, str]) -> str:
         return f"{cell[0]}: {cell[1] or 'core'}/{cell[2]} {cell[3]} {cell[4]}"
@@ -241,7 +252,7 @@ def synthetic(cells: set[tuple[str, str, str, str, str]], fullname: str) -> str:
 
 def self_test() -> int:
     table = json.loads((ROOT / TABLE).read_text())
-    clean = table_cells(table)
+    clean = table_cells(table) | set(FLOOR_CELLS)
     plain = synthetic(clean, FULLNAME)
     ha = synthetic(clean | set(HA_CELLS), FULLNAME)
     first = sorted(clean)[0]
@@ -272,6 +283,10 @@ def self_test() -> int:
         problems.append("planted an ha render with a verb neither the table nor the pins hold, and it passed")
     if len(HA_CELLS) != len(set(HA_CELLS)) or set(HA_CELLS) & clean:
         problems.append("HA_CELLS repeats a cell or holds one the table already gives")
+    if set(FLOOR_CELLS) & table_cells(table):
+        problems.append("FLOOR_CELLS holds a cell the table already gives: the pin goes")
+    if not differences(synthetic(clean - {FLOOR_CELLS[0]}, FULLNAME), table, "default", FULLNAME):
+        problems.append("planted a default render missing a floor cell, and it passed")
     if problems:
         print("check-kubernetes-rights self-test FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
