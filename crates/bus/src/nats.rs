@@ -383,6 +383,8 @@ async fn heartbeat(client: async_nats::Client) {
         return;
     };
     let mut sent: u64 = 0;
+    // The connection last asked to move, by the library's count of them.
+    let mut asked = None;
     loop {
         tokio::time::sleep(HEARTBEAT).await;
         // Already moving: the library reconnects, and resubscribes this.
@@ -394,6 +396,13 @@ async fn heartbeat(client: async_nats::Client) {
             Heard::Back => {}
             Heard::Gone => return,
             Heard::Silent if client.connection_state() == State::Connected => {
+                // Asked once, the library has the asking, in its turn. A
+                // second, behind what the client queued since, is taken
+                // by its next connection (review 231c, finding 4).
+                let connection = client.statistics().connects.load(Ordering::Relaxed);
+                if asked.replace(connection) == Some(connection) {
+                    continue;
+                }
                 tracing::warn!(
                     server = %client.server_info().server_name,
                     "the broker's server did not answer within {} s: moving to another",
@@ -438,9 +447,10 @@ enum Heard {
 /// whose server was answering, and the client drops what it had not
 /// finished writing when it does, counted by nobody (CI 48930736324, the
 /// last of 512 messages). So the message is given [`UNANSWERED`] from when
-/// what the client had queued left its own buffer -- which is not yet to
-/// say reached the server -- where that is within [`UNANSWERED`] of the
-/// heartbeat's start.
+/// the library's flush says what the client had queued left it, where that
+/// is within [`UNANSWERED`] of the heartbeat's start. That is not to say
+/// reached the server, nor even written: the library's flush also resolves
+/// where its last write wrote nothing, with the message still held.
 ///
 /// Twice [`UNANSWERED`] bounds all of it, the queueing included, whatever
 /// the client is sending, the message watched for throughout: one that
@@ -452,15 +462,22 @@ enum Heard {
 /// write what it had queued, though it answers.
 ///
 /// Where the message did not come back, the client library is asked to
-/// move only if it will take the asking: if it took a message, or the
-/// kernel took any of what it holds, in the wait's last eighth, at whose
-/// start it is handed this one once more, so that a client sending nothing
-/// else gives it one to take. Asked to move, the library moves when it
+/// move only if it took a published message, or the kernel took any of
+/// what it holds, in the last eighth of the second [`UNANSWERED`] (a
+/// sixteenth of the whole wait), at whose start it is handed this one once
+/// more, so that a client sending nothing else, or only asking, gives it
+/// one to take (review 231b, finding 5). That it took one then does not
+/// say it will take the asking: the one taken may be the one that filled
+/// it, a known gap, narrowed and not closed. Asked to move, the library moves when it
 /// takes the asking. One that holds more than it can write, to a server
 /// that takes none of it, takes nothing, and an asking left queued is taken
 /// by its next connection, which it then gives up, and what the client was
 /// writing to it (review 231b, finding 4). That it took a message earlier
 /// in the wait does not say it takes one now: it may have filled since.
+///
+/// A wait in which the library made another connection judges neither:
+/// the one before dropped this message with what it held, and the one
+/// made is not to be given up for it (review 231c, finding 4).
 async fn answered(
     client: &async_nats::Client,
     inbox: &str,
@@ -469,17 +486,16 @@ async fn answered(
 ) -> Heard {
     use futures_util::StreamExt as _;
 
-    // What the library has taken from the client, in bytes and in
-    // messages, and what the kernel has taken from the library, counted in
-    // the same bytes. A request is counted as a message and not in the
-    // bytes, so both are read (review 231b, finding 5).
-    let moved = || {
-        let counted = client.statistics();
-        (
-            counted.out_bytes.load(Ordering::Relaxed),
-            counted.out_messages.load(Ordering::Relaxed),
-        )
-    };
+    // What the library has taken of the client's published messages, and
+    // what the kernel has taken from the library, counted in the same
+    // bytes. A request is not in them, and its count is not read: where
+    // requests alone were taken late, the library has just filled, and
+    // would not take the asking. What moves a client that only asks is
+    // the message handed once more below, a publish (review 231b, finding
+    // 5; review 231c, finding 2).
+    let moved = || client.statistics().out_bytes.load(Ordering::Relaxed);
+    let connects = || client.statistics().connects.load(Ordering::Relaxed);
+    let connection = connects();
     let message = || sent.to_be_bytes().to_vec().into();
     // This one back, past any a slow server handed back late.
     let back = async {
@@ -539,11 +555,19 @@ async fn answered(
             Ok(None) => {}
             // Nothing taken and nothing written for the whole of it, the
             // heartbeat's own message among what was not.
-            Err(_) if wait == 0 && !left && moved() == before => return Heard::Unwritten,
+            Err(_) if wait == 0 && !left && moved() == before => {
+                return if connects() == connection {
+                    Heard::Unwritten
+                } else {
+                    Heard::Back
+                };
+            }
             Err(_) => {}
         }
     }
-    if moved() == lately {
+    if connects() != connection {
+        Heard::Back
+    } else if moved() == lately {
         Heard::Unwritten
     } else {
         Heard::Silent
