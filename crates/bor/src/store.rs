@@ -190,12 +190,13 @@ pub const BOOK_SENDER: &str = "book";
 
 /// The key shapes the book derives for its own acts (M8 3.6): no caller's
 /// command is kept under one.
-pub const BOOK_KEY_SHAPES: [&str; 10] = [
+pub const BOOK_KEY_SHAPES: [&str; 11] = [
     "account-move:",
     "account-open:",
     "allocation-in:",
     "allocation-out:",
     "agent-orders-demo-only:",
+    "backfill:",
     "booking-pending-held:",
     "booking-post:",
     "control-record:",

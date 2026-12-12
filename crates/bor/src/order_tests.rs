@@ -2166,6 +2166,12 @@ async fn the_upgrade_records_once_that_every_account_held_waits_for_compliance()
     let last = journal.last().unwrap();
     assert_eq!(last.meta.kind, "waits-for-compliance-backfilled");
     assert!(last.body.attributes.as_ref().unwrap().waits_for_compliance);
+    // Keyed by its name and account, the book's own (M8 3.6, K4).
+    assert_eq!(
+        last.idempotency_key,
+        "backfill:waits-for-compliance:ACC-OLD"
+    );
+    assert_eq!(last.meta.idempotency_key, last.idempotency_key);
 }
 
 // ── Contract v23: venue-originated fills (W11.11, W11.23, W11.24) ───────────

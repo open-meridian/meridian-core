@@ -1629,7 +1629,10 @@ pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
             committed_at_ns: now,
             ..Default::default()
         };
-        let outcome = store.act(&account, "", "", &[], &mut |book, head| {
+        // Keyed by its name and account, the book's own (M8 3.6, K4): a
+        // re-run finds its own entry.
+        let key = format!("backfill:waits-for-compliance:{account}");
+        let outcome = store.act(&account, "", &key, key.as_bytes(), &mut |book, head| {
             if book.waits_stated || book.entries.is_empty() {
                 return Err(StoreError::Invalid(NOTHING_DUE.into()));
             }
@@ -1647,7 +1650,7 @@ pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
                              book held at the upgrade (W9.13, decisions/031)"
                         .into(),
                     break_ids: Vec::new(),
-                    idempotency_key: String::new(),
+                    idempotency_key: key.clone(),
                     actor: ctx.actor(),
                     body: crate::journal::Body {
                         attributes: Some(attributes),

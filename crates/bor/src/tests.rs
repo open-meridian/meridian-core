@@ -2938,6 +2938,7 @@ async fn a_key_of_the_books_own_shape_is_refused_from_a_caller() {
         "control-record:owner:p0",
         "booking-post:BKG-1",
         "account-move:ACC-1:x",
+        "backfill:waits-for-compliance:ACC-1",
     ] {
         let mut keyed = opening();
         keyed.idempotency_key = key.into();
