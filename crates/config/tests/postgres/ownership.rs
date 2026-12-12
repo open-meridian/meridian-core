@@ -484,3 +484,142 @@ fn the_read_back_waits_for_a_raise_still_in_flight() {
     );
     assert!(answered, "read back once settled: the raise to 3 landed");
 }
+
+/// A TCP path to the test database that can lose the answers: once cut, the
+/// caller's side is closed and what the server sends is read and dropped,
+/// while the server's side stays open, so a statement already sent runs on
+/// and commits with nobody to hear it.
+struct Path {
+    port: u16,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    caller: Arc<std::sync::Mutex<Option<std::net::TcpStream>>>,
+    server: Arc<std::sync::Mutex<Option<std::net::TcpStream>>>,
+}
+
+impl Path {
+    fn to(url: &str) -> Path {
+        use std::io::{Read, Write};
+        let config: postgres::Config = url.parse().unwrap();
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host.clone(),
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = Path {
+            port: listener.local_addr().unwrap().port(),
+            cut: Arc::default(),
+            caller: Arc::default(),
+            server: Arc::default(),
+        };
+        let (cut, caller_kept, server_kept) =
+            (path.cut.clone(), path.caller.clone(), path.server.clone());
+        std::thread::spawn(move || {
+            let (caller, _) = listener.accept().unwrap();
+            let server = std::net::TcpStream::connect((host.as_str(), port)).unwrap();
+            *caller_kept.lock().unwrap() = Some(caller.try_clone().unwrap());
+            *server_kept.lock().unwrap() = Some(server.try_clone().unwrap());
+            let (mut from_caller, mut to_server) =
+                (caller.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(read @ 1..) = from_caller.read(&mut buf) {
+                    if to_server.write_all(&buf[..read]).is_err() {
+                        break;
+                    }
+                }
+            });
+            let (mut from_server, mut to_caller) = (server, caller);
+            let mut buf = [0u8; 8192];
+            while let Ok(read @ 1..) = from_server.read(&mut buf) {
+                if !cut.load(Ordering::SeqCst) {
+                    let _ = to_caller.write_all(&buf[..read]);
+                }
+            }
+        });
+        path
+    }
+
+    /// `url` through this path.
+    fn url(&self, url: &str) -> String {
+        let config: postgres::Config = url.parse().unwrap();
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host.clone(),
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let through = url.replacen(
+            &format!("@{host}:{port}/"),
+            &format!("@127.0.0.1:{}/", self.port),
+            1,
+        );
+        assert_ne!(
+            through, url,
+            "the test database's URL names its host and port"
+        );
+        through
+    }
+
+    /// Lose every answer from now on: the caller's side closed, the
+    /// server's left open.
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        if let Some(caller) = self.caller.lock().unwrap().as_ref() {
+            let _ = caller.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for Path {
+    fn drop(&mut self) {
+        self.cut();
+        if let Some(server) = self.server.lock().unwrap().as_ref() {
+            let _ = server.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// The case the read-back is for (M2 2.3; review-b1-pr1 F6): a raise sent,
+/// and committed, whose answer the caller never heard. The call is not
+/// known, never won or refused; the read-back says it landed.
+#[test]
+fn a_raise_that_landed_with_its_answer_lost_is_read_back_as_landed() {
+    use meridian_changes::generation::{call, landed, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_answer_lost");
+    let mut watch = client(&url);
+    // The row held, so the raise, once sent, waits until the test lets it on.
+    let mut holding = client(&url);
+    let mut held = holding.transaction().unwrap();
+    held.execute("SELECT 1 FROM ownership_generation FOR UPDATE", &[])
+        .unwrap();
+
+    let path = Path::to(&url);
+    let mut caller = self::client(&path.url(&url));
+    let caller_pid: i32 = caller
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let calling = std::thread::spawn(move || call(&mut caller, CONTROL_TIMELINE, None, 1, 2));
+    waits(
+        &mut watch,
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE pid = $1 AND wait_event_type = 'Lock')",
+        &[&caller_pid],
+        || false,
+    );
+    path.cut();
+    match calling.join().unwrap() {
+        Raise::NotKnown(_) => {}
+        other => panic!("a call whose answer was lost is not known, not {other:?}"),
+    }
+    // Let the raise on: it commits, its answer dropped on the way.
+    held.rollback().unwrap();
+    assert!(
+        landed(&mut watch, 2).unwrap(),
+        "read back: the raise to 2 landed"
+    );
+    assert_eq!(generation(&mut watch).0, 2);
+    assert_eq!(changes(&mut watch).len(), 1);
+}
