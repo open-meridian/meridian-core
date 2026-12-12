@@ -25,7 +25,9 @@ impl Writes for Hook {
         let writer =
             PostgresStore::connect(&conformance::named(&url, application_name), 1).unwrap();
         let epoch = writer.adopt().unwrap();
-        self.statement = Some(opened(&store));
+        // Of an account of its own, so each record names it and is refused
+        // only by the fence (an accountless statement takes its first row's).
+        self.statement = Some(store.open(statement(&unique("ACC")), &at(NOW)).unwrap().0);
         (self.url, self.writer) = (Some(url), Some(writer));
         epoch
     }
