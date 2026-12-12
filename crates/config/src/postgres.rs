@@ -212,7 +212,7 @@ impl PostgresStore {
     /// conductors starting at once write each record once.
     pub fn backfill_group_records(&self, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let users: Vec<UserGroup> = tx
                 .query(
                     "SELECT user_group_id, name, directory_groups, logins FROM config_user_group
@@ -381,8 +381,9 @@ impl PostgresStore {
         migrations::verify(applied)
     }
 
-    /// A connection, named with the writer's epoch and the deployment's
-    /// time for the change log its writes are captured in.
+    /// A connection from the pool, on the database's current timeline. It
+    /// names nothing: a write names its epoch in its own transaction
+    /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
@@ -393,10 +394,26 @@ impl PostgresStore {
                 return Err(failed);
             }
         }
-        CHANGES
-            .prepare(&mut *conn, self.fence.epoch(), meridian_changes::now_ns())
-            .map_err(unavailable)?;
         Ok(conn)
+    }
+
+    /// One write transaction through the helper, its first statement naming
+    /// the writer's epoch and the deployment's time for the change log its
+    /// writes are captured in: named in the transaction, never on the
+    /// session, so a pooler in front of the store changes nothing (the
+    /// record-store interface, 3.7).
+    fn write_named<T>(
+        &self,
+        conn: &mut postgres::Client,
+        run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let epoch = self.fence.epoch();
+        transaction::write(conn, unavailable, |tx| {
+            CHANGES
+                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .map_err(unavailable)?;
+            run(tx)
+        })
     }
 
     /// Writes the group and its permissions, each recorded as granted by
@@ -412,7 +429,7 @@ impl PostgresStore {
         held: &str,
     ) -> Result<bool> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             tx.batch_execute("LOCK TABLE config_permission IN SHARE ROW EXCLUSIVE MODE")
                 .map_err(unavailable)?;
             let exists = tx
@@ -953,8 +970,8 @@ impl Store for PostgresStore {
     }
 
     fn put_account(&self, account: &AccountRecord) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_account
                         (account_id, name, state, created_at_ns,
                          custodian, account_type, owner, note)
@@ -974,13 +991,14 @@ impl Store for PostgresStore {
                     &unless_empty(&account.note),
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
     fn put_user_group(&self, group: &UserGroup, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // A new group inserted, or nothing where one stands: of two puts of
             // one new ID at once, the second waits for the first and finds it,
             // so one records it defined and the other changed (review-core-3 6).
@@ -1046,7 +1064,7 @@ impl Store for PostgresStore {
 
     fn put_account_group(&self, group: &AccountGroup, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // As a user group: inserted new, or held and replaced.
             let defined = tx
                 .execute(
@@ -1098,7 +1116,7 @@ impl Store for PostgresStore {
 
     fn put_access_group(&self, group: &AccessGroup, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // The group as it stood, read in the transaction that replaces it, so
             // its record says what it was.
             let before = read_access_group(&mut **tx, &group.access_group_id)?;
@@ -1138,29 +1156,31 @@ impl Store for PostgresStore {
 
     fn put_link(&self, link: &ExternalAccountLink) -> Result<()> {
         let mut conn = self.conn()?;
-        if link.account_id.is_empty() {
-            conn.execute(
-                "DELETE FROM config_external_account_link
+        self.write_named(&mut conn, |conn| {
+            if link.account_id.is_empty() {
+                conn.execute(
+                    "DELETE FROM config_external_account_link
                   WHERE plugin_instance_id = $1 AND external_account_id = $2",
-                &[&link.plugin_instance_id, &link.external_account_id],
-            )
-            .map_err(unavailable)?;
-        } else {
-            conn.execute(
-                "INSERT INTO config_external_account_link
+                    &[&link.plugin_instance_id, &link.external_account_id],
+                )
+                .map_err(unavailable)?;
+            } else {
+                conn.execute(
+                    "INSERT INTO config_external_account_link
                         (plugin_instance_id, external_account_id, account_id)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (plugin_instance_id, external_account_id)
                  DO UPDATE SET account_id = excluded.account_id",
-                &[
-                    &link.plugin_instance_id,
-                    &link.external_account_id,
-                    &link.account_id,
-                ],
-            )
-            .map_err(unavailable)?;
-        }
-        Ok(())
+                    &[
+                        &link.plugin_instance_id,
+                        &link.external_account_id,
+                        &link.account_id,
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
+            Ok(())
+        })
     }
 
     fn put_account_and_link(
@@ -1169,7 +1189,7 @@ impl Store for PostgresStore {
         link: &ExternalAccountLink,
     ) -> Result<()> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             tx.execute(
                 "INSERT INTO config_account
                         (account_id, name, state, created_at_ns,
@@ -1206,7 +1226,7 @@ impl Store for PostgresStore {
 
     fn add_permission(&self, permission: &Permission, author: &Author, at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             insert_permission(&mut **tx, permission)?;
             insert_access_change(
                 &mut **tx,
@@ -1223,7 +1243,7 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Withdrawal> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             tx.batch_execute("LOCK TABLE config_permission IN SHARE ROW EXCLUSIVE MODE")
                 .map_err(unavailable)?;
 
@@ -1379,8 +1399,7 @@ impl Store for PostgresStore {
     }
 
     fn record_sign_in(&self, record: &SignInRecord) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| tx.execute(
                 "INSERT INTO config_sign_in (subject, display_name, directory_groups, signed_in_at_ns)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (subject) DO UPDATE
@@ -1394,14 +1413,13 @@ impl Store for PostgresStore {
                     &record.directory_groups,
                     &record.signed_in_at_ns,
                 ],
-            )
-            .map_err(unavailable)?;
+            ).map_err(unavailable))?;
         Ok(())
     }
 
     fn record_plugin(&self, plugin: &KnownPlugin) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 // Written when it is first heard and when its roles change,
                 // never for a report that says what is kept already: a
                 // report comes every 30 s, and each rewrite was a change
@@ -1418,7 +1436,8 @@ impl Store for PostgresStore {
                     &plugin.last_reported_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -1429,7 +1448,7 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Vec<String>> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // One instance's declarations in turn: two conductors hearing the
             // same report never interleave their rows.
             tx.execute(
@@ -1606,7 +1625,7 @@ impl Store for PostgresStore {
     ) -> Result<()> {
         let by = author.by.as_str();
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             for change in changes {
                 let (kind, recorded, secret): (ChangeKind, Option<&str>, bool) = match &change.held
                 {
@@ -1728,7 +1747,7 @@ impl Store for PostgresStore {
     ) -> Result<bool> {
         let metadata = version.metadata.clone().unwrap_or_default();
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let written = tx
                 .execute(
                     "INSERT INTO config_plugin_version
@@ -1899,25 +1918,27 @@ impl Store for PostgresStore {
     }
 
     fn pend_storage_copy(&self, instance_id: &str, from_claim: &str, after_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_launch
                     SET storage_copied_from = $2, storage_copied_after_ns = $3
                   WHERE instance_id = $1 AND state = 1",
                 &[&instance_id, &from_claim, &after_ns],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
     fn keep_ran_shared(&self, instance_id: &str) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_launch SET ran_shared = true
                   WHERE instance_id = $1 AND state = 1",
                 &[&instance_id],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -1959,8 +1980,8 @@ impl Store for PostgresStore {
         let (launched_at_ns, from_claim): (i64, String) = (pending.get(0), pending.get(1));
         let to_claim = crate::store::shared_claim_of(&from_claim, instance_id);
         // Once, across conductors: the launch's own key.
-        let row = conn
-            .query_opt(
+        let row = self.write_named(&mut conn, |tx| {
+            tx.query_opt(
                 "INSERT INTO config_plugin_storage_copied
                         (instance_id, launched_at_ns, from_claim, to_claim, at_ns, launched_by)
                  SELECT instance_id, launched_at_ns, storage_copied_from, $3, $4, launched_by
@@ -1970,7 +1991,8 @@ impl Store for PostgresStore {
                  RETURNING launched_by",
                 &[&instance_id, &launched_at_ns, &to_claim, &at_ns],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(row.map(|row| PluginStorageCopied {
             instance_id: instance_id.to_string(),
             from_claim,
@@ -2035,8 +2057,8 @@ impl Store for PostgresStore {
         let days = i32::try_from(hold.days).map_err(|_| {
             StoreError::Unavailable(format!("a hold of {} days does not fit", hold.days))
         })?;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_hold_change
                         (role, days, write_once, changed_by, through_delegation, changed_at_ns,
                          client_name, note, prepared_call_id)
@@ -2053,7 +2075,8 @@ impl Store for PostgresStore {
                     &hold.prepared_call_id,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2093,8 +2116,8 @@ impl Store for PostgresStore {
                 archive.most_bytes
             ))
         })?;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_archive_change
                         (instance_id, allowed, most_bytes, changed_by, through_delegation,
                          changed_at_ns, client_name, note, prepared_call_id)
@@ -2111,7 +2134,8 @@ impl Store for PostgresStore {
                     &archive.prepared_call_id,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2122,7 +2146,7 @@ impl Store for PostgresStore {
         })?;
         let outcome = i16::try_from(moved.outcome).unwrap_or_default();
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // One unit's moves in turn, so a retry and its original never both
             // pass the check.
             tx.execute(
@@ -2247,8 +2271,8 @@ impl Store for PostgresStore {
     }
 
     fn set_dataset_licence(&self, licence: &meridian_pb::v1::DatasetLicence) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_dataset_licence_change (dataset, licence, changed_at_ns)
                  VALUES ($1, $2, $3)",
                 &[
@@ -2257,7 +2281,8 @@ impl Store for PostgresStore {
                     &licence.updated_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2265,8 +2290,8 @@ impl Store for PostgresStore {
         &self,
         entitlement: &meridian_domain::v1::DatasetEntitlement,
     ) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_dataset_entitlement_change
                         (dataset, instance, entitlement, changed_at_ns)
                  VALUES ($1, $2, $3, $4)",
@@ -2277,7 +2302,8 @@ impl Store for PostgresStore {
                     &entitlement.updated_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2326,7 +2352,7 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<Vec<String>> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let instances: Vec<String> = tx
                 .query(
                     "SELECT plugin_instance_id FROM config_linkable_account WHERE account_id = $1
@@ -2394,7 +2420,7 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<LinkableAccounts> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             // One instance's grants in turn, so two changes never interleave.
             tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('config_linkable_account:' || $1))",
@@ -2521,7 +2547,7 @@ impl Store for PostgresStore {
         >,
     > {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             let instance = instance_id.to_string();
             // One instance's link in turn, so two changes never interleave.
             tx.execute(
@@ -2635,7 +2661,7 @@ impl Store for PostgresStore {
             return Ok(());
         };
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('config_venue_account_mapping:' || $1))",
                 &[&instance],
@@ -2748,7 +2774,7 @@ impl Store for PostgresStore {
         at_ns: i64,
     ) -> Result<bool> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        self.write_named(&mut conn, |tx| {
             tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('config_venue_catalogue:' || $1))",
                 &[&catalogue.connectivity_instance_id],
@@ -2807,8 +2833,8 @@ impl Store for PostgresStore {
     }
 
     fn set_deployment_time_zone(&self, zone: &str, author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_time_zone_change
                         (deployment_time_zone, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2823,7 +2849,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2834,8 +2861,8 @@ impl Store for PostgresStore {
         author: &Author,
         at_ns: i64,
     ) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_model_routing_change
                         (model_id, implementation, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2851,7 +2878,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2897,8 +2925,8 @@ impl Store for PostgresStore {
         author: &Author,
         at_ns: i64,
     ) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_fx_pivot_change
                         (fx_pivot_currencies, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2913,7 +2941,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2934,8 +2963,8 @@ impl Store for PostgresStore {
     }
 
     fn set_setting(&self, setting: &str, value: &[u8], author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_setting_change
                         (setting, value, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2951,7 +2980,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -2972,8 +3002,8 @@ impl Store for PostgresStore {
     }
 
     fn set_reports_usage(&self, reports_usage: bool, author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_reports_usage_change
                         (reports_usage, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -2988,7 +3018,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3005,8 +3036,8 @@ impl Store for PostgresStore {
     }
 
     fn set_licensed_schemes(&self, schemes: &[String], author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_licensed_schemes_change
                         (licensed_schemes, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -3021,7 +3052,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3040,12 +3072,13 @@ impl Store for PostgresStore {
 
     fn record_usage_report(&self, report: &meridian_domain::v1::SentUsageReport) -> Result<()> {
         use prost::Message;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_usage_report (sent_at_ns, report) VALUES ($1, $2)",
                 &[&report.sent_at_ns, &report.encode_to_vec()],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3132,8 +3165,8 @@ impl Store for PostgresStore {
             return Ok(false);
         }
         let metadata = version.metadata.clone().unwrap_or_default();
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "UPDATE config_plugin_version
                     SET listing_statement = $3, uploaded_through_delegation = $4,
                         uploaded_client_name = $5, uploaded_prepared_call_id = $6,
@@ -3150,7 +3183,8 @@ impl Store for PostgresStore {
                     &pack,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(true)
     }
 
@@ -3174,8 +3208,8 @@ impl Store for PostgresStore {
             ..Default::default()
         }
         .encode_to_vec();
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_pack_change
                         (pack, kind, revision, held, members, changed_by, through_delegation,
                          client_name, prepared_call_id, changed_at_ns, note)
@@ -3194,7 +3228,8 @@ impl Store for PostgresStore {
                     &change.by.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3246,8 +3281,8 @@ impl Store for PostgresStore {
             ..Default::default()
         }
         .encode_to_vec();
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_pack_job (pack, held, members, envelope, note, began_at_ns)
                  VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (pack) DO UPDATE
@@ -3263,7 +3298,8 @@ impl Store for PostgresStore {
                     &job.began_at_ns,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3298,9 +3334,10 @@ impl Store for PostgresStore {
     }
 
     fn end_pack_job(&self, pack: &str) -> Result<()> {
-        self.conn()?
-            .execute("DELETE FROM config_pack_job WHERE pack = $1", &[&pack])
-            .map_err(unavailable)?;
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute("DELETE FROM config_pack_job WHERE pack = $1", &[&pack])
+                .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3358,8 +3395,8 @@ impl Store for PostgresStore {
     }
 
     fn set_reports_plugin_usage(&self, on: bool, author: &Author, at_ns: i64) -> Result<()> {
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_reports_plugin_usage_change
                         (reports_plugin_usage, changed_by, through_delegation, client_name,
                          prepared_call_id, changed_at_ns, note)
@@ -3374,7 +3411,8 @@ impl Store for PostgresStore {
                     &author.note,
                 ],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 
@@ -3395,12 +3433,13 @@ impl Store for PostgresStore {
         report: &meridian_domain::v1::SentPluginUsageReport,
     ) -> Result<()> {
         use prost::Message;
-        self.conn()?
-            .execute(
+        self.write_named(&mut *self.conn()?, |tx| {
+            tx.execute(
                 "INSERT INTO config_plugin_usage_report (sent_at_ns, report) VALUES ($1, $2)",
                 &[&report.sent_at_ns, &report.encode_to_vec()],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(())
     }
 

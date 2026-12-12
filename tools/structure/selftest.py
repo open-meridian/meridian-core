@@ -729,6 +729,8 @@ def self_test() -> int:
                               ("    transaction::read(c, fail, |tx| {\n        self.bus.call(&topic, &ask);\n",
                                "a bus call"),
                               ("    transaction::write(c, fail, |tx| {\n        tokio::time::sleep(d);\n", "a timer"),
+                              ("    self.write_named(c, |tx| {\n        std::thread::sleep(d);\n",
+                               "a sleep in a captured store's write_named"),
                               ("    transaction::write_ending(c, fail, |tx| Ok(()), |_, commit| {\n"
                                "        std::thread::sleep(d);\n", "a sleep where the caller ends it"),
                               ("    transaction::write_async(pool, fail, async |tx| {\n"
