@@ -664,10 +664,16 @@ AGGREGATE = "ci-local"
 JUDGES = ("claims-check", "footprint-judge")
 EVIDENCE = "watchdog: "
 SIGNATURES = ("S-1", "S-2")
-# What the cluster's bring-up runs before it says the cluster is ready, and
-# the script whose proofs S-1 reads.
+# What the cluster's bring-up runs before it says the cluster is ready, the
+# script whose proofs S-1 reads, and what the same runner runs before the
+# make (review of ci-theme-1, finding 4): its disk, k3s's images, our
+# images' load, the tools' fetch and the arm64 run's caches and its image
+# build (the Makefile's and the Dockerfile's). `check` holds every script
+# the recipe or those steps run to this list (ci_proof_steps.py).
 SIGNATURE_FILES = ("Makefile", "tools/ci-watchdog.sh", "e2e/cluster/stuck-sandbox.sh", "e2e/cluster/nodes-steady.sh",
-                   "e2e/cluster/image-load.sh", "e2e/cluster/node-state.sh")
+                   "e2e/cluster/image-load.sh", "e2e/cluster/node-state.sh", "tools/free-runner-disk.sh",
+                   "tools/ci-k3s-images.sh", "tools/ci-images.sh", "tools/ci-tools.sh", "tools/ci-cargo-cache.sh",
+                   "Dockerfile")
 
 
 def seconds_of(step: dict) -> float | None:

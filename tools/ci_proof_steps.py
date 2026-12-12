@@ -11,10 +11,12 @@ Standard library only, as the gate's other tools.
 """
 from __future__ import annotations
 
+import fnmatch
+import pathlib
 import re
 
-from ci_tier import (ANSWERS_PROOF, CLUSTER_MAKE, READY_LINE, READY_PROOF, READY_PROOF_SECONDS, SIGNATURE_FILES,
-                     jobs_of, limits)
+from ci_tier import (ANSWERS_PROOF, CLUSTER_MAKE, GUARDED, READY_LINE, READY_PROOF, READY_PROOF_SECONDS, ROOT,
+                     SIGNATURE_FILES, jobs_of, limits)
 
 
 # The jobs whose steps hold S-1's proofs: e2e-cluster-k3d's, which
@@ -125,7 +127,60 @@ def stalled_path_check(text: str) -> list[str]:
     return missed
 
 
-def second_attempt_check(text: str, makefile: str, watchdog: str) -> list[str]:
+SCRIPT = re.compile(r"\b(?:tools|e2e)/[\w./-]+\.(?:sh|py)\b")
+LOCAL_ACTION = re.compile(r"(?m)^(?:        )?uses: \./workspace/meridian-core/(\.github/actions/[\w-]+)")
+
+
+def read_file(path: str) -> str | None:
+    file = ROOT / path
+    return file.read_text(encoding="utf-8") if file.is_file() else None
+
+
+def bring_up_scripts(makefile: str, read=read_file) -> set[str]:
+    """The scripts e2e-cluster-k3d's recipe runs before it says the cluster
+    is ready: named in its lines, in the variables those expand, and run by
+    those scripts beside themselves ("$(dirname "$0")/...")."""
+    start = makefile.find("\ne2e-cluster-k3d:")
+    text = makefile[start:makefile.find(f'echo "{READY_LINE}', start)] if start >= 0 else ""
+    defined = {m.group(1): m.group(2) for m in re.finditer(r"(?m)^([A-Z0-9_]+)[ \t]*[:?]?=((?:.*\\\n)*.*)$", makefile)}
+    todo, expanded = re.findall(r"\$\(([A-Z0-9_]+)\)", text), set()
+    while todo:
+        name = todo.pop()
+        if name in expanded or name not in defined:
+            continue
+        expanded.add(name)
+        text += "\n" + defined[name]
+        todo += re.findall(r"\$\(([A-Z0-9_]+)\)", defined[name])
+    scripts = set(SCRIPT.findall(text))
+    todo = sorted(scripts)
+    while todo:
+        path = todo.pop()
+        for beside in re.findall(r'\$\(dirname "\$0"\)/([\w.-]+)', read(path) or ""):
+            full = str(pathlib.PurePosixPath(path).parent / beside)
+            if full not in scripts:
+                scripts.add(full)
+                todo.append(full)
+    return scripts
+
+
+def before_make_scripts(steps: list[tuple[str, str]], read=read_file) -> set[str]:
+    """The scripts a cluster job's steps run before its make, its local
+    actions' among them."""
+    names = [name for name, _ in steps]
+    scripts: set[str] = set()
+    for _, step in steps[:names.index(CLUSTER_MAKE)] if CLUSTER_MAKE in names else steps:
+        scripts |= set(SCRIPT.findall(run_of(step)))
+        for action in LOCAL_ACTION.findall(step):
+            scripts |= set(SCRIPT.findall(run_of(read(f"{action}/action.yml") or "")))
+    return scripts
+
+
+def unlisted(paths: set[str]) -> list[str]:
+    return sorted(path for path in paths if path not in SIGNATURE_FILES
+                  and not any(fnmatch.fnmatch(path, glob) for glob in GUARDED))
+
+
+def second_attempt_check(text: str, makefile: str, watchdog: str, read=read_file) -> list[str]:
     """What P-5's signatures read is where they read it: the cluster jobs'
     make and its two proofs, in that order; the ready line the Makefile
     prints before the target that installs and tests, and that the proof
@@ -154,6 +209,12 @@ def second_attempt_check(text: str, makefile: str, watchdog: str) -> list[str]:
         if not ready.endswith(READY_RED_ONLY):
             missed.append(f"ci.yaml's {job} step \"{READY_PROOF}\" is red on an exit other than the proof's 1 "
                           f"(end it with {READY_RED_ONLY}): a timeout would read as never made ready")
+        for path in unlisted(before_make_scripts(steps, read)):
+            missed.append(f"ci.yaml's {job} runs {path} before \"{CLUSTER_MAKE}\", on the runner S-1 reads, and "
+                          "SIGNATURE_FILES does not hold it")
+    for path in unlisted(bring_up_scripts(makefile, read)):
+        missed.append(f"the Makefile's e2e-cluster-k3d runs {path} before it says the cluster is ready, and "
+                      "SIGNATURE_FILES does not hold it")
     printed = makefile.find(f'echo "{READY_LINE}')
     installed = makefile.find("$(MAKE) --no-print-directory $(E2E_CLUSTER_TARGET)")
     if printed < 0 or installed < 0 or printed > installed:
