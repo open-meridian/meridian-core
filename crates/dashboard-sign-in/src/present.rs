@@ -10,7 +10,9 @@
 
 use std::sync::Arc;
 
+use crate::delegation::{Delegation, Refusal};
 use crate::sign_in::SignIn;
+use crate::terminal::Unavailable;
 
 /// The directory's present answer about a person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,4 +74,57 @@ pub async fn of(sign_in: &SignIn, subject: &str) -> Present {
         };
     }
     Present::NotAsked
+}
+
+/// Why a delegation's person was not read again.
+#[derive(Debug)]
+pub enum NotRead {
+    /// The delegations' store did not answer.
+    Store(Unavailable),
+    /// The directory could not be asked: what it said.
+    Directory(String),
+}
+
+/// A delegation as it stands once its person is read again (requirement 7
+/// of spec/clients-act-on-a-persons-delegation): their groups now kept as
+/// the delegation's, and a person the directory no longer finds, or an
+/// account gone, has it revoked. Asked whenever a token is issued on it --
+/// at `/oauth/token` and for a plugin's agent -- so at most ten minutes
+/// apart while the client works. The delegation, or the refusal it meets
+/// now, with the groups' bound `groups_bound`.
+pub async fn delegation_now(
+    sign_in: &SignIn,
+    mut delegation: Delegation,
+    groups_bound: Option<i64>,
+    now: i64,
+) -> Result<Result<Delegation, Refusal>, NotRead> {
+    match of(sign_in, &delegation.subject).await {
+        Present::Found(groups) => {
+            if groups != delegation.directory_groups || sign_in.directory.is_some() {
+                sign_in
+                    .delegations
+                    .groups_read(&delegation.id, groups.clone(), now)
+                    .await
+                    .map_err(NotRead::Store)?;
+                if sign_in.directory.is_some() {
+                    delegation.groups_read_at_ns = now;
+                }
+                delegation.directory_groups = groups;
+            }
+        }
+        Present::Gone(why) => {
+            sign_in
+                .delegations
+                .revoke(&delegation.id, "dashboard", why, now)
+                .await
+                .map_err(NotRead::Store)?;
+            return Ok(Err(Refusal::Revoked));
+        }
+        Present::Unreachable(failed) => return Err(NotRead::Directory(failed)),
+        Present::NotAsked => {}
+    }
+    Ok(match delegation.refusal(now, groups_bound) {
+        Some(refusal) => Err(refusal),
+        None => Ok(delegation),
+    })
 }

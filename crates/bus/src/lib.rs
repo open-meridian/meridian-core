@@ -81,10 +81,10 @@ mod not_served;
 mod router;
 
 pub use backend::{
-    not_served, overloaded, read_refusal, read_refusal_status, refusal, refusal_fields,
-    refusal_naming, refusal_retry_after, refusal_retrying, refusal_status_retrying,
-    refusal_with_status, Answer, Backend, BusError, Delivery, DropCount, Handler, HandlerReply,
-    RefusalStatus, Settled, Subscription, Withdrawn,
+    not_served, overloaded, read_refusal, read_refusal_status, refusal, refusal_facts,
+    refusal_fields, refusal_naming, refusal_retry_after, refusal_retrying, refusal_status_retrying,
+    refusal_with_facts, refusal_with_status, Answer, Backend, BusError, Delivery, DropCount,
+    Handler, HandlerReply, RefusalStatus, Settled, Subscription, Withdrawn,
 };
 pub use memory::MemoryBackend;
 pub use nats::{header_words, servers_asked, NatsBackend, INTERNAL_TLS_CA};

@@ -595,6 +595,65 @@ fn a_delegation_stands_across_a_restart_and_no_token_is_kept() {
     );
 }
 
+/// The agent token (v32 item 19): an instance's agent has one client, kept
+/// by its ID across copies of the dashboard; its token is an access token
+/// alone, kept by fingerprint, honoured until revoked and not after.
+#[test]
+fn an_agents_client_is_found_again_and_its_token_is_an_access_token_kept_by_fingerprint() {
+    let (url, database) = migrated("agent_token");
+    let one = Delegations::keeping(std::sync::Arc::new(delegation::InPostgres::on(
+        database.clone(),
+    )));
+    let other = Delegations::keeping(std::sync::Arc::new(delegation::InPostgres::on(
+        Database::connect(&url, 2).unwrap(),
+    )));
+    let client = on_a_runtime(one.agent_client("desk-1", T0))
+        .unwrap()
+        .unwrap();
+    let again = on_a_runtime(other.agent_client("desk-1", T0 + MINUTE_NS))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, client, "found on another copy, not registered twice");
+    assert_eq!(count(&url, "dashboard_oauth_client"), 1);
+    let made = on_a_runtime(one.grant(
+        granting(&client.client_id, Covers::everything(), T0 + DAY_NS),
+        T0,
+    ))
+    .unwrap();
+    let (token, until) =
+        on_a_runtime(one.issue_access(&made, delegation::Resource::Mcp, delegation::ACCESS_NS, T0))
+            .unwrap();
+    assert_eq!(until, T0 + delegation::ACCESS_NS);
+    assert_eq!(
+        count(&url, "dashboard_delegation_token"),
+        1,
+        "no refresh token"
+    );
+    let acting = on_a_runtime(other.check(&token, delegation::Resource::Mcp, None, T0))
+        .unwrap()
+        .expect("honoured on another copy");
+    assert_eq!(acting.client_id, client.client_id);
+    on_a_runtime(one.revoke(&made.id, "local|ada", "no longer", T0 + MINUTE_NS)).unwrap();
+    assert_eq!(
+        on_a_runtime(other.check(&token, delegation::Resource::Mcp, None, T0 + 2 * MINUTE_NS))
+            .unwrap()
+            .unwrap_err(),
+        delegation::Refusal::Revoked
+    );
+    let mut client_db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let dumped: String = client_db
+        .query(
+            "SELECT row_to_json(t)::text FROM dashboard_delegation_token t",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    assert!(dumped.contains(&delegation::fingerprint(&token)));
+    assert!(!dumped.contains(&token), "a token in a table: {dumped}");
+}
+
 /// A ticket as a plugin files one: under a key, from an instance.
 fn ticket(id: &str, key: &str, at: i64) -> tickets::Ticket {
     tickets::Ticket {

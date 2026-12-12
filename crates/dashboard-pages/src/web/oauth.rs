@@ -16,6 +16,7 @@
 //! ([`super::terminal::caller_of`]).
 
 pub(crate) use crate::admin::{groups_bound, issuer};
+mod agent;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -33,8 +34,8 @@ use super::{
 };
 use crate::admin::picker::{self, Choice};
 use crate::delegation::{
-    check_asked, listed, Asked, Consent, Covers, Delegation, Refusal, Registration, Resource, DAYS,
-    DAY_NS, LEVELS_DOWN, NOTICE_NS,
+    check_asked, listed, Asked, Consent, Covers, Delegation, Refusal, Registration, Resource,
+    AGENT_CLIENT_PREFIX, DAYS, DAY_NS, LEVELS_DOWN, NOTICE_NS,
 };
 use crate::html::{escape, page};
 use crate::terminal::{rfc3339, Person};
@@ -300,6 +301,9 @@ async fn authorize(
         return refused("this deployment is not set up yet, so nobody can sign in to it");
     }
     let field = |name: &str| asked.get(name).map(String::as_str).unwrap_or_default();
+    if let Some(instance) = field("client_id").strip_prefix(AGENT_CLIENT_PREFIX) {
+        return agent::authorize(&app, instance, now);
+    }
     let client = match app.delegations.client(field("client_id")).await {
         Ok(Some(client)) => client,
         Ok(None) => {
@@ -307,7 +311,11 @@ async fn authorize(
                 "this deployment does not know that client; it registers before it asks",
             )
         }
-        Err(failed) => return refused(&failed.to_string()),
+        // What the store's driver said is the log's.
+        Err(failed) => {
+            tracing::warn!(%failed, "an authorisation: its client was not read");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
     };
     let redirect_uri =
         match field("redirect_uri") {
@@ -357,9 +365,13 @@ async fn authorize(
         }
     };
     let id = app.delegations.open(asked, now);
+    to_sign_in(&app, &id, now)
+}
 
+/// The deployment's own sign-in for the authorisation `id`, always afresh.
+fn to_sign_in(app: &App, id: &str, now: i64) -> Response {
     if app.directory.is_some() || app.accounts.is_some() {
-        return Html(password_page(&app, "", For::Client(&id), "", None, None)).into_response();
+        return Html(password_page(app, "", For::Client(id), "", None, None)).into_response();
     }
     let Some(oidc) = &app.oidc else {
         return refused("no directory is configured for this deployment's dashboard");
@@ -367,11 +379,11 @@ async fn authorize(
     // The provider sends everybody back to /callback; this is how it will
     // know this one was a client's.
     let (url, provider_state) = oidc.begin(now, None, None);
-    app.delegations.through_provider(&provider_state, &id, now);
+    app.delegations.through_provider(&provider_state, id, now);
     let mut response = redirect(&url);
     response.headers_mut().insert(
         SET_COOKIE,
-        set_cookie(&app, SIGN_IN_COOKIE, &provider_state, "/callback", 600),
+        set_cookie(app, SIGN_IN_COOKIE, &provider_state, "/callback", 600),
     );
     response
 }
@@ -523,6 +535,14 @@ pub(super) async fn signed_in(
         directory_groups: groups.clone(),
         signed_in_at_ns: now,
     };
+    // An agent's client is checked before the authorisation is marked, so
+    // a refusal for now leaves it to sign in to again (the third review's F2).
+    let waiting = app.delegations.waiting(id, now);
+    if let Some(instance) = waiting.as_ref().and_then(|asked| asked.client.agent_of()) {
+        if let Err(page) = agent::after_sign_in(app, instance).await {
+            return page;
+        }
+    }
     let Some((asked, confirm)) = app.delegations.signed_in(id, person.clone(), now) else {
         return not_accepted(
             "this authorisation has expired or was already used; start it again from the client",
@@ -557,7 +577,11 @@ async fn consent_shown(
     }
     let theirs = match app.delegations.of_person(&person.subject, now).await {
         Ok(theirs) => theirs,
-        Err(failed) => return refused(&failed.to_string()),
+        // What the store's driver said is the log's (the third review's F3).
+        Err(failed) => {
+            tracing::warn!(%failed, "the consent page: the person's delegations were not read");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
     };
     let client_id = &asked.client.client_id;
     let standing = theirs
@@ -1023,7 +1047,9 @@ fn consent_page(consenting: &Consenting) -> String {
     let names = holdable.group_names();
     let days = if client.is_cli() { 90 } else { 30 };
     let checked = |on: bool| if on { " checked" } else { "" };
-    let who = if client.is_cli() {
+    let who = if let Some(instance) = client.agent_of() {
+        agent::who(instance, &person.display_name)
+    } else if client.is_cli() {
         format!(
             "<p>A <code>meridian</code> command, calling itself <strong>{name}</strong>, asked \
              to act as <strong>{person}</strong> on this deployment. Its codes go to \
@@ -1481,9 +1507,16 @@ async fn decide(
     } else {
         None
     };
+    if let Some(instance) = asked.client.agent_of() {
+        return agent::decided(&app, instance, &id, &confirm, consent, now).await;
+    }
     let decided = match app.delegations.decide(&id, &confirm, consent, now).await {
         Ok(decided) => decided,
-        Err(failed) => return refused(&failed.to_string()),
+        // What the store's driver said is the log's.
+        Err(failed) => {
+            tracing::warn!(%failed, "a consent: it was not kept");
+            return refused(crate::terminal::Unavailable::SENTENCE);
+        }
     };
     let issuer = issuer(&app, &headers);
     match decided {
@@ -1515,48 +1548,21 @@ async fn decide(
 /// is issued on it, so at most ten minutes apart while the client works.
 async fn fresh(
     app: &App,
-    mut delegation: Delegation,
+    delegation: Delegation,
     now: i64,
 ) -> Result<Result<Delegation, Refusal>, Response> {
-    let id = delegation.id.clone();
-    let gone = |why: &'static str| {
-        let id = id.clone();
-        async move {
-            app.delegations
-                .revoke(&id, "dashboard", why, now)
-                .await
-                .map_err(unavailable)?;
-            Ok::<_, Response>(Err(Refusal::Revoked))
-        }
-    };
-    match crate::present::of(app, &delegation.subject).await {
-        crate::present::Present::Found(groups) => {
-            if groups != delegation.directory_groups || app.directory.is_some() {
-                app.delegations
-                    .groups_read(&id, groups.clone(), now)
-                    .await
-                    .map_err(unavailable)?;
-                if app.directory.is_some() {
-                    delegation.groups_read_at_ns = now;
-                }
-                delegation.directory_groups = groups;
-            }
-        }
-        crate::present::Present::Gone(why) => return gone(why).await,
-        crate::present::Present::Unreachable(failed) => {
+    match crate::present::delegation_now(app, delegation, groups_bound(app), now).await {
+        Ok(decided) => Ok(decided),
+        Err(crate::present::NotRead::Store(failed)) => Err(unavailable(failed)),
+        Err(crate::present::NotRead::Directory(failed)) => {
             tracing::warn!(%failed, "a delegation's groups could not be read again");
-            return Err(oauth_error(
+            Err(oauth_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
                 &failed,
-            ));
+            ))
         }
-        crate::present::Present::NotAsked => {}
     }
-    Ok(match delegation.refusal(now, groups_bound(app)) {
-        Some(refusal) => Err(refusal),
-        None => Ok(delegation),
-    })
 }
 
 /// RFC 6749's token endpoint, for a code or a refresh token. Every answer

@@ -3090,6 +3090,120 @@ fn every_refusal_reason_with_a_fixed_retry_after_carries_the_tables_figure() {
     assert!(fixed > 0, "the table fixes a retry-after for some reason");
 }
 
+/// A component's refusal with a status and a retry-after
+/// (`meridian_bus::refusal_status_retrying`) reaches the plugin with that
+/// retry-after only where the contract's row gives it one (review G3, ruled
+/// 2026-12-12): a commit refused by a fenced writer (refusals.tsv's
+/// UNSPECIFIED note) and the agent token's catalogue unread (the agent-token
+/// spec's 1.4). bor's placement not yet made and a member that no longer
+/// writes keep theirs on the bus and carry 0, as sidecar.proto says; so does
+/// a status refusal with none.
+#[test]
+fn only_the_fenced_commit_and_the_catalogue_unread_carry_their_retry_after_to_the_plugin() {
+    const RECORD_ENTRY: &str = "platform.book.command.record-entry";
+    let carried = |topic: &str, detail: String| {
+        let status = super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: topic.into(),
+            detail,
+        });
+        let bytes = status
+            .metadata()
+            .get_bin(crate::REFUSAL_METADATA)
+            .expect("a refusal")
+            .to_bytes()
+            .expect("base64 on the wire");
+        let refusal = Refusal::decode(bytes.as_ref()).expect("a Refusal");
+        (status.code(), refusal.reason, refusal.retry_after_seconds)
+    };
+    let retrying = |seconds: u32, words: &str| {
+        meridian_bus::refusal_status_retrying(
+            meridian_bus::RefusalStatus::Unavailable,
+            seconds,
+            words,
+        )
+    };
+    // A commit refused by a fenced writer, and by one told to stop, as
+    // meridian-changes' `Fenced::on_the_bus` writes them: its retry-after.
+    assert_eq!(
+        carried(
+            RECORD_ENTRY,
+            retrying(
+                1,
+                "fenced: this writer's epoch is no longer the partition's (this writer's 3, the \
+                 partition's 4); another writer took it over, and this one steps down"
+            )
+        ),
+        (Code::Unavailable, 0, 1)
+    );
+    assert_eq!(
+        carried(
+            RECORD_ENTRY,
+            retrying(
+                1,
+                "this writer was told to stop and commits nothing more; its group's writer \
+                 that replaces it commits it: ask again"
+            )
+        ),
+        (Code::Unavailable, 0, 1)
+    );
+    // The agent token's catalogue unread: its retry-after.
+    assert_eq!(
+        carried(
+            crate::agent_token::ISSUE_AGENT_TOKEN,
+            retrying(
+                1,
+                "the deployment's catalogue could not be read just now; ask again"
+            )
+        ),
+        (Code::Unavailable, 0, 1)
+    );
+    // bor's placement not yet made, and a member that no longer writes: 0.
+    assert_eq!(
+        carried(
+            RECORD_ENTRY,
+            retrying(
+                5,
+                "account ACC-1 is not placed in a partition yet: its owner label was not read"
+            )
+        ),
+        (Code::Unavailable, 0, 0)
+    );
+    assert_eq!(
+        carried(
+            RECORD_ENTRY,
+            retrying(
+                1,
+                "platform.book.command.record-entry was asked of a writer that no longer \
+                 writes, another taking its place; ask again"
+            )
+        ),
+        (Code::Unavailable, 0, 0)
+    );
+    // A status refusal with none carries none.
+    assert_eq!(
+        carried(
+            crate::agent_token::ISSUE_AGENT_TOKEN,
+            meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::Unavailable,
+                &[],
+                "the deployment keeps no more clients"
+            )
+        ),
+        (Code::Unavailable, 0, 0)
+    );
+    assert_eq!(
+        carried(
+            RECORD_ENTRY,
+            meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::InvalidArgument,
+                &["quantity".into()],
+                "an order states exactly one"
+            )
+        ),
+        (Code::InvalidArgument, 0, 0)
+    );
+}
+
 /// The two reasons whose status the contract's refusals table changed from
 /// the hand-kept match it replaced (ABORTED there), held by value rather
 /// than against the table. No component's refusal reaches a plugin with

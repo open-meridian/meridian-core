@@ -12,6 +12,7 @@
 //! and do not belong here; they are generated from the function matrix and live
 //! above this layer.
 
+pub mod agent_token;
 pub mod contract;
 pub mod daily;
 pub mod figures;
@@ -59,7 +60,7 @@ mod typed;
 pub use contract::{admit_within, CONTRACT_CURRENT, CONTRACT_FLOOR};
 pub use grants::{Contract, Grants};
 pub use service::{Identity, Registration, Sidecar};
-pub use typed::REFUSAL_METADATA;
+pub use typed::{FENCED_COMMIT, REFUSAL_METADATA};
 
 /// The address a plugin expects its sidecar on.
 ///

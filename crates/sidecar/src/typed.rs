@@ -1561,7 +1561,7 @@ pub(crate) fn refused_naming(
     reason: RefusalReason,
     fields: Vec<String>,
 ) -> Status {
-    refused_with(code, words, reason, fields, 0)
+    refused_with(code, words, reason, fields, 0, None)
 }
 
 /// A refusal for load (contract v30; W4.4): RESOURCE_EXHAUSTED, its reason
@@ -1574,6 +1574,7 @@ pub fn refused_for_load(reason: RefusalReason, retry_after_seconds: u32, words: 
         reason,
         Vec::new(),
         retry_after_seconds.max(1),
+        None,
     )
 }
 
@@ -1583,6 +1584,7 @@ fn refused_with(
     reason: RefusalReason,
     fields: Vec<String>,
     retry_after_seconds: u32,
+    facts: Option<meridian_pb::v1::RefusalFacts>,
 ) -> Status {
     let mut metadata = MetadataMap::new();
     metadata.insert_bin(
@@ -1592,12 +1594,34 @@ fn refused_with(
                 reason: reason as i32,
                 fields,
                 retry_after_seconds,
-                facts: None,
+                facts,
             }
             .encode_to_vec(),
         ),
     );
     Status::with_metadata(code, words, metadata)
+}
+
+/// The words a commit refused by a fenced writer begins with, as
+/// meridian-changes' `Fenced::on_the_bus` writes them: its `FENCED`, and its
+/// `STOPPED` for a writer told to stop. sidecar-bin's tests hold them to
+/// those.
+pub const FENCED_COMMIT: [&str; 2] = [
+    "fenced: this writer's epoch is no longer the partition's",
+    "this writer was told to stop and commits nothing more",
+];
+
+/// Whether a component's refusal with a status carries its retry-after to
+/// the plugin: only one whose row gives it one (review G3, ruled 2026-12-12)
+/// -- a commit refused by a fenced writer (refusals.tsv's UNSPECIFIED note)
+/// and the agent token's catalogue unread (the agent-token spec's 1.4, the
+/// one refusal on that topic with a retry-after). bor's placement not yet
+/// made and a member that no longer writes keep theirs on the bus, for the
+/// components that read it, and carry 0 to the plugin, as sidecar.proto
+/// says of a refusal with no reason.
+fn carries_its_retry_after(topic: &str, words: &str) -> bool {
+    topic == crate::agent_token::ISSUE_AGENT_TOKEN
+        || FENCED_COMMIT.iter().any(|fenced| words.starts_with(fenced))
 }
 
 pub(crate) fn refused(failed: BusError) -> Status {
@@ -1612,8 +1636,10 @@ pub(crate) fn refused(failed: BusError) -> Status {
         // The fields it names as left out, where it names any, ride with it.
         // A component's refusal with a status and no code (contract v22): a
         // command it reads as malformed, naming each field, or a record whose
-        // account is outside the write scope stamped on it (W4.9).
-        BusError::HandlerFailed { detail, .. }
+        // account is outside the write scope stamped on it (W4.9). One whose
+        // row gives it a retry-after carries it to the plugin beside its
+        // status ([`carries_its_retry_after`]); every other carries 0.
+        BusError::HandlerFailed { topic, detail }
             if meridian_bus::read_refusal_status(&detail).is_some() =>
         {
             let (status, fields, words) =
@@ -1631,7 +1657,18 @@ pub(crate) fn refused(failed: BusError) -> Status {
                 // Refusal until v32.
                 meridian_bus::RefusalStatus::Unimplemented => return Status::unimplemented(words),
             };
-            refused_naming(code, words.to_string(), RefusalReason::Unspecified, fields)
+            let retry_after = match carries_its_retry_after(&topic, words) {
+                true => meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
+                false => 0,
+            };
+            refused_with(
+                code,
+                words.to_string(),
+                RefusalReason::Unspecified,
+                fields,
+                retry_after,
+                None,
+            )
         }
         BusError::HandlerFailed { detail, .. } => match meridian_bus::read_refusal(&detail)
             .and_then(|(reason, words)| Some((RefusalReason::try_from(reason).ok()?, words)))
@@ -1673,18 +1710,21 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     reason,
                     meridian_bus::refusal_fields(&detail),
                     crate::refusals::retry_after_seconds(reason).expect("matched above"),
+                    None,
                 )
             }
             // Every other refusal of a component's: the status the
             // contract's refusals table gives its reason (`refusals.json`,
             // generated into [`crate::refusals`]), or `aborted` for the
             // unspecified reason, which a refusal with a reason never
-            // carries.
-            Some((reason, words)) => refused_naming(
+            // carries; and the facts it carried (contract 31).
+            Some((reason, words)) => refused_with(
                 crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
                 words.to_string(),
                 reason,
                 meridian_bus::refusal_fields(&detail),
+                0,
+                meridian_bus::refusal_facts(&detail),
             ),
             // No reason code -- reason 0 is read as none
             // (`meridian_bus::read_refusal`) -- is `aborted`, as the
