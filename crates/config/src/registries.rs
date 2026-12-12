@@ -89,12 +89,15 @@ pub trait Registries: Send + Sync {
     /// status.
     fn pull_catalogue(&self, after_sequence: u64) -> Fut<'_, Result<Value, String>>;
     /// DownloadListedVersion: one resolution request, signed as the
-    /// deployment and counted by the platform.
+    /// deployment and counted by the platform; ended by `until_ns` on the
+    /// deployment's clock, the install's bound (review-d4-pr1 F7): each
+    /// attempt within what is left of it, none started past it.
     fn resolve<'a>(
         &'a self,
         listing: &'a str,
         version: &'a str,
         registry: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Value, String>>;
     /// Copy `pull_from@digest`, with its referrers, into the deployment's
     /// own registry at `repository` (with `token` where the reply carried
@@ -491,10 +494,17 @@ impl Hold {
         if let Some(refusal) = self.taken_refused(&chosen.registry) {
             return Err(refusal);
         }
+        // The resolve within the install's bound too (review-d4-pr1 F7):
+        // none starts past it, and each attempt has what is left of it.
+        if until_ns <= self.clock.now_ns() {
+            return Err(
+                "the install passed its bound before its resolve began; nothing was asked".into(),
+            );
+        }
         let reply = wire::resolution(
             &self
                 .upstream
-                .resolve(listing, version, &chosen.registry)
+                .resolve(listing, version, &chosen.registry, until_ns)
                 .await?,
         )?;
         if reply.image_digest != chosen.image_digest {

@@ -42,6 +42,9 @@ pub(crate) struct Platform {
     pub(crate) copy_fails: Mutex<Option<String>>,
     /// How many copies were dropped before they ended: cancelled.
     pub(crate) copies_cancelled: Arc<std::sync::atomic::AtomicUsize>,
+    /// A resolve that stalls (review-d4-pr1 F7): it ends at what is left
+    /// of the bound it was given, as the platform client's attempts do.
+    pub(crate) resolve_stalls: std::sync::atomic::AtomicBool,
 }
 
 /// A copy's future, counted as cancelled where it is dropped unfinished.
@@ -158,6 +161,7 @@ impl Platform {
             copy_held: Mutex::new(None),
             copy_fails: Mutex::new(None),
             copies_cancelled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            resolve_stalls: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -176,13 +180,27 @@ impl Registries for Platform {
         listing: &'a str,
         version: &'a str,
         registry: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Value, String>> {
         self.asked
             .lock()
             .unwrap()
             .push(format!("resolve {listing} {version} {registry}"));
         let answer = self.resolution.lock().unwrap().clone();
-        Box::pin(async move { Ok(answer) })
+        let stalls = self
+            .resolve_stalls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if stalls {
+                // At most 5 s here, a bound or none.
+                let left = until_ns.saturating_sub(NOW_NS);
+                let left = std::time::Duration::from_nanos(u64::try_from(left).unwrap_or(0))
+                    .min(std::time::Duration::from_secs(5));
+                tokio::time::sleep(left).await;
+                return Err("the resolve passed its bound, the install's".into());
+            }
+            Ok(answer)
+        })
     }
     fn copy<'a>(
         &'a self,

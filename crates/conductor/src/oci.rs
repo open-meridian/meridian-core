@@ -42,7 +42,7 @@ pub struct Bound {
 
 impl Bound {
     /// What one more request may take, or why none may start.
-    fn within(&self) -> Result<Duration, String> {
+    pub(crate) fn within(&self) -> Result<Duration, String> {
         let left = self.until_ns.saturating_sub(self.clock.now_ns());
         if left <= 0 {
             return Err(Self::passed());
@@ -437,23 +437,36 @@ impl Oci {
     /// envelope, or a Sigstore bundle's `dsseEnvelope` (v26's core, found on
     /// the development deployment 2026-10-18: the builder attaches bundles).
     /// Each is verified by the caller against the platform's keys; a
-    /// bundle's own verification material is never read.
-    async fn envelopes_of(&self, from: &From<'_>, manifest: &serde_json::Value) -> Vec<String> {
+    /// bundle's own verification material is never read. A layer that
+    /// cannot be read is passed over, unless the copy's bound ended its
+    /// read: then the copy fails as the bound (review-d4-pr1 F7).
+    async fn envelopes_of(
+        &self,
+        from: &From<'_>,
+        manifest: &serde_json::Value,
+    ) -> Result<Vec<String>, String> {
         let mut found = Vec::new();
         for layer in manifest["layers"].as_array().into_iter().flatten() {
             let Some(digest) = layer["digest"].as_str() else {
                 continue;
             };
-            if let Ok(bytes) = self.blob(from, digest).await {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if let Some(envelope) = meridian_domain::attestation::envelope_in(layer, &value)
-                    {
-                        found.push(envelope.to_string());
+            match self.blob(from, digest).await {
+                Ok(bytes) => {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(envelope) =
+                            meridian_domain::attestation::envelope_in(layer, &value)
+                        {
+                            found.push(envelope.to_string());
+                        }
                     }
                 }
+                Err(_) if from.bound().is_some_and(|bound| bound.within().is_err()) => {
+                    return Err(Bound::passed());
+                }
+                Err(_) => {}
             }
         }
-        found
+        Ok(found)
     }
 
     /// Copy `pull_from@digest` and its referrers into `repository` in the
@@ -511,7 +524,7 @@ impl Oci {
             };
             let (_, bytes) = self.copy_manifest(&source, repository, child).await?;
             let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            envelopes.extend(self.envelopes_of(&From::Remote(&source), &manifest).await);
+            envelopes.extend(self.envelopes_of(&From::Remote(&source), &manifest).await?);
             kept.push(referrer.clone());
         }
         // Kept under the tag schema, which the deployment's registry serves.
@@ -586,7 +599,10 @@ impl Oci {
                 ));
             }
             let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            envelopes.extend(self.envelopes_of(&From::Local(repository), &manifest).await);
+            envelopes.extend(
+                self.envelopes_of(&From::Local(repository), &manifest)
+                    .await?,
+            );
         }
         Ok(envelopes)
     }
@@ -603,6 +619,16 @@ enum From<'a> {
     Local(&'a str),
 }
 
+impl From<'_> {
+    /// The copy's bound, for a source being copied from.
+    fn bound(&self) -> Option<&Bound> {
+        match self {
+            From::Remote(source) => Some(source.bound),
+            From::Local(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +642,30 @@ mod tests {
         assert_eq!(referrers_tag("sha256:ab"), "sha256-ab");
         assert!(is_digest(&format!("sha256:{}", "0".repeat(64))));
         assert!(!is_digest("sha256:../x"));
+    }
+
+    /// review-d4-pr1 F7: an envelope's read that the bound ends fails the
+    /// copy as the bound, never as an envelope missing (which verification
+    /// would then report as its own failure).
+    #[tokio::test]
+    async fn an_envelope_read_past_the_bound_fails_as_the_bound() {
+        let oci = Oci::new("http://127.0.0.1:9").unwrap();
+        let bound = Bound {
+            clock: std::sync::Arc::new(meridian_clock::ManualClock::at(1_000)),
+            until_ns: 500,
+        };
+        let source = Source {
+            host: "127.0.0.1:9",
+            name: "acme/ops",
+            token: String::new(),
+            bound: &bound,
+        };
+        let manifest = serde_json::json!({"layers": [{
+            "digest": format!("sha256:{}", "b".repeat(64)),
+            "mediaType": "application/vnd.dsse.envelope.v1+json",
+        }]});
+        let read = oci.envelopes_of(&From::Remote(&source), &manifest).await;
+        assert!(format!("{read:?}").contains("bound"), "{read:?}");
     }
 
     /// v32 item 20: a registry that stalls holds a copy only for what is

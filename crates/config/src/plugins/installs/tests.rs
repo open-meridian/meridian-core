@@ -518,3 +518,34 @@ async fn a_row_under_way_past_its_bound_with_no_job_reads_failed_and_a_start_beg
     ended(&h).await;
     assert_eq!(catalogue(&h).await.versions.len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolve_that_stalls_ends_at_the_install_s_bound() {
+    // review-d4-pr1 F7: the resolve was not held to the bound, so a job
+    // could end its bound and a platform's retries later.
+    let h = harness_bounded(
+        Platform::new(),
+        Arc::new(MemoryStore::new()),
+        Duration::from_millis(400),
+    );
+    pull(&h).await;
+    h.platform.resolve_stalls.store(true, Ordering::SeqCst);
+    let asked = std::time::Instant::now();
+    start(&h, Duration::from_secs(3)).await.unwrap();
+    ended(&h).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "ended at its bound, not after {:?}",
+        asked.elapsed()
+    );
+    let held = records(&h).await;
+    assert_eq!(
+        kinds(&held),
+        [
+            PluginInstallChangeKind::Began,
+            PluginInstallChangeKind::Failed
+        ]
+    );
+    assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
+    assert_eq!(h.platform.copies_asked(), 0);
+}
