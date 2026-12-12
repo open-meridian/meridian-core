@@ -1323,20 +1323,24 @@ jobs:
       # has failed already, so none changes its result, and every step after
       # runs on always(), failure() or !cancelled() as before. Each also
       # writes ok or failed, and its output's last line, to the step summary.
+      # None runs on a runner the proof found stalled: a probe whose child
+      # hangs holding the step's output outlives its bound (the subnet
+      # probe's, below), and the evidence above has sent the runner's
+      # network, written to a file, in its check run.
       - name: "Probe: names resolve"
-        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
+        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled') && steps.answers.outputs.stalled != 'true'
         timeout-minutes: 1
         working-directory: workspace/meridian-core
         run: timeout 20 tools/ci-watchdog.sh probe names "$RUNNER_TEMP/make.log"
 
       - name: "Probe: Docker Hub answers"
-        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
+        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled') && steps.answers.outputs.stalled != 'true'
         timeout-minutes: 1
         working-directory: workspace/meridian-core
         run: timeout 20 tools/ci-watchdog.sh probe hub "$RUNNER_TEMP/make.log"
 
       - name: "Probe: the results' blob store answers"
-        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled')
+        if: (failure() || cancelled()) && (steps.make.outcome == 'failure' || steps.make.outcome == 'cancelled') && steps.answers.outputs.stalled != 'true'
         timeout-minutes: 1
         working-directory: workspace/meridian-core
         run: timeout 20 tools/ci-watchdog.sh probe blob "$RUNNER_TEMP/make.log"

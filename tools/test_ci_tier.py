@@ -518,16 +518,26 @@ def second_attempt_test(workflow: str, makefile: str, watchdog: str) -> None:
         assert any(READY_LINE in m for m in second_attempt_check(workflow, planted_make, planted_dog)), case
     names = 'name: "Probe: names resolve"\n'
     subnet = "name: \"Probe: the runner's network is clear of the cluster's subnet\"\n"
+    verdict = "name: The failed assertion\n"
     for case, planted, said_ in (
-            ("a probe step without a bound on the stalled path",
-             re.sub(rf"({re.escape(names)}.*?\n)        timeout-minutes: 1\n", r"\1", workflow, count=1, flags=re.S),
-             "Probe: names resolve"),
-            ("a probe step whose bound is long",
-             re.sub(rf"({re.escape(names)}.*?\n        timeout-minutes: )1\n", r"\g<1>30\n", workflow, count=1,
-                    flags=re.S), "Probe: names resolve"),
+            ("a step without a bound on the stalled path",
+             re.sub(rf"({re.escape(verdict)}.*?\n)        timeout-minutes: 1\n", r"\1", workflow, count=1, flags=re.S),
+             "The failed assertion"),
+            ("a step on the stalled path whose bound is long",
+             re.sub(rf"({re.escape(verdict)}.*?\n        timeout-minutes: )1\n", r"\g<1>30\n", workflow, count=1,
+                    flags=re.S), "The failed assertion"),
             ("the subnet probe, which runs ip, not skipped on a stalled runner",
              re.sub(rf"({re.escape(subnet)}        if: .*?) && steps\.answers\.outputs\.stalled != 'true'\n",
                     r"\1\n", workflow, count=1), "subnet"),
+            # The network probes too: the evidence step sends the same facts,
+            # written to a file (review of ci-theme-1, finding 3).
+            ("the names probe, which asks the network, not skipped on a stalled runner",
+             re.sub(rf"({re.escape(names)}        if: .*?) && steps\.answers\.outputs\.stalled != 'true'\n",
+                    r"\1\n", workflow, count=1), "Probe: names resolve"),
+            ("a step on the stalled path that asks ip itself",
+             workflow.replace('cd workspace/meridian-core && timeout 10 tools/ci-watchdog.sh verdict "$RUNNER_TEMP/make.log"',
+                              'cd workspace/meridian-core && ip -br addr && timeout 10 tools/ci-watchdog.sh verdict '
+                              '"$RUNNER_TEMP/make.log"', 1), "The failed assertion"),
             ("a new step after the proof, run on a stalled runner",
              workflow.replace("      - name: The failed assertion\n",
                               "      - name: Something new\n        if: always()\n        run: true\n\n"
