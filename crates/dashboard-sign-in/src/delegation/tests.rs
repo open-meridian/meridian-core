@@ -1286,3 +1286,126 @@ async fn a_rewrite_or_a_fill_after_the_expiry_records_the_lapse_first_in_memory_
         }
     }
 }
+
+// ── A plugin's agent (v32 item 19) ───────────────────────────────────────
+
+fn agent_grant(client_id: &str, expires_at_ns: i64) -> Grant {
+    Grant {
+        subject: "local|ada".into(),
+        display_name: "Ada Park".into(),
+        client_id: client_id.into(),
+        covers: Covers::everything(),
+        directory_groups: vec![],
+        expires_at_ns,
+    }
+}
+
+#[tokio::test]
+async fn an_instances_agent_has_one_client_named_for_it_that_no_registration_takes() {
+    let delegations = Delegations::default();
+    let first = delegations
+        .agent_client("desk-1", T0)
+        .await
+        .expect("kept")
+        .expect("registered");
+    assert_eq!(first.client_id, "mdc_agent.desk-1");
+    assert_eq!(first.name, "desk-1");
+    assert_eq!(first.agent_of(), Some("desk-1"));
+    assert!(first.redirect_uris.is_empty());
+    let again = delegations
+        .agent_client("desk-1", T0 + MINUTE_NS)
+        .await
+        .expect("kept")
+        .expect("found");
+    assert_eq!(again, first, "found, not registered twice");
+    let other = registered(&delegations).await;
+    assert_eq!(other.agent_of(), None);
+    assert!(!other.client_id.contains('.'));
+}
+
+#[tokio::test]
+async fn an_agents_token_is_an_access_token_alone_for_ten_minutes_and_ends_with_its_delegation() {
+    let store = Arc::new(InMemory::default());
+    let delegations = Delegations::keeping(Arc::clone(&store) as Arc<dyn DelegationStore>);
+    let client = delegations
+        .agent_client("desk-1", T0)
+        .await
+        .unwrap()
+        .unwrap();
+    let delegation = delegations
+        .grant(agent_grant(&client.client_id, T0 + 30 * DAY_NS), T0)
+        .await
+        .unwrap();
+    let (token, expires_at_ns) = delegations
+        .issue_access(&delegation, Resource::Mcp, ACCESS_NS, T0)
+        .await
+        .unwrap();
+    assert!(token.starts_with(ACCESS_PREFIX));
+    assert_eq!(expires_at_ns, T0 + ACCESS_NS);
+    // One token kept, by fingerprint, and no refresh token.
+    assert_eq!(store.fingerprints(), vec![fingerprint(&token)]);
+    let kept = store.token(&fingerprint(&token)).unwrap().unwrap();
+    assert_eq!(kept.kind, Kind::Access);
+    assert_eq!(kept.resource, "mcp");
+    // At /mcp until its ten minutes, and not after.
+    let at = |now| delegations.check(&token, Resource::Mcp, None, now);
+    assert!(at(T0 + ACCESS_NS).await.unwrap().is_ok());
+    assert_eq!(
+        at(T0 + ACCESS_NS + 1).await.unwrap().unwrap_err(),
+        Refusal::Expired
+    );
+    // Not at the CLI's surface.
+    assert_eq!(
+        delegations
+            .check(&token, Resource::Terminal, None, T0)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Unknown
+    );
+    // A delegation lapsing sooner takes the token with it.
+    let short = delegations
+        .grant(agent_grant(&client.client_id, T0 + 2 * MINUTE_NS), T0)
+        .await
+        .unwrap();
+    let (_, sooner) = delegations
+        .issue_access(&short, Resource::Mcp, ACCESS_NS, T0)
+        .await
+        .unwrap();
+    assert_eq!(sooner, T0 + 2 * MINUTE_NS);
+}
+
+#[tokio::test]
+async fn revoking_the_agents_delegation_refuses_its_tokens_next_request() {
+    let delegations = Delegations::default();
+    let client = delegations
+        .agent_client("desk-1", T0)
+        .await
+        .unwrap()
+        .unwrap();
+    let delegation = delegations
+        .grant(agent_grant(&client.client_id, T0 + 30 * DAY_NS), T0)
+        .await
+        .unwrap();
+    let (token, _) = delegations
+        .issue_access(&delegation, Resource::Mcp, ACCESS_NS, T0)
+        .await
+        .unwrap();
+    assert!(delegations
+        .check(&token, Resource::Mcp, None, T0)
+        .await
+        .unwrap()
+        .is_ok());
+    delegations
+        .revoke(&delegation.id, "local|ada", "no longer", T0 + SECOND_NS)
+        .await
+        .unwrap();
+    assert_eq!(
+        delegations
+            .check(&token, Resource::Mcp, None, T0 + 2 * SECOND_NS)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Revoked
+    );
+}

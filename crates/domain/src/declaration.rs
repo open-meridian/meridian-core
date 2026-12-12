@@ -61,7 +61,18 @@ pub struct Declared {
     /// approved by 1057): absent or 0 from a version not shardable.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub most_shards: u32,
+    /// The version declares an agent (contract 31; v32 item 19): present,
+    /// as protobuf's JSON of the empty AgentDeclaration (`{}`), where it
+    /// does; absent where it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<DeclaredAgent>,
 }
+
+/// An agent, as an upload's declaration names it: its presence is the
+/// declaration.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredAgent {}
 
 /// One pricing model as an upload's declaration names it (contract v27).
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -310,9 +321,12 @@ pub fn from_json(declared: &Declared) -> Result<PluginDeclaration, String> {
         // a v30 plugin registers as its upload says. The launcher still runs
         // one pod (3d builds the shards).
         most_shards: declared.most_shards,
-        // INTERIM(v32): an upload's agent is not read, so its version is kept
-        // and registers with none, until v32 item 19 builds the agent token.
-        agent: None,
+        // Contract 31 (v32 item 19): the version declares an agent, so the
+        // deployment registers a client named for each instance of it.
+        agent: declared
+            .agent
+            .as_ref()
+            .map(|_| meridian_pb::v1::AgentDeclaration {}),
         // INTERIM(v32): an upload's egress_hosts are not read, so its version
         // is kept and registers with none, until v32 item 18 builds the
         // egress fence.
@@ -569,6 +583,8 @@ pub fn to_json(declaration: &PluginDeclaration) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         // Contract v30 (W8.1): the most pods of one instance, 0 for none.
         "most_shards": declaration.most_shards,
+        // Contract 31 (v32 item 19): `{}` where it declares an agent.
+        "agent": declaration.agent.as_ref().map(|_| serde_json::json!({})),
     })
 }
 
@@ -583,6 +599,27 @@ fn reason_words(reason: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contract 31 (v32 item 19): an upload declaring an agent registers
+    /// declaring one, printed back as it came; one declaring none, none.
+    #[test]
+    fn an_upload_s_agent_is_read_and_printed_back() {
+        let declared: Declared =
+            serde_json::from_value(serde_json::json!({ "agent": {} })).unwrap();
+        let declaration = from_json(&declared).unwrap();
+        assert_eq!(
+            declaration.agent,
+            Some(meridian_pb::v1::AgentDeclaration {})
+        );
+        let back = to_json(&declaration);
+        assert_eq!(back["agent"], serde_json::json!({}));
+        let again: Declared = serde_json::from_value(back).unwrap();
+        assert_eq!(from_json(&again).unwrap(), declaration);
+        let none: Declared = serde_json::from_value(serde_json::json!({})).unwrap();
+        let declaration = from_json(&none).unwrap();
+        assert_eq!(declaration.agent, None);
+        assert!(to_json(&declaration)["agent"].is_null());
+    }
 
     #[test]
     fn the_cli_s_json_becomes_the_declaration_and_back() {

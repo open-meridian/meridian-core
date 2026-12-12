@@ -7,6 +7,7 @@
 //! and the base are below.
 
 pub mod admin;
+pub mod agent_token;
 pub mod archive;
 pub mod area;
 pub mod catalogue;

@@ -21,13 +21,13 @@ pub mod router;
 
 // The pages and the MCP surface, by the paths they had here.
 pub use meridian_dashboard_mcp::mcp;
-pub use meridian_dashboard_pages::{not_served, timing, web};
+pub use meridian_dashboard_pages::{timing, web};
 
 // The admin part's modules, by the paths they had here.
 pub use meridian_dashboard_admin::{
-    admin, archive, area, catalogue, component_health, data_use, dataset_gaps, documentation, fair,
-    figures, latency, markdown, notice, plugin_status, plugins, prepared, registry,
-    service_accounts, signing, tickets, tools,
+    admin, agent_token, archive, area, catalogue, component_health, data_use, dataset_gaps,
+    documentation, fair, figures, latency, markdown, notice, plugin_status, plugins, prepared,
+    registry, service_accounts, signing, tickets, tools,
 };
 
 // The base's and sign-in's modules, by the paths they had here.
