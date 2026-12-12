@@ -14,6 +14,7 @@ by hand. Standard library only.
     python3 tools/code_structure.py baselines --base <ref>
     python3 tools/code_structure.py blocking [--write]
     python3 tools/code_structure.py transactions [--write]
+    python3 tools/code_structure.py conformance
     python3 tools/code_structure.py failing-first --base <ref> [--branch <name>]
     python3 tools/code_structure.py queue-branch <queue ref>
     python3 tools/code_structure.py quarantine
@@ -145,6 +146,7 @@ import tomllib
 from pathlib import Path
 
 from structure.baselines import check_baselines
+from structure.conformance import check_conformance
 from structure.blocking import check_blocking
 from structure.failing_first import branch_of, check_failing_first, queue_branch
 from structure.interims import check_interims
@@ -194,6 +196,8 @@ def main(argv: list[str]) -> int:
         if "--write" in argv:
             print(f"check-transactions: {cfg['transactions_baseline']} written")
             return 0
+    elif command == "conformance":
+        found = check_conformance(root, cfg)
     elif command == "failing-first":
         if "--base" not in argv:
             return 2

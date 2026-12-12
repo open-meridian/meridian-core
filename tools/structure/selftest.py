@@ -19,6 +19,7 @@ from .quarantine import check_quarantine
 from .shellouts import check_shellouts
 from .size import check_size
 from .transactions import check_transactions
+from .conformance import check_conformance
 from .write_paths import check_write_paths
 
 
@@ -768,6 +769,22 @@ def self_test() -> int:
                    for f in check_baselines(root, tx, "HEAD~1")))
         write("tools/transactions.tsv", "crates/x/src/s.rs\t1\n")
         subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "lowered\n\nBaseline-Change: back"], check=True)
+
+        # S7's conformance clause: every store crate's tests run the shared
+        # store suite; one that skips it is red (the planted case).
+        write("crates/x/Cargo.toml", '[package]\nname = "meridian-x"\n')
+        expect("S7: a store crate whose tests do not run the shared suite fails",
+               any("meridian-x (crates/x) does not run the shared store suite" in f
+                   for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres.rs", "// meridian_changes::conformance::suite(&url, None);\n"
+              "fn t() { let s = \"conformance::suite(\"; }\n")
+        expect("S7: the suite named in a comment or a string is not run",
+               any("does not run the shared store suite" in f for f in check_conformance(root, stores)))
+        write("crates/x/tests/postgres.rs", "#[test]\nfn shared() {\n    meridian_changes::conformance::suite(&url, None);\n}\n")
+        expect("S7: a store crate whose tests run the shared suite holds", check_conformance(root, stores) == [])
+        expect("S7: a store_crates name with no crate fails",
+               any("no crates/*/Cargo.toml has that name" in f
+                   for f in check_conformance(root, dict(stores, store_crates=["meridian-none"]))))
 
         # S11: a non-blocking send on a write path names where its loss is
         # counted and who re-sends it; what nothing re-sends is listed.

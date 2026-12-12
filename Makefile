@@ -9,7 +9,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -488,6 +488,8 @@ licence-check-test:
 #       its own counted against tools/transactions-baseline.tsv, none new and
 #       no row rising; the helper uses no bus, HTTP or timer, and no closure
 #       handed to it sleeps or calls the bus;
+#   S7  check-conformance: every store_crates crate's tests run the shared
+#       store suite (meridian_changes::conformance::suite);
 #   S11 check-write-paths: a try_send, try_reserve, try_acquire(_owned) or
 #       try_lock in a write_paths module says where its loss is counted and
 #       who re-sends it, and what nothing re-sends is a listed exception;
@@ -498,7 +500,7 @@ licence-check-test:
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
 # Core's checks are in tools/structure/, one module per rule; a check the
 # SDK's or the CLI's tools/code_structure.py also holds is kept the same by hand.
-check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-write-paths check-baselines
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
@@ -528,6 +530,9 @@ check-blocking:
 
 check-transactions:
 	@$(PY) tools/code_structure.py transactions
+
+check-conformance:
+	@$(PY) tools/code_structure.py conformance
 
 check-write-paths:
 	@$(PY) tools/code_structure.py write-paths
