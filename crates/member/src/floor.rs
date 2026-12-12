@@ -17,8 +17,10 @@
 //!
 //! The floor's keys: `floor`, the highest generation issued; `deployment`;
 //! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by,
-//! and for a 6.4 raise the control database's timeline it answers) as
-//! JSON; a member that finds its timeline answered there raises nothing. A floor that does not read as one is never taken as 0.
+//! and for a 6.4 raise the control database's identity it answers, its
+//! system identifier and timeline) as JSON; a member that finds that
+//! identity answered there raises nothing. A floor that does not read as
+//! one is never taken as 0.
 
 use meridian_changes::generation::{Raise, Session, CONTROL_TIMELINE};
 use meridian_changes::token::next_generation;
@@ -233,13 +235,14 @@ pub async fn raise_for_new_timeline(
             ));
         };
         let row = record.generation().await?;
-        if let Some(answered) = answered(&floor, timeline, row) {
+        if let Some(answered) = answered(&floor, identity, row) {
             return Ok(Raised::Answered(answered));
         }
         let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
         floor.floor = raised;
         floor.raises.push(serde_json::json!({
-            "generation": raised, "cause": CONTROL_TIMELINE, "timeline": timeline, "at": at, "by": by,
+            "generation": raised, "cause": CONTROL_TIMELINE, "database_identity": identity,
+            "at": at, "by": by,
         }));
         let over = floor.raises.len().saturating_sub(RAISES_KEPT);
         floor.raises.drain(..over);
@@ -270,18 +273,18 @@ pub async fn raise_for_new_timeline(
     ))
 }
 
-/// The generation of a raise the floor lists for `timeline` that the record
+/// The generation of a raise the floor lists for `identity` that the record
 /// holds (`row` at or above it): the timeline was answered by it, and the
 /// member that finds it raises nothing (M2 6.4: the first member to connect
 /// raises, once). One whose call did not land, the floor ahead of the row,
 /// answered nothing.
-fn answered(floor: &Floor, timeline: u32, row: u32) -> Option<u32> {
+fn answered(floor: &Floor, identity: &str, row: u32) -> Option<u32> {
     floor
         .raises
         .iter()
         .filter(|raise| {
             raise["cause"] == CONTROL_TIMELINE
-                && raise["timeline"].as_u64() == Some(u64::from(timeline))
+                && raise["database_identity"].as_str() == Some(identity)
         })
         .filter_map(|raise| {
             raise["generation"]

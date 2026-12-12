@@ -134,8 +134,16 @@ async fn raised(api: &Api, record: &mut Record<'_>) -> Result<Raised, String> {
     raised_on(api, record, 2).await
 }
 
+/// The control database's identity on `timeline`, as
+/// `meridian_changes::timeline::database_identity` reads it: its system
+/// identifier, and the timeline as its WAL file names it.
+fn identity(system: &str, timeline: u32) -> String {
+    format!("{system}/{timeline:08X}")
+}
+
 async fn raised_on(api: &Api, record: &mut Record<'_>, timeline: u32) -> Result<Raised, String> {
-    raise_for_new_timeline(api, record, timeline, "bor-0", "2026-12-12T00:00:00Z").await
+    let identity = identity("7350000000000000001", timeline);
+    raise_for_new_timeline(api, record, &identity, "bor-0", "2026-12-12T00:00:00Z").await
 }
 
 #[tokio::test]
@@ -303,7 +311,11 @@ async fn a_timeline_already_answered_is_not_raised_again() {
     let mut record = Record::at(&api, 3);
     assert_eq!(raised_on(&api, &mut record, 7).await, Ok(Raised::Won(4)));
     let raises = api.object.lock().unwrap().clone().unwrap().raises;
-    assert_eq!(raises[0]["timeline"], 7, "the timeline it answered");
+    assert_eq!(
+        raises[0]["database_identity"],
+        identity("7350000000000000001", 7),
+        "the identity it answered"
+    );
 
     assert_eq!(
         raised_on(&api, &mut record, 7).await,
@@ -330,4 +342,30 @@ async fn a_timeline_whose_raise_did_not_land_is_raised() {
     assert!(raised_on(&api, &mut record, 7).await.is_err());
     record.not_known = None;
     assert_eq!(raised_on(&api, &mut record, 7).await, Ok(Raised::Won(5)));
+}
+
+/// review-b1-pr2-4a F2: a raise the floor lists for timeline 2 of one
+/// database does not answer timeline 2 of another. The record's database
+/// replaced under a new system identifier (a dump restored into a fresh
+/// initdb, an external provider's restore to a new instance) numbers its
+/// timelines from 1 again; the first member to find it on its timeline 2
+/// raises, whatever the old database's timeline 2 was answered with.
+#[tokio::test]
+async fn a_timeline_of_another_database_is_raised() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 2);
+    let old = identity("7350000000000000001", 2);
+    assert_eq!(
+        raise_for_new_timeline(&api, &mut record, &old, "bor-0", "2026-12-12T00:00:00Z").await,
+        Ok(Raised::Won(3))
+    );
+    // A restore since has put the record above every generation the floor
+    // lists, onto a database of its own.
+    record.generation = 70_000;
+    let new = identity("7350000000000000002", 2);
+    assert_eq!(
+        raise_for_new_timeline(&api, &mut record, &new, "bor-0", "2026-12-12T00:00:00Z").await,
+        Ok(Raised::Won(70_001)),
+        "the new database's timeline 2 is not the old one's"
+    );
 }

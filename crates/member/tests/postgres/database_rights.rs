@@ -728,3 +728,25 @@ fn a_seat_holders_login_cannot_raise_for_a_restore() {
         assert_eq!(generation(&mut client).ok(), Some(1), "nothing written");
     }
 }
+
+/// review-b1-pr2-4a F5: the raise checks the caller's login against the
+/// cause (M2 2.1): a seat holder's login raises for a new control timeline
+/// and never for a restore, which sets the newest restore's generation and
+/// ID the stores read.
+#[test]
+fn a_seat_holders_login_cannot_raise_for_a_restore() {
+    use meridian_changes::generation::{call, generation, Raise};
+    let deployed = deployed("restore");
+    for holder in meridian_changes::serving::SEAT_HOLDERS {
+        let name = meridian_changes::serving::login_of(holder);
+        let mut client = deployed.login(&name, SERVING_PASSWORD);
+        match call(&mut client, "restore", Some("RST-forged"), 1, 2) {
+            Raise::Refused(words) => assert!(
+                words.contains("seat holder"),
+                "{name}'s restore raise refused by name: {words}"
+            ),
+            other => panic!("{name} raised for a restore: {other:?}"),
+        }
+        assert_eq!(generation(&mut client).ok(), Some(1), "nothing written");
+    }
+}
