@@ -100,9 +100,12 @@ class Broker:
     """The broker's one server as the crash loop sees it: each crash
     restarts it; `back` says, by crash, whether the stores answer again."""
 
-    def __init__(self, back=lambda n: True, history=""):
+    def __init__(self, back=lambda n: True, history="", supervised=True, found=True):
         self.crashes, self.back, self.history, self.rpo = 0, back, history, []
         self.claims = []
+        # The pod's restart count: the kubelet's, which a supervised
+        # restart leaves as it was.
+        self.kubelet_restarts, self.supervised, self.found = 0, supervised, found
 
     def patched(self):
         return [
@@ -110,7 +113,9 @@ class Broker:
                 {"metadata": {"name": f"{run.FULL}-broker-0"},
                  "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]),
             mock.patch.object(run, "crash", self.crash),
-            mock.patch.object(run, "restarts", lambda pod: self.crashes),
+            mock.patch.object(run, "crash_server", self.crash_server),
+            mock.patch.object(run, "restarts", lambda pod: self.kubelet_restarts),
+            mock.patch.object(run, "served_since", lambda pod, began: self.back(self.crashes)),
             mock.patch.object(run, "answering", lambda component: {"answers": {"ok": True}}
                               if self.back(self.crashes) else None),
             mock.patch.object(run, "acked_since", lambda began_ms: self.back(self.crashes)),
@@ -123,8 +128,15 @@ class Broker:
         ]
 
     def crash(self, pod, component):
-        assert component == "broker", component
+        raise AssertionError(f"the container's own process killed ({pod}, {component}), not its server")
+
+    def crash_server(self, pod):
+        if not self.found:
+            return []
         self.crashes += 1
+        if not self.supervised:
+            self.kubelet_restarts += 1
+        return [str(4000 + self.crashes)]
 
     def loop(self, checks):
         patches = self.patched()
@@ -189,6 +201,55 @@ class BrokerCrashLoop(unittest.TestCase):
         self.assertGreater(seconds, bound)
         self.assertIs(extra["recovered"], False)
         self.assertTrue(all("recovered" not in said[4] for said in broker.claims[:-1]), broker.claims)
+
+    def test_a_crash_the_kubelet_restarted_fails_naming_its_restart_count(self):
+        """T6: a supervised restart leaves the pod's restart count as it
+        was; a container the kubelet restarted is the backoff the
+        supervisor is there to keep out of the loop."""
+        broker, checks = Broker(supervised=False), Checks()
+        broker.loop(checks)
+        failed = [what for ok, what in checks.said if not ok]
+        self.assertEqual(len(failed), 5, checks.said)
+        self.assertIn("crash 1 of 5: started again by its supervisor, its pod's restart count not moved "
+                      "(0 before, 1 after)", failed[0])
+
+    def test_no_server_found_to_kill_fails_and_ends_the_loop(self):
+        broker, checks = Broker(found=False), Checks()
+        broker.loop(checks)
+        failed = [what for ok, what in checks.said if not ok]
+        self.assertEqual(len(failed), 1, checks.said)
+        self.assertIn("crash 1 of 5: the broker's server in", failed[0])
+        self.assertIn("no nats-server found", failed[0])
+        self.assertEqual(broker.claims, [])
+
+    def test_the_kill_is_the_containers_child_named_nats_server(self):
+        """The server alone: a process named nats-server whose parent is
+        the broker container's own process, never that process."""
+        ran = []
+        with mock.patch.object(run, "node_of", lambda pod: "k3d-node-0"), \
+                mock.patch.object(run, "run", lambda *command, **_: ran.append(command) or
+                                  mock.Mock(stdout=b"4242\n")):
+            self.assertEqual(run.crash_server("meridian-broker-0"), ["4242"])
+        script = ran[0][-1]
+        self.assertEqual(ran[0][:5], ("docker", "exec", "k3d-node-0", "sh", "-c"))
+        self.assertIn("--name '^broker$' --label io.kubernetes.pod.name=meridian-broker-0", script)
+        self.assertIn('[ "$comm" = nats-server ]', script)
+        self.assertIn('[ "$parent" = "$serve" ] && kill -9', script)
+        self.assertNotIn("kill -9 $serve", script)
+        self.assertTrue(script.endswith("exit 0"))
+
+    def test_a_client_connect_is_a_server_started_after_the_kill_with_a_connection(self):
+        began = run.rfc3339_seconds("2026-12-12T10:00:00Z")
+        self.assertEqual(run.rfc3339_seconds("2026-12-12T10:00:00.25Z"), began + 0.25)
+        self.assertIsNone(run.rfc3339_seconds("yesterday"))
+        for start, connections, served in (("2026-12-12T10:00:01.123456789Z", 3, True),
+                                           ("2026-12-12T09:59:59.9Z", 3, False),
+                                           ("2026-12-12T10:00:01Z", 0, False)):
+            varz = json.dumps({"start": start, "connections": connections})
+            with mock.patch.object(run, "monitored", lambda pod, paths: {"/varz": (200, varz)}):
+                self.assertIs(run.served_since("meridian-broker-0", began), served, start)
+        with mock.patch.object(run, "monitored", lambda pod, paths: {"/varz": (0, "unanswered")}):
+            self.assertFalse(run.served_since("meridian-broker-0", began))
 
     def test_an_order_read_twice_in_its_account_fails_naming_it(self):
         history = ('{:type :ok, :f :txn, :value [[:r "book/ACC-DRIVE-1" [1 2 2 3]]], :process 0}\n'

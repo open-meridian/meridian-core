@@ -346,8 +346,12 @@ class Pm(Plugin):
                 instrument_id=one(query, "instrument"),
                 side=ops.Side.Value("SIDE_" + one(query, "side", "buy").upper()),
                 order_type=ops.OrderType.Value("ORDER_TYPE_" + one(query, "type", "limit").upper()),
+                # Good till cancelled unless asked: the run's orders outlive
+                # the run's steps, and a day order ends at the end of the UTC
+                # date it opened on, so one proposed before midnight and
+                # placed after it was refused as expired (PR CI 48901198991).
                 time_in_force=ops.TimeInForce.Value(
-                    "TIME_IN_FORCE_" + one(query, "tif", "day").upper()),
+                    "TIME_IN_FORCE_" + one(query, "tif", "good_till_cancelled").upper()),
                 idempotency_key=one(query, "key"),
                 acting_for=caller)
             if one(query, "quantity"):
@@ -476,7 +480,7 @@ class Desk(Plugin):
                 account_id=one(query, "account"), instrument_id=one(query, "instrument"),
                 side=ops.Side.SIDE_BUY, quantity=decimal(one(query, "quantity")),
                 order_type=ops.OrderType.ORDER_TYPE_LIMIT, limit_price=usd("230.00"),
-                time_in_force=ops.TimeInForce.TIME_IN_FORCE_DAY,
+                time_in_force=ops.TimeInForce.TIME_IN_FORCE_GOOD_TILL_CANCELLED,
                 link=ops.OrderLink(kind=ops.OrderLinkKind.ORDER_LINK_KIND_SPLIT,
                                    parent_order_id=one(query, "parent")),
                 acting_for=caller))
@@ -487,7 +491,7 @@ class Desk(Plugin):
             done = await self.call("ProposeOrder", ops.ProposeOrderParams(
                 account_id=one(query, "account"), instrument_id=one(query, "instrument"),
                 side=ops.Side.SIDE_BUY, order_type=ops.OrderType.ORDER_TYPE_LIMIT,
-                limit_price=usd("230.00"), time_in_force=ops.TimeInForce.TIME_IN_FORCE_DAY,
+                limit_price=usd("230.00"), time_in_force=ops.TimeInForce.TIME_IN_FORCE_GOOD_TILL_CANCELLED,
                 block_member_order_ids=split(one(query, "members")), acting_for=caller))
             return order_json(done.order)
         if path == "/book":

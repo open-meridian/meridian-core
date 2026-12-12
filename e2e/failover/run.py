@@ -53,8 +53,9 @@ cut from the broker past a short `lake.writeAhead.maxAge`, so the stream
 drops what it held: the gap recorded with the next batch, asked again
 where its dataset declares backfill, and read where the dataset is);
 `broker-crash-loop` (v31a item 6a, a NIGHT class in no profile's default:
-the broker's server killed outright five times in a row, each back within
-60 s, nothing acknowledged lost and nothing doubled).
+the broker's server, `serve`'s child, killed outright five times in a row,
+each started again by its supervisor and served within 60 s, the pod's
+restart count not moved, nothing acknowledged lost and nothing doubled).
 
 The buy-side trust targets (contract v30, stage C; the resilience spec's
 section 15), after every class: the data driver reads its own price back
@@ -2722,6 +2723,49 @@ def crash(pod_name, component):
     run("docker", "exec", node, "sh", "-c", script)
 
 
+def crash_server(pod_name):
+    """The broker's server alone killed outright (SIGKILL), from its node:
+    the `nats-server` its container's own process, `meridian-broker-config
+    serve`, runs as its child, and not that process, which `crash` kills
+    and with it the container. The server's pids killed, as the node saw
+    them: none where no server ran."""
+    node = node_of(pod_name)
+    script = ("for c in $(crictl ps -q --name '^broker$' --label io.kubernetes.pod.name=" + pod_name + "); do "
+              "serve=$(crictl inspect --output go-template --template '{{.info.pid}}' $c); "
+              "for p in /proc/[0-9]*; do "
+              "read -r comm 2>/dev/null < $p/comm || continue; [ \"$comm\" = nats-server ] || continue; "
+              "parent=$(while read -r key value; do [ \"$key\" = PPid: ] && echo $value; done < $p/status); "
+              "[ \"$parent\" = \"$serve\" ] && kill -9 ${p#/proc/} && echo ${p#/proc/}; "
+              "done; done; exit 0")
+    return run("docker", "exec", node, "sh", "-c", script).stdout.decode().split()
+
+
+def served_since(pod_name, began):
+    """Whether the broker's server in `pod_name` started after `began` and
+    has a client connected: a client's connect after a kill, as the server
+    says it (/varz), never the pod's readiness (spec/the-broker-restarts-
+    within-a-bound, R-g)."""
+    status, said = monitored(pod_name, ("/varz",))["/varz"]
+    if status != 200:
+        return False
+    try:
+        varz = json.loads(said)
+    except ValueError:
+        return False
+    started = rfc3339_seconds(varz.get("start", ""))
+    return started is not None and started > began and varz.get("connections", 0) > 0
+
+
+def rfc3339_seconds(text):
+    """An RFC 3339 time in UTC, to whatever fraction it has, as seconds since
+    1970; None where it isn't one."""
+    found = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z$", text or "")
+    if not found:
+        return None
+    whole = calendar.timegm(time.strptime(found.group(1), "%Y-%m-%dT%H:%M:%S"))
+    return whole + float(found.group(2) or 0)
+
+
 def kill_writer(s, failure, component):
     print(f"F: {failure}: the {component} writer's process killed outright (SIGKILL)", flush=True)
     wait_for(f"{component} settled", lambda: members_settled(component), seconds=300)
@@ -3192,17 +3236,17 @@ def doubled(history):
 
 def broker_crash_loop(s):
     """The broker's server killed outright five times in a row (v31a item
-    6a), each as soon as the last is answered for: a NIGHT class, run by
-    failover-repeat by hand (FAILURE=broker-crash-loop), in no profile's
-    default list. Each crash is held to the tolerant broker bound (60 s):
-    the server restarted, the book answering, and both stores acknowledging
-    the driver's writes again. Then nothing acknowledged is lost and no
-    order is in its account twice. The first crash not answered for ends
-    the loop, named and claimed as not held. The kubelet's restart backoff
-    grows with each crash (10, 20, 40, 80 s; the fault-injection report of
-    2026-11-20: 6.8 s to 90.7 s over five), so the fifth is past the bound
-    by construction until the broker's restart backoff is bounded: a
-    proposal, not yet a ruled design, and why no schedule runs this yet."""
+    6a; spec/the-broker-restarts-within-a-bound, T6), each as soon as the
+    last is answered for: a NIGHT class, in no profile's default list. The
+    server alone is killed, `serve`'s child, never `serve`: its supervisor
+    starts it again within the container, so the pod's restart count does
+    not move, and the kubelet's crash-loop backoff, which grows with each
+    crash (10, 20, 40, 80 s), is never waited on. Each crash is held to the
+    tolerant broker bound (60 s): a client connected to the server started
+    after the kill, the book answering, and both stores acknowledging the
+    driver's writes again. Then nothing acknowledged is lost and no order is
+    in its account twice. The first crash not answered for ends the loop,
+    named and claimed as not held."""
     print(f"F: broker-crash-loop: the broker's server killed outright {CRASH_LOOP} times in a row", flush=True)
     wait_for("bor settled", lambda: members_settled("bor"), seconds=300)
     bound = TOLERANT_BROKER
@@ -3212,20 +3256,24 @@ def broker_crash_loop(s):
         victim = servers[0]
         before = restarts(victim)
         began = time.time()
-        crash(victim, "broker")
+        killed = crash_server(victim)
+        s.check(bool(killed), f"{what}: the broker's server in {victim} killed, not its container's process "
+                f"({', '.join(killed) or 'no nats-server found'})")
+        if not killed:
+            return
         said = {}
 
         def back():
-            said["restarted"] = restarts(victim) > before
-            said["book"] = said["restarted"] and answering("bor") is not None
+            said["connected"] = served_since(victim, began)
+            said["book"] = said["connected"] and answering("bor") is not None
             said["acknowledged"] = said["book"] and (not DRIVEN or acked_since(int(began * 1000)))
             return said["acknowledged"]
         recovered = happens(back, bound, every=0.5)
         took = time.time() - began
-        s.check(recovered, f"{what}: the broker's server restarted, the book answering and both stores "
-                f"acknowledging the driver's writes again within {bound}s"
-                + ("" if recovered else f" (restarted {said.get('restarted', False)}, the book answering "
-                   f"{said.get('book', False)}, writes acknowledged {said.get('acknowledged', False)})"))
+        s.check(recovered, f"{what}: a client connected to the broker's server started again, the book "
+                f"answering and both stores acknowledging the driver's writes again within {bound}s"
+                + ("" if recovered else f" (a client connected {said.get('connected', False)}, the book "
+                   f"answering {said.get('book', False)}, writes acknowledged {said.get('acknowledged', False)})"))
         if not recovered:
             # Claimed too, so the ledger holds the crash that missed its
             # bound and not only those that made it: how long it was waited
@@ -3234,6 +3282,9 @@ def broker_crash_loop(s):
                   {"crash": n, "servers": len(servers), "recovered": False})
             return
         claim(s, "broker-crash-loop", "bor", took, bound, {"crash": n, "servers": len(servers)})
+        after = restarts(victim)
+        s.check(after == before, f"{what}: started again by its supervisor, its pod's restart count not moved "
+                f"({before} before, {after} after)")
         if DRIVEN:
             driver_rpo_held(s, what)
             twice = doubled(driver_file("drive-oms", "/tmp/history.edn"))
