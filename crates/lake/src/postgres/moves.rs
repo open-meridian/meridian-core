@@ -1025,14 +1025,11 @@ impl PostgresStore {
     /// records. The control partition's group's, under its epoch.
     pub fn log_move(&self, records: &[(&str, Vec<u8>)], at_ns: i64) -> Result<()> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
         let entries: Vec<(&str, Vec<u8>, i64)> = records
             .iter()
             .map(|(kind, body)| (*kind, body.clone(), at_ns))
             .collect();
-        self.log_control(&mut tx, &entries)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(())
+        transaction::write(&mut conn, unavailable, |tx| self.log_control(tx, &entries))
     }
 }
 
@@ -1179,16 +1176,14 @@ impl PostgresStore {
         let mut ranges: std::collections::BTreeSet<String> =
             needed.iter().map(|(p, _)| p.clone()).collect();
         ranges.insert(partition.to_string());
-        {
-            let mut tx = conn.transaction().map_err(unavailable)?;
-            crate::leaves::ensure_ranges(&mut tx, &ranges).map_err(unavailable)?;
-            tx.commit().map_err(unavailable)?;
-        }
+        transaction::write(&mut conn, unavailable, |tx| {
+            crate::leaves::ensure_ranges(&mut **tx, &ranges).map_err(unavailable)
+        })?;
         // A few months a transaction, never the range's whole history in
         // the copy's (v31a.17).
-        crate::leaves::make_months(&mut *conn, &needed, false).map_err(unavailable)?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        tx.batch_execute(
+        crate::leaves::make_months(&mut conn, &needed, false).map_err(unavailable)?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            tx.batch_execute(
             "INSERT INTO lake_partition SELECT * FROM moving_ranges ON CONFLICT (dataset) DO NOTHING;
              INSERT INTO lake_row SELECT * FROM moving_rows ON CONFLICT DO NOTHING;
              INSERT INTO lake_latest SELECT * FROM moving_latest
@@ -1203,9 +1198,9 @@ impl PostgresStore {
                 interval_ns = EXCLUDED.interval_ns, latest_key = EXCLUDED.latest_key,
                 quality = EXCLUDED.quality
               WHERE lake_latest.version < EXCLUDED.version;",
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+            )
+            .map_err(unavailable)
+        })?;
         conn.batch_execute("DROP TABLE IF EXISTS moving_rows, moving_ranges, moving_latest")
             .map_err(unavailable)?;
         self.forget_made();

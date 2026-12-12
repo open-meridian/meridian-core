@@ -81,6 +81,7 @@
 
 use std::collections::BTreeSet;
 
+use meridian_changes::transaction;
 use postgres::GenericClient;
 
 /// The advisory lock every partition's making takes: two writers making the
@@ -337,7 +338,7 @@ pub fn months_missing(
 /// `statement_timeout`: its months' making waits on a range's lock as it
 /// does. Answers how many it made.
 pub fn make_months(
-    client: &mut impl GenericClient,
+    client: &mut postgres::Client,
     needed: &BTreeSet<(String, Month)>,
     unbounded: bool,
 ) -> Result<usize, postgres::Error> {
@@ -346,12 +347,16 @@ pub fn make_months(
     let mut made = 0;
     for of_one in missing.chunk_by(|a, b| a.0 == b.0) {
         for some in of_one.chunks(MONTHS_A_TRANSACTION) {
-            let mut tx = client.transaction()?;
-            if unbounded {
-                meridian_changes::serving::unbounded(&mut tx)?;
-            }
-            made += ensure_months(&mut tx, &some.iter().cloned().collect())?;
-            tx.commit()?;
+            made += transaction::write(
+                client,
+                |failed| failed,
+                |tx| {
+                    if unbounded {
+                        meridian_changes::serving::unbounded(tx)?;
+                    }
+                    ensure_months(&mut **tx, &some.iter().cloned().collect())
+                },
+            )?;
         }
     }
     Ok(made)
