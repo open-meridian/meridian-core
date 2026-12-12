@@ -530,10 +530,11 @@ fn listed(items: &BTreeSet<&str>) -> String {
 /// speak as a component on the bus: its sidecar stamps the plugin's instance
 /// as the publisher, which the conductor's and the lake's checks of the book
 /// and the analytics component trust. Never `*-<component>`: a plugin may
-/// be `sample-analytics`.
+/// be `sample-analytics`. And `book`, the sender the book keeps its own acts
+/// under (M8 3.6): a plugin sending as it would find the book's records.
 pub fn is_reserved(contract: &Contract, release: Option<&str>, instance_id: &str) -> bool {
     let component = |name: &str| contract.is_component(name);
-    if instance_id == "runtime" || component(instance_id) {
+    if instance_id == "runtime" || instance_id == "book" || component(instance_id) {
         return true;
     }
     if release

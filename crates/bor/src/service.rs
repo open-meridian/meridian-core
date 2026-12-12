@@ -664,6 +664,17 @@ pub(crate) fn command_store(
             ),
         });
     }
+    // No caller sends as the book (M8 3.6): its own acts are kept under
+    // that sender, which a caller's would otherwise read as the book's.
+    if ctx.instance_id == crate::store::BOOK_SENDER {
+        return Err(StoreError::Malformed {
+            fields: vec!["publisher_instance_id".into()],
+            words: format!(
+                "`{}` is the sender the book keeps its own acts under, which no caller sends as",
+                crate::store::BOOK_SENDER
+            ),
+        });
+    }
     ctx.control_sequence = store
         .heads()?
         .get(crate::store::CONTROL_PARTITION)

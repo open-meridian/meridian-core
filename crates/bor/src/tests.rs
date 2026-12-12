@@ -2954,3 +2954,31 @@ async fn a_key_of_the_books_own_shape_is_refused_from_a_caller() {
     }
     assert!(store.journal(ACC).unwrap().is_empty());
 }
+
+/// M8 3.6 (part 1's reading, accepted): the book's own acts are kept under
+/// the sender `book`, so no caller sends as it: a command whose verified
+/// sender is `book` is refused before anything is decided, and nothing is
+/// kept under the book's sender for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_caller_sends_as_the_books_own_sender() {
+    let bus = Arc::new(Bus::single(
+        crate::store::BOOK_SENDER,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let store = Arc::new(MemoryStore::new());
+    serve(bus.clone(), store.clone(), bus.clock());
+    resolving(&bus);
+    let refused = send(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        "meridian.v1.RecordOpeningBalanceRequest",
+        &opening(),
+        Some(PERSON),
+    )
+    .await
+    .expect_err("a caller sending as the book");
+    assert!(refused.contains("publisher_instance_id"), "{refused}");
+    assert!(refused.contains("`book`"), "{refused}");
+    assert!(store.journal(ACC).unwrap().is_empty());
+}
