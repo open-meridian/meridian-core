@@ -4099,3 +4099,5 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
 
 #[path = "postgres/conformance.rs"]
 mod conformance;
+#[path = "postgres/raise.rs"]
+mod raise;
