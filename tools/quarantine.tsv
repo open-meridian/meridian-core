@@ -15,7 +15,6 @@ crates/lake/tests/postgres.rs::a_batch_from_the_stream_commits_on_the_synchronou
 crates/lake/tests/postgres.rs::a_long_history_written_under_reads_stays_within_its_lock_budget	2026-11-23	lake	a known gap: the lock budget under a long history written while it is read	v32
 crates/lake/tests/postgres.rs::a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_row_is_kept_once	2026-11-28	lake	a known gap: the number of writer groups raised while they write	v32
 crates/lake/tests/postgres.rs::a_write_refused_and_answered_is_not_recorded_when_the_lakes_place_is_taken_back	2026-11-27	lake	a known gap: a write refused and answered can be recorded once the lake's place is taken back	v32
-crates/member/tests/postgres/database_rights.rs::a_components_login_cannot_write_the_ownership_record	2026-12-12	member	not built yet: the ownership record's rights narrowed to its raise function, by the contract-32 rights row	v32
 crates/member/tests/postgres/database_rights.rs::a_logins_statement_on_another_stores_tables_is_refused	2026-12-01	member	not built yet: each login's own database rights in place of the serving role's	v32
 crates/member/tests/postgres/database_rights.rs::each_components_login_has_a_connection_limit	2026-12-01	member	not built yet: each login's connection limit from its connections row	v32
 crates/sim/src/f2.rs::sweep	2026-11-20	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32

@@ -617,20 +617,19 @@ fn each_components_login_has_a_connection_limit() {
     }
 }
 
-/// review-b1-pr1 F1, a known gap: a component's login changes the ownership
-/// record only through the one raise function, and only a seat holder's
-/// login may call it (M2 2.1, decision 18; the restore orchestrator 5.1:
-/// "no table grants"). Today every login holds the serving role's rights on
-/// every table and EXECUTE on every function, so any of them can set the
-/// generation back and have a later raise issue it twice.
+/// review-b1-pr1 F1: a component's login changes the ownership record only
+/// through its functions, and only a seat holder's login may call them
+/// (M2 2.1, decision 18; the restore orchestrator 5.1: "no table grants").
+/// The serving role holds no right on the record either: a component that
+/// connects as it, its own login not made yet, cannot set the generation
+/// back and have a later raise issue it twice.
 #[test]
-#[ignore = "INTERIM(v32): F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats; that row keeps the read-back's right too (N1: its FOR SHARE needs UPDATE on ownership_generation)"]
 fn a_components_login_cannot_write_the_ownership_record() {
     let deployed = deployed("own");
     let json: serde_json::Value = serde_json::from_str(LOGINS).expect("the table is JSON");
     for login in json["logins"].as_array().unwrap() {
         let name = login["login"].as_str().unwrap();
-        if name == SERVING || name == MIGRATING {
+        if name == MIGRATING {
             continue;
         }
         let mut client = deployed.login(name, SERVING_PASSWORD);

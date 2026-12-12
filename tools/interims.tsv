@@ -96,7 +96,6 @@ v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum w
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/member.rs	a heuristic for a writer-group count no record holds
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
-v32	crates/member/tests/postgres/database_rights.rs	F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats; that row keeps the read-back's right too (N1: its FOR SHARE needs UPDATE on ownership_generation)"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	the ownership record's tables, sequence and functions are narrowed to its functions for the seat holders (B1 PR 2), which the contract's table does not say yet; compared again once contract 32's rights row is vendored
