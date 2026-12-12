@@ -634,9 +634,14 @@ pub fn finish_opens(
             if elsewhere {
                 continue;
             }
+            // Dated as the service dates a command it receives: the open's
+            // entry and change carry its time, never 0 (decisions/031 rule
+            // 3; re-review R1).
+            let now = meridian_changes::now_ns();
             let ctx = Context {
                 acting_for: moved.moved_by.clone(),
-                received_at_ns: meridian_changes::now_ns(),
+                received_at_ns: now,
+                committed_at_ns: now,
                 ..Default::default()
             };
             let request = meridian_domain::v1::MoveAccountRequest {

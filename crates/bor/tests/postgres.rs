@@ -9634,6 +9634,24 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
             .filter(|e| e.idempotency_key.starts_with("account-open:"))
             .count();
         assert_eq!(opens, 1);
+        // The sweep's open is dated, never 0, and not before its close
+        // (decisions/031 rule 3; re-review R1): the open's entry and change
+        // carry the time of the Context the sweep builds.
+        let journal = zero.journal(&account).unwrap();
+        let time_of = |found: &dyn Fn(&meridian_bor::journal::Entry) -> bool| {
+            journal
+                .iter()
+                .find(|e| found(e))
+                .map(|e| e.cause.committed_at_ns)
+                .expect("in the account's journal")
+        };
+        let closed_at = time_of(&|e| meridian_bor::journal::closes(e).is_some());
+        let opened_at = time_of(&|e| meridian_bor::journal::opens(e));
+        assert!(opened_at != 0, "the sweep's open is dated 0");
+        assert!(
+            opened_at >= closed_at,
+            "the sweep's open ({opened_at}) is dated before its close ({closed_at})"
+        );
         for member in [&zero, &one] {
             assert!(!member.positions(&read).unwrap().records.is_empty());
         }
