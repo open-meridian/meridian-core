@@ -549,3 +549,40 @@ async fn a_resolve_that_stalls_ends_at_the_install_s_bound() {
     assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
     assert_eq!(h.platform.copies_asked(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_version_asked_again_is_refused_before_any_copy() {
+    // review-d4-pr1 F9: "already recorded" was narrowed to versions not
+    // retired, so a retired one began a job, copied, and ended failed.
+    let h = harness();
+    pull(&h).await;
+    crate::plugins::registry::tests::install(&h, "1.4.0")
+        .await
+        .unwrap();
+    let _: meridian_domain::v1::PluginVersion = ask(
+        &h,
+        crate::plugins::RETIRE_PLUGIN_VERSION,
+        "meridian.v1.RetirePluginVersionRequest",
+        meridian_domain::v1::RetirePluginVersionRequest {
+            name: LISTING.into(),
+            version: "1.4.0".into(),
+            note: "No longer used.".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let refused = start(&h, Duration::from_secs(3)).await.unwrap_err();
+    assert!(refused.contains("retired"), "{refused}");
+    assert_eq!(
+        meridian_bus::read_refusal_status(&refused[refused.find("[refusal-status").unwrap_or(0)..])
+            .map(|(status, fields, _)| (status, fields)),
+        Some((
+            meridian_bus::RefusalStatus::FailedPrecondition,
+            vec!["version".to_string()]
+        )),
+        "{refused}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.platform.copies_asked(), 1, "nothing copied again");
+    assert_eq!(kinds(&records(&h).await), [PluginInstallChangeKind::Began]);
+}

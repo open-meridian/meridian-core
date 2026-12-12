@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meridian_bus::Envelope;
+use meridian_bus::{refusal_with_status, Envelope, RefusalStatus};
 use meridian_domain::v1::{
     InstallPluginRequest, PluginInstall, PluginInstallState, PluginListing, PluginVersion,
 };
@@ -247,6 +247,26 @@ impl Plugins {
         // Already recorded: answered as what it is, never refused (M3 5.5).
         if let Some(held) = self.listed_version_held(&request.listing, &request.version)? {
             return Ok(installed(&held));
+        }
+        // Recorded otherwise -- retired, or under the same name from
+        // elsewhere -- it can never be recorded again: refused before any
+        // copy (review-d4-pr1 F9), as before v32.
+        if let Some(recorded) = self.recorded(&request.listing, &request.version)? {
+            return Err(refusal_with_status(
+                RefusalStatus::FailedPrecondition,
+                &["version".to_string()],
+                if recorded.retired_at_ns != 0 {
+                    format!(
+                        "{} {} was retired, by {}; a retired version is never installed again",
+                        request.listing, request.version, recorded.retired_by
+                    )
+                } else {
+                    format!(
+                        "{} {} is recorded already; a recorded version is never replaced",
+                        request.listing, request.version
+                    )
+                },
+            ));
         }
         // The checks that need no copy, before anything starts.
         let hold = self.registries()?;
