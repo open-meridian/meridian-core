@@ -3,33 +3,6 @@
 
 use super::*;
 
-/// The server's synchronous standby named, and none there, while the test
-/// holds it; named no more as it ends, however it ends: every commit that
-/// waits for a standby waits until then. The test database's sessions commit
-/// locally (e2e/postgres-for-tests.yaml), so only a session that asks to
-/// wait does.
-struct NoStandby(String);
-
-impl NoStandby {
-    fn named(url: &str) -> NoStandby {
-        let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
-        admin
-            .batch_execute("ALTER SYSTEM SET synchronous_standby_names = 'nobody'")
-            .unwrap();
-        admin.batch_execute("SELECT pg_reload_conf()").unwrap();
-        NoStandby(url.to_string())
-    }
-}
-
-impl Drop for NoStandby {
-    fn drop(&mut self) {
-        if let Ok(mut admin) = postgres::Client::connect(&self.0, postgres::NoTls) {
-            let _ = admin.batch_execute("ALTER SYSTEM RESET synchronous_standby_names");
-            let _ = admin.batch_execute("SELECT pg_reload_conf()");
-        }
-    }
-}
-
 /// Polls `query` (one row, one bool) until it answers true, for at most ten
 /// seconds.
 fn until(
@@ -44,37 +17,32 @@ fn until(
     }
 }
 
-/// debug-234 (2026-12-12): a raise whose COMMIT waits on a synchronous
-/// standby that is not there holds the head rows it raised, and nobody sees
-/// its epoch. A second raise begun meanwhile -- another taker's, past its
-/// ending of deposed writers before the first took its rows -- must not
-/// compute its epoch from what it saw before the first ended: once the
-/// first is ended (the next taker's `pg_terminate_backend`, which leaves it
-/// committed locally) the second's epoch is past the first's, never the
-/// same. Before the raise took its head rows first, the second raised to
-/// the first's epoch again, and its takeover was refused on the takeover
-/// table's key (23505): the second taker failed. (Where nothing keyed the
-/// epoch, it would have been two takeovers at one epoch.)
+/// debug-234 (2026-12-12): a raise not yet committed -- its COMMIT waiting
+/// on a synchronous standby, or simply not sent yet -- holds the head rows
+/// it raised, and nobody sees its epoch. A second raise begun meanwhile
+/// (another taker's, past its ending of deposed writers before the first
+/// took its rows) must not compute its epoch from what it saw before the
+/// first committed: once the first commits, the second's epoch is past the
+/// first's, never the same. Before the raise took its head rows first, the
+/// second raised to the first's epoch again, and its takeover was refused on
+/// the takeover table's key (23505): the second taker failed. (Where nothing
+/// keyed the epoch, it would have been two takeovers at one epoch.)
+///
+/// The first is held uncommitted by the test itself: no server-wide setting
+/// is changed, so nothing outlives a test killed mid-way (review-b1-pr1 F4).
 #[test]
-fn a_raise_begun_while_another_waits_on_its_standby_takes_the_epoch_past_it() {
+fn a_raise_begun_while_another_is_uncommitted_takes_the_epoch_past_it() {
     let (url, store) = store_at("raise");
     assert_eq!(store.adopt().unwrap(), 1);
-    // The first taker's connection commits on the standby, and is named.
-    let held = format!(
-        "{url}%20-csynchronous_commit%3Don%20-capplication_name%3D{}",
-        url.name()
-    );
-    let first = PostgresStore::connect(&held, 1).unwrap();
     let mut watch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let standby = NoStandby::named(&url);
-    let waiting = std::thread::spawn(move || {
-        first.take_over(&meridian_changes::TookOver::unnamed("the first"))
-    });
-    until(
-        &mut watch,
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                         WHERE application_name = $1 AND wait_event = 'SyncRep')",
-        &[&url.name()],
+    let mut first = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut first = first.transaction().unwrap();
+    assert_eq!(
+        meridian_config::postgres::CHANGES
+            .raise(&mut first, &meridian_changes::TookOver::unnamed("the first"))
+            .unwrap(),
+        2,
+        "the first raise, not yet committed"
     );
     let (pid_sent, pid) = std::sync::mpsc::channel();
     let second = {
@@ -99,21 +67,7 @@ fn a_raise_begun_while_another_waits_on_its_standby_takes_the_epoch_past_it() {
                          WHERE pid = $1 AND wait_event_type = 'Lock')",
         &[&second_pid],
     );
-    // The next taker ends the first: committed locally, and seen.
-    let ended: bool = watch
-        .query_one(
-            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
-              WHERE application_name = $1",
-            &[&url.name()],
-        )
-        .unwrap()
-        .get(0);
-    assert!(ended);
-    drop(standby);
-    assert!(
-        waiting.join().unwrap().is_err(),
-        "the first taker never heard its COMMIT answered"
-    );
+    first.commit().unwrap();
     let second = second.join().unwrap();
     assert_eq!(
         second,
