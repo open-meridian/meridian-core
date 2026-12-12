@@ -44,14 +44,19 @@
 //!
 //! Errors are the store's own: `fail` maps the driver's.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use postgres::{Client, IsolationLevel, Transaction};
+use tokio::task::JoinHandle;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::Socket;
+use tokio_postgres::{AsyncMessage, Socket};
 
 /// A transaction as a store's statements see it: the driver's, and a way to
 /// end it with nothing kept.
@@ -220,9 +225,15 @@ fn end<T, E>(
 // for the stores that run on the async driver: the same order, on a pool of
 // connections whose driver this module runs.
 
-/// A store's pool for its async transactions: deadpool's.
+/// A store's pool for its async transactions: deadpool's, each connection
+/// opened by this module ([`Driven`]), which runs the connection's driver
+/// itself and so reads the notices a COMMIT draws (3.3 [CTO 4]); the stock
+/// driver logs them and drops them.
 pub struct Pool {
     pool: deadpool_postgres::Pool,
+    /// Each connection's driver, by the pool's id for it: what its notices
+    /// set.
+    drivers: Mutex<HashMap<deadpool_postgres::ObjectId, Weak<Warned>>>,
 }
 
 impl Pool {
@@ -244,9 +255,9 @@ impl Pool {
         T::TlsConnect: Sync + Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let manager = deadpool_postgres::Manager::from_config(
+        let manager = deadpool_postgres::Manager::from_connect(
             config,
-            tls,
+            Driven { tls },
             deadpool_postgres::ManagerConfig {
                 recycling_method: deadpool_postgres::RecyclingMethod::Fast,
             },
@@ -256,20 +267,48 @@ impl Pool {
             .wait_timeout(Some(wait))
             .runtime(deadpool_postgres::Runtime::Tokio1)
             .build()?;
-        Ok(Pool { pool })
+        Ok(Pool {
+            pool,
+            drivers: Mutex::default(),
+        })
     }
 
-    /// A connection for one transaction.
+    /// A connection for one transaction, with its driver's flag. One whose
+    /// driver this module did not start, or whose driver has ended, is not
+    /// a connection a transaction may run on: it is discarded and refused
+    /// (8.5).
     async fn hold(&self) -> Result<Held, Failure> {
-        let object = self
-            .pool
-            .get()
-            .await
-            .map_err(|failed| Failure::Checkout(Some(failed)))?;
-        Ok(Held {
-            object: Some(object),
-            warned: Arc::default(),
-        })
+        // deadpool opens a connection inside the checkout that wants it, on
+        // its task: the driver the opening started is found here.
+        let (got, made) = MADE
+            .scope(Cell::new(None), async {
+                let got = self.pool.get().await;
+                (got, MADE.with(Cell::take))
+            })
+            .await;
+        let object = got.map_err(|failed| Failure::Checkout(Some(failed)))?;
+        let id = deadpool_postgres::Object::id(&object);
+        let warned = {
+            let mut drivers = self.drivers.lock().expect("the pool's drivers poisoned");
+            match made {
+                Some(warned) => {
+                    drivers.retain(|_, driver| driver.strong_count() > 0);
+                    drivers.insert(id, Arc::downgrade(&warned));
+                    Some(warned)
+                }
+                None => drivers.get(&id).and_then(Weak::upgrade),
+            }
+        };
+        match warned {
+            Some(warned) => Ok(Held {
+                object: Some(object),
+                warned,
+            }),
+            None => {
+                drop(deadpool_postgres::Object::take(object));
+                Err(Failure::Checkout(None))
+            }
+        }
     }
 }
 
@@ -394,6 +433,12 @@ async fn transact<T, E>(
         held.roll_back().await;
         return Ok(answer);
     }
+    // Aborted by a statement error the statements did not pass on: refused
+    // here, never committed (3.3 step 6).
+    held.client()
+        .batch_execute(ABORTED)
+        .await
+        .map_err(refused)?;
     if !write {
         held.roll_back().await;
         return Ok(answer);
@@ -453,6 +498,14 @@ impl Held {
     }
 }
 
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(object) = self.object.take() {
+            drop(deadpool_postgres::Object::take(object));
+        }
+    }
+}
+
 /// Whether a COMMIT's error says the transaction did not commit: a
 /// serialization failure or deadlock (class 40) or a deferred constraint
 /// (class 23). Anything else after COMMIT was sent is not known.
@@ -466,3 +519,80 @@ fn not_committed(error: &tokio_postgres::Error) -> bool {
 /// helper last cleared it.
 #[derive(Default)]
 struct Warned(AtomicBool);
+
+impl Warned {
+    fn saw(&self, notice: &tokio_postgres::error::DbError) {
+        use tokio_postgres::error::Severity;
+        let warning = match notice.parsed_severity() {
+            Some(Severity::Warning | Severity::Error | Severity::Fatal | Severity::Panic) => true,
+            Some(_) => false,
+            // A server too old to send the severity unlocalised: a notice
+            // the helper cannot class counts as the one it must not miss.
+            None => true,
+        };
+        if warning {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The driver a connection opened inside this checkout started.
+    static MADE: Cell<Option<Arc<Warned>>>;
+}
+
+/// How [`Pool`] opens a connection: as deadpool's own does, except that
+/// the connection's driver is this module's, polling its messages and
+/// setting [`Warned`] on a notice at WARNING or above.
+struct Driven<T> {
+    tls: T,
+}
+
+type Opening<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<(tokio_postgres::Client, JoinHandle<()>), tokio_postgres::Error>>
+            + Send
+            + 'a,
+    >,
+>;
+
+impl<T> deadpool_postgres::Connect for Driven<T>
+where
+    T: MakeTlsConnect<Socket> + Clone + Sync + Send + 'static,
+    T::Stream: Sync + Send,
+    T::TlsConnect: Sync + Send,
+    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
+    fn connect(&self, config: &tokio_postgres::Config) -> Opening<'_> {
+        let tls = self.tls.clone();
+        let config = config.clone();
+        Box::pin(async move {
+            let (client, mut connection) = config.connect(tls).await?;
+            let warned = Arc::new(Warned::default());
+            let seen = Arc::clone(&warned);
+            let driver = tokio::spawn(async move {
+                while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+                    match message {
+                        Ok(AsyncMessage::Notice(notice)) => {
+                            seen.saw(&notice);
+                            tracing::debug!(
+                                severity = notice.severity(),
+                                code = notice.code().code(),
+                                "a database notice"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(failed) => {
+                            tracing::warn!(%failed, "a database connection ended");
+                            break;
+                        }
+                    }
+                }
+            });
+            // Outside a checkout of this module (none opens one) the
+            // connection has no flag found for it, and is refused at hold.
+            let _ = MADE.try_with(|made| made.set(Some(warned)));
+            Ok((client, driver))
+        })
+    }
+}
