@@ -11,7 +11,8 @@
 //! partition, read fresh before the lock ([`read_control`]) and failing
 //! closed: an unreadable `~control`, or its head missing, refuses a covered
 //! act retryably (`DATABASE_UNAVAILABLE`), never reads as no instruction
-//! (M8 7.2; K9, K10). The entry records the control sequence that read saw.
+//! (M8 7.2; K9, K10). The entry records the control sequence that read
+//! held: the last its book applied, never a head read beside it (review F3).
 //!
 //! A refused act leaves no entry, so a plugin looping against a stop cannot
 //! fill the journal (7.4). Each refusal is counted by its sender and the
@@ -63,7 +64,8 @@ pub enum ControlRead {
     /// nothing read is refused as an unreadable read is.
     #[default]
     NotRead,
-    /// Read at `sequence`, the control partition's head read first.
+    /// Read holding the control partition through `sequence`: the last
+    /// sequence its book applied.
     Read {
         sequence: u64,
         instructions: Vec<TradingInstruction>,
@@ -73,25 +75,24 @@ pub enum ControlRead {
     Unreadable(String),
 }
 
-/// The control partition read fresh (7.2): its head first, then its book,
-/// so the instructions read are at least as new as the sequence the entry
-/// records. A failed read, or a missing head, is [`ControlRead::Unreadable`],
-/// never an empty read.
+/// The control partition read fresh (7.2): its head must be there, then its
+/// book. The sequence the entry records is the last the book read applied,
+/// so it never names an instruction the read did not hold: on the member
+/// that writes `~control`, a pause's commit moves the head before the held
+/// book is put, and a head read beside the book can be past it (review F3).
+/// A failed read, or a missing head, is [`ControlRead::Unreadable`], never
+/// an empty read.
 pub fn read_control(store: &dyn Store) -> ControlRead {
-    let sequence = match store.heads() {
-        Ok(heads) => match heads.get(CONTROL_PARTITION) {
-            Some(sequence) => *sequence,
-            None => {
-                return ControlRead::Unreadable(
-                    "the control partition's head is missing".to_string(),
-                )
-            }
-        },
+    match store.heads() {
+        Ok(heads) if heads.contains_key(CONTROL_PARTITION) => {}
+        Ok(_) => {
+            return ControlRead::Unreadable("the control partition's head is missing".to_string())
+        }
         Err(failed) => return ControlRead::Unreadable(failed.to_string()),
-    };
+    }
     match store.book(CONTROL_ACCOUNT) {
         Ok(book) => ControlRead::Read {
-            sequence,
+            sequence: book.chains.iter().copied().max().unwrap_or(0),
             instructions: book.ledger.instructions.into_values().collect(),
         },
         Err(failed) => ControlRead::Unreadable(failed.to_string()),

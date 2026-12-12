@@ -355,3 +355,39 @@ async fn a_refused_act_leaves_no_entry_and_is_counted_once_per_sender_and_instru
         0
     );
 }
+
+/// Review F3 (M8 7.2): the member that writes `~control` puts its held copy
+/// after the commit, so a read between the two sees the head of a pause its
+/// copy does not hold yet. The sequence the gate records is the one its
+/// read held, never a head past it: a covered act decided on that read
+/// records a control sequence below the pause's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_sequence_recorded_is_the_one_the_gates_read_held() {
+    let w = wired();
+    let writer = crate::writer::Writer::new(
+        Arc::clone(&w.store) as Arc<dyn crate::store::Store>,
+        Arc::clone(&w.bus),
+    );
+    // The writer holds `~control` as it stands.
+    tokio::task::block_in_place(|| writer.book(crate::store::CONTROL_ACCOUNT)).unwrap();
+    // The pause commits in the record; the writer's put is not yet made.
+    let all = TradingInstructionTarget {
+        all_accounts: true,
+        ..Default::default()
+    };
+    instruct(&w, &all, TradingInstructionValue::Pause).await;
+    let paused = w.store.heads().unwrap()[crate::store::CONTROL_PARTITION];
+    match tokio::task::block_in_place(|| crate::kill_gate::read_control(&writer)) {
+        crate::kill_gate::ControlRead::Read {
+            sequence,
+            instructions,
+        } => {
+            assert!(instructions.is_empty(), "the held copy is before the pause");
+            assert!(
+                sequence < paused,
+                "the read held no pause, yet records {sequence}, at or past the pause's {paused}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
