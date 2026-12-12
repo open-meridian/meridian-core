@@ -231,8 +231,16 @@ fn deployed(tag: &str) -> Deployed {
         ],
     };
     // Roles are the server's: another test making the same ones at the same
-    // moment is answered "tuple concurrently updated". Provisioning is
-    // idempotent, which is how first run completes a partial apply too.
+    // moment is answered "tuple concurrently updated", and the provisioning's
+    // error may not carry those words. So each test's provisioning holds a
+    // server-wide advisory lock, across the test processes the runner starts
+    // in parallel, released when `serial` drops. Provisioning is idempotent,
+    // which is how first run completes a partial apply too.
+    let mut serial = postgres::Client::connect(&base_url(), postgres::NoTls)
+        .expect("could not reach the test database to provision");
+    serial
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
     let mut tries = 0;
     while let Err(failed) =
         meridian_member::provision::connect_and_provision(&privileged, password, &plan)
@@ -242,6 +250,7 @@ fn deployed(tag: &str) -> Deployed {
         assert!(concurrent && tries < 5, "provisioning failed: {failed}");
         std::thread::sleep(Duration::from_millis(500));
     }
+    drop(serial);
 
     let url = |role: &str, secret: &str| {
         format!("postgres://{role}:{secret}@{host}:{port}/{}", made.name)

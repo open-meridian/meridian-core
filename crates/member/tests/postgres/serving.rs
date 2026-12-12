@@ -128,6 +128,11 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
         .query_one("SELECT current_database()", &[])
         .unwrap()
         .get(0);
+    // Roles are the server's: the rights tests (database_rights.rs) make
+    // these at the same moment in other processes, under this lock.
+    admin
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
     admin
         .batch_execute(
             "DO $$ BEGIN
@@ -145,6 +150,9 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
         &format!("\"{database}\""),
     )
     .expect("the components' logins are made");
+    admin
+        .execute("SELECT pg_advisory_unlock(7351042)", &[])
+        .expect("the provisioning lock let go");
     assert!(meridian_changes::serving::missing_logins(&mut admin)
         .unwrap()
         .is_empty());
