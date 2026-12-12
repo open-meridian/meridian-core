@@ -256,10 +256,13 @@ def check_clippy(root: Path, helper: str) -> list[str]:
 # deployment's time in its own transaction, so it sits in a `write_named`
 # closure (review A1 F1), or in a function handed the transaction, every
 # caller of which does; a migration's writes carry no writer and are its
-# Job's, so the migrations module and what only `migrate` (or
-# `migrate_within`) reaches, by its callers, are not held to it -- never a
-# function for its name alone (re-review R4). A table a `format!` names is
-# held to it too: its name is not read, so any table it may be.
+# Job's, so what only `migrate` (or `migrate_within`) or a migration hook
+# reaches, by its callers, is not held to it -- never a function for its
+# name or its file alone (re-review R4; review A1c N2): a migrations.rs
+# function that serving code calls is held to it like any other, and a hook
+# named only as a value (`then: Some(backfill)`) is the migration's. A table
+# a `format!` names is held to it too: its name is not read, so any table it
+# may be.
 SPEC_TABLES = re.compile(r"captured\s*::\s*Spec\s*=\s*[\w:]*\s*\{.*?\btables\s*:\s*&\s*\[(.*?)\]", re.S)
 WRITE_SQL = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]\w*|\{[^}\s]*\})", re.I)
 MIGRATE = ("migrate", "migrate_within")
@@ -325,22 +328,26 @@ def unnamed_captured_writes(root: Path, code: dict[str, tuple[str, str]] | None 
                     for m in call.finditer(plain) if (other, plain.count("\n", 0, m.start()) + 1) != (path, f[1])]
 
         def migrating(path: str, f, seen: frozenset) -> bool:
-            if path.endswith("/migrations.rs"):
-                return True
             if f is None:
-                return False
+                # The migration list's own text, outside any function.
+                return path.endswith("/migrations.rs")
             if f[0] in MIGRATE:
                 return True
             if (path, f[0]) in seen:
                 return False
             sites = callers(f, path)
-            return bool(sites) and all(migrating(p, enclosing(p, line), seen | {(path, f[0])}) for p, line in sites)
+            walked = all(migrating(p, enclosing(p, line), seen | {(path, f[0])}) for p, line in sites)
+            # A migrations.rs function no code calls is a hook named as a
+            # value: the migration's.
+            return walked and (bool(sites) or path.endswith("/migrations.rs"))
 
         def named(path: str, line: int, seen: frozenset) -> bool:
-            if path.endswith("/migrations.rs") or any(a <= line <= b for a, b in spans[path][0]):
+            if any(a <= line <= b for a, b in spans[path][0]):
                 return True
             f = enclosing(path, line)
-            if f is None or (path, f[0]) in seen:
+            if f is None:
+                return migrating(path, f, frozenset())
+            if (path, f[0]) in seen:
                 return False
             if migrating(path, f, frozenset()):
                 return True

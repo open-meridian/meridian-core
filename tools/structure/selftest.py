@@ -753,9 +753,28 @@ def self_test() -> int:
                  "fn part(tx: &mut Transaction<'_>) -> R {\n"
                  '    tx.execute("UPDATE c_launch SET a = 2", &[])\n}\n')
         write("crates/c/src/postgres.rs", named)
-        write("crates/c/src/migrations.rs", 'fn backfill(tx: &mut C) { tx.execute("DELETE FROM c_venue", &[]); }\n')
+        migrations = ('pub const MIGRATIONS: &[M] = &[M { then: Some(backfill) }];\n'
+                      'fn backfill(tx: &mut C) { tx.execute("DELETE FROM c_venue", &[]); }\n'
+                      "pub fn redact(tx: &mut Transaction<'_>) -> R {\n"
+                      '    tx.execute("UPDATE c_venue SET a = 0", &[])\n}\n')
+        write("crates/c/src/migrations.rs", migrations)
         expect("S6: a captured store's writes in write_named, its helpers' and its migrations' hold",
                check_transactions(root, tx) == [])
+        # Review A1c N2: a migrations.rs function is held to the caller walk
+        # as well. Reached from write_named it holds; reached from a
+        # transaction naming no writer it fails; a hook named as a value is
+        # the migration's.
+        write("crates/c/src/postgres.rs", named.replace(
+            "impl S {\n", "impl S {\n    fn hide(&self) -> R {\n"
+            "        self.write_named(&mut conn, |tx| migrations::redact(tx))\n    }\n", 1))
+        expect("S6: a migrations.rs write reached in write_named holds", check_transactions(root, tx) == [])
+        write("crates/c/src/postgres.rs", named.replace(
+            "impl S {\n", "impl S {\n    fn hide(&self) -> R {\n"
+            "        transaction::write(&mut conn, fail, |tx| migrations::redact(tx))\n    }\n", 1))
+        found = check_transactions(root, tx)
+        expect("S6: a migrations.rs write serving code reaches outside write_named fails",
+               any("crates/c/src/migrations.rs:" in f and "outside write_named" in f for f in found)
+               and len(found) == 1)
         for planted, said in (('    fn keep_venue(&self) -> R {\n        self.conn()?\n'
                                '            .execute("INSERT INTO c_venue (a) VALUES ($1)", &[])\n    }\n',
                                "an autocommit write to a captured table"),
