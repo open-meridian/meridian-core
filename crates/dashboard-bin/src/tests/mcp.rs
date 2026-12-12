@@ -3220,6 +3220,69 @@ async fn the_registries_tools_read_for_a_deployment_admin_and_act_once_loosened(
     assert_eq!(meta.acting_for_subject, ADA);
     assert_eq!(meta.acting_through_client, "Claude");
 
+    // review-d4-pr1 F11: a start that made nothing -- the job already under
+    // way, answered as it stands, or the version installed -- is
+    // `already_recorded` (M3 12.2 row 11), never "made".
+    let job = meridian_domain::v1::PluginInstall {
+        listing: "acme/ops".into(),
+        version: "0.3.0".into(),
+        registry: "community".into(),
+        state: meridian_domain::v1::PluginInstallState::Installing as i32,
+        started_at_ns: 11,
+        ..Default::default()
+    };
+    let under_way = meridian_domain::v1::ListRegistryPluginsReply {
+        listings: vec![meridian_domain::v1::PluginListing {
+            listing: "acme/ops".into(),
+            install_jobs: vec![job.clone()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    app.admin
+        .sign_in
+        .bus
+        .serve(crate::registry::REGISTRY_PLUGINS, move |_| {
+            Ok((
+                "meridian.v1.ListRegistryPluginsReply".into(),
+                under_way.encode_to_vec(),
+            ))
+        });
+    let install = json!({"listing": "acme/ops", "version": "0.3.0", "registry": "community",
+                         "note": "The ops plugin."});
+    let (_, said, _) = rpc(
+        &app,
+        Some(&admin),
+        &[],
+        call("dashboard__install_plugin", install.clone()),
+    )
+    .await;
+    assert_eq!(structured(&said)["outcome"], "unchanged", "{said}");
+    assert_eq!(structured(&said)["already_recorded"], true, "{said}");
+    assert_eq!(structured(&said)["data"]["state"], "installing", "{said}");
+    let installed = meridian_domain::v1::PluginInstall {
+        state: meridian_domain::v1::PluginInstallState::Installed as i32,
+        ..job
+    };
+    app.admin
+        .sign_in
+        .bus
+        .serve(crate::registry::INSTALL_PLUGIN, move |_| {
+            Ok((
+                "meridian.v1.PluginInstall".into(),
+                installed.encode_to_vec(),
+            ))
+        });
+    let (_, said, _) = rpc(
+        &app,
+        Some(&admin),
+        &[],
+        call("dashboard__install_plugin", install),
+    )
+    .await;
+    assert_eq!(structured(&said)["outcome"], "unchanged", "{said}");
+    assert_eq!(structured(&said)["already_recorded"], true, "{said}");
+
     // A plugin's admin, who is no deployment admin, updates only where the
     // roles are unchanged: a widening is refused before anything is sent.
     let (app, heard) = area_app(area_records(&[("custody", AccessLevel::Admin)], false));

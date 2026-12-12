@@ -238,7 +238,7 @@ pub static SPECS: &[Spec] = &[
     spec(
         "install_plugin",
         "Install a plugin from a registry",
-        "install a listed version, as the Install sheet does, with a note: its floor checked, one resolution counted by the platform, its image and referrers copied into this deployment's registry by digest and verified against the platform's keys -- the listing statement, the provenance, the signer and the declaration -- and recorded with its listing and source registry; any check that fails refuses it, naming the check. Install launches nothing: dashboard__launch_plugin does.",
+        "install a listed version, as the Install sheet does, with a note: its floor checked, one resolution counted by the platform, its image and referrers copied into this deployment's registry by digest and verified against the platform's keys -- the listing statement, the provenance, the signer and the declaration -- and recorded with its listing and source registry; any check that fails refuses it, naming the check. Answered once started, as a job dashboard__read_registry_plugin follows; a version installed already, or a job already under way, is answered as it stands with already_recorded, nothing made. Install launches nothing: dashboard__launch_plugin does.",
         install_schema,
     ),
     spec(
@@ -2730,6 +2730,31 @@ impl Context<'_> {
         if !problems.is_empty() {
             return (problems.refusal(), DEPLOYMENT_ADMIN.into());
         }
+        // The job under way before this start, if any: a start answered
+        // with it made nothing (review-d4-pr1 F11).
+        let under_way = crate::registry::listings(
+            self.app,
+            &self.caller.subject,
+            meridian_domain::v1::ListRegistryPluginsRequest {
+                listing: request.listing.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .ok()
+        .and_then(|reply| {
+            reply
+                .listings
+                .into_iter()
+                .find(|l| l.listing == request.listing)
+        })
+        .and_then(|listing| {
+            listing.install_jobs.into_iter().find(|job| {
+                job.version == request.version
+                    && job.state == meridian_domain::v1::PluginInstallState::Installing as i32
+            })
+        })
+        .map(|job| job.started_at_ns);
         // A job (v32 item 20): answered once started; read_registry_plugin
         // shows it under way, then ended or failed.
         match self
@@ -2741,15 +2766,24 @@ impl Context<'_> {
             )
             .await
         {
+            // Installed already, or the job under way answered as it
+            // stands: nothing made, `already_recorded` (M3 12.2 row 11).
+            Ok(install)
+                if install.state == meridian_domain::v1::PluginInstallState::Installed as i32
+                    || under_way == Some(install.started_at_ns) =>
+            {
+                (
+                    json!({
+                        "outcome": "unchanged",
+                        "already_recorded": true,
+                        "data": crate::registry::install_jobs::install_json(&install),
+                    }),
+                    DEPLOYMENT_ADMIN.into(),
+                )
+            }
             Ok(install) => (
                 json!({
-                    "outcome": if install.state
-                        == meridian_domain::v1::PluginInstallState::Installed as i32
-                    {
-                        "unchanged"
-                    } else {
-                        "made"
-                    },
+                    "outcome": "made",
                     "data": crate::registry::install_jobs::install_json(&install),
                 }),
                 DEPLOYMENT_ADMIN.into(),
