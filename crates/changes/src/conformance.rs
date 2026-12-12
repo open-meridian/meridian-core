@@ -119,11 +119,10 @@ fn the_stores_own_writes_name_their_writer_and_are_fenced(
         !names.is_empty(),
         "conformance (T1): the store's hook names none of its writes"
     );
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_nanos())
-        .unwrap_or_default();
-    let application = format!("conformance-{}-{nanos}", std::process::id());
+    // Its own among the connections open now: this process's, and its nth.
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let application = format!("conformance-{}-{opened}", std::process::id());
     let epoch = store.open(&application);
     assert!(epoch > 0, "conformance: the writer adopted no epoch");
     store.changes();
