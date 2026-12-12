@@ -360,3 +360,25 @@ async fn a_late_lower_level_after_final_is_the_final_fill() {
     assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
     assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
 }
+
+/// Review F6: a bust naming the matched fill the book superseded by its
+/// move to final busts the live fill it stands on: nothing stays filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bust_naming_a_moved_fills_earlier_level_busts_the_live_fill() {
+    let w = wired();
+    let placement = placed(&w).await;
+    let mut fact = fill(&placement.placement_id, "4", "MV:6");
+    fact.finality = at(FinalityLevel::Matched);
+    let matched = execute(&w, &fact).await.unwrap().execution.unwrap();
+    fact.finality = at(FinalityLevel::Final);
+    execute(&w, &fact).await.unwrap();
+    let mut bust = fill(&placement.placement_id, "0", "MV:6:busted");
+    bust.supersedes = matched.execution_id;
+    execute(&w, &bust).await.unwrap();
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+    let q = quantities(&order_now(&w, &placement.order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+}

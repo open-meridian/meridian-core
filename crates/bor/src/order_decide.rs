@@ -3921,6 +3921,7 @@ pub fn report_execution(
         cross_rate_source: request.cross_rate_source,
         ..execution_of(book, ctx, request, entered)?
     };
+    execution.supersedes = live_tip(book, &execution.supersedes);
     // A repeat of a fact already applied, by the venue's identifiers, is
     // recognised and answered as it stands (requirement 14).
     if !execution.venue_execution_id.is_empty() {
@@ -4455,6 +4456,32 @@ fn live_under<'a>(
     live.into_iter().max_by_key(|held| at(held))
 }
 
+/// What a bust or a correction supersedes, where it names a fill the book
+/// itself superseded by a finality move -- the same sender and venue
+/// execution ID (ruling (a)): the live fill along that move, the one its
+/// position stands on (review F6). A plugin names the only execution it
+/// asked for; the book made the move. Any other ID, as named.
+fn live_tip(book: &Book, named: &str) -> String {
+    let mut at = named;
+    while let Some(held) = book.ledger.executions.get(at) {
+        let Some(next) = held.superseded_by.as_deref() else {
+            break;
+        };
+        match book.ledger.executions.get(next) {
+            Some(later)
+                if later.sender == held.sender
+                    && !later.execution.venue_execution_id.is_empty()
+                    && later.execution.venue_execution_id == held.execution.venue_execution_id
+                    && !later.is_bust() =>
+            {
+                at = next
+            }
+            _ => break,
+        }
+    }
+    at.to_string()
+}
+
 /// A fact on no placement and no order whose (sender, venue execution ID)
 /// the book holds live as a fill a person accepted onto an order (W11.23):
 /// that fill, whose finality move it is (v32.10 condition 1; review F1). A
@@ -4601,20 +4628,22 @@ fn report_unmatched(
     request: &ReportExecutionRequest,
     bust: bool,
 ) -> Result<Made> {
-    let superseded = (!request.supersedes.is_empty())
-        .then(|| book.ledger.executions.get(&request.supersedes))
+    let supersedes = live_tip(book, &request.supersedes);
+    let superseded = (!supersedes.is_empty())
+        .then(|| book.ledger.executions.get(&supersedes))
         .flatten();
     if superseded.is_some_and(|held| held.execution.state == ExecutionState::Matched as i32) {
         return Err(malformed(
             &["placement_id"],
             format!(
-                "execution {} is on a placement: a bust or correction of it names that placement",
-                request.supersedes
+                "execution {supersedes} is on a placement: a bust or correction of it names that \
+                 placement"
             ),
         ));
     }
     let sender = ctx.instance_id.clone();
     let mut execution = execution_of(book, ctx, request, false)?;
+    execution.supersedes = supersedes;
     // The venue's client order ID (FIX 11), which FIX requires back on BN and
     // Q (approved 2026-10-13).
     execution.venue_client_order_id = request.venue_client_order_id.clone();
