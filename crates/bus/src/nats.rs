@@ -373,21 +373,26 @@ async fn heartbeat(client: async_nats::Client) {
         {
             continue;
         }
-        // This one back, past any a slow server handed back late.
-        let heard = tokio::time::timeout(UNANSWERED, async {
-            while let Some(message) = back.next().await {
-                if message.payload.as_ref() == sent.to_be_bytes() {
-                    return true;
+        // This one back, past any a slow server handed back late; waited
+        // for from when it left, not from when it was queued.
+        let heard = if taken(&client).await {
+            answered(async {
+                while let Some(message) = back.next().await {
+                    if message.payload.as_ref() == sent.to_be_bytes() {
+                        return true;
+                    }
                 }
-            }
-            false
-        })
-        .await;
+                false
+            })
+            .await
+        } else {
+            None
+        };
         match heard {
-            Ok(true) => {}
+            Some(true) => {}
             // The client is gone, and with it what this watched.
-            Ok(false) => return,
-            Err(_) if client.connection_state() == State::Connected => {
+            Some(false) => return,
+            None if client.connection_state() == State::Connected => {
                 tracing::warn!(
                     server = %client.server_info().server_name,
                     "the broker's server did not answer within {} s: moving to another",
@@ -397,8 +402,40 @@ async fn heartbeat(client: async_nats::Client) {
                     return;
                 }
             }
-            Err(_) => {}
+            None => {}
         }
+    }
+}
+
+/// What the server is waited for, for [`UNANSWERED`] and no longer.
+async fn answered<F: std::future::Future>(waited: F) -> Option<F::Output> {
+    tokio::time::timeout(UNANSWERED, waited).await.ok()
+}
+
+/// Whether what this client has queued for its server has left for it. The
+/// heartbeat's message is queued behind whatever the client was already
+/// sending, and a server still being sent that has been asked nothing yet:
+/// counting its wait from the queueing gave up a connection whose server
+/// was answering, and the client drops what it had not finished writing
+/// when it does, counted by nobody (CI 48930736324, the last of 512
+/// messages). Waited for as long as the server goes on taking bytes, and
+/// [`UNANSWERED`] once it takes none: a server that stopped fills its
+/// socket and takes no more.
+async fn taken(client: &async_nats::Client) -> bool {
+    let written = || client.statistics().out_bytes.load(Ordering::Relaxed);
+    let left = client.flush();
+    tokio::pin!(left);
+    let mut before = written();
+    loop {
+        // An error is the client gone, which the wait for the message says.
+        if answered(&mut left).await.is_some() {
+            return true;
+        }
+        let now = written();
+        if now == before {
+            return false;
+        }
+        before = now;
     }
 }
 
