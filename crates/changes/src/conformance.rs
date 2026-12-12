@@ -111,6 +111,17 @@ fn not_idle(client: &mut Client, application_name: &str) -> i64 {
         .get(0)
 }
 
+/// How many connections are named `application_name`, in any state.
+fn connections(client: &mut Client, application_name: &str) -> i64 {
+    client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+            &[&application_name],
+        )
+        .expect("conformance: the server's sessions are read")
+        .get(0)
+}
+
 /// Each of the store's own writes by its writer commits under the writer's
 /// epoch with the deployment's time, never 0, and gives its connection back
 /// idle; after another writer takes the store over, each by the deposed
@@ -130,6 +141,14 @@ fn the_stores_own_writes_name_their_writer_and_are_fenced(
     let application = format!("conformance-{}-{opened}", std::process::id());
     let epoch = store.open(&application);
     assert!(epoch > 0, "conformance: the writer adopted no epoch");
+    // The writer's own connections carry the name, as the hook's URL gave it
+    // (review A1c N5): were the store's path to the database to drop or
+    // replace it, the idle check below would count none of its writes.
+    assert!(
+        connections(client, &application) > 0,
+        "conformance (rule 2): no connection of the store's writer is named {application}, so the idle check \
+         could not see its writes"
+    );
     store.changes();
     for name in &names {
         if let Err(refused) = store.write(name) {
