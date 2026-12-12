@@ -722,3 +722,82 @@ fn a_raise_sent_but_not_yet_run_cannot_land_after_its_read_back() {
     );
     assert!(!answered, "the raise was never run before its read-back");
 }
+
+/// A login of the test's own holding EXECUTE on the schema's functions and
+/// no right on any table: the restore's login (the restore orchestrator 5.1,
+/// 9.5: "no table grants"), and the shape every component's login has on
+/// the record. Dropped with what it was granted.
+struct ExecuteOnly {
+    admin: String,
+    name: String,
+    url: String,
+}
+
+const EXECUTE_ONLY_PASSWORD: &str = "execute-only-test";
+
+impl ExecuteOnly {
+    fn on(url: &str, schema: &str) -> Self {
+        let name = format!("own_execute_{}", unique());
+        let mut admin = client(url);
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD '{EXECUTE_ONLY_PASSWORD}';
+                 GRANT USAGE ON SCHEMA {schema} TO {name};
+                 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO {name};"
+            ))
+            .unwrap();
+        Self {
+            admin: url.to_string(),
+            name,
+            url: url.to_string(),
+        }
+    }
+
+    fn client(&self) -> postgres::Client {
+        let mut config: postgres::Config = self.url.parse().unwrap();
+        config.user(&self.name).password(EXECUTE_ONLY_PASSWORD);
+        config.connect(postgres::NoTls).unwrap()
+    }
+}
+
+impl Drop for ExecuteOnly {
+    fn drop(&mut self) {
+        let name = &self.name;
+        if let Ok(mut admin) = postgres::Client::connect(&self.admin, postgres::NoTls) {
+            let _ = admin.batch_execute(&format!(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}';
+                 DROP OWNED BY {name}; DROP ROLE {name};"
+            ));
+        }
+    }
+}
+
+/// review-b1-pr1 N1; the restore orchestrator 5.1, 9.5: a login holding
+/// EXECUTE and no table right reads the record's generation, raises it from
+/// what it read, and reads the raise back; it reads no table itself.
+#[test]
+fn a_login_holding_execute_only_reads_raises_and_reads_back() {
+    use meridian_changes::generation::{call, generation, landed, Raise};
+    let (url, _store) = store_at("own_execute_only");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    let mut caller = login.client();
+    let read = generation(&mut caller).expect("the generation, read through its function");
+    assert_eq!(read, 1);
+    assert_eq!(
+        call(&mut caller, "restore", Some("RST-1"), read, 2),
+        Raise::Won(2)
+    );
+    assert_eq!(
+        landed(&mut caller, 2, None),
+        Ok(true),
+        "read back through its function"
+    );
+    assert_eq!(landed(&mut caller, 3, None), Ok(false));
+    let read = caller.query_one("SELECT generation FROM ownership_generation", &[]);
+    assert_eq!(
+        read.err().and_then(|failed| failed.code().cloned()),
+        Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+        "the login reads no table of the record"
+    );
+}

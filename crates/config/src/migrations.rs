@@ -243,6 +243,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0036_ownership.sql"),
         then: None,
     },
+    Migration {
+        version: 38,
+        name: "ownership_read_back",
+        sql: include_str!("../migrations/0038_ownership_read_back.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

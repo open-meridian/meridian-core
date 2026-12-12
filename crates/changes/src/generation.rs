@@ -101,10 +101,11 @@ pub fn call(
 /// The call's statement, as its errors name it.
 const CALLED: &str = "the raise (SELECT ownership_raise_generation)";
 
-/// The record's generation now.
+/// The record's generation now, read through its function: a caller's
+/// login holds no right on the record's tables (review-b1-pr1 F1, N1).
 pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error> {
     let held: i32 = client
-        .query_one("SELECT generation FROM ownership_generation", &[])?
+        .query_one("SELECT ownership_generation_read()", &[])?
         .get(0);
     // The column's CHECK holds it at 1 or more.
     Ok(u32::try_from(held).unwrap_or_default())
@@ -117,11 +118,13 @@ pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error>
 /// ([`session`]), and is ended first, waiting at most
 /// [`SESSION_ENDS_WITHIN`] for it to go: a raise sent and not yet run then
 /// never runs, and one that ran has committed or rolled back (review-b1-pr1
-/// F5). The row is read `FOR SHARE` then, which waits for a raise still in
-/// flight on another session to settle, within the session's statement
-/// timeout. The change row is read in a statement of its own after, so it
-/// sees what that raise committed (M2 2.3: hold nothing until it has). Any
-/// error, a timeout too, leaves the raise not known and names the statement.
+/// F5). The read-back function reads the row `FOR SHARE` then, which waits
+/// for a raise still in flight on another session to settle, within the
+/// session's statement timeout, and the change row in a statement of its own
+/// after, so it sees what that raise committed (M2 2.3: hold nothing until
+/// it has). A function, because FOR SHARE needs UPDATE on the table and a
+/// caller's login holds no right on it (review-b1-pr1 N1). Any error, a
+/// timeout too, leaves the raise not known and names the statement.
 pub fn landed(
     client: &mut postgres::Client,
     generation: u32,
@@ -131,28 +134,12 @@ pub fn landed(
         end(client, lost)?;
     }
     let floor = i64::from(generation);
-    let held: i32 = client
-        .query_one("SELECT generation FROM ownership_generation FOR SHARE", &[])
-        .map_err(|failed| {
-            format!(
-                "the read-back's read of the record (SELECT ... FOR SHARE): {}",
-                said(&failed)
-            )
-        })?
-        .get(0);
-    if i64::from(held) < floor {
-        return Ok(false);
-    }
     client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM ownership_change
-                             WHERE what = 'generation' AND became = $1::bigint::text)",
-            &[&floor],
-        )
+        .query_one("SELECT ownership_raise_landed($1)", &[&floor])
         .map(|row| row.get(0))
         .map_err(|failed| {
             format!(
-                "the read-back's read of the change row (SELECT ... FROM ownership_change): {}",
+                "the read-back (SELECT ownership_raise_landed: the row FOR SHARE, then the change row): {}",
                 said(&failed)
             )
         })
