@@ -3090,6 +3090,53 @@ fn every_refusal_reason_with_a_fixed_retry_after_carries_the_tables_figure() {
     assert!(fixed > 0, "the table fixes a retry-after for some reason");
 }
 
+/// A component's refusal with a status and a retry-after -- bor's placement
+/// not yet made, a commit refused by a fenced writer, the agent token's
+/// catalogue unread (`meridian_bus::refusal_status_retrying`) -- reaches the
+/// plugin with that retry-after beside its status, and no reason; one with
+/// no retry-after carries none.
+#[test]
+fn a_status_refusals_retry_after_reaches_the_plugin_beside_its_status() {
+    let carried = |detail: String| {
+        let status = super::refused(meridian_bus::BusError::HandlerFailed {
+            topic: "platform.book.command.record-entry".into(),
+            detail,
+        });
+        let bytes = status
+            .metadata()
+            .get_bin(crate::REFUSAL_METADATA)
+            .expect("a refusal")
+            .to_bytes()
+            .expect("base64 on the wire");
+        let refusal = Refusal::decode(bytes.as_ref()).expect("a Refusal");
+        (status.code(), refusal.reason, refusal.retry_after_seconds)
+    };
+    assert_eq!(
+        carried(meridian_bus::refusal_status_retrying(
+            meridian_bus::RefusalStatus::Unavailable,
+            5,
+            "the placement is not made yet; ask again"
+        )),
+        (Code::Unavailable, 0, 5)
+    );
+    assert_eq!(
+        carried(meridian_bus::refusal_with_status(
+            meridian_bus::RefusalStatus::Unavailable,
+            &[],
+            "the deployment keeps no more clients"
+        )),
+        (Code::Unavailable, 0, 0)
+    );
+    assert_eq!(
+        carried(meridian_bus::refusal_with_status(
+            meridian_bus::RefusalStatus::InvalidArgument,
+            &["quantity".into()],
+            "an order states exactly one"
+        )),
+        (Code::InvalidArgument, 0, 0)
+    );
+}
+
 /// The two reasons whose status the contract's refusals table changed from
 /// the hand-kept match it replaced (ABORTED there), held by value rather
 /// than against the table. No component's refusal reaches a plugin with
