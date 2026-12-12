@@ -40,7 +40,7 @@ use crate::accounts::Accounts as _;
 use crate::admin::App;
 use crate::delegation::{
     CallsOf, Client, Covers, Delegation, DelegationChange, DelegationStore, Delegations, Grant,
-    InMemory, Refusal as Refused, Resource, Token, ToolCall, DAY_NS,
+    InMemory, Refusal as Refused, Registration, Resource, Token, ToolCall, DAY_NS,
 };
 use crate::plugins::Plugins;
 use crate::records::RecordsCache;
@@ -1228,5 +1228,78 @@ async fn the_consent_page_never_shows_the_stores_words_when_the_persons_delegati
     let connect_url = told_to_connect(&h).await;
     *table.away.lock().unwrap() = "of_person";
     let (status, page) = signed_in_at(&h.app, &connect_url).await;
+    refused_for_now(status, &page);
+}
+
+// ── A registered client's two error pages (C3 part 6) ─────────────────────
+
+/// A client registered as the CLI registers, coming back to `BACK`.
+async fn registered(h: &Harness) -> String {
+    let asked = Registration {
+        name: "meridian on ada-laptop".into(),
+        redirect_uris: vec![BACK.into()],
+        software_id: "meridian-cli".into(),
+    };
+    let client = h.app.delegations.register(asked, now()).await.unwrap();
+    client.expect("registered").client_id
+}
+
+const BACK: &str = "http://127.0.0.1:53682/callback";
+
+/// Where a registered client sends the person to authorise it.
+fn authorising(client_id: &str) -> String {
+    let encoded = |value: &str| -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                other => format!("%{other:02X}"),
+            })
+            .collect()
+    };
+    format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+         &code_challenge_method=S256&state=st-1&resource={}",
+        encoded(BACK),
+        encoded(&format!("https://{DASHBOARD}/terminal")),
+    )
+}
+
+/// `/oauth/authorize`, the client unread: the store is away in the fixed
+/// sentence, never what its driver said.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authorisation_whose_client_is_unread_never_shows_the_stores_words() {
+    let table = Arc::new(Switched::default());
+    let h = harness_keeping(Delegations::keeping(
+        Arc::clone(&table) as Arc<dyn DelegationStore>
+    ))
+    .await;
+    let client_id = registered(&h).await;
+    *table.away.lock().unwrap() = "client";
+    let (status, _, page) = get(&h.app, &authorising(&client_id)).await;
+    refused_for_now(status, &page);
+}
+
+/// The consent to a registered client, not kept at Allow: the store is
+/// away in the fixed sentence, never what its driver said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_to_a_registered_client_not_kept_never_shows_the_stores_words() {
+    let table = Arc::new(Switched::default());
+    let h = harness_keeping(Delegations::keeping(
+        Arc::clone(&table) as Arc<dyn DelegationStore>
+    ))
+    .await;
+    let client_id = registered(&h).await;
+    let (request, confirm, _) = consenting(&h.app, &authorising(&client_id)).await;
+    *table.away.lock().unwrap() = "grant";
+    let (status, _, page) = post(
+        &h.app,
+        "/oauth/authorize",
+        format!("request={request}&confirm={confirm}&decision=allow&covers=everything&days=30"),
+    )
+    .await;
     refused_for_now(status, &page);
 }
