@@ -512,8 +512,11 @@ impl Spec {
     }
 
     /// Raise the epoch of the partition and its control partition, and
-    /// record who raised it and why, in `tx`: answer the epoch.
-    fn raise(
+    /// record who raised it and why, in `tx`: answer the epoch. The
+    /// captured stores' one raise: a takeover's ([`Spec::take_over`], once
+    /// it has ended the deposed writers) and a new timeline's
+    /// ([`Spec::follow_timeline`]).
+    pub fn raise(
         &self,
         tx: &mut postgres::Transaction<'_>,
         by: &crate::TookOver,
