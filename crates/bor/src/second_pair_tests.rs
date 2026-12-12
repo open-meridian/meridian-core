@@ -34,7 +34,6 @@ fn decision(order_id: &str, decision: ApprovalDecision, key: &str) -> DecideAppr
         decision: decision as i32,
         reason: "within the desk's limit".into(),
         idempotency_key: key.into(),
-        ..Default::default()
     }
 }
 
@@ -111,6 +110,197 @@ async fn awaiting_approval(w: &Wired, requirer: &'static str) -> Order {
     .await
     .unwrap();
     order
+}
+
+/// An order PM proposed, blocked by a check, on an account that waits for
+/// no compliance check.
+async fn blocked(w: &Wired) -> Order {
+    let order = propose(w, &buy("10")).await.unwrap();
+    order_command(
+        w,
+        RECORD_CHECK,
+        "meridian.v1.RecordCheckRequest",
+        &RecordCheckRequest {
+            order_id: order.order_id.clone(),
+            verdict: CheckVerdict::Block as i32,
+            ..Default::default()
+        },
+        &person(ADMIN),
+    )
+    .await
+    .unwrap();
+    order
+}
+
+// ── T22: maker is not checker, on approvals (8.2 rule 2; 8.3) ───────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t22_with_the_gate_on_an_approval_follows_8_3s_rows() {
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = awaiting_approval(&w, ADMIN).await;
+    let before = entries(&w).len();
+    // Row 3a: P, the order's maker, makes it from their own prepared change.
+    let own = Gated {
+        actor: PM,
+        gate: true,
+        preparer: Some(PM),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-3a");
+    assert_eq!(
+        reason(approve(&w, &own, &request)),
+        Some(RefusalReason::MakerIsChecker)
+    );
+    // P makes it from Q's: P made the order version.
+    let maker = Gated {
+        actor: PM,
+        gate: true,
+        preparer: Some(TRADER),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-maker");
+    assert_eq!(
+        reason(approve(&w, &maker, &request)),
+        Some(RefusalReason::MakerIsChecker)
+    );
+    // Row 3b: Q prepares it and Q makes it.
+    let self_prepared = Gated {
+        actor: TRADER,
+        gate: true,
+        preparer: Some(TRADER),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-3b");
+    assert_eq!(
+        reason(approve(&w, &self_prepared, &request)),
+        Some(RefusalReason::MakerIsChecker)
+    );
+    // Row 3c: Q approves directly, no prepared change.
+    let direct = Gated {
+        actor: TRADER,
+        gate: true,
+        preparer: None,
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-3c");
+    assert_eq!(
+        reason(approve(&w, &direct, &request)),
+        Some(RefusalReason::SecondPairRequired)
+    );
+    // Nothing recorded for any refusal (rule 4).
+    assert_eq!(entries(&w).len(), before);
+    // Row 3: P prepared it, Q makes it: recorded.
+    let other = Gated {
+        actor: TRADER,
+        gate: true,
+        preparer: Some(PM),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-3");
+    approve(&w, &other, &request).unwrap();
+    assert_eq!(entries(&w).len(), before + 1);
+    assert!(!holds(
+        &order_now(&w, &order.order_id),
+        OrderCondition::ApprovalRequired
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t22_with_the_gate_on_whoever_required_the_approval_does_not_approve() {
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = awaiting_approval(&w, ADMIN).await;
+    let requirer = Gated {
+        actor: ADMIN,
+        gate: true,
+        preparer: Some(PM),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-req");
+    assert_eq!(
+        reason(approve(&w, &requirer, &request)),
+        Some(RefusalReason::MakerIsChecker)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t22_with_the_gate_on_the_requester_of_the_versions_change_does_not_approve() {
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = awaiting_approval(&w, ADMIN).await;
+    // TRADER's amendment makes the version being approved.
+    order_command(
+        &w,
+        REQUEST_ORDER_CHANGE,
+        "meridian.v1.RequestOrderChangeRequest",
+        &RequestOrderChangeRequest {
+            order_id: order.order_id.clone(),
+            change: Some(OrderChange {
+                kind: OrderChangeKind::Amend as i32,
+                limit_price: usd("101"),
+                ..Default::default()
+            }),
+            reason: "a tighter limit".into(),
+            ..Default::default()
+        },
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+    let changer = Gated {
+        actor: TRADER,
+        gate: true,
+        preparer: Some(PM),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-chg");
+    assert_eq!(
+        reason(approve(&w, &changer, &request)),
+        Some(RefusalReason::MakerIsChecker)
+    );
+    // Someone who neither made the version nor required it approves.
+    let checker = Gated {
+        actor: "local|checker",
+        gate: true,
+        preparer: Some(TRADER),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-ok");
+    approve(&w, &checker, &request).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t22_with_the_gate_on_a_self_override_is_refused_and_another_persons_recorded() {
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = blocked(&w).await;
+    let own = Gated {
+        actor: PM,
+        gate: true,
+        preparer: Some(TRADER),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Override, "t22-ovr-own");
+    assert_eq!(
+        reason(approve(&w, &own, &request)),
+        Some(RefusalReason::MakerIsChecker)
+    );
+    let other = Gated {
+        actor: TRADER,
+        gate: true,
+        preparer: Some(PM),
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Override, "t22-ovr-other");
+    approve(&w, &other, &request).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t22_with_the_gate_off_a_self_approval_and_a_self_override_are_recorded() {
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = awaiting_approval(&w, PM).await;
+    let off = Gated {
+        actor: PM,
+        gate: false,
+        preparer: None,
+    };
+    let request = decision(&order.order_id, ApprovalDecision::Approve, "t22-off");
+    approve(&w, &off, &request).unwrap();
+    let blocked = blocked(&w).await;
+    let request = decision(&blocked.order_id, ApprovalDecision::Override, "t22-off-ovr");
+    approve(&w, &off, &request).unwrap();
 }
 
 // ── T23's book half: any gated act (8.2 rule 1) ─────────────────────────────
