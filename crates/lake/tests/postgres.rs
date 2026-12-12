@@ -16700,12 +16700,5 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
     );
 }
 
-/// S7's conformance clause: the shared store suite
-/// (`meridian_changes::conformance`), on this store's database.
-#[test]
-fn the_store_passes_the_shared_suite() {
-    // Migrated first: the suite runs on the store's own database as it serves.
-    drop(store());
-    let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
-    meridian_changes::conformance::suite(&url, None);
-}
+#[path = "postgres/conformance.rs"]
+mod conformance;
