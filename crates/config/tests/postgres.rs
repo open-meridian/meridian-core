@@ -2957,6 +2957,156 @@ fn a_deposed_conductors_commit_is_refused_after_a_takeover_and_takes_no_sequence
     assert_eq!(numbered, vec![(2, 1), (3, 2)]);
 }
 
+/// The `config` partition's changes after `after`: (epoch, time), and its
+/// last sequence.
+fn config_changes_after(url: &str, after: i64) -> (Vec<(i64, i64)>, i64) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let rows = client
+        .query(
+            "SELECT epoch, committed_at_ns FROM config_change
+              WHERE partition = 'config' AND sequence > $1 ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap();
+    let last: i64 = client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM config_change WHERE partition = 'config'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    (
+        rows.iter().map(|row| (row.get(0), row.get(1))).collect(),
+        last,
+    )
+}
+
+/// Review A1 F1: a launch begun, ended and acknowledged, a version
+/// retired and a catalogue recorded are writes to captured tables like any
+/// other: each names its writer's epoch and the deployment's time in its
+/// own transaction, so a deposed conductor's is refused (FENCED) and the
+/// current one's changes carry its epoch and a time, never 0.
+#[test]
+fn every_launch_and_catalogue_write_names_its_writer_and_is_fenced_after_a_takeover() {
+    use meridian_domain::v1::{PluginPull, PullAcknowledgement};
+    use meridian_pb::v1::{Catalogue, DatasetDeclaration};
+    let (url, writer) = store_at("fence_named");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert!(writer
+        .record_plugin_version(&version("snaptrade", "0.1.0"))
+        .unwrap());
+    assert!(writer
+        .record_plugin_version(&version("snaptrade", "0.2.0"))
+        .unwrap());
+    let author = Author {
+        by: "local|ada".into(),
+        delegation: String::new(),
+        client: String::new(),
+        note: "a test".into(),
+        prepared_call_id: String::new(),
+    };
+    let ending = Ending {
+        prepared_call_id: Default::default(),
+        state: PluginLaunchState::Stopped,
+        by: "local|ada".into(),
+        delegation: String::new(),
+        client: String::new(),
+        note: "a test".into(),
+        at_ns: 3,
+        failure: String::new(),
+    };
+    let catalogue = |key: &str| Catalogue {
+        datasets: vec![DatasetDeclaration {
+            key: key.into(),
+            vendor: "Coinbase".into(),
+            data_types: vec!["meridian.v1.Price".into()],
+            modes: vec![1],
+            ..Default::default()
+        }],
+    };
+    let acknowledgement = PullAcknowledgement {
+        pull: Some(PluginPull {
+            listing: "open-meridian/snaptrade".into(),
+            version: "0.1.0".into(),
+            pulled_at_ns: 9,
+            ..Default::default()
+        }),
+        acknowledged_by: "local|ada".into(),
+        acknowledged_at_ns: 10,
+        note: "Kept.".into(),
+        ..Default::default()
+    };
+    let (_, before) = config_changes_after(&url, 0);
+    assert!(writer.begin_launch(&launch("snaptrade-1"), "").unwrap());
+    assert!(writer.begin_launch(&launch("snaptrade-2"), "").unwrap());
+    assert!(writer.end_launch("snaptrade-2", &ending).unwrap().is_some());
+    assert!(writer
+        .acknowledge_pull("snaptrade-1", &acknowledgement)
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .retire_plugin_version("snaptrade", "0.2.0", &author, 4)
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .record_catalogue("snaptrade-1", &catalogue("daily"), 5)
+        .unwrap());
+    let (stamped, _) = config_changes_after(&url, before);
+    assert_eq!(stamped.len(), 6, "one change each: {stamped:?}");
+    // Each wrong thing said at once, red first: the time and the fence.
+    let mut wrong = Vec::new();
+    if !stamped.iter().all(|&(epoch, at)| epoch == 1 && at != 0) {
+        wrong.push(format!(
+            "every change the writer's epoch and a time: {stamped:?}"
+        ));
+    }
+
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(
+        standby
+            .take_over(&meridian_changes::TookOver::unnamed("a test"))
+            .unwrap(),
+        2
+    );
+    let (_, held) = config_changes_after(&url, 0);
+    let mut fenced = |what: &str, refused: Option<meridian_config::store::StoreError>| match refused
+    {
+        None => wrong.push(format!("{what}: a deposed writer's write was kept")),
+        Some(refused) if !refused.to_string().contains(meridian_changes::FENCED) => {
+            wrong.push(format!("{what}: {refused}"))
+        }
+        Some(_) => {}
+    };
+    fenced(
+        "begin_launch",
+        writer.begin_launch(&launch("snaptrade-3"), "").err(),
+    );
+    fenced(
+        "acknowledge_pull",
+        writer
+            .acknowledge_pull("snaptrade-1", &acknowledgement)
+            .err(),
+    );
+    fenced("end_live", writer.end_launch("snaptrade-1", &ending).err());
+    fenced(
+        "retire_plugin_version",
+        writer
+            .retire_plugin_version("snaptrade", "0.1.0", &author, 6)
+            .err(),
+    );
+    fenced(
+        "record_catalogue",
+        writer
+            .record_catalogue("snaptrade-1", &catalogue("hourly"), 7)
+            .err(),
+    );
+    let now = config_changes_after(&url, 0).1;
+    if now != held {
+        wrong.push(format!("nothing of them committed: {held} became {now}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn an_administrative_acts_record_is_kept_as_written() {
     // Audit logging (ruling 1084; step 3b part 4): every change table, the
