@@ -646,25 +646,35 @@ impl PostgresStore {
 
     /// The expand's sender backfill (M8 3.8 step 3): every entry kept
     /// before its sender was, its sender from its cause's instance -- the
-    /// book's own keys `book` -- each account's in batches of `batch`, every
+    /// book's own entries `book`, as the book keeps them from the expand on:
+    /// a book-shaped key, or a cause naming `book_member`, the book member's
+    /// instance (review F10) -- `only` those accounts where named, each
+    /// account's in batches of `batch`, every
     /// batch in its own transaction under its account's partition lock, as
     /// a command's commit takes it. Left empty: an entry whose cause names no
-    /// instance, and one whose (account, sender, key) or (account, sender,
-    /// message) another entry already holds (a re-send across the upgrade
-    /// with other bytes). The empty-sender match answers both until N+1.
-    /// Says how many were filled and how many left.
+    /// instance or cannot be read, and one whose (account, sender, key) or
+    /// (account, sender, message) another entry already holds (a re-send
+    /// across the upgrade with other bytes). The empty-sender match answers
+    /// both until N+1. Says how many were filled, how many left, and how
+    /// many accounts were skipped until the next start.
     ///
     /// TODO(contract-32 freeze, row 26): journal `SenderBackfilled` on
     /// `~control` per partition, naming what was filled and the rows left
     /// (3.8 step 4); the record has no message until the freeze rules it.
-    pub fn backfill_senders(&self, only: Option<&str>, batch: i64) -> Result<(usize, usize)> {
+    pub fn backfill_senders(
+        &self,
+        only: Option<&[String]>,
+        batch: i64,
+        book_member: &str,
+    ) -> Result<(usize, usize, usize)> {
         let mut conn = self.conn()?;
         let due: Vec<String> = transaction::read(&mut conn, unavailable, |looking| {
             meridian_changes::serving::unbounded(looking).map_err(unavailable)?;
             Ok(looking
                 .query(
-                    "SELECT DISTINCT account_id FROM book_entry
-                      WHERE sender = '' AND ($1::text IS NULL OR account_id = $1)",
+                    "SELECT account_id FROM book_entry
+                      WHERE sender = '' AND ($1::text[] IS NULL OR account_id = ANY($1))
+                      GROUP BY account_id ORDER BY account_id COLLATE \"C\"",
                     &[&only],
                 )
                 .map_err(unavailable)?
@@ -673,81 +683,147 @@ impl PostgresStore {
                 .collect())
         })?;
         drop(conn);
-        let (mut filled, mut left) = (0, 0);
+        // One account's failure -- its batch's transaction, or its move
+        // while the batch waited for its partition's lock -- is counted and
+        // skipped, never the end of the run; the next start takes it again
+        // (review F12; 1051).
+        let (mut counts, mut skipped) = ((0, 0), 0);
         for account in due {
-            let mut after = String::new();
-            loop {
-                let mut conn = self.conn()?;
-                let (done, last) = transaction::write(&mut conn, unavailable, |tx| {
-                    meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
-                    let Some(partition) = tx
-                        .query_opt(
-                            "SELECT partition FROM book_account WHERE account_id = $1",
-                            &[&account],
-                        )
-                        .map_err(unavailable)?
-                        .map(|row| row.get::<_, String>(0))
-                    else {
-                        return Ok((true, String::new()));
-                    };
-                    if !self.groups.owns(&partition) {
-                        return Ok((true, String::new()));
-                    }
-                    tx.execute(
-                        "SELECT pg_advisory_xact_lock($1)",
-                        &[&partition_lock(&partition)],
-                    )
-                    .map_err(unavailable)?;
-                    let rows = tx
-                        .query(
-                            "SELECT entry_id, idempotency_key, message_id, cause FROM book_entry
-                              WHERE account_id = $1 AND sender = '' AND entry_id > $2
-                              ORDER BY entry_id COLLATE \"C\" LIMIT $3",
-                            &[&account, &after, &batch],
-                        )
-                        .map_err(unavailable)?;
-                    let mut last = String::new();
-                    for row in &rows {
-                        let (entry_id, key, message): (String, String, String) =
-                            (row.get(0), row.get(1), row.get(2));
-                        let cause: Vec<u8> = row.get(3);
-                        let sender = if crate::store::is_book_key(&key) {
-                            crate::store::BOOK_SENDER.to_string()
-                        } else {
-                            ChangeCause::decode(cause.as_slice())
-                                .map_err(unreadable)?
-                                .instance_id
-                        };
-                        let taken = !sender.is_empty()
-                            && tx
-                                .execute(
-                                    "UPDATE book_entry e SET sender = $2
-                                      WHERE e.entry_id = $1 AND e.sender = ''
-                                        AND NOT EXISTS (
-                                            SELECT 1 FROM book_entry o
-                                             WHERE o.account_id = $3 AND o.sender = $2
-                                               AND ((o.idempotency_key = $4 AND $4 <> '')
-                                                 OR (o.message_id = $5 AND $5 <> '')))",
-                                    &[&entry_id, &sender, &account, &key, &message],
-                                )
-                                .map_err(unavailable)?
-                                == 1;
-                        if taken {
-                            filled += 1;
-                        } else {
-                            left += 1;
-                        }
-                        last = entry_id;
-                    }
-                    Ok(((rows.len() as i64) < batch, last))
-                })?;
-                if done {
-                    break;
-                }
-                after = last;
+            if let Err(failed) = self.backfill_account(&account, batch, book_member, &mut counts) {
+                tracing::warn!(
+                    account,
+                    %failed,
+                    "an account's sender backfill is skipped until the next start"
+                );
+                skipped += 1;
             }
         }
-        Ok((filled, left))
+        Ok((counts.0, counts.1, skipped))
+    }
+
+    /// One account's part of [`Self::backfill_senders`], adding to its
+    /// counts of entries filled and left as each batch commits.
+    fn backfill_account(
+        &self,
+        account: &str,
+        batch: i64,
+        book_member: &str,
+        counts: &mut (usize, usize),
+    ) -> Result<()> {
+        let placed = |tx: &mut Transaction<'_>| -> Result<Option<String>> {
+            Ok(tx
+                .query_opt(
+                    "SELECT partition FROM book_account WHERE account_id = $1",
+                    &[&account],
+                )
+                .map_err(unavailable)?
+                .map(|row| row.get(0)))
+        };
+        let mut after = String::new();
+        loop {
+            let mut conn = self.conn()?;
+            let (done, last, filled, left) = transaction::write(&mut conn, unavailable, |tx| {
+                meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+                let Some(partition) = placed(tx)? else {
+                    return Ok((true, String::new(), 0, 0));
+                };
+                if !self.groups.owns(&partition) {
+                    return Ok((true, String::new(), 0, 0));
+                }
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock($1)",
+                    &[&partition_lock(&partition)],
+                )
+                .map_err(unavailable)?;
+                // Read again under the lock: an account moved meanwhile has
+                // its acts under another partition's lock (review F12).
+                if placed(tx)?.as_deref() != Some(partition.as_str()) {
+                    return Err(StoreError::Unavailable(format!(
+                        "account {account} moved from {partition} while its sender backfill \
+                         waited for that partition's lock"
+                    )));
+                }
+                let rows = tx
+                    .query(
+                        "SELECT entry_id, idempotency_key, message_id, cause FROM book_entry
+                          WHERE account_id = $1 AND sender = '' AND entry_id > $2
+                          ORDER BY entry_id COLLATE \"C\" LIMIT $3",
+                        &[&account, &after, &batch],
+                    )
+                    .map_err(unavailable)?;
+                let (mut filled, mut left, mut last) = (0, 0, String::new());
+                for row in &rows {
+                    let (entry_id, key, message): (String, String, String) =
+                        (row.get(0), row.get(1), row.get(2));
+                    let cause: Vec<u8> = row.get(3);
+                    let sender = if crate::store::is_book_key(&key) {
+                        crate::store::BOOK_SENDER.to_string()
+                    } else {
+                        // A cause it cannot read is left, a gap, as one
+                        // naming no instance is.
+                        match ChangeCause::decode(cause.as_slice()) {
+                            Ok(cause)
+                                if !cause.instance_id.is_empty()
+                                    && cause.instance_id == book_member =>
+                            {
+                                crate::store::BOOK_SENDER.to_string()
+                            }
+                            Ok(cause) => cause.instance_id,
+                            Err(failed) => {
+                                tracing::warn!(
+                                    entry_id,
+                                    %failed,
+                                    "an entry's cause cannot be read: its sender is left empty"
+                                );
+                                String::new()
+                            }
+                        }
+                    };
+                    // Each probe matches its own partial index: (account,
+                    // sender, key) and (account, sender, message).
+                    let held = |tx: &mut Transaction<'_>, column: &str, id: &str| -> Result<bool> {
+                        if id.is_empty() {
+                            return Ok(false);
+                        }
+                        Ok(tx
+                            .query_opt(
+                                &format!(
+                                    "SELECT 1 FROM book_entry
+                                      WHERE account_id = $1 AND sender = $2
+                                        AND {column} = $3 AND {column} <> ''"
+                                ),
+                                &[&account, &sender, &id],
+                            )
+                            .map_err(unavailable)?
+                            .is_some())
+                    };
+                    let taken = !sender.is_empty()
+                        && !held(tx, "idempotency_key", &key)?
+                        && !held(tx, "message_id", &message)?
+                        && tx
+                            .execute(
+                                "UPDATE book_entry SET sender = $2
+                                  WHERE entry_id = $1 AND sender = ''",
+                                &[&entry_id, &sender],
+                            )
+                            .map_err(unavailable)?
+                            == 1;
+                    if taken {
+                        filled += 1;
+                    } else {
+                        left += 1;
+                    }
+                    last = entry_id;
+                }
+                Ok(((rows.len() as i64) < batch, last, filled, left))
+            })?;
+            counts.0 += filled;
+            counts.1 += left;
+            if done {
+                return Ok(());
+            }
+            after = last;
+        }
     }
 
     /// A read's transaction: every record and the heads as of one snapshot.
@@ -1321,8 +1397,9 @@ fn numeric(value: &Option<meridian_pb::v1::Decimal>) -> Option<String> {
 /// the first's reply, another request or another actor refused; then the
 /// key's old forms; then under the (account, sender, message) the same
 /// request answered, another refused. An entry kept before its sender was
-/// (empty) is matched by the same request alone, until N+1 (3.8 step 6). The
-/// book's own acts compare no actor.
+/// (empty) is matched by the same request alone, until N+1 (3.8 step 6); for
+/// a caller of no sender it is in its own scope, so other bytes conflict
+/// (review F14). The book's own acts compare no actor.
 fn repeated(
     tx: &mut Transaction<'_>,
     account_id: &str,
@@ -1373,7 +1450,7 @@ fn repeated_under(
         let held: Vec<u8> = row.get(1);
         let sender: String = row.get(3);
         if held != request {
-            if sender.is_empty() {
+            if sender.is_empty() && !caller.sender.is_empty() {
                 continue;
             }
             return Ok(Some(Err(if column == "message_id" {
@@ -1398,9 +1475,10 @@ fn repeated_under(
 /// A key's old form, kept before the cut-over by the same sender at the new
 /// form's level, is the new form's act (M8 24.1 item 3; review F9): answered
 /// as it was. Part of the key's check, so before the message's (3.9; review
-/// F15). Never an entry of no sender: its request differs, so nothing else
-/// would say it is this sender's (the backfill gives each its sender at
-/// start).
+/// F15). An entry the sender backfill has not reached yet -- one kept before
+/// the expand, its sender still empty -- is the sender's where its cause
+/// names it, as the backfill will make it (review F8): the memory store
+/// answers so.
 // INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 fn repeated_under_old_forms(
     tx: &mut Transaction<'_>,
@@ -1408,14 +1486,23 @@ fn repeated_under_old_forms(
     caller: &crate::store::Caller,
 ) -> Result<Option<Result<Acted>>> {
     for old in &caller.old_keys {
-        let row = tx
-            .query_opt(
-                "SELECT reply, request FROM book_entry
-                  WHERE account_id = $1 AND idempotency_key = $2 AND sender = $3",
+        let rows = tx
+            .query(
+                "SELECT reply, request, sender, cause FROM book_entry
+                  WHERE account_id = $1 AND idempotency_key = $2 AND sender IN ($3, '')
+                  ORDER BY sender DESC",
                 &[&account_id, old, &caller.sender],
             )
             .map_err(unavailable)?;
-        if let Some(row) = row {
+        for row in rows {
+            let sender: String = row.get(2);
+            if sender.is_empty() {
+                let cause: Vec<u8> = row.get(3);
+                let named = ChangeCause::decode(cause.as_slice()).map(|cause| cause.instance_id);
+                if named.ok().as_deref() != Some(caller.sender.as_str()) {
+                    continue;
+                }
+            }
             let held: Vec<u8> = row.get(1);
             if crate::execution_id::held_at_old_forms_level(&held) {
                 return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));

@@ -644,17 +644,22 @@ fn run() -> Result<(), String> {
         // since its latest snapshot of this format reaches the interval --
         // a quiet one, or one upgraded from an older format -- kept now, off
         // the runtime's threads, while the book serves.
+        let book_member = instance_id.clone();
         tokio::task::spawn_blocking(move || {
             match postgres.backfill_snapshots(None) {
                 Ok(kept) => tracing::info!(kept, "the book's snapshots are taken where due"),
                 Err(failed) => tracing::warn!(%failed, "the book's start-up snapshots stopped"),
             }
             // The expand's sender backfill (M8 3.8 step 3): entries kept
-            // before their sender was, each batch under its partition's lock.
-            match postgres.backfill_senders(None, SENDER_BACKFILL_BATCH) {
-                Ok((filled, left)) => {
-                    tracing::info!(filled, left, "entries kept before their sender are filled")
-                }
+            // before their sender was, each batch under its partition's lock;
+            // this member's own, the book's.
+            match postgres.backfill_senders(None, SENDER_BACKFILL_BATCH, &book_member) {
+                Ok((filled, left, skipped)) => tracing::info!(
+                    filled,
+                    left,
+                    skipped,
+                    "entries kept before their sender are filled"
+                ),
                 Err(failed) => tracing::warn!(%failed, "the book's sender backfill stopped"),
             }
         });

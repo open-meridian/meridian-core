@@ -355,3 +355,82 @@ async fn a_refused_act_leaves_no_entry_and_is_counted_once_per_sender_and_instru
         0
     );
 }
+
+/// Review F3 (M8 7.2): the member that writes `~control` puts its held copy
+/// after the commit, so a read between the two sees the head of a pause its
+/// copy does not hold yet. The sequence the gate records is the one its
+/// read held, never a head past it: a covered act decided on that read
+/// records a control sequence below the pause's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_sequence_recorded_is_the_one_the_gates_read_held() {
+    let w = wired();
+    let writer = crate::writer::Writer::new(
+        Arc::clone(&w.store) as Arc<dyn crate::store::Store>,
+        Arc::clone(&w.bus),
+    );
+    // The writer holds `~control` as it stands.
+    tokio::task::block_in_place(|| writer.book(crate::store::CONTROL_ACCOUNT)).unwrap();
+    // The pause commits in the record; the writer's put is not yet made.
+    let all = TradingInstructionTarget {
+        all_accounts: true,
+        ..Default::default()
+    };
+    instruct(&w, &all, TradingInstructionValue::Pause).await;
+    let paused = w.store.heads().unwrap()[crate::store::CONTROL_PARTITION];
+    match tokio::task::block_in_place(|| crate::kill_gate::read_control(&writer)) {
+        crate::kill_gate::ControlRead::Read {
+            sequence,
+            instructions,
+        } => {
+            assert!(instructions.is_empty(), "the held copy is before the pause");
+            assert!(
+                sequence < paused,
+                "the read held no pause, yet records {sequence}, at or past the pause's {paused}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review F13 (M8 7.1): a release asked before a pause and waiting for its
+/// compliance check is not carried out by a check recorded under the pause.
+/// The check is kept and the order stays proposed with its release asked;
+/// once the pause is lifted, the release goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_recorded_under_a_pause_carries_out_no_release() {
+    let w = wired();
+    let order = propose(&w, &buy("10")).await.unwrap();
+    let held = release(&w, &order.order_id).await.unwrap().order.unwrap();
+    assert!(holds(&held, OrderCondition::AwaitingCheck));
+    let all = TradingInstructionTarget {
+        all_accounts: true,
+        ..Default::default()
+    };
+    instruct(&w, &all, TradingInstructionValue::Pause).await;
+    let checked = order_command(
+        &w,
+        RECORD_CHECK,
+        "meridian.v1.RecordCheckRequest",
+        &RecordCheckRequest {
+            order_id: order.order_id.clone(),
+            verdict: CheckVerdict::Pass as i32,
+            rule: "restricted-list".into(),
+            ..Default::default()
+        },
+        &person(PM),
+    )
+    .await
+    .unwrap()
+    .order
+    .unwrap();
+    assert_eq!(
+        state(&checked),
+        OrderState::Proposed,
+        "released under a pause"
+    );
+    assert_eq!(checked.checks.len(), 1, "the check is kept");
+    assert!(!holds(&checked, OrderCondition::AwaitingCheck));
+    instruct(&w, &all, TradingInstructionValue::Active).await;
+    let released = release(&w, &order.order_id).await.unwrap().order.unwrap();
+    assert_eq!(state(&released), OrderState::Released);
+}

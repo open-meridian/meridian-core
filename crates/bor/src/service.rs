@@ -680,8 +680,8 @@ pub(crate) fn command_store(
     }
     ctx.idempotency_key = idempotency_key.to_string();
     // A covered act's entry records the control sequence its gate read
-    // (M8 7.2; K9): that read's head was taken before its instructions, and
-    // a missing head refused it. Every other act records the head in force.
+    // (M8 7.2; K9): the last its `~control` book applied, and a missing head
+    // refused it. Every other act records the head in force.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
         _ => store
