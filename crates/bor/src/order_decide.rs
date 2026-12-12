@@ -1876,6 +1876,9 @@ pub fn record_check(
         {
             // The verdict awaited: awaiting check cleared, and a release
             // asked for goes through the gate now, released where it passes.
+            // The release it carries out is covered (M8 7.1; review F13): a
+            // pause or a stop in force, or a control read that failed, keeps
+            // the check and leaves the order proposed, its release asked.
             acts.push(condition(
                 &order_id,
                 false,
@@ -1884,7 +1887,10 @@ pub fn record_check(
             if order.release_requested && state == OrderState::Proposed {
                 let mut after = order.clone();
                 after.checks.push(check);
-                if gate(book, &after).is_ok() {
+                if gate(book, &after).is_ok()
+                    && crate::kill_gate::refuse(book, ctx, crate::kill_gate::Covered::Release, "")
+                        .is_ok()
+                {
                     acts.push(Act::Released {
                         order_id: order_id.clone(),
                     });

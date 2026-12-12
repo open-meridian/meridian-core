@@ -660,7 +660,12 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(RECORD_CHECK, move |envelope| {
             let request: RecordCheckRequest = decode(&envelope, "meridian.v1.RecordCheckRequest")?;
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            // A check on an order may carry out its asked release, which the
+            // kill gate covers (M8 7.2; review F13): its read.
+            if request.placement_id.is_empty() {
+                ctx.control = crate::kill_gate::read_control(store.as_ref());
+            }
             let account = if request.placement_id.is_empty() {
                 owner_of(store.as_ref(), Record::Order, &request.order_id)
             } else {

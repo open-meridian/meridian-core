@@ -391,3 +391,46 @@ async fn the_control_sequence_recorded_is_the_one_the_gates_read_held() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Review F13 (M8 7.1): a release asked before a pause and waiting for its
+/// compliance check is not carried out by a check recorded under the pause.
+/// The check is kept and the order stays proposed with its release asked;
+/// once the pause is lifted, the release goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_recorded_under_a_pause_carries_out_no_release() {
+    let w = wired();
+    let order = propose(&w, &buy("10")).await.unwrap();
+    let held = release(&w, &order.order_id).await.unwrap().order.unwrap();
+    assert!(holds(&held, OrderCondition::AwaitingCheck));
+    let all = TradingInstructionTarget {
+        all_accounts: true,
+        ..Default::default()
+    };
+    instruct(&w, &all, TradingInstructionValue::Pause).await;
+    let checked = order_command(
+        &w,
+        RECORD_CHECK,
+        "meridian.v1.RecordCheckRequest",
+        &RecordCheckRequest {
+            order_id: order.order_id.clone(),
+            verdict: CheckVerdict::Pass as i32,
+            rule: "restricted-list".into(),
+            ..Default::default()
+        },
+        &person(PM),
+    )
+    .await
+    .unwrap()
+    .order
+    .unwrap();
+    assert_eq!(
+        state(&checked),
+        OrderState::Proposed,
+        "released under a pause"
+    );
+    assert_eq!(checked.checks.len(), 1, "the check is kept");
+    assert!(!holds(&checked, OrderCondition::AwaitingCheck));
+    instruct(&w, &all, TradingInstructionValue::Active).await;
+    let released = release(&w, &order.order_id).await.unwrap().order.unwrap();
+    assert_eq!(state(&released), OrderState::Released);
+}
