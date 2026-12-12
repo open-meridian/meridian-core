@@ -31,6 +31,7 @@ cluster.
 """
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -68,11 +69,30 @@ def pod_ready(pod):
 # of its binary and exits 1 (each store's verify()), so the release before
 # does not serve a store the upgrade migrated; "after an expand migration, a
 # rollback to N-1 serves" is v33 item 2's. Until then the rollback arms hold
-# the dashboard's workload, and no other, to that refusal by name.
+# the workloads of the stores ruled here, and no other, to that refusal by
+# name (Q58; decisions log 2026-12-12, "rollback across v32 migrations").
 # INTERIM(v33): the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration
-# Each ruled store, by its migration table's prefix, and the component whose
-# Deployment runs its binary. A store not here fails its arm (not_ruled).
-RULED_AHEAD = {"dashboard": "dashboard"}
+# INTERIM(v33): the rollback arms excuse the book's workload (bor) when the checkout carries a book migration
+# INTERIM(v33): the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
+# The config store's ruling is the PO's (Q70, yes on 2026-12-12); off, the
+# map is the book's and the dashboard's alone.
+CONFIG_RULED = True
+
+
+def ruled_stores(config=CONFIG_RULED):
+    """Each ruled store, by its migration table's prefix, and the component
+    whose Deployment runs its binary; the config store's only where
+    `config` (CONFIG_RULED). A store not here fails its arm (not_ruled)."""
+    return {"dashboard": "dashboard", "book": "bor", **({"config": "conductor"} if config else {})}
+
+
+RULED_AHEAD = ruled_stores()
+# A workload that reads, at start, from a ruled store's component, and so
+# is up but not ready while no copy of that component serves: Running, not
+# ready, never restarted, not saying SCHEMA_AHEAD. The dashboard reads its
+# access records from the conductor (PR CI 49017863672, the single-copy
+# upgrade: "no handler is serving platform.config.query.read-access-records").
+WAITS_ON = {"conductor": ("dashboard",)}
 # What a component says as it refuses a schema ahead of it.
 SCHEMA_AHEAD = "newer than this binary understands"
 # Each store's schema version, `store|version` a line: the newest row of
@@ -102,66 +122,160 @@ def schemas_moved(before, after):
     return sorted(store for store, at in after.items() if store in before and at > before[store])
 
 
-def not_ruled(moved):
+def not_ruled(moved, ruled=None):
     """Those of the stores an upgrade moved whose rollback is not ruled."""
-    return sorted(set(moved) - set(RULED_AHEAD))
+    return sorted(set(moved) - set(RULED_AHEAD if ruled is None else ruled))
 
 
-def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said):
+def held_back(moved, ruled=None):
+    """The workloads a rollback across the migrations of `moved` (each in
+    the ruled map) is not held to rolling out: each moved store's, and those
+    that wait on one of them (WAITS_ON)."""
+    ruled = RULED_AHEAD if ruled is None else ruled
+    excused = {ruled[store] for store in moved if store in ruled}
+    return sorted(excused | {waits for workload in excused for waits in WAITS_ON.get(workload, ())})
+
+
+def counted(value, wanted, up):
+    """A rolling update's maxSurge (`up`, rounded up) or maxUnavailable
+    (rounded down) as a count of pods, from a count or a percentage."""
+    if isinstance(value, str) and value.endswith("%"):
+        share = wanted * int(value[:-1])
+        return -(-share // 100) if up else share // 100
+    return int(value)
+
+
+def left_by_a_stalled_rollout(item):
+    """How many copies of a Deployment a rollout whose new pods never become
+    ready leaves on the release it rolls from, all ready, and how many it
+    makes on the one it rolls to, as the controller scales them (its
+    strategy as the API answers it): Recreate keeps none and makes every
+    copy; a rolling update keeps `wanted - maxUnavailable` and makes
+    `maxSurge + maxUnavailable`, no more than `wanted`. So a member set with
+    a standby (maxSurge 1, maxUnavailable 0) keeps `wanted` serving and
+    makes one; one with none (maxSurge 0, maxUnavailable 1), and Recreate
+    with one copy, keep `wanted - 1`."""
+    spec = item.get("spec", {})
+    wanted = spec.get("replicas", 1)
+    strategy = spec.get("strategy") or {}
+    if strategy.get("type") == "Recreate":
+        return 0, wanted
+    rolling = strategy.get("rollingUpdate") or {}
+    surge = counted(rolling.get("maxSurge", "25%"), wanted, up=True)
+    unavailable = counted(rolling.get("maxUnavailable", "25%"), wanted, up=False)
+    if not surge and not unavailable:
+        unavailable = 1
+    return max(0, wanted - unavailable), min(wanted, surge + unavailable)
+
+
+def none_serving(moved, deployments, ruled=None):
+    """The moved stores' workloads (`moved`, each in the ruled map) that a
+    rollback across their migrations leaves with no copy serving, their
+    strategy keeping none (`left_by_a_stalled_rollout`): from the release's
+    Deployments as the API answers them."""
+    ruled = RULED_AHEAD if ruled is None else ruled
+    workloads = {ruled[store] for store in moved if store in ruled}
+    return sorted(d["metadata"].get("labels", {}).get("meridian.dev/component") for d in deployments
+                  if d["metadata"].get("labels", {}).get("meridian.dev/component") in workloads
+                  and not left_by_a_stalled_rollout(d)[0])
+
+
+def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None):
     """Why a release rolled back across the migrations of `moved` (stores,
-    each in RULED_AHEAD) is not in the state ruled for it; nothing when it
-    is. From its Deployments, StatefulSets and pods as the API answers them,
-    `ours` (this checkout's image, which the upgraded release's pods run)
-    and `said` (by pod, what its container said before it last ended):
+    each in the ruled map, RULED_AHEAD unless `ruled`) is not in the state
+    ruled for it; nothing when it is. From its Deployments, StatefulSets and
+    pods as the API answers them, `ours` (this checkout's image, which the
+    upgraded release's pods run) and `said` (by pod, what its container said
+    before it last ended):
 
-    - every workload but a moved store's rolled out (`unfinished`);
-    - a moved store's Deployment with exactly one pod on the rolled-back
-      release, not ready, restarted, ended with exit 1 and saying
-      SCHEMA_AHEAD;
-    - its other copies, all but that one, still the upgraded release's and
-      ready: with two copies one serves, and with one the store's component
-      does not serve.
+    - every workload but a moved store's, and those waiting on one that has
+      no copy serving, rolled out (`unfinished`);
+    - each moved store's Deployment as its strategy leaves a rollout whose
+      new pods never start (`left_by_a_stalled_rollout`): its copies still
+      the upgraded release's, that many and ready, and the pods it made on
+      the rolled-back release, that many, each not ready, restarted, ended
+      with exit 1 and saying SCHEMA_AHEAD. With a standby every copy serves;
+      with none and two copies one serves; with one copy the store's
+      component does not serve;
+    - a workload that waits on a moved store's component (WAITS_ON) that
+      has no copy left serving: up but not ready, every pod Running and
+      never restarted, none saying SCHEMA_AHEAD -- its own schema did not
+      move, and it did not refuse.
 
     With nothing moved it is `unfinished`."""
-    if not_ruled(moved):
-        raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved))} is not ruled")
-    excused = {RULED_AHEAD[store] for store in moved}
+    ruled = RULED_AHEAD if ruled is None else ruled
+    if not_ruled(moved, ruled):
+        raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved, ruled))} is not ruled")
+    excused = {ruled[store] for store in moved}
 
     def component(item):
         return item["metadata"].get("labels", {}).get("meridian.dev/component")
-    left = unfinished([d for d in deployments if component(d) not in excused], statefulsets)
+
+    def live(workload):
+        return [p for p in pods if component(p) == workload and not p["metadata"].get("deletionTimestamp")
+                and p.get("status", {}).get("phase") not in ("Succeeded", "Failed")]
+
+    def on_ours(pod):
+        return ours in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
+
+    def ended(pod):
+        containers = pod.get("status", {}).get("containerStatuses") or []
+        return ([c[state]["terminated"].get("exitCode") for c in containers for state in ("state", "lastState")
+                 if "terminated" in (c.get(state) or {})], sum(c.get("restartCount", 0) for c in containers))
+    left, waiting = [], set()
     for workload in sorted(excused):
         own = [d for d in deployments if component(d) == workload]
         if len(own) != 1:
             left.append(f"{workload}: {len(own)} Deployments of it, one wanted")
             continue
         name, status = own[0]["metadata"]["name"], own[0].get("status", {})
-        wanted = own[0].get("spec", {}).get("replicas", 1)
+        kept_wanted, back_wanted = left_by_a_stalled_rollout(own[0])
+        if not kept_wanted:
+            waiting |= set(WAITS_ON.get(workload, ())) - excused
         if own[0]["metadata"].get("generation", 0) > status.get("observedGeneration", 0):
             left.append(f"{name}: its rolled-back template not yet seen")
             continue
-        live = [p for p in pods if component(p) == workload and not p["metadata"].get("deletionTimestamp")
-                and p.get("status", {}).get("phase") not in ("Succeeded", "Failed")]
-        kept = [p for p in live if ours in [c.get("image") for c in p.get("spec", {}).get("containers", [])]]
-        back = [p for p in live if p not in kept]
-        if len(back) != 1 or len(kept) != wanted - 1:
+        kept = [p for p in live(workload) if on_ours(p)]
+        back = [p for p in live(workload) if not on_ours(p)]
+        if len(back) != back_wanted or len(kept) != kept_wanted:
             left.append(f"{name}: {len(back)} of its pods on the rolled-back release and {len(kept)} on the "
-                        f"upgraded one; 1 and {wanted - 1} wanted")
+                        f"upgraded one; {back_wanted} and {kept_wanted} wanted, as its strategy leaves them")
             continue
-        if status.get("readyReplicas", 0) != wanted - 1 or not all(pod_ready(p) for p in kept):
-            left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {wanted - 1} wanted, each copy still on "
+        if status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
+            left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {kept_wanted} wanted, each copy still on "
                         f"the upgraded release and no other")
-        pod = back[0]["metadata"]["name"]
-        containers = back[0].get("status", {}).get("containerStatuses") or []
-        ended = [c[state]["terminated"].get("exitCode") for c in containers for state in ("state", "lastState")
-                 if "terminated" in (c.get(state) or {})]
-        restarts = sum(c.get("restartCount", 0) for c in containers)
-        if pod_ready(back[0]) or restarts < 1 or set(ended) != {1}:
-            left.append(f"{pod}: not refused: {'ready' if pod_ready(back[0]) else 'not ready'}, restarted "
-                        f"{restarts} times, ended with {ended or 'no exit'}; not ready and exit 1 after a restart "
-                        f"wanted")
-        elif SCHEMA_AHEAD not in said.get(pod, ""):
-            left.append(f"{pod}: ended with exit 1, not saying its schema is \"{SCHEMA_AHEAD}\"")
+        for refused in back:
+            pod = refused["metadata"]["name"]
+            exits, restarts = ended(refused)
+            if pod_ready(refused) or restarts < 1 or set(exits) != {1}:
+                left.append(f"{pod}: not refused: {'ready' if pod_ready(refused) else 'not ready'}, restarted "
+                            f"{restarts} times, ended with {exits or 'no exit'}; not ready and exit 1 after a "
+                            f"restart wanted")
+            elif SCHEMA_AHEAD not in said.get(pod, ""):
+                left.append(f"{pod}: ended with exit 1, not saying its schema is \"{SCHEMA_AHEAD}\"")
+    left[:0] = unfinished([d for d in deployments if component(d) not in excused | waiting], statefulsets)
+    for workload in sorted(waiting):
+        own = [d for d in deployments if component(d) == workload]
+        if len(own) != 1:
+            left.append(f"{workload}: {len(own)} Deployments of it, one wanted")
+            continue
+        name = own[0]["metadata"]["name"]
+        if own[0]["metadata"].get("generation", 0) > own[0].get("status", {}).get("observedGeneration", 0):
+            left.append(f"{name}: its rolled-back template not yet seen")
+            continue
+        up = [p for p in live(workload) if p.get("status", {}).get("phase") == "Running"]
+        if not up or len(up) != len(live(workload)):
+            left.append(f"{name}: {len(up)} of {len(live(workload))} pods Running; each up, waiting on the "
+                        f"{', '.join(sorted(w for w in excused if workload in WAITS_ON.get(w, ())))}, wanted")
+        for pod in up:
+            exits, restarts = ended(pod)
+            who = pod["metadata"]["name"]
+            if pod_ready(pod) or restarts or exits:
+                left.append(f"{who}: {'ready' if pod_ready(pod) else 'not ready'}, restarted {restarts} times, "
+                            f"ended with {exits or 'no exit'}; up, not ready and never restarted wanted while what "
+                            f"it waits on does not serve")
+            elif SCHEMA_AHEAD in said.get(who, ""):
+                left.append(f"{who}: says its own schema is \"{SCHEMA_AHEAD}\", and its store did not move")
     return left
 
 
@@ -179,33 +293,87 @@ def excusing(statefulsets, excused):
     return [item for item in statefulsets if item["metadata"]["name"] not in excused]
 
 
-def rollback_read(namespace, release, moved, ours, excused=()):
+def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.run):
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
     store's workload on the rolled-back release said, by pod, before it last
     ended and since. The StatefulSets named in `excused` are not read
-    (`excusing`). RuntimeError where the cluster does not answer."""
+    (`excusing`): the names given, never the moved stores' workloads (until
+    2026-12-12 these replaced them, and the ha arm's broker set was waited
+    for across NATS's one-way step). RuntimeError where the cluster does not
+    answer; `run` is how kubectl is run."""
     def asked(*args):
-        done = subprocess.run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
+        done = run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
                               errors="replace")
         if done.returncode != 0:
             raise RuntimeError(f"kubectl {' '.join(args[:3])}: {done.stderr.strip()[-200:]}")
         return done.stdout
     items = {kind: json.loads(asked("get", kind, "-l", f"app.kubernetes.io/instance={release}", "-o", "json"))["items"]
              for kind in ("deployments", "statefulsets", "pods")}
-    excused = {RULED_AHEAD[store] for store in moved}
+    workloads = {RULED_AHEAD[store] for store in moved if store in RULED_AHEAD}
+    waiting = set(held_back(moved)) - workloads
     said = {}
     for pod in items["pods"]:
-        if (pod["metadata"].get("labels", {}).get("meridian.dev/component") in excused
-                and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]):
+        workload = pod["metadata"].get("labels", {}).get("meridian.dev/component")
+        if (workload in workloads and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
+                or workload in waiting):
             name = pod["metadata"]["name"]
-            said[name] = "".join(subprocess.run(
+            said[name] = "".join(run(
                 ["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=40", *which],
                 capture_output=True, text=True, errors="replace").stdout for which in (["--previous"], []))
     statefulsets = excusing(items["statefulsets"], excused)
     return (unfinished(items["deployments"], statefulsets),
             refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said), said)
+
+
+# The generation floor (v32 item 1; the chart's generation-floor.yaml): a
+# ConfigMap Helm keeps (resource-policy keep), rendered with no data, so an
+# upgrade leaves a floor a raise wrote as it stands. A rollback to a chart
+# without it is the first operation that takes its chart objects away
+# (amendment 4 of 2026-12-12): where the checkout's chart carries it, the
+# rollback arms write a floor after the upgrade and hold it, with its data,
+# through the rollback and the second upgrade, which adopts it again. The
+# values are the reconfigure arm's (1 is the record's first generation).
+FLOOR_TEMPLATE = os.path.join("templates", "generation-floor.yaml")
+FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
+
+
+def floor_carried(chart):
+    """Whether the chart at `chart` renders the generation floor."""
+    return os.path.exists(os.path.join(chart, FLOOR_TEMPLATE))
+
+
+def floor_stands(said, release):
+    """Why the floor's ConfigMap, as the API answers it (`said`, its JSON),
+    does not stand: its data FLOOR_HELD, and `release`'s by Helm's
+    annotation. Nothing when it does."""
+    try:
+        item = json.loads(said)
+    except ValueError:
+        return [f"the generation floor not read: {said.strip()[-160:] or 'nothing said'}"]
+    data, owner = item.get("data") or {}, item.get("metadata", {}).get("annotations", {}).get(
+        "meta.helm.sh/release-name")
+    left = [f"the generation floor holds {key} {data.get(key)!r}, {value!r} written"
+            for key, value in FLOOR_HELD.items() if data.get(key) != value]
+    if owner != release:
+        left.append(f"the generation floor is {owner or 'no'} release's, {release}'s wanted")
+    return left
+
+
+def floor_asked(namespace, full, write=False, run=subprocess.run):
+    """The floor's ConfigMap (`<full>-generation-floor`) as the API answers
+    it, JSON; with `write`, FLOOR_HELD merged into its data first. What
+    kubectl said instead, where it did not answer."""
+    name = f"{full}-generation-floor"
+    if write:
+        done = run(["kubectl", "--namespace", namespace, "patch", "configmap", name, "--type", "merge", "-p",
+                    json.dumps({"data": FLOOR_HELD})], capture_output=True, text=True, errors="replace")
+        if done.returncode != 0:
+            return done.stderr
+    done = run(["kubectl", "--namespace", namespace, "get", "configmap", name, "-o", "json"],
+               capture_output=True, text=True, errors="replace")
+    return done.stdout if done.returncode == 0 else done.stderr
 
 
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
@@ -387,13 +555,20 @@ def hook_never_ran(names, pods, events):
     return "\n".join(["its pod never ran a container:"] + lines) if lines else ""
 
 
-def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1):
+# The strategies the chart gives (conductor.yaml, dashboard.yaml and
+# _helpers.tpl's memberStrategy), as the API answers them.
+RECREATE = {"type": "Recreate"}
+NO_SURGE = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
+SURGE = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
+
+
+def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1, strategy=None):
     """A Deployment as the API answers one, its Available condition True:
     for the self-tests here and the harness's (e2e/failover/self_test.py)."""
     available = ready if available is None else available
     return {
         "metadata": {"name": name, "generation": generation},
-        "spec": {"replicas": replicas},
+        "spec": {"replicas": replicas, **({"strategy": strategy} if strategy else {})},
         "status": {"observedGeneration": observed, "replicas": replicas if total is None else total,
                    "updatedReplicas": updated, "readyReplicas": ready, "availableReplicas": available,
                    "conditions": [{"type": "Available", "status": "True"}]},
@@ -528,6 +703,60 @@ def self_test():
     holds('"scale", "statefulset"' in hostpath, False, "host paths never scales the database by hand")
     holds("/first-run/apply" in hostpath, True, "host paths answers the wizard")
 
+    # A store moved that is not ruled ends the arm before its rollback, every
+    # moved store said first (amendment 5 of 2026-12-12; debug-236): each
+    # harness's moved_by_the_upgrade, run on what the database answers.
+    class Card:
+        def __init__(self):
+            self.notes, self.failed = [], []
+
+        def note(self, line):
+            self.notes.append(line)
+
+        def check(self, ok, line):
+            if not ok:
+                self.failed.append(line)
+    this = sys.modules[__name__]
+    failover = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "failover", "run.py")).read()
+    for name, text, ends in (("cluster", harness, "\ndef rolled_back_as_ruled("),
+                             ("failover", failover, "\n# A page the dashboard gives")):
+        for after, want, what in (
+                ("book|17\nconfig|36\ndashboard|18\nlake|33", None, "the lake moved, not ruled: the arm ends"),
+                ("book|18\nconfig|36\ndashboard|18\nlake|32", ["book", "config", "dashboard"],
+                 "the book, config and the dashboard, ruled"),
+                ("book|17\nconfig|35\ndashboard|17\nlake|32", [], "nothing moved")):
+            def ask(sql, now=after):
+                return now if sql == SCHEMAS_SQL else "1 rows, newest 18"
+            space = {"rollout": this, "psql": ask, "schemas_now": lambda ask=ask: schemas_read(ask(SCHEMAS_SQL))}
+            exec("def moved_by_the_upgrade" + text.partition("\ndef moved_by_the_upgrade")[2].partition(ends)[0],
+                 space)
+            card = Card()
+            answer = space["moved_by_the_upgrade"](card, {"book": 17, "config": 35, "dashboard": 17, "lake": 32})
+            holds((sorted(answer) if answer is not None else None) == want, True,
+                  f"{name}'s moved_by_the_upgrade, {what} ({answer})")
+            holds(bool(card.failed) == (want is None), True, f"{name}: {what}, failed by name only where not ruled "
+                  f"({card.failed})")
+            if want != []:
+                holds(any("the upgrade moved:" in line and "dashboard 17 to 18" in line for line in card.notes), True,
+                      f"{name}: {what}, every moved store said ({card.notes})")
+    for name, text, arm in (("cluster", harness, "def rolled_back_to_published("),
+                            ("cluster", harness, "def on_host_paths("),
+                            ("failover", failover, "def rolled_back_and_upgraded_again(")):
+        body = text.partition(arm)[2].partition("\ndef ")[0]
+        ended = body.find("if moved is None:\n")
+        holds(0 < ended < min(at for at in (body.find('"rollback"'), body.find("rollback-deployment\","),
+                                             body.find("rollback(installed)")) if at > 0), True,
+              f"{name} {arm[4:-1]}: an unruled store ends it before its rollback")
+    # Host paths across a config migration (amendment 3): H2 reads the key on
+    # the node's host path and the rows through the database's pod, and does
+    # not wait on a conductor that is refused.
+    h2 = hostpath.partition('print("H2:')[2].partition('print("H3:')[0]
+    holds("if down:\n            # No conductor serves" in h2 and "after = held_on_the_node()" in h2
+          and "settled(conductor=not down)" in h2, True,
+          "host paths H2: with no conductor serving, read on the node, no wait on the conductor")
+    holds(h2.find("held_on_the_node()") < h2.find('wait_for("the conductor as root"'), True,
+          "and the wait for the conductor as root only where one serves")
+    holds("rollout.held_back(moved)" in h2, True, "the CLI's wait held to the workloads held back, and no other")
     # The K2b second-server run (base 0.1.852): agent-0 held
     # meridian-runtime:local at the first upgrade and not at the second,
     # unused there while rolled back to the published images; the second
@@ -629,20 +858,20 @@ def self_test():
         item["metadata"]["labels"] = {"meridian.dev/component": component}
         return item
 
-    def copy(name, image, ready, restarts=0, exits=(), waiting=True):
+    def copy(name, image, ready, restarts=0, exits=(), waiting=True, component="dashboard"):
         state = {"waiting": {"reason": "CrashLoopBackOff"}} if waiting else {"running": {}}
-        status = {"name": "dashboard", "restartCount": restarts, "state": state}
+        status = {"name": component, "restartCount": restarts, "state": state}
         if exits:
             status["lastState"] = {"terminated": {"exitCode": exits[-1]}}
-        return {"metadata": {"name": name, "labels": {"meridian.dev/component": "dashboard"}},
-                "spec": {"containers": [{"name": "dashboard", "image": image}]},
+        return {"metadata": {"name": name, "labels": {"meridian.dev/component": component}},
+                "spec": {"containers": [{"name": component, "image": image}]},
                 "status": {"phase": "Running", "containerStatuses": [status],
                            "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
     ours, theirs = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:46c1fbc"
     sentence = ("ERROR meridian_dashboard: the dashboard's tables are at schema version 18, which is newer than "
                 "this binary understands (17). Run the release that migrated them, or restore a database at 17.")
     others = [labelled(deployment("conductor", 2, 2, 2), "conductor"), labelled(deployment("lake", 2, 2, 2), "lake")]
-    one_of_two = labelled(deployment("dashboard", 2, 1, 1), "dashboard")
+    one_of_two = labelled(deployment("dashboard", 2, 1, 1, strategy=NO_SURGE), "dashboard")
     crashed = copy("dashboard-old-wpsmt", theirs, False, restarts=3, exits=(1,))
     serving = copy("dashboard-new-qshcv", ours, True, waiting=False)
     refused = {"deployments": others + [one_of_two], "statefulsets": [], "pods": [crashed, serving], "ours": ours,
@@ -663,40 +892,201 @@ def self_test():
     ruled(False, "the copy on the upgraded release not ready",
           pods=[crashed, copy("dashboard-new-qshcv", ours, False, waiting=False)])
     ruled(False, "the copy on the upgraded release gone", pods=[crashed],
-          deployments=others + [labelled(deployment("dashboard", 2, 1, 0), "dashboard")])
+          deployments=others + [labelled(deployment("dashboard", 2, 1, 0, strategy=NO_SURGE), "dashboard")])
     ruled(False, "both copies on the rolled-back release, refused",
           pods=[crashed, copy("dashboard-old-b", theirs, False, restarts=2, exits=(1,))],
-          deployments=others + [labelled(deployment("dashboard", 2, 2, 0), "dashboard")],
+          deployments=others + [labelled(deployment("dashboard", 2, 2, 0, strategy=NO_SURGE), "dashboard")],
           said={"dashboard-old-wpsmt": sentence, "dashboard-old-b": sentence})
     ruled(False, "the rolled-back template not yet seen by its controller",
-          deployments=others + [labelled(deployment("dashboard", 2, 1, 1, generation=2, observed=1), "dashboard")])
+          deployments=others + [labelled(deployment("dashboard", 2, 1, 1, generation=2, observed=1, strategy=NO_SURGE), "dashboard")])
     going = copy("dashboard-new-going", ours, True, waiting=False)
     going["metadata"]["deletionTimestamp"] = "2026-12-10T20:07:00Z"
     ruled(True, "a copy of the upgraded release still going beside them", pods=[crashed, serving, going])
     # One copy, as the plain arm and host paths run it (Recreate): the
     # dashboard does not serve, and everything else rolled out.
-    alone = labelled(deployment("dashboard", 1, 1, 0), "dashboard")
+    alone = labelled(deployment("dashboard", 1, 1, 0, strategy=RECREATE), "dashboard")
     ruled(True, "one copy: refused with exit 1 and the sentence, the dashboard not serving",
           deployments=others + [alone], pods=[crashed])
     ruled(False, "one copy, and a copy of the upgraded release still there",
           deployments=others + [alone], pods=[crashed, serving])
     ruled(False, "one copy, ready on a schema ahead of it, its log a restart's",
-          deployments=others + [labelled(deployment("dashboard", 1, 1, 1), "dashboard")],
+          deployments=others + [labelled(deployment("dashboard", 1, 1, 1, strategy=RECREATE), "dashboard")],
           pods=[copy("dashboard-old-wpsmt", theirs, True, restarts=1, exits=(1,), waiting=False)])
     ruled(False, "no pod of the dashboard's at all", deployments=others + [alone], pods=[])
     # Only the dashboard's migration is ruled: no other store's workload is
     # excused, and a store that is not ruled is named.
     ruled(False, "nothing moved, the dashboard unfinished", moved=())
     ruled(True, "nothing moved, everything rolled out", moved=(),
-          deployments=others + [labelled(deployment("dashboard", 2, 2, 2), "dashboard")], pods=[serving])
+          deployments=others + [labelled(deployment("dashboard", 2, 2, 2, strategy=NO_SURGE), "dashboard")], pods=[serving])
     holds(not_ruled(["dashboard"]), False, "the dashboard's migration is ruled")
-    holds(not_ruled(["config", "dashboard", "lake"]) == ["config", "lake"], True,
-          "the configuration store's and the lake's are not, and are named")
+    holds(not_ruled(["config", "dashboard", "lake"]) == ["lake"], True,
+          "the configuration store's is ruled (Q70), the lake's is not, and is named")
+    holds(not_ruled(["config", "dashboard", "lake"], ruled_stores(False)) == ["config", "lake"], True,
+          "with the config switch off, the configuration store's is not ruled either")
     try:
         refused_as_ruled(["lake"], **refused)
         failed.append("a rollback across the lake's migration was judged as if it were ruled")
     except ValueError:
         pass
+    # What a rollout whose new pods never start leaves, by the strategy the
+    # chart gives (amendment 1 of 2026-12-12): a member set with a standby
+    # surges, every upgraded copy kept and one made; none keeps one fewer.
+    for strategy, replicas, want, what in (
+            (SURGE, 2, (2, 1), "a standby (maxSurge 1, maxUnavailable 0): both kept, one made"),
+            (NO_SURGE, 2, (1, 1), "two copies, no surge: one kept, one made"),
+            (NO_SURGE, 1, (0, 1), "one copy, no surge: none kept"),
+            (RECREATE, 1, (0, 1), "Recreate, one copy: none kept"),
+            (RECREATE, 2, (0, 2), "Recreate, two copies: none kept, both made"),
+            (None, 2, (2, 1), "no strategy given: Kubernetes's 25% and 25%, one surged, none unavailable"),
+            ({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "50%", "maxUnavailable": "50%"}}, 3, (2, 3),
+             "50% and 50% of three: two surged, one unavailable"),
+            ({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 0}}, 2, (1, 1),
+             "both 0, which the API refuses: one unavailable")):
+        holds(left_by_a_stalled_rollout(deployment("x", replicas, 0, 0, strategy=strategy)) == want, True, what)
+    # The book (bor): ruled by consensus (2026-12-12). With a standby, both
+    # upgraded copies serve and the one made on the rolled-back release is
+    # refused; alone, the book does not serve.
+    book_sentence = ("ERROR meridian_bor: the book's tables are at schema version 18, which is newer than this "
+                     "binary understands (17). Run the release that migrated them, or restore a database at 17.")
+    writer, standby = (copy(f"bor-new-{n}", ours, True, waiting=False, component="bor") for n in "ab")
+    book_refused = copy("bor-old-x", theirs, False, restarts=2, exits=(1,), component="bor")
+    rest = others + [labelled(deployment("dashboard", 2, 2, 2, strategy=NO_SURGE), "dashboard")]
+    book = {"moved": ("book",), "pods": [writer, standby, book_refused], "said": {"bor-old-x": book_sentence},
+            "deployments": rest + [labelled(deployment("bor", 2, 1, 2, total=3, strategy=SURGE), "bor")]}
+    ruled(True, "the book with a standby: both upgraded copies serving, the one made refused", **book)
+    ruled(False, "the book with a standby: one upgraded copy gone, as if it did not surge",
+          **{**book, "pods": [writer, book_refused],
+             "deployments": rest + [labelled(deployment("bor", 2, 1, 1, strategy=SURGE), "bor")]})
+    ruled(False, "the book with a standby: a copy on the upgraded release not ready",
+          **{**book, "pods": [writer, copy("bor-new-b", ours, False, waiting=False, component="bor"), book_refused],
+             "deployments": rest + [labelled(deployment("bor", 2, 1, 1, total=3, strategy=SURGE), "bor")]})
+    ruled(False, "the book's refused pod saying another thing", **{**book, "said": {"bor-old-x": "panicked"}})
+    ruled(True, "the book alone: refused, the book not serving", moved=("book",), pods=[book_refused],
+          said={"bor-old-x": book_sentence},
+          deployments=rest + [labelled(deployment("bor", 1, 1, 0, strategy=NO_SURGE), "bor")])
+    ruled(False, "a book migration, the dashboard's workload refused instead", moved=("book",))
+    holds(not_ruled(["book", "dashboard"]), False, "the book's migration is ruled")
+    holds(held_back(["book"]) == ["bor"], True, "across the book's, the bor workload alone is held back")
+    # The config store (the conductor): the PO's word (Q70). Off, it is not
+    # ruled and is named; on, the two shapes PR CI 49017863672 showed
+    # (debug-236) and the one a standby gives are the state ruled.
+    holds(CONFIG_RULED, True, "the config store's ruling is on: the PO's yes to Q70")
+    holds(RULED_AHEAD == ruled_stores(True), True, "and RULED_AHEAD carries the config store")
+    holds(not_ruled(["config", "book"], ruled_stores(False)) == ["config"], True,
+          "off, a config migration is named, not ruled")
+    on = ruled_stores(True)
+    holds(on == {"dashboard": "dashboard", "book": "bor", "config": "conductor"}, True,
+          "switched on, the map gains config: conductor and nothing else")
+    holds(not_ruled(["config", "book", "dashboard"], on), False, "on, the config migration is ruled")
+    holds(not_ruled(["config", "lake"], on) == ["lake"], True, "on, the lake's is still not")
+    holds(held_back(["config"], on) == ["conductor", "dashboard"], True,
+          "across config's, the conductor and the dashboard that waits on it are held back")
+    conductor_sentence = ("ERROR meridian_conductor: the configuration store's database is at schema version 36, "
+                          "which is newer than this binary understands (35). Run the release that migrated it, or "
+                          "restore a database at 35.")
+
+    def configured(want, what, **state):
+        why = refused_as_ruled(**{**config, **state}, ruled=on)
+        if bool(why) == want:
+            failed.append(f"a rollback across a config migration, {what}: {'as ruled' if want else 'not as ruled'} "
+                          f"was wanted, it said {why or 'as ruled'}")
+    conductor_refused = copy("conductor-old-x", theirs, False, restarts=7, exits=(1,), component="conductor")
+    # The single-copy upgrade: the conductor alone (Recreate) refused, the
+    # dashboard Running and not ready, never restarted, not refusing.
+    up_not_ready = copy("dashboard-old-u", theirs, False, waiting=False)
+    lake = labelled(deployment("lake", 1, 1, 1), "lake")
+    config = {"moved": ["config"], "statefulsets": [], "ours": ours,
+              "deployments": [lake, labelled(deployment("conductor", 1, 1, 0, strategy=RECREATE), "conductor"),
+                              labelled(deployment("dashboard", 1, 1, 0, strategy=RECREATE), "dashboard")],
+              "pods": [conductor_refused, up_not_ready],
+              "said": {"conductor-old-x": conductor_sentence,
+                       "dashboard-old-u": "WARN the access records could not be read: no handler is serving"}}
+    configured(True, "one conductor refused; the dashboard up, not ready, never restarted, not refusing")
+    try:
+        refused_as_ruled(**config, ruled=ruled_stores(False))
+        failed.append("a rollback across a config migration was judged as ruled with the switch off")
+    except ValueError:
+        pass
+    holds(not refused_as_ruled(**config), True, "on, RULED_AHEAD judges the single-copy shape as ruled")
+    configured(False, "the dashboard waiting on it restarted, exit 1",
+               pods=[conductor_refused, copy("dashboard-old-u", theirs, False, restarts=1, exits=(1,))])
+    configured(False, "the dashboard waiting on it says its own schema is ahead",
+               said={**config["said"], "dashboard-old-u": sentence})
+    configured(False, "the dashboard waiting on it has no pod", pods=[conductor_refused])
+    configured(False, "the dashboard waiting on it still starting",
+               pods=[conductor_refused, {**up_not_ready, "status": {**up_not_ready["status"], "phase": "Pending"}}])
+    configured(False, "the lake not rolled out", deployments=[labelled(deployment("lake", 1, 0, 0), "lake")]
+               + config["deployments"][1:])
+    configured(False, "the conductor's copy ready on a schema ahead of it",
+               pods=[copy("conductor-old-x", theirs, True, restarts=1, exits=(1,), waiting=False,
+                          component="conductor"), up_not_ready])
+    # Host paths (base 0.1.852): both stores moved, the conductor and the
+    # dashboard each refused by name, exit 1.
+    dashboard_refused = copy("dashboard-old-wpsmt", theirs, False, restarts=3, exits=(1,))
+    configured(True, "host paths: the conductor and the dashboard each refused by name", moved=["config", "dashboard"],
+               pods=[conductor_refused, dashboard_refused],
+               said={"conductor-old-x": conductor_sentence, "dashboard-old-wpsmt": sentence})
+    configured(False, "host paths: the dashboard refused, saying nothing of its schema", moved=["config", "dashboard"],
+               pods=[conductor_refused, dashboard_refused], said={"conductor-old-x": conductor_sentence})
+    # With a standby (a key in key.existingSecret): both upgraded
+    # conductors serve, one made and refused, and the dashboard rolls back.
+    serving_conductors = [copy(f"conductor-new-{n}", ours, True, waiting=False, component="conductor") for n in "ab"]
+    standing = {"pods": serving_conductors + [conductor_refused, serving],
+                "deployments": [lake, labelled(deployment("conductor", 2, 1, 2, total=3, strategy=SURGE), "conductor"),
+                                labelled(deployment("dashboard", 1, 1, 1, strategy=RECREATE), "dashboard")]}
+    configured(True, "a standby: both upgraded conductors serving, one refused, the dashboard rolled back", **standing)
+    configured(False, "a standby: the dashboard not ready though a conductor serves",
+               **{**standing, "pods": serving_conductors + [conductor_refused, up_not_ready],
+                  "deployments": standing["deployments"][:2]
+                  + [labelled(deployment("dashboard", 1, 1, 0, strategy=RECREATE), "dashboard")]})
+    holds(none_serving(["config"], config["deployments"], on) == ["conductor"], True,
+          "one conductor, Recreate: none serving while rolled back")
+    holds(none_serving(["config"], standing["deployments"], on), False, "a standby: the conductor still serves")
+    holds(none_serving(["config"], config["deployments"], ruled_stores(False)), False,
+          "the switch off: nothing is ruled to stop")
+    holds(none_serving(["dashboard"], config["deployments"]) == ["dashboard"], True, "one dashboard: none serving")
+    # The rollback's read names the StatefulSets excused (the ha arm's broker
+    # set across NATS's one-way step), never the moved stores' workloads in
+    # their place.
+    broker_set = {"metadata": {"name": "fo-broker-jetstream", "labels": {"meridian.dev/component": "broker"}},
+                  "spec": {"replicas": 3, "updateStrategy": {"type": "RollingUpdate"}},
+                  "status": {"replicas": 3, "updatedReplicas": 1, "readyReplicas": 2,
+                             "currentRevision": "a", "updateRevision": "b"}}
+
+    class Answered:
+        def __init__(self, stdout):
+            self.returncode, self.stdout, self.stderr = 0, stdout, ""
+
+    def cluster(args, **_):
+        kind = args[4] if args[3] == "get" else None
+        listed = {"deployments": others + [one_of_two], "statefulsets": [broker_set], "pods": [crashed, serving]}
+        return Answered(json.dumps({"items": listed[kind]}) if kind else sentence)
+    whole, why, told = rollback_read("ns", "fo", ["dashboard"], ours, excused=["fo-broker-jetstream"], run=cluster)
+    holds(not why and not any("broker" in line for line in whole), True,
+          f"the broker's set excused by name, read across a dashboard migration ({whole}; {why})")
+    holds(bool(told.get("dashboard-old-wpsmt")), True, "and the refused copy's log read")
+    # The generation floor, held through a rollback where the chart has it.
+    import tempfile
+    with tempfile.TemporaryDirectory() as chart:
+        holds(floor_carried(chart), False, "a chart without generation-floor.yaml: the floor is not checked")
+        os.makedirs(os.path.join(chart, "templates"))
+        open(os.path.join(chart, FLOOR_TEMPLATE), "w").close()
+        holds(floor_carried(chart), True, "a chart with it: the floor is checked")
+    kept_floor = {"metadata": {"annotations": {"meta.helm.sh/release-name": "trial"}}, "data": dict(FLOOR_HELD)}
+    holds(floor_stands(json.dumps(kept_floor), "trial"), False, "the floor stands, its data and its release's")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "data": {}}), "trial")), True, "the floor's data gone")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "data": {**FLOOR_HELD, "floor": "0"}}), "trial")), True,
+          "the floor lowered")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "metadata": {}}), "trial")), True, "the floor no release's")
+    holds(bool(floor_stands('Error from server (NotFound): configmaps "x" not found', "trial")), True,
+          "the floor gone")
+    ran = []
+
+    def patched(args, **_):
+        ran.append(args[3])
+        return Answered(json.dumps(kept_floor))
+    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=patched), "trial") == []
+          and ran == ["patch", "get"], True, "written, then read")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     before = schemas_read("book|17\nconfig|35\ndashboard|17\nlake|32\nstreet|14")
