@@ -389,3 +389,61 @@ fn the_lake_serving_role_makes_its_partitions_through_the_owners_functions() {
     );
     assert!(!analysed(&mut server, "2031-01"), "a month not made");
 }
+
+/// review-b1-pr2-4a F1: the serving role is never granted the ownership
+/// record's tables, its sequence or its functions, not even between the
+/// migration's grants and its narrowing: a migrate Job that stops there --
+/// here the narrowing's first statement waits past the session's
+/// `lock_timeout` on a session holding the record's sequence -- leaves no
+/// component's login holding a right on the record.
+#[test]
+fn the_record_is_never_granted_to_the_serving_role_not_even_before_the_narrowing() {
+    let (scratch, serving, migrating) = two_roles("record");
+    let schema = scratch.name();
+    let serving_role = format!("{schema}_app");
+    let mut migrator = postgres::Client::connect(&migrating, postgres::NoTls).expect("connects");
+    migrator
+        .batch_execute(&format!(
+            "create table {schema}.holding (id text primary key);
+             create table {schema}.ownership_held (id int);
+             create sequence {schema}.ownership_minted;"
+        ))
+        .expect("the migrating role may create");
+
+    // Another session holds the record's sequence's catalog row, in a
+    // transaction left open.
+    let mut holder = postgres::Client::connect(&base_url(), postgres::NoTls).expect("connects");
+    holder
+        .batch_execute(&format!(
+            "BEGIN; GRANT SELECT ON SEQUENCE {schema}.ownership_minted TO {schema}_migrate"
+        ))
+        .expect("the catalog row held");
+    let bounded = format!("{migrating}%20-c%20lock_timeout%3D1000");
+    let granted = meridian_member::grant_serving(&bounded, &serving);
+    holder.batch_execute("ROLLBACK").expect("let go");
+    assert!(
+        granted.is_err(),
+        "the narrowing waited past its lock_timeout"
+    );
+
+    let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls).expect("connects");
+    let holds = |admin: &mut postgres::Client, table: &str, right: &str| -> bool {
+        admin
+            .query_one(
+                "SELECT has_table_privilege($1::text, $2::text, $3::text)",
+                &[&serving_role, &format!("{schema}.{table}"), &right],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert!(
+        holds(&mut admin, "holding", "INSERT"),
+        "the schema's other tables were granted"
+    );
+    for right in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+        assert!(
+            !holds(&mut admin, "ownership_held", right),
+            "the serving role holds {right} on the record's table"
+        );
+    }
+}

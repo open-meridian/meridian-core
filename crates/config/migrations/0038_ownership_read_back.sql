@@ -14,10 +14,11 @@
 --   made answers it (review-b1-pr2-4a F10): another raiser's to the same
 --   generation is not this caller's raise.
 --
--- Nobody but the owner may call them here; each serving migrate grants
--- EXECUTE on the record's functions to the seat holders' logins and takes
--- every right on the record's tables, its sequence and its functions from
--- the serving role (`meridian_changes::serving::narrow_the_record`).
+-- Nobody but the owner may call them here. Each serving migrate grants the
+-- serving role the schema's tables, sequences and functions by name, the
+-- record's left out (review-b1-pr2-4a F1), takes back any right on them an
+-- earlier migrate gave, and grants EXECUTE on the record's functions to the
+-- seat holders' logins (`meridian_changes::serving::narrow_the_record`).
 --
 -- Known gap: the serving role's default privileges still grant a table made
 -- later its rights, so an `ownership_*` table a later migration adds is

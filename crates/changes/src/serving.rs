@@ -281,11 +281,73 @@ pub fn ensure_logins(
     Ok(())
 }
 
+/// The serving role granted the tables, sequences and functions of
+/// `client`'s current schema by name, the ownership record's (`ownership_*`)
+/// left out (review-b1-pr2-4a F1): a blanket grant would give the record
+/// to every component's login until the narrowing took it back, and a Job
+/// stopped between the two would leave it given. Tables are read and
+/// written, sequences used and read, and functions executed -- what the
+/// stores' own functions do in the owner's stead (the lake's partitions,
+/// step 3d). Run by the owner, the migrating role; `serving_role` is an
+/// identifier the caller quoted.
+pub fn grant_all_but_the_record(
+    client: &mut postgres::Client,
+    serving_role: &str,
+) -> Result<(), String> {
+    let grants = [
+        (
+            "the schema's tables",
+            "SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.relname)
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                AND c.relname NOT LIKE 'ownership\\_%'",
+            "SELECT, INSERT, UPDATE, DELETE ON TABLE",
+        ),
+        (
+            "the schema's sequences",
+            "SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.relname)
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relkind = 'S'
+                AND c.relname NOT LIKE 'ownership\\_%'",
+            "USAGE, SELECT ON SEQUENCE",
+        ),
+        (
+            "the schema's functions",
+            "SELECT string_agg(format('%I.%I(%s)', n.nspname, p.proname,
+                                      pg_get_function_identity_arguments(p.oid)), ', '
+                               ORDER BY p.proname, p.oid)
+               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = current_schema() AND p.prokind <> 'p'
+                AND p.proname NOT LIKE 'ownership\\_%'",
+            "EXECUTE ON FUNCTION",
+        ),
+    ];
+    for (what, listed, rights) in grants {
+        let named: Option<String> = client
+            .query_one(listed, &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(|failed| format!("{what} could not be listed: {}", described(&failed)))?;
+        let Some(named) = named else {
+            continue;
+        };
+        client
+            .batch_execute(&format!("GRANT {rights} {named} TO {serving_role}"))
+            .map_err(|failed| {
+                format!(
+                    "{what} could not be granted to {serving_role}: {}",
+                    described(&failed)
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// The ownership record's rights narrowed (review-b1-pr1 F1, ruled for B1
-/// PR 2; M2 2.1; the restore orchestrator 5.1): after the serving role is
-/// granted every table, sequence and function of `client`'s current schema,
-/// every right on the record's tables and sequence (`ownership_*`) and
-/// EXECUTE on its functions are taken from `serving_role`, and EXECUTE on
+/// PR 2; M2 2.1; the restore orchestrator 5.1): the serving role, granted
+/// the rest of `client`'s current schema without them
+/// ([`grant_all_but_the_record`]), holds no right on the record's tables
+/// and sequence (`ownership_*`) or EXECUTE on its functions -- any an
+/// earlier migrate gave is taken from `serving_role` -- and EXECUTE on
 /// the functions is granted to each seat holder's login the database holds
 /// (one somebody else's administrator has not made yet raises nothing, and
 /// connects as the serving role, which cannot). Run by the record's owner,
