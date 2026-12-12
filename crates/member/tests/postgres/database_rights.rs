@@ -742,6 +742,98 @@ fn a_seat_holders_login_cannot_raise_for_a_restore() {
     }
 }
 
+/// The rights every login and PUBLIC hold on the ownership record's
+/// objects (`kind`, `object`, the right), where they are not the expected
+/// row's: no grantee but the owner holds a right on its tables or its
+/// sequence, and only the seat holders hold EXECUTE on its functions.
+fn ownership_differences(
+    admin: &mut postgres::Client,
+    objects: &BTreeSet<(String, String, String)>,
+    grantees: &[String],
+) -> Vec<String> {
+    let holders: Vec<String> = meridian_changes::serving::SEAT_HOLDERS
+        .iter()
+        .map(|holder| meridian_changes::serving::login_of(holder))
+        .collect();
+    let mut said = Vec::new();
+    for grantee in grantees {
+        let held = held(admin, grantee);
+        for (kind, object, owner) in objects {
+            if owner == grantee || !of_the_ownership_record(object) {
+                continue;
+            }
+            let wanted: BTreeSet<String> = if kind == "functions:*" && holders.contains(grantee) {
+                ["EXECUTE".to_string()].into()
+            } else {
+                BTreeSet::new()
+            };
+            let holds = held
+                .get(&(kind.clone(), object.clone()))
+                .cloned()
+                .unwrap_or_default();
+            if holds != wanted {
+                said.push(format!(
+                    "{grantee} on {object}: holds {holds:?}, wanted {wanted:?}"
+                ));
+            }
+        }
+    }
+    said
+}
+
+/// review-b1-pr2-4a F8 (and F7's check): the ownership record's objects,
+/// which the comparison with the contract's table skips (its INTERIM
+/// exception), against a row of their own -- every login of the table and
+/// PUBLIC: no right on a table or the sequence but the owner's, and EXECUTE
+/// on the functions for the seat holders only -- and a right planted
+/// wrong, a table's for a seat holder and a function's for the dashboard,
+/// is each found.
+#[test]
+fn the_ownership_records_rights_are_its_own_row() {
+    let deployed = deployed("record");
+    let json: serde_json::Value = serde_json::from_str(LOGINS).expect("the table is JSON");
+    let mut grantees: Vec<String> = table(&json).into_keys().collect();
+    grantees.push("public".into());
+    let mut admin = deployed.admin();
+    let objects = objects(&mut admin);
+    for kind in ["tables:*", "sequences:*", "functions:*"] {
+        assert!(
+            objects
+                .iter()
+                .any(|(k, object, _)| k == kind && of_the_ownership_record(object)),
+            "the record has no {kind}, so none was compared"
+        );
+    }
+    let found = ownership_differences(&mut admin, &objects, &grantees);
+    assert!(
+        found.is_empty(),
+        "the record's rights are not its row:\n  {}",
+        found.join("\n  ")
+    );
+
+    admin
+        .batch_execute(
+            "GRANT SELECT ON ownership_seat TO meridian_bor;
+             GRANT EXECUTE ON FUNCTION ownership_generation_read() TO meridian_dashboard;",
+        )
+        .unwrap();
+    let mut found = ownership_differences(&mut admin, &objects, &grantees);
+    found.sort();
+    assert_eq!(
+        found.len(),
+        2,
+        "the planted rights were not each found: {found:?}"
+    );
+    assert!(
+        found[0].starts_with("meridian_bor on ownership_seat"),
+        "{found:?}"
+    );
+    assert!(
+        found[1].starts_with("meridian_dashboard on ownership_generation_read()"),
+        "{found:?}"
+    );
+}
+
 /// review-b1-pr2-4a F4 (a): the conductor's migrate makes the components'
 /// logins on the database this chart brings before it narrows the record,
 /// so a seat holder's login made by that migrate is granted the record's
