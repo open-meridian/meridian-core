@@ -18,8 +18,9 @@
 //!   tool call's (a dashboard tool call or a prepared change names its tool):
 //!   PERMISSION_DENIED naming `page_assertion.tool_name`; and its subject is a
 //!   person, a service account refused naming `page_assertion.subject_kind`;
-//! - the person evaluates as every `/mcp` request evaluates them, on records
-//!   read within their bound, else UNAVAILABLE, REFUSAL_REASON_DATABASE_UNAVAILABLE;
+//! - the person evaluates on records read within their bound, as every
+//!   `/mcp` request evaluates them, else UNAVAILABLE,
+//!   REFUSAL_REASON_DATABASE_UNAVAILABLE;
 //! - rule 2: the instance is launched from a version declaring an agent
 //!   (`PluginDeclaration.agent`): FAILED_PRECONDITION naming
 //!   `declaration.agent`. Its client, named for the instance, is found or
@@ -29,7 +30,10 @@
 //!   (the spec's section 1.4, amended 2026-12-12);
 //! - rule 3: the person holds a live delegation to that client -- made, not
 //!   lapsed, not revoked, its directory groups in bound, as every `/mcp`
-//!   request checks -- else FAILED_PRECONDITION,
+//!   request checks, once the person is read again from the directory as
+//!   `/oauth/token` reads them (requirement 7: their groups now kept; one
+//!   no longer found has it revoked; the directory away is UNAVAILABLE,
+//!   REFUSAL_REASON_DATABASE_UNAVAILABLE) -- else FAILED_PRECONDITION,
 //!   REFUSAL_REASON_DELEGATION_REQUIRED, carrying `connect_url`, where the
 //!   person connects it, an absolute path on this dashboard's origin;
 //! - rule 4: an access token for `/mcp` on that delegation is minted, for
@@ -49,6 +53,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meridian_bus::RefusalStatus;
+use meridian_dashboard_sign_in::present::{self, NotRead};
 use meridian_domain::v1::{Envelope, PluginLaunchState, ReadPluginCatalogueRequest};
 use meridian_pb::v1::refusal_facts::Kind as Facts;
 use meridian_pb::v1::{
@@ -366,16 +371,33 @@ pub async fn issue(
         Err(NoClient::Store(failed)) => return Err(unavailable(failed)),
     };
     let now = app.clock.now_ns();
-    let standing = app
+    let standing = match app
         .delegations
         .standing(&claims.subject, &client.client_id, now)
         .await
         .map_err(unavailable)?
-        .filter(|delegation| {
-            delegation
-                .refusal(now, crate::admin::groups_bound(app))
-                .is_none()
-        });
+    {
+        None => None,
+        // Its person read again, as `/oauth/token` reads them
+        // (requirement 7): their groups now, and one no longer found
+        // revoked (the second review's G2).
+        Some(delegation) => {
+            match present::delegation_now(app, delegation, crate::admin::groups_bound(app), now)
+                .await
+            {
+                Ok(Ok(live)) => Some(live),
+                Ok(Err(_)) => None,
+                Err(NotRead::Store(failed)) => return Err(unavailable(failed)),
+                Err(NotRead::Directory(failed)) => {
+                    tracing::warn!(%failed, instance, "the person could not be read again for an agent token");
+                    return Err(meridian_bus::refusal(
+                        RefusalReason::DatabaseUnavailable as i32,
+                        "the directory could not be asked about the person just now; ask again",
+                    ));
+                }
+            }
+        }
+    };
     let Some(delegation) = standing else {
         let facts = RefusalFacts {
             kind: Some(Facts::DelegationRequired(DelegationRequiredFacts {

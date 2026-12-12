@@ -18,6 +18,19 @@ impl Client {
     pub fn agent_of(&self) -> Option<&str> {
         self.client_id.strip_prefix(AGENT_CLIENT_PREFIX)
     }
+
+    /// The client for `instance`'s agent, as the deployment registers it:
+    /// named for the instance, with no redirect address.
+    pub fn of_agent(instance: &str, now_ns: i64) -> Client {
+        Client {
+            client_id: format!("{AGENT_CLIENT_PREFIX}{instance}"),
+            name: instance.to_string(),
+            redirect_uris: Vec::new(),
+            software_id: String::new(),
+            registered_at_ns: now_ns,
+            consented: false,
+        }
+    }
 }
 
 impl Delegations {
@@ -30,19 +43,12 @@ impl Delegations {
         instance: &str,
         now_ns: i64,
     ) -> Result<Result<Client, String>, Unavailable> {
-        let client_id = format!("{AGENT_CLIENT_PREFIX}{instance}");
+        let client = Client::of_agent(instance, now_ns);
+        let client_id = client.client_id.clone();
         let id = client_id.clone();
         if let Some(found) = self.stored(move |store| store.client(&id)).await? {
             return Ok(Ok(found));
         }
-        let client = Client {
-            client_id: client_id.clone(),
-            name: instance.to_string(),
-            redirect_uris: Vec::new(),
-            software_id: String::new(),
-            registered_at_ns: now_ns,
-            consented: false,
-        };
         let kept = client.clone();
         let registered = self
             .stored(move |store| store.register(&kept, MAX_CLIENTS))

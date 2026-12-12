@@ -7,35 +7,52 @@
 //! sidecar inside the person's own page requests.
 //!
 //! The client is found or registered through the same check the issue makes
-//! ([`meridian_dashboard_admin::agent_token::agent_client_for`]): a day-old
-//! `connect_url` whose client the sweep removed finds it again, and an ID for
-//! an instance not launched from a version declaring an agent registers
-//! nothing.
+//! ([`meridian_dashboard_admin::agent_token::agent_client_for`]) once the
+//! person has signed in, and again at Allow: a day-old `connect_url` whose
+//! client the sweep removed finds it again, and an ID for an instance not
+//! launched from a version declaring an agent registers nothing. Before the
+//! sign-in every such ID is answered alike.
 
 use super::*;
+use crate::delegation::Client;
+use crate::terminal::Unavailable;
 use meridian_dashboard_admin::agent_token::{agent_client_for, NoClient};
 
-/// The authorisation for `instance`'s agent, opened and taken to the
-/// deployment's own sign-in; or why there is none, on a page.
-pub(super) async fn authorize(app: &Arc<App>, instance: &str, now: i64) -> Response {
-    let client = match agent_client_for(app, instance).await {
-        Ok(client) => client,
-        Err(NoClient::Undeclared) => {
-            return not_accepted(
-                "that is no plugin instance launched from a version that declares an agent, so \
-                 there is no agent to connect",
-            )
-        }
+/// A person signed in to an agent's authorisation: its client found or
+/// registered through the issue's own check, or the page saying why there
+/// is none.
+pub(super) async fn after_sign_in(app: &App, instance: &str) -> Result<(), Response> {
+    checked(app, instance).await.map(|_| ())
+}
+
+/// The client of `instance`'s agent, found or registered through the
+/// issue's own check; or the page saying why there is none.
+async fn checked(app: &App, instance: &str) -> Result<Client, Response> {
+    match agent_client_for(app, instance).await {
+        Ok(client) => Ok(client),
+        Err(NoClient::Undeclared) => Err(not_accepted(
+            "that is no plugin instance launched from a version that declares an agent, so there \
+             is no agent to connect",
+        )),
         Err(NoClient::Unread(failed)) => {
             tracing::warn!(%failed, instance, "the catalogue could not be read for an agent's consent");
-            return refused("the deployment's catalogue could not be read just now; try again");
+            Err(refused(
+                "the deployment's catalogue could not be read just now; try again",
+            ))
         }
-        Err(NoClient::Full(full)) => return refused(&full),
-        Err(NoClient::Store(failed)) => return refused(&failed.to_string()),
-    };
+        Err(NoClient::Full(full)) => Err(refused(&full)),
+        Err(NoClient::Store(failed)) => Err(store_away(failed)),
+    }
+}
+
+/// The authorisation for `instance`'s agent, opened and taken to the
+/// deployment's own sign-in, alike for any instance: nobody is told whether
+/// one runs an agent before they sign in (the second review's G6), and its
+/// client is found or registered once they have ([`after_sign_in`]).
+pub(super) fn authorize(app: &Arc<App>, instance: &str, now: i64) -> Response {
     // Nothing is sent back to it: no redirect address, no code, no state.
     let asked = Asked {
-        client,
+        client: Client::of_agent(instance, now),
         redirect_uri: String::new(),
         challenge: String::new(),
         state: String::new(),
@@ -43,6 +60,13 @@ pub(super) async fn authorize(app: &Arc<App>, instance: &str, now: i64) -> Respo
     };
     let id = app.delegations.open(asked, now);
     to_sign_in(app, &id, now)
+}
+
+/// The delegations' store away, said in the fixed sentence: what its driver
+/// said is the log's, never a reader's (the second review's G5; batch o, o3).
+fn store_away(failed: Unavailable) -> Response {
+    tracing::warn!(%failed, "an agent's consent: the delegations' store did not answer");
+    refused(Unavailable::SENTENCE)
 }
 
 /// Who asks, on the consent page, for an instance's agent.
@@ -61,21 +85,29 @@ pub(super) fn who(instance: &str, person: &str) -> String {
 /// dashboard's: connected, or not.
 pub(super) async fn decided(
     app: &Arc<App>,
+    instance: &str,
     id: &str,
     confirm: &str,
     consent: Option<Consent>,
     now: i64,
 ) -> Response {
-    let (asked, delegation) = match app
+    // Allowed: its client found, or registered again where the sweep or the
+    // cap took it since the person signed in, before the authorisation is
+    // spent (the second review's G1).
+    if consent.is_some() {
+        if let Err(page) = checked(app, instance).await {
+            return page;
+        }
+    }
+    let (_, delegation) = match app
         .delegations
         .consent_to_agent(id, confirm, consent, now)
         .await
     {
         Ok(Ok(decided)) => decided,
         Ok(Err(why)) => return not_accepted(why),
-        Err(failed) => return refused(&failed.to_string()),
+        Err(failed) => return store_away(failed),
     };
-    let instance = asked.client.agent_of().unwrap_or_default();
     let Some(delegation) = delegation else {
         return Html(page(
             "Not connected",
