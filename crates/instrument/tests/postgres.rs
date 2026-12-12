@@ -1068,3 +1068,6 @@ mod change_log;
 
 #[path = "postgres/transaction.rs"]
 mod transaction;
+
+#[path = "postgres/transaction_async.rs"]
+mod transaction_async;

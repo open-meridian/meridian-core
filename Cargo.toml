@@ -132,6 +132,10 @@ postgres = "0.19"
 # The asynchronous client the blocking one is built on, named for the one
 # place that needs a connection attempt it can stop (the runtime's reach).
 tokio-postgres = "0.7"
+# The async stores' pool (decision 42; the record-store interface, 3.3): its
+# connections opened by meridian-changes' own connector, which drives each
+# connection itself to read the notices a COMMIT draws. MIT OR Apache-2.0.
+deadpool-postgres = "0.14"
 r2d2 = "0.8"
 r2d2_postgres = "0.18"
 # TLS on the deployment's internal paths (ruling 1084; step 3b part 4), off
