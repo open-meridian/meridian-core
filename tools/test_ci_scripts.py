@@ -206,11 +206,13 @@ class Watchdog(unittest.TestCase):
              "e2e-cluster-k3d: images pulled while it was made: {system}\n"
              "e2e-cluster-k3d: images the host pulled while it was made: {host}\n")
 
-    def run_watchdog(self, *args, log=None, steps=None):
+    def run_watchdog(self, *args, log=None, steps=None, path=None):
         if log is not None:
             with open(self.make, "w") as f:
                 f.write(log)
         env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT")}
+        if path is not None:
+            env["PATH"] = f"{path}:{env['PATH']}"
         if steps is not None:
             env["STEPS"] = json.dumps(steps)
         return subprocess.run(["bash", os.path.join(TOOLS, "ci-watchdog.sh"), *args, self.make],
@@ -246,6 +248,61 @@ class Watchdog(unittest.TestCase):
         done = self.run_watchdog("verdict", *args, **kwargs)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip().splitlines()[-1]
+
+    # P-5's S-1 (PO 2026-12-11): the make never said the cluster was ready,
+    # so the target that installs and tests never began. Red only then; a
+    # log that cannot be read is a warning on a passing step, so it never
+    # counts towards a signature.
+    def test_ready_said_passes(self):
+        done = self.run_watchdog("proof", "ready", log=self.READY.format(system="none", host="none")
+                                 + "    FAILED: a check of ours\n")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::notice title=the cluster was made ready", done.stdout)
+
+    def test_never_ready_fails(self):
+        done = self.run_watchdog("proof", "ready", log=(
+            "e2e-cluster-k3d: waiting for every node Ready, at most 300s\n"
+            "e2e-cluster-k3d: gave up on kube-system's deployments to be available after 300s. It said:\n"
+            "  the product said: e2e-cluster-k3d: the cluster is ready\n"))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("::error title=the cluster was never made ready", done.stdout)
+
+    def test_ready_unreadable_is_a_warning(self):
+        done = self.run_watchdog("proof", "ready", log="")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::warning title=ready: unreadable", done.stdout)
+
+    # A log that holds the ready line but cannot be read is not its
+    # absence: grep's own status decides (0 said, 1 not said, 2 or more a
+    # warning that passes), so a read error never reads as "never made
+    # ready" (review of ci-theme-1, finding 1).
+    def grep_that_errs(self):
+        stand_in = os.path.join(self.dir, "bin")
+        os.makedirs(stand_in, exist_ok=True)
+        stub(stand_in, "grep", 'echo "grep: make.log: Input/output error" >&2\nexit 2\n')
+        return stand_in
+
+    def test_ready_line_in_a_log_that_cannot_be_read_is_a_warning(self):
+        with open(self.make, "w") as f:
+            f.write(self.READY.format(system="none", host="none"))
+        os.chmod(self.make, 0)
+        try:
+            # root reads a file of mode 000: there, grep's read error is
+            # stood in for, as in the test below.
+            path = self.grep_that_errs() if os.access(self.make, os.R_OK) else None
+            done = self.run_watchdog("proof", "ready", path=path)
+        finally:
+            os.chmod(self.make, 0o644)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::warning title=ready: unreadable", done.stdout)
+        self.assertNotIn("never made ready", done.stdout)
+
+    def test_ready_when_grep_errs_is_a_warning(self):
+        done = self.run_watchdog("proof", "ready", log=self.READY.format(system="none", host="none"),
+                                 path=self.grep_that_errs())
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::warning title=ready: unreadable", done.stdout)
+        self.assertNotIn("never made ready", done.stdout)
 
     def test_pulls_none_from_either_passes(self):
         done = self.run_watchdog("proof", "pulls", log=self.READY.format(system="none", host="none"))
@@ -743,14 +800,13 @@ class SdkRef(unittest.TestCase):
 
 class NightRun(unittest.TestCase):
     """v31a item 6a, the first NIGHT job: failover-repeat runs, by hand,
-    the NIGHT classes no profile runs by default (broker-crash-loop), and
-    each run that fails ends, as ci's cluster jobs do, with the verdict's
-    line naming the failed check. The NIGHT classes are never on the
-    schedule (the 4b-restarts review, finding 6): the kubelet's restart
-    backoff puts the fifth crash at least 80 s out, past the class's 60 s,
-    so they would be red every night. The schedule runs the ha profile's
-    whole sequence once on one install, which ci's two-part ha failover
-    no longer does."""
+    the NIGHT classes no profile runs by default, and each run that fails
+    ends, as ci's cluster jobs do, with the verdict's line naming the
+    failed check. The first schedule runs the ha profile's whole sequence
+    once on one install, which ci's two-part ha failover no longer does.
+    The second runs broker-crash-loop in tolerant (roadmap v32 item 14),
+    once the broker's supervisor keeps its restarts off the kubelet's
+    backoff; broker-disk-full stays by hand."""
 
     def workflow(self):
         with open(os.path.join(TOOLS, "..", ".github", "workflows", "failover-repeat.yaml")) as f:
@@ -760,10 +816,15 @@ class NightRun(unittest.TestCase):
         text = self.workflow()
         triggers = text.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
         self.assertRegex(triggers, r"(?m)^  schedule:\n    - cron: ")
-        self.assertIn("github.event_name == 'schedule' && 'ha' || inputs.profiles", text)
+        self.assertRegex(triggers, r'(?m)^    - cron: "17 7 \* \* \*"\n    - cron: "47 8 \* \* \*"$')
+        self.assertIn("github.event.schedule == '47 8 * * *' && 'tolerant' || "
+                      "github.event_name == 'schedule' && 'ha' || inputs.profiles", text)
         self.assertIn("github.event_name == 'schedule' && '1' || inputs.repeat", text)
-        self.assertIn("github.event_name == 'schedule' && '' || inputs.failure", text,
-                      "the schedule names no failure class: the profile's default holds no NIGHT class")
+        self.assertIn("github.event.schedule == '47 8 * * *' && 'broker-crash-loop' || "
+                      "github.event_name == 'schedule' && '' || inputs.failure", text,
+                      "the first schedule names no failure class: the ha default holds no NIGHT class; "
+                      "the second names broker-crash-loop alone")
+        self.assertNotIn("broker-disk-full", triggers)
         self.assertRegex(triggers, r"(?m)^  workflow_dispatch:$")
         self.assertIn("\n      failure:\n", triggers)
         self.assertIn("broker-crash-loop", text.split("\non:\n", 1)[0])

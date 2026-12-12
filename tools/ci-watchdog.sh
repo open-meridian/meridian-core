@@ -55,7 +55,12 @@
 #                                 ::error:: annotation where it does not
 #                                 hold and a ::notice:: where it does, and
 #                                 as the step's result. gave-up: which of
-#                                 the make's `ready` waits gave up; kernel:
+#                                 the make's `ready` waits gave up; ready:
+#                                 whether the make said the cluster was
+#                                 ready, the line after which it installs
+#                                 and tests (red where it never did, a
+#                                 ::warning:: where its log is unreadable;
+#                                 tools/ci_tier.py's S-1); kernel:
 #                                 the kernel's blocked-task, hung-task,
 #                                 RCU-stall, unregister_netdevice and
 #                                 netlink-fault lines, said as matched,
@@ -602,6 +607,38 @@ case $cmd in
           exit 1
         fi
         echo "the last wait the make began: ${last:-none}" | say notice "no ready wait gave up"
+        ;;
+      ready)
+        # The Makefile's e2e-cluster-k3d recipe says "e2e-cluster-k3d: the
+        # cluster is ready, ..." at the start of a line, and only then runs
+        # the target that installs the product and tests it. Red where the
+        # make's log has no such line: nothing was installed and no test
+        # ran (P-5's S-1, tools/ci_proof_steps.py READY_LINE). A log that cannot be
+        # read is a warning on a passing step: not known, so never counted.
+        # grep's own status decides, before anything is said: 0 the line is
+        # there, 1 it is not (the one red), 2 or more the log could not be
+        # read. An unreadable log is not the line's absence.
+        if [ ! -s "$make" ]; then
+          echo "the make's log $make is missing or empty: whether the cluster was made ready is not known" \
+            | say warning "ready: unreadable, the make's log could not be read"
+          exit 0
+        fi
+        found=0
+        said=$(grep -m 1 -h -E '^e2e-cluster-k3d: the cluster is ready' "$make" 2>&1) || found=$?
+        case $found in
+          0)
+            echo "$said" | say notice "the cluster was made ready: the install and its tests began"
+            exit 0
+            ;;
+          1)
+            echo "the make's log has no line \"e2e-cluster-k3d: the cluster is ready\": no product was installed and no test ran" \
+              | say error "the cluster was never made ready"
+            exit 1
+            ;;
+        esac
+        printf 'grep exited %s reading %s: whether the cluster was made ready is not known\n%s\n' "$found" "$make" "$said" \
+          | say warning "ready: unreadable, the make's log could not be read"
+        exit 0
         ;;
       kernel)
         # kernel_scan, inside the step's 10 s. Three outcomes, each said in

@@ -40,7 +40,10 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       nothing where this run proves nothing: only a pull request's run from
       this repository or the merge queue's, on its first attempt, whose plan
       was everything and whose every job (J, the `needs` of the job that
-      tags) succeeded, on outside inputs all read.
+      tags) succeeded, on outside inputs all read; or such a pull request's
+      run on its second attempt, where every job of attempt 1 that did not
+      pass matches a listed signature (P-5: second_attempt), read from the
+      API with GH_TOKEN only to refuse.
   ci_tier.py reuse --event E --base B --registry G --repository O --cli C ... --chart V
                    [--verify --proved-by N --decided-at T]
       the merge queue's: the run whose proof of this tree this run reuses,
@@ -49,8 +52,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       where the queue commit merges one pull request onto B, its changes
       touch none of GUARDED, the outside inputs read are all read and the
       proof's, and both candidates in G carry the same proof, from a first
-      attempt of a pull request's or the queue's run of O, younger than a
-      day, of this tree and the commit carried, with a version naming it.
+      attempt of a pull request's or the queue's run of O (or a pull
+      request's second attempt after listed failures, where the changes
+      touch no SIGNATURE_FILES), younger than a day, of this tree and the commit carried, with a version naming it.
       Any failure to read names none. With --verify (ci-local's), fails
       unless the proof read again at T names run N.
   ci_tier.py withdraw --needs J
@@ -88,7 +92,12 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       and the release candidate's version and publish name the commit by
       the same COMMIT_ABBREV characters; and every job declares the binaries
       it is for, each a binary of the workspace, and every crate a binary
-      links maps to a job declaring one (tools/job_map.py).
+      links maps to a job declaring one (tools/job_map.py); P-5's signatures
+      read where their steps are, the ready line the Makefile prints and the
+      proof looks for, and the rights to read attempt 1 on the proof's
+      writer alone; and every step after "ip and docker answer" that a
+      stalled runner still runs is listed and bounded, the rest skipped
+      there, and the job's last step ends it.
   ci_tier.py --self-test
       tools/test_ci_tier.py's cases, and tools/job_map.py's.
 
@@ -106,7 +115,6 @@ import argparse
 import datetime
 import fnmatch
 import json
-import os
 import pathlib
 import re
 import subprocess
@@ -531,7 +539,8 @@ def inputs(read: dict[str, str], sdk_ref: str, cli_ref: str = "") -> dict[str, s
 # the job that tags, last in the run, and only by a run that proves the
 # whole table: a pull request's run from this repository or the merge
 # queue's, on its first attempt, its plan everything, every job of
-# PROOF_JOBS succeeded. A tag written again by any other run carries no
+# PROOF_JOBS succeeded; or a pull request's second attempt after listed
+# failures (P-5, below), dated attempt 1's start. A tag written again by any other run carries no
 # proof, so it can only be lost, never made up.
 PROOF_PREFIX = "dev.open-meridian.ci.proof."
 PROOF_FORMAT = "1"
@@ -546,15 +555,18 @@ WHEN = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def proof_record(event: str, attempt: str, same_repo: bool, full: str, needs: dict, tree: str, commit: str,
-                 run: str, repository: str, read: dict[str, str],
-                 now: datetime.datetime) -> tuple[dict[str, str] | None, str]:
-    """The proof a run records on its candidate, or None and why not."""
+                 run: str, repository: str, read: dict[str, str], now: datetime.datetime,
+                 first: dict | None = None) -> tuple[dict[str, str] | None, str]:
+    """The proof a run records on its candidate, or None and why not.
+    `first` is attempt 1 as read_attempt_one() reads it, for attempt 2."""
     if event not in PROOF_EVENTS:
         return None, f"a {event} run proves nothing for the merge queue"
     if event == "pull_request" and not same_repo:
         return None, "a pull request's run from a fork proves nothing"
-    if attempt != "1":
-        return None, f"attempt {attempt} of a run proves nothing: only a first attempt does"
+    if attempt == "2" and event != "pull_request":
+        return None, f"attempt 2 of a {event} run proves nothing: only a pull request's second attempt can"
+    if attempt not in ("1", "2"):
+        return None, f"attempt {attempt} of a run proves nothing: only a first attempt does, or a second after listed failures"
     if full != "true":
         return None, "this run's plan was not every job"
     for job in PROOF_JOBS:
@@ -569,6 +581,14 @@ def proof_record(event: str, attempt: str, same_repo: bool, full: str, needs: di
     record = {"format": PROOF_FORMAT, "tree": tree, "commit": commit, "run": run, "attempt": attempt,
               "event": event, "repository": repository, "time": now.strftime(WHEN),
               **{name: read[name] for name in INPUTS}}
+    if attempt == "2":
+        from ci_proof_steps import second_attempt
+        matched, why = second_attempt(first)
+        if matched is None:
+            return None, f"attempt 2 proves nothing here: {why}"
+        record["time"], record["matched"] = first["started"], why
+        return ({PROOF_PREFIX + key: value for key, value in record.items()},
+                f"run {run}'s second attempt proves tree {tree}: attempt 1 failed only on {why}")
     return {PROOF_PREFIX + key: value for key, value in record.items()}, f"run {run} proves tree {tree}"
 
 
@@ -596,6 +616,42 @@ def carried() -> str:
     return git_out("rev-parse", "HEAD^2") or git_out("rev-parse", "HEAD")
 
 
+# ── A second attempt's proof (P-5, PO 2026-12-11) ──────────────────────────
+
+# Attempt 1 read and classified, the signatures and rule 3's derived
+# failures: tools/ci_proof_steps.py, kept apart for its size (S2). What the
+# queue's reuse reads stays here, under the tier job's blob guard: the
+# signatures' names, the files they rest on, and the reader's refusal.
+SIGNATURES = ("S-1", "S-2")
+# What the cluster's bring-up runs before it says the cluster is ready, the
+# script whose proofs S-1 reads, and what the same runner runs before the
+# make (review of ci-theme-1, finding 4): its disk, k3s's images, our
+# images' load, the tools' fetch and the arm64 run's caches and its image
+# build (the Makefile's and the Dockerfile's). `check` holds every script
+# the recipe or those steps run to this list (ci_proof_steps.py).
+SIGNATURE_FILES = ("Makefile", "tools/ci-watchdog.sh", "e2e/cluster/stuck-sandbox.sh", "e2e/cluster/nodes-steady.sh",
+                   "e2e/cluster/image-load.sh", "e2e/cluster/node-state.sh", "tools/free-runner-disk.sh",
+                   "tools/ci-k3s-images.sh", "tools/ci-images.sh", "tools/ci-tools.sh", "tools/ci-cargo-cache.sh",
+                   "Dockerfile")
+
+
+def second_refused(proof: dict[str, str], changed: list[str] | None) -> str:
+    """Why an attempt-2 proof is not reused, or nothing."""
+    if proof["event"] != "pull_request":
+        return f"it is attempt 2 of a {proof['event']} run: only a pull request's second attempt proves"
+    items = [item for item in (proof.get("matched") or "").split("; ") if item]
+    if not items:
+        return "it is attempt 2's and names no job a listed signature matched"
+    for item in items:
+        sig, _, job = item.partition(" ")
+        if sig not in SIGNATURES or not job:
+            return f"it is attempt 2's and names {item!r}, no listed signature's job"
+    touched = sorted(set(changed or ()) & set(SIGNATURE_FILES))
+    if touched:
+        return f"it is attempt 2's, and the change touches {touched[0]}, which a signature rests on"
+    return ""
+
+
 # ── The queue reuses a proof: all or nothing ───────────────────────────────
 
 # The merge queue's run reuses an earlier run's proof of its tree, and runs
@@ -605,13 +661,15 @@ def carried() -> str:
 # files that write or read the proof; the outside inputs this run read are
 # all read and the proof's; and both candidates, tested-<tree>, carry the
 # same proof, from a first attempt of a pull request's or the queue's run in
-# this repository, younger than PROOF_MAX_AGE, naming this tree and the
+# this repository (or a pull request's second attempt after listed failures,
+# where the change touches no SIGNATURE_FILES), younger than PROOF_MAX_AGE, naming this tree and the
 # commit the branch carried, and say a version naming that commit as
 # publish does, by its first COMMIT_ABBREV characters, which publish
 # promotes. ci-local reads the proof again before it passes.
 PROOF_MAX_AGE = datetime.timedelta(hours=24)
 VERIFY_WITHIN = datetime.timedelta(hours=1)
-GUARDED = (".github/*", "tools/ci_tier.py", "tools/release-candidate.sh", "tools/job_map.py", "tools/pre_push.py")
+GUARDED = (".github/*", "tools/ci_tier.py", "tools/ci_proof_steps.py", "tools/release-candidate.sh", "tools/job_map.py",
+           "tools/pre_push.py")
 CANDIDATES = ("meridian-runtime", "meridian-analytics")
 PROOF_KEYS = ("format", "tree", "commit", "run", "attempt", "event", "repository", "time", *INPUTS)
 # The characters of a commit a version names (release-candidate.sh version)
@@ -644,7 +702,7 @@ def proof_of(candidate: dict | None) -> dict[str, str] | None:
 
 
 def refuse_proof(proof: dict[str, str], tree: str, commit: str, repository: str, current: dict[str, str],
-                 now: datetime.datetime) -> str:
+                 now: datetime.datetime, changed: list[str] | None = None) -> str:
     """Why a proof does not hold for this run, or nothing where it does."""
     missing = [key for key in PROOF_KEYS if not proof.get(key)]
     if missing:
@@ -655,8 +713,12 @@ def refuse_proof(proof: dict[str, str], tree: str, commit: str, repository: str,
         return f"it proves tree {proof['tree']}, not this run's {tree}"
     if proof["event"] not in PROOF_EVENTS:
         return f"it is a {proof['event']} run's"
-    if proof["attempt"] != "1":
-        return f"it is attempt {proof['attempt']}'s, not a first attempt's"
+    if proof["attempt"] == "2":
+        why = second_refused(proof, changed)
+        if why:
+            return why
+    elif proof["attempt"] != "1":
+        return f"it is attempt {proof['attempt']}'s, neither a first attempt's nor a second's after listed failures"
     if proof["repository"] != repository:
         return f"it is {proof['repository']}'s, not {repository}'s"
     if proof["commit"] != commit:
@@ -707,7 +769,7 @@ def decide(event: str, base: str, first_parent: str, changed: list[str] | None, 
         proof = proof_of(candidate)
         if proof is None:
             return "", f"{image}:tested-{tree} carries no proof: everything runs"
-        why = refuse_proof(proof, tree, commit, repository, current, now)
+        why = refuse_proof(proof, tree, commit, repository, current, now, changed)
         if why:
             return "", f"{image}:tested-{tree}'s proof does not hold: {why}: everything runs"
         proofs.append(proof)
@@ -1016,11 +1078,14 @@ def order_check(jobs: dict[str, str]) -> list[str]:
 
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     import job_map
+    from ci_proof_steps import second_attempt_check
     root = makefile.resolve().parent
     return (check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile)) + job_map.check(root, declared())
             + legs_check(workflow.read_text(encoding="utf-8"), stage_images(makefile.read_text(encoding="utf-8")))
             + abbrev_check((root / "tools/release-candidate.sh").read_text(encoding="utf-8"),
-                           (root / ".github/workflows/publish.yaml").read_text(encoding="utf-8")))
+                           (root / ".github/workflows/publish.yaml").read_text(encoding="utf-8"))
+            + second_attempt_check(workflow.read_text(encoding="utf-8"), makefile.read_text(encoding="utf-8"),
+                                   (root / "tools/ci-watchdog.sh").read_text(encoding="utf-8")))
 
 
 def check_text(text: str, local_stages: list[str]) -> list[str]:
@@ -1149,6 +1214,8 @@ def check_text(text: str, local_stages: list[str]) -> list[str]:
     if len(limits(tier, 4)) != 1 or sum(limits(tier, 8)) + TIER_SET_UP_MINUTES > limits(tier, 4)[0]:
         missed.append(f"ci.yaml's tier job's step limits {limits(tier, 8)} and {TIER_SET_UP_MINUTES} minutes' set-up "
                       f"do not fit inside its limit {limits(tier, 4)}: a slow lookup would turn the run red")
+    from ci_proof_steps import stalled_path_check  # P-5's steps, a module of their own (S2)
+    missed += stalled_path_check(text)
     static = jobs.get("static", "")
     if static.count("if: env.RUN_STAGE == 'true'") != len(re.findall(r"(?m)^      - (?:name|uses):", static)) - 1:
         missed.append("ci.yaml's static runs a step on a reuse other than the checks stage's")
@@ -1258,10 +1325,14 @@ def main() -> int:
         if asked.tree != git_out("rev-parse", "HEAD^{tree}"):
             record, why = None, f"the tree checked out here is not {asked.tree}, the tree the images job built"
         else:
+            # Attempt 1, read only where a second attempt could prove.
+            from ci_proof_steps import api_fetch, read_attempt_one
+            first = (read_attempt_one(asked.repository, asked.run, api_fetch)
+                     if asked.attempt == "2" and asked.event == "pull_request" and asked.same_repo == "true" else None)
             record, why = proof_record(asked.event, asked.attempt, asked.same_repo == "true", asked.full, needs,
                                        asked.tree, carried(), asked.run, asked.repository,
                                        {name: getattr(asked, name) for name in INPUTS},
-                                       datetime.datetime.now(datetime.timezone.utc))
+                                       datetime.datetime.now(datetime.timezone.utc), first)
         for key, value in (record or {}).items():
             print(f"{key}={value}")
         print(f"ci-tier proof: {why}" if record else f"ci-tier proof: none recorded: {why}", file=sys.stderr)
