@@ -58,3 +58,12 @@ test-group = 'config-speed'
 threads-required = 'num-test-threads'
 success-output = 'immediate'
 junit = { store-success-output = true }
+
+# The bus's heartbeat keeping a connection whose publisher is still sending
+# (crates/bus/tests/nats.rs) is a bound on real time, on a broker every other
+# test of its binary is using: it runs alone, as the speed checks do, so
+# what it measures is the heartbeat and not its neighbours (CI 48930736324,
+# a broker that took 5.5 s over what takes it one).
+[[profile.default.overrides]]
+filter = 'package(meridian-bus) & binary(nats) & test(=a_publisher_still_sending_at_its_heartbeat_keeps_its_connection_and_loses_nothing)'
+threads-required = 'num-test-threads'
