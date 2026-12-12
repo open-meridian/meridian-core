@@ -337,6 +337,22 @@ fn insert_change(client: &mut impl postgres::GenericClient, change: &Change) -> 
     Ok(())
 }
 
+/// Each takes its person's next number as it is inserted (migration 21's
+/// trigger), holding that person's head row until the transaction ends: in
+/// the people's order, so two transactions telling the same people take
+/// their heads in one order and never deadlock on them.
+fn insert_notices(
+    client: &mut impl postgres::GenericClient,
+    notices: &[Notice],
+) -> Result<(), String> {
+    let mut in_order: Vec<&Notice> = notices.iter().collect();
+    in_order.sort_by(|a, b| a.subject.cmp(&b.subject));
+    for notice in in_order {
+        insert_notice(client, notice)?;
+    }
+    Ok(())
+}
+
 fn insert_notice(client: &mut impl postgres::GenericClient, notice: &Notice) -> Result<(), String> {
     client
         .execute(
@@ -422,9 +438,7 @@ impl ServiceAccountStore for InPostgres {
         for change in changes {
             insert_change(&mut tx, change)?;
         }
-        for notice in notices {
-            insert_notice(&mut tx, notice)?;
-        }
+        insert_notices(&mut tx, notices)?;
         tx.commit().map_err(said)
     }
 
@@ -549,9 +563,7 @@ impl ServiceAccountStore for InPostgres {
     fn notify(&self, notices: &[Notice]) -> Result<(), String> {
         let mut conn = self.database.conn()?;
         let mut tx = conn.transaction().map_err(said)?;
-        for notice in notices {
-            insert_notice(&mut tx, notice)?;
-        }
+        insert_notices(&mut tx, notices)?;
         tx.commit().map_err(said)
     }
 }

@@ -749,10 +749,7 @@ fn tickets_are_kept_folded_by_key_noted_and_changed_as_the_memory_store_does_it(
     // The inbox: a place per reader, marking read, the sweep.
     let numbered = store.notices("local|ada", 0, 10).unwrap();
     assert_eq!(numbered.len(), 1);
-    assert_eq!(
-        (numbered[0].0, numbered[0].1.notice_id.as_str()),
-        (1, "N-01")
-    );
+    assert_eq!((numbered[0].0, numbered[0].1.notice_id()), (1, "N-01"));
     store.advance("local|ada", "DLG-1", 1, "N-01").unwrap();
     assert_eq!(store.cursor("local|ada", "DLG-1").unwrap(), 1);
     assert!(store.notices("local|ada", 1, 10).unwrap().is_empty());
@@ -815,7 +812,7 @@ fn a_notice_committed_after_a_later_minted_one_is_still_read() {
             tickets::store::read_new(&*store, "local|ada", "DLG-1", 50)
                 .unwrap()
                 .into_iter()
-                .map(|n| n.notice_id),
+                .map(|n| n.notice_id().to_string()),
         )
     };
     let mut seen = Vec::new();
@@ -903,7 +900,7 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
         tickets::store::read_new(&store, "local|ada", reader, 50)
             .unwrap()
             .into_iter()
-            .map(|n| n.notice_id)
+            .map(|n| n.notice_id().to_string())
             .collect()
     };
     assert_eq!(read("DLG-1"), ["01Clocal|ada"]);
@@ -934,8 +931,8 @@ fn read_ids(store: &tickets::InPostgres, subject: &str, reader: &str) -> Vec<Str
 }
 
 /// The notices a read returned, by ID.
-fn ids(read: Vec<tickets::Notice>) -> Vec<String> {
-    read.into_iter().map(|n| n.notice_id).collect()
+fn ids(read: Vec<tickets::store::InboxNotice>) -> Vec<String> {
+    read.iter().map(|n| n.notice_id().to_string()).collect()
 }
 
 /// A latency notice for one person, as the judge files it.
@@ -1451,7 +1448,7 @@ fn a_place_moved_by_the_release_before_reads_on_from_it() {
         tickets::store::read_new(&store, "local|ada", reader, 50)
             .unwrap()
             .into_iter()
-            .map(|n| n.notice_id)
+            .map(|n| n.notice_id().to_string())
             .collect()
     };
     // The release before's advance, as it wrote it.
@@ -1517,7 +1514,7 @@ fn one_readers_reads_at_once_return_each_notice_once() {
         let read: Vec<String> = readers
             .into_iter()
             .flat_map(|reader| reader.join().unwrap())
-            .map(|n| n.notice_id)
+            .map(|n| n.notice_id().to_string())
             .collect();
         assert_eq!(read, [id], "round {round}");
     }
@@ -1545,7 +1542,7 @@ fn a_place_this_release_moved_is_never_read_again_by_the_release_before() {
     let read: Vec<String> = tickets::store::read_new(&store, "local|ada", "DLG-1", 50)
         .unwrap()
         .into_iter()
-        .map(|n| n.notice_id)
+        .map(|n| n.notice_id().to_string())
         .collect();
     assert_eq!(read, ["01N9", "01N1"]);
     // The release before's read, as it wrote it: the notices after the
@@ -1597,7 +1594,7 @@ fn a_place_this_release_moved_is_never_read_again_by_the_release_before() {
     let read: Vec<String> = tickets::store::read_new(&store, "local|ada", "DLG-1", 50)
         .unwrap()
         .into_iter()
-        .map(|n| n.notice_id)
+        .map(|n| n.notice_id().to_string())
         .collect();
     assert!(
         read.contains(&"01N5".to_string()),
@@ -1607,7 +1604,7 @@ fn a_place_this_release_moved_is_never_read_again_by_the_release_before() {
     let all: Vec<String> = tickets::store::read_new(&store, "local|ada", "DLG-2", 50)
         .unwrap()
         .into_iter()
-        .map(|n| n.notice_id)
+        .map(|n| n.notice_id().to_string())
         .collect();
     assert_eq!(all, ["01N9", "01N1", "01N5", "01NA"]);
     insert("01N7", T0 + 7);

@@ -114,7 +114,14 @@ impl NoticeStore for InPostgres {
     fn notify(&self, notices: &[Notice]) -> Result<(), String> {
         let mut conn = self.database.conn()?;
         let mut tx = conn.transaction().map_err(said)?;
-        for notice in notices {
+        // Each takes its person's next number as it is inserted (migration
+        // 21's trigger), holding that person's head row until the
+        // transaction ends: in the people's order, so two copies of the
+        // dashboard filing the same notices take the heads in one order and
+        // never deadlock on them. A notice kept already takes no number.
+        let mut in_order: Vec<&Notice> = notices.iter().collect();
+        in_order.sort_by(|a, b| (&a.subject, &a.notice_id).cmp(&(&b.subject, &b.notice_id)));
+        for notice in in_order {
             tx.execute(
                 "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind,
                      author_provenance, plugin_instance_id, about, changed_ns, read)

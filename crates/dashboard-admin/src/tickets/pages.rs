@@ -1267,6 +1267,14 @@ async fn inbox_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Respon
         Err(response) => return *response,
     };
     let reader = reader_of(&session, &access);
+    // As dashboard__read_inbox answers it: every kind new since the
+    // person's pages last read (the event stream spec's ruling 3).
+    if wants_json(&headers) {
+        return match super::read_inbox(&app, &reader, "").await {
+            Ok(inbox) => Json(inbox.json()).into_response(),
+            Err(why) => json_refused(&why),
+        };
+    }
     // A service account's owner's notices (W6.24, W6.34; contract v21).
     let owned = app
         .service_accounts
@@ -1275,17 +1283,6 @@ async fn inbox_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Respon
         .unwrap_or_default();
     // A latency or backlog episode's (contract v28; W4.16; ruling 427).
     let latency = crate::latency::notices::of(&session.subject).await;
-    if wants_json(&headers) {
-        return match super::read_inbox(&app, &reader, "").await {
-            Ok(notices) => Json(json!({
-                "notices": notices.iter().map(|(n, t)| super::notice_json(n, Some(t), true)).collect::<Vec<_>>(),
-                "service_account_notices": owned.iter().map(crate::service_accounts::notice_json).collect::<Vec<_>>(),
-                "latency_notices": latency.iter().map(crate::latency::notices::json).collect::<Vec<_>>(),
-            }))
-            .into_response(),
-            Err(why) => json_refused(&why),
-        };
-    }
     let notices = match super::latest(&app, &reader).await {
         Ok(notices) => notices,
         Err(why) => return page_refused(&why),

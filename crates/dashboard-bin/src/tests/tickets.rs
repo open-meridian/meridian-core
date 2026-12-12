@@ -721,7 +721,8 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
     for client in [&first, &second] {
         let read = read_inbox(&app, &client.reader(), &client.author.delegation_id)
             .await
-            .unwrap();
+            .unwrap()
+            .tickets;
         assert_eq!(read.len(), 1);
         assert_eq!(
             (read[0].0.kind.as_str(), read[0].0.ticket_id.as_str()),
@@ -731,6 +732,7 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
             read_inbox(&app, &client.reader(), &client.author.delegation_id)
                 .await
                 .unwrap()
+                .tickets
                 .is_empty()
         );
     }
@@ -743,8 +745,16 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
     );
     assert_eq!(read(&app, &reader(ADA), &id).await.unwrap(), before);
     // Ben filed it and is told nothing of his own filing; Cy reaches none.
-    assert!(read_inbox(&app, &reader(BEN), "").await.unwrap().is_empty());
-    assert!(read_inbox(&app, &reader(CY), "").await.unwrap().is_empty());
+    assert!(read_inbox(&app, &reader(BEN), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+    assert!(read_inbox(&app, &reader(CY), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
 }
 
 /// A notice minted before another but kept after it -- its transaction
@@ -756,7 +766,10 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
     let id = filed(&app, &at_page(BEN), filing("Slow page", "", OPS)).await;
     let ada = through(ADA, &covering(OPS, "write", &["AcG-A"]));
     let place = ada.author.delegation_id.clone();
-    let first = read_inbox(&app, &ada.reader(), &place).await.unwrap();
+    let first = read_inbox(&app, &ada.reader(), &place)
+        .await
+        .unwrap()
+        .tickets;
     assert_eq!(first.len(), 1);
     // Minted before the filing's notice, kept only now.
     let late = Notice {
@@ -780,7 +793,10 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
         .blocking(move |store| store.add_note(&on, &note, &[late]))
         .await
         .unwrap();
-    let then = read_inbox(&app, &ada.reader(), &place).await.unwrap();
+    let then = read_inbox(&app, &ada.reader(), &place)
+        .await
+        .unwrap()
+        .tickets;
     assert_eq!(
         then.iter()
             .map(|(n, _)| n.kind.as_str())
@@ -791,6 +807,7 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
     assert!(read_inbox(&app, &ada.reader(), &place)
         .await
         .unwrap()
+        .tickets
         .is_empty());
 }
 

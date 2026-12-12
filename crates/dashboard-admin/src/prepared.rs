@@ -1613,3 +1613,16 @@ pub fn serve(app: Arc<Admin>) {
         });
     own::serve(app);
 }
+
+/// A notice naming a prepared change as the inbox answers it (W6.24; the
+/// event stream spec's ruling 3): what became of it, by whom, when. Names,
+/// never quotes.
+pub fn notice_json(notice: &PreparedNotice) -> serde_json::Value {
+    serde_json::json!({
+        "notice_id": notice.notice_id,
+        "kind": notice.kind,
+        "prepared_call_id": notice.prepared_call_id,
+        "by": notice.by_name,
+        "changed_at_ns": notice.changed_ns,
+    })
+}

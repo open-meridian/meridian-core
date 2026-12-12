@@ -72,11 +72,12 @@ resolving, closing and reopening are a person's, at its page.",
     Spec {
         name: "read_inbox",
         title: "Read the inbox",
-        description: "the person's notices new since this client last read them -- each naming a \
-ticket, the kind of change, who made it and when, never quoting it -- and this client's place \
-moved past them, so each client sees every new notice once. Read a ticket's text with \
-read_ticket. Beside them, for a service account's owner, its latest notices: disabled or removed \
-and by whom, and each of its prepared changes that lapsed with it.",
+        description: "the person's notices of every kind new since this client last read them, \
+and this client's place moved past them, so each client sees every new notice once: a ticket's, \
+naming the ticket, the kind of change, who made it and when, never quoting it; a prepared \
+change's; a service account's, for its owner, disabled or removed and by whom, and each of its \
+prepared changes that lapsed with it; and a latency, backlog, health or gap notice. Read a \
+ticket's text with read_ticket.",
         open_world: false,
         input_schema: empty_schema,
     },
@@ -334,26 +335,13 @@ async fn answer(
         }
         "read_inbox" => {
             only(arguments, &[])?;
-            let notices = tickets::read_inbox(app, &reader, &caller.delegation_id).await?;
-            // A service account's owner's notices beside them (W6.24, W6.34;
-            // contract v21): it was disabled or removed, by whom, and each of
-            // its prepared changes that lapsed with it.
-            let owned = app
-                .service_accounts
-                .notices(&caller.subject)
-                .await
-                .unwrap_or_default();
-            // A latency or backlog episode of a plugin the person
-            // administers, opened or closed (contract v28; W4.16; 427).
-            let latency = crate::latency::notices::of(&caller.subject).await;
-            Ok(json!({
-                "outcome": "unchanged",
-                "data": {
-                    "notices": notices.iter().map(|(n, t)| tickets::notice_json(n, Some(t), true)).collect::<Vec<_>>(),
-                    "service_account_notices": owned.iter().map(crate::service_accounts::notice_json).collect::<Vec<_>>(),
-                    "latency_notices": latency.iter().map(crate::latency::notices::json).collect::<Vec<_>>(),
-                },
-            }))
+            // Every kind new since this client's place (the event stream
+            // spec's ruling 3): a ticket's; a service account's, to its
+            // owner (W6.24, W6.34; contract v21); a prepared change's; a
+            // latency or backlog episode's, a component's or a plugin's
+            // health, a dataset's gap (contract v28; W4.16; 427).
+            let inbox = tickets::read_inbox(app, &reader, &caller.delegation_id).await?;
+            Ok(json!({"outcome": "unchanged", "data": inbox.json()}))
         }
         "mark_notices_read" => {
             only(arguments, &["ticket_ids"])?;
