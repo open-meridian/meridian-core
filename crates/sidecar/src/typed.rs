@@ -1602,6 +1602,28 @@ fn refused_with(
     Status::with_metadata(code, words, metadata)
 }
 
+/// The words a commit refused by a fenced writer begins with, as
+/// meridian-changes' `Fenced::on_the_bus` writes them: its `FENCED`, and its
+/// `STOPPED` for a writer told to stop. sidecar-bin's tests hold them to
+/// those.
+pub const FENCED_COMMIT: [&str; 2] = [
+    "fenced: this writer's epoch is no longer the partition's",
+    "this writer was told to stop and commits nothing more",
+];
+
+/// Whether a component's refusal with a status carries its retry-after to
+/// the plugin: only one whose row gives it one (review G3, ruled 2026-12-12)
+/// -- a commit refused by a fenced writer (refusals.tsv's UNSPECIFIED note)
+/// and the agent token's catalogue unread (the agent-token spec's 1.4, the
+/// one refusal on that topic with a retry-after). bor's placement not yet
+/// made and a member that no longer writes keep theirs on the bus, for the
+/// components that read it, and carry 0 to the plugin, as sidecar.proto
+/// says of a refusal with no reason.
+fn carries_its_retry_after(topic: &str, words: &str) -> bool {
+    topic == crate::agent_token::ISSUE_AGENT_TOKEN
+        || FENCED_COMMIT.iter().any(|fenced| words.starts_with(fenced))
+}
+
 pub(crate) fn refused(failed: BusError) -> Status {
     match failed {
         BusError::NoHandler(topic) => Status::unavailable(format!("nothing serves {topic}")),
@@ -1614,11 +1636,10 @@ pub(crate) fn refused(failed: BusError) -> Status {
         // The fields it names as left out, where it names any, ride with it.
         // A component's refusal with a status and no code (contract v22): a
         // command it reads as malformed, naming each field, or a record whose
-        // account is outside the write scope stamped on it (W4.9). One that
-        // says when to ask again -- bor's placement not yet made, a commit
-        // refused by a fenced writer, the agent token's catalogue unread --
-        // carries that retry-after to the plugin beside its status.
-        BusError::HandlerFailed { detail, .. }
+        // account is outside the write scope stamped on it (W4.9). One whose
+        // row gives it a retry-after carries it to the plugin beside its
+        // status ([`carries_its_retry_after`]); every other carries 0.
+        BusError::HandlerFailed { topic, detail }
             if meridian_bus::read_refusal_status(&detail).is_some() =>
         {
             let (status, fields, words) =
@@ -1636,12 +1657,16 @@ pub(crate) fn refused(failed: BusError) -> Status {
                 // Refusal until v32.
                 meridian_bus::RefusalStatus::Unimplemented => return Status::unimplemented(words),
             };
+            let retry_after = match carries_its_retry_after(&topic, words) {
+                true => meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
+                false => 0,
+            };
             refused_with(
                 code,
                 words.to_string(),
                 RefusalReason::Unspecified,
                 fields,
-                meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
+                retry_after,
                 None,
             )
         }
