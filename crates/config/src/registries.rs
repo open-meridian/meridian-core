@@ -98,13 +98,16 @@ pub trait Registries: Send + Sync {
     ) -> Fut<'a, Result<Value, String>>;
     /// Copy `pull_from@digest`, with its referrers, into the deployment's
     /// own registry at `repository` (with `token` where the reply carried
-    /// one), answering each referrer's DSSE envelope as JSON.
+    /// one), answering each referrer's DSSE envelope as JSON; ended by
+    /// `until_ns` on the deployment's clock, the install's bound (v32 item
+    /// 20): each request within what is left of it.
     fn copy<'a>(
         &'a self,
         pull_from: &'a str,
         token: &'a str,
         digest: &'a str,
         repository: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Vec<String>, String>>;
     /// The DSSE envelopes the deployment's own registry holds as referrers
     /// of `repository@digest`, for the verification at launch.
@@ -461,12 +464,14 @@ impl Hold {
     }
 
     /// Resolve, pull and verify a listed version (requirements 10, 24, 33),
-    /// answering what to record; nothing is recorded here.
+    /// answering what to record; nothing is recorded here. The copy ends by
+    /// `until_ns`, the deployment's clock (v32 item 20).
     pub async fn fetch(
         &self,
         listing: &str,
         version: &str,
         registry: &str,
+        until_ns: i64,
     ) -> Result<Fetched, String> {
         let held = self.read_held().await?;
         let (_, chosen) = listed_in(held.clone(), listing, version, registry)?;
@@ -522,6 +527,7 @@ impl Hold {
                 &reply.pull_token,
                 &chosen.image_digest,
                 &repository,
+                until_ns,
             )
             .await?;
         let key_status = self.key_status_of(held)?;

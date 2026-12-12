@@ -32,6 +32,43 @@ const ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
 /// requirement 14's caps), with room for its layers' framing.
 const MOST_BLOB: u64 = 1_100 * 1024 * 1024;
 
+/// Where a copy must end, by the deployment's clock (v32 item 20): an
+/// install's bound. Each request of the copy may take what is left of it,
+/// and no more than [`REQUEST_WITHIN`]; past it nothing more is asked.
+pub struct Bound {
+    pub clock: std::sync::Arc<dyn meridian_clock::Clock>,
+    pub until_ns: i64,
+}
+
+impl Bound {
+    /// What one more request may take, or why none may start.
+    fn within(&self) -> Result<Duration, String> {
+        let left = self.until_ns.saturating_sub(self.clock.now_ns());
+        if left <= 0 {
+            return Err(Self::passed());
+        }
+        Ok(Duration::from_nanos(u64::try_from(left).unwrap_or(0)).min(REQUEST_WITHIN))
+    }
+
+    fn passed() -> String {
+        "the copy passed its bound; what was in flight was cancelled".into()
+    }
+
+    /// A request given what is left of the bound.
+    fn timed(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, String> {
+        Ok(request.timeout(self.within()?))
+    }
+
+    /// A failed request's words: the bound's where it ran out.
+    fn failed(&self, failed: &reqwest::Error, said: String) -> String {
+        if failed.is_timeout() && self.within().is_err() {
+            Self::passed()
+        } else {
+            said
+        }
+    }
+}
+
 pub struct Oci {
     client: reqwest::Client,
     /// The deployment's own registry, `http://<host>:5000`.
@@ -62,6 +99,7 @@ struct Source<'a> {
     host: &'a str,
     name: &'a str,
     token: String,
+    bound: &'a Bound,
 }
 
 impl Oci {
@@ -80,13 +118,19 @@ impl Oci {
 
     /// The anonymous token a registry's challenge offers for pulling
     /// `name`, or none where it asks for none.
-    async fn anonymous_token(&self, host: &str, name: &str) -> Result<String, String> {
-        let probe = self
-            .client
-            .get(format!("https://{host}/v2/"))
+    async fn anonymous_token(
+        &self,
+        host: &str,
+        name: &str,
+        bound: &Bound,
+    ) -> Result<String, String> {
+        let probe = bound
+            .timed(self.client.get(format!("https://{host}/v2/")))?
             .send()
             .await
-            .map_err(|failed| format!("{host} could not be reached: {failed}"))?;
+            .map_err(|failed| {
+                bound.failed(&failed, format!("{host} could not be reached: {failed}"))
+            })?;
         if probe.status().as_u16() != 401 {
             return Ok(String::new());
         }
@@ -117,12 +161,13 @@ impl Oci {
         }
         url.query_pairs_mut()
             .append_pair("scope", &format!("repository:{name}:pull"));
-        let body = self
-            .client
-            .get(url)
+        let body = bound
+            .timed(self.client.get(url))?
             .send()
             .await
-            .map_err(|failed| format!("{host} gave no pull token: {failed}"))?
+            .map_err(|failed| {
+                bound.failed(&failed, format!("{host} gave no pull token: {failed}"))
+            })?
             .bytes()
             .await
             .map_err(|failed| format!("{host}'s token answer did not arrive: {failed}"))?;
@@ -148,10 +193,17 @@ impl Oci {
         if !source.token.is_empty() {
             request = request.bearer_auth(&source.token);
         }
-        let answer = request
+        let answer = source
+            .bound
+            .timed(request)?
             .send()
             .await
-            .map_err(|failed| format!("{} could not be reached: {failed}", source.host))?;
+            .map_err(|failed| {
+                source.bound.failed(
+                    &failed,
+                    format!("{} could not be reached: {failed}", source.host),
+                )
+            })?;
         let status = answer.status().as_u16();
         if status != 200 {
             return Err(format!("{} answered HTTP {status} for {path}", source.host));
@@ -171,10 +223,11 @@ impl Oci {
             .next()
             .unwrap_or_default()
             .to_string();
-        let bytes = answer
-            .bytes()
-            .await
-            .map_err(|failed| format!("{path} did not arrive whole: {failed}"))?;
+        let bytes = answer.bytes().await.map_err(|failed| {
+            source
+                .bound
+                .failed(&failed, format!("{path} did not arrive whole: {failed}"))
+        })?;
         Ok((kind, bytes.to_vec()))
     }
 
@@ -201,25 +254,41 @@ impl Oci {
         Ok((media, bytes))
     }
 
-    async fn local_has_blob(&self, repository: &str, digest: &str) -> bool {
-        self.client
-            .head(format!("{}/v2/{repository}/blobs/{digest}", self.local))
+    async fn local_has_blob(&self, repository: &str, digest: &str, bound: &Bound) -> bool {
+        let Ok(request) = bound.timed(
+            self.client
+                .head(format!("{}/v2/{repository}/blobs/{digest}", self.local)),
+        ) else {
+            return false;
+        };
+        request
             .send()
             .await
             .is_ok_and(|answer| answer.status().is_success())
     }
 
-    async fn put_blob(&self, repository: &str, digest: &str, bytes: Vec<u8>) -> Result<(), String> {
-        if self.local_has_blob(repository, digest).await {
+    async fn put_blob(
+        &self,
+        repository: &str,
+        digest: &str,
+        bytes: Vec<u8>,
+        bound: &Bound,
+    ) -> Result<(), String> {
+        if self.local_has_blob(repository, digest, bound).await {
             return Ok(());
         }
-        let started = self
-            .client
-            .post(format!("{}/v2/{repository}/blobs/uploads/", self.local))
+        let started = bound
+            .timed(
+                self.client
+                    .post(format!("{}/v2/{repository}/blobs/uploads/", self.local)),
+            )?
             .send()
             .await
             .map_err(|failed| {
-                format!("the deployment's registry could not be reached: {failed}")
+                bound.failed(
+                    &failed,
+                    format!("the deployment's registry could not be reached: {failed}"),
+                )
             })?;
         if started.status().as_u16() != 202 {
             return Err(format!(
@@ -240,14 +309,21 @@ impl Oci {
         }
         .map_err(|_| "the deployment's registry gave an unusable upload location".to_string())?;
         url.query_pairs_mut().append_pair("digest", digest);
-        let finished = self
-            .client
-            .put(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes)
+        let finished = bound
+            .timed(
+                self.client
+                    .put(url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(bytes),
+            )?
             .send()
             .await
-            .map_err(|failed| format!("the deployment's registry took no blob: {failed}"))?;
+            .map_err(|failed| {
+                bound.failed(
+                    &failed,
+                    format!("the deployment's registry took no blob: {failed}"),
+                )
+            })?;
         if finished.status().as_u16() != 201 {
             return Err(format!(
                 "the deployment's registry refused a blob: HTTP {}",
@@ -263,18 +339,26 @@ impl Oci {
         reference: &str,
         media: &str,
         bytes: Vec<u8>,
+        bound: &Bound,
     ) -> Result<(), String> {
-        let answer = self
-            .client
-            .put(format!(
-                "{}/v2/{repository}/manifests/{reference}",
-                self.local
-            ))
-            .header(reqwest::header::CONTENT_TYPE, media)
-            .body(bytes)
+        let answer = bound
+            .timed(
+                self.client
+                    .put(format!(
+                        "{}/v2/{repository}/manifests/{reference}",
+                        self.local
+                    ))
+                    .header(reqwest::header::CONTENT_TYPE, media)
+                    .body(bytes),
+            )?
             .send()
             .await
-            .map_err(|failed| format!("the deployment's registry took no manifest: {failed}"))?;
+            .map_err(|failed| {
+                bound.failed(
+                    &failed,
+                    format!("the deployment's registry took no manifest: {failed}"),
+                )
+            })?;
         if !answer.status().is_success() {
             return Err(format!(
                 "the deployment's registry refused a manifest: HTTP {}",
@@ -318,12 +402,13 @@ impl Oci {
                 .map(String::from)
                 .collect::<Vec<_>>();
             for blob in blobs {
-                if !self.local_has_blob(repository, &blob).await {
+                if !self.local_has_blob(repository, &blob, source.bound).await {
                     let (_, content) = self.by_digest(source, "blobs", &blob, "*/*").await?;
-                    self.put_blob(repository, &blob, content).await?;
+                    self.put_blob(repository, &blob, content, source.bound)
+                        .await?;
                 }
             }
-            self.put_manifest(repository, digest, &media, bytes.clone())
+            self.put_manifest(repository, digest, &media, bytes.clone(), source.bound)
                 .await?;
             Ok((media, bytes))
         })
@@ -372,23 +457,30 @@ impl Oci {
     }
 
     /// Copy `pull_from@digest` and its referrers into `repository` in the
-    /// deployment's own registry, answering each referrer's DSSE envelope.
+    /// deployment's own registry, answering each referrer's DSSE envelope;
+    /// each request within what is left of `bound` (v32 item 20).
     pub async fn copy(
         &self,
         pull_from: &str,
         pull_token: &str,
         digest: &str,
         repository: &str,
+        bound: &Bound,
     ) -> Result<Vec<String>, String> {
         let (host, name) = pull_from
             .split_once('/')
             .ok_or_else(|| format!("{pull_from:?} names no registry and repository"))?;
         let token = if pull_token.is_empty() {
-            self.anonymous_token(host, name).await?
+            self.anonymous_token(host, name, bound).await?
         } else {
             pull_token.to_string()
         };
-        let source = Source { host, name, token };
+        let source = Source {
+            host,
+            name,
+            token,
+            bound,
+        };
         self.copy_manifest(&source, repository, digest).await?;
         // The referrers: the API, or the tag schema where there is none --
         // ghcr.io answers the API 404, and cosign keeps the index under the
@@ -433,6 +525,7 @@ impl Oci {
             &referrers_tag(digest),
             INDEX,
             serde_json::to_vec(&local_index).map_err(|failed| failed.to_string())?,
+            bound,
         )
         .await?;
         Ok(envelopes)
@@ -523,5 +616,44 @@ mod tests {
         assert_eq!(referrers_tag("sha256:ab"), "sha256-ab");
         assert!(is_digest(&format!("sha256:{}", "0".repeat(64))));
         assert!(!is_digest("sha256:../x"));
+    }
+
+    /// v32 item 20: a registry that stalls holds a copy only for what is
+    /// left of its bound, by the deployment's clock, not for REQUEST_WITHIN.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_blob_ends_at_the_bound_not_at_the_request_limit() {
+        // A registry that takes the connection and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let oci = Oci::new("http://127.0.0.1:9").unwrap();
+        let clock: std::sync::Arc<dyn meridian_clock::Clock> =
+            std::sync::Arc::new(meridian_clock::ManualClock::at(1_000));
+        let bound = Bound {
+            clock,
+            until_ns: 1_000 + 400_000_000,
+        };
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let copied = tokio::time::timeout(
+            // Under the client's 10 s connect limit, which a stalled TLS
+            // handshake would otherwise meet first.
+            Duration::from_secs(5),
+            oci.copy(
+                &format!("{host}/acme/ops"),
+                "token",
+                &digest,
+                "plugins/acme/ops",
+                &bound,
+            ),
+        )
+        .await
+        .expect("the copy ended at its bound, not at REQUEST_WITHIN");
+        let failed = copied.unwrap_err();
+        assert!(failed.contains("could not be reached"), "{failed}");
     }
 }

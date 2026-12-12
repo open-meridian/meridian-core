@@ -333,8 +333,17 @@ impl meridian_config::registries::Registries for PlatformRegistries {
         token: &'a str,
         digest: &'a str,
         repository: &'a str,
+        until_ns: i64,
     ) -> meridian_config::registries::Fut<'a, Result<Vec<String>, String>> {
-        Box::pin(self.oci.copy(pull_from, token, digest, repository))
+        Box::pin(async move {
+            let bound = meridian_conductor::oci::Bound {
+                clock: clock(),
+                until_ns,
+            };
+            self.oci
+                .copy(pull_from, token, digest, repository, &bound)
+                .await
+        })
     }
 
     fn referrers<'a>(

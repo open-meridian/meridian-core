@@ -26,7 +26,7 @@ use crate::{ArchiveGrant, MemoryStore};
 
 pub(crate) const ADA: &str = "local|ada";
 /// The harness's clock: every act happens at this moment.
-pub(crate) const NOW_NS: i64 = 1_792_200_000_000_000_000;
+pub(crate) use crate::registries::tests::NOW_NS;
 
 struct At(i64);
 impl Clock for At {

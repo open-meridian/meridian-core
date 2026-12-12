@@ -83,8 +83,9 @@ impl Plugins {
     /// documentation, from the image's verified metadata, held to its
     /// declaration's digests, and its listing statement kept for launch.
     /// From v28 (W8.18) the install record names the pack whose install
-    /// made it, or none. From v32 (item 20) the fetch ends `within`, what
-    /// the install's bound leaves: past it the copy in flight is cancelled.
+    /// made it, or none. From v32 (item 20) the copy ends `within`, what the
+    /// install's bound leaves, by the deployment's clock: each request of it
+    /// within what is left.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn install_version(
         &self,
@@ -97,12 +98,11 @@ impl Plugins {
         within: std::time::Duration,
     ) -> Result<PluginVersion, String> {
         let hold = self.registries()?;
-        let fetched = self
-            .block_on(tokio::time::timeout(
-                within,
-                hold.fetch(listing, version, registry),
-            ))
-            .map_err(|_| super::installs::bound_passed(hold.install_most()))??;
+        let until_ns = self
+            .clock
+            .now_ns()
+            .saturating_add(i64::try_from(within.as_nanos()).unwrap_or(i64::MAX));
+        let fetched = self.block_on(hold.fetch(listing, version, registry, until_ns))?;
         let declared = fetched
             .version
             .metadata

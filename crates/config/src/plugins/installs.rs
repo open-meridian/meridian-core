@@ -59,14 +59,6 @@ impl Installs {
     }
 }
 
-/// Why an install ended at its bound, in words.
-pub(super) fn bound_passed(most: Duration) -> String {
-    format!(
-        "the install passed its bound of {} s; the copy in flight was cancelled",
-        most.as_secs_f64()
-    )
-}
-
 /// What is left of a bound `most` begun at `started_at_ns`, by `now_ns`.
 pub(super) fn left_of(most: Duration, started_at_ns: i64, now_ns: i64) -> Duration {
     let spent = u64::try_from(now_ns.saturating_sub(started_at_ns)).unwrap_or(0);

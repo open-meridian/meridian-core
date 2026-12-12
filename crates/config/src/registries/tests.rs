@@ -17,6 +17,10 @@ pub(crate) fn digest(n: u8) -> String {
     format!("sha256:{}", format!("{n:02x}").repeat(32))
 }
 
+/// The plugin harnesses' clock: the stand-in's held copy ends at what is
+/// left of its bound by it.
+pub(crate) const NOW_NS: i64 = 1_792_200_000_000_000_000;
+
 struct At(i64);
 impl Clock for At {
     fn now_ns(&self) -> i64 {
@@ -186,6 +190,7 @@ impl Registries for Platform {
         _token: &'a str,
         digest: &'a str,
         repository: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Vec<String>, String>> {
         self.asked
             .lock()
@@ -196,8 +201,17 @@ impl Registries for Platform {
         let fails = self.copy_fails.lock().unwrap().clone();
         let mut unfinished = Unfinished(Arc::clone(&self.copies_cancelled), false);
         Box::pin(async move {
+            // A held copy is the stalled request: it ends at what is left
+            // of the bound by the harness's clock, as the OCI client's
+            // per-request limit ends it.
             if let Some(held) = held {
-                let _ = held.acquire().await;
+                let left = until_ns.saturating_sub(NOW_NS);
+                let left = std::time::Duration::from_nanos(u64::try_from(left).unwrap_or(0));
+                if tokio::time::timeout(left, held.acquire()).await.is_err() {
+                    return Err(
+                        "the copy passed its bound; what was in flight was cancelled".into(),
+                    );
+                }
             }
             unfinished.1 = true;
             match fails {
@@ -340,7 +354,10 @@ async fn a_version_is_fetched_verified_and_named_by_its_listing() {
     let platform = Platform::new();
     let held = hold(&platform);
     held.pull().await.unwrap();
-    let fetched = held.fetch(LISTING, "1.4.0", "community").await.unwrap();
+    let fetched = held
+        .fetch(LISTING, "1.4.0", "community", i64::MAX)
+        .await
+        .unwrap();
     let metadata = fetched.version.metadata.clone().unwrap();
     assert_eq!(
         metadata.name, LISTING,
@@ -489,7 +506,10 @@ async fn each_check_that_fails_refuses_the_version_naming_it() {
         spoil(&platform);
         let held = hold(&platform);
         held.pull().await.unwrap();
-        let refused = held.fetch(LISTING, "1.4.0", "").await.unwrap_err();
+        let refused = held
+            .fetch(LISTING, "1.4.0", "", i64::MAX)
+            .await
+            .unwrap_err();
         assert!(refused.contains(says), "{case}: {refused}");
     }
 }
@@ -521,7 +541,10 @@ async fn a_verified_version_s_roles_are_its_review_s() {
     }
     let held = hold(&platform);
     held.pull().await.unwrap();
-    let fetched = held.fetch(LISTING, "1.4.0", "verified").await.unwrap();
+    let fetched = held
+        .fetch(LISTING, "1.4.0", "verified", i64::MAX)
+        .await
+        .unwrap();
     assert_eq!(fetched.version.metadata.unwrap().roles, ["custody"]);
 }
 
@@ -811,7 +834,7 @@ async fn a_registry_this_deployment_does_not_take_is_refused_at_install() {
     let platform = Platform::new();
     let held = hold(&platform).taking(vec!["Verified ".into()]);
     held.pull().await.unwrap();
-    let Err(refused) = held.fetch(LISTING, "1.4.0", "community").await else {
+    let Err(refused) = held.fetch(LISTING, "1.4.0", "community", i64::MAX).await else {
         panic!("a registry not taken was fetched");
     };
     assert!(
