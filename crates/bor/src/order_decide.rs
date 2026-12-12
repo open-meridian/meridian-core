@@ -3884,8 +3884,17 @@ pub fn report_execution(
             }
         }
     } else if !entered {
-        // A venue's fill on no order and no placement (contract v23).
-        return report_unmatched(book, head, ctx, request, bust);
+        // A venue's fill on no order and no placement (contract v23) -- but
+        // the finality move of one a person accepted onto an order is that
+        // fill's, on its order, never a second fill to accept (v32.10
+        // condition 1; review F1).
+        match accepted_under(book, &ctx.instance_id, request) {
+            Some(accepted) => (
+                accepted.execution.order_id.clone(),
+                accepted.execution.placement_id.clone(),
+            ),
+            None => return report_unmatched(book, head, ctx, request, bust),
+        }
     } else {
         return Err(malformed(
             &["placement_id"],
@@ -4374,40 +4383,11 @@ enum HeldUnder {
 /// `supersedes` (a correction or a bust, under its own ID, item 7) is no
 /// move.
 fn held_under(book: &Book, sender: &str, execution: &Execution) -> Result<HeldUnder> {
-    if execution.venue_execution_id.is_empty() || !execution.supersedes.is_empty() {
+    if !execution.supersedes.is_empty() {
         return Ok(HeldUnder::None);
     }
-    // venue_key's first two parts: the fact under every finality and every
-    // `supersedes` it was recorded with.
-    let prefix = key_of(&[sender, &execution.venue_execution_id, ""]);
-    let live: Vec<&orders::ExecutionHeld> = book
-        .ledger
-        .venue_facts
-        .range(prefix.clone()..)
-        .take_while(|(key, _)| key.starts_with(&prefix))
-        .filter_map(|(_, id)| book.ledger.executions.get(id))
-        .filter(|held| {
-            held.sender == sender
-                && held.execution.venue_execution_id == execution.venue_execution_id
-                && held.superseded_by.is_none()
-                && !held.is_bust()
-        })
-        .collect();
-    let latest = match live.as_slice() {
-        [] => return Ok(HeldUnder::None),
-        [one] => *one,
-        several => {
-            let at = |held: &orders::ExecutionHeld| {
-                book.entries
-                    .iter()
-                    .position(|entry| entry.entry_id == held.entry_id)
-            };
-            several
-                .iter()
-                .copied()
-                .max_by_key(|held| at(held))
-                .expect("several held")
-        }
+    let Some(latest) = live_under(book, sender, &execution.venue_execution_id) else {
+        return Ok(HeldUnder::None);
     };
     Ok(
         if orders::finality_of(&latest.execution) == orders::finality_of(execution) {
@@ -4416,6 +4396,60 @@ fn held_under(book: &Book, sender: &str, execution: &Execution) -> Result<HeldUn
             HeldUnder::Moved(latest.execution.execution_id.clone())
         },
     )
+}
+
+/// The fill the book holds live -- neither superseded nor a bust -- under a
+/// (sender, venue execution ID), every finality and `supersedes` it was
+/// recorded with; where a book written before v32.10 condition 1 holds
+/// several, the latest its journal recorded.
+fn live_under<'a>(
+    book: &'a Book,
+    sender: &str,
+    venue_execution_id: &str,
+) -> Option<&'a orders::ExecutionHeld> {
+    if venue_execution_id.is_empty() {
+        return None;
+    }
+    // venue_key's first two parts.
+    let prefix = key_of(&[sender, venue_execution_id, ""]);
+    let live: Vec<&orders::ExecutionHeld> = book
+        .ledger
+        .venue_facts
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(_, id)| book.ledger.executions.get(id))
+        .filter(|held| {
+            held.sender == sender
+                && held.execution.venue_execution_id == venue_execution_id
+                && held.superseded_by.is_none()
+                && !held.is_bust()
+        })
+        .collect();
+    let at = |held: &orders::ExecutionHeld| {
+        book.entries
+            .iter()
+            .position(|entry| entry.entry_id == held.entry_id)
+    };
+    live.into_iter().max_by_key(|held| at(held))
+}
+
+/// A fact on no placement and no order whose (sender, venue execution ID)
+/// the book holds live as a fill a person accepted onto an order (W11.23):
+/// that fill, whose finality move it is (v32.10 condition 1; review F1). A
+/// bust or correction names what it supersedes itself.
+fn accepted_under<'a>(
+    book: &'a Book,
+    sender: &str,
+    request: &ReportExecutionRequest,
+) -> Option<&'a orders::ExecutionHeld> {
+    if !request.supersedes.is_empty() {
+        return None;
+    }
+    live_under(book, sender, &request.venue_execution_id).filter(|held| {
+        held.execution.state == ExecutionState::Matched as i32
+            && !held.execution.order_id.is_empty()
+            && book.ledger.orders.contains_key(&held.execution.order_id)
+    })
 }
 
 /// A finality move's lines (v32.10 condition 1): none between two levels

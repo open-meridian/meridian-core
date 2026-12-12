@@ -265,3 +265,70 @@ fn the_old_forms_of_a_fact_key() {
     );
     assert!(old_forms("", "").is_empty());
 }
+
+/// Review F1 (v32.10 condition 1): a venue fill on no placement, accepted
+/// onto an order, then reported final with no placement still, is a move
+/// of the accepted fill -- never a second unmatched fill to accept: one
+/// fill, reported and final.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_fills_move_to_final_moves_the_accepted_fill() {
+    let w = wired();
+    let mut fact = unmatched("4", "UA:1", Side::Buy);
+    fact.finality = at(FinalityLevel::Matched);
+    let first = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let done = accept(
+        &w,
+        &[&first.execution_id],
+        to_new_order(""),
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+    let order_id = done.order.unwrap().order_id;
+    fact.finality = at(FinalityLevel::Final);
+    let moved = execute(&w, &fact).await.unwrap();
+    assert_eq!(
+        listed_ids(&w, ExecutionState::Unmatched),
+        Vec::<String>::new(),
+        "no second fill waits to be accepted"
+    );
+    assert_eq!(
+        moved.execution.as_ref().unwrap().supersedes,
+        first.execution_id
+    );
+    let q = quantities(&order_now(&w, &order_id));
+    assert_eq!(
+        (read(&q.reported_filled), read(&q.final_filled)),
+        ("4".to_string(), "4".to_string())
+    );
+    assert_eq!(held(&w, AAPL), ("4".into(), Exact::from_str("4").unwrap()));
+}
+
+/// Review F1: the accepted fill's move to failed reverses what the accept
+/// posted, and leaves nothing to accept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_fills_move_to_failed_reverses_the_accept() {
+    let w = wired();
+    let mut fact = unmatched("4", "UA:2", Side::Buy);
+    fact.finality = at(FinalityLevel::Matched);
+    let first = execute(&w, &fact).await.unwrap().execution.unwrap();
+    let done = accept(
+        &w,
+        &[&first.execution_id],
+        to_new_order(""),
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+    let order_id = done.order.unwrap().order_id;
+    assert_eq!(held(&w, AAPL).0, "4");
+    fact.finality = at(FinalityLevel::Failed);
+    execute(&w, &fact).await.unwrap();
+    assert_eq!(
+        listed_ids(&w, ExecutionState::Unmatched),
+        Vec::<String>::new()
+    );
+    assert_eq!(held(&w, AAPL), ("0".into(), Exact::ZERO));
+    let q = quantities(&order_now(&w, &order_id));
+    assert_eq!(read(&q.reported_filled), "0");
+}
