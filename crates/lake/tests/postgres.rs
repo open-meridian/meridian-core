@@ -13938,14 +13938,10 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
 /// The ownership record, in a schema of its own, the lake's count seeded at
 /// `writer_groups` as its migrate seeds it (M2 2.5).
 fn lake_record(writer_groups: u32) -> Scratch {
-    let record = Scratch::schema(
+    let record = Scratch::ownership_record(
         &test_database(),
         &unique("lake_record").replace(['-', ':'], "_"),
     );
-    meridian_config::PostgresStore::connect(&record, 1)
-        .expect("connects")
-        .migrate(&SystemClock)
-        .expect("the record migrates");
     let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
     let seat = meridian_changes::seat::Seat {
         store: "lake".into(),

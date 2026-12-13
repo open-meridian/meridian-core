@@ -6521,11 +6521,7 @@ async fn a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_
 /// The ownership record, in a schema of its own, the book's count seeded at
 /// `writer_groups` as its migrate seeds it (M2 2.5).
 fn book_record(writer_groups: u32) -> Scratch {
-    let record = Scratch::schema(&url(), &unique("bor_record").replace('-', "_"));
-    meridian_config::PostgresStore::connect(&record, 1)
-        .expect("connects")
-        .migrate(&meridian_clock::SystemClock)
-        .expect("the record migrates");
+    let record = Scratch::ownership_record(&url(), &unique("bor_record").replace('-', "_"));
     let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
     let seat = meridian_changes::seat::Seat {
         store: "bor".into(),

@@ -889,4 +889,29 @@ mod tests {
         let expected: Vec<i64> = (1..=latest()).collect();
         assert_eq!(versions, expected, "a gap or a reordering in MIGRATIONS");
     }
+
+    /// The book's and the lake's tests make the ownership record from
+    /// meridian-changes' list of this store's migrations, as no store depends
+    /// on another: every migration here that names the record is on it, and
+    /// each listed is this store's, as written.
+    #[test]
+    fn a_stores_test_makes_the_ownership_record_from_every_migration_that_names_it() {
+        let listed = meridian_changes::scratch::OWNERSHIP_RECORD;
+        for migration in MIGRATIONS.iter().filter(|m| m.sql.contains("ownership_")) {
+            assert!(
+                listed.contains(&(migration.version, migration.sql)),
+                "migration {} ({}) names the ownership record and is not on \
+                 meridian_changes::scratch::OWNERSHIP_RECORD",
+                migration.version,
+                migration.name
+            );
+        }
+        for (version, sql) in listed {
+            let ours = MIGRATIONS.iter().find(|m| m.version == *version);
+            assert!(
+                ours.is_some_and(|m| m.sql == *sql),
+                "OWNERSHIP_RECORD's {version} is not this store's migration {version}"
+            );
+        }
+    }
 }
