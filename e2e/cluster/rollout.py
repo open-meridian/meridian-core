@@ -504,11 +504,18 @@ def floor_stands(said, release, held=None):
     return left
 
 
+FLOOR_WRITES = 3  # how many times a write refused as a conflict is made again from a new read
+
+
 def floor_asked(namespace, full, write=False, run=subprocess.run):
     """The floor's ConfigMap (`<full>-generation-floor`) as the API answers
     it, JSON; with `write`, FLOOR_HELD merged into its data first where no
     raise wrote it yet (no `floor` key: no member with a lease started on
-    this chart). What kubectl said instead, where it did not answer."""
+    this chart). The write names the resourceVersion it read, so the API
+    refuses it (409, Conflict) where a member's raise landed since: the
+    floor is read again, and written only while it still holds no `floor`,
+    never over a raise (the restore orchestrator 5.2: a floor is never
+    lowered). What kubectl said instead, where it did not answer."""
     name = f"{full}-generation-floor"
 
     def got():
@@ -516,11 +523,17 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
                    capture_output=True, text=True, errors="replace")
         return done.stdout if done.returncode == 0 else done.stderr
     said = got()
-    data, _, _ = floor_data(said)
-    if write and data is not None and "floor" not in data:
+    for _ in range(FLOOR_WRITES if write else 0):
+        data, _, _ = floor_data(said)
+        if data is None or "floor" in data:
+            break
+        version = json.loads(said).get("metadata", {}).get("resourceVersion")
+        if not version:
+            return f"the generation floor answered no resourceVersion, and is not written without one: {said[-160:]}"
         done = run(["kubectl", "--namespace", namespace, "patch", "configmap", name, "--type", "merge", "-p",
-                    json.dumps({"data": FLOOR_HELD})], capture_output=True, text=True, errors="replace")
-        if done.returncode != 0:
+                    json.dumps({"metadata": {"resourceVersion": version}, "data": FLOOR_HELD})],
+                   capture_output=True, text=True, errors="replace")
+        if done.returncode != 0 and "Conflict" not in done.stderr:
             return done.stderr
         said = got()
     return said
@@ -1157,8 +1170,8 @@ def self_test():
           "keeps it Available")
 
     class Answered:
-        def __init__(self, stdout):
-            self.returncode, self.stdout, self.stderr = 0, stdout, ""
+        def __init__(self, stdout, returncode=0, stderr=""):
+            self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
 
     def reads(args, **_):
         kind = args[4] if args[3] == "get" else None
@@ -1331,15 +1344,46 @@ def self_test():
     ran = []
 
     def asked(data):
+        data = dict(data)
+
         def run(args, **_):
             ran.append(args[3])
-            return Answered(json.dumps({**kept_floor, "data": data}))
+            if args[3] == "patch":
+                data.update(json.loads(args[args.index("-p") + 1])["data"])
+            return Answered(json.dumps({**kept_floor, "data": data, "metadata": {
+                **kept_floor["metadata"], "resourceVersion": "7"}}))
         return run
-    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=asked({})), "trial") != []
-          and ran == ["get", "patch", "get"], True, "an empty floor written, then read")
-    # The first leased start's raise (M2 6.4): 1 to 2, the floor not written over.
+    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=asked({})), "trial") == []
+          and ran == ["get", "patch", "get"], True, f"an empty floor written once, then read, and standing ({ran})")
+    holds("not written without one" in floor_asked("ns", "trial-meridian-runtime", write=True, run=lambda *a, **k:
+          Answered(json.dumps({**kept_floor, "data": {}}))), True, "a floor read with no version is not written")
+    # The write is conditional on what was read (review-b1-pr2-r2-b F3): a
+    # member's first raise landing between the read and the write is never
+    # merged over, and the floor it wrote is read again instead.
     one = {"generation": 2, "cause": FIRST_IDENTITY, "database_identity": "73/00000001", "by": "c", "at": "t"}
     leased = {"floor": "2", "deployment": "DEP-1", "raises": json.dumps([one])}
+    raced, bodies = [], []
+
+    def racing(args, **_):
+        raced.append(args[3])
+        if args[3] == "patch":
+            bodies.append(json.loads(args[args.index("-p") + 1]))
+            return Answered("", 1, 'Error from server (Conflict): Operation cannot be fulfilled on configmaps '
+                            '"trial-meridian-runtime-generation-floor": the object has been modified')
+        read = {**kept_floor, "data": {} if raced.count("get") == 1 else leased}
+        return Answered(json.dumps({**read, "metadata": {**kept_floor["metadata"], "resourceVersion": "41"}}))
+    said = floor_asked("ns", "trial-meridian-runtime", write=True, run=racing)
+    holds(bodies and bodies[0].get("metadata", {}).get("resourceVersion") == "41", True,
+          f"the floor's write names the version it read, so the API refuses it over a raise since ({bodies})")
+    holds(raced == ["get", "patch", "get"] and floor_data(said)[0] == leased, True,
+          f"a write refused as a conflict is not made again over the raise: the floor is read again ({raced})")
+    raced.clear()
+    floor_asked("ns", "trial-meridian-runtime", write=True, run=lambda args, **_: racing(
+        ["", "", "", args[3], *args[4:]]) if args[3] == "patch" else (raced.append("get") or Answered(json.dumps(
+            {**kept_floor, "data": {}, "metadata": {**kept_floor["metadata"], "resourceVersion": "41"}}))))
+    holds(raced.count("patch") == FLOOR_WRITES and raced[-1] == "get", True,
+          f"a floor still empty after a conflict is written again from a new read at most ({raced})")
+    # The first leased start's raise (M2 6.4): 1 to 2, the floor not written over.
     ran.clear()
     said = floor_asked("ns", "trial-meridian-runtime", write=True, run=asked(leased))
     holds(ran == ["get"], True, "a floor a raise wrote is not written over")
