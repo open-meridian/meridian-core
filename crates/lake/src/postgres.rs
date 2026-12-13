@@ -884,7 +884,9 @@ impl PostgresStore {
     /// lower, refused; equal, it passes; higher -- a head this writer's
     /// takeover did not reach -- the row raised to this writer's epoch by
     /// `raise` (`$1` the row's key, `$2` the epoch) in `tx`, and it passes.
-    /// A raise that finds no row refuses, as a head below did before.
+    /// A raise that finds no row refuses, as a head below did before. A
+    /// head let go by a move (a pointer, epoch -1) admits nothing, whatever
+    /// this writer's epoch: never raised (3.3; review-b1-pr2 B-4).
     /// Answers the epoch the row holds now.
     fn compared(
         &self,
@@ -893,6 +895,12 @@ impl PostgresStore {
         raise: &str,
         key: &(dyn postgres::types::ToSql + Sync),
     ) -> Result<i64> {
+        if held == meridian_changes::moves::POINTER_EPOCH {
+            return Err(StoreError::Held(
+                "a range let go by a move admits nothing: its head is in another database"
+                    .to_string(),
+            ));
+        }
         match self.fence.compare(held.max(0) as u64)? {
             meridian_changes::Admitted::Held => Ok(held),
             meridian_changes::Admitted::Raises(to) => {
@@ -5044,12 +5052,17 @@ impl Store for PostgresStore {
                         continue;
                     }
                 }
-                self.compared(
-                    tx,
-                    held.get::<_, i64>(1),
-                    "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
-                    &partition,
-                )?;
+                // A range let go by a move: its rows here go by the same
+                // retention, as a copy's do, and its pointer admits nothing
+                // and is never raised (3.3; review-b1-pr2 B-4).
+                if held.get::<_, i64>(1) != meridian_changes::moves::POINTER_EPOCH {
+                    self.compared(
+                        tx,
+                        held.get::<_, i64>(1),
+                        "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+                        &partition,
+                    )?;
+                }
                 ours.push(partition);
             }
             if several && ours.is_empty() {

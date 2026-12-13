@@ -283,3 +283,39 @@ fn a_seated_lake_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         "{refused}"
     );
 }
+
+/// M2 3.3 (review-b1-pr2 B-4): a head let go by a move -- a pointer, epoch
+/// -1 -- admits nothing: retention over a dataset holding one leaves it a
+/// pointer. Before, its compare read -1 as 0 and raised it to the writer's
+/// epoch, opening the range in a second database.
+#[test]
+fn retention_never_raises_a_pointer_to_the_writers_epoch() {
+    use meridian_lake::Store as _;
+    let (url, migrated) = isolated("lake-seat-pointer");
+    drop(migrated);
+    let writer = PostgresStore::connect(&url, 2).unwrap();
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let dataset = "pointer-1:daily";
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "INSERT INTO lake_partition (dataset, head, epoch, writer_group) VALUES ($1, 0, $2, 0)",
+            &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+        )
+        .unwrap();
+    writer
+        .remove_before(dataset, 2_000, "retention", 3_000)
+        .expect("retention over a dataset holding a pointer");
+    let held: i64 = admin
+        .query_one(
+            "SELECT epoch FROM lake_partition WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        held,
+        meridian_changes::moves::POINTER_EPOCH,
+        "the pointer was raised to the writer's epoch"
+    );
+}
