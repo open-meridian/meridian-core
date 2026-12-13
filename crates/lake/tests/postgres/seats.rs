@@ -380,3 +380,85 @@ fn a_splits_children_take_the_parents_generation_with_its_epoch() {
         );
     }
 }
+
+/// Group 1 of two, leading database 1 of two, its own row there at
+/// `(generation, epoch)`: adopted at its start.
+fn leading_database_one(urls: &[Scratch], generation: i32, epoch: i64) -> PostgresStore {
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "INSERT INTO lake_writer_group (writer_group, epoch, origin, generation)
+             VALUES (1, $1, 'a test', $2)
+             ON CONFLICT (writer_group)
+             DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation",
+            &[&epoch, &generation],
+        )
+        .unwrap();
+    PostgresStore::connect(&urls[1], 2)
+        .unwrap()
+        .with_groups(meridian_changes::groups::Groups::new(1, 2).unwrap())
+        .with_databases(2)
+        .in_database(1)
+}
+
+/// R4 (review-b1-pr2-r2-a; ruled 2026-12-13): an epoch a writer adopts at
+/// a later generation, recorded by no takeover there, is recorded as its
+/// own at that generation, though an earlier generation's takeover holds
+/// the same epoch: the two stay two (M2 2.4; decisions/031). Before, the
+/// lookup read the epoch alone and recorded nothing.
+#[test]
+fn an_epoch_the_lake_adopts_at_a_later_generation_is_recorded_beside_the_earlier_ones_takeover() {
+    let urls = two_databases();
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "INSERT INTO lake_writer_took_over
+                (generation, epoch, member, partitions, why, origin, at_ns)
+             VALUES (1, 9, 'the earlier one', '{}', 'a test', 'a test', 1)",
+            &[],
+        )
+        .unwrap();
+    let writer = leading_database_one(&urls, 2, 9);
+    assert_eq!(writer.adopt().unwrap(), 9);
+    let recorded: Vec<(i32, String)> = admin
+        .query(
+            "SELECT generation, why FROM lake_writer_took_over WHERE epoch = 9
+              ORDER BY generation",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (1, "a test".to_string()),
+            (2, meridian_changes::groups::ASSIGNED.to_string())
+        ],
+        "two takeovers at one epoch in two generations stay two"
+    );
+}
+
+/// R4 (ruled 2026-12-13): the migrate's stamp takes the takeovers' rows
+/// with the heads, so none is left at generation 0 beside a live epoch.
+#[test]
+fn the_lakes_stamp_takes_the_takeovers_rows() {
+    let (url, writer) = isolated("lake-stamp-took-over");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    writer
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap();
+    writer.stamp_generation(3).unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let stamped: Vec<(i32, i64)> = admin
+        .query(
+            "SELECT generation, epoch FROM lake_writer_took_over ORDER BY 1, 2",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(stamped, vec![(3, 2)], "the takeover's row stamped");
+}

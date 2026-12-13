@@ -549,6 +549,9 @@ impl PostgresStore {
     /// (absent) with the record's `generation`, epochs unchanged: the
     /// migrate's, once it has seeded the seats (M2 2.5, 3.1; the CTO's check
     /// of 2026-12-13). A row a takeover or a restore stamped is left alone.
+    /// Each takeover's row with them (R4, ruled 2026-12-13): a takeover is
+    /// looked up by its token, so one left at 0 beside heads at the
+    /// record's generation would be found by none of them.
     pub fn stamp_generation(&self, generation: u32) -> Result<u64> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let generation = i32::try_from(generation).unwrap_or(i32::MAX);
@@ -562,6 +565,16 @@ impl PostgresStore {
                     )
                     .map_err(unavailable)?;
             }
+            stamped += tx
+                .execute(
+                    "UPDATE lake_writer_took_over AS took SET generation = $1
+                      WHERE generation = 0
+                        AND NOT EXISTS (SELECT 1 FROM lake_writer_took_over AS stamped
+                                         WHERE stamped.generation = $1
+                                           AND stamped.epoch = took.epoch)",
+                    &[&generation],
+                )
+                .map_err(unavailable)?;
             Ok(stamped)
         })
     }
@@ -874,7 +887,8 @@ impl PostgresStore {
                 // move made for this group (the book's CI 43820357549) --
                 // recorded now as this member's, before anything is
                 // recorded under it (review t7, M1).
-                record_adopted(&mut conn, self.groups, epoch).map_err(unavailable)?;
+                // At the generation the epoch is adopted with: a takeover
+                // is a token's (R4; M2 2.4).
                 let generation: i32 = conn
                     .query_one(
                         "SELECT greatest(
@@ -888,11 +902,10 @@ impl PostgresStore {
                     )
                     .map_err(unavailable)?
                     .get(0);
+                let adopted = meridian_changes::captured::stored(generation, epoch as i64);
+                record_adopted(&mut conn, self.groups, adopted).map_err(unavailable)?;
                 drop(conn);
-                Ok(self
-                    .fence
-                    .adopt_once_token(meridian_changes::captured::stored(generation, epoch as i64))
-                    .epoch)
+                Ok(self.fence.adopt_once_token(adopted).epoch)
             }
             _ => {
                 drop(conn);
@@ -6361,19 +6374,25 @@ fn by_this_member(why: &str) -> meridian_changes::TookOver {
 /// datasets were assigned to it, as a takeover at its start is; kept in
 /// `lake_writer_took_over` and logged in the control partition, as a
 /// takeover is. An epoch recorded already, or the first, is left as it is.
+/// Looked up and recorded by the whole token, `adopted`: the same epoch
+/// answered at an earlier generation is another takeover (R4, ruled
+/// 2026-12-13; M2 2.4).
 fn record_adopted(
     client: &mut postgres::Client,
     groups: meridian_changes::groups::Groups,
-    epoch: u64,
+    adopted: meridian_changes::token::Token,
 ) -> std::result::Result<(), postgres::Error> {
+    let epoch = adopted.epoch;
     if epoch <= 1 {
         return Ok(());
     }
+    let generation = i32::try_from(adopted.generation).unwrap_or(i32::MAX);
     let mut tx = client.transaction()?;
     let recorded = tx
         .query_opt(
-            "SELECT 1 FROM lake_writer_took_over WHERE epoch = $1 FOR UPDATE",
-            &[&(epoch as i64)],
+            "SELECT 1 FROM lake_writer_took_over
+              WHERE generation = $1 AND epoch = $2 FOR UPDATE",
+            &[&generation, &(epoch as i64)],
         )?
         .is_some();
     if recorded {
@@ -6381,8 +6400,9 @@ fn record_adopted(
     }
     let mut partitions: Vec<String> = tx
         .query(
-            "SELECT dataset, writer_group FROM lake_partition WHERE epoch = $1 ORDER BY dataset",
-            &[&(epoch as i64)],
+            "SELECT dataset, writer_group FROM lake_partition
+              WHERE generation = $1 AND epoch = $2 ORDER BY dataset",
+            &[&generation, &(epoch as i64)],
         )?
         .iter()
         .filter(|row| owned_in_row(groups, row))
@@ -6393,8 +6413,9 @@ fn record_adopted(
     }
     let by = by_this_member(meridian_changes::groups::ASSIGNED);
     let made = tx.execute(
-        "INSERT INTO lake_writer_took_over (epoch, member, partitions, why, origin, at_ns)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO lake_writer_took_over
+            (epoch, member, partitions, why, origin, at_ns, generation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (generation, epoch) DO NOTHING",
         &[
             &(epoch as i64),
@@ -6403,6 +6424,7 @@ fn record_adopted(
             &by.why,
             &meridian_changes::origin(),
             &by.at_ns,
+            &generation,
         ],
     )?;
     if made == 1 {

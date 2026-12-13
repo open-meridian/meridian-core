@@ -366,6 +366,9 @@ impl PostgresStore {
     /// (absent) with the record's `generation`, epochs unchanged: the
     /// migrate's, once it has seeded the seats (M2 2.5, 3.1; the CTO's check
     /// of 2026-12-13). A row a takeover or a restore stamped is left alone.
+    /// Each takeover's row with them (R4, ruled 2026-12-13): a takeover is
+    /// looked up by its token, so one left at 0 beside heads at the
+    /// record's generation would be found by none of them.
     pub fn stamp_generation(&self, generation: u32) -> Result<u64> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let generation = i32::try_from(generation).unwrap_or(i32::MAX);
@@ -382,7 +385,17 @@ impl PostgresStore {
                     &[&generation],
                 )
                 .map_err(unavailable)?;
-            Ok(heads + rows)
+            let took = tx
+                .execute(
+                    "UPDATE book_writer_took_over AS took SET generation = $1
+                      WHERE generation = 0
+                        AND NOT EXISTS (SELECT 1 FROM book_writer_took_over AS stamped
+                                         WHERE stamped.generation = $1
+                                           AND stamped.epoch = took.epoch)",
+                    &[&generation],
+                )
+                .map_err(unavailable)?;
+            Ok(heads + rows + took)
         })
     }
 
@@ -2771,7 +2784,7 @@ impl PostgresStore {
                         } else {
                             own.is_none_or(|own| own == to.epoch)
                         }
-                        && !raised_by_a_takeover(&mut **tx, partition, epoch)
+                        && !raised_by_a_takeover(&mut **tx, partition, head_token)
                             .map_err(Unbatched::Whole)?;
                     if !ours {
                         // Above it and not this writer's to take: refused as
@@ -3150,13 +3163,19 @@ impl PostgresStore {
         // made for this group (CI 43820357549), or its partitions' shared
         // one no takeover raised -- recorded now as this member's, before
         // anything commits under it (review t7, M1 and L3).
-        if let Some(epoch) = adopted {
-            record_adopted(&mut *conn, self.groups, epoch)?;
-        }
+        // Recorded at the generation the epoch is adopted with: a takeover
+        // is a token's (R4; M2 2.4).
         let generation = match adopted {
             Some(epoch) => generation_at(&mut *conn, epoch)?,
             None => 0,
         };
+        if let Some(epoch) = adopted {
+            record_adopted(
+                &mut *conn,
+                self.groups,
+                meridian_changes::token::Token { generation, epoch },
+            )?;
+        }
         drop(conn);
         match adopted {
             Some(epoch) => Ok(self
@@ -4893,15 +4912,23 @@ fn by_this_member(why: &str) -> meridian_changes::TookOver {
 /// and L3): every epoch above the first is raised by a recorded takeover
 /// (decisions/031; ruling 1105). Named by this member, why the group's
 /// partitions were assigned to it, as a takeover at its start is. An epoch
-/// recorded already, or the first, is left as it is.
-fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -> Result<()> {
+/// recorded already, or the first, is left as it is. Looked up and
+/// recorded by the whole token, `adopted`: the same epoch answered at an
+/// earlier generation is another takeover (R4, ruled 2026-12-13; M2 2.4).
+fn record_adopted(
+    client: &mut impl GenericClient,
+    groups: Groups,
+    adopted: meridian_changes::token::Token,
+) -> Result<()> {
+    let epoch = adopted.epoch;
     if epoch <= 1 {
         return Ok(());
     }
+    let generation = i32::try_from(adopted.generation).unwrap_or(i32::MAX);
     let recorded = client
         .query_opt(
-            "SELECT 1 FROM book_writer_took_over WHERE epoch = $1",
-            &[&(epoch as i64)],
+            "SELECT 1 FROM book_writer_took_over WHERE generation = $1 AND epoch = $2",
+            &[&generation, &(epoch as i64)],
         )
         .map_err(unavailable)?
         .is_some();
@@ -4910,9 +4937,10 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
     }
     let partitions: Vec<String> = client
         .query(
-            "SELECT partition, writer_group FROM book_partition_head WHERE epoch = $1
+            "SELECT partition, writer_group FROM book_partition_head
+              WHERE generation = $1 AND epoch = $2
               ORDER BY partition",
-            &[&(epoch as i64)],
+            &[&generation, &(epoch as i64)],
         )
         .map_err(unavailable)?
         .iter()
@@ -4922,8 +4950,9 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
     let by = by_this_member(meridian_changes::groups::ASSIGNED);
     client
         .execute(
-            "INSERT INTO book_writer_took_over (epoch, member, partitions, why, origin, at_ns)
-             VALUES ($1, $2, $3, $4, $5, $6)
+            "INSERT INTO book_writer_took_over
+                (epoch, member, partitions, why, origin, at_ns, generation)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (generation, epoch) DO NOTHING",
             &[
                 &(epoch as i64),
@@ -4932,6 +4961,7 @@ fn record_adopted(client: &mut impl GenericClient, groups: Groups, epoch: u64) -
                 &by.why,
                 &meridian_changes::origin(),
                 &by.at_ns,
+                &generation,
             ],
         )
         .map_err(unavailable)?;
@@ -4974,7 +5004,8 @@ fn anchor_of(
     }
     let heads = client
         .query(
-            "SELECT partition, writer_group, sequence, epoch FROM book_partition_head
+            "SELECT partition, writer_group, sequence, epoch, generation
+               FROM book_partition_head
               WHERE epoch <> -1 ORDER BY partition",
             &[],
         )
@@ -4995,18 +5026,18 @@ fn anchor_of(
     if !unwritten_at_another(first) || own_epoch(client, groups.mine())? != mine {
         return Ok(Some(first.get(0)));
     }
-    let epochs: Vec<i64> = owned
+    let tokens: Vec<(i32, i64)> = owned
         .iter()
         .filter(|head| unwritten_at_another(head))
-        .map(|head| head.get(3))
+        .map(|head| (head.get(4), head.get(3)))
         .collect();
-    let taken = taken_over(client, &epochs)?;
+    let taken = taken_over(client, &tokens)?;
     Ok(owned
         .iter()
         .find(|head| {
             !unwritten_at_another(head)
                 || !names_no_other(groups, head)
-                || taken.contains(&(head.get(3), head.get(0)))
+                || taken.contains(&(head.get(4), head.get(3), head.get(0)))
         })
         .map(|head| head.get(0)))
 }
@@ -5019,23 +5050,26 @@ fn names_no_other(groups: Groups, row: &Row) -> bool {
         .is_none_or(|group| group as u32 == groups.mine())
 }
 
-/// The heads the recorded takeovers at `epochs` raised, each as its epoch
-/// and its partition: what [`raised_by_a_takeover`] reads of one head,
-/// read of a look's every head in one query (the review of 1dffd174, point
-/// 6: a raised `bor.partitions` leaves a group tens of heads never written,
-/// each asked of at every look).
+/// The heads the recorded takeovers at `tokens` (each a generation and an
+/// epoch, as stored) raised, each as its token and its partition: what
+/// [`raised_by_a_takeover`] reads of one head, read of a look's every head
+/// in one query (the review of 1dffd174, point 6: a raised `bor.partitions`
+/// leaves a group tens of heads never written, each asked of at every
+/// look). By the whole token, as that is (R4).
 fn taken_over(
     client: &mut impl GenericClient,
-    epochs: &[i64],
-) -> Result<std::collections::HashSet<(i64, String)>> {
+    tokens: &[(i32, i64)],
+) -> Result<std::collections::HashSet<(i32, i64, String)>> {
+    let (generations, epochs): (Vec<i32>, Vec<i64>) = tokens.iter().copied().unzip();
     Ok(client
         .query(
-            "SELECT epoch, unnest(partitions) FROM book_writer_took_over WHERE epoch = ANY ($1)",
-            &[&epochs],
+            "SELECT generation, epoch, unnest(partitions) FROM book_writer_took_over
+              WHERE (generation, epoch) IN (SELECT * FROM unnest($1::integer[], $2::bigint[]))",
+            &[&generations, &epochs],
         )
         .map_err(unavailable)?
         .iter()
-        .map(|row| (row.get(0), row.get(1)))
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect())
 }
 
@@ -5064,16 +5098,23 @@ fn generation_at(client: &mut impl GenericClient, epoch: u64) -> Result<u32> {
 /// writer -- one at another count, which a lowered count or a raised one's
 /// rollout leaves beside this one (section 6.3) and whose takeover raises
 /// no row of this group's -- it is named by that writer's, and is its (the
-/// review of 9c382a7f, finding 3). A record read, nothing written.
+/// review of 9c382a7f, finding 3). A record read, nothing written. By
+/// the head's whole token, `held`: a takeover at the same epoch in an
+/// earlier generation raised another head, not this one (R4).
 fn raised_by_a_takeover(
     client: &mut impl GenericClient,
     partition: &str,
-    epoch: u64,
+    held: meridian_changes::token::Token,
 ) -> Result<bool> {
     Ok(client
         .query_opt(
-            "SELECT 1 FROM book_writer_took_over WHERE epoch = $1 AND $2 = ANY (partitions)",
-            &[&(epoch as i64), &partition],
+            "SELECT 1 FROM book_writer_took_over
+              WHERE generation = $1 AND epoch = $2 AND $3 = ANY (partitions)",
+            &[
+                &i32::try_from(held.generation).unwrap_or(i32::MAX),
+                &(held.epoch as i64),
+                &partition,
+            ],
         )
         .map_err(unavailable)?
         .is_some())
@@ -6985,7 +7026,8 @@ impl PostgresStore {
         // Each takeover, by its epoch, as it was kept in its own fencing.
         for row in conn
             .query(
-                "SELECT epoch, member, partitions, why, at_ns, generation
+                "SELECT epoch, member, partitions, why, at_ns, generation,
+                        generation = min(generation) OVER (PARTITION BY epoch)
                    FROM book_writer_took_over
                   ORDER BY generation, epoch",
                 &[],
@@ -7003,14 +7045,20 @@ impl PostgresStore {
             let record = records::took_over("bor", &by, row.get(2), epoch as u64);
             owed.push(crate::control::Owed {
                 // Keyed by its token, as the table is (0019): an epoch
-                // minted again at the next generation is another takeover
-                // and another record (R4; M2 2.4; decisions/031). A row at
-                // generation 0, absent, keeps the key it was sent under.
-                key: match row.get::<_, i32>(5) {
-                    0 => format!("control-record:took-over:{}", place(epoch)),
-                    generation => {
-                        format!("control-record:took-over:{generation}:{}", place(epoch))
-                    }
+                // minted again at a later generation is another takeover
+                // and another record (R4; M2 2.4; decisions/031). The
+                // first takeover at an epoch keeps the key it was sent
+                // under before the table held generations -- the migrate's
+                // stamp moves its row from 0 to the record's generation,
+                // and it is not sent again under another key.
+                key: if row.get::<_, bool>(6) {
+                    format!("control-record:took-over:{}", place(epoch))
+                } else {
+                    format!(
+                        "control-record:took-over:{}:{}",
+                        row.get::<_, i32>(5),
+                        place(epoch)
+                    )
                 },
                 kind: records::TOOK_OVER,
                 body: record.encode_to_vec(),
