@@ -311,7 +311,7 @@ pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
             continue;
         };
         let folded = bookings.entry(booking.to_string()).or_default();
-        add_up(&mut folded.sums, &entry.body.clearing)?;
+        add_up(&mut folded.sums, &as_now(&entry.body.clearing))?;
         let opens = entry
             .body
             .acts
@@ -353,6 +353,20 @@ pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
         });
     }
     Ok(found)
+}
+
+/// `lines`, each naming the record its instrument became: a booking's legs
+/// land per account (a block still holding the replaced ID clears on it,
+/// a child in an account holding none on the record it became), so rule 3
+/// folds them by the record each is now.
+fn as_now(lines: &[MovementLine]) -> Vec<MovementLine> {
+    lines
+        .iter()
+        .map(|line| MovementLine {
+            instrument_id: crate::became::current(&line.instrument_id),
+            ..line.clone()
+        })
+        .collect()
 }
 
 /// Every account's leg entries as `store` holds them now, each with its

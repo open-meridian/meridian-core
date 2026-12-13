@@ -347,3 +347,71 @@ async fn a_booking_made_before_clearing_lines_is_corrected_with_the_same_split()
     assert_eq!(findings_journalled(&w), Vec::new());
     assert_eq!(found_past_the_bound(&w), Vec::new());
 }
+
+/// One leg entry as rule 3 reads it: `act` in `account`, carrying one
+/// clearing line of `quantity` of `instrument`.
+fn leg(
+    sequence: u64,
+    account: &str,
+    act: crate::orders::Act,
+    instrument: &str,
+    quantity: &str,
+) -> conservation::Read {
+    conservation::Read {
+        entry: crate::journal::Entry {
+            entry_id: format!("ENT-{account}-{sequence}"),
+            account_id: account.into(),
+            partition: "P0".into(),
+            first_sequence: sequence,
+            last_sequence: sequence,
+            message_id: String::new(),
+            idempotency_key: String::new(),
+            meta: EntryMeta {
+                kind: crate::booking::BOOKED.into(),
+                ..Default::default()
+            },
+            cause: Default::default(),
+            body: crate::journal::Body {
+                acts: vec![act],
+                clearing: vec![line(instrument, quantity)],
+                ..Default::default()
+            },
+            previous_digest: Vec::new(),
+            digest: Vec::new(),
+        },
+        committed_at_ns: 1,
+    }
+}
+
+/// Review F10: a block still holding an instrument since replaced clears
+/// on the old ID, and a child in an account holding none lands on the
+/// record it became; rule 3 folds both by the record each became, so the
+/// booking nets to zero.
+#[test]
+fn the_check_folds_a_replaced_instrument_by_the_record_it_became() {
+    const X: &str = "INS-F10-REPLACED";
+    const Y: &str = "INS-F10-BECAME";
+    crate::became::record(X, Y);
+    let opened = crate::orders::Act::BookingOpened {
+        booking: Booking {
+            booking_id: "BKG-F10".into(),
+            ..Default::default()
+        },
+        lines: (0, 0),
+    };
+    let received = crate::orders::Act::AllocationReceived {
+        booking_id: "BKG-F10".into(),
+        from_account: "ACC-F10-BLOCK".into(),
+        allocation: Allocation::default(),
+        member_order_id: String::new(),
+        lines: (0, 0),
+        factor: String::new(),
+        factor_month_awaited: String::new(),
+    };
+    let reads = vec![
+        leg(1, "ACC-F10-BLOCK", opened, X, "4"),
+        leg(2, "ACC-F10-FUND", received, Y, "-4"),
+    ];
+    let found = conservation::check(&reads, crate::booking::PENDING_BOUND_NS + 2).unwrap();
+    assert_eq!(found, Vec::new());
+}
