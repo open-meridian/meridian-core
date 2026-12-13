@@ -2163,6 +2163,15 @@ mod heartbeat {
             "PONG",
             "the stalled client was not admitted: {pong}"
         );
+        // It goes on sending, a ping twice a second, and reads nothing: one
+        // the broker hears from is not let go as stale (its ping every 2 s,
+        // two unanswered), which on a slow broker came before 64 MiB was
+        // held for it. What cuts it off is then what it does not read.
+        let pinging = tokio::spawn(async move {
+            while writing.write_all(b"PING\r\n").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
 
         let subscriber = backend().await;
         let mut healthy = subscriber.subscribe(&subject);
@@ -2193,9 +2202,7 @@ mod heartbeat {
         for sent in 0..SENT {
             // Ends where the subscriber stopped hearing, too: the count
             // below says what it missed.
-            let _ = heard_so_far
-                .wait_for(|heard| heard + AHEAD > sent)
-                .await;
+            let _ = heard_so_far.wait_for(|heard| heard + AHEAD > sent).await;
             let mut message = envelope(&format!("bulk-{sent}"));
             message.payload = vec![7u8; EACH];
             publisher.publish(&subject, message).unwrap();
@@ -2239,6 +2246,7 @@ mod heartbeat {
             left < SENT * EACH,
             "the stalled client was sent everything: {left} bytes"
         );
+        pinging.abort();
     }
 
     /// A way to the test broker that passes what a client sends at `rate` bytes
