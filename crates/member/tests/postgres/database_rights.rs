@@ -773,6 +773,8 @@ fn a_seat_holders_login_takes_its_own_stores_seats_only() {
         "no member held the lease",
     )
     .expect_err("another store's seat");
+    assert!(refused.refused(), "{refused:?}");
+    let refused = refused.to_string();
     assert!(
         refused.starts_with(REFUSED) && refused.contains("meridian_instrument"),
         "{refused}"

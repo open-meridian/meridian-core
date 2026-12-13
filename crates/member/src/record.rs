@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use meridian_changes::seat::Seat;
+use meridian_changes::seat::{NotTaken, Seat};
 use meridian_changes::token::Token;
 
 /// Where a seat holder finds the ownership record: the control database's
@@ -123,7 +123,7 @@ impl Seats {
     }
 
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
-    pub fn take(&self, holder: &str, why: &str) -> Result<Token, String> {
+    pub fn take(&self, holder: &str, why: &str) -> Result<Token, NotTaken> {
         meridian_changes::seat::take(&|| self.looked(), &self.seat, holder, why)
     }
 
@@ -143,7 +143,7 @@ impl Seats {
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
-    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, String> {
+    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
         meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
     }
 }

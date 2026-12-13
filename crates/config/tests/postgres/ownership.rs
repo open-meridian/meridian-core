@@ -727,16 +727,16 @@ fn a_raise_sent_but_not_yet_run_cannot_land_after_its_read_back() {
 /// no right on any table: the restore's login (the restore orchestrator 5.1,
 /// 9.5: "no table grants"), and the shape every component's login has on
 /// the record. Dropped with what it was granted.
-struct ExecuteOnly {
+pub(super) struct ExecuteOnly {
     admin: String,
-    name: String,
+    pub(super) name: String,
     url: String,
 }
 
 const EXECUTE_ONLY_PASSWORD: &str = "execute-only-test";
 
 impl ExecuteOnly {
-    fn on(url: &str, schema: &str) -> Self {
+    pub(super) fn on(url: &str, schema: &str) -> Self {
         let name = format!("own_execute_{}", unique());
         let mut admin = client(url);
         admin
@@ -753,7 +753,7 @@ impl ExecuteOnly {
         }
     }
 
-    fn client(&self) -> postgres::Client {
+    pub(super) fn client(&self) -> postgres::Client {
         let mut config: postgres::Config = self.url.parse().unwrap();
         config.user(&self.name).password(EXECUTE_ONLY_PASSWORD);
         config.connect(postgres::NoTls).unwrap()
@@ -1266,7 +1266,8 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
         won.epoch,
     )
     .expect_err("not its seat");
-    assert!(refused.starts_with(REFUSED), "{refused}");
+    assert!(refused.refused(), "{refused:?}");
+    assert!(refused.to_string().starts_with(REFUSED), "{refused}");
     let again = take_again(
         &open,
         &bor(0),
@@ -1286,7 +1287,8 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
     };
     let refused = take(&open, &at_one, "bor-c_3", "no member held the lease")
         .expect_err("a member at another count");
-    assert!(refused.contains("not the owner"), "{refused}");
+    assert!(refused.refused(), "{refused:?}");
+    assert!(refused.to_string().contains("not the owner"), "{refused}");
     assert_eq!(now(&mut client(&url), &bor(1)).unwrap().holder, None);
 }
 

@@ -13765,6 +13765,7 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
             "lake-stale_1",
             meridian_changes::LEASE_FREE,
         )
+        .map_err(|not| not.to_string())
         .and_then(|token| {
             let store = PostgresStore::connect(&url, 2)
                 .unwrap()

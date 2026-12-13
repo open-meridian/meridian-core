@@ -2850,10 +2850,14 @@ async fn a_standby_never_takes_the_free_lease_while_the_record_answers_another_c
 async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
     let api = Unreliable::default();
     let elector = tokio::sync::Mutex::new(holding_on(&api).await);
-    let refused = "lake took nothing: its seat lake/1 was not taken through the ownership record: \
-                   seat take refused: not the owner: this member of lake runs at 2 writer groups, \
-                   the record's count is 1 (shape 3)";
-    given_back_where_refused(Some(&elector), "lake", refused).await;
+    let refused = NotSeated {
+        words: "lake took nothing: its seat lake/1 was not taken through the ownership record: \
+                seat take refused: not the owner: this member of lake runs at 2 writer groups, \
+                the record's count is 1 (shape 3)"
+            .into(),
+        refused: true,
+    };
+    given_back_where_refused(Some(&elector), "lake", &refused).await;
     assert_eq!(
         api.holder(),
         "",
@@ -2872,9 +2876,34 @@ async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
         "lake took nothing: its store's database is not reached, and a seat is taken only while it is: refused",
         "lake took nothing: its seat lake/1 was not taken through the ownership record: the connect to the record: refused",
     ] {
-        given_back_where_refused(Some(&elector), "lake", failed).await;
+        let not = NotSeated {
+            words: failed.into(),
+            refused: false,
+        };
+        given_back_where_refused(Some(&elector), "lake", &not).await;
         assert_eq!(api.holder(), "bor-a_1", "{failed}");
     }
+}
+
+/// review-b1-pr2-r2-b L1: the give-back goes by the take's typed outcome,
+/// never by its words. A login with no EXECUTE on the take is not a seat
+/// refusal -- the record answered nothing about the seat -- and keeps its
+/// lease, as a record not reached does, whatever its words hold: every
+/// member of the store has the same login, and none would take what this
+/// one gave back. Before, words holding "seat take refused:" gave it back.
+#[tokio::test(start_paused = true)]
+async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
+    let api = Unreliable::default();
+    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let not = NotSeated {
+        words: "lake took nothing: its seat lake/1 was not taken through the ownership record: \
+                seat take refused: this login holds no EXECUTE on ownership_take_seat: \
+                permission denied for function ownership_take_seat"
+            .into(),
+        refused: false,
+    };
+    given_back_where_refused(Some(&elector), "lake", &not).await;
+    assert_eq!(api.holder(), "bor-a_1", "{not:?}");
 }
 
 /// The coordinator's ruling (2026-12-13): a standby whose look at the
@@ -4351,6 +4380,8 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
     let said = holding
         .take_seat(&seats, by)
         .expect_err("the record not reached");
+    assert!(!said.refused, "the record refused nothing: {said:?}");
+    let said = said.words;
     assert!(
         said.contains("took nothing") && said.contains("refused"),
         "{said}"
@@ -4379,7 +4410,8 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding("bor")
         .seated(by.clone())
-        .expect_err("a lease with no seat");
+        .expect_err("a lease with no seat")
+        .words;
     assert!(
         said.contains("bor took nothing") && said.contains("MERIDIAN_CONTROL_DATABASE_URL"),
         "{said}"
@@ -4427,7 +4459,8 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
             by,
             || Err("the store's database: connection refused".into()),
         )
-        .expect_err("the store's database not reached");
+        .expect_err("the store's database not reached")
+        .words;
     assert_eq!(
         called.load(std::sync::atomic::Ordering::SeqCst),
         0,

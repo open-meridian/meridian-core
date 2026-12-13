@@ -6462,7 +6462,8 @@ async fn a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_
             &stale_seat,
             "bor-stale_1",
             meridian_changes::LEASE_FREE,
-        )?;
+        )
+        .map_err(|not| not.to_string())?;
         let by = meridian_changes::TookOver {
             token: Some(token),
             ..meridian_changes::TookOver::unnamed(meridian_changes::LEASE_FREE)

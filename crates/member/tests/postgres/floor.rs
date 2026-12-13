@@ -446,7 +446,8 @@ fn an_identity_in_recovery_raises_nothing_and_takes_nothing() {
     let floor = empty_floor();
     let a = conductor_seat(&url, &floor, &Planted::at(""), "conductor-a");
     let refused = as_a_member(|| a.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("no take on a control database with no identity");
+        .expect_err("no take on a control database with no identity")
+        .to_string();
     assert!(refused.contains(IN_RECOVERY), "{refused}");
     assert_eq!(generation_and_cause(&url), (1, None), "nothing raised");
     let held = floor.0 .0.lock().unwrap();
@@ -546,7 +547,8 @@ fn a_read_back_after_a_failover_takes_nothing_at_the_old_generation() {
         look,
     );
     let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("nothing taken at the old generation");
+        .expect_err("nothing taken at the old generation")
+        .to_string();
     assert_eq!(sessions.load(Ordering::SeqCst), 2, "taken, then read back");
     assert!(said.contains("not taken"), "{said}");
     let (generation, _) = generation_and_cause(&url);
@@ -628,7 +630,8 @@ fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
         look,
     );
     let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("nothing taken");
+        .expect_err("nothing taken")
+        .to_string();
     assert!(said.contains("7350000000000000009/00000001"), "{said}");
     assert_eq!(
         floor.0 .0.lock().unwrap().raises,

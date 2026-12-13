@@ -9,13 +9,16 @@
 //! epoch)`, is the only source of a token (M2 2.3, item 4). It comes back
 //! one of three ways, as a raise of the generation does
 //! ([`crate::generation`]): won, refused (SQLSTATE P0001 with [`REFUSED`]
-//! before its words, or a right the login lacks; nothing written), or not
-//! known (anything else). On not known the taker reads the seat back on a
+//! before its words; nothing written), not made for a right the login
+//! lacks (nothing written, and nothing said of the seat), or not known
+//! (anything else). On not known the taker reads the seat back on a
 //! new session, which first ends the session the take was sent on, and holds
 //! nothing until it has ([`take`]).
 //!
 //! A member whose take was refused takes nothing: it writes nothing, and its
-//! store raises nothing.
+//! store raises nothing. Why a take took nothing is typed ([`NotTaken`]):
+//! the record's refusal of the seat apart from everything else, so what a
+//! member does next never reads the words (review-b1-pr2-r2-b L1).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -63,8 +66,40 @@ pub enum Take {
     Won(Token),
     /// Refused, and nothing written: its words.
     Refused(String),
+    /// Not made: the login lacks a right the call needs. Nothing written,
+    /// and nothing the record said of the seat.
+    NoRight(String),
     /// Not known whether it landed: read back before anything else.
     NotKnown(String),
+}
+
+/// Why a take took nothing, with its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTaken {
+    /// The record answered, and the seat is not this member's to take
+    /// ([`REFUSED`] before its words): its count is not the record's,
+    /// another took it, or the take's answer was lost and the seat is read
+    /// back another's.
+    Refused(String),
+    /// Nothing the record said of the seat: the record not reached, a
+    /// session not to be used, a read that failed, a right the login
+    /// lacks, a read-back that failed.
+    Failed(String),
+}
+
+impl NotTaken {
+    /// Whether the record refused the seat.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+impl std::fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(words) | Self::Failed(words) => f.write_str(words),
+        }
+    }
 }
 
 /// The seat now, read through its function: what a taker reads first.
@@ -134,10 +169,11 @@ pub fn call(
             {
                 Take::Refused(db.message().to_string())
             }
-            // Refused before the function ran: nothing written, known.
+            // Refused before the function ran: nothing written, known. Not
+            // a refusal of the seat: the record said nothing of it.
             Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
-                Take::Refused(format!(
-                    "{REFUSED} this login holds no EXECUTE on ownership_take_seat: {}",
+                Take::NoRight(format!(
+                    "{CALLED}: this login holds no EXECUTE on ownership_take_seat: {}",
                     db.message()
                 ))
             }
@@ -177,14 +213,14 @@ pub fn landed(
 /// Take `seat` for `holder`, saying `why` (4.1 step 1): read it, take it
 /// from what was read, and on an answer not known read it back on a session
 /// `open` makes, the take's own session ended first. The token where it
-/// was taken; where it was refused, or not known and not found taken, the
-/// words, and nothing taken.
+/// was taken; where it was refused, or not known and not found taken, why
+/// ([`NotTaken`]), and nothing taken.
 pub fn take(
     open: &dyn Fn() -> Result<postgres::Client, String>,
     seat: &Seat,
     holder: &str,
     why: &str,
-) -> Result<Token, String> {
+) -> Result<Token, NotTaken> {
     taking(open, seat, holder, why, None)
 }
 
@@ -206,7 +242,7 @@ pub fn take_again(
     holder: &str,
     why: &str,
     held: u64,
-) -> Result<Token, String> {
+) -> Result<Token, NotTaken> {
     taking(open, seat, holder, why, Some(held))
 }
 
@@ -216,42 +252,46 @@ fn taking(
     holder: &str,
     why: &str,
     again: Option<u64>,
-) -> Result<Token, String> {
-    let mut client = open()?;
-    let read = now(&mut client, seat)?;
+) -> Result<Token, NotTaken> {
+    let mut client = open().map_err(NotTaken::Failed)?;
+    let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
     match (again, read.holder.as_deref()) {
         (Some(_), Some(another)) if another != holder => {
-            return Err(format!(
+            return Err(NotTaken::Refused(format!(
                 "{REFUSED} the seat {}/{} is {another}@{} now, not this member's; another took it",
                 seat.store, seat.writer_group, read.epoch
-            ));
+            )));
         }
         (Some(held), None) if read.epoch != held => {
-            return Err(format!(
+            return Err(NotTaken::Refused(format!(
                 "{REFUSED} the seat {}/{} nobody holds was last taken at epoch {}, not this \
                  writer's {held}; its last holder re-takes it, or a takeover takes it",
                 seat.store, seat.writer_group, read.epoch
-            ));
+            )));
         }
         _ => {}
     }
-    let sent_on = session(&mut client)?;
+    let sent_on = session(&mut client).map_err(NotTaken::Failed)?;
     match call(&mut client, seat, &read, holder, why) {
         Take::Won(token) => Ok(token),
-        Take::Refused(words) => Err(words),
+        Take::Refused(words) => Err(NotTaken::Refused(words)),
+        Take::NoRight(words) => Err(NotTaken::Failed(words)),
         Take::NotKnown(words) => {
             drop(client);
-            let mut again = open()
-                .map_err(|failed| format!("{words}; the read-back could not connect: {failed}"))?;
+            let mut again = open().map_err(|failed| {
+                NotTaken::Failed(format!(
+                    "{words}; the read-back could not connect: {failed}"
+                ))
+            })?;
             match landed(&mut again, seat, &read, holder, Some(&sent_on)) {
                 Ok(Some(token)) => Ok(token),
-                Ok(None) => Err(format!(
+                Ok(None) => Err(NotTaken::Refused(format!(
                     "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
                      finds the seat not this member's"
-                )),
-                Err(failed) => Err(format!(
+                ))),
+                Err(failed) => Err(NotTaken::Failed(format!(
                     "{words}; not known whether the seat was taken: the read-back failed: {failed}"
-                )),
+                ))),
             }
         }
     }

@@ -1107,14 +1107,15 @@ impl Holding {
             at_ns: now_ns(),
             token: None,
         };
-        let by = self.seated_once_reached(by, reach).inspect_err(|refused| {
+        let by = self.seated_once_reached(by, reach).map_err(|not| {
             // Blocking, as the take is: the caller is off the runtime's
             // threads (`block_in_place`).
             tokio::runtime::Handle::current().block_on(given_back_where_refused(
                 self.elector.as_deref(),
                 self.component,
-                refused,
+                &not,
             ));
+            not.words
         })?;
         let epoch = take_over(&by)?;
         tracing::info!(
@@ -1135,16 +1136,16 @@ impl Holding {
         &self,
         by: meridian_changes::TookOver,
         reach: R,
-    ) -> Result<meridian_changes::TookOver, String>
+    ) -> Result<meridian_changes::TookOver, NotSeated>
     where
         R: FnOnce() -> Result<(), String>,
     {
         reach().map_err(|failed| {
-            format!(
+            NotSeated::unsettled(format!(
                 "{} took nothing: its store's database is not reached, and a seat is taken only \
                  while it is: {failed}",
                 self.component
-            )
+            ))
         })?;
         self.seated(by)
     }
@@ -1155,16 +1156,19 @@ impl Holding {
     /// nothing, refused by name: a store raises itself (captured's `None`
     /// arm) only for a sole member, which holds no lease (the coordinator's
     /// ruling, 2026-12-13). A component that holds no seat passes `by` on.
-    fn seated(&self, by: meridian_changes::TookOver) -> Result<meridian_changes::TookOver, String> {
+    fn seated(
+        &self,
+        by: meridian_changes::TookOver,
+    ) -> Result<meridian_changes::TookOver, NotSeated> {
         match &self.seats {
             Some(seats) => self.take_seat(seats, by),
             None if meridian_changes::serving::SEAT_HOLDERS.contains(&self.component) => {
-                Err(format!(
+                Err(NotSeated::unsettled(format!(
                     "{} took nothing: it holds a lease but no seat in the ownership record \
                      ({} unset); a writer that takes over raises only to the record's token",
                     self.component,
                     crate::record::URL_VAR
-                ))
+                )))
             }
             None => Ok(by),
         }
@@ -1176,14 +1180,15 @@ impl Holding {
         &self,
         seats: &crate::record::Seats,
         mut by: meridian_changes::TookOver,
-    ) -> Result<meridian_changes::TookOver, String> {
-        let token = seats.take(&self.holder, &by.why).map_err(|refused| {
-            format!(
-                "{} took nothing: its seat {}/{} was not taken through the ownership record: {refused}",
+    ) -> Result<meridian_changes::TookOver, NotSeated> {
+        let token = seats.take(&self.holder, &by.why).map_err(|not| NotSeated {
+            words: format!(
+                "{} took nothing: its seat {}/{} was not taken through the ownership record: {not}",
                 self.component,
                 seats.seat().store,
                 seats.seat().writer_group
-            )
+            ),
+            refused: not.refused(),
         })?;
         tracing::info!(
             component = self.component,
@@ -1197,7 +1202,9 @@ impl Holding {
         meridian_changes::seat::retake_through(
             self.component,
             Arc::new(move |by: &meridian_changes::TookOver, held: u64| {
-                again.take_again(&holder, &by.why, held)
+                again
+                    .take_again(&holder, &by.why, held)
+                    .map_err(|not| not.to_string())
             }),
         );
         Ok(by)
@@ -1457,21 +1464,43 @@ impl Holding {
     }
 }
 
+/// Why a writer that took its lease was not seated: its words, and whether
+/// the record refused its seat
+/// ([`meridian_changes::seat::NotTaken::Refused`]) -- typed where the take
+/// came back, never read out of the words (review-b1-pr2-r2-b L1).
+#[derive(Debug)]
+pub(crate) struct NotSeated {
+    pub(crate) words: String,
+    pub(crate) refused: bool,
+}
+
+impl NotSeated {
+    /// Not seated, and no refusal of the seat by the record.
+    fn unsettled(words: String) -> Self {
+        Self {
+            words,
+            refused: false,
+        }
+    }
+}
+
 /// A taker whose seat take the record refused gives its lease back before
 /// it ends (the coordinator's ruling, 2026-12-13).
-/// Only a refusal ([`meridian_changes::seat::REFUSED`]: the record
-/// answered, and the seat is not this member's to take -- its count is not
-/// the record's, or another took it): holding the lease on, it would take
-/// nothing while its standby waited the lease out (PR CI 49106160552,
-/// reconfigure "ha groups raised": the lake's group 1 taken as lapsed 7 s
-/// later). A take that did not reach its store's database or the record
-/// keeps its lease: a database down for everyone moves none (M2 4.1.1(a)).
+/// Only a refusal ([`NotSeated::refused`]: the record answered, and the
+/// seat is not this member's to take -- its count is not the record's, or
+/// another took it): holding the lease on, it would take nothing while its
+/// standby waited the lease out (PR CI 49106160552, reconfigure "ha groups
+/// raised": the lake's group 1 taken as lapsed 7 s later). A take that did
+/// not reach its store's database or the record keeps its lease: a
+/// database down for everyone moves none (M2 4.1.1(a)). So does one whose
+/// login may not call the take: every member of the store has that login,
+/// and none would take what this one gave back.
 pub(crate) async fn given_back_where_refused<L: Leases>(
     elector: Option<&tokio::sync::Mutex<Elector<L>>>,
     component: &str,
-    refused: &str,
+    not: &NotSeated,
 ) {
-    if let (Some(elector), true) = (elector, refused.contains(meridian_changes::seat::REFUSED)) {
+    if let (Some(elector), true) = (elector, not.refused) {
         tracing::warn!(
             component,
             "its seat take was refused: giving its lease back before it ends"
