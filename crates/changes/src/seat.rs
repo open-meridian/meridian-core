@@ -1,5 +1,5 @@
 //! A seat taken through the ownership record (M2 2.3, 4.1 step 1, 4.6): the
-//! calls of `ownership_take_seat`, `ownership_seat_now` and `ownership_seed`
+//! calls of `ownership_take_seat`, `ownership_seat_now` and `ownership_seed_seat`
 //! (migration 0039), and the read-back that settles a take whose outcome is
 //! not known.
 //!
@@ -250,7 +250,7 @@ fn taking(
 /// recorded, the seat's epoch raised to it where below, its holder kept,
 /// the record's sequence moved past it. Answers the seat's epoch after.
 /// `epoch` -1 -- a pointer head in that database and no open head there --
-/// is not refused there and raises nothing: [`seed_closed`] decides across
+/// is not refused there and raises nothing: [`check_seed`] decides across
 /// the store's databases. Below -1, one at the ceiling (M2 3.1) and a group
 /// past the count are refused by name.
 pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u64, String> {
@@ -258,7 +258,7 @@ pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u6
     let count = i32::try_from(seat.writer_groups).unwrap_or(i32::MAX);
     client
         .query_one(
-            "SELECT ownership_seed($1, $2, $3, $4)",
+            "SELECT ownership_seed_seat($1, $2, $3, $4)",
             &[&seat.store, &count, &group, &epoch],
         )
         .and_then(|row| row.try_get::<_, i64>(0))
@@ -266,7 +266,7 @@ pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u6
         .map_err(|failed| match failed.as_db_error() {
             Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
             _ => format!(
-                "the seed of {}'s writer group {} (SELECT ownership_seed): {}",
+                "the seed of {}'s writer group {} (SELECT ownership_seed_seat): {}",
                 seat.store,
                 seat.writer_group,
                 said(&failed)
@@ -274,18 +274,18 @@ pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u6
         })
 }
 
-/// Close `store`'s seed, once every one of its databases has seeded (M2
-/// 2.5; `ownership_seed_closed`): refused by name where a seat is still at
+/// Check `store`'s seed, once every one of its databases has seeded (M2
+/// 2.5; `ownership_check_seed`): refused by name where a seat is still at
 /// 0 -- a pointer head reported in some database ([`seed`] at -1) and no
 /// open head seeded anywhere.
-pub fn seed_closed(client: &mut postgres::Client, store: &str) -> Result<(), String> {
+pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), String> {
     client
-        .query_one("SELECT ownership_seed_closed($1)", &[&store])
+        .query_one("SELECT ownership_check_seed($1)", &[&store])
         .map(|_| ())
         .map_err(|failed| match failed.as_db_error() {
             Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
             _ => format!(
-                "the close of {store}'s seed (SELECT ownership_seed_closed): {}",
+                "the check of {store}'s seed (SELECT ownership_check_seed): {}",
                 said(&failed)
             ),
         })

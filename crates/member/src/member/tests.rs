@@ -4381,7 +4381,7 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
         .seated(by.clone())
         .expect_err("a lease with no seat");
     assert!(
-        said.contains("bor took nothing") && said.contains("MERIDIAN_RECORD_DATABASE_URL"),
+        said.contains("bor took nothing") && said.contains("MERIDIAN_CONTROL_DATABASE_URL"),
         "{said}"
     );
     let passed = holding("launcher").seated(by).expect("no seat to take");

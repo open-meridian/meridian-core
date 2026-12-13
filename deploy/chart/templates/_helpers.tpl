@@ -1959,8 +1959,8 @@ CA. */}}
   its own. Optional: before first run there is no database, and no seat is
   taken or seeded.
 */}}
-{{- define "meridian-runtime.recordDatabaseEnv" -}}
-- name: MERIDIAN_RECORD_DATABASE_URL
+{{- define "meridian-runtime.controlDatabaseEnv" -}}
+- name: MERIDIAN_CONTROL_DATABASE_URL
   valueFrom:
     secretKeyRef:
       name: {{ .Values.conductor.database.existingSecret | default (include "meridian-runtime.databaseSecret" .) }}

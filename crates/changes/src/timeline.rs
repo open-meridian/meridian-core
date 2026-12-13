@@ -59,13 +59,13 @@ pub enum Timeline {
     /// A new timeline, and this writer's seat could not be taken again
     /// through the ownership record (M2 4.6): nothing raised and nothing
     /// settled, so the next look tries again. Why, in words.
-    Unretaken(String),
+    NotRetaken(String),
 }
 
 /// What a store answers a commit with while its database is on a new
 /// timeline and its writer's seat was not taken again there
-/// ([`Timeline::Unretaken`]): it commits nothing until a look re-takes it.
-pub const UNRETAKEN: &str = "the database is on a new timeline and this writer's seat was \
+/// ([`Timeline::NotRetaken`]): it commits nothing until a look re-takes it.
+pub const NOT_RETAKEN: &str = "the database is on a new timeline and this writer's seat was \
      not taken again through the ownership record: it commits nothing there until it is";
 
 /// The database's identity: its system identifier, and the timeline its

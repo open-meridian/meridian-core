@@ -1234,7 +1234,7 @@ impl Holding {
                             &format!("the store's epoch is {epoch}, another writer's"),
                         )
                     }
-                    Ok(Ok(Timeline::Unretaken(why))) => tracing::warn!(
+                    Ok(Ok(Timeline::NotRetaken(why))) => tracing::warn!(
                         component,
                         %why,
                         "the database is on a new timeline and the seat was not taken again through the record; looking again"

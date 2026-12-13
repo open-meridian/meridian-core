@@ -570,7 +570,7 @@ impl Spec {
                 true => match retake(&by) {
                     Ok(token) => by.token = Some(token),
                     Err(why) => {
-                        return Ok((crate::timeline::Timeline::Unretaken(why), String::new()))
+                        return Ok((crate::timeline::Timeline::NotRetaken(why), String::new()))
                     }
                 },
             }
@@ -648,7 +648,7 @@ impl Spec {
                     )
                     .map(|row| stored(row.get(0), row.get(1)))?;
                 let took_over = format!("{}_writer_took_over", self.prefix);
-                let Some(to) = to_token(tx, token, held, &took_over, &by.member)? else {
+                let Some(to) = raise_to_token(tx, token, held, &took_over, &by.member)? else {
                     return Ok(token);
                 };
                 tx.execute(
@@ -731,7 +731,7 @@ pub fn stored(generation: i32, epoch: i64) -> crate::token::Token {
 /// (review-b1-pr2 A-F1, B-3) -- refused as a fenced commit is, nothing
 /// written. The raise of every store that takes its seat through the
 /// record: none mints here.
-pub fn to_token(
+pub fn raise_to_token(
     tx: &mut postgres::Transaction<'_>,
     to: crate::token::Token,
     held: crate::token::Token,

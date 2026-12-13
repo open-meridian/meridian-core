@@ -931,7 +931,7 @@ fn the_administrators_sql_grants_a_login_the_records_functions() {
 // 4.1 step 1): the seed a store's migrate runs, the take a member runs, and
 // the read a taker makes first and after a take not known.
 
-/// `ownership_seed(store, writer_groups, writer_group, epoch)`: the seat's
+/// `ownership_seed_seat(store, writer_groups, writer_group, epoch)`: the seat's
 /// epoch after.
 pub(super) fn seed(
     client: &mut postgres::Client,
@@ -942,7 +942,7 @@ pub(super) fn seed(
 ) -> Result<i64, String> {
     client
         .query_one(
-            "SELECT ownership_seed($1, $2, $3, $4)",
+            "SELECT ownership_seed_seat($1, $2, $3, $4)",
             &[&store, &writer_groups, &writer_group, &epoch],
         )
         .map(|row| row.get(0))
@@ -1451,7 +1451,7 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
         }),
     );
     match store.follow_timeline().unwrap() {
-        Timeline::Unretaken(why) => assert!(why.contains("another took it"), "{why}"),
+        Timeline::NotRetaken(why) => assert!(why.contains("another took it"), "{why}"),
         other => panic!("raised without the record: {other:?}"),
     }
     assert_eq!(
@@ -1459,11 +1459,11 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
         vec![epoch as i64, epoch as i64],
         "nothing raised"
     );
-    // Unretaken, the store commits nothing on the new timeline (4b-ii).
+    // NotRetaken, the store commits nothing on the new timeline (4b-ii).
     let refused = store
         .put_account(&AccountRecord {
-            account_id: "ACC-UNRETAKEN".into(),
-            name: "ACC-UNRETAKEN".into(),
+            account_id: "ACC-NOT-RETAKEN".into(),
+            name: "ACC-NOT-RETAKEN".into(),
             state: AccountState::Open as i32,
             created_at_ns: 7,
             ..AccountRecord::default()

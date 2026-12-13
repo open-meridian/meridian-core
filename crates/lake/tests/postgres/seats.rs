@@ -153,7 +153,7 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
         }),
     );
     assert!(
-        matches!(writer.follow_timeline().unwrap(), Timeline::Unretaken(_)),
+        matches!(writer.follow_timeline().unwrap(), Timeline::NotRetaken(_)),
         "a re-take refused"
     );
     let held: i64 = admin
@@ -166,7 +166,7 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
     assert_eq!(held, 41, "nothing raised");
     let refused = writer
         .head_epoch()
-        .expect_err("nothing read there unretaken");
+        .expect_err("nothing read there not retaken");
     assert!(refused.to_string().contains("not taken again"), "{refused}");
     meridian_changes::seat::retake_through(
         "lake-seat-test-retake",

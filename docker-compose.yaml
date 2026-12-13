@@ -280,7 +280,7 @@ services:
       # migrate seeds the conductor's seat there (M2 2.5). The stores here
       # hold no lease and take nothing over, so none is named one: their
       # migrates run before the conductor's, which makes the record.
-      MERIDIAN_RECORD_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
+      MERIDIAN_CONTROL_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}

@@ -167,10 +167,10 @@ impl PostgresStore {
                 "the database is on a new timeline: the epoch is raised, and followers past it reload"
             );
         }
-        if let Timeline::Unretaken(why) = &found {
+        if let Timeline::NotRetaken(why) = &found {
             // Unsettled: every connection taken looks again, and refuses
             // until the seat is taken again (M2 4.6).
-            tracing::warn!(%why, "{}", meridian_changes::timeline::UNRETAKEN);
+            tracing::warn!(%why, "{}", meridian_changes::timeline::NOT_RETAKEN);
             self.watch.unsettled();
             return Ok(found);
         }
@@ -276,10 +276,10 @@ impl PostgresStore {
                 // Not taken again through the record: nothing committed on
                 // the new timeline (M2 4.6), and the next connection looks
                 // again.
-                Ok(meridian_changes::timeline::Timeline::Unretaken(why)) => {
+                Ok(meridian_changes::timeline::Timeline::NotRetaken(why)) => {
                     return Err(StoreError::Unavailable(format!(
                         "{}: {why}",
-                        meridian_changes::timeline::UNRETAKEN
+                        meridian_changes::timeline::NOT_RETAKEN
                     )));
                 }
                 Ok(_) => {}

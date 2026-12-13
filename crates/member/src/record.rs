@@ -15,7 +15,7 @@ use meridian_changes::token::Token;
 /// `database`), which the chart hands each seat holder and its migrate.
 /// The component connects there as its own login (section 10a). Unset: no
 /// seat is taken or seeded, and the store raises by itself.
-pub const URL_VAR: &str = "MERIDIAN_RECORD_DATABASE_URL";
+pub const URL_VAR: &str = "MERIDIAN_CONTROL_DATABASE_URL";
 
 /// The generation floor's ConfigMap, by name, as the chart renders it
 /// (`<release>-generation-floor`; the restore orchestrator 5.2): told to
@@ -150,7 +150,7 @@ impl Seats {
 
 /// Seed `component`'s seats in the record at [`URL_VAR`] from `epochs`,
 /// each writer group's greatest head epoch its migrate found, at
-/// `writer_groups` (M2 2.5; `ownership_seed`): what a store's `migrate`
+/// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
 /// login. Nothing where the URL is unset, said once. A seed refused -- a
 /// group past the count, an epoch at the ceiling -- stops the migration, by
@@ -192,14 +192,14 @@ pub fn seed_from_env(
             "the seat is seeded in the ownership record"
         );
     }
-    // The store's last migrate container closes its seed once every
-    // database has seeded (the chart tells it, [`SEED_CLOSES_VAR`]): a
+    // The store's last migrate container checks its seed once every
+    // database has seeded (the chart tells it, [`SEED_CHECK_VAR`]): a
     // pointer head with no open head anywhere stops the migration (M2 2.5).
-    if crate::var(SEED_CLOSES_VAR).is_some() {
-        meridian_changes::seat::seed_closed(&mut client, component)?;
+    if crate::var(SEED_CHECK_VAR).is_some() {
+        meridian_changes::seat::check_seed(&mut client, component)?;
         tracing::info!(
             component,
-            "the seats' seed is closed: every pointer head has an open head"
+            "the seats' seed is checked: every pointer head has an open head"
         );
     }
     let generation = meridian_changes::seat::now(
@@ -215,9 +215,9 @@ pub fn seed_from_env(
 }
 
 /// Set by the chart on a store's last migrate container, after every one of
-/// its databases' (M2 2.5): that container closes the store's seed
-/// ([`meridian_changes::seat::seed_closed`]).
-pub const SEED_CLOSES_VAR: &str = "MERIDIAN_SEED_CLOSES";
+/// its databases' (M2 2.5): that container checks the store's seed
+/// ([`meridian_changes::seat::check_seed`]).
+pub const SEED_CHECK_VAR: &str = "MERIDIAN_SEED_CHECK";
 
 /// Seed a store's writer groups' seats, the book's or the lake's, at the
 /// count `MERIDIAN_WRITER_GROUPS` says (1 unset): each group's epoch as

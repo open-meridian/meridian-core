@@ -6,7 +6,7 @@
 --   ruled 2026-12-13): per store, its writer-group count now and the
 --   count's number, one more each time a seed records another count. No
 --   target counts (4.3, item 6).
--- - `ownership_seed(store, writer_groups, writer_group, epoch)`: run by a
+-- - `ownership_seed_seat(store, writer_groups, writer_group, epoch)`: run by a
 --   store's `migrate` after its own migrations, once per writer group, with
 --   the greatest head epoch of that group it finds in any of its databases.
 --   It records the count (numbered again only where it changed), raises the
@@ -18,7 +18,7 @@
 --   (2^63 - 1, M2 3.1) is refused by name, nothing written.
 --   An epoch of -1 says a pointer head in that database and no open head
 --   there: not refused there, and nothing raised (M2 2.5).
--- - `ownership_seed_closed(store)`: run by the store's last migrate
+-- - `ownership_check_seed(store)`: run by the store's last migrate
 --   container, once every database has seeded: refuses by name a seat
 --   still at 0, a pointer head with no open head anywhere (M2 2.5).
 -- - `ownership_take_seat(store, writer_group, writer_groups,
@@ -58,7 +58,7 @@ CREATE TABLE ownership_shape (
 DO $do$
 BEGIN
     EXECUTE
-        'CREATE FUNCTION ownership_seed(store text, writer_groups integer, writer_group integer,
+        'CREATE FUNCTION ownership_seed_seat(store text, writer_groups integer, writer_group integer,
                                         epoch bigint)
          RETURNS bigint
          LANGUAGE plpgsql
@@ -133,7 +133,7 @@ BEGIN
     -- refused here -- its open head can be in another of the store's
     -- databases, seeded by a later container -- and nothing raised: the
     -- seat is kept, at 0 where nothing seeded or took it, for
-    -- ownership_seed_closed to decide across databases (M2 2.5).
+    -- ownership_check_seed to decide across databases (M2 2.5).
     IF epoch = -1 THEN
         RETURN held_at;
     END IF;
@@ -259,7 +259,7 @@ END
 $body$);
 
     EXECUTE
-        'CREATE FUNCTION ownership_seed_closed(store text)
+        'CREATE FUNCTION ownership_check_seed(store text)
          RETURNS void
          LANGUAGE plpgsql
          SECURITY DEFINER
@@ -286,8 +286,8 @@ $body$);
 END
 $do$;
 
-REVOKE ALL ON FUNCTION ownership_seed(text, integer, integer, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ownership_seed_closed(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_seed_seat(text, integer, integer, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_check_seed(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_take_seat(text, integer, integer, text, bigint, text, text)
     FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_seat_now(text, integer) FROM PUBLIC;

@@ -316,12 +316,12 @@ impl PostgresStore {
     }
 
     /// Each writer group's epoch to seed its seat from, at `count` groups
-    /// (M2 2.5; `ownership_seed`): the greatest of the open heads the group
+    /// (M2 2.5; `ownership_seed_seat`): the greatest of the open heads the group
     /// owns in this database (`owned_in_row`) and its own row
     /// (`book_writer_group`; group 0's is the control head). -1 for a group
     /// that holds only pointer heads here and no row: reported, not refused
     /// here, since the store's last migrate container decides across its
-    /// databases (`ownership_seed_closed`). A group holding nothing here is
+    /// databases (`ownership_check_seed`). A group holding nothing here is
     /// left out: another of the book's databases seeds it, and the record
     /// keeps the greatest.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
@@ -524,10 +524,10 @@ impl PostgresStore {
                 // Not taken again through the record: nothing committed on
                 // the new timeline (M2 4.6), and the next connection looks
                 // again.
-                Ok(meridian_changes::timeline::Timeline::Unretaken(why)) => {
+                Ok(meridian_changes::timeline::Timeline::NotRetaken(why)) => {
                     return Err(StoreError::Unavailable(format!(
                         "{}: {why}",
-                        meridian_changes::timeline::UNRETAKEN
+                        meridian_changes::timeline::NOT_RETAKEN
                     )));
                 }
                 Ok(_) => {}
@@ -597,7 +597,7 @@ impl PostgresStore {
                         Ok(token) => by.token = Some(token),
                         Err(why) => {
                             self.watch.unsettled();
-                            return Ok(Timeline::Unretaken(why));
+                            return Ok(Timeline::NotRetaken(why));
                         }
                     }
                 }
@@ -4777,7 +4777,7 @@ fn raise(
                 .map_or_else(meridian_changes::token::Token::default, |row| {
                     meridian_changes::captured::stored(row.get(0), row.get(1))
                 });
-            let Some(to) = meridian_changes::captured::to_token(
+            let Some(to) = meridian_changes::captured::raise_to_token(
                 tx,
                 token,
                 held,

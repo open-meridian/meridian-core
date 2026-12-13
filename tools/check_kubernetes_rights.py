@@ -89,7 +89,7 @@ FLOOR_CELLS = sorted(
 # before registration), and its pod's account is a subject of the floor's
 # RoleBinding. A migrate container carries the URL and no lease: it takes
 # no seat, and the rule does not reach it.
-SEAT_PAIR = ("MERIDIAN_RECORD_DATABASE_URL", "MERIDIAN_LEASE_NAME")
+SEAT_PAIR = ("MERIDIAN_CONTROL_DATABASE_URL", "MERIDIAN_LEASE_NAME")
 FLOOR_VAR = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"
 DEPLOYMENT_VAR = "MERIDIAN_DEPLOYMENT_ID"
 POD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
@@ -290,7 +290,7 @@ def wired(fullname: str, *, floor: str | None = "{floor}", deployment: bool = Tr
           lease: bool = True) -> str:
     """A render of one seat holder's pod, the floor and its binding, as the chart writes them."""
     named = lambda text: text.replace("{floor}", "{fullname}-generation-floor").replace("{fullname}", fullname)
-    env = [("MERIDIAN_RECORD_DATABASE_URL", None), ("MERIDIAN_DEPLOYMENT_ID", "DEP-check")]
+    env = [("MERIDIAN_CONTROL_DATABASE_URL", None), ("MERIDIAN_DEPLOYMENT_ID", "DEP-check")]
     env = [pair for pair in env if deployment or pair[0] != DEPLOYMENT_VAR]
     if lease:
         env.append(("MERIDIAN_LEASE_NAME", named("{fullname}-bor")))

@@ -178,7 +178,7 @@ fn a_seed_at_the_ceiling_is_refused_by_name() {
 /// database is not refused there -- its open head can be in another of the
 /// store's databases, whose migrate container runs later -- and "a pointer
 /// head with no open head anywhere" is decided once every database has
-/// seeded, by the store's last container (`ownership_seed_closed`). Before,
+/// seeded, by the store's last container (`ownership_check_seed`). Before,
 /// database 0's container refused group 1 at once, and the next upgrade
 /// after a lake move across databases failed in its migrate Job.
 #[test]
@@ -200,7 +200,7 @@ fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
     );
     let closed = |client: &mut postgres::Client| {
         client
-            .query_one("SELECT ownership_seed_closed($1)", &[&"lake"])
+            .query_one("SELECT ownership_check_seed($1)", &[&"lake"])
             .map(|_| ())
             .map_err(|failed| failed.as_db_error().map(|db| db.message().to_string()))
     };

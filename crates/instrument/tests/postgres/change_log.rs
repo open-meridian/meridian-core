@@ -802,7 +802,7 @@ fn a_migration_rewrites_each_class_in_a_transaction_of_its_own() {
 /// new database timeline (M2 4.6) commits nothing there: the store refuses
 /// until a look re-takes it.
 #[test]
-fn an_unretaken_seat_on_a_new_timeline_commits_nothing() {
+fn a_seat_not_retaken_on_a_new_timeline_commits_nothing() {
     use meridian_changes::timeline::Timeline;
     let (url, store) = isolated();
     store.adopt().unwrap();
@@ -822,7 +822,7 @@ fn an_unretaken_seat_on_a_new_timeline_commits_nothing() {
     );
     assert!(matches!(
         store.follow_timeline().unwrap(),
-        Timeline::Unretaken(_)
+        Timeline::NotRetaken(_)
     ));
     let refused = {
         let id = unique("LCL");
