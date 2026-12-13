@@ -246,7 +246,8 @@ fn taking(
 /// recorded, the seat's epoch raised to it where below, its holder kept,
 /// the record's sequence moved past it. Answers the seat's epoch after.
 /// `epoch` below 0 -- a pointer head with no open head anywhere -- is
-/// refused by name, and so is a group past the count.
+/// refused by name, and so are one at the ceiling (M2 3.1) and a group past
+/// the count.
 pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u64, String> {
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
     let count = i32::try_from(seat.writer_groups).unwrap_or(i32::MAX);

@@ -14,7 +14,8 @@
 --   holder, and moves the record's sequence past the one given. Re-runnable:
 --   it only ever raises, so a rollback to v31 and a second upgrade never
 --   mint below a head. One change row, cause `seed`, for each row it
---   changed. Answers the seat's epoch after.
+--   changed. Answers the seat's epoch after. An epoch at the ceiling
+--   (2^63 - 1, M2 3.1) is refused by name, nothing written.
 -- - `ownership_take_seat(store, writer_group, writer_groups,
 --   expected_holder, expected_epoch, holder, why)`: the seat's
 --   compare-and-set (M2 2.3): against the seat as the taker read it
@@ -89,6 +90,12 @@ BEGIN
     IF epoch IS NULL OR epoch < 0 THEN
         RAISE EXCEPTION 'seat seed refused: %''s writer group % has no epoch to seed from (read %); a pointer head with no open head anywhere stops the migration',
             store, writer_group, coalesce(epoch::text, 'none');
+    END IF;
+    -- M2 3.1: never at the ceiling, so the sequence is never left with no
+    -- next value (a take at the ceiling would fail in every store).
+    IF epoch >= 9223372036854775807 THEN
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps',
+            store, writer_group, epoch;
     END IF;
 
     -- The count, numbered again where it changed.

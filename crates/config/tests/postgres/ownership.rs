@@ -1634,3 +1634,26 @@ fn an_equal_token_from_another_writer_is_refused_as_fenced() {
         .get(0);
     assert_eq!(rows, 1, "one takeover at 41, writer-a's");
 }
+
+/// M2 3.1 (review-b1-pr2 A-F8): a seed whose epoch would put the record's
+/// sequence at or past the ceiling (2^63 - 1) is refused with a named
+/// reason, the sequence and the seat untouched; one below it is seeded.
+/// Before, the seed moved the sequence to the ceiling, and every take in
+/// the deployment failed after.
+#[test]
+fn a_seed_at_the_ceiling_is_refused_by_name() {
+    let (url, _store) = store_at("own_ceiling");
+    let mut client = client(&url);
+    let refused = seed(&mut client, "bor", 1, 0, i64::MAX).expect_err("a seed at the ceiling");
+    assert!(
+        refused.starts_with(meridian_changes::seat::SEED_REFUSED) && refused.contains("ceiling"),
+        "{refused}"
+    );
+    let next: i64 = client
+        .query_one("SELECT last_value FROM ownership_epoch", &[])
+        .unwrap()
+        .get(0);
+    assert!(next < 1_000, "the sequence untouched: {next}");
+    assert_eq!(seat_now(&mut client, "bor", 0).1, 0, "the seat untouched");
+    assert_eq!(seed(&mut client, "bor", 1, 0, 41), Ok(41));
+}
