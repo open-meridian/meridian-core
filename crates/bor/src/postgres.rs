@@ -621,7 +621,7 @@ impl PostgresStore {
         enum Looked {
             Left,
             Same(String),
-            Found(Timeline, String),
+            Found(Timeline, String, Option<meridian_changes::token::Token>),
         }
         transaction::write_ending(
             conn,
@@ -693,15 +693,15 @@ impl PostgresStore {
                     }
                 }
                 let groups = self.groups;
-                let (found, identity) = meridian_changes::timeline::follow(
+                let (found, identity, raised) = meridian_changes::timeline::follow(
                     tx,
                     "book_partition_head",
                     &anchor,
                     mine,
-                    |tx| raise(tx, &by, groups, self.retakes_as).map(|token| token.epoch),
+                    |tx| raise(tx, &by, groups, self.retakes_as),
                 )
                 .map_err(unavailable)?;
-                Ok(Looked::Found(found, identity))
+                Ok(Looked::Found(found, identity, raised))
             },
             |looked, commit| match looked {
                 Looked::Left => Ok(Timeline::Same),
@@ -710,21 +710,12 @@ impl PostgresStore {
                     self.watch.settled(&identity);
                     Ok(Timeline::Same)
                 }
-                Looked::Found(found, identity) => {
-                    // Its own raise is its epoch before the raise can be read.
-                    match &found {
-                        Timeline::Moved(epoch) => self.fence.adopt_committing(
-                            meridian_changes::token::Token {
-                                generation: by
-                                    .token
-                                    .map_or(self.fence.token().generation, |token| {
-                                        token.generation
-                                    }),
-                                epoch: *epoch,
-                            },
-                            || commit.commit(),
-                        ),
-                        _ => commit.commit(),
+                Looked::Found(found, identity, raised) => {
+                    // Its own raise is its token, whole as the raise
+                    // answered it, before the raise can be read (R9).
+                    match raised {
+                        Some(token) => self.fence.adopt_committing(token, || commit.commit()),
+                        None => commit.commit(),
                     }
                     .map_err(unavailable)?;
                     if let Timeline::Moved(epoch) = found {

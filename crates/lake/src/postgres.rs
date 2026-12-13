@@ -767,12 +767,12 @@ impl PostgresStore {
                 .map_err(unavailable)?;
             }
         }
-        let (found, identity) = meridian_changes::timeline::follow(
+        let (found, identity, raised) = meridian_changes::timeline::follow(
             &mut tx,
             "lake_change_head",
             meridian_changes::CONTROL,
             mine,
-            |tx| raise(tx, &by, None, self.retakes_as).map(|token| token.epoch),
+            |tx| raise(tx, &by, None, self.retakes_as),
         )
         .map_err(unavailable)?;
         // A new timeline: every plugin shard this database holds no row of
@@ -796,18 +796,11 @@ impl PostgresStore {
                 );
             }
         }
-        // Its own raise is its epoch before the raise can be read.
-        match &found {
-            Timeline::Moved(epoch) => self.fence.adopt_committing(
-                meridian_changes::token::Token {
-                    generation: by
-                        .token
-                        .map_or(self.fence.token().generation, |token| token.generation),
-                    epoch: *epoch,
-                },
-                || tx.commit(),
-            ),
-            _ => tx.commit(),
+        // Its own raise is its token, whole as the raise answered it,
+        // before the raise can be read (R9).
+        match raised {
+            Some(token) => self.fence.adopt_committing(token, || tx.commit()),
+            None => tx.commit(),
         }
         .map_err(unavailable)?;
         if let Timeline::Moved(epoch) = found {

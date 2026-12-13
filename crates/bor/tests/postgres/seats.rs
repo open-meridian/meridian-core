@@ -410,3 +410,41 @@ async fn a_head_never_written_at_a_later_generation_is_not_brought_down() {
     blocking(move || drop((zero, one, zero_store, one_store, mover, migrated)));
 }
 
+/// R9 (review-b1-pr2-r2-a): a raise on a new timeline is adopted whole, the
+/// token the raise answered -- never its epoch beside the generation the
+/// fence held. A sole writer's raise takes the greatest generation its
+/// heads hold: adopted with the fence's own, an earlier one, its next
+/// commit was refused as fenced by its own raise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sole_writers_raise_on_a_new_timeline_is_adopted_whole() {
+    let (url, writer) = blocking(isolated);
+    let (bus, writer) = wired_with(writer);
+    assert_eq!(blocking(|| writer.adopt()).unwrap(), 1);
+    blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute(
+                "UPDATE book_partition_head SET generation = 3;
+                 UPDATE book_partition_head SET database_identity = 'another/00000001'
+                  WHERE partition = 'control';",
+            )
+            .unwrap();
+    });
+    assert_eq!(
+        blocking(|| writer.follow_timeline()).unwrap(),
+        Timeline::Moved(2)
+    );
+    let committed = send(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        &opening(&unique("ACC"), &unique("INS")),
+        Some(PERSON),
+    )
+    .await
+    .map(|_| "committed");
+    assert_eq!(
+        committed,
+        Ok("committed"),
+        "its own raise fenced the writer"
+    );
+}
