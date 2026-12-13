@@ -5526,12 +5526,11 @@ def properties(s, after):
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
         if unrecorded:
             broken.append(f"{store}: {unrecorded} commit(s) at an epoch no takeover recorded")
-    feed = seat_feed()
+    took, feed = takeovers_then_seats()
     seats = seat_changes(feed)
-    for store in ("book", "lake", "config", "street", "instrument"):
-        took = {d: takeovers_recorded(store, pod) for d, pod in store_databases(store)}
+    for store, its in took.items():
         broken += [f"{store}: {said}" for said in
-                   takeover_faults(took, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
+                   takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
     broken += [f"the ownership record: {said}" for said in mint_faults(feed)]
     if broken:
         properties_broken(after)
@@ -5543,6 +5542,27 @@ def properties(s, after):
 
 # A store as the ownership record names it: its component.
 RECORD_STORE = {"book": "bor", "config": "conductor"}
+
+
+def takeovers_then_seats():
+    """Each store's takeovers by database (`takeovers_recorded`), and then
+    the record's seat changes (`seat_feed`): `(took, feed)`, read in that
+    order. Each read is its own statement and sees the stores as they are
+    when it is made, and members take over between them. A member takes its
+    seat in the record first and raises its store to that token after (M2
+    4.1 step 1), so a feed read after a store's takeovers holds the seat of
+    every takeover that read found. Read the other way round, a take that
+    lands between the two is a takeover with no seat.
+
+    PR CI 49174739066, ha, after `node`: the feed was read, then the lake's
+    member took its seat (23:06:31.982) and raised its store (23:06:32.006),
+    then the lake's takeovers were read: "the takeover at epoch 21 of
+    generation 2 is no seat taken in the ownership record", of a seat the
+    record held. A seat the feed holds whose takeover no read found yet is
+    no fault (`takeover_faults`: the next take is above it)."""
+    took = {store: {d: takeovers_recorded(store, pod) for d, pod in store_databases(store)}
+            for store in ("book", "lake", "config", "street", "instrument")}
+    return took, seat_feed()
 
 
 def seat_feed():

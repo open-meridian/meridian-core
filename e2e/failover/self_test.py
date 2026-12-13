@@ -1115,6 +1115,92 @@ class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
                       run.takeover_faults(took, seats, lone=lambda at_ns: True))
 
 
+class Taking:
+    """The lake and the record as `properties` reads them while a member
+    takes over: each read sees what is there when it is made. The member
+    takes its seat in the record and then raises its store (M2 4.1 step
+    1), both between read `lands` and the one after it; with `seated`
+    False the store is raised and no seat is taken."""
+
+    # The lake's takeovers of PR CI 49174739066 (ha, part 1) up to the
+    # class `node`: generation, epoch, at_ns, member, and its record's
+    # sequence in the control log. Then the take that landed mid-read.
+    TOOK = [(2, 4, 1797202848339376007, "lake-859ddd6499-8zgrr", 1),
+            (2, 7, 1797202853998657734, "lake-859ddd6499-vdr9j", 2),
+            (2, 9, 1797202859794063239, "lake-6d59658767-4kkvv", 3),
+            (2, 12, 1797203084143442385, "lake-6d59658767-f6mrm", 4),
+            (2, 16, 1797203143076907204, "lake-6d59658767-4kkvv", 5),
+            (2, 17, 1797203164195632692, "lake-6d59658767-f6mrm", 6)]
+    LANDS = (2, 21, 1797203191905658289, "lake-6d59658767-4kkvv", 7)
+
+    def __init__(self, lands, seated=True):
+        self.lands, self.seated, self.reads = lands, seated, 0
+
+    def landed(self):
+        """Whether the take is in what this read sees; the read counted."""
+        self.reads += 1
+        return self.reads > self.lands
+
+    def takeovers_recorded(self, store, pod):
+        landed = self.landed()
+        return (self.TOOK + [self.LANDS] * landed) if store == "lake" else []
+
+    def seat_feed(self):
+        landed = self.landed() and self.seated
+        return [("lake", 0, generation, epoch, False) for generation, epoch, *_ in self.TOOK + [self.LANDS] * landed]
+
+    def properties(self):
+        """`properties` over it, the change logs whole: its checks."""
+        said = Checks()
+        with mock.patch.object(run, "psql", lambda sql, **given: "0|0|0|0"), \
+                mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
+                mock.patch.object(run, "takeovers_recorded", self.takeovers_recorded), \
+                mock.patch.object(run, "seat_feed", self.seat_feed), \
+                mock.patch("builtins.print"):
+            run.properties(said, "node")
+        return said.said
+
+
+class ATakeBetweenTheReadsIsASeatTaken(unittest.TestCase):
+    """PR CI 49174739066, ha, after `node`: `properties` read the record's
+    seats and then each store's takeovers, each read its own statement.
+    The lake's member took its seat at (2, 21) and raised its store 24 ms
+    later, after the first read and before the second: "lake: the takeover
+    at epoch 21 of generation 2 is no seat taken in the ownership record",
+    of a seat the record held. The takeovers are read first: a seat is
+    taken before its store is raised, so the record read after them holds
+    the seat of every takeover they found."""
+
+    # Its reads: five stores' takeovers and the record's feed.
+    READS = 6
+
+    def test_a_take_that_lands_between_any_two_reads_holds(self):
+        for lands in range(self.READS + 1):
+            said = Taking(lands).properties()
+            self.assertEqual([ok for ok, _ in said], [True], (lands, said))
+
+    def test_the_takeovers_are_read_before_the_records_seats(self):
+        order = []
+        with mock.patch.object(run, "store_databases", lambda store: [(0, "db-0"), (1, "db-1")]), \
+                mock.patch.object(run, "takeovers_recorded", lambda store, pod: order.append((store, pod)) or []), \
+                mock.patch.object(run, "seat_feed", lambda: order.append("the record") or []):
+            took, feed = run.takeovers_then_seats()
+        self.assertEqual(order[-1], "the record", order)
+        self.assertEqual(sorted(order[:-1]), sorted((store, pod) for store in ("book", "lake", "config", "street", "instrument")
+                                                    for pod in ("db-0", "db-1")))
+        self.assertEqual((took["lake"], feed), ({0: [], 1: []}, []))
+
+    def test_a_takeover_whose_seat_was_never_taken_is_still_named(self):
+        """Nothing is excused: a store raised to a token no seat was taken
+        at is named, where it landed before the lake's takeovers were read
+        (the second read)."""
+        for lands in range(2):
+            (ok, what), = Taking(lands, seated=False).properties()
+            self.assertFalse(ok, lands)
+            self.assertTrue(what.endswith("lake: the takeover at epoch 21 of generation 2 is no seat taken in the "
+                                          "ownership record"), what)
+
+
 class TakesMintAboveEveryHead(unittest.TestCase):
     """PR CI 49152927795, reconfigure (debug-245-r3 cause 2b): the record
     minted at and below epochs its seats had been seeded from, after its
