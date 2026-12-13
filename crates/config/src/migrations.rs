@@ -243,6 +243,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0036_ownership.sql"),
         then: None,
     },
+    Migration {
+        version: 37,
+        name: "plugin_install_jobs",
+        sql: include_str!("../migrations/0037_plugin_install_jobs.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account
@@ -856,4 +862,19 @@ pub fn record(tx: &mut Transaction<'_>, migration: &Migration, at_ns: i64) -> Re
     )
     .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{latest, MIGRATIONS};
+
+    /// The runner applies what is above the highest version recorded, so a
+    /// lower number merged after a higher one would be skipped silently
+    /// (review-d4-pr1 F1): the history is 1..=latest, each once, in order.
+    #[test]
+    fn the_migrations_run_one_to_the_latest_with_no_gap() {
+        let versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
+        let expected: Vec<i64> = (1..=latest()).collect();
+        assert_eq!(versions, expected, "a gap or a reordering in MIGRATIONS");
+    }
 }

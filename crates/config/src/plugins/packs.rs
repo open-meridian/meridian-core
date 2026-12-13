@@ -90,6 +90,13 @@ impl Jobs {
     }
 }
 
+/// When a pack's job began, and its whole bound (amendment A5).
+#[derive(Debug, Clone, Copy)]
+struct Began {
+    at_ns: i64,
+    bound: std::time::Duration,
+}
+
 /// The deployment's record of a pack: the run of its changes since its last
 /// removal, none when it was never installed or was removed since.
 #[derive(Debug, Clone)]
@@ -242,7 +249,11 @@ fn failure(why: &str) -> String {
     ];
     let kind = if why.starts_with("the floor") {
         "floor not met"
-    } else if why.contains("timed out") || why.contains("timeout") {
+    } else if why.contains("timed out")
+        || why.contains("timeout")
+        || why.contains("its bound")
+        || why.contains("its time limit")
+    {
         "timeout"
     } else if VERIFIED.iter().any(|check| why.starts_with(check)) {
         "verification failed"
@@ -615,18 +626,35 @@ impl Plugins {
             revision,
             members: statuses.clone(),
         };
+        // Already recorded (v32 item 20, amendment A4): every member asked
+        // is installed and the pack's record is at this revision; answered
+        // as it stands, and nothing more is recorded.
+        if queued.is_empty() && kept.as_ref().is_some_and(|k| k.revision == revision) {
+            return Ok(answer);
+        }
         if !self.packs.begin(&request.pack, statuses) {
-            return Err(format!(
-                "an install of {} is under way; follow it on the pack's page",
-                request.pack
-            ));
+            return Ok(self.job_as_it_stands(&request.pack, revision, answer));
         }
         let began_at_ns = self.clock.now_ns();
-        self.keep_job(&pack, &request.note, envelope, began_at_ns);
+        // The bound (amendment A5): one install's for each member queued,
+        // kept with the job so a restart holds it to the same.
+        let bound = self
+            .install_most()
+            .saturating_mul(u32::try_from(queued.len()).unwrap_or(u32::MAX));
+        let began = Began {
+            at_ns: began_at_ns,
+            bound,
+        };
+        // The job kept before the answer (amendment A3): an "installing" is
+        // never answered for a job a restart would lose.
+        if let Err(failed) = self.put_job(&pack, &request.note, envelope, began) {
+            self.packs.end(&request.pack);
+            return Err(format!("the pack's install was not started: {failed}"));
+        }
         let plugins = Arc::clone(self);
         let envelope = envelope.clone();
         let note = request.note.clone();
-        let job = move || plugins.run_pack_install(&pack, &queued, &note, &envelope, began_at_ns);
+        let job = move || plugins.run_pack_install(&pack, &queued, &note, &envelope, began);
         match tokio::runtime::Handle::try_current() {
             // A job of its own (407): the answer does not wait for it.
             Ok(runtime) => {
@@ -645,12 +673,31 @@ impl Plugins {
         queued: &[PackMember],
         note: &str,
         envelope: &Envelope,
-        began_at_ns: i64,
+        began: Began,
     ) {
+        // The bound (amendment A5): each member's install its own, within
+        // what the job's -- one install's bound a member queued at its
+        // start -- leaves. Past it nothing more starts; a member left is
+        // failed, named.
+        let most = self.install_most();
+        let job_most = began.bound;
         for member in queued {
-            let outcome = self.install_member(pack, member, note, envelope);
+            let left = super::installs::left_of(job_most, began.at_ns, self.clock.now_ns());
+            let outcome = if left.is_zero() {
+                failed(
+                    member,
+                    "",
+                    failure(&format!(
+                        "the pack's install passed its time limit of {} s before this member \
+                         began; it was not started",
+                        job_most.as_secs_f64()
+                    )),
+                )
+            } else {
+                self.install_member(pack, member, note, envelope, left.min(most))
+            };
             self.packs.set(&pack.pack, &outcome);
-            self.keep_job(pack, note, envelope, began_at_ns);
+            self.keep_job(pack, note, envelope, began);
         }
         let members = self.packs.get(&pack.pack).unwrap_or_default();
         let change = PackChange {
@@ -697,11 +744,29 @@ impl Plugins {
         }
     }
 
-    /// The job as it stands, kept in the store (616); a failure to keep it
-    /// is logged and the job goes on, as it would have before.
-    fn keep_job(&self, pack: &PluginPack, note: &str, envelope: &Envelope, began_at_ns: i64) {
+    /// A repeat start while a pack's job runs (amendment A4): the job as it
+    /// stands.
+    fn job_as_it_stands(&self, pack: &str, revision: u64, asked: PackInstall) -> PackInstall {
+        match self.packs.get(pack) {
+            Some(members) => PackInstall {
+                pack: pack.to_string(),
+                revision,
+                members,
+            },
+            None => asked,
+        }
+    }
+
+    /// The job as it stands, kept in the store (616).
+    fn put_job(
+        &self,
+        pack: &PluginPack,
+        note: &str,
+        envelope: &Envelope,
+        began: Began,
+    ) -> Result<(), String> {
         let Some(members) = self.packs.get(&pack.pack) else {
-            return;
+            return Ok(());
         };
         let job = PackJob {
             pack: pack.pack.clone(),
@@ -709,10 +774,19 @@ impl Plugins {
             members,
             envelope: envelope.clone(),
             note: note.to_string(),
-            began_at_ns,
+            began_at_ns: began.at_ns,
+            bound_ns: i64::try_from(began.bound.as_nanos()).unwrap_or(i64::MAX),
         };
-        if let Err(failed) = self.store.put_pack_job(&job) {
-            tracing::warn!(pack = job.pack, %failed, "a pack job's progress was not kept");
+        self.store
+            .put_pack_job(&job)
+            .map_err(|failed| failed.to_string())
+    }
+
+    /// [`Plugins::put_job`] after a member: a failure to keep it is logged
+    /// and the job goes on; its start was kept.
+    fn keep_job(&self, pack: &PluginPack, note: &str, envelope: &Envelope, began: Began) {
+        if let Err(failed) = self.put_job(pack, note, envelope, began) {
+            tracing::warn!(pack = pack.pack, %failed, "a pack job's progress was not kept");
         }
     }
 
@@ -733,9 +807,10 @@ impl Plugins {
         }
     }
 
-    /// [`Plugins::resume_pack_jobs`], on a thread that may block: each job
-    /// carried on in turn.
-    fn resume_now(&self) {
+    /// [`Plugins::resume_pack_jobs`], on a thread that may block: every job
+    /// begun here first, so a start meanwhile is answered with it, then
+    /// each carried on on its own thread, none waiting on another.
+    fn resume_now(self: &Arc<Self>) {
         let jobs = match self.store.pack_jobs() {
             Ok(jobs) => jobs,
             Err(failed) => {
@@ -743,7 +818,11 @@ impl Plugins {
                 return;
             }
         };
-        for job in jobs {
+        let begun: Vec<PackJob> = jobs
+            .into_iter()
+            .filter(|job| self.packs.begin(&job.pack, job.members.clone()))
+            .collect();
+        for job in begun {
             let queued: Vec<PackMember> = members_of(&job.held)
                 .iter()
                 .filter(|member| {
@@ -753,21 +832,33 @@ impl Plugins {
                 })
                 .cloned()
                 .collect();
-            if !self.packs.begin(&job.pack, job.members.clone()) {
-                continue;
-            }
             tracing::info!(
                 pack = job.pack,
                 members = queued.len(),
                 "a starter pack's install carried on after a restart"
             );
-            self.run_pack_install(
-                &job.held,
-                &queued,
-                &job.note,
-                &job.envelope,
-                job.began_at_ns,
-            );
+            // The bound it began with; one kept before it was, by the
+            // members left.
+            let bound = match u64::try_from(job.bound_ns) {
+                Ok(kept) if kept > 0 => std::time::Duration::from_nanos(kept),
+                _ => self
+                    .install_most()
+                    .saturating_mul(u32::try_from(queued.len()).unwrap_or(u32::MAX)),
+            };
+            let began = Began {
+                at_ns: job.began_at_ns,
+                bound,
+            };
+            let plugins = Arc::clone(self);
+            let run = move || {
+                plugins.run_pack_install(&job.held, &queued, &job.note, &job.envelope, began)
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn_blocking(run);
+                }
+                Err(_) => run(),
+            }
         }
     }
 
@@ -779,6 +870,7 @@ impl Plugins {
         member: &PackMember,
         note: &str,
         envelope: &Envelope,
+        within: std::time::Duration,
     ) -> PackMemberStatus {
         let listings = match self
             .held_catalogue()
@@ -817,15 +909,17 @@ impl Plugins {
         if held_already {
             return installed;
         }
-        match self.install_version(
+        let outcome = self.install_version(
             &member.listing,
             &version.version,
             &version.registry,
             note,
             envelope,
             &pack.pack,
-        ) {
-            Ok(_) => installed,
+            within,
+        );
+        match self.or_installed_meanwhile(&member.listing, &version.version, outcome.map(|_| ())) {
+            Ok(()) => installed,
             Err(why) => {
                 tracing::warn!(
                     pack = pack.pack,
@@ -1036,17 +1130,38 @@ impl Plugins {
                     ..status.clone()
                 }
             } else {
-                match self.update(
-                    UpdatePluginRequest {
-                        instance_id: instance.clone(),
-                        listing: member.listing.clone(),
-                        version: target.version.clone(),
-                        approved_roles: roles,
-                        note: note.to_string(),
-                        approved_egress_hosts: Vec::new(),
-                    },
-                    envelope,
-                ) {
+                // Fetched first, then moved (v32 item 20: an update moves
+                // only a version installed here).
+                let fetched = match self.listed_version_held(&member.listing, &target.version) {
+                    Ok(Some(_)) => Ok(()),
+                    _ => self.or_installed_meanwhile(
+                        &member.listing,
+                        &target.version,
+                        self.install_version(
+                            &member.listing,
+                            &target.version,
+                            &target.registry,
+                            note,
+                            envelope,
+                            "",
+                            self.install_most(),
+                        )
+                        .map(|_| ()),
+                    ),
+                };
+                match fetched.and_then(|()| {
+                    self.update(
+                        UpdatePluginRequest {
+                            instance_id: instance.clone(),
+                            listing: member.listing.clone(),
+                            version: target.version.clone(),
+                            approved_roles: roles,
+                            note: note.to_string(),
+                            approved_egress_hosts: Vec::new(),
+                        },
+                        envelope,
+                    )
+                }) {
                     Ok(moved) => PackMemberStatus {
                         state: PackMemberState::Launched as i32,
                         installed_version: moved.version,
@@ -1086,16 +1201,19 @@ impl Plugins {
         if !newer(&target.version, &status.installed_version) {
             return None;
         }
+        let outcome = self.install_version(
+            &member.listing,
+            &target.version,
+            &target.registry,
+            note,
+            envelope,
+            pack,
+            self.install_most(),
+        );
         Some(
-            match self.install_version(
-                &member.listing,
-                &target.version,
-                &target.registry,
-                note,
-                envelope,
-                pack,
-            ) {
-                Ok(_) => PackMemberStatus {
+            match self.or_installed_meanwhile(&member.listing, &target.version, outcome.map(|_| ()))
+            {
+                Ok(()) => PackMemberStatus {
                     installed_version: target.version.clone(),
                     reason: String::new(),
                     ..status.clone()

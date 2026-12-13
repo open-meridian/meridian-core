@@ -288,16 +288,14 @@ fn conductor(bus: &Bus) {
                 "open-meridian/snaptrade 9.9.9 needs contract v99; this deployment runs v26".into(),
             );
         }
+        // A job (v32 item 20), here ended by the time it is answered.
         Ok((
-            "meridian.v1.PluginVersion".into(),
-            PluginVersion {
-                metadata: Some(PluginMetadata {
-                    name: "snaptrade".into(),
-                    version: request.version,
-                    ..Default::default()
-                }),
+            "meridian.v1.PluginInstall".into(),
+            meridian_domain::v1::PluginInstall {
                 listing: request.listing,
-                source_registry: request.registry,
+                version: request.version,
+                registry: request.registry,
+                state: meridian_domain::v1::PluginInstallState::Installed as i32,
                 ..Default::default()
             }
             .encode_to_vec(),

@@ -85,6 +85,8 @@ pub struct MemoryStore {
     /// Each change to a starter pack's record, in order (W8.18, W8.19).
     pack_changes: Mutex<Vec<crate::store::PackChange>>,
     pack_jobs: Mutex<BTreeMap<String, crate::store::PackJob>>,
+    /// Single installs under way and their records (v32 item 20).
+    pub(crate) install_jobs: crate::install_jobs::Held,
     /// The registries (contract v25): the catalogue's copy, each listed
     /// version's statement, the usage setting's changes and the reports.
     registry: Mutex<Option<crate::store::HeldCatalogue>>,
@@ -194,6 +196,7 @@ impl MemoryStore {
             install_packs: Mutex::new(Default::default()),
             pack_changes: Mutex::new(Vec::new()),
             pack_jobs: Mutex::new(BTreeMap::new()),
+            install_jobs: Default::default(),
             statements: Mutex::new(Default::default()),
             reports_plugin_usage: Mutex::new(Vec::new()),
             plugin_usage_reports: Mutex::new(Vec::new()),
@@ -1608,6 +1611,7 @@ impl Store for MemoryStore {
     fn put_pack_job(&self, job: &crate::store::PackJob) -> Result<()> {
         #[cfg(test)]
         blocks_like_postgres();
+        self.install_jobs.refused()?;
         self.pack_jobs
             .lock()
             .expect("store lock poisoned")
