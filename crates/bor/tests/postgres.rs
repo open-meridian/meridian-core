@@ -8205,7 +8205,8 @@ async fn a_head_never_written_that_another_groups_takeover_raised_deposes_its_wr
 fn fenced_by(refused: &Result<Vec<u8>, String>, head: u64) -> bool {
     refused.as_ref().is_err_and(|refused| {
         refused.contains(meridian_changes::FENCED)
-            && refused.contains(&format!("the partition's {head})"))
+            && refused.contains("the partition's generation ")
+            && refused.contains(&format!(" epoch {head})"))
     })
 }
 

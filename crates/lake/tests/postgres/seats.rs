@@ -366,7 +366,7 @@ fn a_splits_children_take_the_parents_generation_with_its_epoch() {
         .collect();
     assert_eq!(held, vec![(3, 7), (3, 7)], "{:?}", split.children);
     // The deposed writer commits on neither child.
-    for key in ["a", "b", "c", "d"] {
+    for key in ["b", "c", "d", "e"] {
         let refused = deposed
             .record(
                 &dataset,
