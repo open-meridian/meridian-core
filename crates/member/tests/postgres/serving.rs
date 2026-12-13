@@ -153,9 +153,15 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
     admin
         .execute("SELECT pg_advisory_unlock(7351042)", &[])
         .expect("the provisioning lock let go");
-    assert!(meridian_changes::serving::missing_logins(&mut admin)
-        .unwrap()
-        .is_empty());
+    let serving: postgres::Config = base_url()
+        .replacen("meridian:meridian@", "meridian_app:serving-test@", 1)
+        .parse()
+        .unwrap();
+    assert_eq!(
+        meridian_changes::serving::logins_not_serving(&serving, "meridian_app"),
+        Some(Vec::new()),
+        "each login serves in the serving role's place"
+    );
 
     meridian_changes::serving::serve_as("bor", Some(512 * 1024 * 1024));
     let url = format!(
@@ -286,5 +292,71 @@ fn a_component_given_a_role_that_may_create_connects_as_that_role_at_once() {
         began.elapsed() < Duration::from_secs(10),
         "connected after {:?}",
         began.elapsed()
+    );
+}
+
+/// The coordinator and the CTO, 2026-12-13 (A4): each component's login is
+/// tried as the component tries it -- the serving role's password, then
+/// its membership -- not looked for by name: a login made with another
+/// password, or no member of the serving role, fails 60 s into a migrate
+/// exactly as one not made does. A role that may create is no serving
+/// role, and needs none.
+#[test]
+fn each_components_login_is_tried_with_the_serving_password_and_its_membership() {
+    let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls)
+        .expect("could not reach the test database");
+    let database: String = admin
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    let named = NamedServing::made(&mut admin, &database);
+    let at = |role: &str, password: &str| -> postgres::Config {
+        base_url()
+            .replacen("meridian:meridian@", &format!("{role}:{password}@"), 1)
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        meridian_changes::serving::logins_not_serving(
+            &at(&named.name, "serving-test"),
+            &named.name
+        ),
+        Some(Vec::new()),
+        "each login made a member of the serving role, with its password"
+    );
+
+    // A serving role of its own password, no component's login a member.
+    let bare = format!("serving_bare_{}", std::process::id());
+    admin
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {bare} LOGIN PASSWORD 'bare-test' NOSUPERUSER"
+        ))
+        .unwrap();
+    admin
+        .execute("SELECT pg_advisory_unlock(7351042)", &[])
+        .expect("the provisioning lock let go");
+    let missing = meridian_changes::serving::logins_not_serving(&at(&bare, "bare-test"), &bare);
+    // And one whose password is the components' but none of them its member.
+    admin
+        .batch_execute(&format!("ALTER ROLE {bare} PASSWORD 'serving-test'"))
+        .unwrap();
+    let not_members =
+        meridian_changes::serving::logins_not_serving(&at(&bare, "serving-test"), &bare);
+    let _ = admin.batch_execute(&format!("DROP ROLE {bare}"));
+    let every: Vec<String> = meridian_changes::serving::COMPONENTS
+        .iter()
+        .map(|c| meridian_changes::serving::login_of(c))
+        .collect();
+    assert_eq!(missing, Some(every.clone()), "refused: another password");
+    assert_eq!(not_members, Some(every), "let in, and no member of it");
+
+    // The test's superuser may create: no serving role, no login needed.
+    let base: postgres::Config = base_url().parse().unwrap();
+    assert_eq!(
+        meridian_changes::serving::logins_not_serving(&base, base.get_user().unwrap()),
+        None
     );
 }

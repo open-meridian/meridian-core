@@ -1142,7 +1142,12 @@ e2e-cluster: network runtime-image analytics-image
 # managed one from a cloud and one in Docker all look like from in here: a
 # host and a port with two roles already on it. The roles are made before any
 # of this, by the statements a firm's database administrator would run, which
-# is the half of this route the deployment never does. It serves TLS under a
+# is the half of this route the deployment never does: and beside them each
+# component's own login, a member of the serving role with its password and
+# the serving session's bounds, as the SQL first run and the upgrade's
+# preflight print (the coordinator and the CTO, 2026-12-13). All but the
+# street's: the suite expects first run to refuse that one by name, and makes
+# it from the SQL first run prints. It serves TLS under a
 # private CA made now and trusted by nothing, which the deployment is given
 # in database.caSecret (ruled 2026-11-08) and verifies the server against,
 # by the name it is reached at.
@@ -1173,6 +1178,7 @@ e2e-cluster-external:
 		-c "create database meridian" \
 		-c "create role meridian_app login password '$(E2E_EXTERNAL_PASSWORD)'" \
 		-c "create role meridian_migrate login password '$(E2E_EXTERNAL_PASSWORD)'" \
+		$(foreach c,lake bor instrument conductor dashboard,-c "create role meridian_$(c) login password '$(E2E_EXTERNAL_PASSWORD)' in role meridian_app" -c "alter role meridian_$(c) set statement_timeout = '5s'" -c "alter role meridian_$(c) set jit = off") \
 		>/dev/null
 	@docker exec $(E2E_EXTERNAL_CONTAINER) psql -h 127.0.0.1 -U postgres -d meridian -v ON_ERROR_STOP=1 \
 		-c "grant usage on schema public to meridian_app, meridian_migrate" \

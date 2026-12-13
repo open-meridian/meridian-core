@@ -640,3 +640,92 @@ fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
     );
     assert_eq!(generation_and_cause(&url).0, 1, "nothing raised");
 }
+
+/// A login of this test's own on `url`'s schema that holds no seat: what a
+/// serving role standing in for a seat holder's login not made is. Let use
+/// the schema, never the record's functions. Dropped with what it holds.
+struct Seatless {
+    name: String,
+    url: String,
+}
+
+impl Seatless {
+    fn on(url: &str) -> Self {
+        let name = format!("floor_seatless_{}", std::process::id());
+        let schema = schema_of(url);
+        let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD 'seatless-test' NOSUPERUSER; \
+                 GRANT USAGE ON SCHEMA \"{schema}\" TO {name}",
+            ))
+            .unwrap();
+        let config: postgres::Config = url.parse().unwrap();
+        let user = config.get_user().unwrap().to_string();
+        let password = String::from_utf8(config.get_password().unwrap().to_vec()).unwrap();
+        Self {
+            url: url.replacen(
+                &format!("{user}:{password}@"),
+                &format!("{name}:seatless-test@"),
+                1,
+            ),
+            name,
+        }
+    }
+}
+
+/// The schema `url`'s search_path names.
+fn schema_of(url: &str) -> String {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query_one("SELECT current_schema()::text", &[])
+        .unwrap()
+        .get(0)
+}
+
+impl Drop for Seatless {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) {
+            let _ = admin.batch_execute(&format!(
+                "DROP OWNED BY {name}; DROP ROLE IF EXISTS {name}",
+                name = self.name
+            ));
+        }
+    }
+}
+
+/// A take on a session that holds no seat -- the serving role, standing in
+/// for a seat holder's own login not made on a database somebody else runs
+/// (debug-245-r2 cause 4; the coordinator and the CTO, 2026-12-13) -- is
+/// refused by name: which login is not made, whose the session is, and the
+/// SQL that makes it; not a bare permission error.
+#[test]
+fn a_take_on_a_session_holding_no_seat_names_the_login_not_made() {
+    let url = record_at("seatless");
+    let seatless = Seatless::on(&url);
+    let at = seatless.url.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "bor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        Look::planted(
+            |_| Ok(Raised::Won(1)),
+            |_| Ok("7350000000000000001/00000001".into()),
+        ),
+    );
+    let refused = seats
+        .take("bor-0", "a test's take")
+        .expect_err("a session holding no seat takes none");
+    assert!(!refused.refused(), "no refusal of the seat: {refused:?}");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("meridian_bor")
+            && refused.contains(&seatless.name)
+            && refused.contains("CREATE ROLE meridian_bor LOGIN")
+            && refused.contains(&format!("IN ROLE {}", seatless.name)),
+        "the take names the bor's own login, the session's role and the SQL: {refused}"
+    );
+}

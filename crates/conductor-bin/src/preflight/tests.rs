@@ -490,14 +490,46 @@ fn a_database_that_does_not_answer_blocks_and_says_why() {
 
 #[test]
 fn a_component_login_not_made_is_named_with_the_sql_that_makes_it_and_warns() {
-    let all = judge_logins(&[]);
+    let all = judge_logins(&[], "meridian_app", false);
     assert_eq!(all.verdict, Verdict::Ready);
-    let missing = judge_logins(&["meridian_lake".into(), "meridian_bor".into()]);
-    assert_eq!(missing.verdict, Verdict::Warning);
+    // On the database this chart brings, this upgrade's migration makes them.
+    let brought = judge_logins(
+        &["meridian_lake".into(), "meridian_bor".into()],
+        "meridian_app",
+        true,
+    );
+    assert_eq!(brought.verdict, Verdict::Warning, "{}", brought.why);
+    // The dashboard's alone, on one somebody else runs: it holds no seat.
+    let dashboard = judge_logins(&["meridian_dashboard".into()], "firm_app", false);
+    assert_eq!(dashboard.verdict, Verdict::Warning, "{}", dashboard.why);
+    assert!(
+        dashboard
+            .why
+            .contains("CREATE ROLE meridian_dashboard LOGIN")
+            && dashboard.why.contains("IN ROLE firm_app"),
+        "{}",
+        dashboard.why
+    );
+}
+
+/// The coordinator and the CTO, 2026-12-13 (A1): on a database somebody
+/// else runs, a seat holder's login not made blocks the upgrade before
+/// anything changes, named with the SQL that makes it as a member of the
+/// serving role the deployment was given; before, it warned, and the
+/// upgrade's migrate stopped at its seed past migrations already applied.
+#[test]
+fn a_seat_holders_login_not_made_on_a_database_somebody_else_runs_blocks() {
+    let missing = judge_logins(
+        &["meridian_lake".into(), "meridian_bor".into()],
+        "firm_app",
+        false,
+    );
+    assert_eq!(missing.verdict, Verdict::Blocked, "{}", missing.why);
     assert!(
         missing.why.contains("meridian_lake, meridian_bor")
             && missing.why.contains("CREATE ROLE meridian_bor LOGIN")
-            && missing.why.contains("IN ROLE meridian_app"),
+            && missing.why.contains("IN ROLE firm_app")
+            && !missing.why.contains("GRANT EXECUTE"),
         "{}",
         missing.why
     );

@@ -173,7 +173,8 @@ pub fn call(
             // a refusal of the seat: the record said nothing of it.
             Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
                 Take::NoRight(format!(
-                    "{CALLED}: this login holds no EXECUTE on ownership_take_seat: {}",
+                    "{CALLED}: {} ownership_take_seat: {}",
+                    crate::serving::NO_EXECUTE,
                     db.message()
                 ))
             }
