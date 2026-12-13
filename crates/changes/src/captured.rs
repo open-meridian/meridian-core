@@ -225,9 +225,14 @@ impl Spec {
                 body jsonb;
             BEGIN
                 SELECT epoch, tx INTO h FROM {head} WHERE partition = '{partition}' FOR UPDATE;
-                IF mine IS NOT NULL AND mine <> '' AND mine::bigint <> h.epoch THEN
+                -- The token's compare (M2 3.3): lower refused, equal
+                -- passes, higher raises the head to it and passes.
+                IF mine IS NOT NULL AND mine <> '' AND mine::bigint < h.epoch THEN
                     RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
                         MESSAGE = format('{fenced} (this writer''s %s, the partition''s %s)', mine, h.epoch);
+                ELSIF mine IS NOT NULL AND mine <> '' AND mine::bigint > h.epoch THEN
+                    UPDATE {head} SET epoch = mine::bigint WHERE partition = '{partition}';
+                    h.epoch := mine::bigint;
                 END IF;
                 IF h.tx IS DISTINCT FROM pg_current_xact_id() THEN
                     UPDATE {head} SET sequence = sequence + 1, tx = pg_current_xact_id(), ordinal = 0,
@@ -489,12 +494,28 @@ impl Spec {
         member: &str,
     ) -> Result<(crate::timeline::Timeline, String), postgres::Error> {
         let mine = fence.epoch();
-        let by = crate::TookOver {
+        let mut by = crate::TookOver {
             member: member.to_string(),
             previous: String::new(),
             why: crate::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: crate::now_ns(),
+            token: None,
         };
+        // Where this process's writer holds its seat through the record, a
+        // new timeline re-takes it there, under a fresh epoch, before the
+        // heads are raised to it (M2 4.6). The re-take runs before the
+        // store's transaction: none is held across the record's call.
+        if let Some(retake) = crate::seat::retake_of(self.component) {
+            match crate::timeline::moved_from(client, self.head, CONTROL, mine)? {
+                false => {}
+                true => match retake(&by) {
+                    Ok(token) => by.token = Some(token),
+                    Err(why) => {
+                        return Ok((crate::timeline::Timeline::Unretaken(why), String::new()))
+                    }
+                },
+            }
+        }
         crate::transaction::write_ending(
             client,
             |failed| failed,
@@ -541,18 +562,57 @@ impl Spec {
             ),
             &[],
         )?;
-        let epoch: i64 = tx
-            .query_one(
-                &format!(
-                    "WITH raised AS (
-                        UPDATE {head} SET epoch = (SELECT max(epoch) + 1 FROM {head})
-                         WHERE partition IN ($1, '{CONTROL}') RETURNING epoch)
-                     SELECT max(epoch) FROM raised",
-                    head = self.head
-                ),
-                &[&self.partition],
-            )?
-            .get(0);
+        let epoch: i64 = match by.token {
+            // The record's token (M2 2.3, 4.1 step 2): the heads raised to
+            // its epoch, none minted here. A head above it refuses, nothing
+            // written (3.3, lower); one at it is raised already (equal).
+            Some(token) => {
+                let to = i64::try_from(token.epoch).unwrap_or(i64::MAX);
+                let held: i64 = tx
+                    .query_one(
+                        &format!(
+                            "SELECT max(epoch) FROM {} WHERE partition IN ($1, '{CONTROL}')",
+                            self.head
+                        ),
+                        &[&self.partition],
+                    )?
+                    .get(0);
+                if held > to {
+                    let fenced = FENCED.replace('\'', "''");
+                    tx.batch_execute(&format!(
+                        "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
+                            MESSAGE = '{fenced} (this writer''s {to}, the partition''s {held})';
+                         END $refused$"
+                    ))?;
+                }
+                if held == to {
+                    return Ok(token.epoch);
+                }
+                tx.execute(
+                    &format!(
+                        "UPDATE {} SET epoch = $2 WHERE partition IN ($1, '{CONTROL}')",
+                        self.head
+                    ),
+                    &[&self.partition, &to],
+                )?;
+                to
+            }
+            // A takeover by a writer that took no seat through the record
+            // raises itself, one past the greatest head, as before: B1 PR 2
+            // part 4b-ii passes every takeover a token and deletes this arm.
+            None => tx
+                .query_one(
+                    &format!(
+                        "WITH raised AS (
+                            UPDATE {head} SET epoch = (SELECT max(epoch) + 1 FROM {head})
+                             WHERE partition IN ($1, '{CONTROL}') RETURNING epoch)
+                         SELECT max(epoch) FROM raised",
+                        head = self.head
+                    ),
+                    &[&self.partition],
+                )?
+                .get(0),
+        };
         let partitions = vec![self.partition.to_string(), CONTROL.to_string()];
         tx.execute(
             &format!(

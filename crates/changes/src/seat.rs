@@ -1,0 +1,295 @@
+//! A seat taken through the ownership record (M2 2.3, 4.1 step 1, 4.6): the
+//! calls of `ownership_take_seat`, `ownership_seat_now` and `ownership_seed`
+//! (migration 0039), and the read-back that settles a take whose outcome is
+//! not known.
+//!
+//! A take is one compare-and-set against the seat as the taker read it
+//! ([`now`]), by a taker at the record's writer-group count, with `epoch =
+//! nextval` from the record's one sequence: the record's answer, `(generation,
+//! epoch)`, is the only source of a token (M2 2.3, item 4). It comes back
+//! one of three ways, as a raise of the generation does
+//! ([`crate::generation`]): won, refused (SQLSTATE P0001 with [`REFUSED`]
+//! before its words, or a right the login lacks; nothing written), or not
+//! known (anything else). On not known the taker reads the seat back on a
+//! new session, which first ends the session the take was sent on, and holds
+//! nothing until it has ([`take`]).
+//!
+//! A member whose take was refused takes nothing: it writes nothing, and its
+//! store raises nothing.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::generation::{end, said, session, Session};
+use crate::token::Token;
+
+/// Every refusal of a take begins with this.
+pub const REFUSED: &str = "seat take refused:";
+
+/// Every refusal of a seed begins with this.
+pub const SEED_REFUSED: &str = "seat seed refused:";
+
+/// A member's seat: its store, as its component is named (`bor`, `lake`,
+/// `instrument`, `street`, `conductor`), its writer group (0 for a
+/// single-writer component) and the writer-group count it runs at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seat {
+    pub store: String,
+    pub writer_group: u32,
+    pub writer_groups: u32,
+}
+
+/// The seat as the record holds it now, in one statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Now {
+    /// None: the seat is free.
+    pub holder: Option<String>,
+    /// 0: never taken.
+    pub epoch: u64,
+    pub generation: u32,
+    /// The store's count in the record; none before its migrate seeded it.
+    pub writer_groups: Option<u32>,
+}
+
+/// How a take came back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Take {
+    /// The seat is the taker's, under this token.
+    Won(Token),
+    /// Refused, and nothing written: its words.
+    Refused(String),
+    /// Not known whether it landed: read back before anything else.
+    NotKnown(String),
+}
+
+/// The seat now, read through its function: what a taker reads first.
+pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
+    const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
+    let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
+    let row = client
+        .query_one(
+            "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
+            &[&seat.store, &group],
+        )
+        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    let read = || -> Result<Now, postgres::Error> {
+        let epoch: i64 = row.try_get(1)?;
+        let generation: i32 = row.try_get(2)?;
+        let writer_groups: Option<i32> = row.try_get(3)?;
+        Ok(Now {
+            holder: row.try_get(0)?,
+            // The columns' CHECKs hold them at 0 or more.
+            epoch: u64::try_from(epoch).unwrap_or_default(),
+            generation: u32::try_from(generation).unwrap_or_default(),
+            writer_groups: writer_groups.and_then(|count| u32::try_from(count).ok()),
+        })
+    };
+    read().map_err(|failed| format!("{READ}: {}", said(&failed)))
+}
+
+/// Call the take for `holder`, from the seat as it was `read`, saying `why`.
+pub fn call(
+    client: &mut postgres::Client,
+    seat: &Seat,
+    read: &Now,
+    holder: &str,
+    why: &str,
+) -> Take {
+    let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
+    let count = i32::try_from(seat.writer_groups).unwrap_or(i32::MAX);
+    let expected = i64::try_from(read.epoch).unwrap_or(i64::MAX);
+    match client.query_one(
+        "SELECT generation, epoch FROM ownership_take_seat($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &seat.store,
+            &group,
+            &count,
+            &read.holder,
+            &expected,
+            &holder,
+            &why,
+        ],
+    ) {
+        Ok(row) => {
+            let token = row
+                .try_get::<_, i32>(0)
+                .and_then(|generation| Ok((generation, row.try_get::<_, i64>(1)?)));
+            match token {
+                Ok((generation, epoch)) => match Token::from_stored(generation, epoch) {
+                    Ok(token) => Take::Won(token),
+                    Err(odd) => Take::NotKnown(format!("{CALLED} answered {odd}")),
+                },
+                Err(failed) => Take::NotKnown(format!("{CALLED}: {}", said(&failed))),
+            }
+        }
+        Err(failed) => match failed.as_db_error() {
+            Some(db)
+                if db.code() == &postgres::error::SqlState::RAISE_EXCEPTION
+                    && db.message().starts_with(REFUSED) =>
+            {
+                Take::Refused(db.message().to_string())
+            }
+            // Refused before the function ran: nothing written, known.
+            Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
+                Take::Refused(format!(
+                    "{REFUSED} this login holds no EXECUTE on ownership_take_seat: {}",
+                    db.message()
+                ))
+            }
+            _ => Take::NotKnown(format!("{CALLED}: {}", said(&failed))),
+        },
+    }
+}
+
+/// The take's statement, as its errors name it.
+const CALLED: &str = "the take (SELECT ownership_take_seat)";
+
+/// Whether `holder`'s take from `read` landed, for a take whose outcome is
+/// not known: the token where the seat is `holder`'s at an epoch past the
+/// one read, none where it is not. `lost`, the session the take was sent
+/// on, is ended first, so a take sent and not yet run never lands after
+/// this answers; the seat is read FOR SHARE, so a take in flight on another
+/// session settles first.
+pub fn landed(
+    client: &mut postgres::Client,
+    seat: &Seat,
+    read: &Now,
+    holder: &str,
+    lost: Option<&Session>,
+) -> Result<Option<Token>, String> {
+    if let Some(lost) = lost {
+        end(client, lost)?;
+    }
+    let after = now(client, seat)?;
+    Ok(
+        (after.holder.as_deref() == Some(holder) && after.epoch > read.epoch).then_some(Token {
+            generation: after.generation,
+            epoch: after.epoch,
+        }),
+    )
+}
+
+/// Take `seat` for `holder`, saying `why` (4.1 step 1): read it, take it
+/// from what was read, and on an answer not known read it back on a session
+/// `open` makes, the take's own session ended first. The token where it
+/// was taken; where it was refused, or not known and not found taken, the
+/// words, and nothing taken.
+pub fn take(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+) -> Result<Token, String> {
+    taking(open, seat, holder, why, false)
+}
+
+/// Take `seat` again for `holder`, under a fresh epoch, saying `why`: a
+/// store of its writer's on a new database timeline (M2 4.6). As [`take`],
+/// and refused, nothing taken, where the seat is not `holder`'s now:
+/// another took it, or a raise of the generation cleared it.
+pub fn take_again(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+) -> Result<Token, String> {
+    taking(open, seat, holder, why, true)
+}
+
+fn taking(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+    again: bool,
+) -> Result<Token, String> {
+    let mut client = open()?;
+    let read = now(&mut client, seat)?;
+    if again && read.holder.as_deref() != Some(holder) {
+        return Err(format!(
+            "{REFUSED} the seat {}/{} is {}@{} now, not this member's; another took it",
+            seat.store,
+            seat.writer_group,
+            read.holder.as_deref().unwrap_or("none"),
+            read.epoch
+        ));
+    }
+    let sent_on = session(&mut client)?;
+    match call(&mut client, seat, &read, holder, why) {
+        Take::Won(token) => Ok(token),
+        Take::Refused(words) => Err(words),
+        Take::NotKnown(words) => {
+            drop(client);
+            let mut again = open()
+                .map_err(|failed| format!("{words}; the read-back could not connect: {failed}"))?;
+            match landed(&mut again, seat, &read, holder, Some(&sent_on)) {
+                Ok(Some(token)) => Ok(token),
+                Ok(None) => Err(format!(
+                    "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
+                     finds the seat not this member's"
+                )),
+                Err(failed) => Err(format!(
+                    "{words}; not known whether the seat was taken: the read-back failed: {failed}"
+                )),
+            }
+        }
+    }
+}
+
+/// Seed `seat`'s epoch from `epoch`, the greatest head epoch its store
+/// found for that writer group in any of its databases (M2 2.5): the count
+/// recorded, the seat's epoch raised to it where below, its holder kept,
+/// the record's sequence moved past it. Answers the seat's epoch after.
+/// `epoch` below 0 -- a pointer head with no open head anywhere -- is
+/// refused by name, and so is a group past the count.
+pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u64, String> {
+    let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
+    let count = i32::try_from(seat.writer_groups).unwrap_or(i32::MAX);
+    client
+        .query_one(
+            "SELECT ownership_seed($1, $2, $3, $4)",
+            &[&seat.store, &count, &group, &epoch],
+        )
+        .and_then(|row| row.try_get::<_, i64>(0))
+        .map(|seeded| u64::try_from(seeded).unwrap_or_default())
+        .map_err(|failed| match failed.as_db_error() {
+            Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
+            _ => format!(
+                "the seed of {}'s writer group {} (SELECT ownership_seed): {}",
+                seat.store,
+                seat.writer_group,
+                said(&failed)
+            ),
+        })
+}
+
+/// How a writer re-takes its seat through the record, for a store of its
+/// process that finds its database on a new timeline (M2 4.6): the token of
+/// the re-take, or why there is none.
+pub type Retake = dyn Fn(&crate::TookOver) -> Result<Token, String> + Send + Sync;
+
+/// Each component's re-take, by its name.
+type Retakes = Mutex<Vec<(String, Arc<Retake>)>>;
+
+/// Each component's re-take, set by its member once it holds its seat.
+fn retakes() -> &'static Retakes {
+    static RETAKES: OnceLock<Retakes> = OnceLock::new();
+    RETAKES.get_or_init(Mutex::default)
+}
+
+/// `component`'s writer re-takes its seat through `retake`: what its
+/// stores call on a new database timeline before they raise.
+pub fn retake_through(component: &str, retake: Arc<Retake>) {
+    let mut held = retakes().lock().unwrap_or_else(|held| held.into_inner());
+    held.retain(|(named, _)| named != component);
+    held.push((component.to_string(), retake));
+}
+
+/// `component`'s re-take, where its member holds a seat.
+pub fn retake_of(component: &str) -> Option<Arc<Retake>> {
+    retakes()
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .iter()
+        .find(|(named, _)| named == component)
+        .map(|(_, retake)| Arc::clone(retake))
+}

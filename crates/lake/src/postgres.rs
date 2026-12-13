@@ -585,6 +585,7 @@ impl PostgresStore {
             previous: String::new(),
             why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: meridian_changes::now_ns(),
+            token: None,
         };
         // A new timeline is the whole database's: group 0's writer, which
         // holds the control partition, raises every group's epoch, and each

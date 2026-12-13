@@ -55,6 +55,10 @@ pub enum Timeline {
     /// The record's epoch is not this writer's: nothing done; another took
     /// it over, and this one steps down.
     NotMine(u64),
+    /// A new timeline, and this writer's seat could not be taken again
+    /// through the ownership record (M2 4.6): nothing raised and nothing
+    /// settled, so the next look tries again. Why, in words.
+    Unretaken(String),
 }
 
 /// The database's identity: its system identifier, and the timeline its
@@ -200,6 +204,30 @@ pub fn follow(
         &[&identity, &control],
     )?;
     Ok((found, identity))
+}
+
+/// Whether the database is on another timeline than the one `head`'s
+/// `control` row keeps, for the writer at `mine`: read with no lock and no
+/// transaction, before a writer holding its seat through the record takes
+/// it again there (M2 4.6) -- the record is never called inside the store's
+/// transaction. Not where the identity is the first kept, where the row's
+/// epoch is another writer's, or on a server in recovery.
+pub fn moved_from(
+    client: &mut impl GenericClient,
+    head: &str,
+    control: &str,
+    mine: u64,
+) -> Result<bool, postgres::Error> {
+    let identity = database_identity(client)?;
+    if identity.is_empty() {
+        return Ok(false);
+    }
+    let seen = client.query_one(
+        &format!("SELECT epoch, database_identity FROM {head} WHERE partition = $1"),
+        &[&control],
+    )?;
+    let kept: String = seen.get(1);
+    Ok(seen.get::<_, i64>(0) as u64 == mine && !kept.is_empty() && kept != identity)
 }
 
 #[cfg(test)]

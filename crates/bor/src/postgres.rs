@@ -465,6 +465,7 @@ impl PostgresStore {
             previous: String::new(),
             why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: meridian_changes::now_ns(),
+            token: None,
         };
         // How a look ends: nothing kept, or committed, an epoch adopted
         // around the commit where the look raised it.
@@ -6666,6 +6667,7 @@ impl PostgresStore {
                 previous: String::new(),
                 why: row.get(3),
                 at_ns: row.get(4),
+                token: None,
             };
             let record = records::took_over("bor", &by, row.get(2), epoch as u64);
             owed.push(crate::control::Owed {

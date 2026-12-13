@@ -8733,6 +8733,7 @@ fn a_group_leading_its_own_database_follows_its_timeline_under_its_own_epoch() {
             previous: "lake-group-1-a".into(),
             why: "the writer's lease lapsed".into(),
             at_ns: 1,
+            token: None,
         })
         .unwrap();
     assert!(epoch > 1, "{epoch}");

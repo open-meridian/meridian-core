@@ -325,6 +325,7 @@ mod tests {
             previous: "om-lake-0".into(),
             why: why.into(),
             at_ns: 7,
+            token: None,
         }
     }
 

@@ -160,7 +160,7 @@ pub fn landed(
 
 /// End the lost call's session and wait, bounded, until it has gone: one
 /// already gone is ended.
-fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
+pub(crate) fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
     let within = i64::try_from(SESSION_ENDS_WITHIN.as_millis()).unwrap_or(i64::MAX);
     let ended = client
         .query(
@@ -185,7 +185,7 @@ fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
 }
 
 /// A database error with its causes: the client's own word is "db error".
-fn said(failed: &postgres::Error) -> String {
+pub(crate) fn said(failed: &postgres::Error) -> String {
     let mut said = failed.to_string();
     let mut source = std::error::Error::source(failed);
     while let Some(cause) = source {

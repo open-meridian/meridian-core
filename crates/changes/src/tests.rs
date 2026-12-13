@@ -441,3 +441,22 @@ fn a_commit_is_refused_only_where_its_sqlstate_says_nothing_committed() {
     }
     assert!(!transaction::not_committed(None), "no SQLSTATE: not known");
 }
+
+/// M2 3.3: the head compare. Lower than the head is refused and said to
+/// the process; equal passes; higher passes, the caller raising the head to
+/// the writer's epoch. A writer with no epoch, or told to stop, passes
+/// nothing.
+#[test]
+fn a_fence_compares_lower_equal_and_higher() {
+    use crate::Admitted;
+    let fence = Fence::new();
+    assert!(fence.compare(3).is_err(), "no epoch adopted");
+    fence.adopt(5);
+    assert_eq!(fence.compare(5), Ok(Admitted::Held));
+    assert_eq!(fence.compare(4), Ok(Admitted::Raises(5)));
+    assert_eq!(fence.compare(0), Ok(Admitted::Raises(5)));
+    assert_eq!(fence.compare(6), Err(Fenced { mine: 5, head: 6 }));
+    assert!(fence.admits(4).is_err(), "admits stays exact");
+    fence.stop();
+    assert!(fence.compare(4).is_err(), "told to stop");
+}

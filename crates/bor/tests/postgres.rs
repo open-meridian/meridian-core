@@ -5300,6 +5300,7 @@ async fn takeovers_and_findings_are_journalled_on_control_once_each() {
                 previous: "om-bor-0".into(),
                 why: meridian_changes::LEASE_LAPSED.into(),
                 at_ns: 7,
+                token: None,
             })
             .unwrap();
         let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();

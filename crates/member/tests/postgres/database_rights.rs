@@ -742,6 +742,50 @@ fn a_seat_holders_login_cannot_raise_for_a_restore() {
     }
 }
 
+/// M2 2.1 ("functions that check the login"): a seat holder's login seeds
+/// and takes its own store's seats only. The instrument store's login
+/// cannot take the book's seat, nor seed it; the book's takes its own.
+#[test]
+fn a_seat_holders_login_takes_its_own_stores_seats_only() {
+    use meridian_changes::seat::{now, seed, take, Seat, REFUSED, SEED_REFUSED};
+    let deployed = deployed("seats");
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let instrument = || -> Result<postgres::Client, String> {
+        Ok(deployed.login("meridian_instrument", SERVING_PASSWORD))
+    };
+    let book = || -> Result<postgres::Client, String> {
+        Ok(deployed.login("meridian_bor", SERVING_PASSWORD))
+    };
+    let refused = seed(&mut instrument().unwrap(), &seat, 3).expect_err("another store's seed");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("meridian_instrument"),
+        "{refused}"
+    );
+    seed(&mut book().unwrap(), &seat, 3).expect("the book seeds its own seat");
+    let refused = take(
+        &instrument,
+        &seat,
+        "instrument-a_1",
+        "no member held the lease",
+    )
+    .expect_err("another store's seat");
+    assert!(
+        refused.starts_with(REFUSED) && refused.contains("meridian_instrument"),
+        "{refused}"
+    );
+    assert_eq!(
+        now(&mut book().unwrap(), &seat).unwrap().holder,
+        None,
+        "nothing taken"
+    );
+    let token = take(&book, &seat, "bor-a_1", "no member held the lease").expect("its own");
+    assert!(token.epoch > 3, "{token:?}");
+}
+
 /// The rights every login and PUBLIC hold on the ownership record's
 /// objects (`kind`, `object`, the right), where they are not the expected
 /// row's: no grantee but the owner holds a right on its tables or its

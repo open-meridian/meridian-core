@@ -51,6 +51,7 @@ pub mod moves;
 pub mod records;
 #[cfg(feature = "scratch")]
 pub mod scratch;
+pub mod seat;
 pub mod serving;
 pub mod shard_fence;
 pub mod timeline;
@@ -638,9 +639,48 @@ impl Fence {
         }
     }
 
+    /// The compare a commit makes under the head row's lock (M2 3.3), this
+    /// writer's epoch against the head's `head_epoch`: lower than the head,
+    /// refused, nothing written, and said to the process ([`fenced_seen`]),
+    /// whose member steps down; equal, it passes ([`Admitted::Held`]);
+    /// higher, the caller raises the head to this writer's epoch in the
+    /// same transaction and passes ([`Admitted::Raises`]). Sound because a
+    /// writer holds only an epoch the record answered for its seat, and
+    /// those only grow: one higher than the head's is genuine and newer.
+    /// Under the eager takeover (4.1) the raise is the backstop, for a head
+    /// the takeover did not reach. A writer told to stop passes nothing.
+    pub fn compare(&self, head_epoch: u64) -> Result<Admitted, Fenced> {
+        let mine = self.epoch();
+        if self.stopped() {
+            return Err(Fenced {
+                mine: Fenced::STOPPED,
+                head: head_epoch,
+            });
+        }
+        match mine.cmp(&head_epoch) {
+            std::cmp::Ordering::Equal => Ok(Admitted::Held),
+            std::cmp::Ordering::Greater if mine != 0 => Ok(Admitted::Raises(mine)),
+            std::cmp::Ordering::Greater => Err(Fenced {
+                mine,
+                head: head_epoch,
+            }),
+            std::cmp::Ordering::Less => {
+                if mine != 0 {
+                    FENCED_SEEN.store(true, Ordering::SeqCst);
+                }
+                Err(Fenced {
+                    mine,
+                    head: head_epoch,
+                })
+            }
+        }
+    }
+
     /// Whether a commit under this fence may proceed against a head row at
-    /// `head_epoch`. A refusal is also said to the process
-    /// ([`fenced_seen`]), whose member steps down (step 3b).
+    /// `head_epoch`, its epoch exactly this writer's. A refusal is also said
+    /// to the process ([`fenced_seen`]), whose member steps down (step 3b).
+    /// What the book and the lake ask until their commits raise a head
+    /// below their epoch ([`Fence::compare`], B1 PR 2 part 4b-ii).
     pub fn admits(&self, head_epoch: u64) -> Result<(), Fenced> {
         let mine = self.epoch();
         if self.stopped() {
@@ -663,6 +703,16 @@ impl Fence {
     }
 }
 
+/// How a commit's compare passed ([`Fence::compare`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admitted {
+    /// The head holds this writer's epoch.
+    Held,
+    /// The head is below this writer's epoch: raise it to this one in the
+    /// commit's transaction, then commit.
+    Raises(u64),
+}
+
 /// Who took a store's partitions over, and why: written as the store's
 /// `WriterTookOver` record in the same transaction that raises the epoch
 /// (step 3b; spec/a-deployment-scales-out-and-fails-over-by-configuration
@@ -679,6 +729,10 @@ pub struct TookOver {
     pub why: String,
     /// When, in the deployment's time.
     pub at_ns: i64,
+    /// The token the record answered the member's take of its seat with
+    /// (M2 2.3, 4.1 step 1): the store raises its heads to its epoch, and
+    /// mints none. None where no seat was taken through the record.
+    pub token: Option<token::Token>,
 }
 
 impl TookOver {
@@ -689,6 +743,7 @@ impl TookOver {
             previous: String::new(),
             why: why.to_string(),
             at_ns: now_ns(),
+            token: None,
         }
     }
 }
