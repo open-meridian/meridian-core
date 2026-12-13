@@ -102,7 +102,17 @@ impl Plugins {
             .clock
             .now_ns()
             .saturating_add(i64::try_from(within.as_nanos()).unwrap_or(i64::MAX));
-        let fetched = self.block_on(hold.fetch(listing, version, registry, until_ns))?;
+        // Ended by the install's time limit: said in the page's words (Q72),
+        // whichever step the limit cut short.
+        let fetched = self
+            .block_on(hold.fetch(listing, version, registry, until_ns))
+            .map_err(|why| {
+                if self.clock.now_ns() >= until_ns || why.contains("passed its bound") {
+                    super::installs::time_limit_passed(self.install_most())
+                } else {
+                    why
+                }
+            })?;
         let declared = fetched
             .version
             .metadata

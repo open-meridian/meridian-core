@@ -631,7 +631,11 @@ async fn a_pack_member_s_copy_held_past_the_bound_is_cancelled_and_the_member_fa
     let status = settled(&h).await;
     let snaptrade = member(&status, LISTING);
     assert_eq!(snaptrade.state, PackMemberState::Failed as i32);
-    assert!(snaptrade.reason.contains("bound"), "{}", snaptrade.reason);
+    assert!(
+        snaptrade.reason.contains("time limit"),
+        "{}",
+        snaptrade.reason
+    );
     assert_eq!(
         h.platform
             .copies_cancelled
@@ -676,7 +680,13 @@ async fn a_pack_job_found_past_its_bound_at_a_restart_is_ended_not_carried_on() 
     let status = settled(&after).await;
     let snaptrade = member(&status, LISTING);
     assert_eq!(snaptrade.state, PackMemberState::Failed as i32);
-    assert!(snaptrade.reason.contains("bound"), "{}", snaptrade.reason);
+    assert!(
+        snaptrade
+            .reason
+            .contains("the pack's install passed its time limit of 300 s before this member began"),
+        "{}",
+        snaptrade.reason
+    );
     assert_eq!(after.platform.copies_asked(), 0, "not carried on");
     assert_eq!(changes(&after).await.len(), 1);
     assert!(catalogue(&after).await.versions.is_empty());

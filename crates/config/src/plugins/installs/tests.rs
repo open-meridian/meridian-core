@@ -280,7 +280,16 @@ async fn a_copy_held_past_the_bound_is_cancelled_and_the_install_ends_failed() {
             PluginInstallChangeKind::Failed
         ]
     );
-    assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
+    assert!(
+        held[1]
+            .reason
+            .starts_with("the install passed its time limit of ")
+            && held[1]
+                .reason
+                .ends_with("; the copy in flight was cancelled"),
+        "{:?}",
+        held[1].reason
+    );
     assert_eq!(
         installs(&h).await[0].state,
         PluginInstallState::Failed as i32
@@ -307,7 +316,13 @@ async fn a_job_found_past_its_bound_at_a_restart_ends_failed_and_is_not_carried_
             PluginInstallChangeKind::Failed
         ]
     );
-    assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
+    assert!(
+        held[1]
+            .reason
+            .ends_with("s before the conductor restarted; it was not carried on"),
+        "{:?}",
+        held[1].reason
+    );
     assert!(catalogue(&after).await.versions.is_empty());
 }
 
@@ -421,7 +436,7 @@ async fn a_restart_carries_on_every_job_at_once_each_ending_in_one_record() {
         "the second job ran while the first's copy was held"
     );
     assert!(
-        !others[1].reason.contains("bound"),
+        !others[1].reason.contains("time limit"),
         "{:?}",
         others[1].reason
     );
@@ -500,7 +515,11 @@ async fn a_row_under_way_past_its_bound_with_no_job_reads_failed_and_a_start_beg
     let shown = installs(&h).await;
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].state, PluginInstallState::Failed as i32);
-    assert!(shown[0].reason.contains("bound"), "{:?}", shown[0].reason);
+    assert!(
+        shown[0].reason.contains("time limit"),
+        "{:?}",
+        shown[0].reason
+    );
     h.platform.hold_copies();
     let answer = start(&h, Duration::from_secs(3)).await.unwrap();
     assert_eq!(answer.state, PluginInstallState::Installing as i32);
@@ -546,7 +565,13 @@ async fn a_resolve_that_stalls_ends_at_the_install_s_bound() {
             PluginInstallChangeKind::Failed
         ]
     );
-    assert!(held[1].reason.contains("bound"), "{:?}", held[1].reason);
+    assert!(
+        held[1]
+            .reason
+            .ends_with("; the copy in flight was cancelled"),
+        "{:?}",
+        held[1].reason
+    );
     assert_eq!(h.platform.copies_asked(), 0);
 }
 

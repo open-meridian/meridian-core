@@ -145,9 +145,18 @@ fn stale(job: &PluginInstallJob, most: Duration, now_ns: i64) -> bool {
     job.under_way() && left_of(most, job.started_at_ns, now_ns).is_zero()
 }
 
+/// An install ended by its time limit while its copy, or the resolve
+/// before it, was in flight (the PO's wording, Q72, 2026-12-12).
+pub(super) fn time_limit_passed(most: Duration) -> String {
+    format!(
+        "the install passed its time limit of {} s; the copy in flight was cancelled",
+        most.as_secs_f64()
+    )
+}
+
 fn no_job_carries_it(most: Duration) -> String {
     format!(
-        "the install passed its bound of {} s with no job carrying it on; it was not carried on",
+        "the install passed its time limit of {} s with no job carrying it on; it was not carried on",
         most.as_secs_f64()
     )
 }
@@ -436,8 +445,8 @@ impl Plugins {
             // Installed before a restart, its record written: ended here.
             Ok(Some(_)) => Ok(false),
             _ if left.is_zero() => Err(format!(
-                "the install passed its bound of {} s before the conductor restarted; it was \
-                 not carried on",
+                "the install passed its time limit of {} s before the conductor restarted; it \
+                 was not carried on",
                 most.as_secs_f64()
             )),
             _ => self

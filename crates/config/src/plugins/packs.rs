@@ -249,7 +249,11 @@ fn failure(why: &str) -> String {
     ];
     let kind = if why.starts_with("the floor") {
         "floor not met"
-    } else if why.contains("timed out") || why.contains("timeout") || why.contains("its bound") {
+    } else if why.contains("timed out")
+        || why.contains("timeout")
+        || why.contains("its bound")
+        || why.contains("its time limit")
+    {
         "timeout"
     } else if VERIFIED.iter().any(|check| why.starts_with(check)) {
         "verification failed"
@@ -684,8 +688,8 @@ impl Plugins {
                     member,
                     "",
                     failure(&format!(
-                        "the pack's install passed its bound of {} s before this member began; \
-                         it was not started",
+                        "the pack's install passed its time limit of {} s before this member \
+                         began; it was not started",
                         job_most.as_secs_f64()
                     )),
                 )

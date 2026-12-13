@@ -170,7 +170,7 @@ fn a_pack_job_is_kept_with_the_bound_it_began_with() {
         bound_ns: 600_000_000_000,
     };
     store.put_pack_job(&job).unwrap();
-    assert_eq!(store.pack_jobs().unwrap(), [job.clone()]);
+    assert_eq!(store.pack_jobs().unwrap(), std::slice::from_ref(&job));
     store.end_pack_job(&job.pack).unwrap();
     assert!(store.pack_jobs().unwrap().is_empty());
 }
