@@ -714,7 +714,12 @@ pub(crate) fn command_store(
         },
     );
     // An entry refused unbalanced is a book defect: its finding kept (M8 4.3).
-    crate::conservation::kept_if_unbalanced(store, &at, &acted, bus.clock().now_ns());
+    let act = if idempotency_key.is_empty() {
+        ctx.message_id.as_str()
+    } else {
+        idempotency_key
+    };
+    crate::conservation::kept_if_unbalanced(store, &at, act, &acted, bus.clock().now_ns());
     let acted = match acted {
         // A venue's fact already applied: answered as it stands.
         Err(StoreError::Repeated(reply)) => return Ok((reply_type.to_string(), reply)),

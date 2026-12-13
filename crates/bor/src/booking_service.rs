@@ -443,7 +443,7 @@ pub fn make_children_lost(
                 None => Err(StoreError::Invalid(NOTHING_OWED.into())),
             }
         });
-        crate::conservation::kept_if_unbalanced(store, &at, &acted, now);
+        crate::conservation::kept_if_unbalanced(store, &at, &key, &acted, now);
         made += said(bus, acted, correlation, causation);
     }
     for moved in moves {
@@ -465,7 +465,7 @@ pub fn make_children_lost(
                 }
             },
         );
-        crate::conservation::kept_if_unbalanced(store, &at, &acted, now);
+        crate::conservation::kept_if_unbalanced(store, &at, &key, &acted, now);
         let journalled = match &acted {
             Ok(_) => true,
             Err(StoreError::Invalid(said)) => said == NOTHING_OWED,

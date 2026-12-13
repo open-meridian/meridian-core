@@ -415,3 +415,23 @@ fn the_check_folds_a_replaced_instrument_by_the_record_it_became() {
     let found = conservation::check(&reads, crate::booking::PENDING_BOUND_NS + 2).unwrap();
     assert_eq!(found, Vec::new());
 }
+
+/// Review F6: a refused child stays owed and the sweep tries it again,
+/// each time after the partition's head has moved; its finding is keyed by
+/// the act, not by the sequence it would have taken, so one refused act is
+/// one finding however often it is tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_act_tried_again_is_one_finding() {
+    const BLOCK: &str = "ACC-F6-BLOCK";
+    const FUND: &str = "ACC-F6-FUND";
+    let w = wired();
+    conservation::plant_one_sided(FUND);
+    booked_across(&w, BLOCK, FUND).await.unwrap();
+    for other in ["ACC-F6-OTHER1", "ACC-F6-OTHER2"] {
+        // Another act in the partition: its head moves.
+        account(&w, other).await;
+        crate::booking_service::sweep_children(&w.bus, w.store.as_ref()).unwrap();
+    }
+    let found = findings_journalled(&w);
+    assert_eq!(found.len(), 1, "{found:?}");
+}

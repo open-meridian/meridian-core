@@ -347,9 +347,10 @@ impl Store for MemoryStore {
         found_at_ns: i64,
     ) -> Result<()> {
         let mut kept = self.findings.lock().expect("unpoisoned");
+        // Once by its partition and words (M8 4.3): an act refused again at
+        // a later sequence is the same finding.
         let same = |held: &meridian_changes::integrity::Finding| {
-            (&held.partition, held.sequence, &held.what)
-                == (&finding.partition, finding.sequence, &finding.what)
+            (&held.partition, &held.what) == (&finding.partition, &finding.what)
         };
         if !kept.iter().any(|(held, _)| same(held)) {
             kept.push((finding.clone(), found_at_ns));

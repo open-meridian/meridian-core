@@ -13,8 +13,9 @@ use crate::conservation::{Read, LEG_KINDS};
 use crate::store::Result;
 
 impl PostgresStore {
-    /// [`crate::store::Store::keep_finding`]: once by its (partition,
-    /// sequence, words), as the scrub keeps its findings.
+    /// [`crate::store::Store::keep_finding`]: once by its partition and
+    /// words, whatever sequence it names (M8 4.3: a rule-1 finding is keyed
+    /// by its act, which a retry decides at a later sequence).
     pub(super) fn keep_conservation_finding(
         &self,
         finding: &Finding,
@@ -24,7 +25,9 @@ impl PostgresStore {
             .execute(
                 "INSERT INTO book_integrity_finding
                      (partition, sequence, committed_at_ns, what, member, origin, found_at_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 SELECT $1::text, $2::bigint, $3::bigint, $4::text, $5::text, $6::text, $7::bigint
+                  WHERE NOT EXISTS (SELECT 1 FROM book_integrity_finding
+                                     WHERE partition = $1::text AND what = $4::text)
                  ON CONFLICT (partition, sequence, what) DO NOTHING",
                 &[
                     &finding.partition,

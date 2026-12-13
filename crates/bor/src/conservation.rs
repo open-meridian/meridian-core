@@ -99,8 +99,9 @@ pub fn unbalanced(
 
 /// Rule 1, at decide: an entry of `kind` with `body`, about to be numbered
 /// after `head` in `book`'s partition, refused ENTRY_UNBALANCED where it
-/// does not sum to zero. The words name the entry's place, which
-/// [`kept_if_unbalanced`] keeps as the finding.
+/// does not sum to zero. The words name the account and the partition, not
+/// the sequence, so an act tried again is worded the same and
+/// [`kept_if_unbalanced`] keeps one finding for it.
 pub(crate) fn balanced(
     book: &Book,
     head: u64,
@@ -119,11 +120,9 @@ pub(crate) fn balanced(
         RefusalReason::EntryUnbalanced,
         format!(
             "the {kind} entry for account {} does not balance: {instrument} in bucket {bucket} \
-             for value date {value_date:?} sums to {sum} with its clearing lines, at sequence {} \
-             of partition {}; nothing was recorded, and the book keeps an integrity finding",
-            book.account_id,
-            head + 1,
-            book.partition
+             for value date {value_date:?} sums to {sum} with its clearing lines, in partition \
+             {}; nothing was recorded, and the book keeps an integrity finding",
+            book.account_id, book.partition
         ),
     ))
 }
@@ -132,13 +131,17 @@ pub(crate) fn balanced(
 /// as the decision last saw them.
 pub(crate) type DecidedAt = Option<(String, u64)>;
 
-/// After an act: where its entry was refused ENTRY_UNBALANCED, an
-/// `IntegrityFinding` kept beside the journal at the sequence the entry
-/// would have taken, for the control journal to record (rule 1). A finding
+/// After an act keyed `key`: where its entry was refused ENTRY_UNBALANCED,
+/// an `IntegrityFinding` kept beside the journal, for the control journal
+/// to record (rule 1). It is keyed by the act -- its words name the act's
+/// key and account, never the sequence -- so the act tried again (a child
+/// the sweep still owes, a command sent again) is one finding; the
+/// sequence the entry would first have taken is in the record. A finding
 /// that cannot be kept is said loudly in the log, never dropped silently.
 pub(crate) fn kept_if_unbalanced<T>(
     store: &dyn Store,
     at: &DecidedAt,
+    key: &str,
     acted: &Result<T>,
     now_ns: i64,
 ) {
@@ -155,7 +158,7 @@ pub(crate) fn kept_if_unbalanced<T>(
         partition,
         sequence: head + 1,
         committed_at_ns: now_ns,
-        what: format!("{FOUND}{words}"),
+        what: format!("{FOUND}{words} (the act keyed {key:?})"),
     };
     tracing::error!(
         partition = finding.partition,
