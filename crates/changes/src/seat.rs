@@ -190,8 +190,13 @@ pub fn take(
 
 /// Take `seat` again for `holder`, under a fresh epoch, saying `why`: a
 /// store of its writer's on a new database timeline (M2 4.6). As [`take`],
-/// and refused, nothing taken, where the seat is not `holder`'s now:
-/// another took it, or a raise of the generation cleared it.
+/// and refused, nothing taken, where the seat is another member's now: it
+/// took it, and this writer steps down once its heads say so (3.4). A seat
+/// nobody holds -- a raise of the generation cleared it (4.7 step 3, 6.4)
+/// -- is taken afresh, as a takeover's compare-and-set takes it from no
+/// holder: the deployment re-takes every seat under the new generation,
+/// and this writer's Lease says it should try (3.2; review-b1-pr2 A-F6,
+/// B-5).
 pub fn take_again(
     open: &dyn Fn() -> Result<postgres::Client, String>,
     seat: &Seat,
@@ -210,14 +215,13 @@ fn taking(
 ) -> Result<Token, String> {
     let mut client = open()?;
     let read = now(&mut client, seat)?;
-    if again && read.holder.as_deref() != Some(holder) {
-        return Err(format!(
-            "{REFUSED} the seat {}/{} is {}@{} now, not this member's; another took it",
-            seat.store,
-            seat.writer_group,
-            read.holder.as_deref().unwrap_or("none"),
-            read.epoch
-        ));
+    if let (true, Some(another)) = (again, read.holder.as_deref()) {
+        if another != holder {
+            return Err(format!(
+                "{REFUSED} the seat {}/{} is {another}@{} now, not this member's; another took it",
+                seat.store, seat.writer_group, read.epoch
+            ));
+        }
     }
     let sent_on = session(&mut client)?;
     match call(&mut client, seat, &read, holder, why) {

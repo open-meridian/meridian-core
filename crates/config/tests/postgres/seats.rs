@@ -392,3 +392,59 @@ fn a_stale_lower_epoch_is_refused_straight_after_the_upgrades_seed() {
     assert_eq!(head_epochs(&url), vec![40, 40], "nothing raised");
     drop(writer);
 }
+
+/// M2 3.2, 4.6, 4.7 "fails closed", 6.4 (review-b1-pr2 A-F6, B-5): a raise
+/// of the generation clears every holder, so a writer that then finds its
+/// store's database on a new timeline re-takes a seat nobody holds. It takes
+/// it afresh, under the new generation and a fresh epoch, as a takeover's
+/// compare-and-set does from no holder; the Lease says it should try. A
+/// seat another member holds is still refused. Before, the re-take was
+/// refused wherever the holder was not this member, a cleared seat too, and
+/// the store committed nothing until its process started again.
+#[test]
+fn a_re_take_of_a_seat_the_generations_raise_emptied_takes_it_afresh() {
+    let (url, _store) = store_at("own_retake_emptied");
+    let mut record = client(&url);
+    seed(&mut record, "conductor", 1, 0, 1).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "conductor".to_string(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let at = url.to_string();
+    let open = move || Ok(client(&at));
+    let taken = meridian_changes::seat::take(&open, &seat, "writer-a", "the writer's lease lapsed")
+        .expect("the first take");
+    raise(
+        &mut record,
+        meridian_changes::generation::CONTROL_TIMELINE,
+        None,
+        i64::from(taken.generation) + 1,
+    )
+    .expect("the generation is raised, and every holder cleared");
+    assert_eq!(seat_now(&mut record, "conductor", 0).0, None, "cleared");
+    let again = meridian_changes::seat::take_again(
+        &open,
+        &seat,
+        "writer-a",
+        meridian_changes::timeline::DATABASE_TIMELINE,
+    )
+    .expect("a seat nobody holds is taken afresh");
+    assert_eq!(again.generation, taken.generation + 1);
+    assert!(again.epoch > taken.epoch, "{again:?} after {taken:?}");
+    assert_eq!(
+        seat_now(&mut record, "conductor", 0).0.as_deref(),
+        Some("writer-a")
+    );
+    // Another member's seat is not this one's to take again.
+    meridian_changes::seat::take(&open, &seat, "writer-b", "the writer's lease lapsed")
+        .expect("another member takes it over");
+    let refused = meridian_changes::seat::take_again(
+        &open,
+        &seat,
+        "writer-a",
+        meridian_changes::timeline::DATABASE_TIMELINE,
+    )
+    .expect_err("another member's seat");
+    assert!(refused.contains("another took it"), "{refused}");
+}
