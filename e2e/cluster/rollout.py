@@ -74,8 +74,14 @@ def pod_ready(pod):
 # INTERIM(v33): the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration
 # INTERIM(v33): the rollback arms excuse the book's workload (bor, and its readers') when the checkout carries a book migration
 # INTERIM(v33): the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
+# INTERIM(v33): the rollback arms excuse the lake's workload (and its readers') when the checkout carries a lake migration
+# INTERIM(v33): the rollback arms excuse the street store's workload when the checkout carries a street migration
 # The config store's ruling is the PO's (Q70, yes on 2026-12-12); off, the
-# map is the book's and the dashboard's alone.
+# map is without it. The lake's and the street store's are the PO's too
+# (Q78, 2026-12-13). The instrument store keeps no migration table, so
+# SCHEMAS_SQL reads no version for it and nothing here names it: its start
+# checks its newest table and column alone, and a release before serves on
+# a schema ahead of it.
 CONFIG_RULED = True
 
 
@@ -83,7 +89,8 @@ def ruled_stores(config=CONFIG_RULED):
     """Each ruled store, by its migration table's prefix, and the component
     whose Deployment runs its binary; the config store's only where
     `config` (CONFIG_RULED). A store not here fails its arm (not_ruled)."""
-    return {"dashboard": "dashboard", "book": "bor", **({"config": "conductor"} if config else {})}
+    return {"dashboard": "dashboard", "book": "bor", "lake": "lake", "street": "street",
+            **({"config": "conductor"} if config else {})}
 
 
 RULED_AHEAD = ruled_stores()
@@ -103,12 +110,14 @@ WAITS_ON = {"conductor": ("dashboard",)}
 # What a component says as it refuses a schema ahead of it.
 SCHEMA_AHEAD = "newer than this binary understands"
 # Each store's schema version, `store|version` a line: the newest row of
-# every <store>_schema_migration table in the database's public schema.
+# every <store>_schema_migration table in the database's public schema,
+# and of `schema_migration`, the street store's, which carries no prefix.
 SCHEMAS_SQL = (
-    "select replace(c.relname, '_schema_migration', '') || '|' || (xpath('/row/v/text()', query_to_xml(format("
+    "select case when c.relname = 'schema_migration' then 'street' "
+    "else replace(c.relname, '_schema_migration', '') end || '|' || (xpath('/row/v/text()', query_to_xml(format("
     "'select coalesce(max(version), 0) as v from public.%I', c.relname), false, true, '')))[1]::text "
     "from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' "
-    "and c.relname like '%\\_schema\\_migration' order by 1"
+    "and (c.relname like '%\\_schema\\_migration' or c.relname = 'schema_migration') order by 1"
 )
 
 
@@ -766,17 +775,19 @@ def self_test():
     for name, text, ends in (("cluster", harness, "\ndef rolled_back_as_ruled("),
                              ("failover", failover, "\n# A page the dashboard gives")):
         for after, want, what in (
-                ("book|17\nconfig|36\ndashboard|18\nlake|33", None, "the lake moved, not ruled: the arm ends"),
-                ("book|18\nconfig|36\ndashboard|18\nlake|32", ["book", "config", "dashboard"],
-                 "the book, config and the dashboard, ruled"),
-                ("book|17\nconfig|35\ndashboard|17\nlake|32", [], "nothing moved")):
+                ("book|17\nconfig|36\ndashboard|18\nlake|32\nsignal|4", None,
+                 "a store with no ruling moved: the arm ends"),
+                ("book|18\nconfig|36\ndashboard|18\nlake|33\nsignal|3", ["book", "config", "dashboard", "lake"],
+                 "the book, config, the dashboard and the lake, ruled"),
+                ("book|17\nconfig|35\ndashboard|17\nlake|32\nsignal|3", [], "nothing moved")):
             def ask(sql, now=after):
                 return now if sql == SCHEMAS_SQL else "1 rows, newest 18"
             space = {"rollout": this, "psql": ask, "schemas_now": lambda ask=ask: schemas_read(ask(SCHEMAS_SQL))}
             exec("def moved_by_the_upgrade" + text.partition("\ndef moved_by_the_upgrade")[2].partition(ends)[0],
                  space)
             card = Card()
-            answer = space["moved_by_the_upgrade"](card, {"book": 17, "config": 35, "dashboard": 17, "lake": 32})
+            answer = space["moved_by_the_upgrade"](card, {"book": 17, "config": 35, "dashboard": 17, "lake": 32,
+                                                          "signal": 3})
             holds((sorted(answer) if answer is not None else None) == want, True,
                   f"{name}'s moved_by_the_upgrade, {what} ({answer})")
             holds(bool(card.failed) == (want is None), True, f"{name}: {what}, failed by name only where not ruled "
@@ -964,13 +975,15 @@ def self_test():
     ruled(True, "nothing moved, everything rolled out", moved=(),
           deployments=others + [labelled(deployment("dashboard", 2, 2, 2, strategy=NO_SURGE), "dashboard")], pods=[serving])
     holds(not_ruled(["dashboard"]), False, "the dashboard's migration is ruled")
-    holds(not_ruled(["config", "dashboard", "lake"]) == ["lake"], True,
-          "the configuration store's is ruled (Q70), the lake's is not, and is named")
-    holds(not_ruled(["config", "dashboard", "lake"], ruled_stores(False)) == ["config", "lake"], True,
+    holds(not_ruled(["config", "dashboard", "lake", "street"]), False,
+          "the configuration store's is ruled (Q70), and the lake's and the street store's (Q78)")
+    holds(not_ruled(["config", "dashboard", "signal"]) == ["signal"], True,
+          "a store with no ruling is not ruled, and is named")
+    holds(not_ruled(["config", "dashboard", "signal"], ruled_stores(False)) == ["config", "signal"], True,
           "with the config switch off, the configuration store's is not ruled either")
     try:
-        refused_as_ruled(["lake"], **refused)
-        failed.append("a rollback across the lake's migration was judged as if it were ruled")
+        refused_as_ruled(["signal"], **refused)
+        failed.append("a rollback across a migration of a store with no ruling was judged as if it were ruled")
     except ValueError:
         pass
     # What a rollout whose new pods never start leaves, by the strategy the
@@ -1103,10 +1116,15 @@ def self_test():
     holds(not_ruled(["config", "book"], ruled_stores(False)) == ["config"], True,
           "off, a config migration is named, not ruled")
     on = ruled_stores(True)
-    holds(on == {"dashboard": "dashboard", "book": "bor", "config": "conductor"}, True,
+    holds(on == {**ruled_stores(False), "config": "conductor"}, True,
           "switched on, the map gains config: conductor and nothing else")
+    holds(ruled_stores(False) == {"dashboard": "dashboard", "book": "bor", "lake": "lake", "street": "street"}, True,
+          "the map without it: the dashboard, the book, and the lake and the street store (Q78)")
+    holds(held_back(["lake", "street"], on) == ["lake", "street"], True,
+          "across the lake's and the street store's, their own workloads are held back and no other")
     holds(not_ruled(["config", "book", "dashboard"], on), False, "on, the config migration is ruled")
-    holds(not_ruled(["config", "lake"], on) == ["lake"], True, "on, the lake's is still not")
+    holds(not_ruled(["config", "lake", "street"], on), False, "on, the lake's and the street store's are ruled too")
+    holds(not_ruled(["config", "signal"], on) == ["signal"], True, "on, a store with no ruling is still not")
     holds(held_back(["config"], on) == ["conductor", "dashboard"], True,
           "across config's, the conductor and the dashboard that waits on it are held back")
     conductor_sentence = ("ERROR meridian_conductor: the configuration store's database is at schema version 36, "
@@ -1213,6 +1231,8 @@ def self_test():
           and ran == ["patch", "get"], True, "written, then read")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
+    holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,
+          True, "the street store's migration table, which carries no prefix, is read as the street store's")
     before = schemas_read("book|17\nconfig|35\ndashboard|17\nlake|32\nstreet|14")
     holds(before == {"book": 17, "config": 35, "dashboard": 17, "lake": 32, "street": 14}, True,
           "each store's version read")
