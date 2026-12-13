@@ -133,8 +133,10 @@ UPGRADE_FROM = os.environ.get("E2E_UPGRADE_FROM", "")
 # members held leases at a takeover (`held_no_lease`, `takeover_faults`):
 # scaled is ha's preset with more groups. An upgrade arm also runs the
 # published release, whose members hold leases and mint their own epochs
-# (no seats), before the upgrade and while rolled back: the harness does not
-# tell those spans apart, so there it allows either (a known gap).
+# (no seats): "published" from the install, and again from its rollback;
+# "ha" from when the pods each upgrade to this checkout replaced are gone
+# (`shape_marked`; review-b1-pr2-r2-b H2). Until 2026-12-13 the whole run
+# was "published", and a self-minted epoch on this checkout was excused.
 SHAPES = [(0, "published" if UPGRADE_FROM else "ha" if PROFILE == "scaled" else SHAPE)]
 # How near a shape's boundary a takeover is taken as either side's: the
 # members' clocks and the harness's are not one clock.
@@ -4475,7 +4477,7 @@ def reconfigure(s):
             leaving = SHAPE == "ha" and target == "tolerant"
             reached = [write_ahead_last()] if leaving else []
             began = time.time()
-            SHAPES.append((time.time_ns(), "moving"))
+            shape_marked("moving")
             upgraded = upgrade(f"resilience.profile={target}")
             if leaving:
                 def gone():
@@ -4524,7 +4526,7 @@ def reconfigure(s):
                         migrated(s, f"reconfigure to {target}, the second upgrade")
             settled = happens(settled_everywhere, 900, every=5)
             if settled:
-                SHAPES.append((time.time_ns(), target))
+                shape_marked(target)
                 floor_stands(s, target, settled=True)
             took = time.time() - began
             s.check(settled, f"reconfigure: every member in the {target} shape and ready after the upgrade")
@@ -5580,6 +5582,11 @@ def held_no_lease(at_ns, shapes=None):
         if start - SHAPES_SLACK_NS <= at_ns and (end is None or at_ns < end + SHAPES_SLACK_NS):
             near.append(shape)
     return any(shape != "ha" for shape in near)
+
+
+def shape_marked(shape, at_ns=None):
+    """The install is in `shape` from now (`at_ns`): SHAPES' next entry."""
+    SHAPES.append((time.time_ns() if at_ns is None else at_ns, shape))
 
 
 def takeover_faults(took, seats, lone=held_no_lease):
@@ -8452,6 +8459,10 @@ def upgraded_from_published(s):
     s.check(gone, "after: every pod the upgrade replaced is gone"
             + f" ({'; '.join(going[:6]) or 'none was still going'}"
             + ("" if gone else f"; still going: {'; '.join(going_pods()[:6])}") + ")")
+    if gone:
+        # Every member is this checkout's from here, leased and seated: a
+        # takeover with no seat taken is a self-minted epoch (takeover_faults).
+        shape_marked("ha")
     stale = sorted(f"{at} {image}" for at, image in release_images().items() if image in published)
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
@@ -8890,6 +8901,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     acked = {kind: set(ids) for kind, ids in driver_acked().items() if kind in KEPT}
     images_on_every_node(s, "before the rollback")
     rolled = time.time()
+    shape_marked("published")
     back = rollback(installed)
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {installed}"
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
@@ -9015,7 +9027,8 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
     floor_held(s, "upgraded again, the floor adopted")
-    happens(lambda: not going_pods(), 300, every=5)
+    if happens(lambda: not going_pods(), 300, every=5):
+        shape_marked("ha")
     now = schemas_now()
     for store, (at, rows) in sorted(moved.items()):
         again = psql(rollout.migrations_sql(store))

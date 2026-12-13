@@ -900,6 +900,38 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         self.assertEqual(lone, [True, True, True, False, True, True])
         self.assertFalse(run.held_no_lease(50 * s, [(0, "ha")]), "installed ha: every member leased")
 
+    def test_an_upgrade_arm_marks_when_its_members_ran_this_checkout(self):
+        """review-b1-pr2-r2-b H2: an upgrade arm installs the published
+        release, whose members mint their own epochs, and SHAPES said so for
+        the whole run, so a seatless takeover one past was excused on this
+        checkout too. The arm marks the spans: this checkout's members
+        (leased, seats) from when the pods each upgrade replaced are gone,
+        the published release's from the rollback."""
+        s = 10**9
+        seats = [(0, 103, True), (0, 110, False)]
+        took = {0: [(103, 3 * s, "c-b"), (110, 4 * s, "c-b"), (111, 150 * s, "c-b")]}
+        with mock.patch.object(run, "SHAPES", [(0, "published")]):
+            self.assertEqual(run.takeover_faults(took, seats), [], "the published release: either is allowed")
+            run.shape_marked("ha", 100 * s)
+            self.assertEqual(run.takeover_faults(took, seats),
+                             ["the takeover at epoch 111 is no seat taken in the ownership record"])
+            run.shape_marked("published", 140 * s)
+            self.assertEqual(run.takeover_faults(took, seats), [], "rolled back: the published release's again")
+            run.shape_marked("ha", 149 * s)
+            self.assertEqual(run.takeover_faults(took, seats), [], "within the slack of the second upgrade's mark")
+            self.assertEqual(run.SHAPES, [(0, "published"), (100 * s, "ha"), (140 * s, "published"), (149 * s, "ha")])
+        # Where the arm makes each mark: after the pods the upgrade replaced
+        # are gone, before the rollback is asked for, and after the pods the
+        # second upgrade replaced are gone.
+        import inspect
+        first = inspect.getsource(run.upgraded_from_published)
+        gone = first.index('"after: every pod the upgrade replaced is gone"')
+        self.assertLess(gone, first.index('shape_marked("ha")'))
+        self.assertLess(first.index('shape_marked("ha")'), first.index("rolled_back_and_upgraded_again(s,"))
+        back = inspect.getsource(run.rolled_back_and_upgraded_again)
+        self.assertLess(back.index('shape_marked("published")'), back.index("back = rollback(installed)"))
+        self.assertLess(back.index('upgrade_rolled_out(s, "the second upgrade")'), back.index('shape_marked("ha")'))
+
     def test_the_floor_is_read_before_the_identity_and_looked_at_again_until_it_stands(self):
         """review-b1-pr2-r2-b H1: each look at the floor reads the config
         database's identity after the floor, so a raise is never for an
