@@ -604,6 +604,49 @@ fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
     assert_eq!(floor.0 .0.lock().unwrap().raises.len(), 1);
 }
 
+/// verify-b1-pr2-r3 N1 (M2 4.6, 6.4): a re-take answers for the seat this
+/// member last took through its `Seats`, not for the epoch one store's
+/// fence holds. A writer on two databases has a fence for each: the re-take
+/// for one raises the record's epoch, and the other's fence stays where it
+/// was. A raise of the generation then clears the holder, and the lagging
+/// store's re-take -- still this member's, the seat's last holder -- takes
+/// it. Before, it was refused on every look and that store committed
+/// nothing until the member restarted. One deposed before the raise is
+/// refused as it was (R5).
+#[test]
+fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
+    let url = record_at("n1");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000001");
+    let a = conductor_seat(&url, &floor, &identity, "conductor-a");
+    let first = as_a_member(|| a.take("writer-a", "the writer's lease lapsed")).expect("taken");
+    // One store's database moves timeline: its re-take raises the record.
+    let second = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
+        .expect("its own seat, taken again");
+    assert!(second.epoch > first.epoch, "{second:?} after {first:?}");
+    // The control database moves timeline: the look raises the generation
+    // and the holders are cleared, the epochs kept. The other store's
+    // re-take holds its own fence's epoch, the first.
+    identity.set("7350000000000000001/00000002");
+    let third = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
+        .map_err(|not| not.to_string());
+    let third = third.expect("the seat's last holder re-takes the cleared seat");
+    assert_eq!(third.generation, second.generation + 1);
+    assert!(third.epoch > second.epoch, "{third:?} after {second:?}");
+
+    // R5 stands: a member deposed before the next raise is refused.
+    let b = conductor_seat(&url, &floor, &identity, "conductor-b");
+    let over = as_a_member(|| b.take("writer-b", "the writer's lease lapsed")).expect("b takes");
+    identity.set("7350000000000000001/00000003");
+    let refused = as_a_member(|| a.take_again("writer-a", "a new database timeline", third.epoch))
+        .expect_err("deposed before the raise: not the seat's last holder");
+    assert!(refused.refused(), "{refused:?}");
+    let now = as_a_member(|| b.take_again("writer-b", "a new database timeline", over.epoch))
+        .expect("the last holder re-takes it");
+    assert_eq!(now.generation, third.generation + 1);
+}
+
 /// review-b1-pr2-r2-b F2: the floor's entry names the identity the raise's
 /// own sessions are on. A take's session that read one identity while the
 /// raise's sessions reach a database of another -- a stale endpoint, a

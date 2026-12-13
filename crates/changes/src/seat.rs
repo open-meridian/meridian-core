@@ -233,8 +233,11 @@ pub fn take(
 /// -- is taken afresh, as a takeover's compare-and-set takes it from no
 /// holder: the deployment re-takes every seat under the new generation,
 /// and its owner re-takes it (4.6; review-b1-pr2 A-F6, B-5). Its owner
-/// alone: only where the seat's epoch is `held`, the epoch this writer
-/// holds. A raise clears the holder and keeps the epoch, so the epoch names
+/// alone: only where the seat's epoch is `held`, the epoch this member
+/// last took the seat at -- as the member's record of its takes gives it,
+/// never one store's fence epoch, which lags the record on a writer with
+/// more than one database (verify-b1-pr2-r3 N1). A raise clears the holder
+/// and keeps the epoch, so the epoch names
 /// the seat's last holder; a member deposed before the raise holds an
 /// earlier one, and is refused, nothing taken (review-b1-pr2-r2 R5; 3.2).
 pub fn take_again(

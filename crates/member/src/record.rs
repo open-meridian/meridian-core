@@ -34,6 +34,9 @@ pub struct Seats {
     seat: Seat,
     open: Arc<Open>,
     look: Arc<crate::floor::Look>,
+    /// The token this member last took the seat at, through this `Seats`
+    /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
+    taken: Arc<std::sync::Mutex<Option<Token>>>,
 }
 
 impl std::fmt::Debug for Seats {
@@ -91,6 +94,7 @@ impl Seats {
             },
             open: Arc::new(move || crate::floor::opened(&config, tls.clone())),
             look: Arc::new(look),
+            taken: Arc::default(),
         }))
     }
 
@@ -106,6 +110,7 @@ impl Seats {
             seat,
             open: Arc::new(open),
             look: Arc::new(look),
+            taken: Arc::default(),
         }
     }
 
@@ -125,7 +130,14 @@ impl Seats {
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<Token, NotTaken> {
         meridian_changes::seat::take(&|| self.looked(), &self.seat, holder, why)
+            .map(|token| self.took(token))
             .map_err(|failed| self.named(failed))
+    }
+
+    /// `token`, kept as the one this member last took the seat at.
+    fn took(&self, token: Token) -> Token {
+        *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = Some(token);
+        token
     }
 
     /// `failed`, named where this member's sessions hold no seat
@@ -163,8 +175,19 @@ impl Seats {
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
+    ///
+    /// A seat a raise of the generation cleared is this member's to take
+    /// again where its epoch is the one this member last took it at
+    /// through this `Seats` (R5; verify-b1-pr2-r3 N1) -- not `held`, the
+    /// epoch the asking store's fence holds: a writer has a fence for each
+    /// of its databases, and one lags the record once another's re-take
+    /// raised it, or once a re-take landed whose store transaction did
+    /// not. `held` answers only where this `Seats` took nothing yet.
     pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
+        let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
+        let held = last.map_or(held, |token| token.epoch);
         meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
+            .map(|token| self.took(token))
             .map_err(|failed| self.named(failed))
     }
 }
