@@ -892,6 +892,10 @@ fn buys(side: i32) -> bool {
 /// account, a buy's fill lots closed and its own lot opened (a sale's lots
 /// unchanged, item 4); per allocation to another account, its security,
 /// cash and fees moved out, the other side of its child entry (W11.30).
+/// With them, the lines moving value to other accounts, and the lines from
+/// outside (this account's accrued interest, paid to or by the street) that
+/// M8 4.3 rule 1 leaves out of its sum.
+#[allow(clippy::type_complexity)]
 fn booking_lines(
     book: &Book,
     ctx: &Context,
@@ -899,11 +903,13 @@ fn booking_lines(
     execution_ids: &[String],
     allocations: &[Allocation],
     earlier: &[MovementLine],
-) -> Result<(Vec<MovementLine>, Vec<MovementLine>)> {
+) -> Result<(Vec<MovementLine>, Vec<MovementLine>, Vec<MovementLine>)> {
     let mut lines: Vec<MovementLine> = Vec::new();
     // The lines moving value to other accounts (step 3d): what the
     // partition's clearing account takes against (M8 4.2: every profile).
     let mut outward: Vec<MovementLine> = Vec::new();
+    // Sources of value from outside: no clearing line, out of rule 1's sum.
+    let mut outside: Vec<MovementLine> = Vec::new();
     let mut seen: Vec<MovementLine> = earlier.to_vec();
     let fills = fill_lots(book, execution_ids)?;
     let method = method_of(book);
@@ -962,6 +968,7 @@ fn booking_lines(
                 &seen,
             )?;
             seen.extend(accrued.iter().cloned());
+            outside.extend(accrued.iter().cloned());
             made.extend(accrued);
         } else {
             // Out of this account: the opposite of what the fills moved, on
@@ -1034,14 +1041,17 @@ fn booking_lines(
     }
     if executed.settlement_date_unknown {
         crate::order_decide::undated_pending(&mut lines);
+        crate::order_decide::undated_pending(&mut outside);
     }
-    Ok((lines, outward))
+    Ok((lines, outward, outside))
 }
 
 /// The lines of an allocation received from another account's booking, in
 /// the receiving account: its security in at the allocation's average price
 /// plus its capitalised fees on a buy, or out by its own lots on a sale; its
-/// cash and each fee as the fills moved them (W11.27, W11.30).
+/// cash and each fee as the fills moved them (W11.27, W11.30). Apart, its
+/// accrued interest, paid to or by the street: a source of value from
+/// outside, with no clearing line (M8 4.3 rule 1's exemption in v32).
 #[allow(clippy::too_many_arguments)]
 fn received_lines(
     book: &Book,
@@ -1052,7 +1062,7 @@ fn received_lines(
     trade_date: &str,
     value_date: &str,
     reverse: bool,
-) -> Result<Vec<MovementLine>> {
+) -> Result<(Vec<MovementLine>, Vec<MovementLine>)> {
     let quantity = numbers::required("allocation.quantity", allocation.quantity.as_ref())?;
     let buy = buys(side) != reverse;
     let date = if allocation.intended_settlement_date.is_empty() {
@@ -1124,8 +1134,7 @@ fn received_lines(
     let accrued = accrued_lines(
         book, ctx, allocation, buy, &date, &sleeve, trade_date, method, &lines,
     )?;
-    lines.extend(accrued);
-    Ok(lines)
+    Ok((lines, accrued))
 }
 
 /// An entry's lines between `start` and `start + count`, negated: what a
@@ -1475,7 +1484,7 @@ pub fn book_order(
         allocations,
         ..Default::default()
     };
-    let (lines, outward) = booking_lines(
+    let (lines, outward, outside) = booking_lines(
         book,
         ctx,
         &executed,
@@ -1491,6 +1500,7 @@ pub fn book_order(
     let _ = order;
     let mut plan = Plan::new(BOOKED, ctx.actor(), acts);
     plan.lines = lines;
+    plan.outside = outside.clone();
     plan.effective_date = executed.trade_date.clone();
     // Step 3d (section 6.3; M8 4.2, every profile): journalled pending,
     // naming each child, its outward legs against the clearing account.
@@ -1514,6 +1524,7 @@ pub fn book_order(
         booking_id: booking_id.clone(),
     });
     plan.lines = made.entry.body.lines.clone();
+    plan.outside = outside;
     plan.clearing = made.entry.body.clearing.clone();
     plan.pending = made.entry.body.pending.clone();
     plan.effective_date = executed.trade_date.clone();
@@ -1689,6 +1700,9 @@ pub fn correct_booking(
                 negated(book, &entry_id, start, count)?,
             )?;
             plan.clearing = clearing_reversed(book, &held.clearing)?;
+            // The version reversed with its own clearing lines balanced as it
+            // was made, or was made before them (M8 4.2): out of rule 1's sum.
+            plan.outside = plan.lines.iter().chain(&plan.clearing).cloned().collect();
             finish(book, head, ctx, plan)
         }
         Ok(BookingCorrectionKind::Replace) => {
@@ -1728,7 +1742,7 @@ pub fn correct_booking(
                 book,
                 negated(book, &entry_id, start, count)?,
             )?;
-            let (lines, outward) = booking_lines(
+            let (lines, outward, accrued) = booking_lines(
                 book,
                 ctx,
                 &executed,
@@ -1754,6 +1768,7 @@ pub fn correct_booking(
             }];
             acts.extend(error_alerts(ctx, book, &replaced));
             let mut plan = Plan::new(CORRECTED, ctx.actor(), acts).reason(&request.reason);
+            let reversed_count = reversed.len();
             let mut all = reversed;
             all.extend(lines);
             plan.lines = all;
@@ -1761,6 +1776,15 @@ pub fn correct_booking(
             // Step 3d: the version before's clearing reversed, then the new
             // version's, pending on its own children.
             plan.clearing = clearing_reversed(book, &held.clearing)?;
+            // M8 4.3 rule 1 checks the new version's part (M8 4.2): the
+            // version before reversed with its own clearing lines, and the
+            // new version's accrued, are left out of the sum.
+            plan.outside = plan.lines[..reversed_count]
+                .iter()
+                .chain(&plan.clearing)
+                .chain(&accrued)
+                .cloned()
+                .collect();
             if ctx.clearing.is_some() {
                 plan.clearing.extend(clearing_of(&outward));
                 plan.pending = pending_of(ctx, &replaced);
@@ -1879,7 +1903,7 @@ pub fn receive_allocation(
     if book.ledger.received.contains_key(&key) {
         return Ok(None);
     }
-    let mut lines = received_lines(
+    let (mut lines, mut accrued) = received_lines(
         book,
         ctx,
         &moved.allocation,
@@ -1891,7 +1915,13 @@ pub fn receive_allocation(
     )?;
     if moved.settlement_date_unknown {
         crate::order_decide::undated_pending(&mut lines);
+        crate::order_decide::undated_pending(&mut accrued);
     }
+    // Its clearing lines are against what moved between the accounts, not
+    // its accrued, which is from outside (M8 4.3 rule 1's exemption): so
+    // the booking's clearing lines net to zero (rule 3).
+    let clearing = clearing_of(&lines);
+    lines.extend(accrued.iter().cloned());
     let mut plan = Plan::new(
         ALLOCATION_MOVED,
         ctx.actor(),
@@ -1910,8 +1940,9 @@ pub fn receive_allocation(
         moved.allocation.allocation_id, moved.booking_id, moved.from_account
     ));
     if moved.cleared {
-        plan.clearing = clearing_of(&lines);
+        plan.clearing = clearing;
     }
+    plan.outside = accrued;
     plan.lines = lines;
     plan.effective_date = moved.trade_date.clone();
     finish(book, head, ctx, plan).map(Some)
@@ -1970,6 +2001,9 @@ pub fn withdraw_allocation_because(
     plan.lines =
         crate::order_decide::reroute_reliefs(book, negated(book, &entry_id, start, count)?)?;
     plan.clearing = clearing_reversed(book, &received.clearing)?;
+    // The child reversed with its own clearing lines balanced as it was
+    // made, or was made before them: out of rule 1's sum (M8 4.2).
+    plan.outside = plan.lines.iter().chain(&plan.clearing).cloned().collect();
     finish(book, head, ctx, plan).map(Some)
 }
 

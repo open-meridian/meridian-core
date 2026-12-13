@@ -281,6 +281,11 @@ pub fn clearing_partitions(
     store: &dyn Store,
     accounts: impl IntoIterator<Item = String>,
 ) -> Option<BTreeMap<String, String>> {
+    let accounts: Vec<String> = accounts.into_iter().collect();
+    #[cfg(test)]
+    if crate::conservation::before_clearing(&accounts) {
+        return None;
+    }
     Some(
         accounts
             .into_iter()

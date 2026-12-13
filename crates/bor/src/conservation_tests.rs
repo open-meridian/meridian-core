@@ -101,11 +101,11 @@ fn an_entrys_lines_and_clearing_lines_sum_to_zero_per_instrument_bucket_and_date
         ..Default::default()
     };
     assert_eq!(
-        conservation::unbalanced("booking-booked", &body).unwrap(),
+        conservation::unbalanced("booking-booked", &body, &[]).unwrap(),
         None
     );
     body.clearing.pop();
-    let ((instrument, _, _), sum) = conservation::unbalanced("booking-booked", &body)
+    let ((instrument, _, _), sum) = conservation::unbalanced("booking-booked", &body, &[])
         .unwrap()
         .expect("one-sided");
     assert_eq!(
@@ -120,7 +120,7 @@ fn an_entrys_lines_and_clearing_lines_sum_to_zero_per_instrument_bucket_and_date
         clearing: vec![dated],
         ..Default::default()
     };
-    assert!(conservation::unbalanced("booking-booked", &body)
+    assert!(conservation::unbalanced("booking-booked", &body, &[])
         .unwrap()
         .is_some());
     // An entry with no clearing lines (a fill, a source of value from
@@ -129,7 +129,7 @@ fn an_entrys_lines_and_clearing_lines_sum_to_zero_per_instrument_bucket_and_date
         lines: vec![line(AAPL, "10")],
         ..Default::default()
     };
-    assert_eq!(conservation::unbalanced("execution", &fill).unwrap(), None);
+    assert_eq!(conservation::unbalanced("execution", &fill, &[]).unwrap(), None);
 }
 
 /// T11: a booking whose entry is planted with a one-sided clearing line is
@@ -250,4 +250,100 @@ async fn an_allocation_settling_on_its_own_date_clears_on_that_date() {
         .unwrap();
     let found = found_past_the_bound(&w);
     assert_eq!(found, Vec::new());
+}
+
+/// An allocation of `quantity` carrying `accrued` francs of accrued
+/// interest, paid to the street on the purchase.
+fn accrued(account: &str, quantity: &str, gross: &str, accrued: &str) -> Allocation {
+    Allocation {
+        accrued_interest: chf(accrued),
+        ..allocation(account, quantity, gross)
+    }
+}
+
+/// Review F1: the accrued interest on the block's own allocation is paid to
+/// the street, a source of value from outside (M8 4.3 rule 1's exemption):
+/// rule 1 leaves its line out of the sum, so the booking is recorded,
+/// posted, and nothing is found.
+#[tokio::test(flavor = "multi_thread")]
+async fn accrued_interest_on_the_blocks_own_allocation_is_booked() {
+    const BLOCK: &str = "ACC-F1-BLOCK";
+    const FUND: &str = "ACC-F1-FUND";
+    let w = wired();
+    let booked = booked_across_as(
+        &w,
+        accrued(BLOCK, "6", "1364.46", "30.00"),
+        allocation(FUND, "4", "909.64"),
+    )
+    .await;
+    assert!(booked.is_ok(), "{booked:?}");
+    assert!(
+        w.store
+            .journal(BLOCK)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.meta.kind == crate::booking::POSTED),
+        "posted"
+    );
+    assert_eq!(findings_journalled(&w), Vec::new());
+    assert_eq!(found_past_the_bound(&w), Vec::new());
+}
+
+/// Review F3: the accrued interest on another account's allocation is that
+/// account's, paid to the street: its line is a source from outside and
+/// carries no clearing line, so the booking's clearing lines net to zero
+/// and rule 3 finds nothing past the bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn accrued_interest_on_another_accounts_allocation_nets_the_clearing_lines() {
+    const BLOCK: &str = "ACC-F3-BLOCK";
+    const FUND: &str = "ACC-F3-FUND";
+    let w = wired();
+    booked_across_as(
+        &w,
+        allocation(BLOCK, "6", "1364.46"),
+        accrued(FUND, "4", "909.64", "20.00"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(findings_journalled(&w), Vec::new());
+    assert_eq!(found_past_the_bound(&w), Vec::new());
+}
+
+/// Review F2 (M8 4.2, "where the rule starts"): a booking made before
+/// clearing lines carries none and cannot gain them; corrected with the
+/// same split it is replaced without reversing any, and rule 1 checks the
+/// new version's part, which balances: recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_made_before_clearing_lines_is_corrected_with_the_same_split() {
+    const BLOCK: &str = "ACC-F2-BLOCK";
+    const FUND: &str = "ACC-F2-FUND";
+    let w = wired();
+    conservation::plant_before_clearing(BLOCK);
+    let booking = booked_across(&w, BLOCK, FUND).await.unwrap();
+    let booked = w
+        .store
+        .journal(BLOCK)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.meta.kind == crate::booking::BOOKED)
+        .unwrap();
+    assert!(booked.body.clearing.is_empty(), "made before clearing lines");
+    hand_off(&w, &booking.booking_id, false).await.unwrap();
+    let replaced = correct(
+        &w,
+        &CorrectBookingRequest {
+            booking_id: booking.booking_id.clone(),
+            kind: BookingCorrectionKind::Replace as i32,
+            allocations: vec![
+                allocation(BLOCK, "6", "1364.46"),
+                allocation(FUND, "4", "909.64"),
+            ],
+            reason: "the same split, restated".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(replaced.is_ok(), "{replaced:?}");
+    assert_eq!(findings_journalled(&w), Vec::new());
+    assert_eq!(found_past_the_bound(&w), Vec::new());
 }

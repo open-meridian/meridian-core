@@ -79,14 +79,21 @@ pub fn applies(kind: &str, body: &Body) -> bool {
 
 /// The first (instrument, bucket, value date) an entry's lines and clearing
 /// lines do not sum to zero on, and its sum; `None` where it balances or
-/// rule 1 does not apply.
-pub fn unbalanced(kind: &str, body: &Body) -> Result<Option<(Leg, Exact)>> {
+/// rule 1 does not apply. The lines among `lines` in `outside` are left out
+/// of the sum: sources of value from outside, exempt in v32, and a version
+/// reversed with its own clearing lines.
+pub fn unbalanced(
+    kind: &str,
+    body: &Body,
+    outside: &[MovementLine],
+) -> Result<Option<(Leg, Exact)>> {
     if !applies(kind, body) {
         return Ok(None);
     }
     let mut sums = BTreeMap::new();
     add_up(&mut sums, &body.lines)?;
     add_up(&mut sums, &body.clearing)?;
+    add_up(&mut sums, &crate::booking::clearing_of(outside))?;
     Ok(sums.into_iter().find(|(_, sum)| !sum.is_zero()))
 }
 
@@ -94,12 +101,18 @@ pub fn unbalanced(kind: &str, body: &Body) -> Result<Option<(Leg, Exact)>> {
 /// after `head` in `book`'s partition, refused ENTRY_UNBALANCED where it
 /// does not sum to zero. The words name the entry's place, which
 /// [`kept_if_unbalanced`] keeps as the finding.
-pub(crate) fn balanced(book: &Book, head: u64, kind: &str, body: &Body) -> Result<()> {
+pub(crate) fn balanced(
+    book: &Book,
+    head: u64,
+    kind: &str,
+    body: &Body,
+    outside: &[MovementLine],
+) -> Result<()> {
     #[cfg(test)]
     let planted = planted(&book.account_id, body);
     #[cfg(test)]
     let body = planted.as_ref().unwrap_or(body);
-    let Some(((instrument, bucket, value_date), sum)) = unbalanced(kind, body)? else {
+    let Some(((instrument, bucket, value_date), sum)) = unbalanced(kind, body, outside)? else {
         return Ok(());
     };
     Err(StoreError::refused(
@@ -168,6 +181,33 @@ pub(crate) fn plant_one_sided(account: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(account.to_string());
+}
+
+/// A test's booking made before clearing lines (review F2): the next
+/// booking naming a planted account is decided with no clearing
+/// partitions, as before M8 4.2, once.
+#[cfg(test)]
+static BEFORE_CLEARING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Make the next booking naming `account` as one made before clearing lines.
+#[cfg(test)]
+pub(crate) fn plant_before_clearing(account: &str) {
+    BEFORE_CLEARING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(account.to_string());
+}
+
+/// Whether a booking naming `accounts` is to be made before clearing lines:
+/// a planted account, taken.
+#[cfg(test)]
+pub(crate) fn before_clearing(accounts: &[String]) -> bool {
+    let mut held = BEFORE_CLEARING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = held.len();
+    held.retain(|planted| !accounts.contains(planted));
+    held.len() != before
 }
 
 #[cfg(test)]

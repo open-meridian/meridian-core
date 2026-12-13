@@ -462,12 +462,24 @@ pub(crate) struct Draft {
 /// Number and replay a draft onto a copy of the account, and check what must
 /// hold after it.
 pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Result<Made> {
+    made_with(book, head, ctx, draft, &[])
+}
+
+/// [`made`], with the lines of the draft's that M8 4.3 rule 1's sum leaves
+/// out (`outside`, see `Plan::outside`).
+pub(crate) fn made_with(
+    book: &Book,
+    head: u64,
+    ctx: &Context,
+    draft: Draft,
+    outside: &[MovementLine],
+) -> Result<Made> {
     // Every entry an act makes passes here: a gated act is refused before
     // anything is numbered, and nothing is recorded (M8 8.2 rules 1, 4).
     ctx.second_pair_holds()?;
     // M8 4.3 rule 1: an entry moving value between accounts sums to zero with
     // its clearing lines, or is refused and nothing recorded.
-    crate::conservation::balanced(book, head, draft.kind, &draft.body)?;
+    crate::conservation::balanced(book, head, draft.kind, &draft.body, outside)?;
     let named: BTreeSet<&str> = draft
         .body
         .lines

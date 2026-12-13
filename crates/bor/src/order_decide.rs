@@ -569,6 +569,12 @@ pub(crate) struct Plan {
     /// takes against these, and a booking's pending marker.
     pub(crate) clearing: Vec<MovementLine>,
     pub(crate) pending: Vec<(String, String, String)>,
+    /// M8 4.3 rule 1: the lines among `lines` its sum leaves out, never
+    /// recorded apart: sources of value from outside (in v32, an
+    /// allocation's accrued interest, paid to or by the street) and a
+    /// version reversed with its own clearing lines, which balanced as it
+    /// was made (rule 1 checks the new version's part, M8 4.2).
+    pub(crate) outside: Vec<MovementLine>,
 }
 
 impl Plan {
@@ -583,6 +589,7 @@ impl Plan {
             effective_date: String::new(),
             clearing: Vec::new(),
             pending: Vec::new(),
+            outside: Vec::new(),
         }
     }
 
@@ -656,6 +663,7 @@ fn settle(book: &Book, acts: Vec<Act>) -> Result<Vec<Act>> {
 pub(crate) fn finish(book: &Book, head: u64, ctx: &Context, mut plan: Plan) -> Result<Made> {
     let acts = settle(book, std::mem::take(&mut plan.acts))?;
     plan.lines = landed(book, std::mem::take(&mut plan.lines));
+    let outside = landed(book, std::mem::take(&mut plan.outside));
     let trade = !plan.lines.is_empty();
     let first = first_attributes(book) && is_account(&book.account_id);
     let draft = Draft {
@@ -681,7 +689,7 @@ pub(crate) fn finish(book: &Book, head: u64, ctx: &Context, mut plan: Plan) -> R
             ..Default::default()
         },
     };
-    made(book, head, ctx, draft)
+    crate::decide::made_with(book, head, ctx, draft, &outside)
 }
 
 /// Each line naming a replaced record lands on the record it became
