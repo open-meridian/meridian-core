@@ -10,6 +10,23 @@ use crate::conservation;
 /// A booking of ten shares filled in `block`, six to `block` and four to
 /// `fund`, as T10's.
 async fn booked_across(w: &Wired, block: &str, fund: &str) -> Result<Booking, String> {
+    booked_across_as(
+        w,
+        allocation(block, "6", "1364.46"),
+        allocation(fund, "4", "909.64"),
+    )
+    .await
+}
+
+/// [`booked_across`] with its two allocations as given: the block's own
+/// share first, then the other account's.
+async fn booked_across_as(
+    w: &Wired,
+    own: Allocation,
+    other: Allocation,
+) -> Result<Booking, String> {
+    let (block, fund) = (own.account_id.clone(), other.account_id.clone());
+    let (block, fund) = (block.as_str(), fund.as_str());
     account(w, block).await;
     account(w, fund).await;
     let (order, executions) = filled_in(w, block, "10", &["10"]).await;
@@ -35,17 +52,15 @@ async fn booked_across(w: &Wired, block: &str, fund: &str) -> Result<Booking, St
     )
     .await
     .unwrap();
-    book(
-        w,
-        &order.order_id,
-        &executions,
-        vec![
-            allocation(block, "6", "1364.46"),
-            allocation(fund, "4", "909.64"),
-        ],
-        false,
-    )
-    .await
+    book(w, &order.order_id, &executions, vec![own, other], false).await
+}
+
+/// Rule 3 over everything `w`'s store holds, past the pending bound of its
+/// latest entry: what it finds.
+fn found_past_the_bound(w: &Wired) -> Vec<meridian_changes::integrity::Finding> {
+    let reads = conservation::read_of(w.store.as_ref()).unwrap();
+    let latest = reads.iter().map(|read| read.committed_at_ns).max().unwrap();
+    conservation::check(&reads, latest + crate::booking::PENDING_BOUND_NS + 1).unwrap()
 }
 
 /// The integrity findings `~control` journals, once owed: each one's check
@@ -216,4 +231,23 @@ async fn the_scheduled_check_finds_a_lost_child_past_the_bound_and_nothing_on_a_
         conservation::check_of(&found[0].what),
         IntegrityCheck::Conservation
     );
+}
+
+/// Review F4: an allocation settling on another date than the fills' moves
+/// out of the block on its own date, as its child moves in, so the booking's
+/// clearing lines net to zero per value date and rule 3 finds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allocation_settling_on_its_own_date_clears_on_that_date() {
+    const BLOCK: &str = "ACC-F4-BLOCK";
+    const FUND: &str = "ACC-F4-FUND";
+    let w = wired();
+    let later = Allocation {
+        intended_settlement_date: "2026-10-15".into(),
+        ..allocation(FUND, "4", "909.64")
+    };
+    booked_across_as(&w, allocation(BLOCK, "6", "1364.46"), later)
+        .await
+        .unwrap();
+    let found = found_past_the_bound(&w);
+    assert_eq!(found, Vec::new());
 }

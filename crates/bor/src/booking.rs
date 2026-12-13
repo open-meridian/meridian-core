@@ -964,7 +964,14 @@ fn booking_lines(
             seen.extend(accrued.iter().cloned());
             made.extend(accrued);
         } else {
-            // Out of this account: the opposite of what the fills moved.
+            // Out of this account: the opposite of what the fills moved, on
+            // the allocation's settlement date, as its child moves it in
+            // (M8 4.3 rule 3: the clearing lines net per value date).
+            let date = if allocation.intended_settlement_date.is_empty() {
+                date.clone()
+            } else {
+                allocation.intended_settlement_date.clone()
+            };
             let delta = if buy { quantity.negated() } else { quantity };
             made.extend(security_lines(
                 book,
