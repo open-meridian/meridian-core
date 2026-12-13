@@ -2167,6 +2167,7 @@ mod heartbeat {
         let subscriber = backend().await;
         let mut healthy = subscriber.subscribe(&subject);
         settle().await;
+        let (hears, mut heard_so_far) = tokio::sync::watch::channel(0usize);
         let hearing = tokio::spawn(async move {
             let mut heard = 0;
             while heard < SENT {
@@ -2174,12 +2175,27 @@ mod heartbeat {
                     Some(_) => heard += 1,
                     None => break,
                 }
+                hears.send_replace(heard);
             }
             (heard, healthy)
         });
 
+        // The publisher keeps at most AHEAD messages in front of what the
+        // healthy subscriber has heard, so what it holds to write is 4 MiB at
+        // most, whatever the broker's pace. Queued all at once, the 128 MiB
+        // had to pass within the publisher's own heartbeat's wait, and on a
+        // slow broker did not: the heartbeat gave the connection up with the
+        // last messages in it (CI 49053267224, 503 of 512; a known gap of
+        // the client, and not what this test is of). The stalled client is
+        // still sent all 128 MiB, and reads none of it.
+        const AHEAD: usize = 16;
         let publisher = backend().await;
         for sent in 0..SENT {
+            // Ends where the subscriber stopped hearing, too: the count
+            // below says what it missed.
+            let _ = heard_so_far
+                .wait_for(|heard| heard + AHEAD > sent)
+                .await;
             let mut message = envelope(&format!("bulk-{sent}"));
             message.payload = vec![7u8; EACH];
             publisher.publish(&subject, message).unwrap();
