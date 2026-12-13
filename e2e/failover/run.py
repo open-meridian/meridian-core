@@ -4382,23 +4382,27 @@ def write_ahead_places():
 
 # The generation floor a raise wrote, held over every upgrade the move makes
 # (the restore orchestrator 5.2): the chart renders the ConfigMap with no
-# data, so a merge leaves the live keys alone. 1 is the record's first
-# generation, so a raise after it reads nothing it would not have.
-FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
+# data, so a merge leaves the live keys alone. Written before the moves
+# where no member with a lease raised it yet (rollout.FLOOR_HELD; 1 is the
+# record's first generation, so a raise after it reads nothing it would not
+# have); held to standing after each (rollout.floor_stands): nothing it
+# listed gone, never lowered, and a raise the moves add only for a control
+# timeline not answered before -- the first identity's where a move first
+# runs a member with a lease (M2 6.4).
+RECONFIGURE_FLOOR = {}
 
 
 def floor_written(s):
-    floor = f"{FULL}-generation-floor"
-    patched = kubectl("patch", "configmap", floor, "--type", "merge", "-p",
-                      json.dumps({"data": FLOOR_HELD}), check=False)
-    s.check(patched.returncode == 0, "reconfigure: a generation floor written before the moves")
+    said = rollout.floor_asked(NAMESPACE, FULL, write=True)
+    RECONFIGURE_FLOOR["held"], _, unread = rollout.floor_data(said)
+    s.check(RECONFIGURE_FLOOR["held"] is not None and "floor" in RECONFIGURE_FLOOR["held"],
+            f"reconfigure: a generation floor written before the moves ({unread or RECONFIGURE_FLOOR['held']})")
 
 
 def floor_stands(s, target):
-    said = out("get", "configmap", f"{FULL}-generation-floor", "-o", "jsonpath={.data}", check=False)
-    held = json.loads(said) if said.startswith("{") else {}
-    s.check(all(held.get(key) == value for key, value in FLOOR_HELD.items()),
-            f"reconfigure: the generation floor stands over the upgrade to {target} (held {held})")
+    left = rollout.floor_stands(rollout.floor_asked(NAMESPACE, FULL), RELEASE, RECONFIGURE_FLOOR.get("held"))
+    s.check(not left, f"reconfigure: the generation floor stands over the upgrade to {target} "
+            f"({'; '.join(left) or 'as written'})")
 
 
 def reconfigure(s):
@@ -8197,15 +8201,29 @@ def still_serving(moved):
             for workload in sorted({rollout.RULED_AHEAD[store] for store in moved} - none) if workload in STORES}
 
 
+# The generation floor as the upgrade arm found it after the upgrade.
+UPGRADE_FLOOR = {}
+
+
 def floor_held(s, what, written=False):
     """The generation floor, where this checkout's chart carries it
-    (rollout.floor_carried): written now if `written`, and held to standing
-    with its data, its release's. Nothing where the chart has none."""
+    (rollout.floor_carried). After the upgrade (`written`): the ha arm's
+    members hold leases, so the first to take its seat on this chart raised
+    the generation for the control database's first identity, 1 to 2, the
+    floor's first entry (M2 6.4; the coordinator and the CTO, 2026-12-13),
+    and it is not written over. Then held to standing against it, its
+    release's (rollout.floor_stands): a start on an identity answered -- the
+    second upgrade's -- raises nothing. Nothing where the chart has none."""
     if not rollout.floor_carried(CHART):
         return
-    left = rollout.floor_stands(rollout.floor_asked(NAMESPACE, FULL, write=written), RELEASE)
-    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing, "
-            f"{rollout.FLOOR_HELD} ({'; '.join(left) or 'as written'})")
+    said = rollout.floor_asked(NAMESPACE, FULL, write=written)
+    left = []
+    if written:
+        UPGRADE_FLOOR["held"] = rollout.floor_data(said)[0]
+        left += rollout.floor_first_raised(UPGRADE_FLOOR["held"] or {})
+    left += rollout.floor_stands(said, RELEASE, UPGRADE_FLOOR.get("held"))
+    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
+            f"({'; '.join(left) or 'as written'})")
 
 
 # A page the dashboard gives a deployment admin signed in, and nobody else.

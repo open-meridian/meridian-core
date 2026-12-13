@@ -399,8 +399,50 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
 # rollback arms write a floor after the upgrade and hold it, with its data,
 # through the rollback and the second upgrade, which adopts it again. The
 # values are the reconfigure arm's (1 is the record's first generation).
+#
+# Where a member with a lease started on this checkout's chart, it raised
+# the generation for the control database's first identity before its first
+# take (M2 6.4; the coordinator and the CTO, 2026-12-13): the floor holds
+# what that raise wrote, 2 and one entry, and is not written over. Held
+# through what follows, nothing it lists goes, it is never lowered, and any
+# raise added is for a control timeline not answered before: a second start
+# on an identity answered raises nothing.
 FLOOR_TEMPLATE = os.path.join("templates", "generation-floor.yaml")
 FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
+FIRST_IDENTITY, NEW_TIMELINE = "control-first-identity", "control-timeline"
+FLOOR_KEPT = 64  # the newest raises the floor lists (crates/member/src/floor.rs, RAISES_KEPT)
+
+
+def floor_data(said):
+    """The floor's data and its release, from the API's JSON (`said`); None
+    and why where it does not read."""
+    try:
+        item = json.loads(said)
+    except ValueError:
+        return None, None, f"the generation floor not read: {said.strip()[-160:] or 'nothing said'}"
+    return (item.get("data") or {}, item.get("metadata", {}).get("annotations", {}).get(
+        "meta.helm.sh/release-name"), "")
+
+
+def floor_raises(data):
+    """The raises the floor lists, oldest first; None where they do not read."""
+    try:
+        raises = json.loads(data.get("raises") or "[]")
+    except ValueError:
+        return None
+    return raises if isinstance(raises, list) else None
+
+
+def floor_first_raised(data):
+    """Why the floor a leased start wrote is not the first identity's raise:
+    1 to 2, the first entry it lists. Nothing when it is."""
+    raises = floor_raises(data)
+    if not raises:
+        return [f"no raise listed: a member with a lease raises for the first identity before its first take "
+                f"(held {data})"]
+    first = raises[0]
+    return [] if (first.get("cause"), first.get("generation")) == (FIRST_IDENTITY, 2) and first.get(
+        "database_identity") else [f"the first raise listed is {first}, not the first identity's to generation 2"]
 
 
 def floor_carried(chart):
@@ -408,36 +450,68 @@ def floor_carried(chart):
     return os.path.exists(os.path.join(chart, FLOOR_TEMPLATE))
 
 
-def floor_stands(said, release):
+def floor_stands(said, release, held=None):
     """Why the floor's ConfigMap, as the API answers it (`said`, its JSON),
-    does not stand: its data FLOOR_HELD, and `release`'s by Helm's
-    annotation. Nothing when it does."""
+    does not stand against `held`, its data when it was written (FLOOR_HELD
+    where none): `release`'s by Helm's annotation; never lowered; every
+    raise it listed still listed, first; any raise added for a control
+    timeline not answered before -- the first identity's only where none was
+    listed -- and nothing written where none was added. Nothing when it
+    stands."""
+    data, owner, unread = floor_data(said)
+    if data is None:
+        return [unread]
+    held = FLOOR_HELD if held is None else held
+    left = [] if owner == release else [f"the generation floor is {owner or 'no'} release's, {release}'s wanted"]
+    raises, before = floor_raises(data), floor_raises(held)
+    if raises is None or before is None:
+        return left + [f"the generation floor's raises do not read ({data.get('raises')!r})"]
     try:
-        item = json.loads(said)
+        floor, was = int(data.get("floor", "")), int(held.get("floor", ""))
     except ValueError:
-        return [f"the generation floor not read: {said.strip()[-160:] or 'nothing said'}"]
-    data, owner = item.get("data") or {}, item.get("metadata", {}).get("annotations", {}).get(
-        "meta.helm.sh/release-name")
-    left = [f"the generation floor holds {key} {data.get(key)!r}, {value!r} written"
-            for key, value in FLOOR_HELD.items() if data.get(key) != value]
-    if owner != release:
-        left.append(f"the generation floor is {owner or 'no'} release's, {release}'s wanted")
+        return left + [f"the generation floor holds floor {data.get('floor')!r}, {held.get('floor')!r} written"]
+    if floor < was:
+        left.append(f"the generation floor lowered: {floor}, {was} written")
+    if len(before) < FLOOR_KEPT and raises[:len(before)] != before:
+        left.append(f"a raise the floor listed is gone: {before} held, {raises[:len(before)]} now")
+    added = raises[len(before):]
+    if not added:
+        left += [f"the generation floor holds {key} {data.get(key)!r}, {value!r} written, and no raise added"
+                 for key, value in held.items() if key != "raises" and data.get(key) != value]
+    answered = [r.get("database_identity") for r in before if r.get("cause") in (FIRST_IDENTITY, NEW_TIMELINE)]
+    for at, raise_ in enumerate(added):
+        first = not answered and at == 0
+        if raise_.get("cause") != (FIRST_IDENTITY if first else NEW_TIMELINE):
+            left.append(f"a raise added with cause {raise_.get('cause')!r}, "
+                        f"{FIRST_IDENTITY if first else NEW_TIMELINE!r} wanted: {raise_}")
+        if raise_.get("database_identity") in answered:
+            left.append(f"raised again for an identity answered already: {raise_}")
+        answered.append(raise_.get("database_identity"))
+    if raises and floor < max(int(r.get("generation", 0)) for r in raises):
+        left.append(f"the generation floor {floor} is below a raise it lists")
     return left
 
 
 def floor_asked(namespace, full, write=False, run=subprocess.run):
     """The floor's ConfigMap (`<full>-generation-floor`) as the API answers
-    it, JSON; with `write`, FLOOR_HELD merged into its data first. What
-    kubectl said instead, where it did not answer."""
+    it, JSON; with `write`, FLOOR_HELD merged into its data first where no
+    raise wrote it yet (no `floor` key: no member with a lease started on
+    this chart). What kubectl said instead, where it did not answer."""
     name = f"{full}-generation-floor"
-    if write:
+
+    def got():
+        done = run(["kubectl", "--namespace", namespace, "get", "configmap", name, "-o", "json"],
+                   capture_output=True, text=True, errors="replace")
+        return done.stdout if done.returncode == 0 else done.stderr
+    said = got()
+    data, _, _ = floor_data(said)
+    if write and data is not None and "floor" not in data:
         done = run(["kubectl", "--namespace", namespace, "patch", "configmap", name, "--type", "merge", "-p",
                     json.dumps({"data": FLOOR_HELD})], capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             return done.stderr
-    done = run(["kubectl", "--namespace", namespace, "get", "configmap", name, "-o", "json"],
-               capture_output=True, text=True, errors="replace")
-    return done.stdout if done.returncode == 0 else done.stderr
+        said = got()
+    return said
 
 
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
@@ -1244,11 +1318,39 @@ def self_test():
           "the floor gone")
     ran = []
 
-    def patched(args, **_):
-        ran.append(args[3])
-        return Answered(json.dumps(kept_floor))
-    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=patched), "trial") == []
-          and ran == ["patch", "get"], True, "written, then read")
+    def asked(data):
+        def run(args, **_):
+            ran.append(args[3])
+            return Answered(json.dumps({**kept_floor, "data": data}))
+        return run
+    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=asked({})), "trial") != []
+          and ran == ["get", "patch", "get"], True, "an empty floor written, then read")
+    # The first leased start's raise (M2 6.4): 1 to 2, the floor not written over.
+    one = {"generation": 2, "cause": FIRST_IDENTITY, "database_identity": "73/00000001", "by": "c", "at": "t"}
+    leased = {"floor": "2", "deployment": "DEP-1", "raises": json.dumps([one])}
+    ran.clear()
+    said = floor_asked("ns", "trial-meridian-runtime", write=True, run=asked(leased))
+    holds(ran == ["get"], True, "a floor a raise wrote is not written over")
+    held = floor_data(said)[0]
+    holds(floor_first_raised(held), False, "the first leased start raised for the first identity, 1 to 2")
+    holds(bool(floor_first_raised({**held, "raises": "[]"})), True, "no raise at a leased start")
+    holds(bool(floor_first_raised({**held, "raises": json.dumps([{**one, "cause": NEW_TIMELINE}])})), True,
+          "the first raise said as a timeline's")
+    stands = lambda data: floor_stands(json.dumps({**kept_floor, "data": data}), "trial", held)
+    holds(stands(leased), False, "the second upgrade on the identity answered raises nothing")
+    newer = {**one, "generation": 3, "cause": NEW_TIMELINE, "database_identity": "73/00000002"}
+    holds(stands({**leased, "floor": "3", "raises": json.dumps([one, newer])}), False,
+          "a raise for a new control timeline since, added")
+    holds(bool(stands({**leased, "floor": "3", "raises": json.dumps([one, {**newer, "database_identity":
+          "73/00000001"}])})), True, "raised again for the identity answered")
+    holds(bool(stands({**leased, "floor": "3", "raises": json.dumps([one, {**newer, "cause": FIRST_IDENTITY}])})),
+          True, "a second first identity")
+    holds(bool(stands({**leased, "raises": json.dumps([newer])})), True, "the first raise gone")
+    holds(bool(stands({**leased, "floor": "1"})), True, "lowered below a raise it lists")
+    holds(bool(stands({**leased, "deployment": "DEP-2"})), True, "written with no raise added")
+    holds(floor_stands(json.dumps({**kept_floor, "data": {**FLOOR_HELD, "floor": "2", "deployment": "DEP-1",
+          "raises": json.dumps([one])}}), "trial"), False,
+          "the harness's floor, then a leased start's first raise, under the first identity")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,

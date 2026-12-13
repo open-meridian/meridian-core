@@ -702,16 +702,29 @@ def moved_by_the_upgrade(s, before, ask=psql, what=""):
     return {store: (now[store], ask(rollout.migrations_sql(store))) for store in moved}
 
 
+# The generation floor as each arm's write left it, by (namespace, fullname).
+FLOOR_WRITTEN = {}
+
+
 def floor_held(s, what, written=False, namespace=None, full=None, release=None):
     """The generation floor, where this checkout's chart carries it
-    (rollout.floor_carried): written now if `written`, and held to standing
-    with its data, its release's. Nothing where the chart has none."""
+    (rollout.floor_carried): written now if `written` -- where no member
+    with a lease raised it yet; where one did, its raise for the first
+    identity is held to (1 to 2, its first entry) -- and held to standing
+    against what was written, its release's (rollout.floor_stands). Nothing
+    where the chart has none."""
     if not rollout.floor_carried(CHART):
         return
-    said = rollout.floor_asked(namespace or NAMESPACE, full or FULL, write=written)
-    left = rollout.floor_stands(said, release or RELEASE)
-    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing, "
-            f"{rollout.FLOOR_HELD} ({'; '.join(left) or 'as written'})")
+    where = (namespace or NAMESPACE, full or FULL)
+    said = rollout.floor_asked(*where, write=written)
+    left = []
+    if written:
+        FLOOR_WRITTEN[where] = rollout.floor_data(said)[0]
+        if FLOOR_WRITTEN[where] and "raises" in FLOOR_WRITTEN[where]:
+            left += rollout.floor_first_raised(FLOOR_WRITTEN[where])
+    left += rollout.floor_stands(said, release or RELEASE, FLOOR_WRITTEN.get(where))
+    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
+            f"({'; '.join(left) or 'as written'})")
 
 
 def none_serving(moved, namespace=None):
