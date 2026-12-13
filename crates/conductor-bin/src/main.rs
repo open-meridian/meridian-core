@@ -271,6 +271,11 @@ fn run() -> Result<(), String> {
                             format!("the configuration store could not adopt its epoch: {failed}")
                         })
                     },
+                    || {
+                        postgres.head_epoch().map(|_| ()).map_err(|failed| {
+                            format!("the configuration store's database: {failed}")
+                        })
+                    },
                     |by| {
                         postgres.take_over(by).map_err(|failed| {
                             format!("the configuration store could not take over: {failed}")

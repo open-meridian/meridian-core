@@ -420,6 +420,11 @@ fn run() -> Result<(), String> {
                     meridian_bor::Store::adopt(record.as_ref())
                         .map_err(|failed| format!("the book could not adopt its epoch: {failed}"))
                 },
+                || {
+                    meridian_bor::Store::head_epoch(record.as_ref())
+                        .map(|_| ())
+                        .map_err(|failed| format!("the book's database: {failed}"))
+                },
                 |by| {
                     meridian_bor::Store::take_over(record.as_ref(), by)
                         .map_err(|failed| format!("the book could not take over: {failed}"))

@@ -1079,10 +1079,14 @@ impl Holding {
     /// Where it takes its seat through the ownership record, the seat is
     /// taken first (M2 4.1 step 1): `take_over` is handed the record's token
     /// to raise to, and is not called where the take was refused or is not
-    /// settled -- this member takes nothing. Blocking: the store is read.
-    pub fn epoch<A, T>(&self, adopt: A, take_over: T) -> Result<u64, String>
+    /// settled -- this member takes nothing. The seat is taken only once
+    /// `reach` proves a live connection to the store's database (4.1 step
+    /// 1, 4.1.1(a)): one that cannot reach it takes nothing. Blocking: the
+    /// store is read.
+    pub fn epoch<A, R, T>(&self, adopt: A, reach: R, take_over: T) -> Result<u64, String>
     where
         A: FnOnce() -> Result<u64, String>,
+        R: FnOnce() -> Result<(), String>,
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
@@ -1095,7 +1099,7 @@ impl Holding {
             at_ns: now_ns(),
             token: None,
         };
-        let by = self.seated(by)?;
+        let by = self.seated_once_reached(by, reach)?;
         let epoch = take_over(&by)?;
         tracing::info!(
             component = self.component,
@@ -1104,6 +1108,29 @@ impl Holding {
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
         Ok(epoch)
+    }
+
+    /// `by` seated ([`Self::seated`]) once `reach` proves a live connection
+    /// to the store's database (M2 4.1 step 1, 4.1.1(a); review-b1-pr2
+    /// A-F3): where it does not, the record is not called -- a database down
+    /// for everyone moves no seat and writes no `change` row, however often
+    /// the member starts again.
+    fn seated_once_reached<R>(
+        &self,
+        by: meridian_changes::TookOver,
+        reach: R,
+    ) -> Result<meridian_changes::TookOver, String>
+    where
+        R: FnOnce() -> Result<(), String>,
+    {
+        reach().map_err(|failed| {
+            format!(
+                "{} took nothing: its store's database is not reached, and a seat is taken only \
+                 while it is: {failed}",
+                self.component
+            )
+        })?;
+        self.seated(by)
     }
 
     /// `by` with its seat's token, for a writer that took its lease: its

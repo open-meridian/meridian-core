@@ -4332,3 +4332,44 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
     let passed = holding("launcher").seated(by).expect("no seat to take");
     assert_eq!(passed.token, None);
 }
+
+/// M2 4.1 step 1, 4.1.1(a) (review-b1-pr2 A-F3): a writer takes its seat
+/// only while it reaches its store's database. One that cannot takes
+/// nothing: the record is not called, so a database down for everyone moves
+/// no seat and writes no `change` row on any restart.
+#[test]
+fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
+    let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = std::sync::Arc::clone(&called);
+    let seat = meridian_changes::seat::Seat {
+        store: "seat-test-reach".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let seats = crate::record::Seats::through(seat, move || {
+        counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("the record: not in this test".to_string())
+    });
+    let holding = Holding {
+        elector: None,
+        component: "seat-test-reach",
+        why: "the writer's lease lapsed",
+        previous: String::new(),
+        serving_on: ServingOn::default(),
+        seats: Some(seats),
+        holder: "seat-test-c_1".into(),
+    };
+    let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
+    let said = holding
+        .seated_once_reached(
+            by,
+            || Err("the store's database: connection refused".into()),
+        )
+        .expect_err("the store's database not reached");
+    assert_eq!(
+        called.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the record was called to take the seat: {said}"
+    );
+    assert!(said.contains("connection refused"), "{said}");
+}

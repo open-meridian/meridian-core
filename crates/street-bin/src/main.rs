@@ -139,6 +139,12 @@ fn run() -> Result<(), String> {
                         format!("the street store could not adopt its epoch: {failed}")
                     })
                 },
+                || {
+                    postgres
+                        .head_epoch()
+                        .map(|_| ())
+                        .map_err(|failed| format!("the street store's database: {failed}"))
+                },
                 |by| {
                     postgres
                         .take_over(by)

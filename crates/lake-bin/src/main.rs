@@ -443,6 +443,12 @@ fn run() -> Result<(), String> {
                         .adopt()
                         .map_err(|failed| format!("the lake could not adopt its epoch: {failed}"))
                 },
+                || {
+                    store
+                        .head_epoch()
+                        .map(|_| ())
+                        .map_err(|failed| format!("the lake's database: {failed}"))
+                },
                 |by| {
                     store
                         .take_over(by)
