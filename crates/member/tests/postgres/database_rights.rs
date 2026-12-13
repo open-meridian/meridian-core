@@ -292,6 +292,23 @@ fn migrate_saying(
     serving: &str,
     more: &[(&str, &str)],
 ) -> String {
+    let (exited, said) = migrate_ending(binary, variable, migrating, serving, more);
+    assert!(
+        exited.success(),
+        "{binary} migrate exited {exited}:\n{said}"
+    );
+    said
+}
+
+/// `binary migrate`, as [`migrate_saying`] runs it: how it exited, and what
+/// it said.
+fn migrate_ending(
+    binary: &str,
+    variable: &str,
+    migrating: &str,
+    serving: &str,
+    more: &[(&str, &str)],
+) -> (std::process::ExitStatus, String) {
     let log = std::env::temp_dir().join(format!(
         "rights-{}-{}.log",
         std::process::id(),
@@ -322,11 +339,7 @@ fn migrate_saying(
     };
     let said = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
-    assert!(
-        exited.success(),
-        "{binary} migrate exited {exited}:\n{said}"
-    );
-    said
+    (exited, said)
 }
 
 /// (kind, object, owner) for every object the table's kinds name.
@@ -920,5 +933,94 @@ fn the_conductors_migrate_makes_the_logins_before_it_narrows_the_record() {
     assert!(
         made.is_some() && narrowed.is_some() && made < narrowed,
         "the logins made ({made:?}) before the record narrowed ({narrowed:?}):\n{said}"
+    );
+}
+
+/// A serving role of this test's own on a deployed database, as a database
+/// somebody else runs has one: a login that may not create, a member of
+/// `meridian_app` (so it is granted what the migrations made), with a
+/// password no component's login has -- so each component's own login is
+/// refused there, as one its administrator has not made is. Dropped with
+/// what it holds.
+struct Elsewhere {
+    name: String,
+    database: String,
+}
+
+impl Elsewhere {
+    const PASSWORD: &'static str = "elsewhere-test";
+
+    fn made(deployed: &Deployed) -> Self {
+        let name = format!("rights_elsewhere_{}", std::process::id());
+        let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+        admin
+            .execute("SELECT pg_advisory_lock(7351042)", &[])
+            .expect("the provisioning lock");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD '{}' NOSUPERUSER IN ROLE {SERVING}",
+                Self::PASSWORD
+            ))
+            .unwrap();
+        admin
+            .execute("SELECT pg_advisory_unlock(7351042)", &[])
+            .expect("the provisioning lock let go");
+        Self {
+            name,
+            database: deployed.made.name.clone(),
+        }
+    }
+
+    /// The deployed database's URL, as this role.
+    fn url(&self, deployed: &Deployed) -> String {
+        deployed
+            .serving
+            .replacen(SERVING, &self.name, 1)
+            .replacen(SERVING_PASSWORD, Self::PASSWORD, 1)
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let on = |database: &str| {
+            let (server, _) = base_url().rsplit_once('/').map(|(s, d)| (s.to_string(), d.to_string())).unwrap();
+            postgres::Client::connect(&format!("{server}/{database}"), postgres::NoTls)
+        };
+        if let Ok(mut there) = on(&self.database) {
+            let _ = there.batch_execute(&format!("DROP OWNED BY {}", self.name));
+        }
+        if let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) {
+            let _ = admin.execute("SELECT pg_advisory_lock(7351042)", &[]);
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.name));
+            let _ = admin.execute("SELECT pg_advisory_unlock(7351042)", &[]);
+        }
+    }
+}
+
+/// The external database's migrate (debug-245-r2 cause 4; the coordinator
+/// and the CTO, 2026-12-13): on a database somebody else runs, where the
+/// conductor's own login is not made, its migrate's seed runs as the
+/// serving role, which holds no seat; it stops, and says by name which
+/// login is missing and the SQL its administrator runs, naming the serving
+/// role it was given -- not a bare permission error after a silent minute.
+#[test]
+fn a_seat_holders_seed_without_its_own_login_stops_by_name() {
+    let deployed = deployed("elsewhere");
+    let elsewhere = Elsewhere::made(&deployed);
+    let serving = elsewhere.url(&deployed);
+    let (exited, said) = migrate_ending(
+        &crate::binary("meridian-conductor"),
+        "MERIDIAN_CONFIG_DATABASE_URL",
+        &deployed.migrating,
+        &serving,
+        &[("MERIDIAN_CONTROL_DATABASE_URL", &serving)],
+    );
+    assert!(!exited.success(), "the seed as the serving role took a seat:\n{said}");
+    assert!(
+        said.contains("meridian_conductor")
+            && said.contains("CREATE ROLE meridian_conductor LOGIN")
+            && said.contains(&format!("IN ROLE {}", elsewhere.name)),
+        "the migrate names the conductor's login and the SQL that makes it, as a member of \
+         the serving role it was given:\n{said}"
     );
 }

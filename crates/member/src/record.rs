@@ -125,6 +125,16 @@ impl Seats {
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<Token, String> {
         meridian_changes::seat::take(&|| self.looked(), &self.seat, holder, why)
+            .map_err(|failed| self.named(failed))
+    }
+
+    /// `failed`, named where this member's sessions hold no seat
+    /// ([`named`]), asked on a session of its own.
+    fn named(&self, failed: String) -> String {
+        match (self.open)() {
+            Ok(mut client) => named(&mut client, &self.seat.store, failed),
+            Err(_) => failed,
+        }
     }
 
     /// Whether this member's writer-group count is not the record's for its
@@ -138,13 +148,27 @@ impl Seats {
     /// standby raises nothing before it holds the lease.
     pub fn newer(&self) -> Result<bool, String> {
         let mut client = (self.open)()?;
-        let now = meridian_changes::seat::now(&mut client, &self.seat)?;
+        let now = meridian_changes::seat::now(&mut client, &self.seat)
+            .map_err(|failed| named(&mut client, &self.seat.store, failed))?;
         Ok(now.writer_groups != Some(self.seat.writer_groups))
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
     pub fn take_again(&self, holder: &str, why: &str) -> Result<Token, String> {
         meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why)
+            .map_err(|failed| self.named(failed))
+    }
+}
+
+/// `failed`, a call on the record that failed for `component`, named where
+/// `client`'s session holds no seat (the coordinator and the CTO,
+/// 2026-12-13): its own login not made on a database somebody else runs,
+/// so the serving role stands in, with the SQL that makes it; or made
+/// after the last migrate. As it was otherwise.
+fn named(client: &mut postgres::Client, component: &str, failed: String) -> String {
+    match meridian_changes::serving::seat_holder_refused(client, component) {
+        Some(refused) => format!("{refused} ({failed})"),
+        None => failed,
     }
 }
 
@@ -153,8 +177,10 @@ impl Seats {
 /// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
 /// login. Nothing where the URL is unset, said once. A seed refused -- a
-/// group past the count, an epoch at the ceiling -- stops the migration, by
-/// name; and so does a pointer head with no open head anywhere, decided by
+/// group past the count, an epoch at the ceiling, a session holding no
+/// seat because the component's own login is not made ([`named`]) --
+/// stops the migration, by name; and so does a pointer head with no open
+/// head anywhere, decided by
 /// the store's last container once every database has seeded. Answers the
 /// record's generation after, which the store then stamps on its heads
 /// still at 0 (M2 2.5, 3.1); none where the URL is unset.
@@ -182,7 +208,8 @@ pub fn seed_from_env(
             writer_group: *group,
             writer_groups,
         };
-        let seeded = meridian_changes::seat::seed(&mut client, &seat, *epoch)?;
+        let seeded = meridian_changes::seat::seed(&mut client, &seat, *epoch)
+            .map_err(|failed| named(&mut client, component, failed))?;
         tracing::info!(
             component,
             writer_group = group,
