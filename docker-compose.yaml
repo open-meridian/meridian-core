@@ -794,11 +794,18 @@ services:
     networks: [meridian]
 
   # The database the wizard is going to be told about: two roles, one that may
-  # create a table and one that may not.
+  # create a table and one that may not. And, on the external route, each
+  # component's login beside them, made as first run tells the database's
+  # administrator to (`serving::logins_sql`; INSTALL.md): first run refuses
+  # a database somebody else runs while a seat holder's is missing. Not on
+  # the brought route, whose logins first run makes itself: made here they
+  # would be found there, and nothing would say it had made them.
   fr-database:
     profiles: [first-run]
     image: postgres:17-alpine
     entrypoint: ["/bin/sh", "-c"]
+    environment:
+      E2E_DB_ROUTE: ${E2E_DB_ROUTE:-external}
     command:
       - |
         set -e
@@ -811,6 +818,14 @@ services:
           -c "revoke create on schema public from public" \
           -c "grant usage on schema public to firstrun_app" \
           -c "grant create, usage on schema public to firstrun_migrate"
+        if [ "$$E2E_DB_ROUTE" = external ]; then
+          for login in lake bor instrument street conductor dashboard; do
+            psql -h core-postgres -U meridian -d firstrun -v ON_ERROR_STOP=1 \
+              -c "CREATE ROLE meridian_$$login LOGIN PASSWORD 'first-run-dev-only' IN ROLE firstrun_app" \
+              -c "ALTER ROLE meridian_$$login SET statement_timeout = '5s'" \
+              -c "ALTER ROLE meridian_$$login SET jit = off"
+          done
+        fi
     depends_on:
       postgres:
         condition: service_healthy
