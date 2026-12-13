@@ -543,7 +543,7 @@ pub async fn call(app: &Admin, caller: &Caller, spec: &Spec, arguments: Value) -
                 account_id: text(top, "account_id", "", true, &mut problems),
                 target_partition: text(top, "target_partition", "", true, &mut problems),
                 reason: text(top, "note", "", true, &mut problems),
-                idempotency_key: String::new(),
+                idempotency_key: crate::act_key(),
             };
             check_note(&request.reason, &mut problems);
             if !problems.is_empty() {

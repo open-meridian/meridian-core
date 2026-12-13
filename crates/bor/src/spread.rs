@@ -643,6 +643,7 @@ impl Store for Spread {
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &crate::store::Caller,
         shard: Option<&crate::store::ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
@@ -673,7 +674,7 @@ impl Store for Spread {
             // A move's open in this database, the account closed in another:
             // everything that one holds of it copied here first (step 3d;
             // section 6.4, "a move between databases copies the data").
-            if crate::moves::is_open_key(idempotency_key) {
+            if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d)?;
             }
             match store.act_stamped(
@@ -681,6 +682,7 @@ impl Store for Spread {
                 message_id,
                 idempotency_key,
                 request,
+                caller,
                 shard,
                 decide,
             ) {

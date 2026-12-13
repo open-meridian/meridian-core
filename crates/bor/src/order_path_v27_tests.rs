@@ -535,3 +535,8 @@ async fn a_closed_lot_records_its_proceeds_on_each_relief() {
         .clone();
     assert_eq!(again.reliefs, lot.reliefs);
 }
+
+// ── M8 section 7: the kill gate ─────────────────────────────────────────────
+
+#[path = "kill_gate_tests.rs"]
+mod kill_gate;

@@ -776,6 +776,8 @@ async fn core_names_are_reserved_and_an_instance_id_names_one_plugin() {
         "conductor",
         "runtime",
         "launcher-1",
+        // M8 3.6: the sender the book's own acts are kept under.
+        "book",
     ] {
         let refused = launch(&bus, launching(name, &["custody"]))
             .await

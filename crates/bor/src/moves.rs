@@ -73,6 +73,12 @@ pub fn is_open_key(key: &str) -> bool {
     key.starts_with("account-open:")
 }
 
+/// Whether `key` is a move's open kept by the book itself (M8 3.6): a
+/// caller's key of the same shape is never taken for one.
+pub fn is_book_open(key: &str, sender: &str) -> bool {
+    is_open_key(key) && sender == crate::store::BOOK_SENDER
+}
+
 /// Whether `key` is shaped as a move's close or its open: the book's own
 /// keys, which no caller's command is kept under.
 pub fn is_move_key(key: &str) -> bool {

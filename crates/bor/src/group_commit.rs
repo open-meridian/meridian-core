@@ -41,6 +41,8 @@ pub struct Command {
     pub message_id: String,
     pub idempotency_key: String,
     pub request: Vec<u8>,
+    /// Its sender and actor, as its key's match reads them (M8 3.2).
+    pub caller: crate::store::Caller,
     /// Its plugin shard and epoch as its sidecar stamped it (step 3d,
     /// checkpoint 5, item 32): checked in its batch's transaction.
     pub shard: Option<meridian_changes::shard_fence::ShardStamp>,
@@ -298,6 +300,7 @@ mod tests {
             message_id: String::new(),
             idempotency_key: String::new(),
             request: vec![0; bytes],
+            caller: crate::store::Caller::book(),
             shard: None,
             nowhere_else: false,
         }

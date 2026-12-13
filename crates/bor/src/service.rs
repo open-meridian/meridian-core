@@ -295,6 +295,8 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         connectivity_allowed: meta.connectivity_allowed,
         connectivity_demo: meta.connectivity_demo,
         message_id: meta.message_id,
+        idempotency_key: String::new(),
+        old_key_forms: Vec::new(),
         instance_id: meta.publisher_instance_id,
         acting_for: meta.acting_for_subject,
         acting_through_delegation: meta.acting_through_delegation,
@@ -311,6 +313,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         records: Default::default(),
         reference_unavailable: false,
         control_sequence: 0,
+        control: Default::default(),
         account_marks: Default::default(),
         members: Default::default(),
         local_record_orders: None,
@@ -650,31 +653,55 @@ pub(crate) fn command_store(
     reply_type: &str,
     decide: &Deciding<'_>,
 ) -> Result<(String, Vec<u8>), StoreError> {
-    // A move's close and its open are the book's own acts, kept by their
-    // own keys; the open is the one act an account between the two takes
-    // (section 6.8). No caller's command is kept under a key of either
-    // shape (the reviews of #149, 2026-11-24).
-    if crate::moves::is_move_key(idempotency_key) {
+    // The book's own acts are kept by keys of their own shapes, under the
+    // sender `book` (M8 3.6): a move's close and open, a booking's posts and
+    // children, the control journal's records. No caller's command is kept
+    // under one (the reviews of #149, 2026-11-24).
+    if crate::store::is_book_key(idempotency_key) {
         return Err(StoreError::Malformed {
             fields: vec!["idempotency_key".into()],
-            words: "idempotency_key begins account-move: or account-open:, which the book keeps for an account's move: choose another".into(),
+            words: format!(
+                "idempotency_key begins one of {}, which the book keeps for its own acts: \
+                 choose another",
+                crate::store::BOOK_KEY_SHAPES.join(", ")
+            ),
         });
     }
-    ctx.control_sequence = store
-        .heads()?
-        .get(crate::store::CONTROL_PARTITION)
-        .copied()
-        .unwrap_or(0);
+    // No caller sends as the book (M8 3.6): its own acts are kept under
+    // that sender, which a caller's would otherwise read as the book's.
+    if ctx.instance_id == crate::store::BOOK_SENDER {
+        return Err(StoreError::Malformed {
+            fields: vec!["publisher_instance_id".into()],
+            words: format!(
+                "`{}` is the sender the book keeps its own acts under, which no caller sends as",
+                crate::store::BOOK_SENDER
+            ),
+        });
+    }
+    ctx.idempotency_key = idempotency_key.to_string();
+    // A covered act's entry records the control sequence its gate read
+    // (M8 7.2; K9): the last its `~control` book applied, and a missing head
+    // refused it. Every other act records the head in force.
+    ctx.control_sequence = match &ctx.control {
+        crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
+        _ => store
+            .heads()?
+            .get(crate::store::CONTROL_PARTITION)
+            .copied()
+            .unwrap_or(0),
+    };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.
     let shard = envelope.meta.as_ref().and_then(|meta| {
         crate::store::ShardStamp::of(&meta.publisher_instance_id, meta.shard, meta.shard_epoch)
     });
+    let caller = crate::store::Caller::of(&ctx);
     let acted = store.act_stamped(
         account_id,
         &ctx.message_id,
         idempotency_key,
         &envelope.payload,
+        &caller,
         shard.as_ref(),
         &mut |book, head| {
             let (made, reply) = decide(book, head, &ctx)?;
@@ -831,7 +858,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                     &envelope,
                     ctx.clone(),
                     account,
-                    "",
+                    &request.idempotency_key,
                     "meridian.v1.ProposeLifecycleEventsReply",
                     &|book, head, ctx| {
                         let made = crate::lifecycle::propose(book, head, ctx, &mine)?;
@@ -907,7 +934,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.ReleaseLifecycleEventReply",
                 &|book, head, ctx| {
                     let made = crate::lifecycle::release(book, head, ctx, &request)?;
@@ -1278,7 +1305,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &request.account_id,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AccountAttributeReply",
                 &|book, head, ctx| {
                     let made = decide::set_attribute(book, head, ctx, &request)?;

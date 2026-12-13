@@ -893,3 +893,68 @@ fn a_share_is_exact_where_it_ends_and_half_even_where_it_does_not() {
         e("0.02")
     );
 }
+
+/// T2: a proposal and a release, each re-sent after a lost reply under its
+/// key, post once and are answered as the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_or_a_release_re_sent_after_a_lost_reply_posts_once() {
+    let (bus, store) = wired();
+    open(&bus).await;
+    let entries = || store.journal(ACC).unwrap().len();
+    let variation = LifecycleEvent {
+        instrument_id: ES.into(),
+        kind: LifecycleEventKind::SettlementVariation as i32,
+        quantity: d("1"),
+        event_date: "2026-09-09".into(),
+        deliveries: vec![],
+        cash: usd("-625.00"),
+        settlement_price: usd("5787.50"),
+        external_event_id: String::new(),
+        ..exercise()
+    };
+    let proposing = ProposeLifecycleEventsRequest {
+        events: vec![variation],
+        idempotency_key: "propose-1".into(),
+    };
+    let before = entries();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        answers.push(
+            send(
+                &bus,
+                PROPOSE_LIFECYCLE_EVENTS,
+                "meridian.v1.ProposeLifecycleEventsRequest",
+                &proposing,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert!(answers[1] == answers[0], "the proposal's re-send");
+    assert_eq!(entries(), before + 1, "one proposal");
+    let proposed = ProposeLifecycleEventsReply::decode(&answers[0][..])
+        .unwrap()
+        .events;
+    let releasing = ReleaseLifecycleEventRequest {
+        event_id: proposed[0].event_id.clone(),
+        note: "the FCM reports variation only as cash".into(),
+        idempotency_key: "release-1".into(),
+    };
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        answers.push(
+            send(
+                &bus,
+                RELEASE_LIFECYCLE_EVENT,
+                "meridian.v1.ReleaseLifecycleEventRequest",
+                &releasing,
+                Some(PERSON),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert!(answers[1] == answers[0], "the release's re-send");
+    assert_eq!(entries(), before + 2, "one release");
+}

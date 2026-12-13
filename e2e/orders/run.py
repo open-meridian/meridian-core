@@ -28,10 +28,12 @@ no brokerage, no paper account, no trading API of any kind is reached.
    quantity change, REFUSAL_REASON_ORDER_STATE.
 7. A stop: a working placement of 200; a deployment admin's stop on the
    venue's plugin; the venue cancels at once, reporting the cancel as a fact
-   naming the stop, then the venue's confirmation; the book refuses nothing,
-   and the order is back to released. A new placement under the stop is
-   sent to the venue, which holds it back. The desk heard the stop. A
-   plugin's admin may not lift it from All accounts.
+   naming the stop, then the venue's confirmation; the book cancels nothing
+   and records the venue's cancel, and the order is back to released. A new
+   placement under the stop is refused by the book,
+   REFUSAL_REASON_TRADING_INSTRUCTION, and leaves no entry: the venue hears
+   none. The desk heard the stop. A plugin's admin may not lift it from All
+   accounts.
 8. Unplaced facts: an execution naming a placement nobody holds, kept in
    the account its code maps to; one whose code nobody mapped, kept naming
    no account and counted on the venue's admin view.
@@ -327,11 +329,19 @@ def run():
     must(stopped["committed"] == "0", f"step 7, nothing committed after the stop: {stopped}")
     until(30, lambda: "TRADING_INSTRUCTION_VALUE_STOP" in page("desk", "write", "/heard")["instructions"],
           "step 7, the desk heard the stop")
-    held = page("desk", "write", f"/place?order={order4}&quantity=50&connectivity=venue&code={CODE}")
-    must(held.get("state") == "PLACEMENT_STATE_QUEUED", f"step 7, recorded, not refused: {held}")
-    until(30, lambda: [h for h in page("venue", "write", "/heard")["heard"]
-                       if h["placement_id"] == held["placement_id"] and "held back" in h.get("done", "")],
-          "step 7, the venue held the new placement back")
+    # The kill gate: a placement naming the stopped plugin is refused by the
+    # book and leaves no entry, so the venue hears nothing more.
+    placements_heard = lambda: {h["placement_id"] for h in page("venue", "write", "/heard")["heard"]}
+    heard_before = placements_heard()
+    under_stop = page("desk", "write", f"/place?order={order4}&quantity=50&connectivity=venue&code={CODE}")
+    must(refusal(under_stop).get("reason") == "REFUSAL_REASON_TRADING_INSTRUCTION"
+         and refusal(under_stop).get("status") == "FAILED_PRECONDITION",
+         f"step 7, a placement under the stop is refused by the book: {under_stop}")
+    after_refusal = order_of(orders(), order4)
+    must(after_refusal["state"] == "ORDER_STATE_RELEASED" and after_refusal["committed"] == "0",
+         f"step 7, the refused placement left no entry: {after_refusal}")
+    must(placements_heard() == heard_before,
+         "step 7, the venue heard no placement under the stop")
     runner("instruction", "active", "--all", "--as", "ben",
            "--expect-refused", "plugin's admin", "note=Lift it.")
 
@@ -660,7 +670,7 @@ def run():
           "its pending settlement, the unlinked connectivity plugin hearing nothing; a child order "
           "released within its parent, its fill the parent's; a release outside the desk's write "
           "scope denied with no code; a stop's cancel reported by the venue at once and recorded, "
-          "a placement under it held back by the venue, a plugin admin refused All accounts; two "
+          "a placement under it refused by the book, a plugin admin refused All accounts; two "
           "unplaced facts, one naming no account and counted on the venue's admin view; two "
           "venue-originated fills waiting unmatched, one accepted to a new order at filled, one "
           "answered DK by the ems's tool, the venue hearing both, a later fill waiting on its own; "

@@ -285,6 +285,424 @@ async fn the_journal_refuses_an_update_or_a_delete() {
     });
 }
 
+/// The journal takes an entry's sender once, where it was empty (M8 3.8
+/// step 2), and refuses every other change of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_journal_refuses_a_sender_changed_once_it_is_kept() {
+    let (bus, _) = wired();
+    let account = unique("ACC");
+    open(&bus, &account, "INS-AAPL").await;
+    blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        let kept: String = client
+            .query_one(
+                "SELECT sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(kept, "operations-test-1");
+        for statement in [
+            "UPDATE book_entry SET sender = 'operations-test-2' WHERE account_id = $1",
+            "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+        ] {
+            let refused = client.execute(statement, &[&account]).unwrap_err();
+            assert!(
+                format!("{refused:?}").contains("append-only"),
+                "{statement}: {refused:?}"
+            );
+        }
+    });
+}
+
+/// M8 3.8 step 3: an entry kept before its sender was takes it from its
+/// cause's instance, once; one whose cause names none is left empty, a gap.
+/// Planted as the upgrade finds them: the sender empty, with the journal's
+/// trigger off for the planting session alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() {
+    // The gap is planted by emptying a cause, which its digest covers: no
+    // rebuild runs until it is put back.
+    let _alone = blocking(rebuilding);
+    let (bus, store) = wired();
+    let (named, unnamed) = (unique("ACC"), unique("ACC"));
+    open(&bus, &named, "INS-AAPL").await;
+    open(&bus, &unnamed, "INS-AAPL").await;
+    let sender_of = |account: &str| -> String {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .query_one(
+                "SELECT sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let (cause, sender): (Vec<u8>, String) = blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        let row = client
+            .query_one(
+                "SELECT cause, sender FROM book_entry WHERE account_id = $1",
+                &[&unnamed],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    });
+    let planted = |sql: &str, account: &str, cause: Option<&[u8]>| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        match cause {
+            None => client.execute(sql, &[&account]),
+            Some(cause) => client.execute(sql, &[&account, &cause]),
+        }
+        .unwrap();
+    };
+    blocking(|| {
+        planted(
+            "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+            &named,
+            None,
+        );
+        planted(
+            "UPDATE book_entry SET sender = '', cause = $2 WHERE account_id = $1",
+            &unnamed,
+            Some(&[][..]),
+        );
+    });
+    let filled = blocking(|| {
+        let first = (
+            store.backfill_senders(Some(std::slice::from_ref(&named)), 1, BOOK_MEMBER),
+            store.backfill_senders(Some(std::slice::from_ref(&unnamed)), 1, BOOK_MEMBER),
+        );
+        let senders = (sender_of(&named), sender_of(&unnamed));
+        let again = (
+            store.backfill_senders(Some(std::slice::from_ref(&named)), 1, BOOK_MEMBER),
+            store.backfill_senders(Some(std::slice::from_ref(&unnamed)), 1, BOOK_MEMBER),
+        );
+        (first, senders, again)
+    });
+    // Put back as it was kept before any assertion, so the shared book
+    // replays whatever they find.
+    blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        client
+            .execute(
+                "UPDATE book_entry SET sender = $2, cause = $3 WHERE account_id = $1",
+                &[&unnamed, &sender, &cause],
+            )
+            .unwrap();
+    });
+    let ((named_filled, unnamed_filled), senders, (named_again, unnamed_again)) = filled;
+    assert_eq!(named_filled.unwrap(), (1, 0, 0));
+    assert_eq!(
+        unnamed_filled.unwrap(),
+        (0, 1, 0),
+        "no instance in its cause: a gap"
+    );
+    assert_eq!(senders, ("operations-test-1".to_string(), String::new()));
+    // Run again: nothing more to fill, the gap still named.
+    assert_eq!(named_again.unwrap(), (0, 0, 0));
+    assert_eq!(unnamed_again.unwrap(), (0, 1, 0));
+}
+
+/// The book member's instance, as a backfill is told it: not the test bus's,
+/// whose commands are a plugin's here.
+const BOOK_MEMBER: &str = "bor-1";
+
+/// An account's entries planted as the upgrade finds them: the sender
+/// empty, with the journal's trigger off for the planting session alone.
+fn planted_empty(account: &str) {
+    let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    client
+        .batch_execute("SET session_replication_role = replica")
+        .unwrap();
+    client
+        .execute(
+            "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+            &[&account],
+        )
+        .unwrap();
+}
+
+fn sender_of(account: &str) -> String {
+    let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    client
+        .query_one(
+            "SELECT sender FROM book_entry WHERE account_id = $1",
+            &[&account],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Review F10 (M8 3.8 step 3): the backfill gives `book` to the book's own
+/// entries -- a book-shaped key, or a cause naming the book member -- as the
+/// book keeps them from the expand on, never the member's instance; another
+/// sender's entry takes its own. The test bus stands for the book member
+/// here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_gives_the_books_own_entries_the_book_as_sender() {
+    let (bus, store) = wired();
+    let other = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(other.clone(), store.clone(), other.clock());
+    resolving_equities(&other);
+    let (own, theirs) = (unique("ACC-own"), unique("ACC-theirs"));
+    open(&bus, &own, "INS-AAPL").await;
+    open(&other, &theirs, "INS-AAPL").await;
+    let senders = blocking(|| {
+        planted_empty(&own);
+        planted_empty(&theirs);
+        let filled = store.backfill_senders(
+            Some(&[own.clone(), theirs.clone()]),
+            10,
+            "operations-test-1",
+        );
+        (filled, sender_of(&own), sender_of(&theirs))
+    });
+    assert_eq!(senders.0.unwrap(), (2, 0, 0));
+    assert_eq!(
+        (senders.1.as_str(), senders.2.as_str()),
+        ("book", "operations-test-2"),
+        "the book member's entry is the book's; another sender's its own"
+    );
+}
+
+/// Review F12 (M8 3.8 step 3; 1051): a row the backfill cannot read is left
+/// and counted, and the run goes on to every other account: one failure
+/// never ends the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_counts_a_row_it_cannot_read_and_goes_on() {
+    // An unreadable cause is planted, which its digest covers: no rebuild
+    // runs until it is put back.
+    let _alone = blocking(rebuilding);
+    let (bus, store) = wired();
+    let base = unique("ACC-bf");
+    let (bad, good) = (format!("{base}-a"), format!("{base}-b"));
+    open(&bus, &bad, "INS-AAPL").await;
+    open(&bus, &good, "INS-AAPL").await;
+    let cause: Vec<u8> = blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .query_one(
+                "SELECT cause FROM book_entry WHERE account_id = $1",
+                &[&bad],
+            )
+            .unwrap()
+            .get(0)
+    });
+    let put = |account: &str, cause: &[u8], sender: &str| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        client
+            .execute(
+                "UPDATE book_entry SET sender = $2, cause = $3 WHERE account_id = $1",
+                &[&account, &sender, &cause],
+            )
+            .unwrap();
+    };
+    let ran = blocking(|| {
+        put(&bad, &[0xff, 0xff], "");
+        planted_empty(&good);
+        let ran = store.backfill_senders(Some(&[bad.clone(), good.clone()]), 10, BOOK_MEMBER);
+        let senders = (sender_of(&bad), sender_of(&good));
+        // Put back as it was kept before any assertion, so the shared book
+        // replays whatever they find.
+        put(&bad, &cause, "operations-test-1");
+        (ran, senders)
+    });
+    assert_eq!(
+        ran.0.expect("the run goes on past a row it cannot read"),
+        (1, 1, 0)
+    );
+    assert_eq!(ran.1, (String::new(), "operations-test-1".to_string()));
+}
+
+/// Review F12 (M8 3.8 step 3, "under the partition lock per batch"): an
+/// account moved to another partition between the backfill's read of its
+/// partition and its lock is skipped and counted, never filled under the
+/// lock of a partition it has left; the next start fills it. In a database
+/// of its own, whose partition locks no other test waits on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_skips_an_account_moved_while_it_waited_for_the_lock() {
+    let (url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let account = unique("ACC-moving");
+    open(&bus, &account, "INS-AAPL").await;
+    let mut admin = blocking(|| postgres::Client::connect(&url, postgres::NoTls).unwrap());
+    // A second partition beside P0, as `bor.partitions` makes one (stage B);
+    // the account's entries planted as the upgrade finds them.
+    blocking(|| {
+        admin
+            .batch_execute(
+                "INSERT INTO book_partition_head (partition, sequence, epoch, origin)
+                 SELECT 'P1', 0, epoch, origin FROM book_partition_head WHERE partition = 'P0'",
+            )
+            .unwrap();
+        admin
+            .batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        admin
+            .execute(
+                "UPDATE book_entry SET sender = '' WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap();
+    });
+    let placed = |admin: &mut postgres::Client, partition: &str| {
+        admin
+            .execute(
+                "UPDATE book_account SET partition = $2 WHERE account_id = $1",
+                &[&account, &partition],
+            )
+            .unwrap();
+    };
+    let key = meridian_bor::postgres::partition_lock_key("P0");
+    blocking(|| admin.execute("SELECT pg_advisory_lock($1)", &[&key])).unwrap();
+    let running = {
+        let (store, account) = (Arc::clone(&store), account.clone());
+        std::thread::spawn(move || {
+            store.backfill_senders(Some(std::slice::from_ref(&account)), 10, BOOK_MEMBER)
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    blocking(|| loop {
+        let waiting: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND classid = ($1::bigint >> 32)::oid AND objid = ($1::bigint & 4294967295)::oid
+                   AND objsubid = 1",
+                &[&key],
+            )
+            .unwrap()
+            .get(0);
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the backfill never waited for its partition's lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
+    blocking(|| {
+        placed(&mut admin, "P1");
+        admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&key])
+            .unwrap();
+    });
+    let ran = running.join().unwrap();
+    let sender: String = blocking(|| {
+        admin
+            .query_one(
+                "SELECT sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap()
+            .get(0)
+    });
+    // A blocking client is dropped off the async runtime's workers.
+    blocking(|| drop(admin));
+    assert_eq!(ran.unwrap(), (0, 0, 1), "skipped and counted");
+    assert_eq!(sender, "", "not filled under a lock it no longer needs");
+    // The next start fills it, in the partition it is in now.
+    assert_eq!(
+        blocking(|| store.backfill_senders(Some(std::slice::from_ref(&account)), 10, BOOK_MEMBER))
+            .unwrap(),
+        (1, 0, 0)
+    );
+}
+
+/// T3, T5 (M8 3.2): a key's scope is (account, sender, key). Another
+/// sender's command under the same key is its own act and never sees the
+/// first's reply; the same command by another actor under one sender is
+/// refused, saying the actor differed; the same actor through another
+/// client is answered as the first was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_the_senders_and_its_actor_is_compared() {
+    let (bus, store) = wired();
+    let other = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(other.clone(), store.clone(), other.clock());
+    resolving_equities(&other);
+    let account = unique("ACC");
+    let request = opening(&account, "INS-AAPL");
+    let through = |client: &str| Stamp {
+        acting_for_subject: PERSON.to_string(),
+        acting_through_delegation: format!("DLG-{client}"),
+        acting_through_client: client.to_string(),
+        ..Default::default()
+    };
+    let call = |bus: Arc<Bus>, stamp: Stamp| {
+        let request = request.clone();
+        async move {
+            bus.call_stamped(
+                RECORD_OPENING_BALANCE,
+                "meridian.v1.RecordOpeningBalanceRequest",
+                request.encode_to_vec(),
+                None,
+                None,
+                &stamp,
+            )
+            .await
+            .map(|(_, payload)| payload)
+            .map_err(|failed| failed.to_string())
+        }
+    };
+    let first = call(bus.clone(), through("desk-app")).await.unwrap();
+    let again = call(bus.clone(), through("another-app")).await.unwrap();
+    assert_eq!(
+        again, first,
+        "the same actor, another client: already recorded"
+    );
+    let refused = call(
+        bus.clone(),
+        Stamp {
+            acting_for_subject: "https://directory.example.org|9931".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    let facts =
+        meridian_bus::refusal_facts(&refused[refused.find("[refusal-reason").unwrap_or(0)..])
+            .expect("the conflict's facts");
+    assert_eq!(
+        facts.kind,
+        Some(meridian_pb::v1::refusal_facts::Kind::IdempotencyConflict(
+            meridian_pb::v1::IdempotencyConflictFacts {
+                request_differs: false,
+                actor_differs: true,
+            }
+        )),
+        "{refused}"
+    );
+    assert!(!refused.contains(PERSON), "no actor shown: {refused}");
+    let theirs = call(other.clone(), through("desk-app")).await.unwrap_err();
+    assert!(
+        theirs.contains(&format!(
+            "refusal-reason {}",
+            meridian_pb::v1::RefusalReason::OpeningBalanceRecorded as i32
+        )),
+        "decided as the other sender's own act: {theirs}"
+    );
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_opening_balance_is_journalled_once_and_answered_as_the_first() {
     let (bus, store) = wired();
@@ -636,7 +1054,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
     let conflict = send_order(&bus, PROPOSE_ORDER, &proposal, Some(PERSON), None)
         .await
         .unwrap_err();
-    assert!(conflict.contains("[refusal-reason 10]"), "{conflict}");
+    assert!(conflict.contains("[refusal-reason 10 facts="), "{conflict}");
 
     assert_eq!(
         blocking(|| store
@@ -976,7 +1394,7 @@ async fn a_charge_reported_again_under_its_key_is_recorded_once_in_postgres() {
 
     // The same key with other content: refused, nothing applied.
     let conflict = report(charge("2.00", &key)).await.unwrap_err();
-    assert!(conflict.contains("[refusal-reason 10]"), "{conflict}");
+    assert!(conflict.contains("[refusal-reason 10 facts="), "{conflict}");
     assert_eq!(entries(), before + 1);
 
     // A new key: a second charge.
@@ -1091,6 +1509,439 @@ async fn instructions_stand_in_their_partitions_and_a_day_order_comes_due() {
     assert!(due(later)
         .iter()
         .any(|(held, id)| *id == order.order_id && *held == account));
+}
+
+/// v32.10 condition 2 (M8 24.1 item 3) on Postgres: a fill kept before the
+/// cut-over under its old key `fill:<ID>`, read again under the new form
+/// `fill:<level>:<ID>`, is that act -- answered as it was, nothing kept --
+/// though it now states a level the old one did not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_cut_over_fill_re_read_under_the_new_key_is_that_act_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-cut");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let again = send_order(&bus, REPORT_EXECUTION, &new, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(again, first, "the old form's act, answered as it was");
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+}
+
+/// Review F9 on Postgres: a fill kept before the cut-over under `fill:<ID>`
+/// at the matched level, reported final under `fill:4:<ID>`, is that
+/// fill's move -- recorded -- not the matched act answered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_form_at_another_level_is_moved_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-f9");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        finality: Some(Finality {
+            level: FinalityLevel::Matched as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let moved = send_order(&bus, REPORT_EXECUTION, &new, None, scope.clone())
+        .await
+        .unwrap();
+    assert_ne!(moved, first, "the move, recorded");
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 2);
+}
+
+/// Re-read of review C2a on Postgres, as in memory: a fill, its correction
+/// under its own venue execution ID, then a bust of the correction leave
+/// nothing held -- position, lots and filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bust_of_a_correction_leaves_none_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-bc");
+    let scope = Some(vec![account.clone()]);
+    send_order(
+        &bus,
+        SET_ACCOUNT_ATTRIBUTE,
+        &SetAccountAttributeRequest {
+            account_id: account.clone(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
+            reason: "no compliance plugin in this test".into(),
+            idempotency_key: String::new(),
+        },
+        Some(PERSON),
+        None,
+    )
+    .await
+    .unwrap();
+    let order = OrderReply::decode(
+        &send_order(
+            &bus,
+            PROPOSE_ORDER,
+            &ProposeOrderRequest {
+                account_id: account.clone(),
+                instrument_id: "INS-AAPL".into(),
+                side: Side::Buy as i32,
+                quantity: d("10"),
+                order_type: OrderType::Limit as i32,
+                limit_price: usd("227.50"),
+                time_in_force: TimeInForce::Day as i32,
+                ..Default::default()
+            },
+            Some(PERSON),
+            None,
+        )
+        .await
+        .unwrap()[..],
+    )
+    .unwrap()
+    .order
+    .unwrap();
+    send_order(
+        &bus,
+        RELEASE_ORDER,
+        &ReleaseOrderRequest {
+            order_id: order.order_id.clone(),
+            idempotency_key: String::new(),
+        },
+        Some(PERSON),
+        scope.clone(),
+    )
+    .await
+    .unwrap();
+    let placement = PlacementReply::decode(
+        &send_order(
+            &bus,
+            CREATE_PLACEMENT,
+            &CreatePlacementRequest {
+                order_id: order.order_id.clone(),
+                connectivity_instance_id: "operations-test-1".into(),
+                quantity: d("10"),
+                ..Default::default()
+            },
+            Some(PERSON),
+            scope.clone(),
+        )
+        .await
+        .unwrap()[..],
+    )
+    .unwrap()
+    .placement
+    .unwrap();
+    let id = unique("BC");
+    let fact = |quantity: &str, venue_id: String, supersedes: String| ReportExecutionRequest {
+        placement_id: placement.placement_id.clone(),
+        account_id: account.clone(),
+        venue_execution_id: venue_id,
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d(quantity),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        supersedes,
+        ..Default::default()
+    };
+    let report = |request: ReportExecutionRequest| {
+        let (bus, scope) = (bus.clone(), scope.clone());
+        async move {
+            FactReply::decode(
+                &send_order(&bus, REPORT_EXECUTION, &request, None, scope)
+                    .await
+                    .unwrap()[..],
+            )
+            .unwrap()
+        }
+    };
+    let first = report(fact("4", format!("{id}:1"), String::new()))
+        .await
+        .execution
+        .unwrap();
+    let corrected = report(fact("5", format!("{id}:2"), first.execution_id))
+        .await
+        .execution
+        .unwrap();
+    let busted = report(fact("0", format!("{id}:2:busted"), corrected.execution_id)).await;
+    let status = busted.order.unwrap().status.unwrap();
+    let filled = status.quantities.unwrap();
+    assert_eq!(
+        (read(&filled.reported_filled), read(&filled.final_filled)),
+        ("0".to_string(), "0".to_string())
+    );
+    let aapl = blocking(|| {
+        store
+            .positions(&PositionsRead {
+                scope: Scope::Within([account.clone()].into_iter().collect()),
+                account_id: account.clone(),
+                since: None,
+                business_date: String::new(),
+                at: None,
+                limit: 100,
+                cursor: String::new(),
+            })
+            .unwrap()
+            .records
+    })
+    .into_iter()
+    .find(|position| position.instrument_id == "INS-AAPL");
+    let (quantity, open) = aapl.map_or(("0".to_string(), Exact::ZERO), |position| {
+        let open = position.lots.iter().fold(Exact::ZERO, |sum, lot| {
+            let quantity = Exact::from_wire(lot.open_quantity.as_ref().unwrap()).unwrap();
+            sum.checked_add(quantity).unwrap()
+        });
+        (read(&position.trade_date_quantity), open)
+    });
+    assert_eq!((quantity, open), ("0".to_string(), Exact::ZERO));
+}
+
+/// Review F15 on Postgres (M8 3.9 with 24.1 item 3): the key -- its old
+/// forms with it -- is checked first, then `message_id`: a fill re-read
+/// under the new form, under the message ID its old form's act was sent
+/// with, is that act answered as it was, as the memory store answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_form_is_checked_before_the_message_in_postgres() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-f15");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    let (message_id, sender): (String, String) = blocking(|| {
+        let mut client = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+        let row = client
+            .query_one(
+                "SELECT message_id, sender FROM book_entry WHERE account_id = $1",
+                &[&account],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    });
+    assert!(!message_id.is_empty());
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let caller = meridian_bor::store::Caller {
+        sender,
+        actor: "system".into(),
+        old_keys: vec![format!("fill:{id}")],
+    };
+    let acted = blocking(|| {
+        store.act_stamped(
+            &account,
+            &message_id,
+            &new.idempotency_key,
+            &new.encode_to_vec(),
+            &caller,
+            None,
+            &mut |_, _| Err(meridian_bor::store::StoreError::Invalid("decided".into())),
+        )
+    });
+    match acted {
+        Ok(meridian_bor::store::Acted::Duplicate(reply)) => assert_eq!(reply, first),
+        other => panic!("the old form's act, answered as it was: {:?}", other.err()),
+    }
+}
+
+/// Review F8 (M8 24.1 item 3; 3.8 step 6): a pre-cut-over fill the sender
+/// backfill has not reached yet -- its sender still empty, its cause the
+/// same sender -- re-read under the new form is that act on Postgres as in
+/// memory: answered as it was, nothing kept again. So is its bust kept
+/// under `bust:<fill>`, re-read as `fill:4:<fill>:busted`: no second bust
+/// is recorded (re-read of review C2a).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_cut_over_fill_not_yet_backfilled_re_read_under_the_new_key_is_that_act() {
+    use meridian_bor::order_service::*;
+    let (bus, store) = wired();
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let account = unique("ACC-cut-empty");
+    let scope = Some(vec![account.clone()]);
+    let id = unique("O");
+    let old = ReportExecutionRequest {
+        account_id: account.clone(),
+        venue_account_code: "SNAP-1".into(),
+        venue_execution_id: id.clone(),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("5"),
+        price: usd("227.41"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        instrument_id: "INS-AAPL".into(),
+        side: Side::Buy as i32,
+        venue_order_id: "ALP-1".into(),
+        idempotency_key: format!("fill:{id}"),
+        ..Default::default()
+    };
+    let first = send_order(&bus, REPORT_EXECUTION, &old, None, scope.clone())
+        .await
+        .unwrap();
+    blocking(|| planted_empty(&account));
+    let new = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}"),
+        ..old.clone()
+    };
+    let again = send_order(&bus, REPORT_EXECUTION, &new, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 1);
+    let filled = FactReply::decode(&first[..]).unwrap().execution.unwrap();
+    let old_bust = ReportExecutionRequest {
+        venue_execution_id: format!("{id}:busted"),
+        quantity: d("0"),
+        supersedes: filled.execution_id,
+        idempotency_key: format!("bust:{id}"),
+        ..old.clone()
+    };
+    let busted = send_order(&bus, REPORT_EXECUTION, &old_bust, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(blocking(|| store.journal(&account)).unwrap().len(), 2);
+    blocking(|| planted_empty(&account));
+    let new_bust = ReportExecutionRequest {
+        finality: Some(Finality {
+            level: FinalityLevel::Final as i32,
+            at_ns: 1,
+        }),
+        idempotency_key: format!("fill:4:{id}:busted"),
+        ..old_bust.clone()
+    };
+    let again_bust = send_order(&bus, REPORT_EXECUTION, &new_bust, None, scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        blocking(|| store.journal(&account)).unwrap().len(),
+        2,
+        "no second bust recorded"
+    );
+    assert_eq!(again, first, "the old form's act, answered as it was");
+    assert_eq!(again_bust, busted, "the old bust's act, answered as it was");
+    // Another sender's fill of that ID is its own act, never this one's.
+    let other = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(other.clone(), store.clone(), other.clock());
+    resolving_equities(&other);
+    let theirs = send_order(&other, REPORT_EXECUTION, &new, None, scope.clone()).await;
+    assert_ne!(theirs.as_ref().ok(), Some(&first), "{theirs:?}");
+}
+
+/// Review F14 (M8 3.2): a command with no sender reusing its key with other
+/// bytes is refused IDEMPOTENCY_CONFLICT on Postgres as in memory, never a
+/// database error its sender re-sends for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_reused_with_other_bytes_and_no_sender_is_a_conflict() {
+    let (_, store) = wired();
+    let nobody = Arc::new(Bus::single(
+        "",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(nobody.clone(), store.clone(), nobody.clock());
+    resolving_equities(&nobody);
+    let account = unique("ACC-nobody");
+    open(&nobody, &account, "INS-AAPL").await;
+    let first = RecordBreakRequest {
+        idempotency_key: unique("key"),
+        ..a_break(&account)
+    };
+    send(&nobody, RECORD_BREAK, &first, Some(PERSON))
+        .await
+        .unwrap();
+    let other = RecordBreakRequest {
+        business_date: "2026-09-10".into(),
+        ..first.clone()
+    };
+    let refused = send(&nobody, RECORD_BREAK, &other, Some(PERSON))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains(&format!(
+            "refusal-reason {}",
+            meridian_pb::v1::RefusalReason::IdempotencyConflict as i32
+        )),
+        "{refused}"
+    );
 }
 
 /// Contract v23 (W11.11, W11.17, W11.23, W11.24): fills on no placement kept
@@ -12302,3 +13153,26 @@ async fn a_callers_command_keyed_as_a_moves_close_is_refused() {
 
 #[path = "postgres/conformance.rs"]
 mod conformance;
+
+// ── M8 section 7: the kill gate's read of the control partition ──
+
+/// T20 on Postgres (K9): with the control partition's head row missing, the
+/// gate's read is no read -- a covered act is refused retryably -- never
+/// sequence 0 and no instruction in force.
+#[test]
+fn the_gates_control_read_fails_closed_with_the_control_head_missing() {
+    use meridian_bor::kill_gate::{read_control, ControlRead};
+    let (url, store) = isolated();
+    let read = read_control(store.as_ref());
+    assert!(matches!(read, ControlRead::Read { .. }), "{read:?}");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "DELETE FROM book_partition_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    drop(client);
+    let read = read_control(store.as_ref());
+    assert!(matches!(read, ControlRead::Unreadable(_)), "{read:?}");
+}

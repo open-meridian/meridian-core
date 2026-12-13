@@ -114,4 +114,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "shard_fence",
         sql: include_str!("../migrations/0017_shard_fence.sql"),
     },
+    // A key's scope is (account, sender, key) (M8 3.8, the expand): each
+    // entry's verified sender, filled once where it was empty.
+    Migration {
+        version: 18,
+        name: "entry_sender",
+        sql: include_str!("../migrations/0018_entry_sender.sql"),
+    },
 ];
