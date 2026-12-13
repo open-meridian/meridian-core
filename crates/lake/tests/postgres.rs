@@ -13704,16 +13704,19 @@ fn a_count_lowered_to_one_writes_what_group_one_held_on_the_same_timeline() {
     assert_eq!(again.adopt().unwrap(), epoch);
 }
 
-/// The writer-group raise, a known gap until v32 item 1 (merge-queue run
-/// 46082830508, "rollout-ha-groups-raised"; ruled 2026-11-27), the lake's
-/// side: the count raised from one group to two, group 1's writer has taken
-/// its ranges and records them. A member still at one group then starts --
-/// an old pod restarted, or its standby taking group 0's lease before the
-/// rollout has removed it -- and, at one group, takes over every range held
-/// at an epoch not the control partition's (`held_apart`, ruled 2026-11-18
-/// for a lowered count): group 1's writer is fenced, starts again and takes
-/// them back, twice over. Every write refused is tried once more on the
-/// other writer, as a caller's retry reaches whichever serves.
+/// The writer-group raise (merge-queue run 46082830508,
+/// "rollout-ha-groups-raised"; ruled 2026-11-27), the lake's side: the count
+/// raised from one group to two, group 1's writer has taken its ranges and
+/// records them. A member still at one group then starts -- an old pod
+/// restarted, or its standby taking group 0's lease before the rollout has
+/// removed it -- twice over, and group 1's writer starts again between.
+/// Every write refused is tried once more on the other writer, as a
+/// caller's retry reaches whichever serves. The stale member takes its seat
+/// through the ownership record first, as the member does
+/// (`Holding::epoch`), and its store takes over only under the record's
+/// token (the coordinator's ruling, 2026-12-13). Before the record, it
+/// adopted at one group, took over every range held at an epoch not the
+/// control partition's (`held_apart`) and fenced group 1.
 ///
 /// Two checks, in this order:
 /// - **no loss, no double** (the CTO's condition of 2026-11-27): every row
@@ -13721,12 +13724,10 @@ fn a_count_lowered_to_one_writes_what_group_one_held_on_the_same_timeline() {
 ///   recorded. Red here is harm, not this gap;
 /// - **the gap:** group 1's writer is never fenced by the member at the
 ///   count before the raise. The store reads the same rows here as after a
-///   lowering (the test above), so nothing it holds today tells a stale
-///   member from the one writer left; v32's ownership record, the count
-///   recorded and ordered in it, answers a member at another count "not the
-///   owner". It turns this green, and the ignore is removed.
+///   lowering (the test above); the ownership record, its count two,
+///   answers a member at one group "not the owner", and its standby's look
+///   finds its count not the record's.
 #[test]
-#[ignore = "known gap until v32 item 1: writer-group raise"]
 fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_row_is_kept_once() {
     use meridian_changes::groups::Groups;
     let (url, dataset, subject, zero, mover) = lake_raised_to_two("lake-raise-stale");
@@ -13737,12 +13738,48 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
         let epoch = store.adopt();
         (store, epoch)
     };
+    let record = lake_record(2);
+    let stale_seat = meridian_changes::seat::Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let open = {
+        let record = record.to_string();
+        move || postgres::Client::connect(&record, postgres::NoTls).map_err(|e| e.to_string())
+    };
+    let looked = meridian_changes::seat::now(&mut open().unwrap(), &stale_seat)
+        .unwrap()
+        .writer_groups;
+    assert_eq!(
+        looked,
+        Some(2),
+        "its standby's look: not the record's count"
+    );
+    // Its lease taken all the same: the seat first, and the store taken over
+    // only under the record's token.
     let at_one_group = || {
-        let store = PostgresStore::connect(&url, 2)
-            .unwrap()
-            .with_groups(Groups::new(0, 1).unwrap());
-        let epoch = store.adopt();
-        (store, epoch)
+        let taken = meridian_changes::seat::take(
+            &open,
+            &stale_seat,
+            "lake-stale_1",
+            meridian_changes::LEASE_FREE,
+        )
+        .and_then(|token| {
+            let store = PostgresStore::connect(&url, 2)
+                .unwrap()
+                .with_groups(Groups::new(0, 1).unwrap());
+            let by = meridian_changes::TookOver {
+                token: Some(token),
+                ..meridian_changes::TookOver::unnamed(meridian_changes::LEASE_FREE)
+            };
+            let epoch = store.take_over(&by).map_err(|e| e.to_string())?;
+            Ok((store, epoch))
+        });
+        match taken {
+            Ok((store, epoch)) => (Some(store), Ok(epoch)),
+            Err(refused) => (None, Err(refused)),
+        }
     };
     // The row `lake_raised_to_two` recorded at one group, acknowledged.
     let mut acked = vec!["before".to_string()];
@@ -13756,12 +13793,13 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
     // A write by `first`, tried once more on `then` if refused; what was
     // acknowledged, and each refusal, noted.
     let mut put = |key: String,
-                   first: (&PostgresStore, &str),
-                   then: (&PostgresStore, &str),
+                   first: (Option<&PostgresStore>, &str),
+                   then: (Option<&PostgresStore>, &str),
                    acked: &mut Vec<String>,
                    refused: &mut Vec<String>,
                    fenced_one: &mut Vec<String>| {
         for (store, who) in [first, then] {
+            let Some(store) = store else { continue };
             at += 100;
             match store.record(&dataset, vec![trade(&dataset, &key, &subject, at)], at) {
                 Ok(_) => {
@@ -13779,8 +13817,8 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
     };
     put(
         "one-0".into(),
-        (&one, "group 1"),
-        (&one, "group 1"),
+        (Some(&one), "group 1"),
+        (Some(&one), "group 1"),
         &mut acked,
         &mut refused,
         &mut fenced_one,
@@ -13798,24 +13836,30 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
     for round in 0..2 {
         // A member at the count before the raise starts.
         let (stale, taken) = at_one_group();
+        assert!(
+            taken
+                .as_ref()
+                .is_err_and(|refused| refused.contains("not the owner")),
+            "round {round}: the record took a seat at the count before the raise: {taken:?}"
+        );
         adopts.push(format!("round {round}: the member at one group {taken:?}"));
         put(
             format!("one-{round}-next"),
-            (&one, "group 1"),
-            (&stale, "stale"),
+            (Some(&one), "group 1"),
+            (stale.as_ref(), "stale"),
             &mut acked,
             &mut refused,
             &mut fenced_one,
         );
         put(
             format!("stale-{round}"),
-            (&stale, "stale"),
-            (&one, "group 1"),
+            (stale.as_ref(), "stale"),
+            (Some(&one), "group 1"),
             &mut acked,
             &mut refused,
             &mut fenced_one,
         );
-        // Group 1's writer, fenced, starts again and takes its ranges back.
+        // Group 1's writer starts again, as it did when it was fenced.
         drop(one);
         let (back, taken) = group_one();
         adopts.push(format!("round {round}: group 1 again {taken:?}"));
@@ -13823,23 +13867,23 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
         one = back;
         put(
             format!("stale-{round}-after"),
-            (&stale, "stale"),
-            (&one, "group 1"),
+            (stale.as_ref(), "stale"),
+            (Some(&one), "group 1"),
             &mut acked,
             &mut refused,
             &mut fenced_one,
         );
         put(
             format!("one-{round}-back"),
-            (&one, "group 1"),
-            (&stale, "stale"),
+            (Some(&one), "group 1"),
+            (stale.as_ref(), "stale"),
             &mut acked,
             &mut refused,
             &mut fenced_one,
         );
         drop(stale);
     }
-    drop((one, zero, mover));
+    drop((one, zero, mover, record));
     // No loss, no double: each key acknowledged held by one row, none held
     // that was not acknowledged.
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -13889,6 +13933,27 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
         "group 1's writer, at epoch {held}, was refused by a member at one group started after \
          the raise: {fenced_one:?}; takeovers recorded: {took_over:?}"
     );
+}
+
+/// The ownership record, in a schema of its own, the lake's count seeded at
+/// `writer_groups` as its migrate seeds it (M2 2.5).
+fn lake_record(writer_groups: u32) -> Scratch {
+    let record = Scratch::schema(
+        &test_database(),
+        &unique("lake_record").replace(['-', ':'], "_"),
+    );
+    meridian_config::PostgresStore::connect(&record, 1)
+        .expect("connects")
+        .migrate(&SystemClock)
+        .expect("the record migrates");
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups,
+    };
+    meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+    record
 }
 
 /// A range's move by hand to a writer group whose writer has not taken

@@ -91,6 +91,20 @@ impl Seats {
         meridian_changes::seat::take(&*self.open, &self.seat, holder, why)
     }
 
+    /// Whether this member's writer-group count is not the record's for its
+    /// store (`ownership_seat_now`; the coordinator's ruling, 2026-12-13): a
+    /// standby whose count is not the record's leaves a free lease to one
+    /// at the record's count ([`crate::member::Member::deferring_to_newer`]),
+    /// since its own take would be refused ("not the owner") and it would
+    /// hold the lease taking nothing. A store the record holds no count for
+    /// yet -- its migrate has not seeded it -- is not this member's count
+    /// either. Blocking: the record is read.
+    pub fn newer(&self) -> Result<bool, String> {
+        let mut client = (self.open)()?;
+        let now = meridian_changes::seat::now(&mut client, &self.seat)?;
+        Ok(now.writer_groups != Some(self.seat.writer_groups))
+    }
+
     /// Take it again for `holder`, its holder now (4.6). Blocking.
     pub fn take_again(&self, holder: &str, why: &str) -> Result<Token, String> {
         meridian_changes::seat::take_again(&*self.open, &self.seat, holder, why)

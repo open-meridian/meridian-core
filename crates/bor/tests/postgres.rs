@@ -6391,22 +6391,20 @@ async fn a_count_lowered_to_one_writes_what_group_one_held_on_the_same_timeline(
     });
 }
 
-/// The writer-group raise, a known gap until v32 item 1 (merge-queue run
-/// 46082830508, "rollout-ha-groups-raised (bor)"; ruled 2026-11-27): the
-/// count raised from one group to two, group 1's writer has taken its
-/// partitions and writes them. A member still at one group then starts --
-/// an old pod restarted, or its standby taking group 0's lease before the
-/// rollout has removed it -- and, at one group, takes over every partition
-/// held at an epoch not the control partition's (`held_apart`, ruled
-/// 2026-11-18 for a lowered count). Group 1's next write is refused
-/// "fenced", and its writer takes them back: back and forth until the old
-/// pods are gone. The store reads the same rows here as after a lowering
-/// (the test above), so nothing it holds today tells a stale member from
-/// the one writer left; v32's ownership record, the count recorded and
-/// ordered in it, answers a member at another count "not the owner". It
-/// turns this green, and the ignore is removed.
+/// The writer-group raise (merge-queue run 46082830508,
+/// "rollout-ha-groups-raised (bor)"; ruled 2026-11-27): the count raised
+/// from one group to two, group 1's writer has taken its partitions and
+/// writes them. A member still at one group then starts -- an old pod
+/// restarted, or its standby taking group 0's lease before the rollout has
+/// removed it. The store's rows read the same as after a lowering, so
+/// nothing the book holds tells it from the one writer left; the ownership
+/// record does (the coordinator's ruling, 2026-12-13): the record's count
+/// is two, its standby's look finds its count not the record's and defers,
+/// and its seat take at one group is refused "not the owner", so it takes
+/// nothing over (`Holding::epoch`) and group 1's next write passes. Before
+/// the record, it adopted at one group, took over every partition held at
+/// an epoch not the control partition's (`held_apart`) and fenced group 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "known gap until v32 item 1: writer-group raise"]
 async fn a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_of_group_one() {
     use meridian_bor::partition_moves::rebalance;
     use meridian_bor::store::placement_of;
@@ -6437,7 +6435,46 @@ async fn a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_
         handed: AtomicU64::new(0),
     });
     let (stale, stale_store) = blocking(|| group_member(&url, &before, 0, 1, 8));
-    let adopted = blocking(|| Store::adopt(stale_store.as_ref()));
+    // The record, the raise's migrate having seeded its count at two.
+    let record = blocking(|| book_record(2));
+    let stale_seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let open = {
+        let record = record.to_string();
+        move || postgres::Client::connect(&record, postgres::NoTls).map_err(|e| e.to_string())
+    };
+    let looked = blocking(|| meridian_changes::seat::now(&mut open().unwrap(), &stale_seat))
+        .unwrap()
+        .writer_groups;
+    assert_eq!(
+        looked,
+        Some(2),
+        "its standby's look: not the record's count"
+    );
+    // Its lease taken all the same: the seat first, as the member takes it,
+    // and the store taken over only under the record's token.
+    let adopted = blocking(|| {
+        let token = meridian_changes::seat::take(
+            &open,
+            &stale_seat,
+            "bor-stale_1",
+            meridian_changes::LEASE_FREE,
+        )?;
+        let by = meridian_changes::TookOver {
+            token: Some(token),
+            ..meridian_changes::TookOver::unnamed(meridian_changes::LEASE_FREE)
+        };
+        Store::take_over(stale_store.as_ref(), &by).map_err(|e| e.to_string())
+    });
+    assert!(
+        adopted
+            .as_ref()
+            .is_err_and(|refused| refused.contains("not the owner")),
+        "the record took a seat at the count before the raise: {adopted:?}"
+    );
     // Group 1's next write.
     let written = send(
         &one,
@@ -6470,14 +6507,33 @@ async fn a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_
             stale_store,
             mover,
             migrated,
+            record,
         ))
     });
     assert!(
         written.is_ok(),
         "group 1's writer, at epoch {held}, was refused its next write once a member at one \
-         group started after the raise (its adopt: {adopted:?}): {written:?}; takeovers \
+         group started after the raise (its take: {adopted:?}): {written:?}; takeovers \
          recorded: {took_over:?}"
     );
+}
+
+/// The ownership record, in a schema of its own, the book's count seeded at
+/// `writer_groups` as its migrate seeds it (M2 2.5).
+fn book_record(writer_groups: u32) -> Scratch {
+    let record = Scratch::schema(&url(), &unique("bor_record").replace('-', "_"));
+    meridian_config::PostgresStore::connect(&record, 1)
+        .expect("connects")
+        .migrate(&meridian_clock::SystemClock)
+        .expect("the record migrates");
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups,
+    };
+    meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+    record
 }
 
 /// The book at `url` started at one writer group -- every head pinned to

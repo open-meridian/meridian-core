@@ -2827,6 +2827,38 @@ async fn a_standby_deferring_takes_a_lease_nobody_newer_took_within_its_duration
     );
 }
 
+/// The coordinator's ruling (2026-12-13): a standby whose look at the
+/// ownership record fails defers, as one finding its count not the record's
+/// does -- it fails closed -- within the same one lease duration.
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_look_at_the_record_fails_leaves_the_free_lease() {
+    let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
+    let failing: Arc<NewerLook> =
+        Arc::new(|| Err("the read of the seat (SELECT ownership_seat_now): refused".into()));
+    let began = tokio::time::Instant::now();
+    let waiting = tokio::spawn(async move {
+        stand_by(
+            &mut elector,
+            Duration::from_secs(1),
+            "bor",
+            &mut told,
+            Some(failing),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        api.held.lock().unwrap().is_none(),
+        "a standby whose look at the record failed took the free lease"
+    );
+    assert!(waiting.await.unwrap(), "it takes the lease at the bound");
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_secs(6) && waited <= Duration::from_secs(8),
+        "it took the lease after {waited:?}: one lease duration (6 s), and a look or two more at most"
+    );
+}
+
 /// One Lease whose writes land and whose answers are lost: the API server
 /// commits the update, and the client is told it failed (a timeout).
 #[derive(Clone)]
@@ -3986,14 +4018,18 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
     });
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!bus.refuses_from_here(), "it refused before any fence");
-    assert_eq!(fences[1].admits(5), Ok(()), "it stopped before any fence");
+    assert_eq!(
+        fences[1].compare(5),
+        Ok(meridian_changes::Admitted::Held),
+        "it stopped before any fence"
+    );
     assert!(!unready.load(Ordering::SeqCst), "unready before any fence");
     // Another group's writer raised the epoch of one of its partitions.
     head.store(6, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(3)).await;
     for fence in fences.iter() {
         assert_eq!(
-            fence.admits(5),
+            fence.compare(5),
             Err(meridian_changes::Fenced {
                 mine: meridian_changes::Fenced::STOPPED,
                 head: 5,

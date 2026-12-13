@@ -150,73 +150,6 @@ impl Watch {
     }
 }
 
-/// What a standby watches for before it takes its group's lease (step 3d;
-/// ruled 2026-11-16 for c30d-t4): a writer or standby of its own writer
-/// group that runs another revision and started after this standby first looked -- a
-/// rollout's new member, there to take the lease at the new count. An old
-/// member that took it would write at the count it runs, and its takeover
-/// would fence the writers of the groups the new count added (CI
-/// 43788516279, "ha groups raised": group 1's lake writer took its lease
-/// by lapse three times).
-///
-/// No clock is compared with another pod's, as in [`Watch`]: newer is a
-/// process this watch did not find at its first look, and there now is a
-/// row said again between two of this watch's own looks.
-///
-/// INTERIM(v32): "newer" inferred from unordered revisions and process
-/// starts, with holes at a raise (run 46082830508); gone when v32 items 1
-/// and 3 record the writer-group count, ordered, in the ownership record.
-#[derive(Debug)]
-pub struct Newer {
-    writer_group: u32,
-    revision: String,
-    first: Option<std::collections::HashMap<String, i64>>,
-    before: std::collections::HashMap<String, i64>,
-}
-
-impl Newer {
-    /// A watch by a standby of `writer_group` running `revision`.
-    pub fn new(writer_group: u32, revision: &str) -> Self {
-        Self {
-            writer_group,
-            revision: revision.to_string(),
-            first: None,
-            before: std::collections::HashMap::new(),
-        }
-    }
-
-    /// One look at the store's other members ([`Table::others`]): whether
-    /// a newer member of its group is there now. Never at the first look,
-    /// which only notes who is there.
-    pub fn there(&mut self, others: &[Said]) -> bool {
-        let before = std::mem::take(&mut self.before);
-        self.before = others
-            .iter()
-            .map(|said| (said.member.clone(), said.seen_at_ns))
-            .collect();
-        let Some(first) = self.first.as_ref() else {
-            self.first = Some(
-                others
-                    .iter()
-                    .map(|said| (said.member.clone(), said.started_at_ns))
-                    .collect(),
-            );
-            return false;
-        };
-        others.iter().any(|said| {
-            // A writer or a standby of its group: a reader never takes the
-            // lease (the review's M3).
-            let mine = said.writer_group == Some(self.writer_group)
-                && (said.mode == "writer" || said.mode == "standby");
-            let said_again = before
-                .get(&said.member)
-                .is_none_or(|seen| said.seen_at_ns != *seen);
-            let started_since = first.get(&said.member) != Some(&said.started_at_ns);
-            mine && said.revision != self.revision && said_again && started_since
-        })
-    }
-}
-
 impl Table {
     /// The table's name.
     pub fn name(&self) -> &'static str {
@@ -389,41 +322,6 @@ mod tests {
         }
     }
 
-    /// A newer member is one of the standby's own group, at another
-    /// revision, started since its first look and said again (ruled
-    /// 2026-11-16).
-    #[test]
-    fn a_newer_member_is_one_of_its_group_at_another_revision_started_since_and_said_again() {
-        let mut newer = Newer::new(0, "v/db1/wg1");
-        let old = said("lake-old-b", "v/db1/wg1", 1, 10, 0, "standby");
-        assert!(
-            !newer.there(std::slice::from_ref(&old)),
-            "never at the first look"
-        );
-        // A member of its group at the new count, started since.
-        let new = said("lake-new-a", "v/db1/wg2", 50, 60, 0, "standby");
-        assert!(newer.there(&[old.clone(), new.clone()]));
-        // Not said again since: not there now.
-        assert!(!newer.there(&[old.clone(), new.clone()]));
-        let again = said("lake-new-a", "v/db1/wg2", 50, 70, 0, "standby");
-        assert!(newer.there(&[old.clone(), again]));
-        // Another group's, or its own revision's, is never newer.
-        let other_group = said("lake-g1-a", "v/db1/wg2", 50, 80, 1, "writer");
-        let same = said("lake-old-c", "v/db1/wg1", 50, 80, 0, "standby");
-        assert!(!newer.there(&[old.clone(), other_group, same]));
-        // A reader of its group never takes a lease: never newer (the
-        // review's M3).
-        let reader = said("lake-reader-x", "v/db1/wg2", 50, 90, 0, "reader");
-        assert!(
-            !newer.there(&[old.clone(), reader]),
-            "a reader counted as a newer member that would take the lease"
-        );
-        // One found at the first look is never newer, said again or not.
-        let mut late = Newer::new(0, "v/db1/wg1");
-        late.there(&[said("lake-new-a", "v/db1/wg2", 50, 60, 0, "standby")]);
-        assert!(!late.there(&[said("lake-new-a", "v/db1/wg2", 50, 70, 0, "standby")]));
-    }
-
     /// A writer of group 1 told to stop, every group rolled at once: it
     /// stops for the first group's new writer once that serves and is said
     /// again, never for the old one about to stop with it, a standby, a
@@ -517,55 +415,5 @@ mod tests {
             "not serving yet"
         );
         assert!(watch.serves(&[said("zero", "r1", 20, 104, 0, "writer")]));
-    }
-
-    /// The writer-group raise, a known gap until v32 item 1 (merge-queue
-    /// run 46082830508; ruled 2026-11-27), hole 1 of [`Newer`]: a standby
-    /// at the count before a raise -- group 0 at one group, its container
-    /// started again or its first look come late -- whose first look
-    /// already finds its group's writer at the raised count never defers to
-    /// it, said again or not: a member there at the first look is never
-    /// newer. It takes group 0's lease at the old count, and its takeover
-    /// at one group fences group 1's writer. After a lowering the same rows
-    /// are the new member's, the higher count the old one's, so no rule on
-    /// these inputs tells the two apart; v32's ownership record, the count
-    /// recorded and ordered in it, does, and [`Newer`] goes. Asserted
-    /// otherwise, as ruled 2026-11-16, by the last lines of
-    /// `a_newer_member_is_one_of_its_group_at_another_revision_started_since_and_said_again`.
-    #[test]
-    #[ignore = "known gap until v32 item 1: writer-group raise"]
-    fn a_member_at_the_raised_count_there_at_the_first_look_is_newer() {
-        let mut stale = Newer::new(0, "v/db1/wg1");
-        let raised = |seen| said("lake-new-a", "v/db1/wg2", 50, seen, 0, "writer");
-        assert!(!stale.there(&[raised(60)]), "never at the first look");
-        assert!(
-            stale.there(&[raised(70)]),
-            "a standby at the count before the raise does not defer to its group's writer at \
-             the raised count, there at its first look and said again"
-        );
-    }
-
-    /// The same gap, hole 3: [`Newer`] counts only the watcher's own group.
-    /// Group 1's writer at the raised count has started since the old
-    /// standby's first look and serves, said again; group 0's member at the
-    /// new count has not registered yet. The standby defers to nobody, takes
-    /// the lease at one group, and fences group 1's writer. Asserted
-    /// otherwise, as ruled 2026-11-16 ("another group's ... is never
-    /// newer"), by that same test.
-    #[test]
-    #[ignore = "known gap until v32 item 1: writer-group raise"]
-    fn a_writer_of_another_group_at_the_raised_count_is_newer() {
-        let mut stale = Newer::new(0, "v/db1/wg1");
-        let old = said("lake-old-b", "v/db1/wg1", 1, 10, 0, "standby");
-        assert!(
-            !stale.there(std::slice::from_ref(&old)),
-            "never at the first look"
-        );
-        let one = said("lake-g1-a", "v/db1/wg2", 50, 60, 1, "writer");
-        assert!(
-            stale.there(&[old, one]),
-            "a standby at the count before the raise does not defer to group 1's writer at the \
-             raised count, started since its first look and serving"
-        );
     }
 }

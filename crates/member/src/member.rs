@@ -574,9 +574,10 @@ pub struct Member {
     seats: Option<crate::record::Seats>,
 }
 
-/// A standby's look at its store's members: whether a newer member of its
-/// writer group is there now (`meridian_changes::members::Newer`).
-/// Blocking: the store is read.
+/// A standby's look at the ownership record: whether its writer-group count
+/// is not the record's ([`crate::record::Seats::newer`]), so a member at the
+/// record's count is the one to take the lease. Blocking: the record is
+/// read.
 pub type NewerLook = dyn Fn() -> Result<bool, String> + Send + Sync;
 
 /// The most a writer stepping down spends giving its lease up before it
@@ -668,14 +669,10 @@ impl Member {
     }
 
     /// A standby that defers to a newer member of its writer group (step
-    /// 3d; ruled 2026-11-16): while `look` finds one there, it takes no
-    /// free lease, leaving it to the member a rollout brought at the new
-    /// count, unless nobody takes it within one lease duration -- a writer
-    /// at the old count is better than none.
-    ///
-    /// INTERIM(v32): a heuristic for a writer-group count no record holds
-    /// (the raise's known gap, run 46082830508); gone when v32 items 1 and 3
-    /// record the count, ordered, in the ownership record.
+    /// 3d; ruled 2026-11-16): while `look` finds its count not the record's
+    /// (the coordinator's ruling, 2026-12-13), or cannot tell, it takes no
+    /// free lease, leaving it to a member at the record's count, unless
+    /// nobody takes it within one lease duration.
     pub fn deferring_to_newer<F>(mut self, look: F) -> Self
     where
         F: Fn() -> Result<bool, String> + Send + Sync + 'static,
@@ -760,6 +757,13 @@ impl Member {
 
     pub fn leased(&self) -> bool {
         self.lease.is_some()
+    }
+
+    /// Its seat in the ownership record, where it takes one: what its
+    /// standby reads the record's writer-group count through
+    /// ([`Self::deferring_to_newer`]).
+    pub fn seats(&self) -> Option<&crate::record::Seats> {
+        self.seats.as_ref()
     }
 
     /// Wait until this member may write.
@@ -912,11 +916,14 @@ pub(crate) async fn stand_by<L: Leases>(
         }
         if let Some(look) = &newer {
             let look = Arc::clone(look);
-            // A look that fails or does not come back defers nothing:
-            // better a writer at the old count than none.
-            if let Ok(Ok(Ok(true))) =
-                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await
-            {
+            // A look that fails or does not come back defers, as one that
+            // finds a newer member does (the coordinator's ruling,
+            // 2026-12-13): fails closed. A take at a count not the
+            // record's is refused, and its taker would hold the lease
+            // taking nothing.
+            let found =
+                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
+            if !matches!(found, Ok(Ok(Ok(false)))) {
                 newer_seen = Some(tokio::time::Instant::now());
             }
         }
@@ -932,7 +939,7 @@ pub(crate) async fn stand_by<L: Leases>(
                     if !said_deferring {
                         tracing::info!(
                             component,
-                            "a standby: a newer member of its group is there; the free lease is left to it"
+                            "a standby: its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a member at the record's count"
                         );
                         said_deferring = true;
                     }
