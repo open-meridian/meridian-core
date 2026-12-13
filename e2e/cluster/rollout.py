@@ -109,16 +109,28 @@ READER = "-reader"
 WAITS_ON = {"conductor": ("dashboard",)}
 # What a component says as it refuses a schema ahead of it.
 SCHEMA_AHEAD = "newer than this binary understands"
+# The stores whose migration table carries no prefix, each with its table:
+# the street store's (crates/street/src/migrations.rs). The one place that
+# names it, for SCHEMAS_SQL and migrations_sql both.
+UNPREFIXED = {"street": "schema_migration"}
+assert len(UNPREFIXED) == 1, "SCHEMAS_SQL reads one table with no prefix"
+(_STORE, _TABLE), = UNPREFIXED.items()
 # Each store's schema version, `store|version` a line: the newest row of
 # every <store>_schema_migration table in the database's public schema,
 # and of `schema_migration`, the street store's, which carries no prefix.
 SCHEMAS_SQL = (
-    "select case when c.relname = 'schema_migration' then 'street' "
+    f"select case when c.relname = '{_TABLE}' then '{_STORE}' "
     "else replace(c.relname, '_schema_migration', '') end || '|' || (xpath('/row/v/text()', query_to_xml(format("
     "'select coalesce(max(version), 0) as v from public.%I', c.relname), false, true, '')))[1]::text "
     "from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' "
-    "and (c.relname like '%\\_schema\\_migration' or c.relname = 'schema_migration') order by 1"
+    f"and (c.relname like '%\\_schema\\_migration' or c.relname = '{_TABLE}') order by 1"
 )
+
+
+def migration_table(store):
+    """The table a store's migrations are recorded in: `<store>_schema_migration`,
+    or the street store's `schema_migration` (UNPREFIXED)."""
+    return UNPREFIXED.get(store, f"{store}_schema_migration")
 
 
 def schemas_read(said):
@@ -346,7 +358,7 @@ def migrations_sql(store):
     """A store's migration rows, as one line that changes if a migration is
     applied or recorded again: how many, the newest, and when the last was."""
     return (f"select count(*) || ' rows, newest ' || coalesce(max(version), 0) || ', last applied at ' || "
-            f"coalesce(max(applied_at_ns), 0) from {store}_schema_migration")
+            f"coalesce(max(applied_at_ns), 0) from {migration_table(store)}")
 
 
 def excusing(statefulsets, excused):
@@ -1355,6 +1367,12 @@ def self_test():
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,
           True, "the street store's migration table, which carries no prefix, is read as the street store's")
+    holds(migrations_sql("street").endswith(" from schema_migration") and "street_schema_migration" not in
+          migrations_sql("street"), True,
+          "the street store's migration rows are read from schema_migration, which carries no prefix (PR CI "
+          "49121789549: relation \"street_schema_migration\" does not exist)")
+    holds(migrations_sql("book").endswith(" from book_schema_migration"), True,
+          "every other store's from its own <store>_schema_migration")
     before = schemas_read("book|17\nconfig|35\ndashboard|17\nlake|32\nstreet|14")
     holds(before == {"book": 17, "config": 35, "dashboard": 17, "lake": 32, "street": 14}, True,
           "each store's version read")
