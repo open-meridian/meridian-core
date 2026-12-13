@@ -3908,7 +3908,9 @@ chart-check:
 	@# cells table L does not carry yet, each pinned in
 	@# tools/check_kubernetes_rights.py (a known gap for v32.8). F15: a
 	@# rendered Role with a verb the table lacks fails -- planted here in the
-	@# real render, as well as in the check's own self-test.
+	@# real render, as well as in the check's own self-test. And each container
+	@# that takes a seat is told the generation floor and the deployment, its
+	@# account bound to the floor (M2 6.4; planted in the self-test).
 	@$(PY) tools/check_kubernetes_rights.py --self-test
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
