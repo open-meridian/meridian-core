@@ -1458,6 +1458,17 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
         vec![epoch as i64, epoch as i64],
         "nothing raised"
     );
+    // Unretaken, the store commits nothing on the new timeline (4b-ii).
+    let refused = store
+        .put_account(&AccountRecord {
+            account_id: "ACC-UNRETAKEN".into(),
+            name: "ACC-UNRETAKEN".into(),
+            state: AccountState::Open as i32,
+            created_at_ns: 7,
+            ..AccountRecord::default()
+        })
+        .expect_err("a commit on a new timeline whose seat was not taken again");
+    assert!(refused.to_string().contains("not taken again"), "{refused}");
     retake_through(
         "conductor",
         std::sync::Arc::new(|by: &meridian_changes::TookOver| {
