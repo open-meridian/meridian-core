@@ -306,16 +306,24 @@ def lease_kept(before, now, raised):
     """Why a store's lease, across a rollback its workload keeps a copy
     serving through, was not kept; nothing when it was. `before` and `now`
     are who held it and the epoch the store answered at, read before the
-    rollback and after; `raised` is the store's takeover record at each
-    epoch above `before`'s up to `now`'s, `member|why` (none: not there).
+    rollback and after; `raised` is every takeover the store recorded above
+    `before`'s epoch up to `now`'s, `{epoch: "member|why"}`.
 
-    Kept: the same holder, and each epoch raised since by that holder on a
-    new database timeline, recorded so (ON_A_NEW_TIMELINE). A rollback rolls
-    the database's set, a member is promoted, and the writer raises its
-    epoch before it commits on the new timeline (the resilience spec's
-    section 3): the lease does not change hands. A raise recorded with any
-    other cause (a lapse, a release), by any other member, or not recorded,
-    is a takeover, and not kept."""
+    Kept: the same holder, no takeover of the store recorded since but that
+    holder's on a new database timeline (ON_A_NEW_TIMELINE), and the epoch
+    it answers at now, where it rose, one of them. A rollback rolls the
+    database's set, a member is promoted, and the writer raises its epoch
+    before it commits on the new timeline (the resilience spec's section
+    3): the lease does not change hands. A takeover recorded with any other
+    cause (a lapse, a release) or by any other member, or an epoch answered
+    at that no takeover recorded, is not kept.
+
+    Not asked, as it was until PR CI 49106160552 ("epoch 104 raised by no
+    member recorded"): a takeover at every epoch between the two. The
+    ownership record's one sequence mints every store's epochs, and gaps
+    are allowed (ownership-is-one-record 2.3): an epoch between that this
+    store recorded nothing at was another store's, or never minted, and
+    this store's heads were never raised to it."""
     (was, at), (holder, epoch) = before, now
     if not was:
         return ["no holder before the rollback"]
@@ -324,8 +332,10 @@ def lease_kept(before, now, raised):
     if epoch < at:
         return [f"answered at epoch {epoch}, below {at}"]
     left = []
-    for each in range(at + 1, epoch + 1):
-        member, _, why = (raised.get(each) or "").partition("|")
+    if epoch > at and epoch not in raised:
+        left.append(f"answers at epoch {epoch}, which no takeover recorded; by {was}, {ON_A_NEW_TIMELINE}, wanted")
+    for each in sorted(raised):
+        member, _, why = (raised[each] or "").partition("|")
         if member != was or why != ON_A_NEW_TIMELINE:
             left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
                         f"by {was}, {ON_A_NEW_TIMELINE}, wanted")
@@ -1095,8 +1105,18 @@ def self_test():
             (("conductor-new-a", 5), ("conductor-new-a", 7),
              {6: timeline, 7: "conductor-new-a|the writer's lease lapsed"}, False,
              "raised twice, once on a timeline and once on a lapse"),
-            (("conductor-new-a", 5), ("conductor-new-a", 7), {7: timeline}, False,
-             "raised twice, one raise not recorded"),
+            # One sequence mints every store's epochs, with gaps
+            # (ownership-is-one-record 2.3): an epoch between that this
+            # store recorded nothing at was never its own.
+            (("conductor-new-a", 5), ("conductor-new-a", 7), {7: timeline}, True,
+             "raised once on a new timeline, the epoch between another store's"),
+            (("conductor-new-a", 103), ("conductor-new-a", 169), {136: timeline, 169: timeline}, True,
+             "raised on two new timelines, the sequence 33 on at each promotion"),
+            (("conductor-new-a", 103), ("conductor-new-a", 169), {136: timeline}, False,
+             "the epoch answered at now has no record"),
+            (("conductor-new-a", 103), ("conductor-new-a", 169),
+             {120: "conductor-old-x|the writer's lease lapsed", 169: timeline}, False,
+             "another copy took over between, epochs apart"),
             (("conductor-new-a", 6), ("conductor-new-b", 7), {7: f"conductor-new-b|{ON_A_NEW_TIMELINE}"}, False,
              "the lease changed hands"),
             (("conductor-new-a", 6), ("conductor-new-b", 6), {}, False, "the lease changed hands at the same epoch"),

@@ -568,6 +568,15 @@ def took_over_record(component, epoch):
     return psql(f"select member || '|' || why from {table}_writer_took_over where epoch = {int(epoch)}")
 
 
+def took_over_records(component, above, upto):
+    """The store's takeovers recorded above one epoch, up to another:
+    `{epoch: "member|why"}`, only the epochs it recorded one at."""
+    table = {"bor": "book", "conductor": "config"}.get(component, component)
+    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why, E'\\n' order by epoch), '') "
+                f"from {table}_writer_took_over where epoch > {int(above)} and epoch <= {int(upto)}")
+    return {int(epoch): record for epoch, _, record in (row.partition("=") for row in filter(None, said.split("\n")))}
+
+
 # ── Install, first run ─────────────────────────────────────────────────────
 
 def nodes():
@@ -2822,7 +2831,7 @@ def node_freeze(s):
     node = node_of(writer)
     before = restarts(writer)
     epoch = epoch_now(component)
-    began = time.time()
+    began, began_ns = time.time(), time.time_ns()
     run("docker", "pause", node)
     try:
         back = happens(lambda: answering(component, avoid=(writer,), above_epoch=epoch), HA[component] + 30, every=0.5)
@@ -2841,7 +2850,13 @@ def node_freeze(s):
     s.check(stepped, "node-freeze: the frozen writer stepped down on waking (its container restarted)")
     s.check(holder(component) != writer, "node-freeze: the lease stays with the member that took it over")
     wait_for(f"{component}'s members back", lambda: members_settled(component), seconds=300)
-    s.check(epoch_now(component) == epoch + 1, "node-freeze: one takeover, no flapping back")
+    # One takeover, by what the book recorded since the freeze: the record's
+    # one sequence mints every store's epochs (ownership-is-one-record 2.3),
+    # so the epoch after is above the one before, not one above it (PR CI
+    # 49106160552: the book took once, from 11 to 15).
+    took, now = sum(n for _, n, _ in takeovers_since("book", began_ns)), epoch_now(component)
+    s.check(took == 1 and now > epoch, f"node-freeze: one takeover, no flapping back ({took} recorded since the "
+            f"freeze; epoch {epoch} before, {now} now)")
 
 
 def pod_ip(pod_name):
@@ -5433,8 +5448,9 @@ def properties(s, after):
     its takeovers: no sequence missing or taken twice in a partition (a gap
     or two writers at one sequence), no epoch going back along the sequence
     (a fenced writer's commit kept after its successor's), every epoch
-    above the first raised by a recorded takeover, and the takeovers one
-    per epoch with none skipped."""
+    above the first raised by a recorded takeover, and each store's
+    takeovers one to an epoch, rising, each a seat taken in the ownership
+    record (`takeover_faults`)."""
     broken = []
     for store, table, partition, first, last, took in CHANGE_LOGS:
         if table in CORRUPTED:
@@ -5457,15 +5473,99 @@ def properties(s, after):
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
         if unrecorded:
             broken.append(f"{store}: {unrecorded} commit(s) at an epoch no takeover recorded")
+    seats = seat_changes()
     for store in ("book", "lake", "config", "street", "instrument"):
-        said = psql(f"select count(*), coalesce(max(epoch) - min(epoch) + 1, 0) from {store}_writer_took_over")
-        recorded, spanned = (int(x) for x in said.split("|"))
-        if recorded != spanned:
-            broken.append(f"{store}: {recorded} takeovers recorded over {spanned} epochs")
+        took = {d: takeovers_recorded(store, pod) for d, pod in store_databases(store)}
+        broken += [f"{store}: {said}" for said in
+                   takeover_faults(took, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
-            f"each epoch one recorded takeover{': ' + '; '.join(broken) if broken else ''}")
+            f"each epoch one recorded takeover, each takeover a seat taken in the ownership record"
+            f"{': ' + '; '.join(broken[:12]) if broken else ''}")
+
+
+# A store as the ownership record names it: its component.
+RECORD_STORE = {"book": "bor", "config": "conductor"}
+
+
+def seat_changes():
+    """Every change of a seat the ownership record holds, in the record's
+    order: each store's `(writer group, epoch, seeded)`, `seeded` where its
+    migrate's seed raised it and no member took it. None where the database
+    holds no record (a release before it)."""
+    if psql("select to_regclass('ownership_change') is not null") != "t":
+        return None
+    said = psql("select coalesce(string_agg(substr(what, 6) || '|' || substring(became from '@([0-9]+)$') || '|' || "
+                "case when cause = 'seed' then 'seed' else 'take' end, ';' order by sequence), '') "
+                "from ownership_change where what like 'seat:%'")
+    seats = {}
+    for row in filter(None, said.split(";")):
+        seat, epoch, how = row.split("|")
+        store, _, group = seat.rpartition("/")
+        seats.setdefault(store, []).append((int(group), int(epoch), how == "seed"))
+    return seats
+
+
+def takeovers_recorded(store, pod):
+    """One database's record of `store`'s takeovers, `(epoch, at_ns,
+    member)`, in the order they were recorded."""
+    said = psql(f"select coalesce(string_agg(epoch || '|' || at_ns || '|' || member, ';' order by at_ns, epoch), '') "
+                f"from {store}_writer_took_over", pod=pod)
+    return [(int(epoch), int(at_ns), member)
+            for epoch, at_ns, member in (row.split("|", 2) for row in filter(None, said.split(";")))]
+
+
+def takeover_faults(took, seats):
+    """What a store's takeovers break, nothing where they hold. `took` is
+    each of its databases' takeovers, `(epoch, at_ns, member)`; `seats` its
+    seats' changes in the ownership record (`seat_changes`), None where the
+    database holds no record.
+
+    The record's one sequence mints every epoch, deployment-wide, and gaps
+    are allowed (ownership-is-one-record 2.3): a store's epochs are not one
+    after another, as `count = max - min + 1` asked until PR CI 49106160552.
+    What holds instead, and is asked here:
+    - one takeover recorded to an epoch in a database, never two;
+    - each takeover a seat of this store taken in the record at that epoch.
+      Two are not: one at or below the epoch its migrate first seeded the
+      seat from (taken before the record held seats), and a sole member's
+      raise, one past the store's takeover before it (it holds no lease and
+      no seat: captured's `None` arm);
+    - each seat's epochs rising in the record, and each writer group's
+      takeovers rising in the order they were recorded.
+    A seat taken with no takeover recorded is allowed: the taker ended
+    before its store raised, and the next take is above it."""
+    broken = []
+    every = sorted({epoch for rows in took.values() for epoch, _, _ in rows})
+    for d, rows in sorted(took.items()):
+        epochs = [epoch for epoch, _, _ in rows]
+        twice = sorted({epoch for epoch in epochs if epochs.count(epoch) > 1})
+        if twice:
+            broken.append(f"database {d} records two takeovers at epoch {', '.join(map(str, twice))}")
+    if seats is None:
+        group_of = {}
+    else:
+        taken = {epoch: group for group, epoch, seeded in seats if not seeded}
+        first_seed = next((epoch for _, epoch, seeded in seats if seeded), 0)
+        group_of = taken
+        for epoch in every:
+            before = max((e for e in every if e < epoch), default=1)
+            if epoch not in taken and epoch > first_seed and epoch != before + 1:
+                broken.append(f"the takeover at epoch {epoch} is no seat taken in the ownership record")
+        last = {}
+        for group, epoch, seeded in seats:
+            if epoch < last.get(group, 0) or (not seeded and epoch == last.get(group, 0)):
+                broken.append(f"writer group {group}'s seat went from epoch {last[group]} to {epoch} in the record")
+            last[group] = epoch
+    for d, rows in sorted(took.items()):
+        last = {}
+        for epoch, _, member in rows:
+            group = group_of.get(epoch, 0)
+            if epoch < last.get(group, 0):
+                broken.append(f"database {d} records {member}'s takeover at epoch {epoch} after one at {last[group]}")
+            last[group] = max(epoch, last.get(group, 0))
+    return broken
 
 
 def properties_broken(after):
@@ -8718,7 +8818,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         # epoch on each new timeline, and that is no takeover
         # (rollout.lease_kept; PR CI 49038371918, 49038635563).
         now = (holder(workload), epoch_now(workload))
-        raised = {epoch: took_over_record(workload, epoch) for epoch in range(at + 1, now[1] + 1)}
+        raised = took_over_records(workload, at, now[1])
         lost = rollout.lease_kept((was, at), now, raised)
         s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
                 f"only by it on a new database timeline, the copy made on the rolled-back release refused "
