@@ -749,6 +749,35 @@ impl KubeLeases {
         }
     }
 
+    /// One request on a core-group object of this namespace, `kind` its
+    /// plural (`configmaps`), through the same client and token as the
+    /// Leases: what the generation floor is read and written by
+    /// ([`crate::floor`]).
+    pub(crate) async fn core_object(
+        &self,
+        method: reqwest::Method,
+        kind: &str,
+        name: &str,
+        body: Option<String>,
+    ) -> Result<(u16, String), String> {
+        let path = format!("/api/v1/namespaces/{}/{kind}/{name}", self.namespace);
+        let url = format!("{}{path}", self.base);
+        let what = format!("{method} {path}");
+        self.send(
+            |http| {
+                let request = http.request(method, url);
+                match body {
+                    Some(body) => request
+                        .header("Content-Type", "application/json")
+                        .body(body),
+                    None => request,
+                }
+            },
+            &what,
+        )
+        .await
+    }
+
     /// The token, read at each request: a projected token is rotated under
     /// a long-running pod.
     fn token(&self) -> Result<String, String> {

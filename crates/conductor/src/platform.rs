@@ -101,6 +101,11 @@ pub struct Request {
     pub assertion: String,
 
     pub body: Option<Vec<u8>>,
+
+    /// What is left of a caller's bound for this attempt (review-d4-pr1
+    /// F7), by the deployment's clock; never longer than the transport's
+    /// own limit on an attempt. None where the caller has no bound.
+    pub within: Option<Duration>,
 }
 
 /// What came back.
@@ -139,6 +144,10 @@ pub enum PlatformError {
 
     #[error("the platform refused the request: HTTP {status}")]
     Refused { status: u16 },
+
+    /// The caller's bound passed (review-d4-pr1 F7): an install's resolve.
+    #[error("the request passed its bound after {attempts} attempts; no more was asked")]
+    PassedBound { attempts: u32 },
 
     #[error("the platform's answer could not be read: {0}")]
     Malformed(String),
@@ -540,7 +549,19 @@ impl Platform {
         body: Option<Vec<u8>>,
         now_ns: i64,
     ) -> Result<Response, PlatformError> {
-        let response = self.call(method, path, body, now_ns).await?;
+        self.v24_call_within(method, path, body, now_ns, None).await
+    }
+
+    /// [`Platform::v24_call`] within what is left of `bound`, where given.
+    async fn v24_call_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        now_ns: i64,
+        bound: Option<&crate::oci::Bound>,
+    ) -> Result<Response, PlatformError> {
+        let response = self.call_within(method, path, body, now_ns, bound).await?;
         if matches!(response.status, 404 | 405 | 410 | 501) {
             return Err(PlatformError::Unreachable {
                 attempts: 1,
@@ -594,6 +615,7 @@ impl Platform {
         version: &str,
         registry: &str,
         now_ns: i64,
+        bound: Option<&crate::oci::Bound>,
     ) -> Result<serde_json::Value, String> {
         let (organisation, plugin) = listing
             .split_once('/')
@@ -605,7 +627,7 @@ impl Platform {
         }))
         .map_err(|failed| failed.to_string())?;
         let response = self
-            .v24_call(Method::Post, &path, Some(body), now_ns)
+            .v24_call_within(Method::Post, &path, Some(body), now_ns, bound)
             .await
             .map_err(|failed| failed.to_string())?;
         registry_json(&response)
@@ -879,6 +901,19 @@ impl Platform {
         body: Option<Vec<u8>>,
         now_ns: i64,
     ) -> Result<Response, PlatformError> {
+        self.call_within(method, path, body, now_ns, None).await
+    }
+
+    /// [`Platform::call`], each attempt within what is left of `bound` and
+    /// none started past it (review-d4-pr1 F7), where given.
+    async fn call_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        now_ns: i64,
+        bound: Option<&crate::oci::Bound>,
+    ) -> Result<Response, PlatformError> {
         // Signed for the configured address, whatever address the request ends
         // up at. The audience names who a deployment believes it is talking to,
         // and that does not change because the platform sent it next door.
@@ -893,7 +928,9 @@ impl Platform {
         let mut hops = 0u8;
 
         loop {
-            let response = self.attempt(method, &url, &assertion, body.clone()).await?;
+            let response = self
+                .attempt(method, &url, &assertion, body.clone(), bound)
+                .await?;
 
             let Some(target) = redirect_target(&response) else {
                 return Ok(response);
@@ -925,16 +962,27 @@ impl Platform {
         url: &str,
         assertion: &str,
         body: Option<Vec<u8>>,
+        bound: Option<&crate::oci::Bound>,
     ) -> Result<Response, PlatformError> {
         let mut last = String::new();
         let mut wait = self.config.backoff;
 
         for attempt in 1..=self.config.attempts.max(1) {
+            // Within what is left of the caller's bound; none past it.
+            let within = match bound.map(crate::oci::Bound::within).transpose() {
+                Ok(within) => within,
+                Err(_) => {
+                    return Err(PlatformError::PassedBound {
+                        attempts: attempt - 1,
+                    })
+                }
+            };
             let request = Request {
                 method,
                 url: url.to_string(),
                 assertion: assertion.to_string(),
                 body: body.clone(),
+                within,
             };
 
             match self.transport.send(request).await {
@@ -946,9 +994,19 @@ impl Platform {
             }
 
             if attempt < self.config.attempts.max(1) {
-                tokio::time::sleep(wait).await;
+                let pause = match bound.map(crate::oci::Bound::within) {
+                    Some(Ok(left)) => wait.min(left),
+                    Some(Err(_)) => Duration::ZERO,
+                    None => wait,
+                };
+                tokio::time::sleep(pause).await;
                 wait *= 2;
             }
+        }
+        if bound.is_some_and(|bound| bound.within().is_err()) {
+            return Err(PlatformError::PassedBound {
+                attempts: self.config.attempts.max(1),
+            });
         }
 
         Err(PlatformError::Unreachable {
@@ -2244,6 +2302,8 @@ pub(crate) fn encode(value: &str) -> String {
 /// remembers the destination afterwards.
 pub struct HttpTransport {
     client: reqwest::Client,
+    /// The most one attempt may take; a caller's bound only shortens it.
+    timeout: Duration,
 }
 
 impl HttpTransport {
@@ -2257,7 +2317,7 @@ impl HttpTransport {
             .build()
             .map_err(|failed| PlatformError::Malformed(failed.to_string()))?;
 
-        Ok(Self { client })
+        Ok(Self { client, timeout })
     }
 }
 
@@ -2273,6 +2333,9 @@ impl Transport for HttpTransport {
         // and expires in a minute, and calling it a bearer token would invite
         // somebody to treat it like one.
         outbound = outbound.header("Authorization", format!("Meridian {}", request.assertion));
+        if let Some(within) = request.within {
+            outbound = outbound.timeout(within.min(self.timeout));
+        }
 
         if let Some(body) = request.body {
             outbound = outbound
@@ -2606,6 +2669,56 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(body["components"][0]["health"], "COMPONENT_HEALTH_DEGRADED");
+    }
+
+    /// A platform that answers 503, each answer taking `step_ns` of the
+    /// deployment's clock; it keeps what each attempt was given.
+    struct Slow {
+        clock: Arc<meridian_clock::ManualClock>,
+        step_ns: i64,
+        given: Mutex<Vec<Option<Duration>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for Slow {
+        async fn send(&self, request: Request) -> Result<Response, TransportFailure> {
+            self.given.lock().unwrap().push(request.within);
+            self.clock.advance(self.step_ns);
+            Ok(reply(503, "{}"))
+        }
+    }
+
+    /// review-d4-pr1 F7: the resolve is held to the install's bound -- each
+    /// attempt given what is left of it, and none started past it -- not
+    /// to its attempts' own limits and backoff.
+    #[tokio::test]
+    async fn a_resolve_is_held_to_the_install_s_bound() {
+        let clock = Arc::new(meridian_clock::ManualClock::at(NOW));
+        let slow = Arc::new(Slow {
+            clock: Arc::clone(&clock),
+            step_ns: 300_000_000,
+            given: Mutex::new(Vec::new()),
+        });
+        let mut config = Config::new(ADDRESS, DEPLOYMENT);
+        config.backoff = Duration::from_millis(1);
+        let platform = Platform::new(config, DeploymentKey::generate(), slow.clone());
+        let bound = crate::oci::Bound {
+            clock: clock.clone(),
+            until_ns: NOW + 500_000_000,
+        };
+        let failed = platform
+            .resolve_listed_version("acme/ops", "1.0.0", "community", NOW, Some(&bound))
+            .await
+            .unwrap_err();
+        assert!(failed.contains("bound"), "{failed}");
+        assert_eq!(
+            *slow.given.lock().unwrap(),
+            [
+                Some(Duration::from_millis(500)),
+                Some(Duration::from_millis(200))
+            ],
+            "each attempt given what was left, none past it"
+        );
     }
 
     pub(crate) fn platform(transport: Arc<Fake>) -> Platform {

@@ -771,7 +771,7 @@ pub enum Withdrawal {
     LastAdmin,
 }
 
-pub trait Store: Send + Sync {
+pub trait Store: crate::install_jobs::InstallJobs + Send + Sync {
     fn snapshot(&self) -> Result<Snapshot>;
 
     /// The snapshot, shared: by default a snapshot of its own; a store
@@ -1369,6 +1369,11 @@ pub struct PackJob {
     pub envelope: meridian_domain::v1::Envelope,
     pub note: String,
     pub began_at_ns: i64,
+    /// The whole job's bound, one install's a member queued at its start
+    /// (v32 item 20, amendment A5), kept so a restart holds the job to it;
+    /// 0 for a job kept before it was (migration 37), bound by the members
+    /// left.
+    pub bound_ns: i64,
 }
 
 /// The conductor's latest copy of the platform's catalogue (W8.10): every

@@ -64,16 +64,12 @@ junit = { store-success-output = true }
 # its `heartbeat` module), are bounds on real time, on a broker every other
 # test of its binary is using: each runs alone, as the speed checks do, so
 # what it measures is the heartbeat and not its neighbours (CI 48930736324, a
-# broker that took 5.5 s over what takes it one). So does the client that
-# stops reading, whose publisher's 128 MiB must pass within the heartbeat's
-# wait: the same run's failure. Their bounds are untouched. The module is
-# theirs alone: make test-broker skips it in its pass without allow_responses,
-# where none of them is answered.
+# broker that took 5.5 s over what takes it one). Their bounds are untouched.
+# The module is theirs alone: make test-broker skips it in its pass without
+# allow_responses, where none of them is answered. The client that stops
+# reading is in the module and so runs alone with them, though it bounds no
+# time of its own: its publisher keeps step with its subscriber (CI
+# 49053267224, where alone it still lost the end of 128 MiB queued at once).
 [[profile.default.overrides]]
-filter = '''
-package(meridian-bus) & binary(nats) & (
-    test(/^heartbeat::/)
-  | test(=a_client_that_stops_reading_is_cut_off_alone_and_every_other_keeps_its_deliveries)
-)
-'''
+filter = 'package(meridian-bus) & binary(nats) & test(/^heartbeat::/)'
 threads-required = 'num-test-threads'
