@@ -284,6 +284,7 @@ impl Store for Writer {
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &crate::store::Caller,
         shard: Option<&crate::store::ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
@@ -304,6 +305,7 @@ impl Store for Writer {
             message_id,
             idempotency_key,
             request,
+            caller,
             shard,
             decide,
         )?;

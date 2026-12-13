@@ -54,7 +54,9 @@ the resolutions name, read-only, by digest, with the referrers API and,
 from v26, the referrers tag schema, the API answering 404 for an image
 whose attestations are Sigstore bundles, as ghcr.io does. A version it
 lists with an altered layer is served altered, as a tampered registry
-would.
+would. `HARNESS_REGISTRY_SLOW` names digests it serves late, `sha256:...=25`
+twenty-five seconds after it is asked, so a test can find an install's job
+still under way (v32 item 20).
 
 From contract v26 (W1.30, W3.29) it mints binary event contracts by venue
 symbol: a matching request for
@@ -914,6 +916,10 @@ def candidate_minted(identifiers):
 
 
 REGISTRY = os.environ.get("HARNESS_REGISTRY", "")
+REGISTRY_SLOW = {digest.strip(): float(seconds)
+                 for digest, _, seconds in (one.rpartition("=") for one in
+                                            os.environ.get("HARNESS_REGISTRY_SLOW", "").split(",")
+                                            if one)}
 
 
 def registry_file(name):
@@ -966,6 +972,7 @@ class Oci(http.server.BaseHTTPRequestHandler):
         if kind in ("manifests", "blobs") and len(hex_) == 64 and os.path.isfile(held):
             with open(held, "rb") as kept:
                 data = kept.read()
+            time.sleep(REGISTRY_SLOW.get(digest, 0))
             media = index["media"].get(digest, "application/octet-stream") \
                 if kind == "manifests" else "application/octet-stream"
             HEARD.append({"method": "GET", "path": path})

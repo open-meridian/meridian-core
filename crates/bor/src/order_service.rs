@@ -25,14 +25,15 @@ use meridian_domain::v1::{
     CreatePlacementRequest, DecideApprovalRequest, DontKnowExecutionReply,
     DontKnowExecutionRequest, ExecutionRecordedEvent, FactReply, ListLocatesReply,
     ListLocatesRequest, ListOrdersReply, ListOrdersRequest, ListTradingInstructionsReply,
-    ListTradingInstructionsRequest, LocateChangedEvent, LocateReply, OrderChangedEvent, OrderReply,
-    PickPlacementQuoteRequest, PlacementChangedEvent, PlacementReply, ProposeOrderRequest,
-    ReadOrderHistoryReply, ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest,
-    RecordLocateUseRequest, RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest,
-    ReportExecutionRequest, ReportPlacementQuoteRequest, ReportPlacementRequest,
-    ReportValueDateRollRequest, RequestOrderChangeRequest, RequestPlacementChangeRequest,
-    SetTradingInstructionRequest, SetWorkingConditionRequest, TradingInstructionChangedEvent,
-    TradingInstructionReply, UnplacedFactRecordedEvent, UnplacedReason,
+    ListTradingInstructionsRequest, LocateChangedEvent, LocateReply, OrderChangeKind,
+    OrderChangedEvent, OrderReply, PickPlacementQuoteRequest, PlacementChangeKind,
+    PlacementChangedEvent, PlacementReply, ProposeOrderRequest, ReadOrderHistoryReply,
+    ReadOrderHistoryRequest, RecordCheckRequest, RecordLocateRequest, RecordLocateUseRequest,
+    RecordOrderRequest, ReleaseOrderRequest, ReportChargeRequest, ReportExecutionRequest,
+    ReportPlacementQuoteRequest, ReportPlacementRequest, ReportValueDateRollRequest,
+    RequestOrderChangeRequest, RequestPlacementChangeRequest, SetTradingInstructionRequest,
+    SetWorkingConditionRequest, TradingInstructionChangedEvent, TradingInstructionReply,
+    UnplacedFactRecordedEvent, UnplacedReason,
 };
 use meridian_pb::bounds;
 use prost::Message;
@@ -350,7 +351,7 @@ fn act(
                 envelope,
                 ctx,
                 NO_ACCOUNT,
-                "",
+                unplaced_key(&fact),
                 "meridian.v1.FactReply",
                 &|book, head, ctx| {
                     let made = orders::unplaced(
@@ -368,7 +369,32 @@ fn act(
             )
             .map_err(|failed| failed.on_the_bus())
         }
-        (outcome, _) => outcome.map_err(|failed| failed.on_the_bus()),
+        (outcome, _) => outcome.map_err(|failed| {
+            // The kill gate's refusal counted against its sender (M8 7.4).
+            if let StoreError::RefusedWithFacts { facts, .. } = &failed {
+                if let Some(meridian_pb::v1::refusal_facts::Kind::TradingInstruction(facts)) =
+                    &facts.kind
+                {
+                    crate::kill_gate::note(&ctx.instance_id, facts);
+                }
+            }
+            failed.on_the_bus()
+        }),
+    }
+}
+
+/// The key an unplaced fact is kept under in the book of no account: its
+/// request's own, so a re-send after a lost reply is the same act there as
+/// in an account's book (M8 3.5, K15). Scoped to its sender (3.2): another
+/// sender's is never its answer.
+fn unplaced_key(fact: &unplaced_fact::Fact) -> &str {
+    match fact {
+        unplaced_fact::Fact::Execution(request) => &request.idempotency_key,
+        unplaced_fact::Fact::Placement(request) => &request.idempotency_key,
+        unplaced_fact::Fact::Charge(request) => &request.idempotency_key,
+        unplaced_fact::Fact::Locate(request) => &request.idempotency_key,
+        unplaced_fact::Fact::ValueDateRoll(request) => &request.idempotency_key,
+        unplaced_fact::Fact::GiveUp(request) => &request.idempotency_key,
     }
 }
 
@@ -396,7 +422,7 @@ pub(crate) fn no_account(
         envelope,
         ctx,
         NO_ACCOUNT,
-        "",
+        unplaced_key(&fact),
         reply_type,
         &|book, head, ctx| {
             let made = orders::unplaced(book, head, ctx, fact.clone(), reason, code, raw.clone())?;
@@ -602,7 +628,15 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &meridian_domain::money::codes(&request),
                 clock.now_ns(),
             );
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            // A quantity change may raise it: the kill gate's read (M8 7.2).
+            if request
+                .change
+                .as_ref()
+                .is_some_and(|change| change.kind == OrderChangeKind::Quantity as i32)
+            {
+                ctx.control = crate::kill_gate::read_control(store.as_ref());
+            }
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -626,7 +660,12 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(RECORD_CHECK, move |envelope| {
             let request: RecordCheckRequest = decode(&envelope, "meridian.v1.RecordCheckRequest")?;
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            // A check on an order may carry out its asked release, which the
+            // kill gate covers (M8 7.2; review F13): its read.
+            if request.placement_id.is_empty() {
+                ctx.control = crate::kill_gate::read_control(store.as_ref());
+            }
             let account = if request.placement_id.is_empty() {
                 owner_of(store.as_ref(), Record::Order, &request.order_id)
             } else {
@@ -689,7 +728,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RELEASE_ORDER, move |envelope| {
             let request: ReleaseOrderRequest =
                 decode(&envelope, "meridian.v1.ReleaseOrderRequest")?;
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -749,6 +789,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Contract v26 (W11.8, W11.38): the agents' guard in force.
             ctx.agent_orders_demo_only =
                 crate::booking_service::agent_orders_demo_only(store.as_ref());
+            ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -791,7 +832,15 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &meridian_domain::money::codes(&request),
                 clock.now_ns(),
             );
-            let ctx = context_of(&envelope, clock.as_ref());
+            let mut ctx = context_of(&envelope, clock.as_ref());
+            // A replace may raise the placed quantity: the kill gate's read.
+            if request
+                .change
+                .as_ref()
+                .is_some_and(|change| change.kind == PlacementChangeKind::Replace as i32)
+            {
+                ctx.control = crate::kill_gate::read_control(store.as_ref());
+            }
             let account = owner_of(store.as_ref(), Record::Placement, &request.placement_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -842,7 +891,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.FactReply",
                 &|book, head, ctx| {
                     let made = orders::report_placement(book, head, ctx, &request)?;
@@ -865,6 +914,12 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 clock.now_ns(),
             );
             let mut ctx = context_of(&envelope, clock.as_ref());
+            // A pre-cut-over fill or bust re-read is the same act (M8 24.1
+            // item 3; v32.10 condition 2).
+            ctx.old_key_forms = crate::execution_id::old_forms(
+                &request.idempotency_key,
+                &request.venue_execution_id,
+            );
             // Contract v28 (559): the filled instrument's record, for its
             // series' multiplier -- named, or its placement's order's.
             let filled = if !request.instrument_id.is_empty() {
@@ -1125,6 +1180,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             ctx.agent_orders_demo_only =
                 crate::booking_service::agent_orders_demo_only(store.as_ref());
+            ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Placement, &request.placement_id)
                 .map_err(|f| f.on_the_bus())?;
             act(
@@ -1190,7 +1246,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &key,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.TradingInstructionReply",
                 &|book, head, ctx| {
                     let made = orders::set_trading_instruction(book, head, ctx, &request)?;
@@ -1336,7 +1392,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.AcceptExecutionReply",
                 &|book, head, ctx| {
                     let made = orders::accept_execution(book, head, ctx, &request, &elsewhere)?;
@@ -1384,7 +1440,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &envelope,
                 ctx,
                 &account,
-                "",
+                &request.idempotency_key,
                 "meridian.v1.DontKnowExecutionReply",
                 &|book, head, ctx| {
                     let made = orders::dont_know_execution(book, head, ctx, &request, &elsewhere)?;
@@ -1614,7 +1670,10 @@ pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
             committed_at_ns: now,
             ..Default::default()
         };
-        let outcome = store.act(&account, "", "", &[], &mut |book, head| {
+        // Keyed by its name and account, the book's own (M8 3.6, K4): a
+        // re-run finds its own entry.
+        let key = format!("backfill:waits-for-compliance:{account}");
+        let outcome = store.act(&account, "", &key, key.as_bytes(), &mut |book, head| {
             if book.waits_stated || book.entries.is_empty() {
                 return Err(StoreError::Invalid(NOTHING_DUE.into()));
             }
@@ -1632,7 +1691,7 @@ pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
                              book held at the upgrade (W9.13, decisions/031)"
                         .into(),
                     break_ids: Vec::new(),
-                    idempotency_key: String::new(),
+                    idempotency_key: key.clone(),
                     actor: ctx.actor(),
                     body: crate::journal::Body {
                         attributes: Some(attributes),

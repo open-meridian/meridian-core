@@ -29,6 +29,17 @@ pub mod signing;
 pub mod tickets;
 pub mod tools;
 
+/// A book command's key, minted at random for each act (M8 3.5; open point
+/// 20, settled): the dashboard sends for many people, so it composes no key
+/// from who acts; 128 bits make two acts' keys collide by chance only, and
+/// the book refuses a collision rather than answer with another's reply.
+pub fn act_key() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 // The base's and sign-in's modules, by the paths they had beside these.
 use meridian_dashboard_base::{brand, clock, custody, health, html, kit, records, terminal};
 use meridian_dashboard_sign_in::{database, delegation, in_flight, session, sign_in};

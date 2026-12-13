@@ -2166,6 +2166,12 @@ async fn the_upgrade_records_once_that_every_account_held_waits_for_compliance()
     let last = journal.last().unwrap();
     assert_eq!(last.meta.kind, "waits-for-compliance-backfilled");
     assert!(last.body.attributes.as_ref().unwrap().waits_for_compliance);
+    // Keyed by its name and account, the book's own (M8 3.6, K4).
+    assert_eq!(
+        last.idempotency_key,
+        "backfill:waits-for-compliance:ACC-OLD"
+    );
+    assert_eq!(last.meta.idempotency_key, last.idempotency_key);
 }
 
 // ── Contract v23: venue-originated fills (W11.11, W11.23, W11.24) ───────────
@@ -3053,21 +3059,36 @@ async fn a_charge_outside_its_senders_scope_is_kept_unplaced_whatever_its_key() 
         scope: Some(vec![OTHER]),
         ..venue()
     };
-    for amount in ["1.37", "2.00"] {
-        let reply = send_from(
-            &w.bus,
-            REPORT_CHARGE,
-            "meridian.v1.ReportChargeRequest",
-            &charge_on(on, amount, &key),
-            &elsewhere,
-        )
-        .await
-        .map(|reply| FactReply::decode(&reply[..]).unwrap())
-        .unwrap_or_else(|refused| panic!("{amount}: {refused}"));
-        assert!(reply.charge.is_none(), "{amount}: answered with the charge");
-        let kept = reply.unplaced.expect("kept unplaced");
-        assert!(kept.account_id.is_empty(), "{amount}: {}", kept.account_id);
-    }
+    let reply = send_from(
+        &w.bus,
+        REPORT_CHARGE,
+        "meridian.v1.ReportChargeRequest",
+        &charge_on(on, "1.37", &key),
+        &elsewhere,
+    )
+    .await
+    .map(|reply| FactReply::decode(&reply[..]).unwrap())
+    .unwrap();
+    assert!(reply.charge.is_none(), "answered with the charge");
+    let kept = reply.unplaced.expect("kept unplaced");
+    assert!(kept.account_id.is_empty(), "{}", kept.account_id);
+    // Other content under the key it was kept unplaced by (M8 K15): refused
+    // as that act's conflict, naming no account of the book's.
+    let refused = send_from(
+        &w.bus,
+        REPORT_CHARGE,
+        "meridian.v1.ReportChargeRequest",
+        &charge_on(on, "2.00", &key),
+        &elsewhere,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::IdempotencyConflict),
+        "{refused}"
+    );
+    assert!(!refused.contains(ACC), "{refused}");
     assert_eq!(w.store.journal(ACC).unwrap().len(), before);
 }
 
@@ -4141,6 +4162,7 @@ async fn a_leg_recorded_before_contract_31_sent_again_is_answered_with_its_first
             "MSG-EARLIER-CORE",
             &leg.idempotency_key,
             &leg.encode_to_vec(),
+            &crate::store::Caller::of(&ctx),
             None,
             &mut |book, head| {
                 let made = crate::order_decide::report_execution(book, head, &ctx, &recorded)?;
@@ -4216,3 +4238,173 @@ async fn an_unknown_execution_id_source_is_recorded_as_reported() {
         7
     );
 }
+
+// ── M8 T2: a lost reply, re-sent, posts once ────────────────────────────────
+
+/// Every entry the book holds, in any account's book or none.
+fn entries(w: &Wired) -> usize {
+    let mut accounts = w.store.accounts().unwrap();
+    accounts.push(crate::store::NO_ACCOUNT.into());
+    accounts.push(crate::store::CONTROL_ACCOUNT.into());
+    accounts.sort();
+    accounts.dedup();
+    accounts
+        .iter()
+        .map(|account| w.store.journal(account).map(|j| j.len()).unwrap_or(0))
+        .sum()
+}
+
+/// `message` sent twice under its key, the first reply lost: the second
+/// posts nothing and is answered as the first was. The first's reply.
+async fn sent_twice<M: Message>(
+    w: &Wired,
+    topic: &str,
+    payload_type: &str,
+    message: &M,
+    from: &As,
+) -> Vec<u8> {
+    let before = entries(w);
+    let first = send_from(&w.bus, topic, payload_type, message, from)
+        .await
+        .unwrap_or_else(|refused| panic!("{topic}: {refused}"));
+    let posted = entries(w);
+    assert!(posted > before, "{topic}: posted");
+    let again = send_from(&w.bus, topic, payload_type, message, from)
+        .await
+        .unwrap_or_else(|refused| panic!("{topic} again: {refused}"));
+    assert_eq!(entries(w), posted, "{topic}: no second entry");
+    assert!(
+        again == first,
+        "{topic}: the re-send is answered as the first"
+    );
+    first
+}
+
+/// T2 (K3): each order-path operation the book keyed in contract 31, the
+/// trading instruction included, re-sent after a lost reply posts once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_path_act_re_sent_after_a_lost_reply_posts_once() {
+    let w = wired();
+    let admin = As {
+        person: Some(ADMIN),
+        ..Default::default()
+    };
+    sent_twice(
+        &w,
+        SET_TRADING_INSTRUCTION,
+        "meridian.v1.SetTradingInstructionRequest",
+        &SetTradingInstructionRequest {
+            // Another plugin's: a pause on this desk's would refuse its
+            // release (M8 7.1).
+            target: Some(TradingInstructionTarget {
+                instance_id: "snaptrade-1".into(),
+                ..Default::default()
+            }),
+            value: TradingInstructionValue::Pause as i32,
+            reason: "the desk is checking a break".into(),
+            setter_level: SetterLevel::PluginAdmin as i32,
+            idempotency_key: "instruct-1".into(),
+        },
+        &admin,
+    )
+    .await;
+
+    let order = released(&w, "10").await;
+    let placement = place(&w, &order.order_id, "10", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap();
+    sent_twice(
+        &w,
+        REPORT_PLACEMENT,
+        "meridian.v1.ReportPlacementRequest",
+        &ReportPlacementRequest {
+            placement_id: placement.placement_id.clone(),
+            event: PlacementEvent::Acknowledged as i32,
+            venue_order_id: "ALP-55021-120".into(),
+            idempotency_key: "ack-ALP-55021-120".into(),
+            ..Default::default()
+        },
+        &venue(),
+    )
+    .await;
+
+    for (quantity, venue_id, accepted) in [("20", "V:1", true), ("10", "V:2", false)] {
+        let print = execute(&w, &unmatched(quantity, venue_id, Side::Buy))
+            .await
+            .unwrap()
+            .execution
+            .unwrap();
+        let ids = vec![print.execution_id.clone()];
+        if accepted {
+            sent_twice(
+                &w,
+                ACCEPT_EXECUTION,
+                "meridian.v1.AcceptExecutionRequest",
+                &AcceptExecutionRequest {
+                    execution_ids: ids,
+                    matched_order: to_new_order("core"),
+                    note: "Confirmed with the client by phone".into(),
+                    idempotency_key: "accept-1".into(),
+                },
+                &person(TRADER),
+            )
+            .await;
+        } else {
+            sent_twice(
+                &w,
+                DONT_KNOW_EXECUTION,
+                "meridian.v1.DontKnowExecutionRequest",
+                &DontKnowExecutionRequest {
+                    execution_ids: ids,
+                    reason: DkReason::NoMatchingOrder as i32,
+                    text: "not ours".into(),
+                    idempotency_key: "dk-1".into(),
+                },
+                &person(TRADER),
+            )
+            .await;
+        }
+    }
+}
+
+/// T9 (K15): a charge kept unplaced -- outside its sender's scope, or on a
+/// placement the book does not hold -- re-sent under its key posts once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unplaced_charge_re_sent_under_its_key_posts_once() {
+    let w = wired();
+    let order = released(&w, "10").await;
+    let placement = place(&w, &order.order_id, "10", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap();
+    let elsewhere = As {
+        scope: Some(vec![OTHER]),
+        ..venue()
+    };
+    let on = placement.placement_id.as_str();
+    sent_twice(
+        &w,
+        REPORT_CHARGE,
+        "meridian.v1.ReportChargeRequest",
+        &charge_on(on, "1.37", &format!("charge:6311|{on}")),
+        &elsewhere,
+    )
+    .await;
+    let unknown = "PLC-01J8XQ4M7K00000000UNKNOWN";
+    sent_twice(
+        &w,
+        REPORT_CHARGE,
+        "meridian.v1.ReportChargeRequest",
+        &charge_on(unknown, "1.37", &format!("charge:6312|{unknown}")),
+        &venue(),
+    )
+    .await;
+}
+
+// ── v32.10 conditions 1 and 2: fill keys ────────────────────────────────────
+
+#[path = "fill_key_tests.rs"]
+mod fill_key_tests;

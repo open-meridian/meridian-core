@@ -45,6 +45,13 @@ use crate::store::{Result, StoreError};
 #[derive(Debug, Clone, Default)]
 pub struct Context {
     pub message_id: String,
+    /// The key the command was acted under (M8 3.5): its entry's, where the
+    /// decision names none of its own.
+    pub idempotency_key: String,
+    /// The forms a reported execution's key took before the cut-over, which
+    /// the store also finds its act under (M8 24.1 item 3; v32.10 condition
+    /// 2); empty for every other command.
+    pub old_key_forms: Vec<String>,
     pub instance_id: String,
     /// The person the sidecar vouched for and stamped (W4.9); empty when the
     /// plugin acted as itself.
@@ -85,6 +92,10 @@ pub struct Context {
     pub reference_unavailable: bool,
     /// The control partition's sequence in force (decisions/024's note).
     pub control_sequence: u64,
+    /// A covered act's read of the control partition's trading
+    /// instructions, before the lock (M8 7.2): what the kill gate refuses
+    /// by, failing closed where it is not a read.
+    pub control: crate::kill_gate::ControlRead,
     /// The write scope stamped on a command naming its record by ID alone
     /// (contract v22, W4.9): the accounts it may write, marked as applying;
     /// `None` where none was stamped.
@@ -413,6 +424,11 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
             _ => None,
         }))
         .collect();
+    let key = if draft.idempotency_key.is_empty() {
+        ctx.idempotency_key.clone()
+    } else {
+        draft.idempotency_key
+    };
     let meta = EntryMeta {
         entry_id: draft.entry_id,
         kind: draft.kind.to_string(),
@@ -432,7 +448,7 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
             .collect(),
         reason: draft.reason,
         break_ids: draft.break_ids,
-        idempotency_key: draft.idempotency_key.clone(),
+        idempotency_key: key.clone(),
         preparer: None,
     };
     let mut entry = Entry {
@@ -444,7 +460,7 @@ pub(crate) fn made(book: &Book, head: u64, ctx: &Context, draft: Draft) -> Resul
         first_sequence: head + 1,
         last_sequence: 0,
         message_id: ctx.message_id.clone(),
-        idempotency_key: draft.idempotency_key,
+        idempotency_key: key,
         meta,
         cause: ctx.cause(),
         body: draft.body,

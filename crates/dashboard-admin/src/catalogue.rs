@@ -1160,7 +1160,7 @@ async fn move_account(
             account_id,
             target_partition,
             reason: asked.note,
-            idempotency_key: String::new(),
+            idempotency_key: crate::act_key(),
         },
         Duration::from_secs(20),
     )
@@ -1522,7 +1522,9 @@ async fn install(
         Ok(note) => note,
         Err(refusal) => return *refusal,
     };
-    let installed: Result<PluginVersion, String> = ask(
+    // A job (v32 item 20): answered at once with the job; 202 while it
+    // runs, its listing showing when it ends.
+    let started: Result<meridian_domain::v1::PluginInstall, String> = ask(
         &app,
         &person,
         crate::registry::INSTALL_PLUGIN,
@@ -1538,17 +1540,28 @@ async fn install(
             note,
             pack: asked.pack.trim().to_string(),
         },
-        Duration::from_secs(120),
+        crate::registry::install_jobs::STARTING,
     )
     .await;
-    match installed {
-        Ok(version) => {
-            let m = version.metadata.clone().unwrap_or_default();
+    use meridian_domain::v1::PluginInstallState;
+    match started {
+        Ok(install) if install.state == PluginInstallState::Failed as i32 => {
+            registry_refused(&install.reason)
+        }
+        Ok(install) => {
+            let status = if install.state == PluginInstallState::Installing as i32 {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::CREATED
+            };
             json(
-                StatusCode::CREATED,
+                status,
                 serde_json::json!({
-                    "name": m.name, "version": m.version,
-                    "listing": version.listing, "source_registry": version.source_registry,
+                    "name": install.listing.split_once('/').map_or(install.listing.as_str(), |(_, p)| p),
+                    "version": install.version,
+                    "listing": install.listing,
+                    "source_registry": install.registry,
+                    "install": crate::registry::install_jobs::install_json(&install),
                 }),
             )
         }

@@ -58,6 +58,7 @@ pub mod fixed_income_backfill;
 pub mod group_commit;
 pub mod ids;
 pub mod journal;
+pub mod kill_gate;
 pub mod lifecycle;
 pub mod migrations;
 pub mod moves;

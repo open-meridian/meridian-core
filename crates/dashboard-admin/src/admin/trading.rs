@@ -7,8 +7,10 @@
 //! from the setter's claims and nobody enters (approved 2026-10-12): a
 //! deployment admin's at that level, anybody else's at a plugin admin's, for
 //! a plugin they administer alone. The most restrictive in force governs, an
-//! entry is lifted only at the level that set it, and the book refuses and
-//! cancels nothing for any: each plugin honours it. A user group is refused
+//! entry is lifted only at the level that set it, and under a pause or a
+//! stop the book refuses a release, a placement, a pick of a quote and a
+//! raise of a quantity it covers (M8 section 7); it cancels nothing, and each
+//! plugin honours a stop by cancelling. A user group is refused
 //! as a target in v22 (the product owner, 2026-10-12), its persons not
 //! resolved until v27.
 //!
@@ -429,7 +431,7 @@ pub fn request(
         value: value as i32,
         reason: reason.to_string(),
         setter_level: level as i32,
-        idempotency_key: String::new(),
+        idempotency_key: crate::act_key(),
     })
 }
 
@@ -678,6 +680,30 @@ mod tests {
             deployment_admin: true,
             ..Default::default()
         }
+    }
+
+    /// M8 open point 20: each act's request carries a key of its own,
+    /// composed from nothing about who acts.
+    #[test]
+    fn each_instruction_request_carries_a_key_of_its_own() {
+        let target = TradingInstructionTarget {
+            all_accounts: true,
+            ..Default::default()
+        };
+        let keys: Vec<String> = (0..2)
+            .map(|_| {
+                request(
+                    &admin(),
+                    target.clone(),
+                    TradingInstructionValue::Stop,
+                    "halt",
+                )
+                .unwrap()
+                .idempotency_key
+            })
+            .collect();
+        assert_eq!(keys[0].len(), 32, "{keys:?}");
+        assert_ne!(keys[0], keys[1]);
     }
 
     #[test]

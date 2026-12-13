@@ -120,12 +120,17 @@ v32	tools/code-structure.toml	the lake re-checks a dataset's closed days on a ca
 v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
 v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
 v33	Makefile	the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
+v33	crates/bor/src/execution_id.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
+v33	crates/bor/src/memory.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
+v33	crates/bor/src/postgres.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v33	e2e/cluster/rollout.py	the rollback arms excuse the book's workload (bor, and its readers') when the checkout carries a book migration
+v33	e2e/cluster/rollout.py	the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
 v33	e2e/cluster/rollout.py	the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration
 v33	tools/chart_restricted.py	backup.path's survivor: the backup and its archive init container run as root, their images' user, on a directory on the node, the backup reading the key by DAC_READ_SEARCH; gone by v33 items 9 and 10
 v33	tools/chart_restricted.py	backup.path's survivor: the database's archive container keeps the WAL archive on that directory as root, its image's user, switching to the database's; gone by v33 items 9 and 10

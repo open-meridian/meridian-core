@@ -725,7 +725,7 @@ async fn set_attribute(app: &Admin, caller: &Caller, arguments: &Value) -> Value
         account_id,
         attribute: attributes.pop(),
         reason,
-        idempotency_key: String::new(),
+        idempotency_key: crate::act_key(),
     };
     let reply: Result<AccountAttributeReply, _> = ask(
         app,
@@ -934,7 +934,7 @@ async fn set_local_record_orders(app: &Admin, caller: &Caller, arguments: &Value
         SetLocalRecordOrdersRequest {
             allows_local_record_orders: allows,
             reason,
-            idempotency_key: String::new(),
+            idempotency_key: crate::act_key(),
         },
         CHANGING,
     )
@@ -1014,7 +1014,7 @@ async fn set_agent_orders_demo_only(app: &Admin, caller: &Caller, arguments: &Va
         SetAgentOrdersDemoOnlyRequest {
             agent_orders_demo_only: on,
             reason,
-            idempotency_key: String::new(),
+            idempotency_key: crate::act_key(),
         },
         CHANGING,
     )

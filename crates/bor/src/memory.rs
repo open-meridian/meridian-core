@@ -24,8 +24,12 @@ struct State {
     books: BTreeMap<String, Book>,
     replies: HashMap<String, Vec<u8>>,
     requests: HashMap<String, Vec<u8>>,
-    by_message: HashMap<String, String>,
-    by_key: HashMap<(String, String), String>,
+    /// Each entry's by (account, sender, message identifier) (M8 3.9).
+    by_message: HashMap<(String, String, String), String>,
+    /// Each entry's by (account, sender, key) (M8 3.2).
+    by_key: HashMap<(String, String, String), String>,
+    /// Each entry's actor, as a key's match compares it.
+    actors: HashMap<String, String>,
     cash: BTreeMap<String, meridian_domain::money::Resolution>,
     /// Every partition's epoch (step 3a), and each entry's, by its ID.
     epoch: u64,
@@ -45,6 +49,10 @@ pub struct MemoryStore {
     /// account and idempotency key, fails as a writer gone mid-way would.
     #[cfg(test)]
     crash: Mutex<Option<Crash>>,
+    /// A test's unreadable book (M8 7.2's fail-closed read): reading the
+    /// book this key names fails as an unanswering database's would.
+    #[cfg(test)]
+    unreadable: Mutex<Option<String>>,
 }
 
 /// Which acts a test's crash fails: by account and idempotency key.
@@ -56,6 +64,16 @@ impl MemoryStore {
     /// Fail each act `crash` names until it is lifted with `None`.
     pub(crate) fn crash_when(&self, crash: Option<Crash>) {
         *self.crash.lock().expect("unpoisoned") = crash;
+    }
+
+    /// Fail every read of `key`'s book until it is lifted with `None`.
+    pub(crate) fn unreadable(&self, key: Option<&str>) {
+        *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
+    }
+
+    /// `partition`'s head gone, as a database missing its row has it.
+    pub(crate) fn forget_head(&self, partition: &str) {
+        self.state().heads.remove(partition);
     }
 
     /// `partition` as a restore to a time leaves it (step 3d; section 6.4):
@@ -78,6 +96,7 @@ impl MemoryStore {
             state.requests.remove(&entry.entry_id);
             state.by_message.retain(|_, id| *id != entry.entry_id);
             state.by_key.retain(|_, id| *id != entry.entry_id);
+            state.actors.remove(&entry.entry_id);
         }
         let touched: std::collections::BTreeSet<String> =
             gone.iter().map(|entry| entry.account_id.clone()).collect();
@@ -117,6 +136,8 @@ impl MemoryStore {
             partitions: 1,
             #[cfg(test)]
             crash: Mutex::new(None),
+            #[cfg(test)]
+            unreadable: Mutex::new(None),
         }
     }
 
@@ -149,6 +170,16 @@ impl MemoryStore {
     }
 }
 
+/// The actor an entry records, as a key's match compares it (M8 3.2).
+fn actor_of(entry: &Entry) -> String {
+    entry
+        .meta
+        .actor
+        .as_ref()
+        .map(crate::store::actor_key)
+        .unwrap_or_else(|| "system".into())
+}
+
 impl MemoryStore {
     /// One try of [`Store::act`].
     fn act_once(
@@ -157,6 +188,7 @@ impl MemoryStore {
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &crate::store::Caller,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
         #[cfg(test)]
@@ -172,22 +204,47 @@ impl MemoryStore {
             )));
         }
         let mut state = self.state();
-        if let Some(entry_id) = (!message_id.is_empty())
-            .then(|| state.by_message.get(message_id))
-            .flatten()
-        {
-            return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
-        }
+        // A key's scope is (account, sender, key), its actor compared; then
+        // the message identifier's, (account, sender, message), its request
+        // compared (M8 3.2, 3.9).
+        let scoped = |id: &str| {
+            (
+                account_id.to_string(),
+                caller.sender.clone(),
+                id.to_string(),
+            )
+        };
         if let Some(entry_id) = (!idempotency_key.is_empty())
-            .then(|| {
-                state
-                    .by_key
-                    .get(&(account_id.to_string(), idempotency_key.to_string()))
-            })
+            .then(|| state.by_key.get(&scoped(idempotency_key)))
             .flatten()
         {
             if state.requests[entry_id] != request {
                 return Err(StoreError::conflict(idempotency_key, account_id));
+            }
+            if caller.sender != crate::store::BOOK_SENDER && state.actors[entry_id] != caller.actor
+            {
+                return Err(StoreError::conflict_of_actor(idempotency_key, account_id));
+            }
+            return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
+        }
+        // A key's old form, kept before the cut-over by the same sender at
+        // the new form's level, is the new form's act (M8 24.1 item 3;
+        // review F9): answered as it was. Part of the key's check, so before
+        // the message's (3.9; review F15).
+        // INTERIM(v33): the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
+        if let Some(entry_id) = caller.old_keys.iter().find_map(|old| {
+            state.by_key.get(&scoped(old)).filter(|entry_id| {
+                crate::execution_id::held_at_old_forms_level(&state.requests[*entry_id])
+            })
+        }) {
+            return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
+        }
+        if let Some(entry_id) = (!message_id.is_empty())
+            .then(|| state.by_message.get(&scoped(message_id)))
+            .flatten()
+        {
+            if state.requests[entry_id] != request {
+                return Err(StoreError::conflict_of_message(message_id, account_id));
             }
             return Ok(Acted::Duplicate(state.replies[entry_id].clone()));
         }
@@ -201,7 +258,7 @@ impl MemoryStore {
         // An account between its move's close and its open is held, but for
         // the open, which is numbered in its new partition (step 3d).
         let acting_in = match moving_to(&book) {
-            Some(to) if crate::moves::is_open_key(idempotency_key) => to,
+            Some(to) if crate::moves::is_book_open(idempotency_key, &caller.sender) => to,
             Some(to) => {
                 return Err(StoreError::Held(format!(
                     "account {account_id} is moving to {to}: ask again in a moment"
@@ -242,17 +299,26 @@ impl MemoryStore {
         state
             .requests
             .insert(entry.entry_id.clone(), request.to_vec());
+        let scoped = |id: &str| {
+            (
+                entry.account_id.clone(),
+                caller.sender.clone(),
+                id.to_string(),
+            )
+        };
         if !entry.message_id.is_empty() {
             state
                 .by_message
-                .insert(entry.message_id.clone(), entry.entry_id.clone());
+                .insert(scoped(&entry.message_id), entry.entry_id.clone());
         }
         if !entry.idempotency_key.is_empty() {
-            state.by_key.insert(
-                (entry.account_id.clone(), entry.idempotency_key.clone()),
-                entry.entry_id.clone(),
-            );
+            state
+                .by_key
+                .insert(scoped(&entry.idempotency_key), entry.entry_id.clone());
         }
+        state
+            .actors
+            .insert(entry.entry_id.clone(), actor_of(&entry));
         state
             .journals
             .entry(account_id.to_string())
@@ -283,6 +349,7 @@ impl Store for MemoryStore {
         message_id: &str,
         idempotency_key: &str,
         request: &[u8],
+        caller: &crate::store::Caller,
         shard: Option<&crate::store::ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
@@ -293,7 +360,14 @@ impl Store for MemoryStore {
         // Held while its move is between its close and its open (step 3d;
         // section 6.8): tried again for at most the hold.
         crate::moves::holding(crate::moves::hold(), || {
-            self.act_once(account_id, message_id, idempotency_key, request, decide)
+            self.act_once(
+                account_id,
+                message_id,
+                idempotency_key,
+                request,
+                caller,
+                decide,
+            )
         })
     }
 
@@ -302,6 +376,12 @@ impl Store for MemoryStore {
     }
 
     fn book(&self, account_id: &str) -> Result<Book> {
+        #[cfg(test)]
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(account_id) {
+            return Err(StoreError::Unavailable(format!(
+                "{account_id}'s book did not answer"
+            )));
+        }
         // Every entry's book is kept, which is a snapshot at every entry.
         Ok(self
             .state()

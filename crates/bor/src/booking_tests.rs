@@ -2261,3 +2261,211 @@ async fn a_service_account_sent_with_no_kind_is_no_person() {
         "{guard}"
     );
 }
+
+/// T2: each booking, alert and setting operation the book keyed in
+/// contract 31, re-sent after a lost reply, posts once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_alert_or_setting_re_sent_after_a_lost_reply_posts_once() {
+    let w = wired();
+    account(&w, ACC).await;
+    sent_twice(
+        &w,
+        SET_ACCOUNT_ATTRIBUTE,
+        "meridian.v1.SetAccountAttributeRequest",
+        &SetAccountAttributeRequest {
+            account_id: ACC.into(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
+            reason: "compliance reviews this account's releases".into(),
+            idempotency_key: "attribute-1".into(),
+        },
+        &admin(),
+    )
+    .await;
+    waits(&w, ACC, false).await;
+    let (order, executions) = filled_in(&w, ACC, "10", &["10"]).await;
+    let mut instruction = AllocationInstruction::default();
+    instruction.lines.push(AllocationLine {
+        account_id: ACC.into(),
+        quantity: d("10"),
+        ..Default::default()
+    });
+    sent_twice(
+        &w,
+        SET_ALLOCATION_INSTRUCTION,
+        "meridian.v1.SetAllocationInstructionRequest",
+        &SetAllocationInstructionRequest {
+            order_id: order.order_id.clone(),
+            allocation_instruction: Some(instruction),
+            reason: "the client's instruction arrived".into(),
+            idempotency_key: "instruction-1".into(),
+        },
+        &anywhere(PM),
+    )
+    .await;
+    let booked = |key: &str| BookOrderRequest {
+        order_id: order.order_id.clone(),
+        execution_ids: executions.clone(),
+        allocations: vec![allocation(ACC, "10", "2274.10")],
+        hand_off: false,
+        idempotency_key: key.into(),
+    };
+    let booking_of = |reply: Vec<u8>| BookingReply::decode(&reply[..]).unwrap().booking.unwrap();
+    let first = booking_of(
+        sent_twice(
+            &w,
+            BOOK_ORDER,
+            "meridian.v1.BookOrderRequest",
+            &booked("book-1"),
+            &anywhere(TRADER),
+        )
+        .await,
+    );
+    sent_twice(
+        &w,
+        CORRECT_BOOKING,
+        "meridian.v1.CorrectBookingRequest",
+        &CorrectBookingRequest {
+            booking_id: first.booking_id.clone(),
+            kind: BookingCorrectionKind::Cancel as i32,
+            reason: "booked to the wrong sleeve".into(),
+            idempotency_key: "cancel-1".into(),
+            ..Default::default()
+        },
+        &anywhere(TRADER),
+    )
+    .await;
+    let booking = booking_of(
+        sent_twice(
+            &w,
+            BOOK_ORDER,
+            "meridian.v1.BookOrderRequest",
+            &booked("book-2"),
+            &anywhere(TRADER),
+        )
+        .await,
+    );
+    sent_twice(
+        &w,
+        HAND_OFF_BOOKING,
+        "meridian.v1.HandOffBookingRequest",
+        &HandOffBookingRequest {
+            booking_id: booking.booking_id.clone(),
+            close: false,
+            idempotency_key: "hand-off-1".into(),
+        },
+        &anywhere(TRADER),
+    )
+    .await;
+    sent_twice(
+        &w,
+        REPORT_GIVE_UP,
+        "meridian.v1.ReportGiveUpRequest",
+        &ReportGiveUpRequest {
+            execution_id: executions[0].clone(),
+            allocation_id: booking.allocations[0].allocation_id.clone(),
+            answer: GiveUpAnswer::Rejected as i32,
+            prime_reference: "PB-7731".into(),
+            reason: "not alleged to us".into(),
+            raw_record: None,
+            idempotency_key: "give-up-1".into(),
+        },
+        &As::default(),
+    )
+    .await;
+    sent_twice(
+        &w,
+        RAISE_ALERT,
+        "meridian.v1.RaiseAlertRequest",
+        &RaiseAlertRequest {
+            account_id: ACC.into(),
+            kind: AlertKind::Compliance as i32,
+            reason: "a name on the restricted list".into(),
+            subject: None,
+            idempotency_key: "alert-1".into(),
+        },
+        &anywhere(PM),
+    )
+    .await;
+    let alert = alerts_in(&w, ACC)[0].alert_id.clone();
+    sent_twice(
+        &w,
+        ACKNOWLEDGE_ALERT,
+        "meridian.v1.AcknowledgeAlertRequest",
+        &AcknowledgeAlertRequest {
+            alert_id: alert,
+            reason: "reviewed".into(),
+            idempotency_key: "acknowledge-1".into(),
+        },
+        &anywhere(PM),
+    )
+    .await;
+    sent_twice(
+        &w,
+        SET_LOCAL_RECORD_ORDERS,
+        "meridian.v1.SetLocalRecordOrdersRequest",
+        &SetLocalRecordOrdersRequest {
+            allows_local_record_orders: false,
+            reason: "orders only on the platform's records".into(),
+            idempotency_key: "local-1".into(),
+        },
+        &admin(),
+    )
+    .await;
+    sent_twice(
+        &w,
+        SET_AGENT_ORDERS_DEMO_ONLY,
+        "meridian.v1.SetAgentOrdersDemoOnlyRequest",
+        &SetAgentOrdersDemoOnlyRequest {
+            agent_orders_demo_only: true,
+            reason: "agents trade demo accounts only".into(),
+            idempotency_key: "demo-only-1".into(),
+        },
+        &admin(),
+    )
+    .await;
+
+    // A sleeve cross of two opposite orders, value holding five.
+    let mut value = buy("5");
+    value.sleeve = "value".into();
+    let value = propose(&w, &value).await.unwrap();
+    release(&w, &value.order_id).await.unwrap();
+    let placement = place(&w, &value.order_id, "5", &person(TRADER))
+        .await
+        .unwrap()
+        .placement
+        .unwrap();
+    execute(&w, &fill(&placement.placement_id, "5", "SX:1"))
+        .await
+        .unwrap();
+    let mut sell = buy("3");
+    sell.side = Side::Sell as i32;
+    sell.sleeve = "value".into();
+    let sell = propose(&w, &sell).await.unwrap();
+    release(&w, &sell.order_id).await.unwrap();
+    let mut growth = buy("3");
+    growth.sleeve = "growth".into();
+    let growth = propose(&w, &growth).await.unwrap();
+    release(&w, &growth.order_id).await.unwrap();
+    sent_twice(
+        &w,
+        RECORD_SLEEVE_CROSS,
+        "meridian.v1.RecordSleeveCrossRequest",
+        &RecordSleeveCrossRequest {
+            sleeve_cross: Some(SleeveCross {
+                account_id: ACC.into(),
+                instrument_id: AAPL.into(),
+                giving_sleeve: "value".into(),
+                receiving_sleeve: "growth".into(),
+                quantity: d("3"),
+                cross_price: chf("228.00"),
+                price_source: "mid at 15:59".into(),
+                order_ids: vec![sell.order_id.clone(), growth.order_id.clone()],
+                reason: "the PMs' opposite orders crossed".into(),
+                ..Default::default()
+            }),
+            idempotency_key: "cross-1".into(),
+        },
+        &person(TRADER),
+    )
+    .await;
+}
