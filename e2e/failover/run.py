@@ -5526,15 +5526,18 @@ def properties(s, after):
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
         if unrecorded:
             broken.append(f"{store}: {unrecorded} commit(s) at an epoch no takeover recorded")
-    seats = seat_changes()
+    feed = seat_feed()
+    seats = seat_changes(feed)
     for store in ("book", "lake", "config", "street", "instrument"):
         took = {d: takeovers_recorded(store, pod) for d, pod in store_databases(store)}
         broken += [f"{store}: {said}" for said in
                    takeover_faults(took, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
+    broken += [f"the ownership record: {said}" for said in mint_faults(feed)]
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
-            f"each token one recorded takeover, each takeover a seat taken in the ownership record"
+            f"each token one recorded takeover, each takeover a seat taken in the ownership record, "
+            f"each seat taken above every epoch a seat held before it"
             f"{': ' + '; '.join(broken[:12]) if broken else ''}")
 
 
@@ -5542,10 +5545,10 @@ def properties(s, after):
 RECORD_STORE = {"book": "bor", "config": "conductor"}
 
 
-def seat_changes():
+def seat_feed():
     """Every change of a seat the ownership record holds, in the record's
-    order: each store's `(writer group, generation, epoch, seeded)`,
-    `seeded` where its migrate's seed raised it and no member took it. The
+    order, all stores': `(store, writer group, generation, epoch, seeded)`,
+    `seeded` where a migrate's seed raised it and no member took it. The
     generation is the record's when the change was made, read from the
     feed's own `generation` rows before it (a take is answered under it:
     its token, M2 2.3); with none before it, what the first raise was
@@ -5560,12 +5563,57 @@ def seat_changes():
                 "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
                 "(select generation::text from ownership_generation)), ';' order by c.sequence), '') "
                 "from ownership_change c where c.what like 'seat:%'")
-    seats = {}
+    feed = []
     for row in filter(None, said.split(";")):
         seat, epoch, how, generation = row.split("|")
         store, _, group = seat.rpartition("/")
-        seats.setdefault(store, []).append((int(group), int(generation), int(epoch), how == "seed"))
+        feed.append((store, int(group), int(generation), int(epoch), how == "seed"))
+    return feed
+
+
+def seat_changes(feed):
+    """The record's seat changes (`seat_feed`) by store, each store's in
+    the record's order: `(writer group, generation, epoch, seeded)`. None
+    where the database holds no record."""
+    if feed is None:
+        return None
+    seats = {}
+    for store, group, generation, epoch, seeded in feed:
+        seats.setdefault(store, []).append((group, generation, epoch, seeded))
     return seats
+
+
+def mint_faults(feed):
+    """The takes that minted at or below a head, nothing where none did.
+    `feed` is the record's seat changes in its own order (`seat_feed`),
+    None where the database holds no record.
+
+    The record's one sequence mints every take's epoch, deployment-wide,
+    and a seed moves it past the epoch it seeds a seat from
+    (ownership-is-one-record 2.3, 2.5: "must not mint below a head"). So
+    along the feed a take's epoch is above every epoch any seat, of any
+    store, held before it, whatever its generation: by a take, the
+    sequence had passed it; by a seed, the seed moved the sequence past it.
+    A seed may raise a seat to any epoch: a store's own head, minted by a
+    member that held no seat (a ruled known gap), is below other seats'.
+
+    PR CI 49152927795, reconfigure: a migrate in tolerant seeded the
+    conductor's seat from 14 and the book's from 15 on a database whose
+    sequence read ahead of them, so the seed left the sequence unwritten;
+    the database switched back to its former primary, whose sequence still
+    stood at 12, and the ha members' takes minted 13 (street), 14
+    (instrument) and 15 (lake). Each store's own seat rose, and only the
+    generation raised between kept each token above its store's head, so
+    nothing else here named it."""
+    broken = []
+    held, holder = 0, None
+    for store, group, _, epoch, seeded in feed or []:
+        if not seeded and epoch <= held:
+            broken.append(f"{store}'s writer group {group} took its seat at epoch {epoch}, at or below the epoch "
+                          f"{held} that {holder} held before it")
+        if epoch > held:
+            held, holder = epoch, f"{store}'s writer group {group}"
+    return broken
 
 
 def takeovers_recorded(store, pod):

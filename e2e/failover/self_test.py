@@ -1017,6 +1017,74 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
                       run.takeover_faults({0: []}, [(0, 2, 6, False), (0, 1, 9, False)]))
 
 
+class TakesMintAboveEveryHead(unittest.TestCase):
+    """PR CI 49152927795, reconfigure (debug-245-r3 cause 2b): the record
+    minted at and below epochs its seats had been seeded from, after its
+    database switched back to a former primary whose sequence the seed had
+    not written. Each store's own seat rose and the generation had been
+    raised, so `takeover_faults` held. What must also hold (`mint_faults`):
+    along the record's feed, a take's epoch is above every epoch any seat
+    held before it."""
+
+    # That run's feed from the migrate in tolerant on (19:55:04 to
+    # 19:56:27): the seeds' `from=`, then the ha members' takes at
+    # generation 5, as its pods logged them (the seeds' generation is not
+    # in its logs; nothing here reads it).
+    FEED = [("conductor", 0, 4, 14, True), ("street", 0, 4, 12, True), ("bor", 0, 4, 15, True),
+            ("lake", 0, 4, 12, True), ("instrument", 0, 4, 11, True),
+            ("street", 0, 5, 13, False), ("instrument", 0, 5, 14, False), ("lake", 0, 5, 15, False),
+            ("conductor", 0, 5, 16, False), ("bor", 0, 5, 17, False)]
+
+    def test_that_runs_takes_at_and_below_the_seeded_heads_are_named(self):
+        self.assertEqual(run.mint_faults(self.FEED), [
+            "street's writer group 0 took its seat at epoch 13, at or below the epoch 15 that "
+            "bor's writer group 0 held before it",
+            "instrument's writer group 0 took its seat at epoch 14, at or below the epoch 15 that "
+            "bor's writer group 0 held before it",
+            "lake's writer group 0 took its seat at epoch 15, at or below the epoch 15 that "
+            "bor's writer group 0 held before it"])
+
+    def test_each_stores_own_seat_rose_so_nothing_else_named_it(self):
+        seats = run.seat_changes(self.FEED)
+        for store in ("street", "instrument", "lake"):
+            self.assertEqual(run.takeover_faults({0: []}, seats[store]), [], store)
+
+    def test_takes_above_every_seat_before_them_hold(self):
+        """The same seeds, and the sequence moved past them: every take
+        above 15."""
+        feed = self.FEED[:5] + [(store, group, generation, epoch + 3, seeded)
+                                for store, group, generation, epoch, seeded in self.FEED[5:]]
+        self.assertEqual(run.mint_faults(feed), [])
+
+    def test_a_seed_below_another_stores_seat_is_allowed(self):
+        """A seed raises a seat to its store's own head, which a member
+        holding no seat minted itself: below other seats', and no mint."""
+        self.assertEqual(run.mint_faults([("bor", 0, 1, 9, False), ("street", 0, 1, 4, True),
+                                          ("lake", 0, 1, 10, False)]), [])
+
+    def test_a_lower_epoch_is_a_fault_at_a_later_generation_too(self):
+        """One record's sequence never goes back, whatever the generation:
+        a restored record's feed is restored with its sequence."""
+        self.assertEqual(run.mint_faults([("bor", 0, 1, 9, False), ("bor", 1, 2, 6, False)]),
+                         ["bor's writer group 1 took its seat at epoch 6, at or below the epoch 9 that "
+                          "bor's writer group 0 held before it"])
+
+    def test_no_record_and_an_empty_feed_hold(self):
+        self.assertEqual(run.mint_faults(None), [])
+        self.assertEqual(run.mint_faults([]), [])
+
+    def test_the_feed_is_read_in_the_records_order_and_kept_by_store(self):
+        said = iter(["t", "conductor/0|14|seed|4;bor/1|15|seed|4;street/0|13|take|5"])
+        with mock.patch.object(run, "psql", lambda sql, **given: next(said)):
+            feed = run.seat_feed()
+        self.assertEqual(feed, [("conductor", 0, 4, 14, True), ("bor", 1, 4, 15, True), ("street", 0, 5, 13, False)])
+        self.assertEqual(run.seat_changes(feed), {"conductor": [(0, 4, 14, True)], "bor": [(1, 4, 15, True)],
+                                                  "street": [(0, 5, 13, False)]})
+        with mock.patch.object(run, "psql", lambda sql, **given: "f"):
+            self.assertIsNone(run.seat_feed())
+        self.assertIsNone(run.seat_changes(None))
+
+
 class RaiseEvidence(unittest.TestCase):
     """Merge-queue run 46082830508 ("rollout-ha-groups-raised (bor)", 11.9 s
     against 10 s): the book's writers took its partitions from each other
