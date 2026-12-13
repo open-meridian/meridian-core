@@ -1015,7 +1015,12 @@ e2e-first-run: network runtime-image
 		$(E2E_FIRST_RUN) exec -T postgres psql -U meridian -d brought -Atc \
 		  "select has_schema_privilege('brought_migrate','public','CREATE')" | grep -qx t \
 		  || { echo "e2e-first-run FAILED: the migrating role may not create tables" >&2; exit 1; }; \
+		$(E2E_FIRST_RUN) exec -T postgres psql -U meridian -d brought -Atc \
+		  "select count(*) from pg_roles r where r.rolcanlogin and r.rolname in ('meridian_lake','meridian_bor','meridian_instrument','meridian_street','meridian_conductor') and pg_has_role(r.rolname, 'brought_app', 'member')" \
+		  | tee -a .e2e-first-run.log | grep -qx 5 \
+		  || { echo "e2e-first-run FAILED: first run did not make the five seat holders' logins as members of brought_app" >&2; exit 1; }; \
 		echo "  the roles are real: brought_app may not create tables and brought_migrate may"; \
+		echo "  the seat holders' logins are made: five, each a member of brought_app"; \
 	fi
 	@$(E2E_FIRST_RUN) --profile e2e down -v --remove-orphans >>.e2e-first-run.log 2>&1
 	@echo "e2e-first-run OK: an install given nothing, made to serve$(E2E_ROUTE_SAID)$(E2E_BACKEND_SAID)"
