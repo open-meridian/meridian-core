@@ -52,6 +52,10 @@ services:
     environment:
       HARNESS_REGISTRY: /registry
       HARNESS_REGISTRY_TLS: /registry-tls
+      # 1.5.0's image served 25 s late (registry/cases.json), so run.py's
+      # step 7 starts its install again while the job is under way (v32
+      # item 20): well inside the install's time limit of 300 s.
+      HARNESS_REGISTRY_SLOW: "sha256:b347c9b9c14029c6232afdae56e76bad2d7102ed7502cbb7b141d068cf8f87e1=25"
     depends_on:
       registry-tls:
         condition: service_completed_successfully

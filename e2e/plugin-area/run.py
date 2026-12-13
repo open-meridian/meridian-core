@@ -49,16 +49,25 @@ narrowed as the plan's tests ask, through `/mcp` alone:
    pulled version's reason by its kind, and is listed no install; each
    install sheet is the form at once with its one line linking the Terms
    (ruling 274), and one posted from no dialog is refused; the person installs
-   1.4.0 by digest, verified, its note kept with it, and
-   is refused a version whose layer the registry serves altered (the
-   digest), the pulled version, and a version built after its signer's key
-   was revoked, each naming the check; the catalogue reads 1.4.0 from the
-   community registry by its digest, and the Installed list shows it.
+   1.4.0 by digest, verified, its note kept with it: an install is a job
+   (v32 item 20), answered once started and followed by the listing read's
+   install_jobs to its end, never past the product's time limit
+   (INSTALL_MOST_SECONDS). The pulled version is refused before anything
+   starts; a version whose layer the registry serves altered (the digest)
+   and a version built after its signer's key was revoked end failed, each
+   naming the check, and the listing's page says so; the catalogue reads
+   1.4.0 from the community registry by its digest, and the Installed list
+   shows it.
 7. Its documentation, from the image's verified metadata: the admin's agent
    reads 1.4.0's sections, the troubleshooting's jailbreak withheld as
    prompt talk, and its Reference; the version's page draws it, no notice
    beside it (ruling 274); 1.5.0, installed, shows its changed overview while
-   1.4.0 keeps its own. 1.4.0's attestations are bare DSSE envelopes the
+   1.4.0 keeps its own. 1.5.0's install, its image served late, is started
+   again while under way, by the person and by an agent once agents may make
+   an install: each is answered the job as it stands (the agent's
+   already_recorded), and the platform is asked one resolution; an agent's
+   start of 1.4.0, installed, is answered installed, already_recorded.
+   1.4.0's attestations are bare DSSE envelopes the
    referrers API lists; 1.5.0's are Sigstore bundles listed only under the
    referrers tag schema, the API answering 404, as the platform's builder
    attaches them on ghcr.io (v26's core). The harness's instance was not launched from the
@@ -72,7 +81,7 @@ narrowed as the plan's tests ask, through `/mcp` alone:
    and the agent's reads list it, its install a person's while agents are
    at may not; the deployment admin installs it through its sheet's review
    with every member ticked -- a name not a member refused first -- and the
-   job installs stand-in-rates, its install record naming the pack, fails
+   job, followed by the pack's read to its end, installs stand-in-rates, its install record naming the pack, fails
    the revoked signer's member past it, and leaves the stand-in installed
    already alone; the pack page is the checklist, with Retry for the failed;
    Update all tries the stand-in's newest, its tampered layer failing on the
@@ -138,6 +147,11 @@ DEPLOYMENT_ADMINS = ["dashboard__allow_archive", "dashboard__withdraw_archive",
                      "dashboard__read_plugin_catalogue", "dashboard__launch_plugin",
                      "dashboard__stop_plugin"]
 ACCESS_CHANGES = ("grant", "permission", "access_group", "user_group", "define")
+# The product's own time limit on an install (v32 item 20), read where the
+# config service holds it: a job followed past it fails the run.
+with open("crates/config/src/registries.rs", encoding="utf-8") as held:
+    INSTALL_MOST_SECONDS = int(re.search(r"pub const INSTALL_MOST_SECONDS: u64 = (\d+);",
+                                         held.read()).group(1))
 
 
 class Failed(Exception):
@@ -227,6 +241,44 @@ def through_the_sheet(listing_name, version):
                   "--expect", f"Install {listing_name} {version}")
     must("not an endorsement" not in page and "nsupervised" not in page,
          f"no notice on the sheet: {page[-600:]}")
+
+
+def being_installed(said, listing_name, version, why):
+    """An install is a job (v32 item 20; PO wording, Q72): answered once
+    started, before anything is copied."""
+    must(f"{listing_name} {version} is being installed: copied, then verified." in said,
+         f"{why}, answered as a job once started: {said}")
+
+
+def install_jobs(client, listing_name, version):
+    """The listing's installs of `version` as the listing read shows them:
+    one under way, or the last failed until it installs."""
+    read = call(*client, "dashboard__read_registry_plugin", {"listing": listing_name},
+                "unchanged")["data"]
+    return [job for job in read["listing"].get("install_jobs", []) if job["version"] == version]
+
+
+def followed(client, listing_name, version, why):
+    """The job followed by its listing until it is no longer under way, by
+    the product's own time limit: None once installed (the listing then
+    shows it no job), else the failed job."""
+    deadline = time.monotonic() + INSTALL_MOST_SECONDS
+    while True:
+        jobs = install_jobs(client, listing_name, version)
+        if not any(job["state"] == "installing" for job in jobs):
+            failed = [job for job in jobs if job["state"] == "failed"]
+            return failed[0] if failed else None
+        must(time.monotonic() < deadline,
+             f"{why}: still being installed past the time limit of {INSTALL_MOST_SECONDS} s: {jobs}")
+        time.sleep(1)
+
+
+def platform_heard():
+    """What the stand-in platform heard: the registry's resolutions among it."""
+    script = ("import urllib.request;"
+              "print(urllib.request.urlopen('http://127.0.0.1:8000/e2e/heard').read().decode())")
+    done = compose("exec", "-T", "platform", "python", "-c", script)
+    return json.loads(done.stdout)["heard"]
 
 
 def setting(data, name):
@@ -465,14 +517,28 @@ def run():
     said = runner("core-form", PLUGINS, INSTALL, f"listing={STAND_IN}", "version=1.4.0",
                   "registry=community", "notice=read",
                   "note=The stand-in, from the community registry.")
-    must("is installed, verified" in said, f"step 6, 1.4.0 installed by digest, verified: {said}")
+    being_installed(said, STAND_IN, "1.4.0", "step 6, 1.4.0's install")
+    must(followed(as_admin, STAND_IN, "1.4.0", "step 6, 1.4.0's install") is None,
+         "step 6, 1.4.0 installed by digest, verified, its job ended")
+    # The pulled version is refused before anything starts; a version whose
+    # layer the registry serves altered, and one whose signer's key was
+    # revoked, start and end failed, each naming the check.
+    through_the_sheet(STAND_IN, "1.3.0")
+    runner("core-form", PLUGINS, INSTALL, f"listing={STAND_IN}", "version=1.3.0",
+           "registry=community", "notice=read", "note=Refused, it is to be.",
+           "--expect-refused", "pulled")
     for listing_name, version, refusal in [(STAND_IN, "1.6.0", "the digest"),
-                                           (STAND_IN, "1.3.0", "pulled"),
                                            ("other-org/revoked", "1.0.0", "revoked")]:
         through_the_sheet(listing_name, version)
-        runner("core-form", PLUGINS, INSTALL, f"listing={listing_name}", f"version={version}",
-               "registry=community", "notice=read", "note=Refused, it is to be.",
-               "--expect-refused", refusal)
+        said = runner("core-form", PLUGINS, INSTALL, f"listing={listing_name}",
+                      f"version={version}", "registry=community", "notice=read",
+                      "note=Failed, it is to be.")
+        being_installed(said, listing_name, version, f"step 6, {listing_name} {version}'s install")
+        failed = followed(as_admin, listing_name, version, f"step 6, {listing_name} {version}'s install")
+        must(failed and refusal in failed["reason"],
+             f"step 6, {listing_name} {version}'s job ended failed naming {refusal}: {failed}")
+    runner("core-page", f"/admin/plugins/registry/{STAND_IN}",
+           "--expect", "The install of 1.6.0 failed")
     catalogue = call(*as_admin, "dashboard__read_plugin_catalogue", {}, "unchanged")["data"]
     installed = [v for v in catalogue["versions"] if v.get("listing") == STAND_IN]
     must(len(installed) == 1 and installed[0]["metadata"]["version"] == "1.4.0"
@@ -501,9 +567,40 @@ def run():
          f"step 7, the Reference from the declaration: {read.get('reference')}")
     runner("core-page", f"/admin/plugins/versions/{STAND_IN}/1.4.0/documentation",
            "--expect", "Reads the holdings of the stand-in")
+    # 1.5.0's install, its image served late (stand-in.yaml), started again
+    # while its job is under way: by the person, then by an agent once
+    # agents may make an install, each answered the job as it stands, and
+    # nothing copied again: the platform asked one resolution.
+    runner("agents", "dashboard__install_plugin", "--level", "may_make",
+           "--note", "Agents may install a listed version.")
+    installer = (None, "Admin's installing agent")
+    connect(None, installer[1], "deployment_admin")
+    must("dashboard__install_plugin" in tools(*installer),
+         "step 7, an install listed to a client consented once agents may make it")
     through_the_sheet(STAND_IN, "1.5.0")
-    runner("core-form", PLUGINS, INSTALL, f"listing={STAND_IN}", "version=1.5.0",
-           "registry=community", "notice=read", "note=The newer stand-in.")
+    for _ in range(2):
+        said = runner("core-form", PLUGINS, INSTALL, f"listing={STAND_IN}", "version=1.5.0",
+                      "registry=community", "notice=read", "note=The newer stand-in.")
+        being_installed(said, STAND_IN, "1.5.0", "step 7, 1.5.0's install and its repeat")
+    jobs = install_jobs(as_admin, STAND_IN, "1.5.0")
+    must(len(jobs) == 1 and jobs[0]["state"] == "installing",
+         f"step 7, one job under way for 1.5.0, a repeat start making none: {jobs}")
+    again = call(*installer, "dashboard__install_plugin",
+                 {"listing": STAND_IN, "version": "1.5.0", "registry": "community",
+                  "note": "The newer stand-in, again."}, "unchanged")
+    must(again.get("already_recorded") is True and again["data"]["state"] == "installing"
+         and again["data"]["started_at_ns"] == jobs[0]["started_at_ns"],
+         f"step 7, an agent's repeat start answered the job under way, already_recorded: {again}")
+    must(followed(as_admin, STAND_IN, "1.5.0", "step 7, 1.5.0's install") is None,
+         "step 7, 1.5.0 installed, its job ended")
+    resolved = [h for h in platform_heard()
+                if h["method"] == "POST" and h["path"].endswith(f"/{STAND_IN}/versions/1.5.0/resolve")]
+    must(len(resolved) == 1, f"step 7, three starts of 1.5.0 asked one resolution: {resolved}")
+    held = call(*installer, "dashboard__install_plugin",
+                {"listing": STAND_IN, "version": "1.4.0", "registry": "community",
+                 "note": "The stand-in, again."}, "unchanged")
+    must(held.get("already_recorded") is True and held["data"]["state"] == "installed",
+         f"step 7, a version installed already answered as installed, already_recorded: {held}")
     _, newer = documentation("1.5.0")
     must("the activity" in newer.get("overview", {}).get("vendor_markdown", ""),
          f"step 7, 1.5.0's changed overview: {newer}")
@@ -573,12 +670,19 @@ def run():
                   f"member={RATES}", "member=other-org/revoked", f"member={STAND_IN}",
                   "notice=read", "note=The stand-in desk.")
     must("Installing 2 members" in said, f"step 8b, the job installs the two not installed: {said}")
+    # The pack's job followed by its page's read until no member is under
+    # way: at most sixty reads, and never past the time limit of an install.
     status = {}
+    deadline = time.monotonic() + INSTALL_MOST_SECONDS
     for _ in range(60):
         status = call(*as_admin, "dashboard__read_pack", {"pack": PACK}, "unchanged")["data"]
         if not any(m["state"] == "installing" for m in status["members"]):
             break
+        must(time.monotonic() < deadline,
+             f"step 8b, the pack still installing past the time limit of {INSTALL_MOST_SECONDS} s: {status}")
         time.sleep(1)
+    must(not any(m["state"] == "installing" for m in status["members"]),
+         f"step 8b, the pack's job ended: {status}")
     members = {m["listing"]: m for m in status["members"]}
     must(status["installed_revision"] == 1 and status["state"] == "installed"
          and status["said"].startswith("Installed: ") and members[RATES]["state"] == "installed"
@@ -665,8 +769,10 @@ def run():
           "change, no answer the secret, and each change is its own record naming the person, the "
           "delegation, the client and the note; each consent page listed exactly what tools/list "
           "then listed, and each change's note read back beside who made it; against a stand-in "
-          "platform, the catalogue pulled, a version installed by digest and verified, a tampered "
-          "layer, a pulled version and a revoked signer refused, the documentation read from the "
+          "platform, the catalogue pulled, a version installed by digest and verified as a job "
+          "followed to its end, a pulled version refused, a tampered layer and a revoked signer "
+          "ending failed, a repeat start while under way answered the job as it stands, by the "
+          "person and, already_recorded, by an agent, nothing copied again, the documentation read from the "
           "verified image with a shape withheld and each version keeping its own, and a launch "
           "verified again and refused once its provenance left the deployment's registry; and a "
           "starter pack read by Browse and the agent, installed through its sheet member by member "
