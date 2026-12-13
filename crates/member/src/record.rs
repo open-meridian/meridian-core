@@ -10,6 +10,13 @@ use std::sync::Arc;
 use meridian_changes::seat::Seat;
 use meridian_changes::token::Token;
 
+/// Where a seat holder finds the ownership record: the control database's
+/// serving URL, the conductor's own (`conductor.database`, else
+/// `database`), which the chart hands each seat holder and its migrate.
+/// The component connects there as its own login (section 10a). Unset: no
+/// seat is taken or seeded, and the store raises by itself.
+pub const URL_VAR: &str = "MERIDIAN_RECORD_DATABASE_URL";
+
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
@@ -40,6 +47,29 @@ impl Seats {
         }))
     }
 
+    /// `component`'s seat, as the chart says it: through the record at
+    /// [`URL_VAR`], its writer group and count from `MERIDIAN_WRITER_GROUP`
+    /// and `MERIDIAN_WRITER_GROUPS`. None where the URL is unset or the
+    /// component holds no seat (M2 2.1, decision 18).
+    pub fn from_env(component: &str) -> Result<Option<Self>, String> {
+        let Some(url) = crate::var(URL_VAR) else {
+            return Ok(None);
+        };
+        if !meridian_changes::serving::SEAT_HOLDERS.contains(&component) {
+            return Ok(None);
+        }
+        let groups = meridian_changes::groups::Groups::from_env()?;
+        Self::at(
+            &url,
+            Seat {
+                store: component.to_string(),
+                writer_group: groups.mine(),
+                writer_groups: groups.count(),
+            },
+        )
+        .map(Some)
+    }
+
     /// `seat`, through sessions `open` makes: what tests stand in.
     pub fn through<F>(seat: Seat, open: F) -> Self
     where
@@ -65,4 +95,74 @@ impl Seats {
     pub fn take_again(&self, holder: &str, why: &str) -> Result<Token, String> {
         meridian_changes::seat::take_again(&*self.open, &self.seat, holder, why)
     }
+}
+
+/// Seed `component`'s seats in the record at [`URL_VAR`] from `epochs`,
+/// each writer group's greatest head epoch its migrate found, at
+/// `writer_groups` (M2 2.5; `ownership_seed`): what a store's `migrate`
+/// does last, after its own schema and grants, as the component's own
+/// login. Nothing where the URL is unset, said once. A seed refused --
+/// a pointer head with no open head, a group past the count -- stops the
+/// migration, by name.
+pub fn seed_from_env(
+    component: &str,
+    writer_groups: u32,
+    epochs: &[(u32, i64)],
+) -> Result<(), String> {
+    let Some(url) = crate::var(URL_VAR) else {
+        tracing::info!(
+            component,
+            "no ownership record named ({URL_VAR} unset): no seat seeded"
+        );
+        return Ok(());
+    };
+    crate::serve_database_as(component);
+    let config = meridian_changes::database_config(&url)
+        .map_err(|failed| format!("the record's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+    let mut client = crate::floor::opened(&config, tls)?;
+    for (group, epoch) in epochs {
+        let seat = Seat {
+            store: component.to_string(),
+            writer_group: *group,
+            writer_groups,
+        };
+        let seeded = meridian_changes::seat::seed(&mut client, &seat, *epoch)?;
+        tracing::info!(
+            component,
+            writer_group = group,
+            writer_groups,
+            from = epoch,
+            seat_epoch = seeded,
+            "the seat is seeded in the ownership record"
+        );
+    }
+    Ok(())
+}
+
+/// Seed a captured store's one seat (writer group 0 of 1) from the greatest
+/// epoch its heads hold at `store_url` ([`seed_from_env`]): the
+/// configuration, instrument and street stores' migrate, last.
+pub fn seed_captured(
+    spec: &meridian_changes::captured::Spec,
+    store_url: &str,
+) -> Result<(), String> {
+    if crate::var(URL_VAR).is_none() {
+        return seed_from_env(spec.component, 1, &[]);
+    }
+    let config = meridian_changes::database_config(store_url)
+        .map_err(|failed| format!("the store's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the store's database TLS: {failed}"))?;
+    let epoch = spec
+        .seed_epoch(&mut crate::floor::opened(&config, tls)?)
+        .map_err(|failed| {
+            format!(
+                "{}'s head epochs could not be read for its seat's seed: {}",
+                spec.component,
+                meridian_changes::serving::described(&failed)
+            )
+        })?;
+    seed_from_env(spec.component, 1, &[(0, epoch)])
 }

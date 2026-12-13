@@ -141,7 +141,11 @@ fn run() -> Result<(), String> {
         .map_err(|failed| {
             format!("the configuration store's schema could not be applied: {failed}")
         })?;
-        return grant_if_serving(&url);
+        grant_if_serving(&url)?;
+        // Its seat in the ownership record, seeded last (M2 2.5): the
+        // record's functions are this migration's, so it seeds before any
+        // other store's migrate does.
+        return meridian_member::record::seed_captured(&meridian_config::postgres::CHANGES, &url);
     }
 
     // The key secret settings are sealed with, made once by the chart's Job,

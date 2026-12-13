@@ -110,7 +110,12 @@ fn run() -> Result<(), String> {
         .map_err(|failed| {
             format!("the instrument store's schema could not be applied: {failed}")
         })?;
-        return grant_if_serving(&url);
+        grant_if_serving(&url)?;
+        // Its seat in the ownership record, seeded last (M2 2.5).
+        return meridian_member::record::seed_captured(
+            &meridian_instrument::postgres::CHANGES,
+            &url,
+        );
     }
 
     // Not ready until it serves, whatever this pod said before.

@@ -232,6 +232,7 @@ spec:
             # conductor up to enrol this deployment and to relay its claim
             # code. Without it the conductor keeps its configuration in memory
             # and says so (spec/installation-and-first-run, requirement 6).
+            {{- with (include "meridian-runtime.recordDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_CONFIG_DATABASE_URL
               valueFrom:
                 secretKeyRef:

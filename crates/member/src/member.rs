@@ -638,6 +638,13 @@ impl Member {
         if reader && domain.is_none() {
             return Err(format!("{component} keeps no store, and has no readers"));
         }
+        // A writer with a lease takes its seat through the record the chart
+        // names (M2 4.1 step 1); a reader takes none, and a sole member
+        // takes nothing over.
+        let seats = match (&lease, reader) {
+            (Some(_), false) => crate::record::Seats::from_env(component)?,
+            _ => None,
+        };
         Ok(Self {
             component,
             domain,
@@ -645,7 +652,7 @@ impl Member {
             ready_lag: Duration::from_millis(whole("MERIDIAN_READY_LAG_MS", READY_LAG_DEFAULT_MS)?),
             reader,
             newer: None,
-            seats: None,
+            seats,
         })
     }
 

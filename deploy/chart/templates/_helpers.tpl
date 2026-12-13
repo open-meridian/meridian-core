@@ -1944,6 +1944,22 @@ CA. */}}
 {{- end -}}
 
 {{/*
+  Where a seat holder finds the ownership record (M2 2.1, 4.1 step 1; 2.5):
+  the control database's serving URL, the conductor's own --
+  `conductor.database`, else `database` -- as its own login. No value of
+  its own. Optional: before first run there is no database, and no seat is
+  taken or seeded.
+*/}}
+{{- define "meridian-runtime.recordDatabaseEnv" -}}
+- name: MERIDIAN_RECORD_DATABASE_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.conductor.database.existingSecret | default (include "meridian-runtime.databaseSecret" .) }}
+      key: {{ .Values.conductor.database.key | default .Values.database.key }}
+      optional: true
+{{- end }}
+
+{{/*
 An external database's private CA (database.caSecret): the
 Secret it names, its `ca.crt`, mounted in every pod that connects to the
 database, and named to the runtime at MERIDIAN_DATABASE_CA. With it every

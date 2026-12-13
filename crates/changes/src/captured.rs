@@ -658,6 +658,18 @@ impl Spec {
         log_control_named(tx, self.prefix, self.head, record, at_ns)
     }
 
+    /// The greatest epoch the store's heads hold, its partition's or its
+    /// control's: what its migrate seeds its seat in the ownership record
+    /// from (M2 2.5). 0 before any was raised.
+    pub fn seed_epoch(&self, client: &mut impl GenericClient) -> Result<i64, postgres::Error> {
+        client
+            .query_one(
+                &format!("SELECT coalesce(max(epoch), 0) FROM {}", self.head),
+                &[],
+            )
+            .map(|row| row.get(0))
+    }
+
     /// The partition's epoch now, as its head row says: what a writer
     /// compares its own with, to step down once another took it over.
     pub fn head_epoch(&self, client: &mut impl GenericClient) -> Result<u64, postgres::Error> {

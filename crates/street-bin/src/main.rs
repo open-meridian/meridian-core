@@ -88,7 +88,9 @@ fn run() -> Result<(), String> {
         .map_err(|failed| format!("the street store's schema could not be applied: {failed}"))?;
         // The tables belong to the role that just made them, and the serving
         // role has to be able to read them.
-        return grant_if_serving(&url);
+        grant_if_serving(&url)?;
+        // Its seat in the ownership record, seeded last (M2 2.5).
+        return meridian_member::record::seed_captured(&meridian_street::postgres::CHANGES, &url);
     }
 
     // Not ready until it serves, whatever this pod said before.
