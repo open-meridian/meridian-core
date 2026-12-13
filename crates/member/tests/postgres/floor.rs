@@ -601,3 +601,39 @@ fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
     assert_eq!(second.generation, 2, "answered: nothing raised again");
     assert_eq!(floor.0 .0.lock().unwrap().raises.len(), 1);
 }
+
+/// review-b1-pr2-r2-b F2: the floor's entry names the identity the raise's
+/// own sessions are on. A take's session that read one identity while the
+/// raise's sessions reach a database of another -- a stale endpoint, a
+/// failover between the look and the raise -- raises nothing, lists
+/// nothing on the floor and takes nothing: the take waits. Before, the
+/// floor said the take's identity was answered by a raise made on another
+/// database.
+#[test]
+fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
+    let url = record_at("another_identity");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let look = Look::at(&url, floor.clone(), "conductor-a".into())
+        .unwrap()
+        .reading_take_identity(|_| Ok("7350000000000000009/00000001".into()));
+    let at = url.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        look,
+    );
+    let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
+        .expect_err("nothing taken");
+    assert!(said.contains("7350000000000000009/00000001"), "{said}");
+    assert_eq!(
+        floor.0 .0.lock().unwrap().raises,
+        Vec::<serde_json::Value>::new(),
+        "no entry for an identity the raise's sessions were not on"
+    );
+    assert_eq!(generation_and_cause(&url).0, 1, "nothing raised");
+}
