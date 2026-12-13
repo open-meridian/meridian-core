@@ -683,7 +683,7 @@ impl Fence {
     /// process ([`fenced_seen`]), whose member steps down; equal, it passes
     /// ([`Admitted::Held`]); higher, the caller raises the head to this
     /// writer's token in the same transaction and passes
-    /// ([`Admitted::Raises`], its epoch; [`Fence::token`] the whole). Sound
+    /// ([`Admitted::Raises`], the whole token compared). Sound
     /// because a writer holds only a token the record answered for its
     /// seat, and those only grow: one higher than the head's is genuine and
     /// newer. Under the eager takeover (4.1) the raise is the backstop, for
@@ -692,26 +692,17 @@ impl Fence {
     pub fn compare_token(&self, head: token::Token) -> Result<Admitted, Fenced> {
         let mine = self.token();
         if self.stopped() {
-            return Err(Fenced {
-                mine: Fenced::STOPPED,
-                head: head.epoch,
-            });
+            return Err(Fenced::stopped(head));
         }
         match mine.cmp(&head) {
             std::cmp::Ordering::Equal => Ok(Admitted::Held),
-            std::cmp::Ordering::Greater if mine.epoch != 0 => Ok(Admitted::Raises(mine.epoch)),
-            std::cmp::Ordering::Greater => Err(Fenced {
-                mine: mine.epoch,
-                head: head.epoch,
-            }),
+            std::cmp::Ordering::Greater if mine.epoch != 0 => Ok(Admitted::Raises(mine)),
+            std::cmp::Ordering::Greater => Err(Fenced { mine, head }),
             std::cmp::Ordering::Less => {
                 if mine.epoch != 0 {
                     FENCED_SEEN.store(true, Ordering::SeqCst);
                 }
-                Err(Fenced {
-                    mine: mine.epoch,
-                    head: head.epoch,
-                })
+                Err(Fenced { mine, head })
             }
         }
     }
@@ -722,9 +713,11 @@ impl Fence {
 pub enum Admitted {
     /// The head holds this writer's epoch.
     Held,
-    /// The head is below this writer's epoch: raise it to this one in the
-    /// commit's transaction, then commit.
-    Raises(u64),
+    /// The head is below this writer's token: raise it to this one, both
+    /// parts, in the commit's transaction, then commit. The whole token
+    /// compared, from the one read of the fence the compare made (M2 2.3:
+    /// no part read again, which a raise between two reads would tear).
+    Raises(token::Token),
 }
 
 /// Who took a store's partitions over, and why: written as the store's
@@ -778,11 +771,14 @@ pub fn fenced_seen() -> bool {
     FENCED_SEEN.load(Ordering::SeqCst)
 }
 
-/// A commit refused by the epoch: another writer took the partition over.
+/// A commit refused by the token: another writer took the partition over.
+/// Both tokens whole, generation and epoch (M2 3.4: the refusal carries the
+/// token held): a writer at an earlier generation refused by a head whose
+/// epoch is below its own reads as what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fenced {
-    pub mine: u64,
-    pub head: u64,
+    pub mine: token::Token,
+    pub head: token::Token,
 }
 
 /// The words a fenced commit is refused with, everywhere.
@@ -795,6 +791,37 @@ impl Fenced {
     /// `mine` where no epoch refused the commit: its writer was told to
     /// stop, and commits nothing more ([`Fence::stop`]).
     pub const STOPPED: u64 = u64::MAX;
+
+    /// A refusal between two epochs at one generation, 0: an in-memory
+    /// store's, or a test's.
+    pub fn epochs(mine: u64, head: u64) -> Self {
+        Self {
+            mine: token::Token {
+                generation: 0,
+                epoch: mine,
+            },
+            head: token::Token {
+                generation: 0,
+                epoch: head,
+            },
+        }
+    }
+
+    /// The refusal of a writer told to stop, by a head at `head`.
+    pub fn stopped(head: token::Token) -> Self {
+        Self {
+            mine: token::Token {
+                generation: 0,
+                epoch: Self::STOPPED,
+            },
+            head,
+        }
+    }
+
+    /// Whether its writer was told to stop: no token refused the commit.
+    pub fn was_stopped(&self) -> bool {
+        self.mine.epoch == Self::STOPPED
+    }
 
     /// As the bus carries it to the caller: UNAVAILABLE with retry-after 1,
     /// asked again of the writer that serves by then (ruled 2026-11-18,
@@ -817,7 +844,7 @@ pub const FENCED_RETRY_SECONDS: u32 = 1;
 
 impl std::fmt::Display for Fenced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.mine == Self::STOPPED {
+        if self.was_stopped() {
             return write!(
                 f,
                 "{STOPPED}; its group's writer that replaces it commits it: ask again"
@@ -825,9 +852,9 @@ impl std::fmt::Display for Fenced {
         }
         write!(
             f,
-            "{FENCED} (this writer's {}, the partition's {}); another writer took it over, \
-             and this one steps down",
-            self.mine, self.head
+            "{FENCED} (this writer's generation {} epoch {}, the partition's generation {} \
+             epoch {}); another writer took it over, and this one steps down",
+            self.mine.generation, self.mine.epoch, self.head.generation, self.head.epoch
         )
     }
 }

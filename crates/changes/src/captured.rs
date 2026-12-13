@@ -177,7 +177,8 @@ impl Spec {
             -- epoch: 0, absent, until the migrate's seed stamps the
             -- record's (2.5) or a takeover raises it.
             ALTER TABLE {head}
-                ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0;
+                ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0
+                    CHECK (generation >= 0);
             -- The database's identity the writer last saw, on the control
             -- row (contract v30, stage C): a new timeline raises the epoch.
             ALTER TABLE {head}
@@ -567,7 +568,7 @@ impl Spec {
         if let Some(retake) = crate::seat::retake_of(self.component) {
             match crate::timeline::moved_from(client, self.head, CONTROL, mine)? {
                 false => {}
-                true => match retake(&by) {
+                true => match retake(&by, mine) {
                     Ok(token) => by.token = Some(token),
                     Err(why) => {
                         return Ok((crate::timeline::Timeline::NotRetaken(why), String::new()))

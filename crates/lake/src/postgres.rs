@@ -718,7 +718,7 @@ impl PostgresStore {
             )
             .map_err(unavailable)?;
             if moved {
-                match retake(&by) {
+                match retake(&by, mine) {
                     Ok(token) => by.token = Some(token),
                     Err(why) => {
                         self.watch.unsettled();
@@ -734,15 +734,25 @@ impl PostgresStore {
         // control head (step 3d; CI 43631481777, ha at two databases: group
         // 1's members stepped down in turn, "the store's epoch is 1, another
         // writer's"). Its control head is brought up to the leader's epoch
-        // here, never down: a deposed leader's epoch is below it, and it is
-        // still found another's.
+        // here, never down: a deposed leader's token is below it, and it is
+        // still found another's. Compared as a token, generation then
+        // epoch, both parts from one read of the fence, as the takeover's
+        // own raise of it compares (R3; M2 2.3, 3.3): an epoch above the
+        // head's at an earlier generation is a deposed leader's, and raises
+        // nothing.
         if self.leads_database && !self.groups.holds_control() {
-            tx.execute(
-                "UPDATE lake_change_head SET epoch = $1
-                  WHERE partition = 'control' AND epoch < $1",
-                &[&(mine as i64)],
-            )
-            .map_err(unavailable)?;
+            let held = self.fence.token();
+            if held.epoch == mine {
+                tx.execute(
+                    "UPDATE lake_change_head SET epoch = $1, generation = $2
+                      WHERE partition = 'control' AND (generation, epoch) < ($2, $1)",
+                    &[
+                        &(mine as i64),
+                        &i32::try_from(held.generation).unwrap_or(i32::MAX),
+                    ],
+                )
+                .map_err(unavailable)?;
+            }
         }
         let (found, identity) = meridian_changes::timeline::follow(
             &mut tx,
@@ -938,14 +948,16 @@ impl PostgresStore {
     /// A raise that finds no row refuses, as a head below did before. A
     /// head let go by a move (a pointer, epoch -1) admits nothing, whatever
     /// this writer's epoch: never raised (3.3; review-b1-pr2 B-4).
-    /// Answers the epoch the row holds now.
+    /// Answers the token the row holds now, as stored, generation then
+    /// epoch: both parts from the compare's one read of the fence (R6), for
+    /// a caller that makes a row beside this one (a split's children, R1).
     fn compared(
         &self,
         tx: &mut Transaction<'_>,
         (generation, held): (i32, i64),
         raise: &str,
         key: &(dyn postgres::types::ToSql + Sync),
-    ) -> Result<i64> {
+    ) -> Result<(i32, i64)> {
         if held == meridian_changes::moves::POINTER_EPOCH {
             return Err(StoreError::Held(
                 "a range let go by a move admits nothing: its head is in another database"
@@ -956,21 +968,20 @@ impl PostgresStore {
             .fence
             .compare_token(meridian_changes::captured::stored(generation, held))?
         {
-            meridian_changes::Admitted::Held => Ok(held),
-            meridian_changes::Admitted::Raises(to) => {
-                let to = to as i64;
-                let to_generation =
-                    i32::try_from(self.fence.token().generation).unwrap_or(i32::MAX);
+            meridian_changes::Admitted::Held => Ok((generation, held)),
+            meridian_changes::Admitted::Raises(mine) => {
+                let to = mine.epoch as i64;
+                let to_generation = i32::try_from(mine.generation).unwrap_or(i32::MAX);
                 match tx
                     .execute(raise, &[key, &to, &to_generation])
                     .map_err(unavailable)?
                 {
                     0 => Err(meridian_changes::Fenced {
-                        mine: self.fence.epoch(),
-                        head: held.max(0) as u64,
+                        mine,
+                        head: meridian_changes::captured::stored(generation, held),
                     }
                     .into()),
-                    _ => Ok(to),
+                    _ => Ok((to_generation, to)),
                 }
             }
         }
@@ -985,9 +996,9 @@ impl PostgresStore {
             .compare_token(meridian_changes::captured::stored(generation, held))?
         {
             meridian_changes::Admitted::Held => Ok(()),
-            meridian_changes::Admitted::Raises(_) => Err(meridian_changes::Fenced {
-                mine: self.fence.epoch(),
-                head: held.max(0) as u64,
+            meridian_changes::Admitted::Raises(mine) => Err(meridian_changes::Fenced {
+                mine,
+                head: meridian_changes::captured::stored(generation, held),
             }
             .into()),
         }
@@ -1019,12 +1030,14 @@ impl PostgresStore {
         // group that does not write `control` is fenced by its own epoch,
         // never by another group's.
         if self.groups.mine() == 0 || self.leads_database {
-            epoch = self.compared(
-                tx,
-                (generation, epoch),
-                "UPDATE lake_change_head SET epoch = $2, generation = $3 WHERE partition = $1",
-                &meridian_changes::CONTROL,
-            )?;
+            epoch = self
+                .compared(
+                    tx,
+                    (generation, epoch),
+                    "UPDATE lake_change_head SET epoch = $2, generation = $3 WHERE partition = $1",
+                    &meridian_changes::CONTROL,
+                )?
+                .1;
         } else {
             // Its own row is held shared beside the batches of its group:
             // compared exactly, never raised under a shared lock.
@@ -4240,7 +4253,11 @@ impl Store for PostgresStore {
                 "range {partition} is moving between databases: ask again in a moment"
             )));
         }
-        let epoch = self.compared(
+        // The parent's token as compared, both parts: each child is made at
+        // it, never at generation 0 with a live epoch, which a deposed
+        // writer of this group at an earlier epoch would be above (R1; M2
+        // 3.3, 4.1 E1).
+        let (generation, epoch) = self.compared(
             &mut tx,
             (held.get(7), epoch),
             "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
@@ -4263,8 +4280,8 @@ impl Store for PostgresStore {
             tx.execute(
                 "INSERT INTO lake_partition
                         (dataset, head, epoch, origin, kept_from, in_force, lo, hi, parent,
-                         writer_group)
-                 VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9)",
+                         writer_group, generation)
+                 VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9, $10)",
                 &[
                     child,
                     &closing,
@@ -4275,6 +4292,7 @@ impl Store for PostgresStore {
                     &i32::from(hi),
                     &partition,
                     &named,
+                    &generation,
                 ],
             )
             .map_err(unavailable)?;

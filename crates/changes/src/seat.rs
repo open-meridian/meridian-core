@@ -185,7 +185,7 @@ pub fn take(
     holder: &str,
     why: &str,
 ) -> Result<Token, String> {
-    taking(open, seat, holder, why, false)
+    taking(open, seat, holder, why, None)
 }
 
 /// Take `seat` again for `holder`, under a fresh epoch, saying `why`: a
@@ -195,15 +195,19 @@ pub fn take(
 /// nobody holds -- a raise of the generation cleared it (4.7 step 3, 6.4)
 /// -- is taken afresh, as a takeover's compare-and-set takes it from no
 /// holder: the deployment re-takes every seat under the new generation,
-/// and this writer's Lease says it should try (3.2; review-b1-pr2 A-F6,
-/// B-5).
+/// and its owner re-takes it (4.6; review-b1-pr2 A-F6, B-5). Its owner
+/// alone: only where the seat's epoch is `held`, the epoch this writer
+/// holds. A raise clears the holder and keeps the epoch, so the epoch names
+/// the seat's last holder; a member deposed before the raise holds an
+/// earlier one, and is refused, nothing taken (review-b1-pr2-r2 R5; 3.2).
 pub fn take_again(
     open: &dyn Fn() -> Result<postgres::Client, String>,
     seat: &Seat,
     holder: &str,
     why: &str,
+    held: u64,
 ) -> Result<Token, String> {
-    taking(open, seat, holder, why, true)
+    taking(open, seat, holder, why, Some(held))
 }
 
 fn taking(
@@ -211,17 +215,25 @@ fn taking(
     seat: &Seat,
     holder: &str,
     why: &str,
-    again: bool,
+    again: Option<u64>,
 ) -> Result<Token, String> {
     let mut client = open()?;
     let read = now(&mut client, seat)?;
-    if let (true, Some(another)) = (again, read.holder.as_deref()) {
-        if another != holder {
+    match (again, read.holder.as_deref()) {
+        (Some(_), Some(another)) if another != holder => {
             return Err(format!(
                 "{REFUSED} the seat {}/{} is {another}@{} now, not this member's; another took it",
                 seat.store, seat.writer_group, read.epoch
             ));
         }
+        (Some(held), None) if read.epoch != held => {
+            return Err(format!(
+                "{REFUSED} the seat {}/{} nobody holds was last taken at epoch {}, not this \
+                 writer's {held}; its last holder re-takes it, or a takeover takes it",
+                seat.store, seat.writer_group, read.epoch
+            ));
+        }
+        _ => {}
     }
     let sent_on = session(&mut client)?;
     match call(&mut client, seat, &read, holder, why) {
@@ -294,7 +306,7 @@ pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), Stri
 /// How a writer re-takes its seat through the record, for a store of its
 /// process that finds its database on a new timeline (M2 4.6): the token of
 /// the re-take, or why there is none.
-pub type Retake = dyn Fn(&crate::TookOver) -> Result<Token, String> + Send + Sync;
+pub type Retake = dyn Fn(&crate::TookOver, u64) -> Result<Token, String> + Send + Sync;
 
 /// Each component's re-take, by its name.
 type Retakes = Mutex<Vec<(String, Arc<Retake>)>>;

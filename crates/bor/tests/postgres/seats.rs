@@ -103,7 +103,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
         .unwrap();
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake",
-        Arc::new(|_: &meridian_changes::TookOver| {
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Err("seat take refused: another took it".to_string())
         }),
     );
@@ -125,7 +125,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
     assert!(refused.to_string().contains("not taken again"), "{refused}");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake",
-        Arc::new(|by: &meridian_changes::TookOver| {
+        Arc::new(|by: &meridian_changes::TookOver, _: u64| {
             assert_eq!(by.why, meridian_changes::timeline::DATABASE_TIMELINE);
             Ok(Token {
                 generation: 1,
@@ -166,7 +166,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
     let entered = std::sync::Mutex::new(entered);
     meridian_changes::seat::retake_through(
         "bor-seat-test-window",
-        Arc::new(move |_: &meridian_changes::TookOver| {
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             entered.lock().unwrap().send(()).unwrap();
             released.lock().unwrap().recv().unwrap();
             Ok(Token {
@@ -209,7 +209,7 @@ fn a_seated_book_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         .retaking_as("bor-seat-test-mint");
     meridian_changes::seat::retake_through(
         "bor-seat-test-mint",
-        Arc::new(|_: &meridian_changes::TookOver| Err("not in this test".to_string())),
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| Err("not in this test".to_string())),
     );
     let refused = store
         .take_over(&meridian_changes::TookOver::unnamed("a test"))

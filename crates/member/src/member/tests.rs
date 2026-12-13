@@ -4080,10 +4080,10 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
     for fence in fences.iter() {
         assert_eq!(
             fence.compare(5),
-            Err(meridian_changes::Fenced {
-                mine: meridian_changes::Fenced::STOPPED,
-                head: 5,
-            }),
+            Err(meridian_changes::Fenced::epochs(
+                meridian_changes::Fenced::STOPPED,
+                5,
+            )),
             "fenced while serving on, a commit to a partition nobody raised was admitted"
         );
     }

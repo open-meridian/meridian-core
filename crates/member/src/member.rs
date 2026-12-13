@@ -1196,7 +1196,9 @@ impl Holding {
         let holder = self.holder.clone();
         meridian_changes::seat::retake_through(
             self.component,
-            Arc::new(move |by: &meridian_changes::TookOver| again.take_again(&holder, &by.why)),
+            Arc::new(move |by: &meridian_changes::TookOver, held: u64| {
+                again.take_again(&holder, &by.why, held)
+            }),
         );
         Ok(by)
     }

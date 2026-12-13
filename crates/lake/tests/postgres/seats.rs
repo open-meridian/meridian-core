@@ -148,7 +148,7 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
         .unwrap();
     meridian_changes::seat::retake_through(
         "lake-seat-test-retake",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Err("seat take refused: another took it".to_string())
         }),
     );
@@ -170,7 +170,7 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
     assert!(refused.to_string().contains("not taken again"), "{refused}");
     meridian_changes::seat::retake_through(
         "lake-seat-test-retake",
-        std::sync::Arc::new(|by: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|by: &meridian_changes::TookOver, _: u64| {
             assert_eq!(by.why, meridian_changes::timeline::DATABASE_TIMELINE);
             Ok(meridian_changes::token::Token {
                 generation: 1,
@@ -211,7 +211,7 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
     );
     meridian_changes::seat::retake_through(
         "lake-seat-test-window",
-        std::sync::Arc::new(move |_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             entered.lock().unwrap().send(()).unwrap();
             released.lock().unwrap().recv().unwrap();
             Ok(meridian_changes::token::Token {
@@ -254,7 +254,9 @@ fn a_seated_lake_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         .retaking_as("lake-seat-test-mint");
     meridian_changes::seat::retake_through(
         "lake-seat-test-mint",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| Err("not in this test".to_string())),
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Err("not in this test".to_string())
+        }),
     );
     let refused = writer
         .take_over(&meridian_changes::TookOver::unnamed("a test"))
@@ -318,4 +320,63 @@ fn retention_never_raises_a_pointer_to_the_writers_epoch() {
         meridian_changes::moves::POINTER_EPOCH,
         "the pointer was raised to the writer's epoch"
     );
+}
+
+/// A split's children are made at the parent's token as compared, both
+/// parts (review-b1-pr2-r2 R1; M2 3.3, 4.1 E1): never at generation 0 with
+/// a live epoch, which a deposed writer of the same group, at an earlier
+/// epoch of the parent's generation, would be above and raise.
+#[test]
+fn a_splits_children_take_the_parents_generation_with_its_epoch() {
+    let (url, writer) = isolated("lake-split-generation");
+    let dataset = unique("coinbase-1:live");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let at = |epoch| meridian_changes::TookOver {
+        token: Some(meridian_changes::token::Token {
+            generation: 3,
+            epoch,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    };
+    assert_eq!(writer.take_over(&at(5)).unwrap(), 5);
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &unique("LCL-BTC"), "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    // The deposed writer of the same group, still at (3, 5).
+    let deposed = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(deposed.adopt().unwrap(), 5);
+    let successor = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(successor.take_over(&at(7)).unwrap(), 7);
+    let split = successor
+        .split_partition(&dataset, "admin-1", "a busy dataset", 20)
+        .unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let held: Vec<(i32, i64)> = client
+        .query(
+            "SELECT generation, epoch FROM lake_partition WHERE parent = $1 ORDER BY dataset",
+            &[&dataset],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(held, vec![(3, 7), (3, 7)], "{:?}", split.children);
+    // The deposed writer commits on neither child.
+    for key in ["a", "b", "c", "d"] {
+        let refused = deposed
+            .record(
+                &dataset,
+                vec![close(&dataset, key, &unique("LCL-BTC"), "2026-10-02", 2)],
+                30,
+            )
+            .expect_err("a deposed writer's batch on a child");
+        assert!(
+            refused.to_string().contains(meridian_changes::FENCED),
+            "{refused}"
+        );
+    }
 }

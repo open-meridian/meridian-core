@@ -427,7 +427,7 @@ fn a_new_control_timeline_is_raised_for_before_the_next_take() {
     );
     // The old holder's own look answers the new identity without raising
     // again: one raise for one timeline.
-    let _ = as_a_member(|| a.take_again("writer-a", "a new database timeline"));
+    let _ = as_a_member(|| a.take_again("writer-a", "a new database timeline", 0));
     assert_eq!(
         generation_and_cause(&url).0,
         3,
@@ -595,7 +595,9 @@ fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
         floor.0 .0.lock().unwrap().raises[0]["database_identity"],
         own.as_str()
     );
-    let second = as_a_member(|| seats.take_again("writer-a", "a new database timeline")).unwrap();
+    let second =
+        as_a_member(|| seats.take_again("writer-a", "a new database timeline", first.epoch))
+            .unwrap();
     assert_eq!(second.generation, 2, "answered: nothing raised again");
     assert_eq!(floor.0 .0.lock().unwrap().raises.len(), 1);
 }

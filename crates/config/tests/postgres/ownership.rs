@@ -1263,6 +1263,7 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
         &bor(0),
         "bor-b_2",
         "the writer's database is on a new timeline",
+        won.epoch,
     )
     .expect_err("not its seat");
     assert!(refused.starts_with(REFUSED), "{refused}");
@@ -1271,6 +1272,7 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
         &bor(0),
         "bor-a_1",
         "the writer's database is on a new timeline",
+        won.epoch,
     )
     .expect("its own seat, taken again");
     assert!(again > won, "{again:?} after {won:?}");
@@ -1446,7 +1448,7 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
     moved("another/00000001");
     retake_through(
         "conductor",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Err("seat take refused: another took it".to_string())
         }),
     );
@@ -1472,7 +1474,7 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
     assert!(refused.to_string().contains("not taken again"), "{refused}");
     retake_through(
         "conductor",
-        std::sync::Arc::new(|by: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|by: &meridian_changes::TookOver, _: u64| {
             assert_eq!(by.why, DATABASE_TIMELINE);
             Ok(Token {
                 generation: 1,

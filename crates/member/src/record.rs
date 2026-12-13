@@ -143,8 +143,8 @@ impl Seats {
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
-    pub fn take_again(&self, holder: &str, why: &str) -> Result<Token, String> {
-        meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why)
+    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, String> {
+        meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
     }
 }
 
