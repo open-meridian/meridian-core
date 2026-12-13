@@ -137,3 +137,61 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
     assert_eq!(store.epoch(), 50);
     assert_eq!(store.head_epoch().unwrap(), 50);
 }
+
+/// M2 4.6 (review-b1-pr2 A-F4, B-1): while one connection's look re-takes
+/// the seat through the record, every other connection taken on the new
+/// timeline waits on that look, and is handed out only once it settled:
+/// never at the old epoch before the re-take. Before, only the first
+/// connection after the sighting looked, and a second one went on at once.
+#[test]
+fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .retaking_as("bor-seat-test-window");
+    assert_eq!(store.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let (entered, in_retake) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let entered = std::sync::Mutex::new(entered);
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-window",
+        Arc::new(move |_: &meridian_changes::TookOver| {
+            entered.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+            Ok(Token {
+                generation: 1,
+                epoch: 50,
+            })
+        }),
+    );
+    store.timeline_watch().opened("another/00000002");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| store.head_epoch().unwrap());
+        in_retake.recv().unwrap();
+        let second = scope.spawn(|| store.head_epoch().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let handed_out = second.is_finished();
+        release.send(()).unwrap();
+        assert!(
+            !handed_out,
+            "a connection was handed out on the new timeline while the re-take was in flight"
+        );
+        assert_eq!(first.join().unwrap(), 50);
+        assert_eq!(
+            second.join().unwrap(),
+            50,
+            "the second read after the re-take"
+        );
+    });
+}

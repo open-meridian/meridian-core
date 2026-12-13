@@ -18,8 +18,9 @@
 //! When it looks: on every connection its pool opens ([`Watch`], an r2d2
 //! customizer), so a reconnect after a failover is seen before the
 //! connection is used; and once as the writer starts, so a restore or a
-//! restart on a new timeline is seen too. A connection the writer takes
-//! after a new identity was seen raises the epoch first ([`Watch::moved`]).
+//! restart on a new timeline is seen too. Every connection the writer takes
+//! after a new identity was seen, until a look settles it, looks first
+//! ([`Watch::moved`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -89,7 +90,15 @@ pub fn database_identity(client: &mut impl GenericClient) -> Result<String, post
 #[derive(Debug, Default)]
 pub struct Watch {
     seen: Mutex<Option<String>>,
+    /// Set from a new identity's first sighting until a look settles it:
+    /// every connection taken meanwhile looks, one at a time, never only
+    /// the first (M2 4.6; review-b1-pr2 A-F4, B-1).
     moved: AtomicBool,
+    /// How many connections met an identity unlike the one seen, and how
+    /// many had when the look now held began: a look settles only what it
+    /// saw, never a newer identity met while it looked.
+    met: AtomicU64,
+    looked_from: AtomicU64,
     /// Held while a writer follows the timeline: one at a time, so a look
     /// and a connection's raise never read each other's raise as another
     /// writer's (CI 42958602978: the street's writer stepped down so).
@@ -100,21 +109,32 @@ impl Watch {
     /// Follow the timeline alone: the writer's look and each connection's
     /// raise one after the other.
     pub fn alone(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.following
+        let held = self
+            .following
             .lock()
-            .unwrap_or_else(|held| held.into_inner())
+            .unwrap_or_else(|held| held.into_inner());
+        self.looked_from
+            .store(self.met.load(Ordering::SeqCst), Ordering::SeqCst);
+        held
     }
 
     /// Whether a connection opened since the identity was last settled saw
-    /// a new one; answered once.
+    /// a new one: answered so until a look settles it, so every connection
+    /// taken meanwhile looks (waiting on the look in progress, [`Self::alone`])
+    /// and none is handed out on the new timeline before the look decides.
     pub fn moved(&self) -> bool {
-        self.moved.swap(false, Ordering::SeqCst)
+        self.moved.load(Ordering::SeqCst)
     }
 
-    /// The identity a writer settled on: what later connections are held
-    /// to.
+    /// The identity a writer settled on, its look held ([`Self::alone`]):
+    /// what later connections are held to. Moved no more, unless a
+    /// connection met another identity while it looked.
     pub fn settled(&self, identity: &str) {
-        *self.seen.lock().expect("watch poisoned") = Some(identity.to_string());
+        let mut seen = self.seen.lock().expect("watch poisoned");
+        *seen = Some(identity.to_string());
+        if self.met.load(Ordering::SeqCst) == self.looked_from.load(Ordering::SeqCst) {
+            self.moved.store(false, Ordering::SeqCst);
+        }
     }
 
     /// The identity could not be settled: the next connection taken looks
@@ -139,6 +159,7 @@ impl Watch {
                     now = identity,
                     "a connection reached the database on a new timeline: the writer raises its epoch before it commits there"
                 );
+                self.met.fetch_add(1, Ordering::SeqCst);
                 self.moved.store(true, Ordering::SeqCst);
             }
         }
@@ -241,7 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_connection_to_a_new_identity_marks_the_timeline_moved_once() {
+    fn a_connection_to_a_new_identity_marks_the_timeline_moved_until_a_look_settles_it() {
         let watch = Watch::default();
         watch.opened("1/00000001");
         assert!(!watch.moved(), "the first is settled, nothing moved");
@@ -249,9 +270,25 @@ mod tests {
         assert!(!watch.moved());
         watch.opened("1/00000002");
         assert!(watch.moved());
-        assert!(!watch.moved(), "answered once");
-        watch.settled("1/00000002");
+        assert!(
+            watch.moved(),
+            "still moved: every connection taken looks until a look settles it (A-F4, B-1)"
+        );
+        {
+            let _alone = watch.alone();
+            watch.settled("1/00000002");
+        }
+        assert!(!watch.moved());
         watch.opened("1/00000002");
         assert!(!watch.moved());
+        // A newer identity met while a look held is not settled by it.
+        let alone = watch.alone();
+        watch.opened("1/00000003");
+        watch.settled("1/00000002");
+        drop(alone);
+        assert!(
+            watch.moved(),
+            "the identity met while it looked is looked at again"
+        );
     }
 }

@@ -134,6 +134,12 @@ impl PostgresStore {
     pub fn epoch(&self) -> u64 {
         self.fence.epoch()
     }
+    /// The store's watch on its database's identity: what a test marks
+    /// moved, as a connection reaching a new timeline does.
+    #[doc(hidden)]
+    pub fn timeline_watch(&self) -> &meridian_changes::timeline::Watch {
+        &self.watch
+    }
 
     /// Follow the database's timeline (contract v30, stage C; the
     /// resilience spec's section 3): on a new one the epoch is raised, as a

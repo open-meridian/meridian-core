@@ -1491,3 +1491,76 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
     assert_eq!(why, DATABASE_TIMELINE);
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
 }
+
+/// M2 4.6 (review-b1-pr2 A-F4, B-1), for the captured stores: while one
+/// connection's look re-takes the seat through the record, a write on
+/// another connection waits on that look and commits only after it, under
+/// the re-take's epoch; never at the old one before it. Before, only the
+/// first connection after the sighting looked.
+#[test]
+fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
+    use meridian_changes::seat::retake_through;
+    use meridian_changes::timeline::Timeline;
+    use meridian_changes::token::Token;
+    let (url, store) = store_at("own_window");
+    store.adopt().unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    client(&url)
+        .execute(
+            "UPDATE config_change_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let (entered, in_retake) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered, released) = (
+        std::sync::Mutex::new(entered),
+        std::sync::Mutex::new(released),
+    );
+    retake_through(
+        "conductor",
+        std::sync::Arc::new(move |_: &meridian_changes::TookOver| {
+            entered.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+            Ok(Token {
+                generation: 1,
+                epoch: 88,
+            })
+        }),
+    );
+    store.timeline_watch().opened("another/00000002");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| store.head_epoch().unwrap());
+        in_retake.recv().unwrap();
+        let second = scope.spawn(|| {
+            store
+                .put_account(&AccountRecord {
+                    account_id: "ACC-WINDOW".into(),
+                    name: "ACC-WINDOW".into(),
+                    state: AccountState::Open as i32,
+                    created_at_ns: 7,
+                    ..AccountRecord::default()
+                })
+                .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let committed = second.is_finished();
+        release.send(()).unwrap();
+        assert!(
+            !committed,
+            "a write committed on the new timeline while the re-take was in flight"
+        );
+        assert_eq!(first.join().unwrap(), 88);
+        second.join().unwrap();
+    });
+    let epoch: i64 = client(&url)
+        .query_one(
+            "SELECT epoch FROM config_change WHERE partition <> 'control'
+              ORDER BY sequence DESC, ordinal DESC LIMIT 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(epoch, 88, "the write committed under the re-take's epoch");
+}

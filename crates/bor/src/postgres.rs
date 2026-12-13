@@ -301,6 +301,13 @@ impl PostgresStore {
         self
     }
 
+    /// The store's watch on its database's identity: what a test marks
+    /// moved, as a connection reaching a new timeline does.
+    #[doc(hidden)]
+    pub fn timeline_watch(&self) -> &meridian_changes::timeline::Watch {
+        &self.watch
+    }
+
     /// The same store, placing new accounts over `count` partitions (step
     /// 3d; section 6.3).
     pub fn with_partitions(mut self, count: u32) -> Self {

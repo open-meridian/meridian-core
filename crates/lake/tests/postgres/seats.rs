@@ -181,3 +181,62 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
     assert_eq!(writer.follow_timeline().unwrap(), Timeline::Moved(50));
     assert_eq!(writer.epoch(), 50);
 }
+
+/// M2 4.6 (review-b1-pr2 A-F4, B-1): while one connection's look re-takes
+/// the lake's seat through the record, every other connection taken on the
+/// new timeline waits on that look, and is handed out only once it settled.
+#[test]
+fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_take() {
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = isolated("lake-seat-window");
+    drop(migrated);
+    let writer = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .retaking_as("lake-seat-test-window");
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE lake_change_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let (entered, in_retake) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered, released) = (
+        std::sync::Mutex::new(entered),
+        std::sync::Mutex::new(released),
+    );
+    meridian_changes::seat::retake_through(
+        "lake-seat-test-window",
+        std::sync::Arc::new(move |_: &meridian_changes::TookOver| {
+            entered.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+            Ok(meridian_changes::token::Token {
+                generation: 1,
+                epoch: 50,
+            })
+        }),
+    );
+    writer.timeline_watch().opened("another/00000002");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| writer.head_epoch().unwrap());
+        in_retake.recv().unwrap();
+        let second = scope.spawn(|| writer.head_epoch().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let handed_out = second.is_finished();
+        release.send(()).unwrap();
+        assert!(
+            !handed_out,
+            "a connection was handed out on the new timeline while the re-take was in flight"
+        );
+        assert_eq!(first.join().unwrap(), 50);
+        assert_eq!(
+            second.join().unwrap(),
+            50,
+            "the second read after the re-take"
+        );
+    });
+}

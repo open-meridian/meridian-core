@@ -536,6 +536,13 @@ impl PostgresStore {
         self
     }
 
+    /// The store's watch on its database's identity: what a test marks
+    /// moved, as a connection reaching a new timeline does.
+    #[doc(hidden)]
+    pub fn timeline_watch(&self) -> &meridian_changes::timeline::Watch {
+        &self.watch
+    }
+
     /// Apply every migration not yet recorded, under a lock. Run once per
     /// release by `meridian-lake migrate`, never by a starting process.
     pub fn migrate(&self, clock: &dyn meridian_clock::Clock) -> Result<()> {
