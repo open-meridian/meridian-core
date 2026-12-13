@@ -2675,31 +2675,59 @@ impl PostgresStore {
                 // (one past this member's count, section 6.3), one another
                 // group's takeover raised (`raised_by_a_takeover`), or one
                 // of a group whose own epoch is no longer this writer's,
-                // refuses, as before.
+                // refuses, as before. And a head never written ABOVE this
+                // writer's epoch -- made at the control partition's after
+                // another group's later takeover -- is taken at this
+                // writer's own under the same guards, its own group's row
+                // holding exactly this epoch: no entry is under it, and no
+                // takeover's record names it (step 3d; section 6.8; the
+                // review of 1dffd174, point 1; PR CI 46568176771). It is
+                // read before the compare, which says a lower epoch to the
+                // process and steps its member down.
                 let mine = self.fence.epoch();
                 let fenced =
                     |head: u64| Unbatched::Whole(meridian_changes::Fenced { mine, head }.into());
-                match self.fence.compare(epoch) {
-                    Ok(meridian_changes::Admitted::Held) => {}
-                    Ok(meridian_changes::Admitted::Raises(to)) => {
-                        let ours = self.groups.owns(partition)
-                            && named.is_none_or(|group| group == self.groups.mine())
-                            && own_epoch(&mut **tx, self.groups.mine())
-                                .map_err(Unbatched::Whole)?
-                                .is_none_or(|own| own == to)
-                            && !raised_by_a_takeover(&mut **tx, partition, epoch)
-                                .map_err(Unbatched::Whole)?;
-                        if !ours {
-                            return Err(fenced(epoch));
-                        }
-                        tx.execute(
-                            "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
-                            &[&partition, &(to as i64)],
-                        )
-                        .map_err(whole)?;
-                        epoch = to;
+                let unwritten_above = held.get::<_, i64>(0) == 0
+                    && epoch > mine
+                    && mine != 0
+                    && !self.fence.stopped()
+                    && self.groups.several();
+                let to = if unwritten_above {
+                    Some(mine)
+                } else {
+                    match self.fence.compare(epoch) {
+                        Ok(meridian_changes::Admitted::Held) => None,
+                        Ok(meridian_changes::Admitted::Raises(to)) => Some(to),
+                        Err(refused) => return Err(Unbatched::Whole(refused.into())),
                     }
-                    Err(refused) => return Err(Unbatched::Whole(refused.into())),
+                };
+                if let Some(to) = to {
+                    let own = own_epoch(&mut **tx, self.groups.mine()).map_err(Unbatched::Whole)?;
+                    let ours = self.groups.owns(partition)
+                        && named.is_none_or(|group| group == self.groups.mine())
+                        && if unwritten_above {
+                            own == Some(to)
+                        } else {
+                            own.is_none_or(|own| own == to)
+                        }
+                        && !raised_by_a_takeover(&mut **tx, partition, epoch)
+                            .map_err(Unbatched::Whole)?;
+                    if !ours {
+                        // Above it and not this writer's to take: refused as
+                        // the compare refuses a lower epoch, said to the process.
+                        if unwritten_above {
+                            if let Err(refused) = self.fence.compare(epoch) {
+                                return Err(Unbatched::Whole(refused.into()));
+                            }
+                        }
+                        return Err(fenced(epoch));
+                    }
+                    tx.execute(
+                        "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
+                        &[&partition, &(to as i64)],
+                    )
+                    .map_err(whole)?;
+                    epoch = to;
                 }
                 // The epoch the entries are committed under: the head row's, which
                 // the fence has just admitted as the writer's own -- never one read
