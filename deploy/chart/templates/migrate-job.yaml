@@ -193,6 +193,12 @@ spec:
             # The partitions whose head rows it makes (step 3d).
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}
+            {{- if eq (int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "bor" "values" $.Values.bor))) 1 }}
+            # The store's last container: it closes the seats' seed once
+            # every database has seeded (M2 2.5).
+            - name: MERIDIAN_SEED_CLOSES
+              value: "true"
+            {{- end }}
             {{- with (include "meridian-runtime.recordDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_BOR_DATABASE_URL
               valueFrom:
@@ -233,6 +239,12 @@ spec:
             {{- if gt (int (include "meridian-runtime.writerGroups" (dict "top" $ "component" "lake" "values" $.Values.lake))) 1 }}
             - name: MERIDIAN_WRITER_GROUPS
               value: {{ include "meridian-runtime.writerGroups" (dict "top" $ "component" "lake" "values" $.Values.lake) | quote }}
+            {{- end }}
+            {{- if eq (int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "lake" "values" $.Values.lake))) 1 }}
+            # The store's last container: it closes the seats' seed once
+            # every database has seeded (M2 2.5).
+            - name: MERIDIAN_SEED_CLOSES
+              value: "true"
             {{- end }}
             {{- with (include "meridian-runtime.recordDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_LAKE_DATABASE_URL
@@ -297,6 +309,12 @@ spec:
             {{- if eq $component "bor" }}
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}
+            {{- end }}
+            {{- if eq $d (sub $count 1) }}
+            # The store's last container: it closes the seats' seed once
+            # every database has seeded (M2 2.5).
+            - name: MERIDIAN_SEED_CLOSES
+              value: "true"
             {{- end }}
             {{- with (include "meridian-runtime.recordDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_{{ upper $component }}_DATABASE_URL

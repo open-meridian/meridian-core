@@ -923,7 +923,7 @@ fn the_administrators_sql_grants_a_login_the_records_functions() {
     let _ = admin.batch_execute(&format!("DROP OWNED BY {name}; DROP ROLE {name}"));
     granted.expect("the SQL runs");
     let holds = holds.unwrap();
-    assert_eq!(holds.len(), 6, "the record's six functions");
+    assert_eq!(holds.len(), 7, "the record's seven functions");
     assert!(holds.iter().all(|held| *held), "{holds:?}");
 }
 
@@ -1192,13 +1192,14 @@ fn the_seed_only_raises_keeps_holders_and_moves_the_sequence_past_every_head() {
     );
 }
 
-/// M2 2.5: a pointer head (epoch -1) is no epoch to seed from; the store's
-/// migrate stops by name, and the record says so too.
+/// M2 2.5: an epoch below -1 is no epoch to seed from (-1, a pointer head
+/// here, is decided across databases: the test after the ceiling's); the
+/// store's migrate stops by name, and the record says so too.
 #[test]
 fn a_seed_from_no_epoch_is_refused_by_name() {
     let (url, _store) = store_at("own_seed_pointer");
     let mut client = client(&url);
-    let refused = seed(&mut client, "bor", 1, 0, -1).expect_err("a pointer head");
+    let refused = seed(&mut client, "bor", 1, 0, -2).expect_err("no epoch");
     assert!(refused.starts_with("seat seed refused:"), "{refused}");
     let refused = seed(&mut client, "bor", 1, 1, 0).expect_err("group 1 of one");
     assert!(refused.starts_with("seat seed refused:"), "{refused}");
@@ -1656,4 +1657,62 @@ fn a_seed_at_the_ceiling_is_refused_by_name() {
     assert!(next < 1_000, "the sequence untouched: {next}");
     assert_eq!(seat_now(&mut client, "bor", 0).1, 0, "the seat untouched");
     assert_eq!(seed(&mut client, "bor", 1, 0, 41), Ok(41));
+}
+
+/// M2 2.5 (review-b1-pr2 B-2): a group holding only a move's pointer in one
+/// database is not refused there -- its open head can be in another of the
+/// store's databases, whose migrate container runs later -- and "a pointer
+/// head with no open head anywhere" is decided once every database has
+/// seeded, by the store's last container (`ownership_seed_closed`). Before,
+/// database 0's container refused group 1 at once, and the next upgrade
+/// after a lake move across databases failed in its migrate Job.
+#[test]
+fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
+    let (url, _store) = store_at("own_pointer_here");
+    let mut client = client(&url);
+    // Database 0's container: group 0's open head, group 1's pointer.
+    assert_eq!(seed(&mut client, "lake", 2, 0, 7), Ok(7));
+    assert_eq!(
+        seed(
+            &mut client,
+            "lake",
+            2,
+            1,
+            meridian_changes::moves::POINTER_EPOCH
+        ),
+        Ok(0),
+        "a pointer here and no open head here is not refused here"
+    );
+    let closed = |client: &mut postgres::Client| {
+        client
+            .query_one("SELECT ownership_seed_closed($1)", &[&"lake"])
+            .map(|_| ())
+            .map_err(|failed| failed.as_db_error().map(|db| db.message().to_string()))
+    };
+    let refused = closed(&mut client).expect_err("no database seeded group 1");
+    assert!(
+        refused.as_deref().is_some_and(|said| said
+            .starts_with(meridian_changes::seat::SEED_REFUSED)
+            && said.contains("no open head anywhere")),
+        "{refused:?}"
+    );
+    // Database 1's container: group 1's open head, after the move.
+    assert_eq!(seed(&mut client, "lake", 2, 1, 41), Ok(41));
+    assert_eq!(
+        closed(&mut client),
+        Ok(()),
+        "every pointer has an open head"
+    );
+    // A second upgrade: the pointer reported again lowers nothing.
+    assert_eq!(
+        seed(
+            &mut client,
+            "lake",
+            2,
+            1,
+            meridian_changes::moves::POINTER_EPOCH
+        ),
+        Ok(41)
+    );
+    assert_eq!(seat_now(&mut client, "lake", 1).1, 41);
 }

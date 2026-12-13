@@ -4002,6 +4002,8 @@ chart-check:
 		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_WRITER_GROUPS$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
 			|| { echo "chart-check FAILED: the migrate's $$container container is not told the count, 2 (MERIDIAN_WRITER_GROUPS), whose groups' seats it seeds" >&2; exit 1; }; \
 	done; \
+	[ "$$(echo "$$migrate" | awk '/^        - name: /{c = $$3} /name: MERIDIAN_SEED_CLOSES$$/{print c}' | tr '\n' ' ')" = "bor-database-1 lake-database-1 " ] \
+		|| { echo "chart-check FAILED: each store's last migrate container, and it alone, closes its seats' seed (MERIDIAN_SEED_CLOSES; M2 2.5)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the lake's and the book's group-1 writers are not told their group, 1 (MERIDIAN_WRITER_GROUP)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "0"')" = 2 ] \

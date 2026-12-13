@@ -319,9 +319,11 @@ impl PostgresStore {
     /// (M2 2.5; `ownership_seed`): the greatest of the open heads the group
     /// owns in this database (`owned_in_row`) and its own row
     /// (`book_writer_group`; group 0's is the control head). -1 for a group
-    /// that holds only pointer heads here and no row: a migrate refuses it
-    /// by name. A group holding nothing here is left out: another of the
-    /// book's databases seeds it, and the record keeps the greatest.
+    /// that holds only pointer heads here and no row: reported, not refused
+    /// here, since the store's last migrate container decides across its
+    /// databases (`ownership_seed_closed`). A group holding nothing here is
+    /// left out: another of the book's databases seeds it, and the record
+    /// keeps the greatest.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let heads = conn

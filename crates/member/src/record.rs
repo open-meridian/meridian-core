@@ -115,9 +115,10 @@ impl Seats {
 /// each writer group's greatest head epoch its migrate found, at
 /// `writer_groups` (M2 2.5; `ownership_seed`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
-/// login. Nothing where the URL is unset, said once. A seed refused --
-/// a pointer head with no open head, a group past the count -- stops the
-/// migration, by name.
+/// login. Nothing where the URL is unset, said once. A seed refused -- a
+/// group past the count, an epoch at the ceiling -- stops the migration, by
+/// name; and so does a pointer head with no open head anywhere, decided by
+/// the store's last container once every database has seeded.
 pub fn seed_from_env(
     component: &str,
     writer_groups: u32,
@@ -152,8 +153,23 @@ pub fn seed_from_env(
             "the seat is seeded in the ownership record"
         );
     }
+    // The store's last migrate container closes its seed once every
+    // database has seeded (the chart tells it, [`SEED_CLOSES_VAR`]): a
+    // pointer head with no open head anywhere stops the migration (M2 2.5).
+    if crate::var(SEED_CLOSES_VAR).is_some() {
+        meridian_changes::seat::seed_closed(&mut client, component)?;
+        tracing::info!(
+            component,
+            "the seats' seed is closed: every pointer head has an open head"
+        );
+    }
     Ok(())
 }
+
+/// Set by the chart on a store's last migrate container, after every one of
+/// its databases' (M2 2.5): that container closes the store's seed
+/// ([`meridian_changes::seat::seed_closed`]).
+pub const SEED_CLOSES_VAR: &str = "MERIDIAN_SEED_CLOSES";
 
 /// Seed a store's writer groups' seats, the book's or the lake's, at the
 /// count `MERIDIAN_WRITER_GROUPS` says (1 unset): each group's epoch as

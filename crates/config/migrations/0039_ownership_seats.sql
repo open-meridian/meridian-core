@@ -16,6 +16,11 @@
 --   mint below a head. One change row, cause `seed`, for each row it
 --   changed. Answers the seat's epoch after. An epoch at the ceiling
 --   (2^63 - 1, M2 3.1) is refused by name, nothing written.
+--   An epoch of -1 says a pointer head in that database and no open head
+--   there: not refused there, and nothing raised (M2 2.5).
+-- - `ownership_seed_closed(store)`: run by the store's last migrate
+--   container, once every database has seeded: refuses by name a seat
+--   still at 0, a pointer head with no open head anywhere (M2 2.5).
 -- - `ownership_take_seat(store, writer_group, writer_groups,
 --   expected_holder, expected_epoch, holder, why)`: the seat's
 --   compare-and-set (M2 2.3): against the seat as the taker read it
@@ -87,8 +92,8 @@ BEGIN
         RAISE EXCEPTION 'seat seed refused: % has no writer group % at % writer groups',
             store, coalesce(writer_group::text, 'none'), writer_groups;
     END IF;
-    IF epoch IS NULL OR epoch < 0 THEN
-        RAISE EXCEPTION 'seat seed refused: %''s writer group % has no epoch to seed from (read %); a pointer head with no open head anywhere stops the migration',
+    IF epoch IS NULL OR epoch < -1 THEN
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % has no epoch to seed from (read %)',
             store, writer_group, coalesce(epoch::text, 'none');
     END IF;
     -- M2 3.1: never at the ceiling, so the sequence is never left with no
@@ -124,6 +129,14 @@ BEGIN
         ON CONFLICT DO NOTHING;
     SELECT s.holder, s.epoch INTO STRICT held_by, held_at
       FROM ownership_seat s WHERE s.store = store AND s.writer_group = writer_group FOR UPDATE;
+    -- -1: a pointer head in this database and no open head here. Not
+    -- refused here -- its open head can be in another of the store's
+    -- databases, seeded by a later container -- and nothing raised: the
+    -- seat is kept, at 0 where nothing seeded or took it, for
+    -- ownership_seed_closed to decide across databases (M2 2.5).
+    IF epoch = -1 THEN
+        RETURN held_at;
+    END IF;
     raised := greatest(held_at, epoch);
     IF raised > held_at THEN
         UPDATE ownership_seat s SET epoch = raised
@@ -244,10 +257,37 @@ BEGIN
     SELECT s.writer_groups INTO writer_groups FROM ownership_shape s WHERE s.store = store;
 END
 $body$);
+
+    EXECUTE
+        'CREATE FUNCTION ownership_seed_closed(store text)
+         RETURNS void
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    unseeded integer;
+BEGIN
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'seat seed refused: % closes % seeds only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+    SELECT min(s.writer_group) INTO unseeded
+      FROM ownership_seat s WHERE s.store = store AND s.epoch = 0;
+    IF unseeded IS NOT NULL THEN
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % holds a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration',
+            store, unseeded;
+    END IF;
+END
+$body$);
 END
 $do$;
 
 REVOKE ALL ON FUNCTION ownership_seed(text, integer, integer, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_seed_closed(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_take_seat(text, integer, integer, text, bigint, text, text)
     FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_seat_now(text, integer) FROM PUBLIC;

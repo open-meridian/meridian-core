@@ -478,7 +478,9 @@ impl PostgresStore {
     /// group owns in this database (`owned_in_row`), its own row
     /// (`lake_writer_group`; at one group, every row) and, for group 0, the
     /// control head. -1 for a group that holds only pointer ranges here and
-    /// no row: a migrate refuses it by name. A group holding nothing here
+    /// no row: reported, not refused here, since the store's last migrate
+    /// container decides across its databases (`ownership_seed_closed`). A
+    /// group holding nothing here
     /// is left out: another of the lake's databases seeds it, and the
     /// record keeps the greatest.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
