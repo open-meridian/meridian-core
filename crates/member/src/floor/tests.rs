@@ -418,6 +418,21 @@ async fn an_empty_identity_raises_nothing() {
     assert!(record.causes.is_empty(), "no call");
 }
 
+/// review-b1-pr2-r2-b F4: a member told no deployment ID keeps the one the
+/// floor holds; one told its ID writes it.
+#[test]
+fn a_member_with_no_deployment_id_keeps_the_floors() {
+    let floor = Floor {
+        floor: 2,
+        deployment: "DEP-1".into(),
+        resource_version: "7".into(),
+        ..Floor::default()
+    };
+    assert_eq!(map_of(&floor, "")["data"]["deployment"], "DEP-1");
+    assert_eq!(map_of(&floor, "DEP-2")["data"]["deployment"], "DEP-2");
+    assert_eq!(map_of(&Floor::default(), "")["data"]["deployment"], "");
+}
+
 /// A look whose raise answers each call from `answers`, counting them.
 fn look_answering(answers: Vec<Result<Raised, String>>) -> (Look, std::sync::Arc<Mutex<u32>>) {
     let calls = std::sync::Arc::new(Mutex::new(0));

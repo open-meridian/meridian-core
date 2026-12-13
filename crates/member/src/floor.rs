@@ -365,8 +365,14 @@ pub fn floor_of(map: &serde_json::Value) -> Result<Floor, String> {
 }
 
 /// The ConfigMap's JSON for a floor: its metadata as read, with the version
-/// the write is conditional on.
+/// the write is conditional on. A member told no deployment ID -- one not
+/// rolled since the deployment was registered -- keeps the ID the floor
+/// holds (review-b1-pr2-r2-b F4; the restore orchestrator 5.2).
 pub fn map_of(floor: &Floor, deployment: &str) -> serde_json::Value {
+    let deployment = match deployment {
+        "" => floor.deployment.as_str(),
+        told => told,
+    };
     let mut metadata = floor.metadata.as_object().cloned().unwrap_or_default();
     metadata.insert(
         "resourceVersion".into(),
