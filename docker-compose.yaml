@@ -799,7 +799,11 @@ services:
   # administrator to (`serving::logins_sql`; INSTALL.md): first run refuses
   # a database somebody else runs while a seat holder's is missing. Not on
   # the brought route, whose logins first run makes itself: made here they
-  # would be found there, and nothing would say it had made them.
+  # would be found there, and nothing would say it had made them. Run again
+  # on a database that still holds them, it leaves each as it makes it: the
+  # create is let fail, as the lines above it are, and the lines after it
+  # stop the run where a login is not there. First run's refusal of a
+  # missing login is proven by e2e-cluster-external, which leaves one out.
   fr-database:
     profiles: [first-run]
     image: postgres:17-alpine
@@ -820,8 +824,11 @@ services:
           -c "grant create, usage on schema public to firstrun_migrate"
         if [ "$$E2E_DB_ROUTE" = external ]; then
           for login in lake bor instrument street conductor dashboard; do
+            psql -h core-postgres -U meridian -d firstrun -v ON_ERROR_STOP=0 \
+              -c "CREATE ROLE meridian_$$login LOGIN PASSWORD 'first-run-dev-only' IN ROLE firstrun_app" || true
             psql -h core-postgres -U meridian -d firstrun -v ON_ERROR_STOP=1 \
-              -c "CREATE ROLE meridian_$$login LOGIN PASSWORD 'first-run-dev-only' IN ROLE firstrun_app" \
+              -c "ALTER ROLE meridian_$$login LOGIN PASSWORD 'first-run-dev-only'" \
+              -c "GRANT firstrun_app TO meridian_$$login" \
               -c "ALTER ROLE meridian_$$login SET statement_timeout = '5s'" \
               -c "ALTER ROLE meridian_$$login SET jit = off"
           done
