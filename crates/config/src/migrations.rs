@@ -238,6 +238,12 @@ pub const MIGRATIONS: &[Migration] = &[
         then: Some(groups_held_when_records_began),
     },
     Migration {
+        version: 36,
+        name: "ownership",
+        sql: include_str!("../migrations/0036_ownership.sql"),
+        then: None,
+    },
+    Migration {
         version: 37,
         name: "plugin_install_jobs",
         sql: include_str!("../migrations/0037_plugin_install_jobs.sql"),

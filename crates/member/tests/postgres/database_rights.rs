@@ -604,3 +604,48 @@ fn each_components_login_has_a_connection_limit() {
         assert!(limit >= 0, "{name} has no connection limit ({limit})");
     }
 }
+
+/// review-b1-pr1 F1, a known gap: a component's login changes the ownership
+/// record only through the one raise function, and only a seat holder's
+/// login may call it (M2 2.1, decision 18; the restore orchestrator 5.1:
+/// "no table grants"). Today every login holds the serving role's rights on
+/// every table and EXECUTE on every function, so any of them can set the
+/// generation back and have a later raise issue it twice.
+#[test]
+#[ignore = "INTERIM(v32): F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats; that row keeps the read-back's right too (N1: its FOR SHARE needs UPDATE on ownership_generation)"]
+fn a_components_login_cannot_write_the_ownership_record() {
+    let deployed = deployed("own");
+    let json: serde_json::Value = serde_json::from_str(LOGINS).expect("the table is JSON");
+    for login in json["logins"].as_array().unwrap() {
+        let name = login["login"].as_str().unwrap();
+        if name == SERVING || name == MIGRATING {
+            continue;
+        }
+        let mut client = deployed.login(name, SERVING_PASSWORD);
+        let mut transaction = client.transaction().unwrap();
+        let wrote = transaction.batch_execute("UPDATE ownership_generation SET generation = 1");
+        let _ = transaction.rollback();
+        let refused = wrote
+            .as_ref()
+            .err()
+            .and_then(|failed| failed.code())
+            .cloned();
+        assert_eq!(
+            refused,
+            Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{name} wrote the record's generation: {wrote:?}"
+        );
+    }
+    let mut dashboard = deployed.login("meridian_dashboard", SERVING_PASSWORD);
+    let mut transaction = dashboard.transaction().unwrap();
+    let called = transaction.query_one(
+        "SELECT ownership_raise_generation('control-timeline', NULL, 1, 2)",
+        &[],
+    );
+    let _ = transaction.rollback();
+    assert_eq!(
+        called.err().and_then(|failed| failed.code().cloned()),
+        Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+        "the dashboard, no seat holder, called the raise"
+    );
+}

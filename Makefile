@@ -3921,6 +3921,22 @@ chart-check:
 		echo "$$plain" | sed "$$plant" | $(PY) tools/check_kubernetes_rights.py default 2>/dev/null \
 			&& { echo "chart-check FAILED: T-K passed the defaults' render with a verb planted ($$plant), so it proves nothing" >&2; exit 1; }; \
 	done; true
+	@# The generation floor (the restore orchestrator 5.2; M2 6.4): the chart
+	@# makes the ConfigMap, kept, and renders no `data`, so an upgrade's
+	@# merge -- or Argo CD's -- leaves a floor already written as it stands
+	@# (e2e-failover's reconfigure checks it on a live install). Its Role's
+	@# cells are T-K's, above.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	for profile in tolerant ha; do \
+		said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set resilience.profile=$$profile --set key.existingSecret=k --set key.generate=false 2>&1)" \
+			|| { echo "chart-check FAILED: the $$profile profile did not render: $$said" >&2; exit 1; }; \
+		floor="$$(echo "$$said" | $(PY) -c 'import re, sys; docs = [d for d in re.split(r"^---\s*$$", sys.stdin.read(), flags=re.M) if re.search(r"^kind: ConfigMap$$", d, re.M) and re.search(r"^  name: check-meridian-runtime-generation-floor$$", d, re.M)]; print(docs[0] if len(docs) == 1 else "")')"; \
+		[ -n "$$floor" ] || { echo "chart-check FAILED: no one generation floor ConfigMap ($$profile)" >&2; exit 1; }; \
+		echo "$$floor" | grep -q '^    helm.sh/resource-policy: keep$$' \
+			|| { echo "chart-check FAILED: the generation floor is not kept ($$profile)" >&2; exit 1; }; \
+		! echo "$$floor" | grep -qE '^(data|binaryData):' \
+			|| { echo "chart-check FAILED: the generation floor renders data, so an upgrade would write over a floor already held ($$profile)" >&2; exit 1; }; \
+	done
 	@# Stage D (W6.39; approved 2026-11-11) and step 3d (item 34, approved
 	@# 2026-11-15): the chart's values the resilience profile reads reach
 	@# the conductor and the dashboard -- which offers shards and a standby
