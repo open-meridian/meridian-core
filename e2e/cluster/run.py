@@ -356,6 +356,95 @@ def psql(sql, database="meridian"):
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
+# The components whose logins hold a seat in the ownership record (M2 2.1;
+# crates/changes/src/serving.rs SEAT_HOLDERS): on a database somebody else
+# runs, each is its administrator's to make, and first run refuses while
+# one is missing (the coordinator and the CTO, 2026-12-13).
+SEAT_HOLDERS = ["meridian_lake", "meridian_bor", "meridian_instrument", "meridian_street",
+                "meridian_conductor"]
+
+
+def made_by_the_administrator(sql):
+    """`sql` run on the external database as its administrator, as a firm's
+    database administrator runs what the deployment asks for; stopped with
+    what Postgres said where it fails."""
+    done = subprocess.run(
+        ["docker", "exec", EXTERNAL_CONTAINER, "psql", "-U", "postgres", "-d", "meridian",
+         "-v", "ON_ERROR_STOP=1", "-c", sql],
+        capture_output=True, text=True, errors="replace")
+    if done.returncode != 0:
+        raise SystemExit(f"the administrator's SQL failed: {done.stderr.strip()}\n{sql}")
+
+
+def seat_holders_missing():
+    """The seat holders' logins the external database does not hold."""
+    held = psql("select rolname from pg_roles where rolname like 'meridian\\_%'").split()
+    return [login for login in SEAT_HOLDERS if login not in held]
+
+
+def refused_by_name(s, cookies):
+    """First run on a database somebody else runs, with a seat holder's login
+    left for its administrator (the Makefile's external database makes the
+    others): the check refuses before anything is written, naming each
+    missing login with the SQL that makes it as a member of the serving role
+    it was told; the administrator runs that SQL, password filled in, and the
+    check is asked again by the caller. Before 2026-12-13 nothing asked, and
+    the migrate Job stopped a minute in at its seed (debug-245-r2 cause 4)."""
+    import html
+    import re
+
+    missing = seat_holders_missing()
+    s.check(bool(missing), f"the external database leaves a seat holder's login to make: {missing}")
+    if not missing:
+        return
+    status, page = post("/first-run/check", the_answers(), cookies)
+    findings = [html.unescape(f) for f in re.findall(r"<li>(.*?)</li>", page, re.S)]
+    said = next((f for f in findings if all(login in f for login in missing)), "")
+    s.note(f"findings: {findings} ({status})")
+    s.check(
+        "Everything answered so far passes" not in page and "CREATE ROLE" in said
+        and "IN ROLE meridian_app;" in said and "GRANT" not in said,
+        f"first run refuses {', '.join(missing)} by name, with the SQL that makes "
+        f"{'it' if len(missing) == 1 else 'them'} and nothing on the record",
+    )
+    sql = said[said.index("CREATE ROLE"):] if "CREATE ROLE" in said else ""
+    made_by_the_administrator(
+        sql.replace("'<the serving role''s password>'", f"'{EXTERNAL_PASSWORD}'"))
+    s.check(seat_holders_missing() == [], "and the SQL it printed makes them, run as the administrator")
+
+
+def a_failed_migrate():
+    """The release's migrate Job that failed, if one has: its pods' every
+    container's log printed, which the make's log keeps (the CI job uploads
+    it), and the run stopped by name. A deployment whose migrate failed
+    never comes up, and a step waiting on it otherwise waited out the job's
+    limit with no log of why (debug-245-r2: two rounds read as a timeout)."""
+    listed = subprocess.run(["kubectl", "--namespace", NAMESPACE, "get", "jobs", "-o", "json"],
+                            capture_output=True, text=True, errors="replace")
+    if listed.returncode != 0:
+        return
+    for job in json.loads(listed.stdout or "{}").get("items", []):
+        name = job["metadata"]["name"]
+        failed = any(c.get("type") == "Failed" and c.get("status") == "True"
+                     for c in job.get("status", {}).get("conditions", []))
+        if "-migrate-" in name and failed:
+            said = subprocess.run(
+                ["kubectl", "--namespace", NAMESPACE, "logs", "-l", f"job-name={name}",
+                 "--all-containers", "--prefix", "--tail=-1"],
+                capture_output=True, text=True, errors="replace")
+            print(f"--- {name}'s pods, every container ---\n{said.stdout}{said.stderr}"
+                  f"--- the end of {name}'s log ---", flush=True)
+            raise SystemExit(f"{name} failed, so the deployment never comes up: its log is above")
+
+
+def unless_the_migrate_failed(ready):
+    """`ready`, asked only while no migrate Job has failed ([`a_failed_migrate`])."""
+    def asked():
+        a_failed_migrate()
+        return ready()
+    return asked
+
+
 def platform(*args):
     """A management command in the platform's own compose."""
     return run(
@@ -550,6 +639,14 @@ def by_cli(s, deployment_id, enrolment_code):
     first_run_code = platform(
         "issue_claim_code", "--deployment", deployment_id, "--purpose", "first-run"
     ).splitlines()[-1]
+
+    # On a database somebody else runs, the seat holders' logins its
+    # administrator makes first; first run's refusal of one left out is the
+    # runner's to prove (refused_by_name).
+    if ROUTE != "brought" and seat_holders_missing():
+        made_by_the_administrator(" ".join(
+            f"CREATE ROLE {login} LOGIN PASSWORD '{EXTERNAL_PASSWORD}' IN ROLE meridian_app;"
+            for login in seat_holders_missing()))
 
     # Credentials never go in the params file -- the CLI refuses one that holds
     # any -- so each comes from MERIDIAN_<FIELD>, as a person's would.
@@ -963,6 +1060,8 @@ spec:
                 passes not in page and any("issuer" in f for f in findings),
                 "an issuer the provider does not call itself is refused before anything is written",
             )
+        if ROUTE != "brought":
+            refused_by_name(s, cookies)
         status, page = post("/first-run/check", answers, cookies)
         if passes not in page:
             import re
@@ -1033,7 +1132,8 @@ spec:
     # the permission when it restarted onto the store it had just been given.
     wait_for(
         "the permission",
-        lambda: "deployment-admin" in psql("select access_group_id from config_permission"),
+        unless_the_migrate_failed(
+            lambda: "deployment-admin" in psql("select access_group_id from config_permission")),
         seconds=300,
     )
     groups = psql("select logins, directory_groups from config_user_group")
@@ -1060,7 +1160,7 @@ spec:
             return 'name="password"' in page
         return status in (302, 303) and (away or "").startswith(IDP_ISSUER)
 
-    wait_for("the dashboard, out of first run", signing_in, seconds=300)
+    wait_for("the dashboard, out of first run", unless_the_migrate_failed(signing_in), seconds=300)
     def signed_in(name, password):
         if WAY_IN["by"] == "redirect":
             return sign_in_at_provider(name)
