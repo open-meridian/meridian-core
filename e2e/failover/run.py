@@ -128,6 +128,17 @@ SHAPE = {"reconfigure": "tolerant"}.get(PROFILE, PROFILE)
 # Empty is an install of this checkout's chart, as every other run is. The
 # version is the latest published unless E2E_UPGRADE_VERSION names one.
 UPGRADE_FROM = os.environ.get("E2E_UPGRADE_FROM", "")
+# The shapes the install was in, oldest first, each from when (ns): "moving"
+# while a reconfigure goes between two. What tells whether a store's
+# members held leases at a takeover (`held_no_lease`, `takeover_faults`):
+# scaled is ha's preset with more groups. An upgrade arm also runs the
+# published release, whose members hold leases and mint their own epochs
+# (no seats), before the upgrade and while rolled back: the harness does not
+# tell those spans apart, so there it allows either (a known gap).
+SHAPES = [(0, "published" if UPGRADE_FROM else "ha" if PROFILE == "scaled" else SHAPE)]
+# How near a shape's boundary a takeover is taken as either side's: the
+# members' clocks and the harness's are not one clock.
+SHAPES_SLACK_NS = 5 * 10**9
 UPGRADE_VERSION = os.environ.get("E2E_UPGRADE_VERSION", "")
 # The images this checkout's pods and hooks start from (IfNotPresent), and
 # the harness's own import that hands them to a cluster not on the daemon
@@ -4432,6 +4443,7 @@ def reconfigure(s):
             leaving = SHAPE == "ha" and target == "tolerant"
             reached = [write_ahead_last()] if leaving else []
             began = time.time()
+            SHAPES.append((time.time_ns(), "moving"))
             upgraded = upgrade(f"resilience.profile={target}")
             if leaving:
                 def gone():
@@ -4479,6 +4491,8 @@ def reconfigure(s):
                     else:
                         migrated(s, f"reconfigure to {target}, the second upgrade")
             settled = happens(settled_everywhere, 900, every=5)
+            if settled:
+                SHAPES.append((time.time_ns(), target))
             took = time.time() - began
             s.check(settled, f"reconfigure: every member in the {target} shape and ready after the upgrade")
             if not settled:
@@ -5520,11 +5534,27 @@ def takeovers_recorded(store, pod):
             for epoch, at_ns, member in (row.split("|", 2) for row in filter(None, said.split(";")))]
 
 
-def takeover_faults(took, seats):
+def held_no_lease(at_ns, shapes=None):
+    """Whether a store's members may have held no lease at `at_ns`, by the
+    shapes the install was in (SHAPES): tolerant's members hold none, ha's
+    each hold one (`meridian-runtime.standbys`). While a reconfigure moved
+    between them, or within SHAPES_SLACK_NS of a boundary, the harness
+    cannot tell, and either is allowed (a known gap)."""
+    shapes = SHAPES if shapes is None else shapes
+    near = []
+    for at, (start, shape) in enumerate(shapes):
+        end = shapes[at + 1][0] if at + 1 < len(shapes) else None
+        if start - SHAPES_SLACK_NS <= at_ns and (end is None or at_ns < end + SHAPES_SLACK_NS):
+            near.append(shape)
+    return any(shape != "ha" for shape in near)
+
+
+def takeover_faults(took, seats, lone=held_no_lease):
     """What a store's takeovers break, nothing where they hold. `took` is
     each of its databases' takeovers, `(epoch, at_ns, member)`; `seats` its
     seats' changes in the ownership record (`seat_changes`), None where the
-    database holds no record.
+    database holds no record; `lone(at_ns)` whether its members may have
+    held no lease then (`held_no_lease`).
 
     The record's one sequence mints every epoch, deployment-wide, and gaps
     are allowed (ownership-is-one-record 2.3): a store's epochs are not one
@@ -5534,14 +5564,20 @@ def takeover_faults(took, seats):
     - each takeover a seat of this store taken in the record at that epoch.
       Two are not: one at or below the epoch its migrate first seeded the
       seat from (taken before the record held seats), and a sole member's
-      raise, one past the store's takeover before it (it holds no lease and
-      no seat: captured's `None` arm);
+      raise, one past the store's takeover before it, where its members
+      held no lease then (it holds no lease and no seat: captured's `None`
+      arm; a ruled known gap). One past with no seat where they held
+      leases is a self-minted epoch, named;
     - each seat's epochs rising in the record, and each writer group's
       takeovers rising in the order they were recorded.
     A seat taken with no takeover recorded is allowed: the taker ended
     before its store raised, and the next take is above it."""
     broken = []
     every = sorted({epoch for rows in took.values() for epoch, _, _ in rows})
+    at_of = {}
+    for rows in took.values():
+        for epoch, at_ns, _ in rows:
+            at_of[epoch] = min(at_ns, at_of.get(epoch, at_ns))
     for d, rows in sorted(took.items()):
         epochs = [epoch for epoch, _, _ in rows]
         twice = sorted({epoch for epoch in epochs if epochs.count(epoch) > 1})
@@ -5555,7 +5591,7 @@ def takeover_faults(took, seats):
         group_of = taken
         for epoch in every:
             before = max((e for e in every if e < epoch), default=1)
-            if epoch not in taken and epoch > first_seed and epoch != before + 1:
+            if epoch not in taken and epoch > first_seed and not (epoch == before + 1 and lone(at_of[epoch])):
                 broken.append(f"the takeover at epoch {epoch} is no seat taken in the ownership record")
         last = {}
         for group, epoch, seeded in seats:

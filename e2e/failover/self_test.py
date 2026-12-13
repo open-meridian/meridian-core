@@ -877,7 +877,28 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         lease and no seat."""
         seats = [(0, 103, True), (0, 110, False)]
         took = {0: [(101, 1, "c-a"), (102, 2, "c-a"), (103, 3, "c-b"), (110, 4, "c-b"), (111, 5, "c-b")]}
-        self.assertEqual(run.takeover_faults(took, seats), [])
+        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: True), [])
+
+    def test_a_seatless_takeover_one_past_in_a_leased_store_is_named(self):
+        """The allowance above is a lone member's only (the ruled known
+        gap): where the store's members held leases then, a takeover one past
+        the one before it with no seat taken is a self-minted epoch, named.
+        Before, any takeover one past the one before passed."""
+        seats = [(0, 103, True), (0, 110, False)]
+        took = {0: [(103, 3, "c-b"), (110, 4, "c-b"), (111, 5, "c-b")]}
+        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: at_ns < 5),
+                         ["the takeover at epoch 111 is no seat taken in the ownership record"])
+        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: True), [])
+
+    def test_whether_a_store_held_no_lease_is_read_from_the_shapes_it_was_in(self):
+        """ha's members hold leases, tolerant's do not; while a reconfigure
+        moves between them, and near a boundary, either may: the harness
+        cannot tell, and allows it."""
+        s = 10**9
+        shapes = [(0, "tolerant"), (100 * s, "moving"), (200 * s, "ha"), (300 * s, "moving"), (400 * s, "tolerant")]
+        lone = [run.held_no_lease(at * s, shapes) for at in (50, 150, 203, 250, 350, 450)]
+        self.assertEqual(lone, [True, True, True, False, True, True])
+        self.assertFalse(run.held_no_lease(50 * s, [(0, "ha")]), "installed ha: every member leased")
 
     def test_a_database_with_no_record_is_held_to_one_to_an_epoch_rising(self):
         self.assertEqual(run.takeover_faults({0: [(2, 1, "a"), (3, 2, "b")]}, None), [])
