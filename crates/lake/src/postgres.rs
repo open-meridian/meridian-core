@@ -6117,7 +6117,10 @@ fn epochs_of(
 
 /// End every other session holding a dataset lock of `groups`' group before
 /// its takeover raises their epoch (step 3d): its own deposed writer stopped
-/// mid-batch, never another group's.
+/// mid-batch, never another group's -- and never a session of another
+/// database on the same server (another of the lake's databases, section
+/// 6.4, or another lake's), whose locks carry the same keys (B12; the
+/// book's filter).
 fn end_deposed_holders(
     tx: &mut Transaction<'_>,
     groups: meridian_changes::groups::Groups,
@@ -6140,6 +6143,8 @@ fn end_deposed_holders(
                        FROM pg_locks l
                       WHERE l.locktype = 'advisory' AND l.granted
                         AND l.pid <> pg_backend_pid()
+                        AND l.database = (SELECT oid FROM pg_database
+                                           WHERE datname = current_database())
                         AND ((l.classid::bigint << 32) | l.objid::bigint) = ANY($1)) AS held",
             &[&keys, &meridian_changes::DEPOSED_GONE_WITHIN_MS],
         )?

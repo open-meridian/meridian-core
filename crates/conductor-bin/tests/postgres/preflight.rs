@@ -31,8 +31,10 @@ fn migrated(tag: &str) -> Scratch {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // A database of its own (B12): the test database's other schemas hold
+    // other tests' books and lakes, which the preflight blocks on.
     let schema = format!("preflight_{tag}_{nanos}_{seq}");
-    let url = Scratch::schema(&base_url(), &schema);
+    let url = Scratch::database(&base_url(), &schema);
     meridian_config::PostgresStore::connect(&url, 1)
         .unwrap()
         .migrate(&SystemClock)
@@ -215,4 +217,29 @@ fn a_database_that_answers_after_the_hook_starts_is_waited_for() {
     let schemas: Vec<_> = findings.iter().filter(|f| f.check == "schema").collect();
     assert_eq!(schemas.len(), 5, "{findings:?}");
     assert_eq!(overall(&findings), Verdict::Warning, "{findings:?}");
+}
+
+/// B12: a store database holding another book's tables in another schema is
+/// blocked by name; the stated limit is one book and one lake to a database.
+#[test]
+fn a_database_holding_another_books_tables_in_another_schema_is_blocked() {
+    let url = migrated("twice");
+    let other = Scratch::schema(&url, "another_book");
+    meridian_bor::PostgresStore::connect(&other, 1)
+        .unwrap()
+        .migrate(&SystemClock)
+        .unwrap();
+    let findings = run(&inputs(&url));
+    let book = findings
+        .iter()
+        .find(|f| f.check == "store_schemas" && f.why.contains("book of record"))
+        .unwrap();
+    assert_eq!(book.verdict, Verdict::Blocked, "{book:?}");
+    assert!(book.why.contains("another_book"), "{book:?}");
+    let lake = findings
+        .iter()
+        .find(|f| f.check == "store_schemas" && f.why.contains("lake"))
+        .unwrap();
+    assert_eq!(lake.verdict, Verdict::Ready, "{lake:?}");
+    assert_eq!(overall(&findings), Verdict::Blocked);
 }

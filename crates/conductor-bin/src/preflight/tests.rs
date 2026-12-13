@@ -611,3 +611,25 @@ fn a_database_that_accepts_and_says_nothing_is_given_up_on_by_the_deadline() {
         "no connection within 5s: the attempt was given up on"
     );
 }
+
+/// B12: a store database holding another book's or lake's tables in another
+/// schema is blocked by name; the stores a database may hold more of are
+/// not looked at.
+#[test]
+fn b12_another_books_or_lakes_tables_in_another_schema_block_by_name() {
+    assert_eq!(
+        once_a_database("book of record"),
+        Some("book_partition_head")
+    );
+    assert_eq!(once_a_database("lake"), Some("lake_change_head"));
+    assert_eq!(once_a_database("street store"), None);
+    assert_eq!(judge_store_schemas("lake", &[]).verdict, Verdict::Ready);
+    let blocked = judge_store_schemas("book of record", &["tenant_b".into()]);
+    assert_eq!(blocked.verdict, Verdict::Blocked);
+    assert!(
+        blocked.why.contains("schema tenant_b")
+            && blocked.why.contains("One book of record to a database"),
+        "{}",
+        blocked.why
+    );
+}

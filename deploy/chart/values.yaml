@@ -460,6 +460,9 @@ bor:
   database:
     existingSecret: ""
     key: ""
+    # Stated limit: one book and one lake to a database. Another's tables
+    # in another schema of it are refused by the upgrade's preflight
+    # (store_schemas): a takeover ends sessions by lock key per database.
     # A database somebody else runs, past the first (step 3d; section
     # 6.4): one Secret name for each, in order, each read with this store's
     # key, else database.key. Empty with the database this chart brings.
@@ -589,6 +592,9 @@ lake:
   database:
     existingSecret: ""
     key: ""
+    # Stated limit: one book and one lake to a database. Another's tables
+    # in another schema of it are refused by the upgrade's preflight
+    # (store_schemas): a takeover ends sessions by lock key per database.
     # A database somebody else runs, past the first (step 3d; section
     # 6.4): one Secret name for each, in order, each read with this store's
     # key, else database.key. Empty with the database this chart brings.

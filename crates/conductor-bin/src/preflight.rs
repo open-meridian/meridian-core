@@ -336,6 +336,42 @@ pub fn judge_logins(missing: &[String]) -> Finding {
     )
 }
 
+/// The table that says a schema holds `store`'s tables, for the stores one
+/// database may hold once only (B12): the book's and the lake's. A
+/// takeover ends the deposed writer's sessions by the lock keys it held in
+/// its database, whatever their schema, so two books -- or two lakes -- in
+/// two schemas of one database would end each other's writers.
+pub fn once_a_database(store: &str) -> Option<&'static str> {
+    match store {
+        "book of record" => Some("book_partition_head"),
+        "lake" => Some("lake_change_head"),
+        _ => None,
+    }
+}
+
+/// `store`'s tables found in `others`, schemas of its database other than
+/// its own: blocked, by name (B12). One book and one lake to a database.
+pub fn judge_store_schemas(store: &str, others: &[String]) -> Finding {
+    if others.is_empty() {
+        return finding(
+            "store_schemas",
+            Verdict::Ready,
+            format!("the {store}'s database holds no other {store}'s tables"),
+        );
+    }
+    finding(
+        "store_schemas",
+        Verdict::Blocked,
+        format!(
+            "the {store}'s database holds another {store}'s tables in schema {}: a takeover \
+             ends every session holding its lock keys in its database, whatever the schema, \
+             so the two would end each other's writers. One {store} to a database: move the \
+             other to a database of its own",
+            others.join(", ")
+        ),
+    )
+}
+
 /// The connections in use against those allowed.
 pub fn judge_connections(in_use: u64, max: u64) -> Finding {
     let why = format!(
@@ -1052,6 +1088,26 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                     "schema",
                     Verdict::NotChecked,
                     format!("{store}: {failed}"),
+                )),
+            }
+        }
+        if let Some(table) = once_a_database(store) {
+            match client.query(
+                "SELECT DISTINCT n.nspname::text FROM pg_class c
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE c.relname = $1 AND c.relkind IN ('r', 'p')
+                    AND n.nspname <> current_schema()
+                  ORDER BY 1",
+                &[&table],
+            ) {
+                Ok(rows) => {
+                    let others: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+                    findings.push(judge_store_schemas(store, &others));
+                }
+                Err(failed) => findings.push(finding(
+                    "store_schemas",
+                    Verdict::NotChecked,
+                    format!("{store}: {}", with_causes(&failed)),
                 )),
             }
         }
