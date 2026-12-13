@@ -2802,29 +2802,79 @@ async fn a_standby_leaves_a_free_lease_to_a_newer_member_of_its_group() {
     waiting.abort();
 }
 
-/// ... but never leaves nobody to write: where no newer member takes the
-/// free lease within one lease duration, the old member takes it -- a
-/// writer at the old count is better than none.
+/// The coordinator's ruling (2026-12-13, PR CI 49106160552, reconfigure "ha
+/// groups raised"): the deferral never falls through to taking while the
+/// record answers a count other than this member's. Its take would be
+/// refused ("not the owner"), and it would hold the lease taking nothing:
+/// the lake's new group-1 member took the free lease 0.5 s before its
+/// migrate seeded the new count, and its standby waited the lease out.
 #[tokio::test(start_paused = true)]
-async fn a_standby_deferring_takes_a_lease_nobody_newer_took_within_its_duration() {
+async fn a_standby_never_takes_the_free_lease_while_the_record_answers_another_count() {
     let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
-    let newer: Arc<NewerLook> = Arc::new(|| Ok(true));
+    let seeded = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&seeded);
+    let newer: Arc<NewerLook> = Arc::new(move || Ok(!read.load(Ordering::SeqCst)));
     let began = tokio::time::Instant::now();
-    let holds = stand_by(
-        &mut elector,
-        Duration::from_secs(1),
-        "bor",
-        &mut told,
-        Some(newer),
-    )
-    .await;
-    let waited = began.elapsed();
-    assert!(holds);
-    assert_eq!(api.held.lock().unwrap().as_ref().unwrap().holder, "bor-b_1");
+    let waiting = tokio::spawn(async move {
+        stand_by(
+            &mut elector,
+            Duration::from_secs(1),
+            "lake",
+            &mut told,
+            Some(newer),
+        )
+        .await
+    });
+    // Three lease durations, the record at another count throughout.
+    tokio::time::sleep(Duration::from_secs(18)).await;
     assert!(
-        waited >= Duration::from_secs(6) && waited <= Duration::from_secs(8),
-        "it took the lease after {waited:?}: one lease duration (6 s), and a look or two more at most"
+        api.held.lock().unwrap().is_none() && !waiting.is_finished(),
+        "it took the free lease at a count the record refuses"
     );
+    // The migrate seeds this member's count: it takes the lease at its
+    // next look.
+    seeded.store(true, Ordering::SeqCst);
+    assert!(waiting.await.unwrap());
+    let waited = began.elapsed();
+    assert!(
+        waited <= Duration::from_secs(20),
+        "it took the lease {waited:?} in: a look or two after the record answered its count"
+    );
+}
+
+/// The coordinator's ruling (2026-12-13, PR CI 49106160552): a taker whose
+/// seat take the record refused gives its lease back before it ends, so the
+/// next member takes a released lease at its next look, not a lapsed one a
+/// lease's duration later.
+#[tokio::test(start_paused = true)]
+async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
+    let api = Unreliable::default();
+    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let refused = "lake took nothing: its seat lake/1 was not taken through the ownership record: \
+                   seat take refused: not the owner: this member of lake runs at 2 writer groups, \
+                   the record's count is 1 (shape 3)";
+    given_back_where_refused(Some(&elector), "lake", refused).await;
+    assert_eq!(
+        api.holder(),
+        "",
+        "the refused taker left its Lease to lapse: its standby waits it out"
+    );
+}
+
+/// ... and only then: a take that did not reach its store's database, or
+/// whose record was not reached, keeps its lease -- a database down for
+/// everyone moves no lease (M2 4.1.1(a)).
+#[tokio::test(start_paused = true)]
+async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
+    let api = Unreliable::default();
+    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    for failed in [
+        "lake took nothing: its store's database is not reached, and a seat is taken only while it is: refused",
+        "lake took nothing: its seat lake/1 was not taken through the ownership record: the connect to the record: refused",
+    ] {
+        given_back_where_refused(Some(&elector), "lake", failed).await;
+        assert_eq!(api.holder(), "bor-a_1", "{failed}");
+    }
 }
 
 /// The coordinator's ruling (2026-12-13): a standby whose look at the

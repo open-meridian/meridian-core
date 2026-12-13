@@ -671,8 +671,10 @@ impl Member {
     /// A standby that defers to a newer member of its writer group (step
     /// 3d; ruled 2026-11-16): while `look` finds its count not the record's
     /// (the coordinator's ruling, 2026-12-13), or cannot tell, it takes no
-    /// free lease, leaving it to a member at the record's count, unless
-    /// nobody takes it within one lease duration.
+    /// free lease, leaving it to a member at the record's count. Where it
+    /// cannot tell, it takes one nobody took within one lease duration;
+    /// where the record answers another count, never: its take would be
+    /// refused (PR CI 49106160552).
     pub fn deferring_to_newer<F>(mut self, look: F) -> Self
     where
         F: Fn() -> Result<bool, String> + Send + Sync + 'static,
@@ -914,6 +916,10 @@ pub(crate) async fn stand_by<L: Leases>(
             }
             return false;
         }
+        // Whether the record answered a count other than this member's at
+        // this look: the deferral never falls through to a take then (the
+        // coordinator's ruling, 2026-12-13; PR CI 49106160552).
+        let mut another_count = false;
         if let Some(look) = &newer {
             let look = Arc::clone(look);
             // A look that fails or does not come back defers, as one that
@@ -926,6 +932,7 @@ pub(crate) async fn stand_by<L: Leases>(
             if !matches!(found, Ok(Ok(Ok(false)))) {
                 newer_seen = Some(tokio::time::Instant::now());
             }
+            another_count = matches!(found, Ok(Ok(Ok(true))));
         }
         let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
         if !deferring {
@@ -943,10 +950,10 @@ pub(crate) async fn stand_by<L: Leases>(
                         );
                         said_deferring = true;
                     }
-                    if since.elapsed() >= duration {
+                    if since.elapsed() >= duration && !another_count {
                         tracing::warn!(
                             component,
-                            "a standby: no newer member took the free lease within its duration; taking it at this member's count"
+                            "a standby: the ownership record was not read within the free lease's duration; taking it at this member's count"
                         );
                         newer_seen = None;
                     }
@@ -1099,7 +1106,15 @@ impl Holding {
             at_ns: now_ns(),
             token: None,
         };
-        let by = self.seated_once_reached(by, reach)?;
+        let by = self.seated_once_reached(by, reach).inspect_err(|refused| {
+            // Blocking, as the take is: the caller is off the runtime's
+            // threads (`block_in_place`).
+            tokio::runtime::Handle::current().block_on(given_back_where_refused(
+                self.elector.as_deref(),
+                self.component,
+                refused,
+            ));
+        })?;
         let epoch = take_over(&by)?;
         tracing::info!(
             component = self.component,
@@ -1436,6 +1451,29 @@ impl Holding {
         if let Some(elector) = &self.elector {
             release_on_stop(elector, self.component).await;
         }
+    }
+}
+
+/// A taker whose seat take the record refused gives its lease back before
+/// it ends (the coordinator's ruling, 2026-12-13).
+/// Only a refusal ([`meridian_changes::seat::REFUSED`]: the record
+/// answered, and the seat is not this member's to take -- its count is not
+/// the record's, or another took it): holding the lease on, it would take
+/// nothing while its standby waited the lease out (PR CI 49106160552,
+/// reconfigure "ha groups raised": the lake's group 1 taken as lapsed 7 s
+/// later). A take that did not reach its store's database or the record
+/// keeps its lease: a database down for everyone moves none (M2 4.1.1(a)).
+pub(crate) async fn given_back_where_refused<L: Leases>(
+    elector: Option<&tokio::sync::Mutex<Elector<L>>>,
+    component: &str,
+    refused: &str,
+) {
+    if let (Some(elector), true) = (elector, refused.contains(meridian_changes::seat::REFUSED)) {
+        tracing::warn!(
+            component,
+            "its seat take was refused: giving its lease back before it ends"
+        );
+        release_on_stop(elector, component).await;
     }
 }
 
