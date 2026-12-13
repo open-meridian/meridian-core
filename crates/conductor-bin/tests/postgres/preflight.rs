@@ -67,6 +67,13 @@ fn inputs(url: &str) -> Inputs {
             ("lake", url.to_string()),
             ("dashboard", url.to_string()),
         ],
+        // The database this chart brings, as its volume says too.
+        brought_host: url.parse::<postgres::Config>().ok().and_then(|config| {
+            match config.get_hosts().first() {
+                Some(postgres::config::Host::Tcp(host)) => Some(host.clone()),
+                _ => None,
+            }
+        }),
         volume: Some(64 * 1024 * 1024 * 1024),
         filesystem: None,
         memory_limit: None,

@@ -216,8 +216,14 @@ spec:
                   optional: true
             {{- end }}
             {{- if .Values.database.brought.enabled }}
-            # The database this chart brings: its volume and its memory
-            # limit, which the check measures it against.
+            # The database this chart brings, by its host as the migrate is
+            # given it: the check asks of each database whether it is this
+            # one, since the migrate makes the components' logins here and
+            # on no other.
+            - name: MERIDIAN_FIRST_RUN_BROUGHT_HOST
+              value: {{ printf "%s-database.%s.svc.cluster.local" (include "meridian-runtime.fullname" .) .Release.Namespace | quote }}
+            # Its volume and its memory limit, which the check measures it
+            # against.
             - name: MERIDIAN_PREFLIGHT_DATABASE_VOLUME
               value: {{ .Values.database.brought.size | quote }}
             {{- if $data }}
