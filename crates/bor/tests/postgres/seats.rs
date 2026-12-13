@@ -344,3 +344,69 @@ fn the_stamp_takes_the_takeovers_rows_and_their_records_keep_their_keys() {
     );
 }
 
+/// R2 (review-b1-pr2-r2-a): a head never written at a later generation --
+/// as a restore's stamp leaves one no owner has taken -- is never brought
+/// down to an earlier generation's token, whatever its epoch: the earlier
+/// writer's batch is refused as fenced and the head is as it was (M2 3.3,
+/// 4.7 step 4; restore 5.5, 5.7). Before, "never written above" took it at
+/// the writer's own token and the batch committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_head_never_written_at_a_later_generation_is_not_brought_down() {
+    use meridian_bor::partition_moves::rebalance;
+    use meridian_bor::store::placement_of;
+    let (url, migrated) = blocking(isolated);
+    let (broker, zero, zero_store, mover) = blocking(|| raised_to_two(&url, 15));
+    let (one, one_store) = blocking(|| group_member(&url, &broker, 1, 2, 8));
+    let epoch = blocking(|| Store::adopt(one_store.as_ref())).unwrap() as i64;
+    blocking(|| rebalance(&zero, zero_store.as_ref(), &mover));
+    // P4 is group 1's and never written: stamped one generation up, at an
+    // epoch no takeover recorded.
+    let stamped: (i64, i32, i64) = blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let row = admin
+            .query_one(
+                "UPDATE book_partition_head SET generation = generation + 1, epoch = $1
+                  WHERE partition = 'P4' RETURNING sequence, generation, epoch",
+                &[&(epoch + 5)],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    });
+    assert_eq!(stamped.0, 0, "P4 was written before the test wrote it");
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-LATER-{n}")))
+        .find(|a| placement_of(a, 8) == "P4")
+        .unwrap();
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let refused = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await;
+    let held: (i64, i32, i64) = blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let row = admin
+            .query_one(
+                "SELECT sequence, generation, epoch FROM book_partition_head
+                  WHERE partition = 'P4'",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    });
+    let refused = refused.map(|_| "committed");
+    assert_eq!(
+        held, stamped,
+        "the head was brought down to an earlier generation's token: {refused:?}"
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|refused| refused.contains(meridian_changes::FENCED)),
+        "{refused:?}"
+    );
+    blocking(move || drop((zero, one, zero_store, one_store, mover, migrated)));
+}
+
