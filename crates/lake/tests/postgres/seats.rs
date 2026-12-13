@@ -401,6 +401,39 @@ fn leading_database_one(urls: &[Scratch], generation: i32, epoch: i64) -> Postgr
         .in_database(1)
 }
 
+/// R3 (review-b1-pr2-r2-a): the leader's raise of its database's control
+/// head on each look compares tokens, generation then epoch, as its
+/// takeover's does. A deposed leader at an earlier generation and a higher
+/// epoch raises nothing: the head stays the token the record answered its
+/// successor (M2 2.3, 3.3). Before, the epoch alone was compared, and the
+/// head became (g + 1, 9), a token nobody was given.
+#[test]
+fn a_deposed_leaders_look_never_raises_its_databases_control_head_past_a_later_generation() {
+    let urls = two_databases();
+    let deposed = leading_database_one(&urls, 1, 9);
+    assert_eq!(deposed.adopt().unwrap(), 9);
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    // Its successor's takeover, after a raise of the generation: (2, 2).
+    admin
+        .execute(
+            "UPDATE lake_change_head SET generation = 2, epoch = 2 WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let found = deposed.follow_timeline().unwrap();
+    let row = admin
+        .query_one(
+            "SELECT generation, epoch FROM lake_change_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, i32>(0), row.get::<_, i64>(1)),
+        (2, 2),
+        "a deposed leader's look wrote the control head: {found:?}"
+    );
+}
+
 /// R4 (review-b1-pr2-r2-a; ruled 2026-12-13): an epoch a writer adopts at
 /// a later generation, recorded by no takeover there, is recorded as its
 /// own at that generation, though an earlier generation's takeover holds
