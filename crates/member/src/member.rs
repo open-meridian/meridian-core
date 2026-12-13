@@ -569,6 +569,9 @@ pub struct Member {
     /// The look a standby takes before it takes its lease: whether a newer
     /// member of its group is there ([`Member::deferring_to_newer`]).
     newer: Option<Arc<NewerLook>>,
+    /// Its seat in the ownership record, taken before its store raises
+    /// ([`Member::taking_its_seat`]); none: the store raises by itself.
+    seats: Option<crate::record::Seats>,
 }
 
 /// A standby's look at its store's members: whether a newer member of its
@@ -642,7 +645,19 @@ impl Member {
             ready_lag: Duration::from_millis(whole("MERIDIAN_READY_LAG_MS", READY_LAG_DEFAULT_MS)?),
             reader,
             newer: None,
+            seats: None,
         })
+    }
+
+    /// A writer that takes its seat through the ownership record before its
+    /// store raises (M2 4.1 step 1): on a takeover the seat's
+    /// compare-and-set first, and the store raises its heads to the token
+    /// the record answers; a take refused or not settled takes nothing. And
+    /// on a new database timeline, its stores take the seat again there
+    /// (4.6).
+    pub fn taking_its_seat(mut self, seats: crate::record::Seats) -> Self {
+        self.seats = Some(seats);
+        self
     }
 
     /// A standby that defers to a newer member of its writer group (step
@@ -671,6 +686,7 @@ impl Member {
             ready_lag: Duration::from_millis(READY_LAG_DEFAULT_MS),
             reader: false,
             newer: None,
+            seats: None,
         }
     }
 
@@ -684,6 +700,7 @@ impl Member {
             ready_lag,
             reader: true,
             newer: None,
+            seats: None,
         }
     }
 
@@ -781,6 +798,8 @@ impl Member {
                 why: "",
                 previous: String::new(),
                 serving_on: ServingOn::default(),
+                seats: None,
+                holder: String::new(),
             }));
         };
         said().set_mode(Mode::Standby);
@@ -825,6 +844,7 @@ impl Member {
             "this member holds the lease: taking the writer's partitions over"
         );
         let (why, from) = elector.takeover();
+        let holder = elector.settings().holder.clone();
         Ok(Some(Holding {
             elector: Some(Arc::new(tokio::sync::Mutex::new(elector))),
             component: self.component,
@@ -835,6 +855,8 @@ impl Member {
                 holder_member(&from)
             },
             serving_on: ServingOn::default(),
+            seats: self.seats.clone(),
+            holder,
         }))
     }
 }
@@ -974,6 +996,10 @@ pub struct Holding {
     previous: String,
     /// Its serve-on once it is told to stop, which a fence waits out.
     serving_on: ServingOn,
+    /// Its seat in the ownership record, where it takes one.
+    seats: Option<crate::record::Seats>,
+    /// The lease's holder, this process: the seat's holder too.
+    holder: String,
 }
 
 /// The member a lease's holder names: its pod's name, before the process's
@@ -1036,7 +1062,10 @@ impl Holding {
     /// only member (no lease), or a new one where it took a lease -- its
     /// store's partitions taken over, the old writer fenced, and who took
     /// them over and why recorded (`WriterTookOver`) in the same transaction.
-    /// Blocking: the store is read.
+    /// Where it takes its seat through the ownership record, the seat is
+    /// taken first (M2 4.1 step 1): `take_over` is handed the record's token
+    /// to raise to, and is not called where the take was refused or is not
+    /// settled -- this member takes nothing. Blocking: the store is read.
     pub fn epoch<A, T>(&self, adopt: A, take_over: T) -> Result<u64, String>
     where
         A: FnOnce() -> Result<u64, String>,
@@ -1050,6 +1079,11 @@ impl Holding {
             previous: self.previous.clone(),
             why: self.why.to_string(),
             at_ns: now_ns(),
+            token: None,
+        };
+        let by = match &self.seats {
+            None => by,
+            Some(seats) => self.take_seat(seats, by)?,
         };
         let epoch = take_over(&by)?;
         tracing::info!(
@@ -1059,6 +1093,37 @@ impl Holding {
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
         Ok(epoch)
+    }
+
+    /// Take this writer's seat through the record for `by`, and hand its
+    /// stores the re-take for a new database timeline (4.6).
+    fn take_seat(
+        &self,
+        seats: &crate::record::Seats,
+        mut by: meridian_changes::TookOver,
+    ) -> Result<meridian_changes::TookOver, String> {
+        let token = seats.take(&self.holder, &by.why).map_err(|refused| {
+            format!(
+                "{} took nothing: its seat {}/{} was not taken through the ownership record: {refused}",
+                self.component,
+                seats.seat().store,
+                seats.seat().writer_group
+            )
+        })?;
+        tracing::info!(
+            component = self.component,
+            generation = token.generation,
+            epoch = token.epoch,
+            "took the seat through the ownership record"
+        );
+        by.token = Some(token);
+        let again = seats.clone();
+        let holder = self.holder.clone();
+        meridian_changes::seat::retake_through(
+            self.component,
+            Arc::new(move |by: &meridian_changes::TookOver| again.take_again(&holder, &by.why)),
+        );
+        Ok(by)
     }
 
     /// Follow the database's timeline while writing (contract v30, stage C;
@@ -1094,6 +1159,11 @@ impl Holding {
                             &format!("the store's epoch is {epoch}, another writer's"),
                         )
                     }
+                    Ok(Ok(Timeline::Unretaken(why))) => tracing::warn!(
+                        component,
+                        %why,
+                        "the database is on a new timeline and the seat was not taken again through the record; looking again"
+                    ),
                     Ok(Ok(Timeline::First)) => tracing::info!(
                         component,
                         "the database's identity is kept: a new timeline raises the epoch"

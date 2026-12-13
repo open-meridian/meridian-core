@@ -2931,6 +2931,8 @@ async fn a_writer_with_no_lease_steps_down_once_its_epoch_is_passed() {
         why: "",
         previous: String::new(),
         serving_on: ServingOn::default(),
+        seats: None,
+        holder: String::new(),
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -2973,6 +2975,8 @@ async fn a_writer_fenced_while_it_serves_on_answers_ask_again_until_another_serv
         why: "",
         previous: String::new(),
         serving_on: ServingOn::default(),
+        seats: None,
+        holder: String::new(),
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3042,6 +3046,8 @@ async fn a_writer_fenced_while_it_serves_on_ends_at_the_serve_ons_own_bound() {
         why: "",
         previous: String::new(),
         serving_on: ServingOn::default(),
+        seats: None,
+        holder: String::new(),
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3113,6 +3119,8 @@ async fn a_writers_periodic_looks_are_made_one_at_a_time() {
         why: "",
         previous: String::new(),
         serving_on: ServingOn::default(),
+        seats: None,
+        holder: String::new(),
     };
     holding.keep_or(
         || 5,
@@ -3936,6 +3944,8 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
         why: "",
         previous: String::new(),
         serving_on: ServingOn::default(),
+        seats: None,
+        holder: String::new(),
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4016,6 +4026,8 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
         why: "",
         previous: String::new(),
         serving_on: ServingOn::default(),
+        seats: None,
+        holder: String::new(),
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4219,5 +4231,41 @@ async fn a_task_stepping_down_with_no_fence_ends_at_once_while_it_serves_on() {
             .await
             .is_err(),
         "fenced while serving on, it did not wait its serve-on out"
+    );
+}
+
+/// M2 4.1 step 1, 2.3: a writer whose seat could not be taken through the
+/// record -- refused, or the record not reached -- takes nothing: no token
+/// for its store to raise to, and no re-take handed to its stores.
+#[test]
+fn a_writer_whose_seat_was_not_taken_takes_nothing() {
+    let seat = meridian_changes::seat::Seat {
+        store: "seat-test-unreached".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let seats = crate::record::Seats::through(seat, || {
+        Err("the connect to the record: refused".to_string())
+    });
+    let holding = Holding {
+        elector: None,
+        component: "seat-test-unreached",
+        why: "the writer's lease lapsed",
+        previous: String::new(),
+        serving_on: ServingOn::default(),
+        seats: Some(seats.clone()),
+        holder: "seat-test-a_1".into(),
+    };
+    let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
+    let said = holding
+        .take_seat(&seats, by)
+        .expect_err("the record not reached");
+    assert!(
+        said.contains("took nothing") && said.contains("refused"),
+        "{said}"
+    );
+    assert!(
+        meridian_changes::seat::retake_of("seat-test-unreached").is_none(),
+        "no re-take handed on"
     );
 }

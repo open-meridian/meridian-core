@@ -18,6 +18,7 @@ pub mod member;
 pub mod probe;
 pub mod provision;
 pub mod reach;
+pub mod record;
 pub mod resilience;
 pub mod scrub;
 pub mod shards;

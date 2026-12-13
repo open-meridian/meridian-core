@@ -138,7 +138,7 @@ impl Reconnecting {
 }
 
 /// A session on the record, its statements bounded.
-fn opened(
+pub(crate) fn opened(
     config: &postgres::Config,
     tls: meridian_changes::tls::DatabaseTls,
 ) -> Result<postgres::Client, String> {
