@@ -263,27 +263,41 @@ pub async fn raise_for_new_timeline(
         if let Some(answered) = answered(&floor, identity, row) {
             return Ok(Raised::Answered(answered));
         }
-        let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
-        let cause = if floor.raises.iter().any(answers_a_timeline) {
-            CONTROL_TIMELINE
-        } else {
-            CONTROL_FIRST_IDENTITY
+        // A raise the floor lists for this identity that the record does
+        // not hold yet -- another member's in flight, or one that ended
+        // after its floor write -- is completed, never raised past
+        // (review-b1-pr2-r2-b F1): the floor holds its generation already,
+        // so the function is called with it, under its cause, and nothing
+        // more is listed. Where that member's own call lands first this
+        // one is refused, and the next look finds the identity answered.
+        let (cause, raised) = match listed_ahead(&floor, identity, row) {
+            Some(listed) => listed,
+            None => {
+                let raised =
+                    next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
+                let cause = if floor.raises.iter().any(answers_a_timeline) {
+                    CONTROL_TIMELINE
+                } else {
+                    CONTROL_FIRST_IDENTITY
+                };
+                floor.floor = raised;
+                floor.raises.push(serde_json::json!({
+                    "generation": raised, "cause": cause, "database_identity": identity,
+                    "at": at, "by": by,
+                }));
+                let over = floor.raises.len().saturating_sub(RAISES_KEPT);
+                floor.raises.drain(..over);
+                match floors
+                    .update(&floor)
+                    .await
+                    .map_err(|failed| format!("{WAITING}: {failed}"))?
+                {
+                    Wrote::Conflict => continue,
+                    Wrote::Done(_) => {}
+                }
+                (cause, raised)
+            }
         };
-        floor.floor = raised;
-        floor.raises.push(serde_json::json!({
-            "generation": raised, "cause": cause, "database_identity": identity,
-            "at": at, "by": by,
-        }));
-        let over = floor.raises.len().saturating_sub(RAISES_KEPT);
-        floor.raises.drain(..over);
-        match floors
-            .update(&floor)
-            .await
-            .map_err(|failed| format!("{WAITING}: {failed}"))?
-        {
-            Wrote::Conflict => continue,
-            Wrote::Done(_) => {}
-        }
         return match record.raise(cause, row, raised).await {
             Raise::Won(written) => Ok(Raised::Won(written)),
             Raise::Refused(words) => Ok(Raised::Refused(words)),
@@ -322,6 +336,26 @@ fn answered(floor: &Floor, identity: &str, row: u32) -> Option<u32> {
         })
         .filter(|generation| *generation <= row)
         .max()
+}
+
+/// The 6.4 raise the floor lists for `identity` that the record does not
+/// hold yet (`row` below its generation), where it is the floor's own
+/// generation: its cause and its generation, for the member that finds it
+/// to complete. One the floor has since passed is not completed -- the
+/// record is never raised to below its floor -- and the timeline is raised
+/// anew.
+fn listed_ahead(floor: &Floor, identity: &str, row: u32) -> Option<(&'static str, u32)> {
+    floor
+        .raises
+        .iter()
+        .filter(|raise| raise["database_identity"].as_str() == Some(identity))
+        .find_map(|raise| {
+            let cause = [CONTROL_TIMELINE, CONTROL_FIRST_IDENTITY]
+                .into_iter()
+                .find(|cause| raise["cause"] == *cause)?;
+            let generation = u32::try_from(raise["generation"].as_u64()?).ok()?;
+            (generation > row && generation == floor.floor).then_some((cause, generation))
+        })
 }
 
 /// Whether a raise the floor lists is a 6.4 raise, of either cause.

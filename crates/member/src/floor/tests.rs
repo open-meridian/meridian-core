@@ -340,7 +340,8 @@ async fn a_timeline_already_answered_is_not_raised_again() {
 }
 
 /// A raise the floor lists for this timeline whose call did not land (the
-/// floor ahead of the row) did not answer it: the timeline is raised.
+/// floor ahead of the row) did not answer it: the timeline is raised, to
+/// the generation the floor lists for it.
 #[tokio::test]
 async fn a_timeline_whose_raise_did_not_land_is_raised() {
     let api = Api::holding(0);
@@ -348,7 +349,12 @@ async fn a_timeline_whose_raise_did_not_land_is_raised() {
     record.not_known = Some(false);
     assert!(raised_on(&api, &mut record, 7).await.is_err());
     record.not_known = None;
-    assert_eq!(raised_on(&api, &mut record, 7).await, Ok(Raised::Won(5)));
+    assert_eq!(
+        raised_on(&api, &mut record, 7).await,
+        Ok(Raised::Won(4)),
+        "the raise the floor lists is completed (F1)"
+    );
+    assert_eq!(api.floor(), 4, "nothing more listed");
 }
 
 /// review-b1-pr2-4a F2: a raise the floor lists for timeline 2 of one
@@ -416,6 +422,44 @@ async fn an_empty_identity_raises_nothing() {
     assert_eq!(said, IN_RECOVERY);
     assert_eq!(*api.writes.lock().unwrap(), 0, "no floor entry");
     assert!(record.causes.is_empty(), "no call");
+}
+
+/// review-b1-pr2-r2-b F1: a raise the floor lists for this identity whose
+/// call has not landed -- another member's, in flight, or one that died
+/// after its floor write -- is completed, not raised past: the same
+/// generation under the same cause, from the row as read, and no second
+/// floor entry. Where the first raiser's call lands first this one is
+/// refused, and the next look finds the identity answered. Before, a
+/// second first start minted the next generation under `control-timeline`
+/// and listed the identity twice.
+#[tokio::test]
+async fn a_raise_the_floor_lists_for_this_identity_is_completed_not_raised_past() {
+    let api = Api::holding(0);
+    // A's floor write landed; its call of the function has not.
+    let mut a = Record::at(&api, 1);
+    a.not_known = Some(false);
+    assert!(raised_on(&api, &mut a, 1).await.is_err());
+    assert_eq!(api.floor(), 2);
+    // B looks at the same identity, the row still 1.
+    let mut b = Record::at(&api, 1);
+    assert_eq!(raised_on(&api, &mut b, 1).await, Ok(Raised::Won(2)));
+    assert_eq!(
+        b.causes,
+        vec![CONTROL_FIRST_IDENTITY],
+        "no timeline changed"
+    );
+    let floor = api.object.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (floor.floor, floor.raises.len()),
+        (2, 1),
+        "one entry for the identity: {:?}",
+        floor.raises
+    );
+    // A's call, landing after: refused, the row having moved.
+    assert!(matches!(
+        b.raise(CONTROL_FIRST_IDENTITY, 1, 2).await,
+        Raise::Refused(_)
+    ));
 }
 
 /// review-b1-pr2-r2-b F4: a member told no deployment ID keeps the one the
