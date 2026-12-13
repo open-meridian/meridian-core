@@ -1575,6 +1575,23 @@ pub fn required(name: &str) -> Result<String, String> {
 ///
 /// Idempotent, and a no-op when both roles are the same, which is what an
 /// administrator who supplied one connection has.
+/// Where the chart names the host of the database it brings, for the
+/// migrate and for the upgrade's preflight: unset where it brings none.
+pub const BROUGHT_HOST: &str = "MERIDIAN_FIRST_RUN_BROUGHT_HOST";
+
+/// Whether `database` is the one this chart brings, at `host`: one of its
+/// hosts is `host`, or the first labels of it (the Service's short name).
+/// The one rule for the migrate, which makes the components' logins there
+/// ([`component_logins_on_brought`]), and for the preflight, which blocks
+/// on a seat holder's missing anywhere else (review verify-b1-pr2-r3 N2).
+pub fn on_brought(database: &postgres::Config, host: &str) -> bool {
+    database.get_hosts().iter().any(|named| match named {
+        postgres::config::Host::Tcp(name) => name == host || host.starts_with(&format!("{name}.")),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    })
+}
+
 /// Each component's own login on the database this chart brings (the
 /// resilience spec's section 10a), made or kept by its superuser, with the
 /// serving role's password -- where the chart gives the brought database's
@@ -1584,7 +1601,7 @@ pub fn required(name: &str) -> Result<String, String> {
 /// preflight says.
 pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
     let (Some(host), Some(superuser), Some(password), Some(serving_password)) = (
-        var("MERIDIAN_FIRST_RUN_BROUGHT_HOST"),
+        var(BROUGHT_HOST),
         var("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER"),
         var("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER_PASSWORD"),
         var("MERIDIAN_FIRST_RUN_BROUGHT_SERVING_PASSWORD"),
@@ -1594,11 +1611,7 @@ pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
     let serving: postgres::Config = serving_url
         .parse()
         .map_err(|failed| format!("the serving database URL is unreadable: {failed}"))?;
-    let brought = serving.get_hosts().iter().any(|named| match named {
-        postgres::config::Host::Tcp(name) => name == &host || host.starts_with(&format!("{name}.")),
-        #[allow(unreachable_patterns)]
-        _ => false,
-    });
+    let brought = on_brought(&serving, &host);
     let (Some(role), Some(database)) = (serving.get_user(), serving.get_dbname()) else {
         return Ok(());
     };

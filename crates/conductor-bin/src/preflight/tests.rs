@@ -535,6 +535,73 @@ fn a_seat_holders_login_not_made_on_a_database_somebody_else_runs_blocks() {
     );
 }
 
+/// What the chart's hook gives where it brings a database at `host` of
+/// size `size`, as [`Inputs::from_env`] reads it.
+fn bringing(host: &str, size: &str) -> Inputs {
+    Inputs {
+        brought_host: Some(host.to_string()),
+        volume: quantity(size),
+        ..Inputs::default()
+    }
+}
+
+const BROUGHT: &str = "meridian-database.meridian.svc.cluster.local";
+
+/// Review verify-b1-pr2-r3 N2 (a): the chart brings a database and a store
+/// is on one somebody else runs. A seat holder's login missing there
+/// blocks: the migrate makes no login on it, by the same rule, and would
+/// stop at its seed. Before, a brought database anywhere made every
+/// database brought, and it warned.
+#[test]
+fn a_seat_holders_login_missing_on_a_database_beside_the_brought_one_blocks() {
+    let inputs = bringing(BROUGHT, "20Gi");
+    let elsewhere: postgres::Config = "postgres://firm_app:secret@db.firm.example:5432/meridian"
+        .parse()
+        .unwrap();
+    let judged = judge_logins(
+        &["meridian_bor".into()],
+        "firm_app",
+        inputs.brings(&elsewhere),
+    );
+    assert_eq!(judged.verdict, Verdict::Blocked, "{}", judged.why);
+    // The brought one beside it still warns: its migrate makes them.
+    let ours: postgres::Config = format!("postgres://meridian_app:secret@{BROUGHT}:5432/meridian")
+        .parse()
+        .unwrap();
+    let judged = judge_logins(
+        &["meridian_bor".into()],
+        "meridian_app",
+        inputs.brings(&ours),
+    );
+    assert_eq!(judged.verdict, Verdict::Warning, "{}", judged.why);
+}
+
+/// Review verify-b1-pr2-r3 N2 (b): a brought database whose size the chart
+/// gives empty or unreadable is still the brought one, by its host, short
+/// or whole: a login missing there warns, since this upgrade's migrate
+/// makes it. Before, no size read meant not brought, and it blocked.
+#[test]
+fn a_brought_database_with_no_size_read_does_not_block_on_a_login() {
+    for size in ["", "twenty"] {
+        let inputs = bringing(BROUGHT, size);
+        assert_eq!(inputs.volume, None, "{size:?} reads as no size");
+        for host in [BROUGHT, "meridian-database"] {
+            let ours: postgres::Config = format!("postgres://meridian_app:secret@{host}/meridian")
+                .parse()
+                .unwrap();
+            let judged = judge_logins(
+                &["meridian_bor".into(), "meridian_lake".into()],
+                "meridian_app",
+                inputs.brings(&ours),
+            );
+            assert_eq!(judged.verdict, Verdict::Warning, "{host}: {}", judged.why);
+        }
+    }
+    // And where the chart brings none, nothing is brought.
+    let ours: postgres::Config = "postgres://a:b@meridian-database/meridian".parse().unwrap();
+    assert!(!Inputs::default().brings(&ours));
+}
+
 /// The review of v31a-core-2 (review-core-2c, finding 1): a launched plugin
 /// keeps the sidecar it was launched with, and one launched before
 /// per-credential inboxes asks on `_INBOX.<nuid>`, which this release's

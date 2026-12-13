@@ -641,11 +641,15 @@ def by_cli(s, deployment_id, enrolment_code):
     ).splitlines()[-1]
 
     # On a database somebody else runs, the seat holders' logins its
-    # administrator makes first; first run's refusal of one left out is the
-    # runner's to prove (refused_by_name).
+    # administrator makes first, by the statements core prints for them
+    # (serving::logins_sql; INSTALL.md): the login, then its two session
+    # bounds. First run's refusal of one left out is the runner's to prove
+    # (refused_by_name).
     if ROUTE != "brought" and seat_holders_missing():
         made_by_the_administrator(" ".join(
-            f"CREATE ROLE {login} LOGIN PASSWORD '{EXTERNAL_PASSWORD}' IN ROLE meridian_app;"
+            f"CREATE ROLE {login} LOGIN PASSWORD '{EXTERNAL_PASSWORD}' IN ROLE meridian_app; "
+            f"ALTER ROLE {login} SET statement_timeout = '5s'; "
+            f"ALTER ROLE {login} SET jit = off;"
             for login in seat_holders_missing()))
 
     # Credentials never go in the params file -- the CLI refuses one that holds

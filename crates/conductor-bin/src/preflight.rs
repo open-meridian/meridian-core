@@ -319,8 +319,9 @@ pub fn judge_memory(
 /// this upgrade's migrate would stop at its seed, past migrations whose
 /// rollback is itself an interim; here nothing has changed yet. The
 /// dashboard's alone warns: it holds no seat, and connects as the serving
-/// role until it is made. On the database this chart brings (`brought`),
-/// this upgrade's migration makes them, so it warns.
+/// role until it is made. On the database this chart brings (`brought`,
+/// decided for each database: [`Inputs::brings`]), this upgrade's migration
+/// makes them, so it warns.
 pub fn judge_logins(missing: &[String], serving_role: &str, brought: bool) -> Finding {
     if missing.is_empty() {
         return finding(
@@ -360,8 +361,9 @@ pub fn judge_logins(missing: &[String], serving_role: &str, brought: bool) -> Fi
 }
 
 /// [`judge_logins`] for the database `url` reaches, its serving role the
-/// one the URL names; `brought` where it is the database this chart brings.
-fn logins_at(url: &str, brought: bool) -> Finding {
+/// one the URL names, brought or not as `inputs` says of it
+/// ([`Inputs::brings`]).
+fn logins_at(url: &str, inputs: &Inputs) -> Finding {
     let config = match meridian_changes::database_config(url) {
         Ok(config) => config,
         Err(failed) => {
@@ -380,7 +382,7 @@ fn logins_at(url: &str, brought: bool) -> Finding {
         );
     };
     match meridian_changes::serving::logins_not_serving(&config, &role) {
-        Some(missing) => judge_logins(&missing, &role, brought),
+        Some(missing) => judge_logins(&missing, &role, inputs.brings(&config)),
         None => finding(
             "database_logins",
             Verdict::Ready,
@@ -812,6 +814,9 @@ pub fn judge_plugins(launched: &[String], sidecars: Option<&Sidecars>) -> Findin
 pub struct Inputs {
     /// Each store and its database URL; a store with none is skipped.
     pub stores: Vec<(&'static str, String)>,
+    /// The host of the database this chart brings, as the chart gives it to
+    /// the migrate too; none where it brings none.
+    pub brought_host: Option<String>,
     pub volume: Option<u64>,
     /// The filesystem the database's volume is on, where the chart mounted
     /// that volume for the check (item 211).
@@ -835,6 +840,18 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Whether `database` is the one this chart brings: asked of each
+    /// database by its host, by the rule the migrate makes the components'
+    /// logins by ([`meridian_member::on_brought`]), so the two never differ
+    /// on one (review verify-b1-pr2-r3 N2). Not by whether a volume's size
+    /// was read: that is one answer for every database, and none where the
+    /// size is empty or unreadable.
+    pub fn brings(&self, database: &postgres::Config) -> bool {
+        self.brought_host
+            .as_deref()
+            .is_some_and(|host| meridian_member::on_brought(database, host))
+    }
+
     /// From the environment the chart's hook sets.
     pub fn from_env(now_ns: i64) -> Inputs {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -851,6 +868,7 @@ impl Inputs {
         .collect();
         Inputs {
             stores,
+            brought_host: var(meridian_member::BROUGHT_HOST),
             volume: var("MERIDIAN_PREFLIGHT_DATABASE_VOLUME").and_then(|q| quantity(&q)),
             filesystem: var("MERIDIAN_PREFLIGHT_DATABASE_FILESYSTEM")
                 .and_then(|path| Filesystem::at(&path)),
@@ -1070,9 +1088,7 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
         };
         if !seen_urls.contains(&url.as_str()) {
             seen_urls.push(url);
-            // The chart gives the check a volume for the database it
-            // brings, and none for one somebody else runs.
-            findings.push(logins_at(url, inputs.volume.is_some()));
+            findings.push(logins_at(url, inputs));
             match client.query_one("SELECT pg_database_size(current_database())", &[]) {
                 Ok(row) => findings.push(judge_disk(
                     row.get::<_, i64>(0).max(0) as u64,
