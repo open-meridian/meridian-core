@@ -2,9 +2,10 @@
 //! record: a new timeline unsettled until the seat is taken again (A-F4,
 //! B-1), no self-mint for a seated writer and an equal token raised only by
 //! its own takeover (A-F2, B-3), the seed's ceiling (A-F8) and a pointer
-//! decided across databases (B-2).
+//! decided across databases (B-2). Round 2: the generation on every head,
+//! compared before the epoch (A-F1; the CTO's check of 2026-12-13).
 
-use super::ownership::{client, head_epochs, seat_now, seed};
+use super::ownership::{client, head_epochs, raise, seat_now, seed, take};
 use super::*;
 
 /// M2 4.6 (review-b1-pr2 A-F4, B-1), for the captured stores: while one
@@ -229,4 +230,165 @@ fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
         Ok(41)
     );
     assert_eq!(seat_now(&mut client, "lake", 1).1, 41);
+}
+
+fn account(id: &str) -> AccountRecord {
+    AccountRecord {
+        account_id: id.into(),
+        name: id.into(),
+        state: AccountState::Open as i32,
+        created_at_ns: 7,
+        ..AccountRecord::default()
+    }
+}
+
+/// A takeover handed the record's answer `(generation, epoch)` for `member`.
+fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        member: member.to_string(),
+        token: Some(meridian_changes::token::Token {
+            generation: token.0 as u32,
+            epoch: token.1 as u64,
+        }),
+        ..meridian_changes::TookOver::unnamed("the writer's lease lapsed")
+    }
+}
+
+/// M2 3.1, 4.7 step 4, 6.4 (review-b1-pr2 A-F1; the CTO's check of
+/// 2026-12-13): the control database loses a take's tail, so the record
+/// mints the same epoch again; the first member on the new timeline raises
+/// the generation, and the next take answers (g + 1, E). The store compares
+/// generation before epoch: the new holder's takeover raises the heads past
+/// (g, E) and records its own takeover, and a commit under the old holder's
+/// (g, E) is refused. Before, the heads held an epoch alone: (g + 1, E) was
+/// "equal", the new holder's takeover was refused, and the old holder
+/// committed on under E.
+#[test]
+fn a_token_minted_again_at_the_next_generation_fences_the_older_holder() {
+    let (url, older) = store_at("own_minted_twice");
+    let newer = PostgresStore::connect(&url, 1).unwrap();
+    let mut record = client(&url);
+    seed(&mut record, "conductor", 1, 0, 1).unwrap();
+    let read = seat_now(&mut record, "conductor", 0);
+    let taken = take(
+        &mut record,
+        "conductor",
+        0,
+        1,
+        (read.0.as_deref(), read.1),
+        "writer-a",
+    )
+    .expect("the first take");
+    older.take_over(&handed("writer-a", taken)).unwrap();
+    older.put_account(&account("ACC-A")).unwrap();
+    // The control database fails over and loses the take's tail: the seat
+    // and the sequence as they were before it.
+    record
+        .batch_execute(&format!(
+            "UPDATE ownership_seat SET holder = 'writer-z', epoch = {before}
+              WHERE store = 'conductor';
+             SELECT setval('ownership_epoch', {before}, true);",
+            before = taken.1 - 1
+        ))
+        .unwrap();
+    raise(
+        &mut record,
+        meridian_changes::generation::CONTROL_TIMELINE,
+        None,
+        i64::from(taken.0) + 1,
+    )
+    .expect("the first member on the new timeline raises the generation");
+    let read = seat_now(&mut record, "conductor", 0);
+    let again = take(
+        &mut record,
+        "conductor",
+        0,
+        1,
+        (read.0.as_deref(), read.1),
+        "writer-b",
+    )
+    .expect("the take on the new generation");
+    assert_eq!(
+        again,
+        (taken.0 + 1, taken.1),
+        "the same epoch, minted again"
+    );
+    assert_eq!(
+        newer.take_over(&handed("writer-b", again)).unwrap(),
+        taken.1 as u64,
+        "the next generation's takeover raises the heads past the older token"
+    );
+    let rows: i64 = client(&url)
+        .query_one(
+            "SELECT count(*) FROM config_writer_took_over WHERE epoch = $1",
+            &[&taken.1],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 2, "each holder's takeover recorded");
+    let refused = older
+        .put_account(&account("ACC-B"))
+        .expect_err("a commit under the older generation's token");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+}
+
+/// M2 2.5 (the CTO's check of 2026-12-13): the heads' generation arrives
+/// with the upgrade at 0, absent, and the migrate's seed stamps the
+/// record's on them, epochs unchanged. Straight after, a token of the
+/// record's generation and a lower epoch -- a writer the stop missed -- is
+/// refused, at a takeover and at a commit. Unstamped, (g, 5) beat (0, 40)
+/// on the first part and raised the heads.
+#[test]
+fn a_stale_lower_epoch_is_refused_straight_after_the_upgrades_seed() {
+    let (url, standby) = store_at("own_seed_stamp");
+    let writer = PostgresStore::connect(&url, 1).unwrap();
+    // A store the release before ran: its heads at 40, no generation.
+    client(&url)
+        .batch_execute("UPDATE config_change_head SET epoch = 40, generation = 0")
+        .unwrap();
+    // The upgrade's migrate: the seat seeded from the heads, then the heads
+    // stamped with the record's generation.
+    let mut record = client(&url);
+    seed(&mut record, "conductor", 1, 0, 40).unwrap();
+    let generation = seat_now(&mut record, "conductor", 0).2;
+    meridian_config::postgres::CHANGES
+        .stamp_generation(&mut client(&url), generation as u32)
+        .unwrap();
+    let heads: Vec<(i32, i64)> = client(&url)
+        .query(
+            "SELECT generation, epoch FROM config_change_head ORDER BY partition",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let refused = standby
+        .take_over(&handed("writer-stale", (generation, 5)))
+        .expect_err("a lower epoch at the record's generation");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert_eq!(heads, vec![(generation, 40), (generation, 40)]);
+    // A commit under it, as the capture trigger sees one: refused too.
+    let committed = client(&url).batch_execute(&format!(
+        "BEGIN;
+         SELECT set_config('meridian.config_epoch', '5', true),
+                set_config('meridian.config_generation', '{generation}', true);
+         INSERT INTO config_account_group (account_group_id, name, account_ids)
+              VALUES ('AG-STALE', 'AG-STALE', '{{}}');
+         COMMIT;"
+    ));
+    let refused = committed.expect_err("a commit under the lower epoch");
+    assert_eq!(
+        refused.code().map(|code| code.code()),
+        Some(meridian_changes::captured::FENCED_STATE),
+        "{refused}"
+    );
+    assert_eq!(head_epochs(&url), vec![40, 40], "nothing raised");
+    drop(writer);
 }

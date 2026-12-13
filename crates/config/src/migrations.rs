@@ -261,6 +261,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0039_ownership_seats.sql"),
         then: None,
     },
+    // Each takeover a token's (M2 3.1, 2.4, 6.4; review-b1-pr2 A-F1).
+    Migration {
+        version: 40,
+        name: "takeover_token",
+        sql: include_str!("../migrations/0040_takeover_token.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

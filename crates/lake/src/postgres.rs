@@ -545,6 +545,27 @@ impl PostgresStore {
         &self.watch
     }
 
+    /// Stamp every head, range and writer-group row still at generation 0
+    /// (absent) with the record's `generation`, epochs unchanged: the
+    /// migrate's, once it has seeded the seats (M2 2.5, 3.1; the CTO's check
+    /// of 2026-12-13). A row a takeover or a restore stamped is left alone.
+    pub fn stamp_generation(&self, generation: u32) -> Result<u64> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let generation = i32::try_from(generation).unwrap_or(i32::MAX);
+        transaction::write(&mut conn, unavailable, |tx| {
+            let mut stamped = 0;
+            for table in ["lake_change_head", "lake_partition", "lake_writer_group"] {
+                stamped += tx
+                    .execute(
+                        &format!("UPDATE {table} SET generation = $1 WHERE generation = 0"),
+                        &[&generation],
+                    )
+                    .map_err(unavailable)?;
+            }
+            Ok(stamped)
+        })
+    }
+
     /// Apply every migration not yet recorded, under a lock. Run once per
     /// release by `meridian-lake migrate`, never by a starting process.
     pub fn migrate(&self, clock: &dyn meridian_clock::Clock) -> Result<()> {
@@ -728,7 +749,7 @@ impl PostgresStore {
             "lake_change_head",
             meridian_changes::CONTROL,
             mine,
-            |tx| raise(tx, &by, None, self.retakes_as),
+            |tx| raise(tx, &by, None, self.retakes_as).map(|token| token.epoch),
         )
         .map_err(unavailable)?;
         // A new timeline: every plugin shard this database holds no row of
@@ -754,7 +775,15 @@ impl PostgresStore {
         }
         // Its own raise is its epoch before the raise can be read.
         match &found {
-            Timeline::Moved(epoch) => self.fence.adopt_committing(*epoch, || tx.commit()),
+            Timeline::Moved(epoch) => self.fence.adopt_committing(
+                meridian_changes::token::Token {
+                    generation: by
+                        .token
+                        .map_or(self.fence.token().generation, |token| token.generation),
+                    epoch: *epoch,
+                },
+                || tx.commit(),
+            ),
             _ => tx.commit(),
         }
         .map_err(unavailable)?;
@@ -781,13 +810,14 @@ impl PostgresStore {
         )
         .map_err(unavailable)?;
         if !self.groups.several() {
-            let epoch: i64 = conn
+            let control = conn
                 .query_one(
-                    "SELECT epoch FROM lake_change_head WHERE partition = 'control'",
+                    "SELECT epoch, generation FROM lake_change_head WHERE partition = 'control'",
                     &[],
                 )
-                .map_err(unavailable)?
-                .get(0);
+                .map_err(unavailable)?;
+            let epoch: i64 = control.get(0);
+            let generation: i32 = control.get(1);
             // One group, its writer starting (ruled 2026-11-18): a range
             // held at an epoch not the control partition's was another
             // group's before the count was lowered, and is this writer's
@@ -814,7 +844,10 @@ impl PostgresStore {
                     return self.take_over(&by_this_member(meridian_changes::groups::ASSIGNED));
                 }
             }
-            return Ok(self.fence.adopt_once(epoch as u64));
+            return Ok(self
+                .fence
+                .adopt_once_token(meridian_changes::captured::stored(generation, epoch))
+                .epoch);
         }
         // Several groups (step 3d; section 6.1): the group's own epoch,
         // where every dataset it owns holds it and no other group's does;
@@ -832,8 +865,24 @@ impl PostgresStore {
                 // recorded now as this member's, before anything is
                 // recorded under it (review t7, M1).
                 record_adopted(&mut conn, self.groups, epoch).map_err(unavailable)?;
+                let generation: i32 = conn
+                    .query_one(
+                        "SELECT greatest(
+                            (SELECT coalesce(max(generation), 0) FROM lake_partition
+                              WHERE epoch = $1),
+                            (SELECT coalesce(max(generation), 0) FROM lake_writer_group
+                              WHERE epoch = $1),
+                            (SELECT coalesce(max(generation), 0) FROM lake_change_head
+                              WHERE epoch = $1))",
+                        &[&(epoch as i64)],
+                    )
+                    .map_err(unavailable)?
+                    .get(0);
                 drop(conn);
-                Ok(self.fence.adopt_once(epoch))
+                Ok(self
+                    .fence
+                    .adopt_once_token(meridian_changes::captured::stored(generation, epoch as i64))
+                    .epoch)
             }
             _ => {
                 drop(conn);
@@ -893,7 +942,7 @@ impl PostgresStore {
     fn compared(
         &self,
         tx: &mut Transaction<'_>,
-        held: i64,
+        (generation, held): (i32, i64),
         raise: &str,
         key: &(dyn postgres::types::ToSql + Sync),
     ) -> Result<i64> {
@@ -903,11 +952,19 @@ impl PostgresStore {
                     .to_string(),
             ));
         }
-        match self.fence.compare(held.max(0) as u64)? {
+        match self
+            .fence
+            .compare_token(meridian_changes::captured::stored(generation, held))?
+        {
             meridian_changes::Admitted::Held => Ok(held),
             meridian_changes::Admitted::Raises(to) => {
                 let to = to as i64;
-                match tx.execute(raise, &[key, &to]).map_err(unavailable)? {
+                let to_generation =
+                    i32::try_from(self.fence.token().generation).unwrap_or(i32::MAX);
+                match tx
+                    .execute(raise, &[key, &to, &to_generation])
+                    .map_err(unavailable)?
+                {
                     0 => Err(meridian_changes::Fenced {
                         mine: self.fence.epoch(),
                         head: held.max(0) as u64,
@@ -922,8 +979,11 @@ impl PostgresStore {
     /// The compare against a row held shared (M2 3.3): only equal passes. A
     /// row below this writer's epoch is not raised under a shared lock (3.3,
     /// "a write never upgrades a lock it holds"), and refuses as before.
-    fn exactly(&self, held: i64) -> Result<()> {
-        match self.fence.compare(held.max(0) as u64)? {
+    fn exactly(&self, (generation, held): (i32, i64)) -> Result<()> {
+        match self
+            .fence
+            .compare_token(meridian_changes::captured::stored(generation, held))?
+        {
             meridian_changes::Admitted::Held => Ok(()),
             meridian_changes::Admitted::Raises(_) => Err(meridian_changes::Fenced {
                 mine: self.fence.epoch(),
@@ -946,11 +1006,13 @@ impl PostgresStore {
         }
         let row = tx
             .query_one(
-                "SELECT sequence, epoch FROM lake_change_head WHERE partition = 'control' FOR UPDATE",
+                "SELECT sequence, epoch, generation FROM lake_change_head
+                  WHERE partition = 'control' FOR UPDATE",
                 &[],
             )
             .map_err(unavailable)?;
         let mut epoch: i64 = row.get(1);
+        let generation: i32 = row.get(2);
         // The writer's own epoch checked: the control partition's for the
         // group that writes it, else its writer group's own (step 3d; a
         // range split by a group past the first, CI 43615034712), so a
@@ -959,20 +1021,21 @@ impl PostgresStore {
         if self.groups.mine() == 0 || self.leads_database {
             epoch = self.compared(
                 tx,
-                epoch,
-                "UPDATE lake_change_head SET epoch = $2 WHERE partition = $1",
+                (generation, epoch),
+                "UPDATE lake_change_head SET epoch = $2, generation = $3 WHERE partition = $1",
                 &meridian_changes::CONTROL,
             )?;
         } else {
             // Its own row is held shared beside the batches of its group:
             // compared exactly, never raised under a shared lock.
-            let own: i64 = tx
+            let own: (i32, i64) = tx
                 .query_opt(
-                    "SELECT epoch FROM lake_writer_group WHERE writer_group = $1 FOR SHARE",
+                    "SELECT generation, epoch FROM lake_writer_group
+                      WHERE writer_group = $1 FOR SHARE",
                     &[&(self.groups.mine() as i32)],
                 )
                 .map_err(unavailable)?
-                .map_or(0, |row| row.get(0));
+                .map_or((0, 0), |row| (row.get(0), row.get(1)));
             self.exactly(own)?;
         }
         let mut sequence: i64 = row.get(0);
@@ -1051,7 +1114,7 @@ impl PostgresStore {
         self.epoch_now()?;
         let held = |tx: &mut Transaction<'_>| {
             tx.query_opt(
-                "SELECT head, epoch, closed_at, writer_group FROM lake_partition
+                "SELECT head, epoch, closed_at, writer_group, generation FROM lake_partition
                   WHERE dataset = $1 FOR UPDATE",
                 &[&dataset],
             )
@@ -1065,26 +1128,29 @@ impl PostgresStore {
                 // then the dataset begun under it: never under an epoch the
                 // writer's own raise, still committing, may yet lose
                 // (review c5r3, L2).
-                let anchor: Option<i64> = if self.groups.holds_control() {
+                let anchor: Option<(i32, i64)> = if self.groups.holds_control() {
                     tx.query_opt(
-                        "SELECT epoch FROM lake_change_head WHERE partition = 'control' FOR SHARE",
+                        "SELECT generation, epoch FROM lake_change_head
+                          WHERE partition = 'control' FOR SHARE",
                         &[],
                     )
                 } else {
                     tx.query_opt(
-                        "SELECT epoch FROM lake_writer_group WHERE writer_group = $1 FOR SHARE",
+                        "SELECT generation, epoch FROM lake_writer_group
+                          WHERE writer_group = $1 FOR SHARE",
                         &[&(self.groups.mine() as i32)],
                     )
                 }
                 .map_err(unavailable)?
-                .map(|row| row.get(0));
-                let anchor = anchor.unwrap_or(0);
+                .map(|row| (row.get(0), row.get(1)));
+                let anchor = anchor.unwrap_or((0, 0));
                 // Held shared: compared exactly, never raised here.
                 self.exactly(anchor)?;
                 tx.execute(
-                    "INSERT INTO lake_partition (dataset, head, epoch, origin) VALUES ($1, 0, $2, $3)
+                    "INSERT INTO lake_partition (dataset, head, epoch, origin, generation)
+                     VALUES ($1, 0, $2, $3, $4)
                      ON CONFLICT DO NOTHING",
-                    &[&dataset, &anchor, &meridian_changes::origin()],
+                    &[&dataset, &anchor.1, &meridian_changes::origin(), &anchor.0],
                 )
                 .map_err(unavailable)?;
                 held(tx)?.ok_or_else(|| {
@@ -1116,8 +1182,8 @@ impl PostgresStore {
         }
         self.compared(
             tx,
-            row.get::<_, i64>(1),
-            "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+            (row.get(4), row.get(1)),
+            "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
             &dataset,
         )?;
         if row.get::<_, Option<i64>>(2).is_some() {
@@ -4137,8 +4203,8 @@ impl Store for PostgresStore {
         lock_dataset(&mut tx, dataset)?;
         let held = tx
             .query_opt(
-                "SELECT head, epoch, origin, closed_at, lo, hi, writer_group FROM lake_partition
-                  WHERE dataset = $1 FOR UPDATE",
+                "SELECT head, epoch, origin, closed_at, lo, hi, writer_group, generation
+                   FROM lake_partition WHERE dataset = $1 FOR UPDATE",
                 &[&partition],
             )
             .map_err(unavailable)?;
@@ -4176,8 +4242,8 @@ impl Store for PostgresStore {
         }
         let epoch = self.compared(
             &mut tx,
-            epoch,
-            "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+            (held.get(7), epoch),
+            "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
             &partition,
         )?;
         let closing: i64 = held.get(0);
@@ -5036,7 +5102,7 @@ impl Store for PostgresStore {
             let mut ours: Vec<String> = Vec::new();
             for held in tx
                 .query(
-                    "SELECT dataset, epoch, writer_group FROM lake_partition
+                    "SELECT dataset, epoch, writer_group, generation FROM lake_partition
                   WHERE dataset = ANY($1) ORDER BY dataset FOR UPDATE",
                     &[&partitions],
                 )
@@ -5060,8 +5126,8 @@ impl Store for PostgresStore {
                 if held.get::<_, i64>(1) != meridian_changes::moves::POINTER_EPOCH {
                     self.compared(
                         tx,
-                        held.get::<_, i64>(1),
-                        "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+                        (held.get(3), held.get(1)),
+                        "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
                         &partition,
                     )?;
                 }
@@ -5809,9 +5875,9 @@ impl Store for PostgresStore {
                     );
                 }
                 taken => {
-                    let epoch = taken.map_err(unavailable)?;
-                    self.fence.adopt(epoch);
-                    return Ok(epoch);
+                    let token = taken.map_err(unavailable)?;
+                    self.fence.adopt_token(token);
+                    return Ok(token.epoch);
                 }
             }
         }
@@ -6025,15 +6091,15 @@ fn raise(
     by: &meridian_changes::TookOver,
     groups: Option<meridian_changes::groups::Groups>,
     retakes_as: &str,
-) -> std::result::Result<u64, postgres::Error> {
+) -> std::result::Result<meridian_changes::token::Token, postgres::Error> {
     // The control partition first: a dataset a deposed writer is beginning
     // holds it shared until it commits, and is then raised with the rest.
-    let control: i64 = tx
-        .query_one(
-            "SELECT epoch FROM lake_change_head WHERE partition = 'control' FOR UPDATE",
-            &[],
-        )?
-        .get(0);
+    let control_row = tx.query_one(
+        "SELECT epoch, generation FROM lake_change_head WHERE partition = 'control' FOR UPDATE",
+        &[],
+    )?;
+    let control: i64 = control_row.get(0);
+    let control_generation: i32 = control_row.get(1);
     let highest: i64 = tx
         .query_one(
             "SELECT greatest(coalesce((SELECT max(epoch) FROM lake_partition), 0),
@@ -6041,51 +6107,65 @@ fn raise(
             &[],
         )?
         .get(0);
-    let owned: Vec<(String, i64)> = tx
+    let owned: Vec<(String, meridian_changes::token::Token)> = tx
         .query(
-            "SELECT dataset, writer_group, epoch FROM lake_partition ORDER BY dataset FOR UPDATE",
+            "SELECT dataset, writer_group, epoch, generation FROM lake_partition
+              ORDER BY dataset FOR UPDATE",
             &[],
         )?
         .iter()
         .filter(|row| groups.is_none_or(|groups| owned_in_row(groups, row)))
-        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(2)))
+        .map(|row| {
+            (
+                row.get::<_, String>(0),
+                meridian_changes::captured::stored(row.get(3), row.get(2)),
+            )
+        })
         .collect();
     let holds_control = groups.is_none_or(|groups| groups.holds_control());
-    let epoch = match by.token {
+    let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): what this raise reaches
         // -- the control head where it holds it, the group's ranges and its
         // own row -- raised to its epoch, none minted here. Where they hold
         // it already they are raised; above it, refused, nothing written
         // (3.3, lower).
         Some(token) => {
-            let own: Option<i64> = match groups {
+            let own: Option<meridian_changes::token::Token> = match groups {
                 Some(groups) if groups.several() && !groups.holds_control() => tx
                     .query_opt(
-                        "SELECT epoch FROM lake_writer_group WHERE writer_group = $1",
+                        "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = $1",
                         &[&(groups.mine() as i32)],
                     )?
-                    .map(|row| row.get(0)),
+                    .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1))),
                 Some(groups) if groups.several() => None,
                 _ => tx
-                    .query_one("SELECT max(epoch) FROM lake_writer_group", &[])?
-                    .get(0),
+                    .query_opt(
+                        "SELECT generation, epoch FROM lake_writer_group
+                          ORDER BY generation DESC, epoch DESC LIMIT 1",
+                        &[],
+                    )?
+                    .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1))),
             };
+            // A move's pointer (-1) is under no writer's token.
             let held = owned
                 .iter()
-                .map(|(_, epoch)| *epoch)
-                .chain(holds_control.then_some(control))
+                .map(|(_, token)| *token)
+                .chain(holds_control.then_some(meridian_changes::captured::stored(
+                    control_generation,
+                    control,
+                )))
                 .chain(own)
                 .max()
-                .unwrap_or(0);
+                .unwrap_or_default();
             match meridian_changes::captured::to_token(
                 tx,
-                token.epoch,
+                token,
                 held,
                 "lake_writer_took_over",
                 &by.member,
             )? {
                 Some(to) => to,
-                None => return Ok(token.epoch),
+                None => return Ok(token),
             }
         }
         // A sole member's raise on a new timeline (no lease, no seat): past
@@ -6094,20 +6174,35 @@ fn raise(
         // does is refused by name (M2 3.2; review-b1-pr2 B-3).
         None => {
             meridian_changes::captured::mints_none_where_seated(tx, retakes_as)?;
-            control.max(highest) + 1
+            let generation: i32 = tx
+                .query_one(
+                    "SELECT greatest(
+                        (SELECT coalesce(max(generation), 0) FROM lake_change_head),
+                        (SELECT coalesce(max(generation), 0) FROM lake_partition),
+                        (SELECT coalesce(max(generation), 0) FROM lake_writer_group))",
+                    &[],
+                )?
+                .get(0);
+            (generation, control.max(highest) + 1)
         }
     };
     let datasets: Vec<String> = owned.into_iter().map(|(dataset, _)| dataset).collect();
     if holds_control {
         tx.execute(
-            "UPDATE lake_change_head SET epoch = $1 WHERE partition = 'control'",
-            &[&epoch],
+            "UPDATE lake_change_head SET epoch = $1, generation = $2 WHERE partition = 'control'",
+            &[&epoch, &generation],
         )?;
     }
     // A move's pointer is under no writer's epoch.
     tx.execute(
-        "UPDATE lake_partition SET epoch = $1 WHERE dataset = ANY($2) AND epoch <> $3",
-        &[&epoch, &datasets, &meridian_changes::moves::POINTER_EPOCH],
+        "UPDATE lake_partition SET epoch = $1, generation = $4
+          WHERE dataset = ANY($2) AND epoch <> $3",
+        &[
+            &epoch,
+            &datasets,
+            &meridian_changes::moves::POINTER_EPOCH,
+            &generation,
+        ],
     )?;
     match groups {
         // Every group's own epoch with the rest: each writer past the first
@@ -6117,17 +6212,30 @@ fn raise(
         // row -- it begins no dataset under its old epoch -- and its
         // epoch's watch sees the takeover.
         None => {
-            tx.execute("UPDATE lake_writer_group SET epoch = $1", &[&epoch])?;
+            tx.execute(
+                "UPDATE lake_writer_group SET epoch = $1, generation = $2",
+                &[&epoch, &generation],
+            )?;
         }
         Some(groups) if !groups.several() => {
-            tx.execute("UPDATE lake_writer_group SET epoch = $1", &[&epoch])?;
+            tx.execute(
+                "UPDATE lake_writer_group SET epoch = $1, generation = $2",
+                &[&epoch, &generation],
+            )?;
         }
         Some(groups) => {
             if !groups.holds_control() {
                 tx.execute(
-                    "INSERT INTO lake_writer_group (writer_group, epoch, origin) VALUES ($1, $2, $3)
-                     ON CONFLICT (writer_group) DO UPDATE SET epoch = EXCLUDED.epoch",
-                    &[&(groups.mine() as i32), &epoch, &meridian_changes::origin()],
+                    "INSERT INTO lake_writer_group (writer_group, epoch, origin, generation)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (writer_group)
+                     DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation",
+                    &[
+                        &(groups.mine() as i32),
+                        &epoch,
+                        &meridian_changes::origin(),
+                        &generation,
+                    ],
                 )?;
             }
             // And each group's past the count, as at one group (review c5w's
@@ -6136,8 +6244,8 @@ fn raise(
             // yet, begins no dataset under its old epoch that a group left
             // now owns, and its epoch's watch sees the takeover.
             tx.execute(
-                "UPDATE lake_writer_group SET epoch = $1 WHERE writer_group >= $2",
-                &[&epoch, &(groups.count() as i32)],
+                "UPDATE lake_writer_group SET epoch = $1, generation = $3 WHERE writer_group >= $2",
+                &[&epoch, &(groups.count() as i32), &generation],
             )?;
         }
     }
@@ -6159,8 +6267,14 @@ fn raise(
         .collect();
     if !begun.is_empty() {
         tx.execute(
-            "UPDATE lake_partition SET epoch = $1 WHERE dataset = ANY($2) AND epoch <> $3",
-            &[&epoch, &begun, &meridian_changes::moves::POINTER_EPOCH],
+            "UPDATE lake_partition SET epoch = $1, generation = $4
+              WHERE dataset = ANY($2) AND epoch <> $3",
+            &[
+                &epoch,
+                &begun,
+                &meridian_changes::moves::POINTER_EPOCH,
+                &generation,
+            ],
         )?;
     }
     let mut partitions = datasets;
@@ -6170,8 +6284,9 @@ fn raise(
     }
     // Who raised it and why, in the same transaction (step 3b).
     tx.execute(
-        "INSERT INTO lake_writer_took_over (epoch, member, partitions, why, origin, at_ns)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO lake_writer_took_over
+            (epoch, member, partitions, why, origin, at_ns, generation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
         &[
             &epoch,
             &by.member,
@@ -6179,6 +6294,7 @@ fn raise(
             &by.why,
             &meridian_changes::origin(),
             &by.at_ns,
+            &generation,
         ],
     )?;
     // And in the control partition, in the same transaction (contract v30,
@@ -6195,7 +6311,7 @@ fn raise(
         )),
         by.at_ns,
     )?;
-    Ok(epoch as u64)
+    Ok(meridian_changes::captured::stored(generation, epoch))
 }
 
 /// Whether `groups`' group owns the range in `row` (its ID, then its
@@ -6261,7 +6377,7 @@ fn record_adopted(
     let made = tx.execute(
         "INSERT INTO lake_writer_took_over (epoch, member, partitions, why, origin, at_ns)
          VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (epoch) DO NOTHING",
+         ON CONFLICT (generation, epoch) DO NOTHING",
         &[
             &(epoch as i64),
             &by.member,
@@ -6507,7 +6623,7 @@ impl PostgresStore {
         &self,
         conn: &mut postgres::Client,
         by: &meridian_changes::TookOver,
-    ) -> std::result::Result<u64, postgres::Error> {
+    ) -> std::result::Result<meridian_changes::token::Token, postgres::Error> {
         let mut tx = conn.transaction()?;
         // A deposed writer stopped mid-batch holds the rows it took.
         if self.groups.several() {
@@ -6520,20 +6636,24 @@ impl PostgresStore {
                 &["lake_change_head", "lake_partition"],
             )?;
         }
-        let epoch = raise(&mut tx, by, Some(self.groups), self.retakes_as)?;
+        let token = raise(&mut tx, by, Some(self.groups), self.retakes_as)?;
+        let epoch = token.epoch;
         // A group past the first leading its database writes that
         // database's control partition under its own epoch: raised with
         // its takeover, so its deposed leader is fenced there at once, not
         // only after the next look at the timeline (the review's M1).
         if self.leads_database && !self.groups.holds_control() {
             tx.execute(
-                "UPDATE lake_change_head SET epoch = $1
-                  WHERE partition = 'control' AND epoch < $1",
-                &[&(epoch as i64)],
+                "UPDATE lake_change_head SET epoch = $1, generation = $2
+                  WHERE partition = 'control' AND (generation, epoch) < ($2, $1)",
+                &[
+                    &(epoch as i64),
+                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                ],
             )?;
         }
         tx.commit()?;
-        Ok(epoch)
+        Ok(token)
     }
 }
 

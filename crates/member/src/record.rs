@@ -118,18 +118,20 @@ impl Seats {
 /// login. Nothing where the URL is unset, said once. A seed refused -- a
 /// group past the count, an epoch at the ceiling -- stops the migration, by
 /// name; and so does a pointer head with no open head anywhere, decided by
-/// the store's last container once every database has seeded.
+/// the store's last container once every database has seeded. Answers the
+/// record's generation after, which the store then stamps on its heads
+/// still at 0 (M2 2.5, 3.1); none where the URL is unset.
 pub fn seed_from_env(
     component: &str,
     writer_groups: u32,
     epochs: &[(u32, i64)],
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     let Some(url) = crate::var(URL_VAR) else {
         tracing::info!(
             component,
             "no ownership record named ({URL_VAR} unset): no seat seeded"
         );
-        return Ok(());
+        return Ok(None);
     };
     crate::serve_database_as(component);
     let config = meridian_changes::database_config(&url)
@@ -163,7 +165,16 @@ pub fn seed_from_env(
             "the seats' seed is closed: every pointer head has an open head"
         );
     }
-    Ok(())
+    let generation = meridian_changes::seat::now(
+        &mut client,
+        &Seat {
+            store: component.to_string(),
+            writer_group: 0,
+            writer_groups,
+        },
+    )?
+    .generation;
+    Ok(Some(generation))
 }
 
 /// Set by the chart on a store's last migrate container, after every one of
@@ -176,8 +187,8 @@ pub const SEED_CLOSES_VAR: &str = "MERIDIAN_SEED_CLOSES";
 /// `read` finds it in the database this migrate applied, for that count
 /// ([`seed_from_env`]). Each of the store's databases seeds the groups it
 /// holds; the record keeps the greatest. Nothing read where the URL is
-/// unset.
-pub fn seed_groups<F>(component: &str, read: F) -> Result<(), String>
+/// unset. Answers the record's generation, as [`seed_from_env`] does.
+pub fn seed_groups<F>(component: &str, read: F) -> Result<Option<u32>, String>
 where
     F: FnOnce(u32) -> Result<Vec<(u32, i64)>, String>,
 {
@@ -193,26 +204,45 @@ where
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest
 /// epoch its heads hold at `store_url` ([`seed_from_env`]): the
-/// configuration, instrument and street stores' migrate, last.
+/// configuration, instrument and street stores' migrate, last. Then the
+/// heads still at generation 0 stamped with the record's (M2 2.5; the
+/// CTO's check of 2026-12-13): no head sits at 0 with a live epoch.
 pub fn seed_captured(
     spec: &meridian_changes::captured::Spec,
     store_url: &str,
 ) -> Result<(), String> {
     if crate::var(URL_VAR).is_none() {
-        return seed_from_env(spec.component, 1, &[]);
+        return seed_from_env(spec.component, 1, &[]).map(|_| ());
     }
     let config = meridian_changes::database_config(store_url)
         .map_err(|failed| format!("the store's database URL: {failed}"))?;
     let tls = meridian_changes::tls::database_tls()
         .map_err(|failed| format!("the store's database TLS: {failed}"))?;
-    let epoch = spec
-        .seed_epoch(&mut crate::floor::opened(&config, tls)?)
+    let mut store = crate::floor::opened(&config, tls)?;
+    let epoch = spec.seed_epoch(&mut store).map_err(|failed| {
+        format!(
+            "{}'s head epochs could not be read for its seat's seed: {}",
+            spec.component,
+            meridian_changes::serving::described(&failed)
+        )
+    })?;
+    let Some(generation) = seed_from_env(spec.component, 1, &[(0, epoch)])? else {
+        return Ok(());
+    };
+    let stamped = spec
+        .stamp_generation(&mut store, generation)
         .map_err(|failed| {
             format!(
-                "{}'s head epochs could not be read for its seat's seed: {}",
+                "{}'s heads could not be stamped with the record's generation {generation}: {}",
                 spec.component,
                 meridian_changes::serving::described(&failed)
             )
         })?;
-    seed_from_env(spec.component, 1, &[(0, epoch)])
+    tracing::info!(
+        component = spec.component,
+        generation,
+        stamped,
+        "the heads at no generation are stamped with the record's"
+    );
+    Ok(())
 }

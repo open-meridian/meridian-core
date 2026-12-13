@@ -129,6 +129,11 @@ impl Spec {
         format!("meridian.{}_epoch", self.prefix)
     }
 
+    /// The connection setting a writer names its token's generation in.
+    pub fn generation_setting(&self) -> String {
+        format!("meridian.{}_generation", self.prefix)
+    }
+
     /// The connection setting a writer names the deployment's time in.
     pub fn now_setting(&self) -> String {
         format!("meridian.{}_now_ns", self.prefix)
@@ -147,6 +152,7 @@ impl Spec {
         let change = self.change_table();
         let prefix = self.prefix;
         let epoch_setting = self.epoch_setting();
+        let generation_setting = self.generation_setting();
         let now_setting = self.now_setting();
         // The refusal's words, inside a SQL literal.
         let fenced = FENCED.replace('\'', "''");
@@ -167,6 +173,11 @@ impl Spec {
                 ADD COLUMN IF NOT EXISTS tx        xid8,
                 ADD COLUMN IF NOT EXISTS ordinal   integer NOT NULL DEFAULT 0,
                 ADD COLUMN IF NOT EXISTS claimed   boolean NOT NULL DEFAULT false;
+            -- The token's generation (M2 3.1, 3.3), compared before the
+            -- epoch: 0, absent, until the migrate's seed stamps the
+            -- record's (2.5) or a takeover raises it.
+            ALTER TABLE {head}
+                ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0;
             -- The database's identity the writer last saw, on the control
             -- row (contract v30, stage C): a new timeline raises the epoch.
             ALTER TABLE {head}
@@ -220,19 +231,29 @@ impl Spec {
             DECLARE
                 h    record;
                 mine text := current_setting('{epoch_setting}', true);
+                named text := current_setting('{generation_setting}', true);
+                gen  integer;
                 seq  bigint;
                 ord  integer;
                 body jsonb;
             BEGIN
-                SELECT epoch, tx INTO h FROM {head} WHERE partition = '{partition}' FOR UPDATE;
-                -- The token's compare (M2 3.3): lower refused, equal
-                -- passes, higher raises the head to it and passes.
-                IF mine IS NOT NULL AND mine <> '' AND mine::bigint < h.epoch THEN
-                    RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
-                        MESSAGE = format('{fenced} (this writer''s %s, the partition''s %s)', mine, h.epoch);
-                ELSIF mine IS NOT NULL AND mine <> '' AND mine::bigint > h.epoch THEN
-                    UPDATE {head} SET epoch = mine::bigint WHERE partition = '{partition}';
-                    h.epoch := mine::bigint;
+                SELECT epoch, generation, tx INTO h FROM {head} WHERE partition = '{partition}' FOR UPDATE;
+                -- The token's compare (M2 3.1, 3.3), generation then
+                -- epoch: lower refused, equal passes, higher raises the
+                -- head to it and passes. A writer naming an epoch and no
+                -- generation -- an older binary, after a rollback --
+                -- is compared by its epoch alone, at the head's generation.
+                IF mine IS NOT NULL AND mine <> '' THEN
+                    gen := coalesce(nullif(named, '')::integer, h.generation);
+                    IF (gen, mine::bigint) < (h.generation, h.epoch) THEN
+                        RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
+                            MESSAGE = format('{fenced} (this writer''s %s at generation %s, the partition''s %s at generation %s)',
+                                             mine, gen, h.epoch, h.generation);
+                    ELSIF (gen, mine::bigint) > (h.generation, h.epoch) THEN
+                        UPDATE {head} SET generation = gen, epoch = mine::bigint
+                         WHERE partition = '{partition}';
+                        h.epoch := mine::bigint;
+                    END IF;
                 END IF;
                 IF h.tx IS DISTINCT FROM pg_current_xact_id() THEN
                     UPDATE {head} SET sequence = sequence + 1, tx = pg_current_xact_id(), ordinal = 0,
@@ -411,9 +432,10 @@ impl Spec {
         Ok(described.as_deref() == Some(print) && triggers == tables as i64)
     }
 
-    /// Name the writer's epoch and the deployment's time in the transaction
+    /// Name the writer's token and the deployment's time in the transaction
     /// `client` is in, as its first statement: its commits are fenced by the
-    /// one and dated by the other. Both last that transaction only
+    /// one (generation then epoch, M2 3.1) and dated by the other. A token
+    /// whose epoch is absent names none: no writer, not fenced. Both last that transaction only
     /// (`set_config(.., true)`), never the session, so a pooler in
     /// transaction mode, which hands each transaction any backend, changes
     /// nothing (the record-store interface, 3.7). Outside a transaction it
@@ -421,19 +443,21 @@ impl Spec {
     pub fn prepare(
         &self,
         client: &mut impl GenericClient,
-        epoch: u64,
+        token: crate::token::Token,
         now_ns: i64,
     ) -> Result<(), postgres::Error> {
-        let epoch = if epoch == 0 {
-            String::new()
+        let (epoch, generation) = if token.epoch == 0 {
+            (String::new(), String::new())
         } else {
-            epoch.to_string()
+            (token.epoch.to_string(), token.generation.to_string())
         };
         client.execute(
-            "SELECT set_config($1, $2, true), set_config($3, $4, true)",
+            "SELECT set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true)",
             &[
                 &self.epoch_setting(),
                 &epoch,
+                &self.generation_setting(),
+                &generation,
                 &self.now_setting(),
                 &now_ns.to_string(),
             ],
@@ -441,9 +465,12 @@ impl Spec {
         Ok(())
     }
 
-    /// The partition's epoch now, the head row given this deployment as its
+    /// The partition's token now, the head row given this deployment as its
     /// origin where it had none: what a writer adopts at start.
-    pub fn adopt(&self, client: &mut impl GenericClient) -> Result<u64, postgres::Error> {
+    pub fn adopt(
+        &self,
+        client: &mut impl GenericClient,
+    ) -> Result<crate::token::Token, postgres::Error> {
         client.execute(
             &format!(
                 "UPDATE {} SET origin = $1 WHERE origin = '' AND $1 <> ''",
@@ -451,13 +478,45 @@ impl Spec {
             ),
             &[&origin()],
         )?;
-        let epoch: i64 = client
-            .query_one(
-                &format!("SELECT epoch FROM {} WHERE partition = $1", self.head),
-                &[&self.partition],
-            )?
-            .get(0);
-        Ok(epoch as u64)
+        self.head_token(client)
+    }
+
+    /// The partition's token now, as its head row says.
+    pub fn head_token(
+        &self,
+        client: &mut impl GenericClient,
+    ) -> Result<crate::token::Token, postgres::Error> {
+        let row = client.query_one(
+            &format!(
+                "SELECT generation, epoch FROM {} WHERE partition = $1",
+                self.head
+            ),
+            &[&self.partition],
+        )?;
+        Ok(crate::token::Token {
+            generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
+            epoch: u64::try_from(row.get::<_, i64>(1)).unwrap_or_default(),
+        })
+    }
+
+    /// Stamp each head row still at generation 0 (absent) with the record's
+    /// `generation`, its epoch unchanged: what the store's migrate does
+    /// once it has seeded its seat (M2 2.5; the CTO's check of 2026-12-13),
+    /// so no head sits at generation 0 with a live epoch, which any token
+    /// of a later generation would beat whatever its epoch. A head a
+    /// takeover or a restore stamped already is left as it is.
+    pub fn stamp_generation(
+        &self,
+        client: &mut impl GenericClient,
+        generation: u32,
+    ) -> Result<u64, postgres::Error> {
+        client.execute(
+            &format!(
+                "UPDATE {} SET generation = $1 WHERE generation = 0",
+                self.head
+            ),
+            &[&i32::try_from(generation).unwrap_or(i32::MAX)],
+        )
     }
 
     /// Take the store over: raise the epoch of its partition and its control
@@ -469,7 +528,7 @@ impl Spec {
         &self,
         client: &mut postgres::Client,
         by: &crate::TookOver,
-    ) -> Result<u64, postgres::Error> {
+    ) -> Result<crate::token::Token, postgres::Error> {
         crate::transaction::write(
             client,
             |failed| failed,
@@ -519,12 +578,22 @@ impl Spec {
         crate::transaction::write_ending(
             client,
             |failed| failed,
-            |tx| crate::timeline::follow(tx, self.head, CONTROL, mine, |tx| self.raise(tx, &by)),
+            |tx| {
+                crate::timeline::follow(tx, self.head, CONTROL, mine, |tx| {
+                    self.raise(tx, &by).map(|token| token.epoch)
+                })
+            },
             |found, commit| {
                 match &found.0 {
-                    crate::timeline::Timeline::Moved(epoch) => {
-                        fence.adopt_committing(*epoch, || commit.commit())
-                    }
+                    crate::timeline::Timeline::Moved(epoch) => fence.adopt_committing(
+                        crate::token::Token {
+                            generation: by
+                                .token
+                                .map_or(fence.token().generation, |token| token.generation),
+                            epoch: *epoch,
+                        },
+                        || commit.commit(),
+                    ),
                     _ => commit.commit(),
                 }?;
                 Ok(found)
@@ -536,12 +605,12 @@ impl Spec {
     /// record who raised it and why, in `tx`: answer the epoch. The
     /// captured stores' one raise: a takeover's ([`Spec::take_over`], once
     /// it has ended the deposed writers) and a new timeline's
-    /// ([`Spec::follow_timeline`]).
+    /// ([`Spec::follow_timeline`]). Answers the token raised to.
     pub fn raise(
         &self,
         tx: &mut postgres::Transaction<'_>,
         by: &crate::TookOver,
-    ) -> Result<u64, postgres::Error> {
+    ) -> Result<crate::token::Token, postgres::Error> {
         // Every head row first, the control partition's before the rest
         // (as the book's and the lake's raises take them), then the epoch
         // from what they hold: a raise still committing -- its COMMIT
@@ -562,30 +631,33 @@ impl Spec {
             ),
             &[],
         )?;
-        let epoch: i64 = match by.token {
+        let (generation, epoch): (i32, i64) = match by.token {
             // The record's token (M2 2.3, 4.1 step 2): the heads raised to
-            // its epoch, none minted here. A head above it refuses, nothing
-            // written (3.3, lower); one at it is raised already (equal).
+            // it, both parts, none minted here. A head above it refuses,
+            // nothing written (3.3, lower); one at it is raised already
+            // (equal).
             Some(token) => {
-                let held: i64 = tx
+                let held = tx
                     .query_one(
                         &format!(
-                            "SELECT max(epoch) FROM {} WHERE partition IN ($1, '{CONTROL}')",
+                            "SELECT generation, epoch FROM {} WHERE partition IN ($1, '{CONTROL}')
+                              ORDER BY generation DESC, epoch DESC LIMIT 1",
                             self.head
                         ),
                         &[&self.partition],
-                    )?
-                    .get(0);
+                    )
+                    .map(|row| stored(row.get(0), row.get(1)))?;
                 let took_over = format!("{}_writer_took_over", self.prefix);
-                let Some(to) = to_token(tx, token.epoch, held, &took_over, &by.member)? else {
-                    return Ok(token.epoch);
+                let Some(to) = to_token(tx, token, held, &took_over, &by.member)? else {
+                    return Ok(token);
                 };
                 tx.execute(
                     &format!(
-                        "UPDATE {} SET epoch = $2 WHERE partition IN ($1, '{CONTROL}')",
+                        "UPDATE {} SET generation = $2, epoch = $3
+                          WHERE partition IN ($1, '{CONTROL}')",
                         self.head
                     ),
-                    &[&self.partition, &to],
+                    &[&self.partition, &to.0, &to.1],
                 )?;
                 to
             }
@@ -594,24 +666,26 @@ impl Spec {
             // the record mints none: refused by name (M2 3.2).
             None => {
                 mints_none_where_seated(tx, self.component)?;
-                tx.query_one(
+                let row = tx.query_one(
                     &format!(
                         "WITH raised AS (
-                            UPDATE {head} SET epoch = (SELECT max(epoch) + 1 FROM {head})
-                             WHERE partition IN ($1, '{CONTROL}') RETURNING epoch)
-                         SELECT max(epoch) FROM raised",
+                            UPDATE {head} SET epoch = (SELECT max(epoch) + 1 FROM {head}),
+                                              generation = (SELECT max(generation) FROM {head})
+                             WHERE partition IN ($1, '{CONTROL}') RETURNING generation, epoch)
+                         SELECT max(generation), max(epoch) FROM raised",
                         head = self.head
                     ),
                     &[&self.partition],
-                )?
-                .get(0)
+                )?;
+                (row.get(0), row.get(1))
             }
         };
         let partitions = vec![self.partition.to_string(), CONTROL.to_string()];
         tx.execute(
             &format!(
-                "INSERT INTO {}_writer_took_over (epoch, member, partitions, why, origin, at_ns)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO {}_writer_took_over
+                    (generation, epoch, member, partitions, why, origin, at_ns)
+                 VALUES ($7, $1, $2, $3, $4, $5, $6)",
                 self.prefix
             ),
             &[
@@ -621,6 +695,7 @@ impl Spec {
                 &by.why,
                 &origin(),
                 &by.at_ns,
+                &generation,
             ],
         )?;
         // And in the control partition, in the same transaction (contract
@@ -635,28 +710,44 @@ impl Spec {
             )),
             by.at_ns,
         )?;
-        Ok(epoch as u64)
+        Ok(stored(generation, epoch))
     }
 }
 
-/// A raise to the record's token epoch `to` against `held`, the greatest
-/// epoch the heads it raises hold, in `tx` (M2 2.3, 3.3): the epoch to raise
-/// them to where `to` is above; none where they hold it already and the
-/// store's takeover row at that epoch, in `took_over`, is `member`'s own
-/// (raised); and below -- or equal with no row of its own there, the token
-/// minted twice for another writer (review-b1-pr2 A-F1, B-3) -- refused as
-/// a fenced commit is, nothing written. The raise of every store that takes
-/// its seat through the record: none mints here.
+/// A token as a head row stores it, either part read below 0 as absent.
+pub fn stored(generation: i32, epoch: i64) -> crate::token::Token {
+    crate::token::Token {
+        generation: u32::try_from(generation).unwrap_or_default(),
+        epoch: u64::try_from(epoch).unwrap_or_default(),
+    }
+}
+
+/// A raise to the record's token `to` against `held`, the greatest token
+/// the heads it raises hold, compared generation then epoch (M2 3.1, 3.3),
+/// in `tx`: the token to raise them to, as stored, where `to` is above;
+/// none where they hold it already and the store's takeover row at that
+/// epoch, in `took_over`, is `member`'s own (raised); and below -- or equal
+/// with no row of its own there, the token minted twice for another writer
+/// (review-b1-pr2 A-F1, B-3) -- refused as a fenced commit is, nothing
+/// written. The raise of every store that takes its seat through the
+/// record: none mints here.
 pub fn to_token(
     tx: &mut postgres::Transaction<'_>,
-    to: u64,
-    held: i64,
+    to: crate::token::Token,
+    held: crate::token::Token,
     took_over: &str,
     member: &str,
-) -> Result<Option<i64>, postgres::Error> {
-    let to = i64::try_from(to).unwrap_or(i64::MAX);
+) -> Result<Option<(i32, i64)>, postgres::Error> {
+    let stored = (
+        i32::try_from(to.generation).unwrap_or(i32::MAX),
+        i64::try_from(to.epoch).unwrap_or(i64::MAX),
+    );
     let refused = |tx: &mut postgres::Transaction<'_>, why: &str| {
-        let said = format!("{FENCED} (this writer's {to}, {why})").replace('\'', "''");
+        let said = format!(
+            "{FENCED} (this writer's {} at generation {}, {why})",
+            to.epoch, to.generation
+        )
+        .replace('\'', "''");
         tx.batch_execute(&format!(
             "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
                 MESSAGE = '{said}';
@@ -664,13 +755,22 @@ pub fn to_token(
         ))
     };
     if held > to {
-        refused(tx, &format!("the partition's {held}"))?;
+        refused(
+            tx,
+            &format!(
+                "the partition's {} at generation {}",
+                held.epoch, held.generation
+            ),
+        )?;
     }
     if held == to {
         let own = tx
             .query_opt(
-                &format!("SELECT 1 FROM {took_over} WHERE epoch = $1 AND member = $2 LIMIT 1"),
-                &[&to, &member],
+                &format!(
+                    "SELECT 1 FROM {took_over}
+                      WHERE generation = $1 AND epoch = $2 AND member = $3 LIMIT 1"
+                ),
+                &[&stored.0, &stored.1, &member],
             )?
             .is_some();
         if !own {
@@ -680,7 +780,7 @@ pub fn to_token(
             )?;
         }
     }
-    Ok((held < to).then_some(to))
+    Ok((held < to).then_some(stored))
 }
 
 /// Refuse a raise with no token in `tx`, by name ([`crate::seat::MINTS_NONE`]),

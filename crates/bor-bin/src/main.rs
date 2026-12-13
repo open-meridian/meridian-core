@@ -106,11 +106,23 @@ fn run() -> Result<(), String> {
             // Its writer groups' seats in the ownership record, seeded last
             // from this database's heads (M2 2.5): the conductor's migrate,
             // which made the record's functions, ran before.
-            return meridian_member::record::seed_groups("bor", |count| {
+            // Then its heads still at generation 0 stamped with the
+            // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
+            let generation = meridian_member::record::seed_groups("bor", |count| {
                 PostgresStore::connect(&url, 1)
                     .and_then(|store| store.seed_epochs(count))
                     .map_err(|failed| failed.to_string())
-            });
+            })?;
+            if let Some(generation) = generation {
+                PostgresStore::connect(&url, 1)
+                    .and_then(|store| store.stamp_generation(generation))
+                    .map_err(|failed| {
+                        format!(
+                            "the heads could not be stamped with generation {generation}: {failed}"
+                        )
+                    })?;
+            }
+            return Ok(());
         }
         Some("rebuild") => {
             // The projections made again from the journal alone (W9.8): what

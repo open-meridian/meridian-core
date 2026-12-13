@@ -11,7 +11,7 @@ pub(super) fn client(url: &str) -> postgres::Client {
 
 /// A raise from the generation the record holds now, as a caller that has
 /// just read it.
-fn raise(
+pub(super) fn raise(
     client: &mut postgres::Client,
     cause: &str,
     restore_id: Option<&str>,
@@ -958,7 +958,7 @@ pub(super) fn seed(
 type Read<'a> = (Option<&'a str>, i64);
 
 /// `ownership_take_seat(..)`: the token (generation, epoch) it answers.
-fn take(
+pub(super) fn take(
     client: &mut postgres::Client,
     store: &str,
     writer_group: i32,

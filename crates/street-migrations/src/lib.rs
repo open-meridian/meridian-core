@@ -92,4 +92,10 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "writer_took_over",
         sql: include_str!("../migrations/0014_writer_took_over.sql"),
     },
+    // Each takeover a token's (M2 3.1, 2.4, 6.4; review-b1-pr2 A-F1).
+    Migration {
+        version: 15,
+        name: "takeover_token",
+        sql: include_str!("../migrations/0015_takeover_token.sql"),
+    },
 ];

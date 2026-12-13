@@ -116,8 +116,8 @@ impl PostgresStore {
     /// it serves (step 3a; ruling 1060).
     pub fn adopt(&self) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.adopt(&mut *conn).map_err(unavailable)?;
-        Ok(self.fence.adopt_once(epoch))
+        let token = CHANGES.adopt(&mut *conn).map_err(unavailable)?;
+        Ok(self.fence.adopt_once_token(token).epoch)
     }
 
     /// Take the store over: raise its epoch, record who took it over and
@@ -125,9 +125,9 @@ impl PostgresStore {
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
-        self.fence.adopt(epoch);
-        Ok(epoch)
+        let token = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
+        self.fence.adopt_token(token);
+        Ok(token.epoch)
     }
 
     /// The epoch this writer commits under; 0 before it adopts one.
@@ -298,10 +298,10 @@ impl PostgresStore {
         conn: &mut postgres::Client,
         run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let epoch = self.fence.epoch();
+        let token = self.fence.token();
         transaction::write(conn, unavailable, |tx| {
             CHANGES
-                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .prepare(&mut **tx, token, meridian_changes::now_ns())
                 .map_err(unavailable)?;
             run(tx)
         })
@@ -2780,7 +2780,9 @@ pub fn apply_each(
         // again resumes rather than repeats.
         transaction::write(&mut *client, unavailable, |tx| {
             let at_ns = clock.now_ns();
-            CHANGES.prepare(&mut **tx, 0, at_ns).map_err(unavailable)?;
+            CHANGES
+                .prepare(&mut **tx, meridian_changes::token::Token::default(), at_ns)
+                .map_err(unavailable)?;
             tx.batch_execute(migration.sql).map_err(unavailable)?;
             CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
             migrations::record(tx, migration, at_ns)?;

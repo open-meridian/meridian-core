@@ -560,14 +560,16 @@ pub fn now_ns() -> i64 {
     CLOCK.get().map_or(0, |clock| clock.now_ns())
 }
 
-/// A writer's fencing token (Kleppmann's): the epoch it adopted when it
-/// started writing. The store that is the record checks it against the
-/// partition's head row under the lock each commit already takes; a takeover
-/// raises the head row's, and a deposed writer's next commit fails.
+/// A writer's fencing token (Kleppmann's): the token, `(generation, epoch)`
+/// compared in order (M2 3.1), it adopted when it started writing. The store
+/// that is the record checks it against the partition's head row under the
+/// lock each commit already takes; a takeover raises the head row's, and a
+/// deposed writer's next commit fails. The two parts are held together, so
+/// no compare reads one part of a token and the other of the next.
 #[derive(Debug, Default)]
 pub struct Fence {
-    /// 0 until adopted.
-    epoch: AtomicU64,
+    /// Absent (0, 0) until adopted.
+    token: std::sync::Mutex<token::Token>,
     /// Told to stop, and committing nothing more ([`Fence::stop`]).
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -575,9 +577,16 @@ pub struct Fence {
 impl Fence {
     pub const fn new() -> Self {
         Self {
-            epoch: AtomicU64::new(0),
+            token: std::sync::Mutex::new(token::Token {
+                generation: 0,
+                epoch: 0,
+            }),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, token::Token> {
+        self.token.lock().unwrap_or_else(|held| held.into_inner())
     }
 
     /// Commit nothing more under this fence: every commit from here is
@@ -598,16 +607,28 @@ impl Fence {
 
     /// The epoch adopted; 0 if none yet.
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
+        self.held().epoch
     }
 
-    /// Adopt `epoch`: what a writer does at start, and after it takes over.
+    /// The token adopted, both parts; absent (0, 0) if none yet.
+    pub fn token(&self) -> token::Token {
+        *self.held()
+    }
+
+    /// Adopt `epoch` at the generation held: a store whose heads carry no
+    /// generation (the in-memory stores), and a sole member's own raise.
     pub fn adopt(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::SeqCst);
+        self.held().epoch = epoch;
     }
 
-    /// Adopt `epoch`, which this writer raised in the transaction `commit`
-    /// commits, before that commit can be read; where it fails, the epoch
+    /// Adopt `token`, both parts: what a writer does at start, from its
+    /// head, and after it takes over, from the record's answer.
+    pub fn adopt_token(&self, token: token::Token) {
+        *self.held() = token;
+    }
+
+    /// Adopt `token`, which this writer raised in the transaction `commit`
+    /// commits, before that commit can be read; where it fails, the token
     /// held before is kept (PR CI 44283011761). A commit of this writer's
     /// own that waits behind the raise's locks reads the raised head row
     /// the moment it lands: adopted only after, that commit was refused as
@@ -615,62 +636,81 @@ impl Fence {
     /// raise.
     pub fn adopt_committing<T, E>(
         &self,
-        epoch: u64,
+        token: token::Token,
         commit: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let before = self.epoch.swap(epoch, Ordering::SeqCst);
+        let before = std::mem::replace(&mut *self.held(), token);
         let committed = commit();
         if committed.is_err() {
-            let _ = self
-                .epoch
-                .compare_exchange(epoch, before, Ordering::SeqCst, Ordering::SeqCst);
+            let mut held = self.held();
+            if *held == token {
+                *held = before;
+            }
         }
         committed
     }
 
-    /// Adopt `epoch` where nothing was adopted yet, and answer the one held.
+    /// Adopt `epoch` where nothing was adopted yet, and answer the epoch
+    /// held ([`Fence::adopt_once_token`] at the generation held).
     pub fn adopt_once(&self, epoch: u64) -> u64 {
-        match self
+        let generation = self.held().generation;
+        self.adopt_once_token(token::Token { generation, epoch })
             .epoch
-            .compare_exchange(0, epoch, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => epoch,
-            Err(held) => held,
+    }
+
+    /// Adopt `token` where nothing was adopted yet, and answer the one held.
+    pub fn adopt_once_token(&self, token: token::Token) -> token::Token {
+        let mut held = self.held();
+        if held.epoch == 0 {
+            *held = token;
         }
+        *held
+    }
+
+    /// [`Fence::compare_token`] against a head that holds only an epoch, at
+    /// the generation this writer holds: the in-memory stores'.
+    pub fn compare(&self, head_epoch: u64) -> Result<Admitted, Fenced> {
+        let generation = self.held().generation;
+        self.compare_token(token::Token {
+            generation,
+            epoch: head_epoch,
+        })
     }
 
     /// The compare a commit makes under the head row's lock (M2 3.3), this
-    /// writer's epoch against the head's `head_epoch`: lower than the head,
-    /// refused, nothing written, and said to the process ([`fenced_seen`]),
-    /// whose member steps down; equal, it passes ([`Admitted::Held`]);
-    /// higher, the caller raises the head to this writer's epoch in the
-    /// same transaction and passes ([`Admitted::Raises`]). Sound because a
-    /// writer holds only an epoch the record answered for its seat, and
-    /// those only grow: one higher than the head's is genuine and newer.
-    /// Under the eager takeover (4.1) the raise is the backstop, for a head
-    /// the takeover did not reach. A writer told to stop passes nothing.
-    pub fn compare(&self, head_epoch: u64) -> Result<Admitted, Fenced> {
-        let mine = self.epoch();
+    /// writer's token against the head's `head`, generation then epoch:
+    /// lower than the head, refused, nothing written, and said to the
+    /// process ([`fenced_seen`]), whose member steps down; equal, it passes
+    /// ([`Admitted::Held`]); higher, the caller raises the head to this
+    /// writer's token in the same transaction and passes
+    /// ([`Admitted::Raises`], its epoch; [`Fence::token`] the whole). Sound
+    /// because a writer holds only a token the record answered for its
+    /// seat, and those only grow: one higher than the head's is genuine and
+    /// newer. Under the eager takeover (4.1) the raise is the backstop, for
+    /// a head the takeover did not reach. A writer told to stop passes
+    /// nothing.
+    pub fn compare_token(&self, head: token::Token) -> Result<Admitted, Fenced> {
+        let mine = self.token();
         if self.stopped() {
             return Err(Fenced {
                 mine: Fenced::STOPPED,
-                head: head_epoch,
+                head: head.epoch,
             });
         }
-        match mine.cmp(&head_epoch) {
+        match mine.cmp(&head) {
             std::cmp::Ordering::Equal => Ok(Admitted::Held),
-            std::cmp::Ordering::Greater if mine != 0 => Ok(Admitted::Raises(mine)),
+            std::cmp::Ordering::Greater if mine.epoch != 0 => Ok(Admitted::Raises(mine.epoch)),
             std::cmp::Ordering::Greater => Err(Fenced {
-                mine,
-                head: head_epoch,
+                mine: mine.epoch,
+                head: head.epoch,
             }),
             std::cmp::Ordering::Less => {
-                if mine != 0 {
+                if mine.epoch != 0 {
                     FENCED_SEEN.store(true, Ordering::SeqCst);
                 }
                 Err(Fenced {
-                    mine,
-                    head: head_epoch,
+                    mine: mine.epoch,
+                    head: head.epoch,
                 })
             }
         }

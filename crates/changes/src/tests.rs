@@ -136,17 +136,51 @@ fn a_fence_admits_its_own_epoch_and_refuses_a_newer_one() {
 fn a_fence_holds_its_own_raise_while_it_commits_and_keeps_its_epoch_where_it_fails() {
     let fence = Fence::new();
     fence.adopt(3);
-    let held = fence.adopt_committing(4, || Ok::<u64, ()>(fence.epoch()));
+    let held = fence.adopt_committing(at(4), || Ok::<u64, ()>(fence.epoch()));
     assert_eq!(held, Ok(4), "the raise is the epoch while it commits");
     assert_eq!(fence.epoch(), 4);
     assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
-    assert_eq!(fence.adopt_committing(5, || Err::<(), ()>(())), Err(()));
+    assert_eq!(fence.adopt_committing(at(5), || Err::<(), ()>(())), Err(()));
     assert_eq!(fence.epoch(), 4, "a raise not committed is not the epoch");
-    let _ = fence.adopt_committing(6, || {
+    let _ = fence.adopt_committing(at(6), || {
         fence.adopt(7);
         Err::<(), ()>(())
     });
     assert_eq!(fence.epoch(), 7, "an epoch adopted since is kept");
+}
+
+/// A token at generation 0 and `epoch`.
+fn at(epoch: u64) -> crate::token::Token {
+    crate::token::Token {
+        generation: 0,
+        epoch,
+    }
+}
+
+/// M2 3.1, 3.3 (review-b1-pr2 A-F1): a fence compares its token with the
+/// head's generation first, then epoch: a later generation beats any epoch
+/// of an earlier one, both ways.
+#[test]
+fn a_fence_compares_the_generation_before_the_epoch() {
+    use crate::token::Token;
+    let fence = Fence::new();
+    fence.adopt_token(Token {
+        generation: 3,
+        epoch: 41,
+    });
+    let head = |generation, epoch| Token { generation, epoch };
+    assert_eq!(fence.compare_token(head(3, 41)), Ok(crate::Admitted::Held));
+    assert_eq!(
+        fence.compare_token(head(2, 90)),
+        Ok(crate::Admitted::Raises(41)),
+        "an earlier generation's head is below, whatever its epoch"
+    );
+    assert!(
+        fence.compare_token(head(4, 1)).is_err(),
+        "a later generation's head refuses, whatever its epoch"
+    );
+    assert!(fence.compare_token(head(3, 42)).is_err());
+    assert_eq!(fence.token(), head(3, 41));
 }
 
 #[test]

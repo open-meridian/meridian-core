@@ -43,7 +43,8 @@ fn a_raise_begun_while_another_is_uncommitted_takes_the_epoch_past_it() {
                 &mut first,
                 &meridian_changes::TookOver::unnamed("the first")
             )
-            .unwrap(),
+            .unwrap()
+            .epoch,
         2,
         "the first raise, not yet committed"
     );
@@ -57,7 +58,7 @@ fn a_raise_begun_while_another_is_uncommitted_takes_the_epoch_past_it() {
             pid_sent.send(own).unwrap();
             let raised = meridian_config::postgres::CHANGES
                 .raise(&mut tx, &meridian_changes::TookOver::unnamed("the second"))
-                .and_then(|epoch| tx.commit().map(|()| epoch));
+                .and_then(|token| tx.commit().map(|()| token.epoch));
             // The database's own words where it refused.
             raised.map_err(|refused| format!("{:?}", refused.as_db_error()))
         })

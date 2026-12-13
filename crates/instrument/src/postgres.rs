@@ -87,6 +87,7 @@ const SCHEMA: &[&str] = &[
     include_str!("../migrations/0015_companies.sql"),
     include_str!("../migrations/0016_change_log.sql"),
     include_str!("../migrations/0017_writer_took_over.sql"),
+    include_str!("../migrations/0018_takeover_token.sql"),
 ];
 
 /// Each of `files` in order. A table one makes is captured before anything
@@ -113,10 +114,9 @@ pub fn schema_files() -> &'static [&'static str] {
 /// migrated, rather than failing later on the first record.
 const NEWEST_TABLE: &str = "instrument_writer_took_over";
 
-/// And the column the newest file adding one adds (0014, contract v28: a
-/// listed series' terms), with its table, which a table check cannot see;
-/// 0015 (contract v28: the company kind) adds tables only.
-const NEWEST_COLUMN: (&str, &str) = ("instrument", "listed_terms");
+/// And the column the newest file adding one adds (0018: each takeover a
+/// token's, M2 3.1), with its table, which a table check cannot see.
+const NEWEST_COLUMN: (&str, &str) = ("instrument_writer_took_over", "generation");
 
 /// Names the schema lock. An arbitrary constant, and it only has to be the same
 /// one in every process that creates this schema.
@@ -209,8 +209,8 @@ impl PostgresStore {
     /// before it serves (step 3a; ruling 1060).
     pub fn adopt(&self) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.adopt(&mut *conn).map_err(unavailable)?;
-        Ok(self.fence.adopt_once(epoch))
+        let token = CHANGES.adopt(&mut *conn).map_err(unavailable)?;
+        Ok(self.fence.adopt_once_token(token).epoch)
     }
 
     /// Take the store over: raise its epoch, record who took it over and
@@ -218,9 +218,9 @@ impl PostgresStore {
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         let mut conn = self.conn()?;
-        let epoch = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
-        self.fence.adopt(epoch);
-        Ok(epoch)
+        let token = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
+        self.fence.adopt_token(token);
+        Ok(token.epoch)
     }
 
     /// The epoch this writer commits under; 0 before it adopts one.
@@ -421,7 +421,11 @@ impl PostgresStore {
                 let now = asset_class::name(class.unwrap_or(AssetClass::Unspecified));
                 let changed = transaction::write(&mut *conn, unavailable, |tx| {
                     CHANGES
-                        .prepare(&mut **tx, 0, clock.now_ns())
+                        .prepare(
+                            &mut **tx,
+                            meridian_changes::token::Token::default(),
+                            clock.now_ns(),
+                        )
                         .map_err(unavailable)?;
                     tx.execute(
                         &format!("UPDATE {table} SET asset_class = $1 WHERE asset_class = $2"),
@@ -578,7 +582,11 @@ impl PostgresStore {
             };
             transaction::write(&mut *conn, unavailable, |tx| {
                 CHANGES
-                    .prepare(&mut **tx, 0, clock.now_ns())
+                    .prepare(
+                        &mut **tx,
+                        meridian_changes::token::Token::default(),
+                        clock.now_ns(),
+                    )
                     .map_err(unavailable)?;
                 Self::write_parts(tx, &record)?;
                 Self::write_version(tx, &entry)
@@ -631,10 +639,10 @@ impl PostgresStore {
         conn: &mut postgres::Client,
         run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let epoch = self.fence.epoch();
+        let token = self.fence.token();
         transaction::write(conn, unavailable, |tx| {
             CHANGES
-                .prepare(&mut **tx, epoch, meridian_changes::now_ns())
+                .prepare(&mut **tx, token, meridian_changes::now_ns())
                 .map_err(unavailable)?;
             run(tx)
         })
