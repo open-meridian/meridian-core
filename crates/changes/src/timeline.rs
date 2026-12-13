@@ -27,6 +27,8 @@ use std::sync::Mutex;
 
 use postgres::GenericClient;
 
+use crate::token::Token;
+
 /// Why a writer raised its epoch on a new database timeline, as its
 /// `WriterTookOver` record says (`TAKEOVER_REASON_DATABASE_TIMELINE`).
 pub const DATABASE_TIMELINE: &str = "the writer's database is on a new timeline";
@@ -184,20 +186,25 @@ impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Watching {
 /// keeps in `head`'s `control` row (`database_identity`), for a writer at
 /// epoch `mine`: kept where it is the first, nothing where it is the same,
 /// and where it is new, `raise` called in the same transaction -- which
-/// raises the epoch, records the takeover and answers the epoch -- and the
-/// new identity kept. `control` names the control row's key column value.
-/// The caller commits.
+/// raises the epoch, records the takeover and answers the token raised to
+/// -- and the new identity kept. `control` names the control row's key
+/// column value. The caller commits.
+///
+/// With what it found and the identity, the token the raise answered,
+/// whole, where it raised: what the writer adopts, both parts from the one
+/// place (review-b1-pr2-r2 R9; M2 2.3) -- never the raise's epoch beside a
+/// generation read somewhere else.
 pub fn follow(
     tx: &mut postgres::Transaction<'_>,
     head: &str,
     control: &str,
     mine: u64,
-    raise: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<u64, postgres::Error>,
-) -> Result<(Timeline, String), postgres::Error> {
+    raise: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<Token, postgres::Error>,
+) -> Result<(Timeline, String, Option<Token>), postgres::Error> {
     let identity = database_identity(tx)?;
     if identity.is_empty() {
         // In recovery: no writer commits here, and nothing is settled.
-        return Ok((Timeline::Same, identity));
+        return Ok((Timeline::Same, identity, None));
     }
     // As it was, with no lock: the same, as it nearly always is, takes none.
     let seen = tx.query_one(
@@ -205,7 +212,7 @@ pub fn follow(
         &[&control],
     )?;
     if seen.get::<_, i64>(0) as u64 == mine && seen.get::<_, String>(1) == identity {
-        return Ok((Timeline::Same, identity));
+        return Ok((Timeline::Same, identity, None));
     }
     let row = tx.query_one(
         &format!("SELECT epoch, database_identity FROM {head} WHERE partition = $1 FOR UPDATE"),
@@ -214,23 +221,23 @@ pub fn follow(
     let epoch = row.get::<_, i64>(0) as u64;
     let kept: String = row.get(1);
     if epoch != mine {
-        return Ok((Timeline::NotMine(epoch), identity));
+        return Ok((Timeline::NotMine(epoch), identity, None));
     }
     if kept == identity {
-        return Ok((Timeline::Same, identity));
+        return Ok((Timeline::Same, identity, None));
     }
-    let found = if kept.is_empty() {
-        Timeline::First
+    let (found, raised) = if kept.is_empty() {
+        (Timeline::First, None)
     } else {
-        let epoch = raise(tx)?;
+        let token = raise(tx)?;
         RAISED.fetch_add(1, Ordering::SeqCst);
-        Timeline::Moved(epoch)
+        (Timeline::Moved(token.epoch), Some(token))
     };
     tx.execute(
         &format!("UPDATE {head} SET database_identity = $1 WHERE partition = $2"),
         &[&identity, &control],
     )?;
-    Ok((found, identity))
+    Ok((found, identity, raised))
 }
 
 /// Whether the database is on another timeline than the one `head`'s

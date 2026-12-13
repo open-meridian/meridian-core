@@ -13357,7 +13357,7 @@ fn t_a_writer_told_to_stop_commits_nothing_beside_its_replacement() {
         .expect("the second commits");
     let refused = first.record(&dataset, row("c"), 30);
     assert!(
-        matches!(&refused, Err(StoreError::Fenced(fenced)) if fenced.mine == meridian_changes::Fenced::STOPPED),
+        matches!(&refused, Err(StoreError::Fenced(fenced)) if fenced.was_stopped()),
         "the first commits nothing more: {refused:?}"
     );
     second
@@ -13765,6 +13765,7 @@ fn a_member_at_the_count_before_a_raise_fences_no_writer_of_group_one_and_every_
             "lake-stale_1",
             meridian_changes::LEASE_FREE,
         )
+        .map_err(|not| not.to_string())
         .and_then(|token| {
             let store = PostgresStore::connect(&url, 2)
                 .unwrap()

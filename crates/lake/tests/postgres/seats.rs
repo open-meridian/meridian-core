@@ -148,7 +148,7 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
         .unwrap();
     meridian_changes::seat::retake_through(
         "lake-seat-test-retake",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Err("seat take refused: another took it".to_string())
         }),
     );
@@ -170,7 +170,7 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
     assert!(refused.to_string().contains("not taken again"), "{refused}");
     meridian_changes::seat::retake_through(
         "lake-seat-test-retake",
-        std::sync::Arc::new(|by: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|by: &meridian_changes::TookOver, _: u64| {
             assert_eq!(by.why, meridian_changes::timeline::DATABASE_TIMELINE);
             Ok(meridian_changes::token::Token {
                 generation: 1,
@@ -211,7 +211,7 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
     );
     meridian_changes::seat::retake_through(
         "lake-seat-test-window",
-        std::sync::Arc::new(move |_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             entered.lock().unwrap().send(()).unwrap();
             released.lock().unwrap().recv().unwrap();
             Ok(meridian_changes::token::Token {
@@ -254,7 +254,9 @@ fn a_seated_lake_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         .retaking_as("lake-seat-test-mint");
     meridian_changes::seat::retake_through(
         "lake-seat-test-mint",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| Err("not in this test".to_string())),
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Err("not in this test".to_string())
+        }),
     );
     let refused = writer
         .take_over(&meridian_changes::TookOver::unnamed("a test"))
@@ -318,4 +320,178 @@ fn retention_never_raises_a_pointer_to_the_writers_epoch() {
         meridian_changes::moves::POINTER_EPOCH,
         "the pointer was raised to the writer's epoch"
     );
+}
+
+/// A split's children are made at the parent's token as compared, both
+/// parts (review-b1-pr2-r2 R1; M2 3.3, 4.1 E1): never at generation 0 with
+/// a live epoch, which a deposed writer of the same group, at an earlier
+/// epoch of the parent's generation, would be above and raise.
+#[test]
+fn a_splits_children_take_the_parents_generation_with_its_epoch() {
+    let (url, writer) = isolated("lake-split-generation");
+    let dataset = unique("coinbase-1:live");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let at = |epoch| meridian_changes::TookOver {
+        token: Some(meridian_changes::token::Token {
+            generation: 3,
+            epoch,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    };
+    assert_eq!(writer.take_over(&at(5)).unwrap(), 5);
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &unique("LCL-BTC"), "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    // The deposed writer of the same group, still at (3, 5).
+    let deposed = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(deposed.adopt().unwrap(), 5);
+    let successor = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(successor.take_over(&at(7)).unwrap(), 7);
+    let split = successor
+        .split_partition(&dataset, "admin-1", "a busy dataset", 20)
+        .unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let held: Vec<(i32, i64)> = client
+        .query(
+            "SELECT generation, epoch FROM lake_partition WHERE parent = $1 ORDER BY dataset",
+            &[&dataset],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(held, vec![(3, 7), (3, 7)], "{:?}", split.children);
+    // The deposed writer commits on neither child.
+    for key in ["b", "c", "d", "e"] {
+        let refused = deposed
+            .record(
+                &dataset,
+                vec![close(&dataset, key, &unique("LCL-BTC"), "2026-10-02", 2)],
+                30,
+            )
+            .expect_err("a deposed writer's batch on a child");
+        assert!(
+            refused.to_string().contains(meridian_changes::FENCED),
+            "{refused}"
+        );
+    }
+}
+
+/// Group 1 of two, leading database 1 of two, its own row there at
+/// `(generation, epoch)`: adopted at its start.
+fn leading_database_one(urls: &[Scratch], generation: i32, epoch: i64) -> PostgresStore {
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "INSERT INTO lake_writer_group (writer_group, epoch, origin, generation)
+             VALUES (1, $1, 'a test', $2)
+             ON CONFLICT (writer_group)
+             DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation",
+            &[&epoch, &generation],
+        )
+        .unwrap();
+    PostgresStore::connect(&urls[1], 2)
+        .unwrap()
+        .with_groups(meridian_changes::groups::Groups::new(1, 2).unwrap())
+        .with_databases(2)
+        .in_database(1)
+}
+
+/// R3 (review-b1-pr2-r2-a): the leader's raise of its database's control
+/// head on each look compares tokens, generation then epoch, as its
+/// takeover's does. A deposed leader at an earlier generation and a higher
+/// epoch raises nothing: the head stays the token the record answered its
+/// successor (M2 2.3, 3.3). Before, the epoch alone was compared, and the
+/// head became (g + 1, 9), a token nobody was given.
+#[test]
+fn a_deposed_leaders_look_never_raises_its_databases_control_head_past_a_later_generation() {
+    let urls = two_databases();
+    let deposed = leading_database_one(&urls, 1, 9);
+    assert_eq!(deposed.adopt().unwrap(), 9);
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    // Its successor's takeover, after a raise of the generation: (2, 2).
+    admin
+        .execute(
+            "UPDATE lake_change_head SET generation = 2, epoch = 2 WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let found = deposed.follow_timeline().unwrap();
+    let row = admin
+        .query_one(
+            "SELECT generation, epoch FROM lake_change_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, i32>(0), row.get::<_, i64>(1)),
+        (2, 2),
+        "a deposed leader's look wrote the control head: {found:?}"
+    );
+}
+
+/// R4 (review-b1-pr2-r2-a; ruled 2026-12-13): an epoch a writer adopts at
+/// a later generation, recorded by no takeover there, is recorded as its
+/// own at that generation, though an earlier generation's takeover holds
+/// the same epoch: the two stay two (M2 2.4; decisions/031). Before, the
+/// lookup read the epoch alone and recorded nothing.
+#[test]
+fn an_epoch_the_lake_adopts_at_a_later_generation_is_recorded_beside_the_earlier_ones_takeover() {
+    let urls = two_databases();
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "INSERT INTO lake_writer_took_over
+                (generation, epoch, member, partitions, why, origin, at_ns)
+             VALUES (1, 9, 'the earlier one', '{}', 'a test', 'a test', 1)",
+            &[],
+        )
+        .unwrap();
+    let writer = leading_database_one(&urls, 2, 9);
+    assert_eq!(writer.adopt().unwrap(), 9);
+    let recorded: Vec<(i32, String)> = admin
+        .query(
+            "SELECT generation, why FROM lake_writer_took_over WHERE epoch = 9
+              ORDER BY generation",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (1, "a test".to_string()),
+            (2, meridian_changes::groups::ASSIGNED.to_string())
+        ],
+        "two takeovers at one epoch in two generations stay two"
+    );
+}
+
+/// R4 (ruled 2026-12-13): the migrate's stamp takes the takeovers' rows
+/// with the heads, so none is left at generation 0 beside a live epoch.
+#[test]
+fn the_lakes_stamp_takes_the_takeovers_rows() {
+    let (url, writer) = isolated("lake-stamp-took-over");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    writer
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap();
+    writer.stamp_generation(3).unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let stamped: Vec<(i32, i64)> = admin
+        .query(
+            "SELECT generation, epoch FROM lake_writer_took_over ORDER BY 1, 2",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(stamped, vec![(3, 2)], "the takeover's row stamped");
 }

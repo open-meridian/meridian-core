@@ -816,7 +816,7 @@ fn a_seat_not_retaken_on_a_new_timeline_commits_nothing() {
         .unwrap();
     meridian_changes::seat::retake_through(
         "instrument",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Err("seat take refused: another took it".to_string())
         }),
     );

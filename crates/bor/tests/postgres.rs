@@ -6462,7 +6462,8 @@ async fn a_member_at_the_count_before_a_raise_started_after_it_fences_no_writer_
             &stale_seat,
             "bor-stale_1",
             meridian_changes::LEASE_FREE,
-        )?;
+        )
+        .map_err(|not| not.to_string())?;
         let by = meridian_changes::TookOver {
             token: Some(token),
             ..meridian_changes::TookOver::unnamed(meridian_changes::LEASE_FREE)
@@ -8205,7 +8206,8 @@ async fn a_head_never_written_that_another_groups_takeover_raised_deposes_its_wr
 fn fenced_by(refused: &Result<Vec<u8>, String>, head: u64) -> bool {
     refused.as_ref().is_err_and(|refused| {
         refused.contains(meridian_changes::FENCED)
-            && refused.contains(&format!("the partition's {head})"))
+            && refused.contains("the partition's generation ")
+            && refused.contains(&format!(" epoch {head})"))
     })
 }
 

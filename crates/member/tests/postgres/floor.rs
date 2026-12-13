@@ -427,7 +427,7 @@ fn a_new_control_timeline_is_raised_for_before_the_next_take() {
     );
     // The old holder's own look answers the new identity without raising
     // again: one raise for one timeline.
-    let _ = as_a_member(|| a.take_again("writer-a", "a new database timeline"));
+    let _ = as_a_member(|| a.take_again("writer-a", "a new database timeline", 0));
     assert_eq!(
         generation_and_cause(&url).0,
         3,
@@ -446,7 +446,8 @@ fn an_identity_in_recovery_raises_nothing_and_takes_nothing() {
     let floor = empty_floor();
     let a = conductor_seat(&url, &floor, &Planted::at(""), "conductor-a");
     let refused = as_a_member(|| a.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("no take on a control database with no identity");
+        .expect_err("no take on a control database with no identity")
+        .to_string();
     assert!(refused.contains(IN_RECOVERY), "{refused}");
     assert_eq!(generation_and_cause(&url), (1, None), "nothing raised");
     let held = floor.0 .0.lock().unwrap();
@@ -546,7 +547,8 @@ fn a_read_back_after_a_failover_takes_nothing_at_the_old_generation() {
         look,
     );
     let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("nothing taken at the old generation");
+        .expect_err("nothing taken at the old generation")
+        .to_string();
     assert_eq!(sessions.load(Ordering::SeqCst), 2, "taken, then read back");
     assert!(said.contains("not taken"), "{said}");
     let (generation, _) = generation_and_cause(&url);
@@ -595,7 +597,46 @@ fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
         floor.0 .0.lock().unwrap().raises[0]["database_identity"],
         own.as_str()
     );
-    let second = as_a_member(|| seats.take_again("writer-a", "a new database timeline")).unwrap();
+    let second =
+        as_a_member(|| seats.take_again("writer-a", "a new database timeline", first.epoch))
+            .unwrap();
     assert_eq!(second.generation, 2, "answered: nothing raised again");
     assert_eq!(floor.0 .0.lock().unwrap().raises.len(), 1);
+}
+
+/// review-b1-pr2-r2-b F2: the floor's entry names the identity the raise's
+/// own sessions are on. A take's session that read one identity while the
+/// raise's sessions reach a database of another -- a stale endpoint, a
+/// failover between the look and the raise -- raises nothing, lists
+/// nothing on the floor and takes nothing: the take waits. Before, the
+/// floor said the take's identity was answered by a raise made on another
+/// database.
+#[test]
+fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
+    let url = record_at("another_identity");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let look = Look::at(&url, floor.clone(), "conductor-a".into())
+        .unwrap()
+        .reading_take_identity(|_| Ok("7350000000000000009/00000001".into()));
+    let at = url.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        look,
+    );
+    let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
+        .expect_err("nothing taken")
+        .to_string();
+    assert!(said.contains("7350000000000000009/00000001"), "{said}");
+    assert_eq!(
+        floor.0 .0.lock().unwrap().raises,
+        Vec::<serde_json::Value>::new(),
+        "no entry for an identity the raise's sessions were not on"
+    );
+    assert_eq!(generation_and_cause(&url).0, 1, "nothing raised");
 }

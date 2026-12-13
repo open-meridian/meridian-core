@@ -261,7 +261,7 @@ impl MemoryStore {
         let epoch = self.fence.adopt_once(state.epoch);
         // The compare (M2 3.3): lower refused, equal passes, higher raises.
         if let meridian_changes::Admitted::Raises(to) = self.fence.compare(state.epoch)? {
-            state.epoch = to;
+            state.epoch = to.epoch;
         }
         // An account between its move's close and its open is held, but for
         // the open, which is numbered in its new partition (step 3d).

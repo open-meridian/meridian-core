@@ -18,11 +18,8 @@ mod tests {
             [meridian_changes::FENCED, meridian_changes::STOPPED]
         );
         for fenced in [
-            meridian_changes::Fenced { mine: 3, head: 4 },
-            meridian_changes::Fenced {
-                mine: meridian_changes::Fenced::STOPPED,
-                head: 4,
-            },
+            meridian_changes::Fenced::epochs(3, 4),
+            meridian_changes::Fenced::epochs(meridian_changes::Fenced::STOPPED, 4),
         ] {
             let said = fenced.on_the_bus();
             let (_, _, words) = meridian_bus::read_refusal_status(&said).expect("a status refusal");

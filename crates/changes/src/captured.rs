@@ -177,7 +177,8 @@ impl Spec {
             -- epoch: 0, absent, until the migrate's seed stamps the
             -- record's (2.5) or a takeover raises it.
             ALTER TABLE {head}
-                ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0;
+                ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0
+                    CHECK (generation >= 0);
             -- The database's identity the writer last saw, on the control
             -- row (contract v30, stage C): a new timeline raises the epoch.
             ALTER TABLE {head}
@@ -567,7 +568,7 @@ impl Spec {
         if let Some(retake) = crate::seat::retake_of(self.component) {
             match crate::timeline::moved_from(client, self.head, CONTROL, mine)? {
                 false => {}
-                true => match retake(&by) {
+                true => match retake(&by, mine) {
                     Ok(token) => by.token = Some(token),
                     Err(why) => {
                         return Ok((crate::timeline::Timeline::NotRetaken(why), String::new()))
@@ -578,25 +579,15 @@ impl Spec {
         crate::transaction::write_ending(
             client,
             |failed| failed,
-            |tx| {
-                crate::timeline::follow(tx, self.head, CONTROL, mine, |tx| {
-                    self.raise(tx, &by).map(|token| token.epoch)
-                })
-            },
-            |found, commit| {
-                match &found.0 {
-                    crate::timeline::Timeline::Moved(epoch) => fence.adopt_committing(
-                        crate::token::Token {
-                            generation: by
-                                .token
-                                .map_or(fence.token().generation, |token| token.generation),
-                            epoch: *epoch,
-                        },
-                        || commit.commit(),
-                    ),
-                    _ => commit.commit(),
+            |tx| crate::timeline::follow(tx, self.head, CONTROL, mine, |tx| self.raise(tx, &by)),
+            |(found, identity, raised), commit| {
+                // Its own raise is its token, whole as the raise answered
+                // it, before the raise can be read (R9).
+                match raised {
+                    Some(token) => fence.adopt_committing(token, || commit.commit()),
+                    None => commit.commit(),
                 }?;
-                Ok(found)
+                Ok((found, identity))
             },
         )
     }

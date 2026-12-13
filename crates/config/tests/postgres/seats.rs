@@ -5,7 +5,7 @@
 //! decided across databases (B-2). Round 2: the generation on every head,
 //! compared before the epoch (A-F1; the CTO's check of 2026-12-13).
 
-use super::ownership::{client, head_epochs, raise, seat_now, seed, take};
+use super::ownership::{client, head_epochs, raise, seat_now, seed, take, ExecuteOnly};
 use super::*;
 
 /// M2 4.6 (review-b1-pr2 A-F4, B-1), for the captured stores: while one
@@ -36,7 +36,7 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
     );
     retake_through(
         "conductor",
-        std::sync::Arc::new(move |_: &meridian_changes::TookOver| {
+        std::sync::Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             entered.lock().unwrap().send(()).unwrap();
             released.lock().unwrap().recv().unwrap();
             Ok(Token {
@@ -91,7 +91,9 @@ fn a_seated_writers_raise_with_no_token_mints_nothing() {
     let epoch = store.adopt().unwrap();
     meridian_changes::seat::retake_through(
         "conductor",
-        std::sync::Arc::new(|_: &meridian_changes::TookOver| Err("not in this test".to_string())),
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Err("not in this test".to_string())
+        }),
     );
     let refused = store
         .take_over(&meridian_changes::TookOver::unnamed("a test"))
@@ -428,6 +430,7 @@ fn a_re_take_of_a_seat_the_generations_raise_emptied_takes_it_afresh() {
         &seat,
         "writer-a",
         meridian_changes::timeline::DATABASE_TIMELINE,
+        taken.epoch,
     )
     .expect("a seat nobody holds is taken afresh");
     assert_eq!(again.generation, taken.generation + 1);
@@ -444,7 +447,105 @@ fn a_re_take_of_a_seat_the_generations_raise_emptied_takes_it_afresh() {
         &seat,
         "writer-a",
         meridian_changes::timeline::DATABASE_TIMELINE,
+        again.epoch,
     )
     .expect_err("another member's seat");
-    assert!(refused.contains("another took it"), "{refused}");
+    assert!(refused.refused(), "{refused:?}");
+    assert!(refused.to_string().contains("another took it"), "{refused}");
+}
+
+/// A member deposed before the generation's raise does not retake the seat
+/// the raise cleared (review-b1-pr2-r2 R5; M2 3.2, 4.6 "the owner re-takes
+/// its items"): the raise keeps the seat's epoch, its last holder's, and a
+/// re-take from no holder is taken only at that epoch.
+#[test]
+fn a_member_deposed_before_the_raise_does_not_retake_the_cleared_seat() {
+    let (url, _store) = store_at("own_retake_deposed");
+    let mut record = client(&url);
+    seed(&mut record, "conductor", 1, 0, 1).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "conductor".to_string(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let at = url.to_string();
+    let open = move || Ok(client(&at));
+    let lapsed = "the writer's lease lapsed";
+    let a = meridian_changes::seat::take(&open, &seat, "writer-a", lapsed).expect("a takes");
+    let b = meridian_changes::seat::take(&open, &seat, "writer-b", lapsed).expect("b takes over");
+    raise(
+        &mut record,
+        meridian_changes::generation::CONTROL_TIMELINE,
+        None,
+        i64::from(b.generation) + 1,
+    )
+    .expect("the generation is raised, and every holder cleared");
+    let refused = meridian_changes::seat::take_again(
+        &open,
+        &seat,
+        "writer-a",
+        meridian_changes::timeline::DATABASE_TIMELINE,
+        a.epoch,
+    )
+    .expect_err("deposed before the raise: not the seat's last holder");
+    assert!(refused.refused(), "{refused:?}");
+    assert!(
+        refused
+            .to_string()
+            .starts_with(meridian_changes::seat::REFUSED),
+        "{refused}"
+    );
+    assert_eq!(
+        seat_now(&mut record, "conductor", 0).0,
+        None,
+        "nothing taken"
+    );
+    let again = meridian_changes::seat::take_again(
+        &open,
+        &seat,
+        "writer-b",
+        meridian_changes::timeline::DATABASE_TIMELINE,
+        b.epoch,
+    )
+    .expect("its last holder re-takes it");
+    assert_eq!(again.generation, b.generation + 1);
+}
+
+/// review-b1-pr2-r2-b L1: a login with no EXECUTE on the take took nothing
+/// and wrote nothing, and that is no refusal of the seat -- the record said
+/// nothing of it. Typed so, naming the right it lacks: no member gives its
+/// lease back for it.
+#[test]
+fn a_login_without_execute_on_the_take_is_not_a_seat_refusal() {
+    use meridian_changes::seat::{NotTaken, Seat};
+    let (url, _store) = store_at("own_no_execute_take");
+    let schema = url.name().to_string();
+    let mut record = client(&url);
+    seed(&mut record, "conductor", 1, 0, 1).unwrap();
+    let login = ExecuteOnly::on(&url, &schema);
+    record
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION ownership_take_seat(text, integer, integer, text, bigint,
+                 text, text) FROM {}",
+            login.name
+        ))
+        .unwrap();
+    let seat = Seat {
+        store: "conductor".to_string(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let open = || Ok(login.client());
+    match meridian_changes::seat::take(&open, &seat, "writer-a", "the writer's lease lapsed") {
+        Err(NotTaken::Failed(words)) => assert!(
+            words.contains("EXECUTE"),
+            "the right the login lacks: {words}"
+        ),
+        other => panic!("not made for a right, and no refusal of the seat: {other:?}"),
+    }
+    assert_eq!(
+        seat_now(&mut record, "conductor", 0).0,
+        None,
+        "nothing taken"
+    );
 }

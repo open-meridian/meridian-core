@@ -322,8 +322,9 @@ fn run() -> Result<(), String> {
         // the ownership record's (ruled 2026-11-16; read from the record,
         // the coordinator's ruling of 2026-12-13): a member at the record's
         // count takes it, never one whose take at another count is refused
-        // and who would hold the lease taking nothing; unless nobody takes
-        // it within one lease duration. A look that fails defers too.
+        // and who would hold the lease taking nothing. It never falls
+        // through to a take while the record answers another count; only a
+        // look that fails falls through, after one lease duration.
         let member = match member.seats().cloned() {
             Some(seats) => member.deferring_to_newer(move || seats.newer()),
             None => member,

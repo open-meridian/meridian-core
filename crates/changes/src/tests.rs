@@ -123,7 +123,7 @@ fn a_fence_admits_its_own_epoch_and_refuses_a_newer_one() {
     assert_eq!(fence.adopt_once(4), 3, "adopted once, not twice");
     assert_eq!(fence.compare(3), Ok(crate::Admitted::Held));
     let refused = fence.compare(4).unwrap_err();
-    assert_eq!(refused, Fenced { mine: 3, head: 4 });
+    assert_eq!(refused, Fenced::epochs(3, 4));
     assert!(refused.to_string().starts_with(FENCED));
     fence.adopt(4);
     assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
@@ -172,8 +172,18 @@ fn a_fence_compares_the_generation_before_the_epoch() {
     assert_eq!(fence.compare_token(head(3, 41)), Ok(crate::Admitted::Held));
     assert_eq!(
         fence.compare_token(head(2, 90)),
-        Ok(crate::Admitted::Raises(41)),
-        "an earlier generation's head is below, whatever its epoch"
+        Ok(crate::Admitted::Raises(Token {
+            generation: 3,
+            epoch: 41
+        })),
+        "an earlier generation's head is below, whatever its epoch: the whole token answered (R6)"
+    );
+    let refused = fence.compare_token(head(4, 1)).unwrap_err();
+    assert_eq!((refused.mine, refused.head), (head(3, 41), head(4, 1)));
+    let said = refused.to_string();
+    assert!(
+        said.contains("generation 3 epoch 41") && said.contains("generation 4 epoch 1"),
+        "a refusal names both generations (R8; M2 3.4): {said}"
     );
     assert!(
         fence.compare_token(head(4, 1)).is_err(),
@@ -378,7 +388,7 @@ fn a_fence_stopped_admits_nothing_and_is_no_deposition() {
     assert_eq!(fence.compare(3), Ok(crate::Admitted::Held));
     fence.stop();
     let refused = fence.compare(3).expect_err("stopped: nothing commits");
-    assert_eq!(refused.mine, Fenced::STOPPED);
+    assert!(refused.was_stopped());
     assert!(refused.to_string().contains(STOPPED), "{refused}");
     assert_eq!(fence.epoch(), 3, "its epoch as it was: nothing raised");
 }
@@ -483,13 +493,17 @@ fn a_commit_is_refused_only_where_its_sqlstate_says_nothing_committed() {
 #[test]
 fn a_fence_compares_lower_equal_and_higher() {
     use crate::Admitted;
+    let epoch_raised = |admitted| match admitted {
+        Admitted::Raises(to) => Some(to.epoch),
+        Admitted::Held => None,
+    };
     let fence = Fence::new();
     assert!(fence.compare(3).is_err(), "no epoch adopted");
     fence.adopt(5);
     assert_eq!(fence.compare(5), Ok(Admitted::Held));
-    assert_eq!(fence.compare(4), Ok(Admitted::Raises(5)));
-    assert_eq!(fence.compare(0), Ok(Admitted::Raises(5)));
-    assert_eq!(fence.compare(6), Err(Fenced { mine: 5, head: 6 }));
+    assert_eq!(fence.compare(4).map(epoch_raised), Ok(Some(5)));
+    assert_eq!(fence.compare(0).map(epoch_raised), Ok(Some(5)));
+    assert_eq!(fence.compare(6), Err(Fenced::epochs(5, 6)));
     fence.stop();
     assert!(fence.compare(4).is_err(), "told to stop");
 }
