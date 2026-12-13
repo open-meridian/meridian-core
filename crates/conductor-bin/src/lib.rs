@@ -320,11 +320,17 @@ impl meridian_config::registries::Registries for PlatformRegistries {
         listing: &'a str,
         version: &'a str,
         registry: &'a str,
+        until_ns: i64,
     ) -> meridian_config::registries::Fut<'a, Result<serde_json::Value, String>> {
-        Box::pin(
+        Box::pin(async move {
+            let bound = meridian_conductor::oci::Bound {
+                clock: clock(),
+                until_ns,
+            };
             self.platform
-                .resolve_listed_version(listing, version, registry, now_ns()),
-        )
+                .resolve_listed_version(listing, version, registry, now_ns(), Some(&bound))
+                .await
+        })
     }
 
     fn copy<'a>(
@@ -333,8 +339,17 @@ impl meridian_config::registries::Registries for PlatformRegistries {
         token: &'a str,
         digest: &'a str,
         repository: &'a str,
+        until_ns: i64,
     ) -> meridian_config::registries::Fut<'a, Result<Vec<String>, String>> {
-        Box::pin(self.oci.copy(pull_from, token, digest, repository))
+        Box::pin(async move {
+            let bound = meridian_conductor::oci::Bound {
+                clock: clock(),
+                until_ns,
+            };
+            self.oci
+                .copy(pull_from, token, digest, repository, &bound)
+                .await
+        })
     }
 
     fn referrers<'a>(

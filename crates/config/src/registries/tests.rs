@@ -17,6 +17,10 @@ pub(crate) fn digest(n: u8) -> String {
     format!("sha256:{}", format!("{n:02x}").repeat(32))
 }
 
+/// The plugin harnesses' clock: the stand-in's held copy ends at what is
+/// left of its bound by it.
+pub(crate) const NOW_NS: i64 = 1_792_200_000_000_000_000;
+
 struct At(i64);
 impl Clock for At {
     fn now_ns(&self) -> i64 {
@@ -31,6 +35,49 @@ pub(crate) struct Platform {
     pub(crate) resolution: Mutex<Value>,
     pub(crate) referrers: Mutex<Vec<String>>,
     pub(crate) asked: Mutex<Vec<String>>,
+    /// A copy held until a permit is added (v32 item 20's tests); none
+    /// held where empty.
+    pub(crate) copy_held: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// A copy that fails, in these words.
+    pub(crate) copy_fails: Mutex<Option<String>>,
+    /// How many copies were dropped before they ended: cancelled.
+    pub(crate) copies_cancelled: Arc<std::sync::atomic::AtomicUsize>,
+    /// A resolve that stalls (review-d4-pr1 F7): it ends at what is left
+    /// of the bound it was given, as the platform client's attempts do.
+    pub(crate) resolve_stalls: std::sync::atomic::AtomicBool,
+}
+
+/// A copy's future, counted as cancelled where it is dropped unfinished.
+struct Unfinished(Arc<std::sync::atomic::AtomicUsize>, bool);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Platform {
+    /// Each copy held until [`Platform::release_copies`].
+    pub(crate) fn hold_copies(&self) {
+        *self.copy_held.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    pub(crate) fn release_copies(&self) {
+        if let Some(held) = self.copy_held.lock().unwrap().as_ref() {
+            held.add_permits(1000);
+        }
+    }
+
+    pub(crate) fn copies_asked(&self) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| asked.starts_with("copy "))
+            .count()
+    }
 }
 
 /// The stand-in plugin's one section, which its declaration names by
@@ -111,6 +158,10 @@ impl Platform {
             resolution: Mutex::new(resolution),
             referrers: Mutex::new(referrers),
             asked: Mutex::new(Vec::new()),
+            copy_held: Mutex::new(None),
+            copy_fails: Mutex::new(None),
+            copies_cancelled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            resolve_stalls: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -129,13 +180,27 @@ impl Registries for Platform {
         listing: &'a str,
         version: &'a str,
         registry: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Value, String>> {
         self.asked
             .lock()
             .unwrap()
             .push(format!("resolve {listing} {version} {registry}"));
         let answer = self.resolution.lock().unwrap().clone();
-        Box::pin(async move { Ok(answer) })
+        let stalls = self
+            .resolve_stalls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if stalls {
+                // At most 5 s here, a bound or none.
+                let left = until_ns.saturating_sub(NOW_NS);
+                let left = std::time::Duration::from_nanos(u64::try_from(left).unwrap_or(0))
+                    .min(std::time::Duration::from_secs(5));
+                tokio::time::sleep(left).await;
+                return Err("the resolve passed its bound, the install's".into());
+            }
+            Ok(answer)
+        })
     }
     fn copy<'a>(
         &'a self,
@@ -143,13 +208,35 @@ impl Registries for Platform {
         _token: &'a str,
         digest: &'a str,
         repository: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Vec<String>, String>> {
         self.asked
             .lock()
             .unwrap()
             .push(format!("copy {from}@{digest} into {repository}"));
         let answer = self.referrers.lock().unwrap().clone();
-        Box::pin(async move { Ok(answer) })
+        let held = self.copy_held.lock().unwrap().clone();
+        let fails = self.copy_fails.lock().unwrap().clone();
+        let mut unfinished = Unfinished(Arc::clone(&self.copies_cancelled), false);
+        Box::pin(async move {
+            // A held copy is the stalled request: it ends at what is left
+            // of the bound by the harness's clock, as the OCI client's
+            // per-request limit ends it.
+            if let Some(held) = held {
+                let left = until_ns.saturating_sub(NOW_NS);
+                let left = std::time::Duration::from_nanos(u64::try_from(left).unwrap_or(0));
+                if tokio::time::timeout(left, held.acquire()).await.is_err() {
+                    return Err(
+                        "the copy passed its bound; what was in flight was cancelled".into(),
+                    );
+                }
+            }
+            unfinished.1 = true;
+            match fails {
+                Some(why) => Err(why),
+                None => Ok(answer),
+            }
+        })
     }
     fn referrers<'a>(
         &'a self,
@@ -285,7 +372,10 @@ async fn a_version_is_fetched_verified_and_named_by_its_listing() {
     let platform = Platform::new();
     let held = hold(&platform);
     held.pull().await.unwrap();
-    let fetched = held.fetch(LISTING, "1.4.0", "community").await.unwrap();
+    let fetched = held
+        .fetch(LISTING, "1.4.0", "community", i64::MAX)
+        .await
+        .unwrap();
     let metadata = fetched.version.metadata.clone().unwrap();
     assert_eq!(
         metadata.name, LISTING,
@@ -434,7 +524,10 @@ async fn each_check_that_fails_refuses_the_version_naming_it() {
         spoil(&platform);
         let held = hold(&platform);
         held.pull().await.unwrap();
-        let refused = held.fetch(LISTING, "1.4.0", "").await.unwrap_err();
+        let refused = held
+            .fetch(LISTING, "1.4.0", "", i64::MAX)
+            .await
+            .unwrap_err();
         assert!(refused.contains(says), "{case}: {refused}");
     }
 }
@@ -466,7 +559,10 @@ async fn a_verified_version_s_roles_are_its_review_s() {
     }
     let held = hold(&platform);
     held.pull().await.unwrap();
-    let fetched = held.fetch(LISTING, "1.4.0", "verified").await.unwrap();
+    let fetched = held
+        .fetch(LISTING, "1.4.0", "verified", i64::MAX)
+        .await
+        .unwrap();
     assert_eq!(fetched.version.metadata.unwrap().roles, ["custody"]);
 }
 
@@ -756,7 +852,7 @@ async fn a_registry_this_deployment_does_not_take_is_refused_at_install() {
     let platform = Platform::new();
     let held = hold(&platform).taking(vec!["Verified ".into()]);
     held.pull().await.unwrap();
-    let Err(refused) = held.fetch(LISTING, "1.4.0", "community").await else {
+    let Err(refused) = held.fetch(LISTING, "1.4.0", "community", i64::MAX).await else {
         panic!("a registry not taken was fetched");
     };
     assert!(

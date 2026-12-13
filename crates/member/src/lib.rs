@@ -11,6 +11,7 @@
 //! sitting, which is the point of them being separate.
 
 pub mod broker;
+pub mod floor;
 pub mod launched;
 pub mod lease;
 pub mod member;

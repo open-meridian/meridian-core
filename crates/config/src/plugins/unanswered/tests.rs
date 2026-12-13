@@ -429,6 +429,8 @@ async fn a_move_whose_answer_is_lost_after_its_workload_is_made_is_launched_agai
     upload(&h.bus).await;
     launch(&h.bus, "first").await.unwrap();
     registry::pull(&h).await;
+    // Installed first (v32 item 20), then the move.
+    registry::install(&h, "1.4.0").await.unwrap();
     cluster.lose_create.store(true, Ordering::SeqCst);
     let lost = ask::<_, PluginLaunch>(
         &h.bus,

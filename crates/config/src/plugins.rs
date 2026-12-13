@@ -107,6 +107,8 @@ struct Plugins {
     registries: Option<Arc<crate::registries::Hold>>,
     /// The starter packs whose install is under way (W8.18, v28).
     packs: packs::Jobs,
+    /// The single installs under way (v32 item 20).
+    installs: installs::Installs,
     /// What the deployment says an instance of several pods may run under
     /// (step 3d; the resilience spec's section 7; checkpoint 5, item 30).
     several: Several,
@@ -140,6 +142,7 @@ impl Several {
 }
 
 mod catalogue;
+mod installs;
 pub mod packs;
 mod registry;
 pub use registry::{
@@ -1658,10 +1661,13 @@ pub fn serve_plugins_on(
         local,
         registries,
         packs: packs::Jobs::default(),
+        installs: installs::Installs::default(),
         several,
     });
-    // A pack install a restart interrupted, carried on (616).
+    // A pack install a restart interrupted, carried on (616), and each
+    // single install (v32 item 20).
     plugins.resume_pack_jobs();
+    plugins.resume_installs();
     answer_on(
         &bus,
         &plugins,
@@ -1672,15 +1678,17 @@ pub fn serve_plugins_on(
         ),
         |plugins, request, _| plugins.list_registry_plugins(request),
     );
+    // A job of its own (v32 item 20): answered at once with the job.
+    let installing = Arc::clone(&plugins);
     answer_on(
         &bus,
         &plugins,
         INSTALL_PLUGIN,
         (
             "meridian.v1.InstallPluginRequest",
-            "meridian.v1.PluginVersion",
+            "meridian.v1.PluginInstall",
         ),
-        |plugins, request, envelope| plugins.install(request, envelope),
+        move |_, request, envelope| installing.install(request, envelope),
     );
     answer_on(
         &bus,
