@@ -5616,16 +5616,50 @@ def mint_faults(feed):
     return broken
 
 
+# Where a store logs each takeover in its control log, in the raise's own
+# transaction (contract v30, stage D): the log's table, and what picks its
+# control partition. The book's raise logs none there (its control records
+# are sent after it).
+TAKEOVER_LOGS = {
+    "config": ("config_change", "c.partition = 'control' and "),
+    "street": ("street_change", "c.partition = 'control' and "),
+    "instrument": ("instrument_change", "c.partition = 'control' and "),
+    "lake": ("lake_control_change", ""),
+}
+
+
+def takeovers_recorded_sql(store):
+    """The read `takeovers_recorded` makes: one line, each takeover as
+    `generation|epoch|at_ns|recorded|member`, `recorded` empty where no
+    control record is the takeover's."""
+    generation = "coalesce((to_jsonb(t)->>'generation')::int, 0)"
+    recorded = "null::bigint"
+    if store in TAKEOVER_LOGS:
+        table, control = TAKEOVER_LOGS[store]
+        # The record is written with the takeover's own stamp, in its
+        # transaction. Not by its epoch: a lake writer group that does not
+        # hold the control partition logs under the control head's epoch.
+        recorded = (f"(select min(c.sequence) from {table} c where {control}"
+                    f"c.kind = 'meridian.v1.WriterTookOver' and c.committed_at_ns = t.at_ns)")
+    return (f"select coalesce(string_agg(g || '|' || epoch || '|' || at_ns || '|' || coalesce(recorded::text, '') || '|' || "
+            f"member, ';' order by recorded nulls first, at_ns, g, epoch), '') "
+            f"from (select {generation} as g, t.epoch, t.at_ns, t.member, {recorded} as recorded "
+            f"from {store}_writer_took_over t) r")
+
+
 def takeovers_recorded(store, pod):
     """One database's record of `store`'s takeovers, `(generation, epoch,
-    at_ns, member)`, in the order they were recorded: a takeover is
-    recorded by its whole token (review-b1-pr2-r2-a R4). Generation 0 where
-    the table holds none yet (a release before the token)."""
-    said = psql(f"select coalesce(string_agg(coalesce((to_jsonb(t)->>'generation')::int, 0) || '|' || epoch || '|' || "
-                f"at_ns || '|' || member, ';' order by at_ns, coalesce((to_jsonb(t)->>'generation')::int, 0), epoch), '') "
-                f"from {store}_writer_took_over t", pod=pod)
-    return [(int(generation), int(epoch), int(at_ns), member)
-            for generation, epoch, at_ns, member in (row.split("|", 3) for row in filter(None, said.split(";")))]
+    at_ns, member, recorded)`: a takeover is recorded by its whole token
+    (review-b1-pr2-r2-a R4). Generation 0 where the table holds none yet (a
+    release before the token). `recorded` is the sequence of the takeover's
+    record in the store's control log, written in the raise's own
+    transaction under the control head's lock: the order the store recorded
+    its takeovers in. None where the store logs none there (the book) or
+    the takeover is older than the log. In that order, those with none
+    first by their stamps."""
+    said = psql(takeovers_recorded_sql(store), pod=pod)
+    return [(int(generation), int(epoch), int(at_ns), member, int(recorded) if recorded else None)
+            for generation, epoch, at_ns, recorded, member in (row.split("|", 4) for row in filter(None, said.split(";")))]
 
 
 def held_no_lease(at_ns, shapes=None):
@@ -5656,7 +5690,8 @@ def token_said(generation, epoch):
 
 def takeover_faults(took, seats, lone=held_no_lease):
     """What a store's takeovers break, nothing where they hold. `took` is
-    each of its databases' takeovers, `(generation, epoch, at_ns, member)`;
+    each of its databases' takeovers, `(generation, epoch, at_ns, member)`
+    and, where its store logs them, `recorded` (`takeovers_recorded`);
     `seats` its seats' changes in the ownership record (`seat_changes`),
     None where the database holds no record; `lone(at_ns)` whether its
     members may have held no lease then (`held_no_lease`).
@@ -5680,34 +5715,41 @@ def takeover_faults(took, seats, lone=held_no_lease):
       leases is a self-minted epoch, named. A seat taken at the same epoch
       and another generation excuses neither;
     - each seat's tokens rising in the record, and each writer group's
-      takeovers rising in the order they were stamped, the seats' takes
-      among themselves and the sole members' raises among themselves.
+      takeovers rising in the order they were recorded.
     A seat taken with no takeover recorded is allowed: the taker ended
     before its store raised, and the next take is above it.
 
-    A takeover's `at_ns` is when its take began, not when it was recorded,
-    and no store keeps the order it recorded them in. A member that takes
-    its seat stamps where it won its lease, then takes through the record
-    and raises its store; a sole member stamps just before its own raise.
-    Until PR CI 49168594006 every takeover was held to the greatest token
-    stamped before it: there three ha members won their leases while the
-    database was switching and raised their stores 2.4 to 3.3 seconds
-    later, and the tolerant members still running raised theirs, one past
-    their heads, in between -- recorded first and stamped second. So a
-    take and a sole raise are not ordered by their stamps, either way
-    round (a known gap: a sole raise recorded below a take before it is
-    not named here). What still holds of a sole raise is asked above, one
-    past the takeover before it with no lease held, and of its commits by
-    the change log's own order (`properties`)."""
+    The order a store recorded its takeovers in is its control log's: each
+    row's `recorded` (`takeovers_recorded`), where it holds one. A
+    takeover's `at_ns` is not that order: it is when the take began. A
+    member that takes its seat stamps where it won its lease, then takes
+    through the record and raises its store; a sole member stamps just
+    before its own raise. Until PR CI 49168594006 every takeover was held
+    to the greatest token stamped before it: there three ha members won
+    their leases while the database was switching and raised their stores
+    2.4 to 3.3 seconds later, and the tolerant members still running raised
+    theirs, one past their heads, in between -- recorded first and stamped
+    second.
+
+    A known gap, where a row holds no `recorded` (the book, whose raise
+    logs no record in its transaction; a takeover older than the control
+    log; rows given without one): those are ordered by their stamps, the
+    seats' takes among themselves and the sole members' raises among
+    themselves, and a take against a sole raise is not ordered, either way
+    round. So there a sole raise recorded below a take before it is not
+    named here; what still holds of it is asked above, one past the
+    takeover before it with no lease held, and of its commits by the change
+    log's own order (`properties`). Rows with a `recorded` and rows with
+    none are not ordered against each other."""
     broken = []
-    every = sorted({(generation, epoch) for rows in took.values() for generation, epoch, _, _ in rows})
+    every = sorted({(row[0], row[1]) for rows in took.values() for row in rows})
     epochs = sorted({epoch for _, epoch in every})
     at_of = {}
     for rows in took.values():
-        for generation, epoch, at_ns, _ in rows:
+        for generation, epoch, at_ns, *_ in rows:
             at_of[(generation, epoch)] = min(at_ns, at_of.get((generation, epoch), at_ns))
     for d, rows in sorted(took.items()):
-        tokens = [(generation, epoch) for generation, epoch, _, _ in rows]
+        tokens = [(row[0], row[1]) for row in rows]
         twice = sorted({token for token in tokens if tokens.count(token) > 1})
         if twice:
             broken.append(f"database {d} records two takeovers at {', '.join(token_said(*token) for token in twice)}")
@@ -5730,12 +5772,21 @@ def takeover_faults(took, seats, lone=held_no_lease):
                               f"{token_said(*token)} in the record")
             last[group] = token
     for d, rows in sorted(took.items()):
+        logged = sorted((row for row in rows if len(row) > 4 and row[4] is not None), key=lambda row: row[4])
+        stamped = [row for row in rows if len(row) < 5 or row[4] is None]
         last = {}
-        for generation, epoch, _, member in rows:
+        for at, row in enumerate(logged + stamped):
+            generation, epoch, member = row[0], row[1], row[3]
             token = (generation, epoch)
-            # A seat's take by its writer group; a sole member's raise
-            # apart, with the takeovers of a database that holds no record.
-            among = group_of.get(token, "sole")
+            if at < len(logged):
+                # In the order the store recorded them: every takeover of a
+                # writer group, a sole member's raise with the first's.
+                among = ("recorded", group_of.get(token, 0))
+            else:
+                # By stamp: a seat's take by its writer group; a sole
+                # member's raise apart, with the takeovers of a database
+                # that holds no record.
+                among = ("stamped", group_of.get(token, "sole"))
             if token < last.get(among, (0, 0)):
                 broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
                               f"after one at {token_said(*last[among])}")

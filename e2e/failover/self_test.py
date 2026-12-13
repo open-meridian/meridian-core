@@ -1050,6 +1050,56 @@ class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
         self.assertEqual(run.takeover_faults(self.TOOK, self.SEATS, lone=lambda at_ns: False),
                          ["the takeover at epoch 16 of generation 3 is no seat taken in the ownership record"])
 
+    # The same rows as the store's control log orders them (`recorded`):
+    # the sole raise at sequence 31, the seat's take at 32.
+    LOGGED = {0: [(3, 15, 674_970, "c-tolerant-a", 30), (5, 44, 888_196, "c-ha", 32),
+                  (3, 16, 889_750, "c-tolerant-b", 31)]}
+
+    def test_by_the_control_log_that_runs_pair_is_in_order(self):
+        self.assertEqual(run.takeover_faults(self.LOGGED, self.SEATS, lone=lambda at_ns: True), [])
+
+    def test_by_the_control_log_a_sole_raise_recorded_below_a_take_before_it_is_named(self):
+        """The pair the stamps cannot order, recorded the wrong way round:
+        named where the store's log says so, whatever the stamps say."""
+        for stamps in ((888_196, 889_750), (889_750, 888_196)):
+            took = {0: [(3, 15, 674_970, "c-tolerant-a", 30), (5, 44, stamps[0], "c-ha", 31),
+                        (3, 16, stamps[1], "c-tolerant-b", 32)]}
+            self.assertEqual(run.takeover_faults(took, self.SEATS, lone=lambda at_ns: True),
+                             ["database 0 records c-tolerant-b's takeover at epoch 16 of generation 3 "
+                              "after one at epoch 44 of generation 5"])
+
+    def test_by_the_control_log_stamps_decide_nothing(self):
+        """Seat takes stamped one way and recorded the other are held to
+        the order recorded."""
+        seats = [(0, 5, 44, False), (0, 5, 47, False)]
+        took = {0: [(5, 47, 100, "c-b", 8), (5, 44, 200, "c-a", 7)]}
+        self.assertEqual(run.takeover_faults(took, seats), [])
+        took = {0: [(5, 44, 100, "c-a", 8), (5, 47, 200, "c-b", 7)]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records c-a's takeover at epoch 44 of generation 5 "
+                          "after one at epoch 47 of generation 5"])
+
+    def test_the_books_takeovers_hold_no_record_and_keep_the_stamp_order(self):
+        """The book logs no record in its raise: its rows read `recorded`
+        None, and are ordered as rows given without one."""
+        book = {0: [(generation, epoch, at_ns, member, None) for generation, epoch, at_ns, member in self.TOOK[0]]}
+        self.assertEqual(run.takeover_faults(book, self.SEATS, lone=lambda at_ns: True), [])
+        seats = [(0, 5, 44, False), (0, 5, 47, False)]
+        took = {0: [(5, 47, 100, "b-b", None), (5, 44, 200, "b-a", None)]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records b-a's takeover at epoch 44 of generation 5 "
+                          "after one at epoch 47 of generation 5"])
+
+    def test_the_read_orders_by_the_control_log_where_the_store_keeps_one(self):
+        for store, table in (("config", "config_change"), ("street", "street_change"),
+                             ("instrument", "instrument_change"), ("lake", "lake_control_change")):
+            sql = run.takeovers_recorded_sql(store)
+            self.assertIn(f"from {table} c where", sql, store)
+            self.assertIn("c.kind = 'meridian.v1.WriterTookOver' and c.committed_at_ns = t.at_ns", sql, store)
+        self.assertIn("c.partition = 'control' and ", run.takeovers_recorded_sql("config"))
+        self.assertNotIn("partition", run.takeovers_recorded_sql("lake"))
+        self.assertIn("null::bigint as recorded", run.takeovers_recorded_sql("book"))
+
     def test_seat_takes_stay_ordered_by_their_stamps(self):
         seats = [(0, 5, 44, False), (0, 5, 47, False)]
         took = {0: [(5, 47, 100, "c-b"), (5, 44, 200, "c-a")]}
