@@ -616,6 +616,12 @@ pub fn logins_refused(missing: &[String], serving_role: &str) -> Option<String> 
     ))
 }
 
+/// How a call on the ownership record says it was refused for the right its
+/// session's login lacks (SQLSTATE 42501, whatever the server's words): the
+/// one failure [`seat_holder_refused`] can name, so a caller asks it of
+/// that failure alone.
+pub const NO_EXECUTE: &str = "this login holds no EXECUTE on";
+
 /// Why `client`'s session can take no seat for `component`, by name, where
 /// it may not call the ownership record's functions: the component's own
 /// login not made, so the serving role stands in (on a database somebody

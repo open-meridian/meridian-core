@@ -105,7 +105,8 @@ pub fn call(
             // the login lacks.
             Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
                 Raise::Refused(format!(
-                    "{REFUSED} this login holds no EXECUTE on ownership_raise_generation: {}",
+                    "{REFUSED} {} ownership_raise_generation: {}",
+                    crate::serving::NO_EXECUTE,
                     db.message()
                 ))
             }
@@ -192,8 +193,17 @@ pub(crate) fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), S
 }
 
 /// A database error with its causes: the client's own word is "db error".
+/// One refused for the right the session's login lacks (SQLSTATE 42501)
+/// says so first, in words that do not depend on the server's
+/// ([`crate::serving::NO_EXECUTE`]).
 pub(crate) fn said(failed: &postgres::Error) -> String {
     let mut said = failed.to_string();
+    if failed.code() == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
+        said = format!(
+            "{} the ownership record's functions: {said}",
+            crate::serving::NO_EXECUTE
+        );
+    }
     let mut source = std::error::Error::source(failed);
     while let Some(cause) = source {
         said = format!("{said}: {cause}");

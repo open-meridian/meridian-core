@@ -137,7 +137,8 @@ pub fn call(
             // Refused before the function ran: nothing written, known.
             Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
                 Take::Refused(format!(
-                    "{REFUSED} this login holds no EXECUTE on ownership_take_seat: {}",
+                    "{REFUSED} {} ownership_take_seat: {}",
+                    crate::serving::NO_EXECUTE,
                     db.message()
                 ))
             }

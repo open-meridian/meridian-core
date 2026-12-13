@@ -129,8 +129,14 @@ impl Seats {
     }
 
     /// `failed`, named where this member's sessions hold no seat
-    /// ([`named`]), asked on a session of its own.
+    /// ([`named`]), asked on a session of its own -- and only of a failure
+    /// that says its login lacks the right: any other take that fails (a
+    /// refusal, an answer lost across a failover) opens no session more
+    /// than its own, the take's and the read-back's.
     fn named(&self, failed: String) -> String {
+        if !failed.contains(meridian_changes::serving::NO_EXECUTE) {
+            return failed;
+        }
         match (self.open)() {
             Ok(mut client) => named(&mut client, &self.seat.store, failed),
             Err(_) => failed,
