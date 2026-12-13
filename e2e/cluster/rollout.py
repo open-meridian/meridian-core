@@ -72,7 +72,7 @@ def pod_ready(pod):
 # the workloads of the stores ruled here, and no other, to that refusal by
 # name (Q58; decisions log 2026-12-12, "rollback across v32 migrations").
 # INTERIM(v33): the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration
-# INTERIM(v33): the rollback arms excuse the book's workload (bor) when the checkout carries a book migration
+# INTERIM(v33): the rollback arms excuse the book's workload (bor, and its readers') when the checkout carries a book migration
 # INTERIM(v33): the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
 # The config store's ruling is the PO's (Q70, yes on 2026-12-12); off, the
 # map is the book's and the dashboard's alone.
@@ -87,6 +87,13 @@ def ruled_stores(config=CONFIG_RULED):
 
 
 RULED_AHEAD = ruled_stores()
+# A ruled store's component may run again as readers (the chart's readers
+# helper: the same Deployment in a reads-only mode, `<component>.readers`
+# of them, labelled `<component>-reader`). A reader opens the same store
+# with the same binary and verifies its schema before it picks its mode, so
+# across that store's migration it is held to the same refusal, by its own
+# Deployment's strategy. Nothing else is: another store's reader rolls out.
+READER = "-reader"
 # A workload that reads, at start, from a ruled store's component, and so
 # is up but not ready while no copy of that component serves: Running, not
 # ready, never restarted, not saying SCHEMA_AHEAD. The dashboard reads its
@@ -190,7 +197,8 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
 
     - every workload but a moved store's, and those waiting on one that has
       no copy serving, rolled out (`unfinished`);
-    - each moved store's Deployment as its strategy leaves a rollout whose
+    - each moved store's Deployment, and its readers' where the release has
+      one (READER), as its strategy leaves a rollout whose
       new pods never start (`left_by_a_stalled_rollout`): its copies still
       the upgraded release's, that many and ready, and the pods it made on
       the rolled-back release, that many, each not ready, restarted, ended
@@ -223,14 +231,15 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         return ([c[state]["terminated"].get("exitCode") for c in containers for state in ("state", "lastState")
                  if "terminated" in (c.get(state) or {})], sum(c.get("restartCount", 0) for c in containers))
     left, waiting = [], set()
-    for workload in sorted(excused):
+    readers = {workload + READER for workload in excused} & {component(d) for d in deployments}
+    for workload in sorted(excused | readers):
         own = [d for d in deployments if component(d) == workload]
         if len(own) != 1:
             left.append(f"{workload}: {len(own)} Deployments of it, one wanted")
             continue
         name, status = own[0]["metadata"]["name"], own[0].get("status", {})
         kept_wanted, back_wanted = left_by_a_stalled_rollout(own[0])
-        if not kept_wanted:
+        if not kept_wanted and workload in excused:
             waiting |= set(WAITS_ON.get(workload, ())) - excused
         if own[0]["metadata"].get("generation", 0) > status.get("observedGeneration", 0):
             left.append(f"{name}: its rolled-back template not yet seen")
@@ -253,7 +262,7 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
                             f"restart wanted")
             elif SCHEMA_AHEAD not in said.get(pod, ""):
                 left.append(f"{pod}: ended with exit 1, not saying its schema is \"{SCHEMA_AHEAD}\"")
-    left[:0] = unfinished([d for d in deployments if component(d) not in excused | waiting], statefulsets)
+    left[:0] = unfinished([d for d in deployments if component(d) not in excused | readers | waiting], statefulsets)
     for workload in sorted(waiting):
         own = [d for d in deployments if component(d) == workload]
         if len(own) != 1:
@@ -279,6 +288,41 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     return left
 
 
+# What a writer's takeover record says where it raised its epoch on a new
+# database timeline (crates/changes/src/timeline.rs, DATABASE_TIMELINE).
+ON_A_NEW_TIMELINE = "the writer's database is on a new timeline"
+
+
+def lease_kept(before, now, raised):
+    """Why a store's lease, across a rollback its workload keeps a copy
+    serving through, was not kept; nothing when it was. `before` and `now`
+    are who held it and the epoch the store answered at, read before the
+    rollback and after; `raised` is the store's takeover record at each
+    epoch above `before`'s up to `now`'s, `member|why` (none: not there).
+
+    Kept: the same holder, and each epoch raised since by that holder on a
+    new database timeline, recorded so (ON_A_NEW_TIMELINE). A rollback rolls
+    the database's set, a member is promoted, and the writer raises its
+    epoch before it commits on the new timeline (the resilience spec's
+    section 3): the lease does not change hands. A raise recorded with any
+    other cause (a lapse, a release), by any other member, or not recorded,
+    is a takeover, and not kept."""
+    (was, at), (holder, epoch) = before, now
+    if not was:
+        return ["no holder before the rollback"]
+    if holder != was:
+        return [f"held by {holder or 'no holder'}, not by {was}"]
+    if epoch < at:
+        return [f"answered at epoch {epoch}, below {at}"]
+    left = []
+    for each in range(at + 1, epoch + 1):
+        member, _, why = (raised.get(each) or "").partition("|")
+        if member != was or why != ON_A_NEW_TIMELINE:
+            left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
+                        f"by {was}, {ON_A_NEW_TIMELINE}, wanted")
+    return left
+
+
 def migrations_sql(store):
     """A store's migration rows, as one line that changes if a migration is
     applied or recorded again: how many, the newest, and when the last was."""
@@ -297,7 +341,7 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
-    store's workload on the rolled-back release said, by pod, before it last
+    store's workload, its readers' too, on the rolled-back release said, by pod, before it last
     ended and since. The StatefulSets named in `excused` are not read
     (`excusing`): the names given, never the moved stores' workloads (until
     2026-12-12 these replaced them, and the ha arm's broker set was waited
@@ -313,6 +357,7 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
              for kind in ("deployments", "statefulsets", "pods")}
     workloads = {RULED_AHEAD[store] for store in moved if store in RULED_AHEAD}
     waiting = set(held_back(moved)) - workloads
+    workloads |= {workload + READER for workload in workloads}
     said = {}
     for pod in items["pods"]:
         workload = pod["metadata"].get("labels", {}).get("meridian.dev/component")
@@ -967,6 +1012,89 @@ def self_test():
     ruled(False, "a book migration, the dashboard's workload refused instead", moved=("book",))
     holds(not_ruled(["book", "dashboard"]), False, "the book's migration is ruled")
     holds(held_back(["book"]) == ["bor"], True, "across the book's, the bor workload alone is held back")
+    # The book's reader (the ha profile's bor.readers; the chart's readers
+    # helper): the bor Deployment again in a reads-only mode, labelled
+    # bor-reader, on the same store and the same strategy. PR CI 49038635563
+    # (ha, book 17 to 18): its copy on the upgraded release served and the
+    # one made on the rolled-back release was refused, and the arm, holding
+    # it to rolling out, said "bor-reader: old pods still being replaced".
+    reader_new = copy("bor-reader-new-c", ours, True, waiting=False, component="bor-reader")
+    reader_refused = copy("bor-reader-old-r", theirs, False, restarts=6, exits=(1,), component="bor-reader")
+    reader_set = labelled(deployment("bor-reader", 1, 1, 1, total=2, strategy=SURGE), "bor-reader")
+    read = {**book, "pods": book["pods"] + [reader_new, reader_refused],
+            "said": {**book["said"], "bor-reader-old-r": book_sentence},
+            "deployments": book["deployments"] + [reader_set]}
+    ruled(True, "the book with a reader: the reader's upgraded copy serving, the one made refused", **read)
+    ruled(False, "the book's reader refused, saying another thing",
+          **{**read, "said": {**book["said"], "bor-reader-old-r": "panicked"}})
+    ruled(False, "the book's reader: its upgraded copy gone",
+          **{**read, "pods": book["pods"] + [reader_refused],
+             "deployments": book["deployments"]
+             + [labelled(deployment("bor-reader", 1, 1, 0, strategy=SURGE), "bor-reader")]})
+    ruled(False, "the book's reader rolled out and ready on a schema ahead of it",
+          **{**read, "pods": book["pods"] + [copy("bor-reader-old-r", theirs, True, waiting=False,
+                                                  component="bor-reader")],
+             "deployments": book["deployments"]
+             + [labelled(deployment("bor-reader", 1, 1, 1, strategy=SURGE), "bor-reader")]})
+    ruled(False, "the book's reader's copy on the rolled-back release never restarted",
+          **{**read, "pods": book["pods"] + [reader_new, copy("bor-reader-old-r", theirs, False,
+                                                              component="bor-reader")]})
+    ruled(False, "a book migration, the lake's reader not rolled out: another store's reader is not the book's",
+          **{**book, "deployments": book["deployments"]
+             + [labelled(deployment("lake-reader", 1, 1, 1, total=2, strategy=SURGE), "lake-reader")]})
+    ruled(False, "a dashboard migration, the book's reader not rolled out", pods=[crashed, serving],
+          deployments=others + [one_of_two, reader_set])
+    holds(held_back(["book"]) == ["bor"], True, "and the reader is not held back by name: its strategy's surge "
+          "keeps it Available")
+
+    class Answered:
+        def __init__(self, stdout):
+            self.returncode, self.stdout, self.stderr = 0, stdout, ""
+
+    def reads(args, **_):
+        kind = args[4] if args[3] == "get" else None
+        listed = {"deployments": read["deployments"], "statefulsets": [], "pods": read["pods"]}
+        return Answered(json.dumps({"items": listed[kind]}) if kind else book_sentence)
+    whole, why, told = rollback_read("ns", "fo", ["book"], ours, run=reads)
+    holds(not why and sorted(told) == ["bor-old-x", "bor-reader-old-r"], True,
+          f"the rollback's read takes the reader's refused copy's log with the book's ({sorted(told)}; {why})")
+    # A lease kept across a rollback (amendment 1 of 2026-12-12: no lease
+    # changes hands because of the rollback). PR CI 49038371918 and
+    # 49038635563 (ha): the rollback rolled the database's set, Patroni
+    # promoted a member, and the same holder raised its epoch on the new
+    # timeline (the resilience spec's section 3), recorded with that cause:
+    # "at 6 before; at 7 now", the same copy. That is not a takeover.
+    timeline = f"conductor-new-a|{ON_A_NEW_TIMELINE}"
+    for before, now, raised, want, what in (
+            (("conductor-new-a", 6), ("conductor-new-a", 6), {}, True, "the same copy at the same epoch"),
+            (("conductor-new-a", 6), ("conductor-new-a", 7), {7: timeline}, True,
+             "the same copy, its epoch raised once on a new database timeline, recorded as its own"),
+            (("conductor-new-a", 4), ("conductor-new-a", 6), {5: timeline, 6: timeline}, True,
+             "the same copy, raised on two new timelines"),
+            (("conductor-new-a", 6), ("conductor-new-a", 7), {7: "conductor-new-a|the writer's lease lapsed"}, False,
+             "the same copy took its own lease again after a lapse"),
+            (("conductor-new-a", 6), ("conductor-new-a", 7), {7: "conductor-new-a|the writer released its lease"},
+             False, "the same copy took a released lease"),
+            (("conductor-new-a", 6), ("conductor-new-a", 7), {7: f"conductor-old-x|{ON_A_NEW_TIMELINE}"}, False,
+             "the epoch raised by another copy, the refused one"),
+            (("conductor-new-a", 6), ("conductor-new-a", 7), {}, False, "the epoch raised with no record of it"),
+            (("conductor-new-a", 6), ("conductor-new-a", 7), {7: ""}, False, "the epoch raised, its record empty"),
+            (("conductor-new-a", 5), ("conductor-new-a", 7),
+             {6: timeline, 7: "conductor-new-a|the writer's lease lapsed"}, False,
+             "raised twice, once on a timeline and once on a lapse"),
+            (("conductor-new-a", 5), ("conductor-new-a", 7), {7: timeline}, False,
+             "raised twice, one raise not recorded"),
+            (("conductor-new-a", 6), ("conductor-new-b", 7), {7: f"conductor-new-b|{ON_A_NEW_TIMELINE}"}, False,
+             "the lease changed hands"),
+            (("conductor-new-a", 6), ("conductor-new-b", 6), {}, False, "the lease changed hands at the same epoch"),
+            (("conductor-new-a", 6), ("conductor-new-a", 5), {}, False, "the epoch went back"),
+            (("conductor-new-a", 6), ("conductor-new-a", 0), {}, False, "the holder did not answer"),
+            (("", 6), ("", 6), {}, False, "no holder before"),
+            (("conductor-new-a", 6), ("", 6), {}, False, "no holder now")):
+        why = lease_kept(before, now, raised)
+        if bool(why) == want:
+            failed.append(f"a lease across a rollback, {what}: {'kept' if want else 'not kept'} was wanted, it "
+                          f"said {why or 'kept'}")
     # The config store (the conductor): the PO's word (Q70). Off, it is not
     # ruled and is named; on, the two shapes PR CI 49017863672 showed
     # (debug-236) and the one a standby gives are the state ruled.
@@ -1052,10 +1180,6 @@ def self_test():
                   "spec": {"replicas": 3, "updateStrategy": {"type": "RollingUpdate"}},
                   "status": {"replicas": 3, "updatedReplicas": 1, "readyReplicas": 2,
                              "currentRevision": "a", "updateRevision": "b"}}
-
-    class Answered:
-        def __init__(self, stdout):
-            self.returncode, self.stdout, self.stderr = 0, stdout, ""
 
     def cluster(args, **_):
         kind = args[4] if args[3] == "get" else None
