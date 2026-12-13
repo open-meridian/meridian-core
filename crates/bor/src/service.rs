@@ -719,7 +719,8 @@ pub(crate) fn command_store(
     } else {
         idempotency_key
     };
-    crate::conservation::kept_if_unbalanced(store, &at, act, &acted, bus.clock().now_ns());
+    let acted =
+        crate::conservation::kept_if_unbalanced(store, &at, act, acted, bus.clock().now_ns());
     let acted = match acted {
         // A venue's fact already applied: answered as it stands.
         Err(StoreError::Repeated(reply)) => return Ok((reply_type.to_string(), reply)),

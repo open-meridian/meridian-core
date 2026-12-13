@@ -479,7 +479,7 @@ pub(crate) fn made_with(
     ctx.second_pair_holds()?;
     // M8 4.3 rule 1: an entry moving value between accounts sums to zero with
     // its clearing lines, or is refused and nothing recorded.
-    crate::conservation::balanced(book, head, draft.kind, &draft.body, outside)?;
+    crate::conservation::balanced(book, draft.kind, &draft.body, outside)?;
     let named: BTreeSet<&str> = draft
         .body
         .lines

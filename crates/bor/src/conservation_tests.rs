@@ -25,8 +25,13 @@ async fn booked_across_as(
     own: Allocation,
     other: Allocation,
 ) -> Result<Booking, String> {
-    let (block, fund) = (own.account_id.clone(), other.account_id.clone());
-    let (block, fund) = (block.as_str(), fund.as_str());
+    let (order, executions) = instructed(w, &own.account_id, &other.account_id).await;
+    book(w, &order.order_id, &executions, vec![own, other], false).await
+}
+
+/// Ten shares filled in `block`, its client's split six to `block` and four
+/// to `fund` instructed: the order and its executions, to be booked.
+async fn instructed(w: &Wired, block: &str, fund: &str) -> (Order, Vec<String>) {
     account(w, block).await;
     account(w, fund).await;
     let (order, executions) = filled_in(w, block, "10", &["10"]).await;
@@ -52,7 +57,7 @@ async fn booked_across_as(
     )
     .await
     .unwrap();
-    book(w, &order.order_id, &executions, vec![own, other], false).await
+    (order, executions)
 }
 
 /// Rule 3 over everything `w`'s store holds, past the pending bound of its
@@ -432,6 +437,40 @@ async fn a_refused_act_tried_again_is_one_finding() {
         account(&w, other).await;
         crate::booking_service::sweep_children(&w.bus, w.store.as_ref()).unwrap();
     }
+    let found = findings_journalled(&w);
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+/// Review F7: a rule-1 finding that cannot be kept is never only logged:
+/// the act is answered to be sent again (DATABASE_UNAVAILABLE, UNAVAILABLE),
+/// nothing recorded, and sent again it is refused and its finding kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_not_kept_answers_the_act_to_be_sent_again() {
+    const BLOCK: &str = "ACC-F7-BLOCK";
+    const FUND: &str = "ACC-F7-FUND";
+    let w = wired();
+    conservation::plant_one_sided(BLOCK);
+    conservation::plant_keep_fails(BLOCK);
+    let (order, executions) = instructed(&w, BLOCK, FUND).await;
+    let split = || {
+        vec![
+            allocation(BLOCK, "6", "1364.46"),
+            allocation(FUND, "4", "909.64"),
+        ]
+    };
+    let first = book(&w, &order.order_id, &executions, split(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(&first),
+        Some(RefusalReason::DatabaseUnavailable),
+        "{first}"
+    );
+    assert_eq!(findings_journalled(&w), Vec::new());
+    let again = book(&w, &order.order_id, &executions, split(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&again), Some(RefusalReason::EntryUnbalanced), "{again}");
     let found = findings_journalled(&w);
     assert_eq!(found.len(), 1, "{found:?}");
 }

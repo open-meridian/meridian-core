@@ -42,7 +42,7 @@ use meridian_domain::v1::{
 use meridian_pb::v1::RefusalReason;
 
 use crate::book::{Book, Key};
-use crate::decide::{attributes_of, first_attributes, made, subject_of, Context, Draft, Made};
+use crate::decide::{attributes_of, first_attributes, subject_of, Context, Draft, Made};
 use crate::ids;
 use crate::journal::Body;
 use crate::numbers;

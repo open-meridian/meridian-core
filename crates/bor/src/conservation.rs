@@ -98,13 +98,12 @@ pub fn unbalanced(
 }
 
 /// Rule 1, at decide: an entry of `kind` with `body`, about to be numbered
-/// after `head` in `book`'s partition, refused ENTRY_UNBALANCED where it
+/// in `book`'s partition, refused ENTRY_UNBALANCED where it
 /// does not sum to zero. The words name the account and the partition, not
 /// the sequence, so an act tried again is worded the same and
 /// [`kept_if_unbalanced`] keeps one finding for it.
 pub(crate) fn balanced(
     book: &Book,
-    head: u64,
     kind: &str,
     body: &Body,
     outside: &[MovementLine],
@@ -136,22 +135,24 @@ pub(crate) type DecidedAt = Option<(String, u64)>;
 /// to record (rule 1). It is keyed by the act -- its words name the act's
 /// key and account, never the sequence -- so the act tried again (a child
 /// the sweep still owes, a command sent again) is one finding; the
-/// sequence the entry would first have taken is in the record. A finding
-/// that cannot be kept is said loudly in the log, never dropped silently.
+/// sequence the entry would first have taken is in the record. Says how
+/// the act is answered: as it was, or, where its finding could not be kept,
+/// DATABASE_UNAVAILABLE (UNAVAILABLE) with nothing recorded, so the act is
+/// sent again and found again -- never only logged.
 pub(crate) fn kept_if_unbalanced<T>(
     store: &dyn Store,
     at: &DecidedAt,
     key: &str,
-    acted: &Result<T>,
+    acted: Result<T>,
     now_ns: i64,
-) {
+) -> Result<T> {
     let Err(StoreError::Refused {
         reason: RefusalReason::EntryUnbalanced,
         words,
         ..
-    }) = acted
+    }) = &acted
     else {
-        return;
+        return acted;
     };
     let (partition, head) = at.clone().unwrap_or_default();
     let finding = Finding {
@@ -166,8 +167,18 @@ pub(crate) fn kept_if_unbalanced<T>(
         "integrity finding: {}",
         finding.what
     );
-    if let Err(failed) = store.keep_finding(&finding, now_ns) {
-        tracing::error!(%failed, "the conservation finding above could not be kept");
+    match keep(store, &finding, now_ns) {
+        Ok(()) => acted,
+        Err(failed) => {
+            tracing::error!(%failed, "the conservation finding above could not be kept");
+            Err(StoreError::refused(
+                RefusalReason::DatabaseUnavailable,
+                format!(
+                    "{words}; but the finding could not be kept ({failed}), so nothing was \
+                     recorded: send it again"
+                ),
+            ))
+        }
     }
 }
 
@@ -184,6 +195,35 @@ pub(crate) fn plant_one_sided(account: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(account.to_string());
+}
+
+/// A test's finding that cannot be kept (review F7): the next finding
+/// naming a planted account fails to be kept, once.
+#[cfg(test)]
+static KEEP_FAILS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Make the next finding naming `account` fail to be kept.
+#[cfg(test)]
+pub(crate) fn plant_keep_fails(account: &str) {
+    KEEP_FAILS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(account.to_string());
+}
+
+/// `finding` kept by `store`, unless a test planted its keep to fail.
+fn keep(store: &dyn Store, finding: &Finding, now_ns: i64) -> Result<()> {
+    #[cfg(test)]
+    {
+        let mut held = KEEP_FAILS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = held.iter().position(|planted| finding.what.contains(planted)) {
+            held.remove(at);
+            return Err(StoreError::Unavailable("a test's planted failure".into()));
+        }
+    }
+    store.keep_finding(finding, now_ns)
 }
 
 /// A test's booking made before clearing lines (review F2): the next
