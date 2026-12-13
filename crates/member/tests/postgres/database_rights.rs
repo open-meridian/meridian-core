@@ -973,17 +973,21 @@ impl Elsewhere {
 
     /// The deployed database's URL, as this role.
     fn url(&self, deployed: &Deployed) -> String {
-        deployed
-            .serving
-            .replacen(SERVING, &self.name, 1)
-            .replacen(SERVING_PASSWORD, Self::PASSWORD, 1)
+        deployed.serving.replacen(SERVING, &self.name, 1).replacen(
+            SERVING_PASSWORD,
+            Self::PASSWORD,
+            1,
+        )
     }
 }
 
 impl Drop for Elsewhere {
     fn drop(&mut self) {
         let on = |database: &str| {
-            let (server, _) = base_url().rsplit_once('/').map(|(s, d)| (s.to_string(), d.to_string())).unwrap();
+            let (server, _) = base_url()
+                .rsplit_once('/')
+                .map(|(s, d)| (s.to_string(), d.to_string()))
+                .unwrap();
             postgres::Client::connect(&format!("{server}/{database}"), postgres::NoTls)
         };
         if let Ok(mut there) = on(&self.database) {
@@ -1015,7 +1019,10 @@ fn a_seat_holders_seed_without_its_own_login_stops_by_name() {
         &serving,
         &[("MERIDIAN_CONTROL_DATABASE_URL", &serving)],
     );
-    assert!(!exited.success(), "the seed as the serving role took a seat:\n{said}");
+    assert!(
+        !exited.success(),
+        "the seed as the serving role took a seat:\n{said}"
+    );
     assert!(
         said.contains("meridian_conductor")
             && said.contains("CREATE ROLE meridian_conductor LOGIN")

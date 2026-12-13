@@ -399,11 +399,14 @@ impl Postgres {
 
         let secured = meridian_changes::tls::secured(config, false)
             .map_err(|failed| format!("the database's TLS: {failed}"));
-        let connected = secured.as_ref().map_err(Clone::clone).and_then(|(config, tls)| {
-            config
-                .connect(tls.clone())
-                .map_err(|failed| detail(&failed))
-        });
+        let connected = secured
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|(config, tls)| {
+                config
+                    .connect(tls.clone())
+                    .map_err(|failed| detail(&failed))
+            });
         let mut client = match connected {
             Ok(client) => client,
             Err(failed) => {

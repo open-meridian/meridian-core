@@ -493,13 +493,19 @@ fn a_component_login_not_made_is_named_with_the_sql_that_makes_it_and_warns() {
     let all = judge_logins(&[], "meridian_app", false);
     assert_eq!(all.verdict, Verdict::Ready);
     // On the database this chart brings, this upgrade's migration makes them.
-    let brought = judge_logins(&["meridian_lake".into(), "meridian_bor".into()], "meridian_app", true);
+    let brought = judge_logins(
+        &["meridian_lake".into(), "meridian_bor".into()],
+        "meridian_app",
+        true,
+    );
     assert_eq!(brought.verdict, Verdict::Warning, "{}", brought.why);
     // The dashboard's alone, on one somebody else runs: it holds no seat.
     let dashboard = judge_logins(&["meridian_dashboard".into()], "firm_app", false);
     assert_eq!(dashboard.verdict, Verdict::Warning, "{}", dashboard.why);
     assert!(
-        dashboard.why.contains("CREATE ROLE meridian_dashboard LOGIN")
+        dashboard
+            .why
+            .contains("CREATE ROLE meridian_dashboard LOGIN")
             && dashboard.why.contains("IN ROLE firm_app"),
         "{}",
         dashboard.why

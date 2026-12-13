@@ -729,8 +729,14 @@ mod tests {
             "meridian_app",
         )
         .expect("a seat holder's login missing refuses");
-        assert!(said.contains("meridian_street, meridian_dashboard not made"), "{said}");
+        assert!(
+            said.contains("meridian_street, meridian_dashboard not made"),
+            "{said}"
+        );
         assert!(said.contains("CREATE ROLE meridian_street LOGIN"), "{said}");
-        assert!(said.contains("CREATE ROLE meridian_dashboard LOGIN"), "{said}");
+        assert!(
+            said.contains("CREATE ROLE meridian_dashboard LOGIN"),
+            "{said}"
+        );
     }
 }

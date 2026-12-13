@@ -317,7 +317,10 @@ fn each_components_login_is_tried_with_the_serving_password_and_its_membership()
             .unwrap()
     };
     assert_eq!(
-        meridian_changes::serving::logins_not_serving(&at(&named.name, "serving-test"), &named.name),
+        meridian_changes::serving::logins_not_serving(
+            &at(&named.name, "serving-test"),
+            &named.name
+        ),
         Some(Vec::new()),
         "each login made a member of the serving role, with its password"
     );
