@@ -26,6 +26,13 @@ pub const REFUSED: &str = "generation raise refused:";
 /// new timeline (M2 6.4).
 pub const CONTROL_TIMELINE: &str = "control-timeline";
 
+/// The cause of the same raise where the floor lists no earlier one: the
+/// first control-database identity a deployment's members ever look at (M2
+/// 6.4; the coordinator and the CTO, 2026-12-13). The record says what
+/// happened -- no timeline change, the identity was never answered -- and
+/// it files no notice. Counted as an answer like [`CONTROL_TIMELINE`].
+pub const CONTROL_FIRST_IDENTITY: &str = "control-first-identity";
+
 /// How long a read-back waits for a lost call's session to end once told
 /// to (a candidate figure; within a serving session's statement timeout).
 pub const SESSION_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);

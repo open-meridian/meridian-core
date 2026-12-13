@@ -65,7 +65,11 @@ $do$;
 -- are) raises for a new control timeline (M2 6.4) and never for a restore,
 -- which sets the newest restore's generation and ID the stores read to tell
 -- a restore from a 6.4 raise. The restore's own login comes with the
--- restore (the restore orchestrator 5.1). Otherwise the function is 0036's.
+-- restore (the restore orchestrator 5.1). A 6.4 raise is
+-- `control-first-identity` where the floor lists no earlier one -- the
+-- first identity a deployment's members look at, no timeline change -- so
+-- the record says what happened (the coordinator and the CTO, 2026-12-13).
+-- Otherwise the function is 0036's.
 DO $do$
 BEGIN
     EXECUTE
@@ -90,13 +94,13 @@ BEGIN
         IF restore_id IS NULL OR restore_id = '' THEN
             RAISE EXCEPTION 'generation raise refused: a restore''s raise names its restore';
         END IF;
-    ELSIF cause = 'control-timeline' THEN
+    ELSIF cause IN ('control-timeline', 'control-first-identity') THEN
         IF restore_id IS NOT NULL THEN
             RAISE EXCEPTION 'generation raise refused: a raise for a new control timeline names no restore (given %)',
                 restore_id;
         END IF;
     ELSE
-        RAISE EXCEPTION 'generation raise refused: % is not a cause of a raise (restore, control-timeline)',
+        RAISE EXCEPTION 'generation raise refused: % is not a cause of a raise (restore, control-timeline, control-first-identity)',
             coalesce(cause, 'no cause');
     END IF;
     IF floor IS NULL OR floor < 1 THEN

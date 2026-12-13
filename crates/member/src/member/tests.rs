@@ -4330,9 +4330,14 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
         writer_group: 0,
         writer_groups: 1,
     };
-    let seats = crate::record::Seats::through(seat, || {
-        Err("the connect to the record: refused".to_string())
-    });
+    let seats = crate::record::Seats::through(
+        seat,
+        || Err("the connect to the record: refused".to_string()),
+        crate::floor::Look::planted(
+            |_| Err("not looked at".into()),
+            |_| Err("not looked at".into()),
+        ),
+    );
     let holding = Holding {
         elector: None,
         component: "seat-test-unreached",
@@ -4396,10 +4401,17 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
         writer_group: 0,
         writer_groups: 1,
     };
-    let seats = crate::record::Seats::through(seat, move || {
-        counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err("the record: not in this test".to_string())
-    });
+    let seats = crate::record::Seats::through(
+        seat,
+        move || {
+            counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("the record: not in this test".to_string())
+        },
+        crate::floor::Look::planted(
+            |_| Err("not looked at".into()),
+            |_| Err("not looked at".into()),
+        ),
+    );
     let holding = Holding {
         elector: None,
         component: "seat-test-reach",

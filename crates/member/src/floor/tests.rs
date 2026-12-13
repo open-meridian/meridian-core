@@ -78,6 +78,8 @@ struct Record<'a> {
     not_known: Option<bool>,
     /// The row as this member read it, where another raise moved it since.
     read_as: Option<u32>,
+    /// The cause of each call of the raise function.
+    causes: Vec<&'static str>,
 }
 
 impl<'a> Record<'a> {
@@ -88,6 +90,7 @@ impl<'a> Record<'a> {
             floor_at_call: Vec::new(),
             not_known: None,
             read_as: None,
+            causes: Vec::new(),
         }
     }
 }
@@ -97,8 +100,9 @@ impl ControlRecord for Record<'_> {
         Ok(self.read_as.take().unwrap_or(self.generation))
     }
 
-    async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+    async fn raise(&mut self, cause: &'static str, expected: u32, generation: u32) -> Raise {
         self.floor_at_call.push(self.api.floor());
+        self.causes.push(cause);
         if expected != self.generation {
             return Raise::Refused(format!(
                 "generation raise refused: the record's generation is {} now, not the {expected} this raise read; another raise moved it",
@@ -159,7 +163,10 @@ async fn the_floor_is_written_before_the_record_is_raised() {
     assert_eq!(api.floor(), 4);
     let raises = &api.object.lock().unwrap().clone().unwrap().raises;
     assert_eq!(raises.len(), 1);
-    assert_eq!(raises[0]["cause"], "control-timeline");
+    assert_eq!(
+        raises[0]["cause"], CONTROL_FIRST_IDENTITY,
+        "the floor listed no raise: the first identity's (2b)"
+    );
     assert_eq!(raises[0]["by"], "bor-0");
 }
 
@@ -209,7 +216,7 @@ async fn a_floor_written_first_by_another_raise_is_read_again() {
     // The other raise, which wrote 20 first and read the row at 3, calls
     // now: refused, the row having moved. One raise for the timeline, not
     // two (review-b1-pr1 F3).
-    match record.raise(3, 20).await {
+    match record.raise(CONTROL_TIMELINE, 3, 20).await {
         Raise::Refused(words) => assert!(words.contains("not the 3"), "{words}"),
         other => panic!("the other raise is refused, not {other:?}"),
     }
@@ -367,5 +374,123 @@ async fn a_timeline_of_another_database_is_raised() {
         raise_for_new_timeline(&api, &mut record, &new, "bor-0", "2026-12-12T00:00:00Z").await,
         Ok(Raised::Won(70_001)),
         "the new database's timeline 2 is not the old one's"
+    );
+}
+
+/// The CTO's condition 2b (2026-12-13): the first identity a deployment's
+/// members look at -- the floor lists no earlier 6.4 raise -- is raised
+/// for under `control-first-identity`, in the record and in the floor's
+/// entry, so neither says a timeline changed; it answers the identity as a
+/// timeline's raise does, and the next new identity is `control-timeline`.
+#[tokio::test]
+async fn the_first_identity_is_raised_under_its_own_cause() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    assert_eq!(raised_on(&api, &mut record, 1).await, Ok(Raised::Won(2)));
+    let raises = api.object.lock().unwrap().clone().unwrap().raises;
+    assert_eq!(raises[0]["cause"], CONTROL_FIRST_IDENTITY);
+    assert_eq!(
+        raised_on(&api, &mut record, 1).await,
+        Ok(Raised::Answered(2)),
+        "answered by the first identity's raise"
+    );
+    assert_eq!(raised_on(&api, &mut record, 2).await, Ok(Raised::Won(3)));
+    let raises = api.object.lock().unwrap().clone().unwrap().raises;
+    assert_eq!(raises[1]["cause"], CONTROL_TIMELINE);
+    assert_eq!(
+        record.causes,
+        vec![CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE]
+    );
+}
+
+/// The CTO's condition 2a (2026-12-13): an empty identity -- a server in
+/// recovery -- raises nothing and answers nothing: no floor read or
+/// written, no call. Before, it was raised for like any other.
+#[tokio::test]
+async fn an_empty_identity_raises_nothing() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    let said = raise_for_new_timeline(&api, &mut record, "", "bor-0", "2026-12-12T00:00:00Z")
+        .await
+        .expect_err("nothing answered");
+    assert_eq!(said, IN_RECOVERY);
+    assert_eq!(*api.writes.lock().unwrap(), 0, "no floor entry");
+    assert!(record.causes.is_empty(), "no call");
+}
+
+/// A look whose raise answers each call from `answers`, counting them.
+fn look_answering(answers: Vec<Result<Raised, String>>) -> (Look, std::sync::Arc<Mutex<u32>>) {
+    let calls = std::sync::Arc::new(Mutex::new(0));
+    let counted = std::sync::Arc::clone(&calls);
+    let answers = Mutex::new(answers.into_iter());
+    let look = Look::planted(
+        move |_| {
+            *counted.lock().unwrap() += 1;
+            answers
+                .lock()
+                .unwrap()
+                .next()
+                .expect("no more answers planted")
+        },
+        |_| Err("no session in this test".into()),
+    );
+    (look, calls)
+}
+
+/// The CTO's condition 3b (2026-12-13): a session is used only once its
+/// identity was answered or won. A raise refused -- another member's landed
+/// first -- is looked at again once; refused again, or an error, and the
+/// take waits, the identity not marked answered. Won or answered, it is
+/// remembered, and the next session on it raises nothing.
+#[test]
+fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
+    let refused = || {
+        Ok(Raised::Refused(
+            "generation raise refused: another raise moved it".into(),
+        ))
+    };
+    let (look, calls) = look_answering(vec![refused(), refused()]);
+    let said = look
+        .answer("7350000000000000001/00000002")
+        .expect_err("refused twice");
+    assert!(said.contains("refused twice"), "{said}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+
+    let (look, calls) = look_answering(vec![refused(), Ok(Raised::Answered(3))]);
+    assert_eq!(
+        look.answer("7350000000000000001/00000002"),
+        Ok(()),
+        "found answered at the second look"
+    );
+    assert_eq!(look.answer("7350000000000000001/00000002"), Ok(()));
+    assert_eq!(*calls.lock().unwrap(), 2, "remembered: no third raise");
+
+    let (look, calls) = look_answering(vec![
+        Err(format!("{WAITING}: connection refused")),
+        Ok(Raised::Won(3)),
+        Ok(Raised::Won(4)),
+    ]);
+    let said = look
+        .answer("7350000000000000001/00000002")
+        .expect_err("the API server down");
+    assert!(said.starts_with(WAITING), "{said}");
+    assert_eq!(
+        look.answer("7350000000000000001/00000002"),
+        Ok(()),
+        "looked at again, and won"
+    );
+    assert_eq!(
+        look.answer("7350000000000000001/00000003"),
+        Ok(()),
+        "a newer identity raises again"
+    );
+    assert_eq!(*calls.lock().unwrap(), 3);
+
+    let (look, calls) = look_answering(vec![]);
+    assert_eq!(look.answer(""), Err(IN_RECOVERY.to_string()));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        0,
+        "an empty identity raises nothing"
     );
 }

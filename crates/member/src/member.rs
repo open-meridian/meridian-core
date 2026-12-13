@@ -643,7 +643,7 @@ impl Member {
         // names (M2 4.1 step 1); a reader takes none, and a sole member
         // takes nothing over.
         let seats = match (&lease, reader) {
-            (Some(_), false) => crate::record::Seats::from_env(component)?,
+            (Some(settings), false) => crate::record::Seats::from_env(component, settings.renew)?,
             _ => None,
         };
         Ok(Self {
@@ -663,6 +663,7 @@ impl Member {
     /// the record answers; a take refused or not settled takes nothing. And
     /// on a new database timeline, its stores take the seat again there
     /// (4.6).
+    #[cfg(any(test, feature = "fakes"))]
     pub fn taking_its_seat(mut self, seats: crate::record::Seats) -> Self {
         self.seats = Some(seats);
         self

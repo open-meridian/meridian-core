@@ -17,14 +17,23 @@ use meridian_changes::token::Token;
 /// seat is taken or seeded, and the store raises by itself.
 pub const URL_VAR: &str = "MERIDIAN_RECORD_DATABASE_URL";
 
+/// The generation floor's ConfigMap, by name, as the chart renders it
+/// (`<release>-generation-floor`; the restore orchestrator 5.2): told to
+/// every seat holder with a lease, whose look raises through it (M2 6.4).
+pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
+
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
-/// A member's seat, and the record it takes it through.
+/// A member's seat, and the record it takes it through. Every session its
+/// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
+/// no `Seats` is made without the look -- [`Self::from_env`] makes the
+/// binaries' -- but a test's ([`Self::through`]).
 #[derive(Clone)]
 pub struct Seats {
     seat: Seat,
     open: Arc<Open>,
+    look: Arc<crate::floor::Look>,
 }
 
 impl std::fmt::Debug for Seats {
@@ -34,51 +43,78 @@ impl std::fmt::Debug for Seats {
 }
 
 impl Seats {
-    /// `seat`, through the record at `url`, connected by a store's own
-    /// database configuration ([`meridian_changes::database_config`]: its
-    /// connect timeout, its TLS) as the component's own login.
-    pub fn at(url: &str, seat: Seat) -> Result<Self, String> {
-        let config = meridian_changes::database_config(url)
-            .map_err(|failed| format!("the record's database URL: {failed}"))?;
-        let tls = meridian_changes::tls::database_tls()
-            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
-        Ok(Self::through(seat, move || {
-            crate::floor::opened(&config, tls.clone())
-        }))
-    }
-
     /// `component`'s seat, as the chart says it: through the record at
-    /// [`URL_VAR`], its writer group and count from `MERIDIAN_WRITER_GROUP`
-    /// and `MERIDIAN_WRITER_GROUPS`. None where the URL is unset or the
-    /// component holds no seat (M2 2.1, decision 18).
-    pub fn from_env(component: &str) -> Result<Option<Self>, String> {
+    /// [`URL_VAR`], connected by a store's own database configuration
+    /// ([`meridian_changes::database_config`]: its connect timeout, its TLS)
+    /// as the component's own login, its writer group and count from
+    /// `MERIDIAN_WRITER_GROUP` and `MERIDIAN_WRITER_GROUPS`; its look
+    /// raising through the floor [`FLOOR_VAR`] names, by the API server
+    /// within `api_within`, the floor's `deployment` key
+    /// `MERIDIAN_DEPLOYMENT_ID` (empty before registration, and no reason
+    /// to refuse a take). None where the URL is unset or the component holds
+    /// no seat (M2 2.1, decision 18). A seat holder told the record and not
+    /// the floor does not start: it would take seats on a control timeline
+    /// nobody answered (M2 6.4).
+    pub fn from_env(
+        component: &str,
+        api_within: std::time::Duration,
+    ) -> Result<Option<Self>, String> {
         let Some(url) = crate::var(URL_VAR) else {
             return Ok(None);
         };
         if !meridian_changes::serving::SEAT_HOLDERS.contains(&component) {
             return Ok(None);
         }
+        let floor = crate::var(FLOOR_VAR).ok_or_else(|| {
+            format!(
+                "{component} takes its seat through the ownership record ({URL_VAR}) and is told \
+                 no generation floor ({FLOOR_VAR} unset): it would take a seat on a control \
+                 timeline nobody answered (M2 6.4)"
+            )
+        })?;
+        let floors = crate::floor::KubeFloors {
+            api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
+            name: floor,
+            deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
+        };
+        let look = crate::floor::Look::at(&url, floors, crate::member::member_name())?;
         let groups = meridian_changes::groups::Groups::from_env()?;
-        Self::at(
-            &url,
-            Seat {
+        let config = meridian_changes::database_config(&url)
+            .map_err(|failed| format!("the record's database URL: {failed}"))?;
+        let tls = meridian_changes::tls::database_tls()
+            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+        Ok(Some(Self {
+            seat: Seat {
                 store: component.to_string(),
                 writer_group: groups.mine(),
                 writer_groups: groups.count(),
             },
-        )
-        .map(Some)
+            open: Arc::new(move || crate::floor::opened(&config, tls.clone())),
+            look: Arc::new(look),
+        }))
     }
 
-    /// `seat`, through sessions `open` makes: what tests stand in.
-    pub fn through<F>(seat: Seat, open: F) -> Self
+    /// `seat`, through sessions `open` makes, each looked at by `look`: what
+    /// tests stand in. Never in a binary: there every `Seats` is
+    /// [`Self::from_env`]'s (the CTO's condition 3c, 2026-12-13).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn through<F>(seat: Seat, open: F, look: crate::floor::Look) -> Self
     where
         F: Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
     {
         Self {
             seat,
             open: Arc::new(open),
+            look: Arc::new(look),
         }
+    }
+
+    /// A session on the record, looked at before anything it answers is
+    /// used (M2 6.4): the take's, and the read-back's.
+    fn looked(&self) -> Result<postgres::Client, String> {
+        let mut client = (self.open)()?;
+        self.look.on(&mut client)?;
+        Ok(client)
     }
 
     /// The seat.
@@ -88,7 +124,7 @@ impl Seats {
 
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<Token, String> {
-        meridian_changes::seat::take(&*self.open, &self.seat, holder, why)
+        meridian_changes::seat::take(&|| self.looked(), &self.seat, holder, why)
     }
 
     /// Whether this member's writer-group count is not the record's for its
@@ -98,7 +134,8 @@ impl Seats {
     /// since its own take would be refused ("not the owner") and it would
     /// hold the lease taking nothing. A store the record holds no count for
     /// yet -- its migrate has not seeded it -- is not this member's count
-    /// either. Blocking: the record is read.
+    /// either. Blocking: the record is read, and only read: no look, so a
+    /// standby raises nothing before it holds the lease.
     pub fn newer(&self) -> Result<bool, String> {
         let mut client = (self.open)()?;
         let now = meridian_changes::seat::now(&mut client, &self.seat)?;
@@ -107,7 +144,7 @@ impl Seats {
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
     pub fn take_again(&self, holder: &str, why: &str) -> Result<Token, String> {
-        meridian_changes::seat::take_again(&*self.open, &self.seat, holder, why)
+        meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why)
     }
 }
 
