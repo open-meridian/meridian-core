@@ -218,7 +218,10 @@ fn keep(store: &dyn Store, finding: &Finding, now_ns: i64) -> Result<()> {
         let mut held = KEEP_FAILS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(at) = held.iter().position(|planted| finding.what.contains(planted)) {
+        if let Some(at) = held
+            .iter()
+            .position(|planted| finding.what.contains(planted))
+        {
             held.remove(at);
             return Err(StoreError::Unavailable("a test's planted failure".into()));
         }

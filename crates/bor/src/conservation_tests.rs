@@ -134,7 +134,10 @@ fn an_entrys_lines_and_clearing_lines_sum_to_zero_per_instrument_bucket_and_date
         lines: vec![line(AAPL, "10")],
         ..Default::default()
     };
-    assert_eq!(conservation::unbalanced("execution", &fill, &[]).unwrap(), None);
+    assert_eq!(
+        conservation::unbalanced("execution", &fill, &[]).unwrap(),
+        None
+    );
 }
 
 /// T11: a booking whose entry is planted with a one-sided clearing line is
@@ -332,7 +335,10 @@ async fn a_booking_made_before_clearing_lines_is_corrected_with_the_same_split()
         .into_iter()
         .find(|entry| entry.meta.kind == crate::booking::BOOKED)
         .unwrap();
-    assert!(booked.body.clearing.is_empty(), "made before clearing lines");
+    assert!(
+        booked.body.clearing.is_empty(),
+        "made before clearing lines"
+    );
     hand_off(&w, &booking.booking_id, false).await.unwrap();
     let replaced = correct(
         &w,
@@ -470,7 +476,11 @@ async fn a_finding_not_kept_answers_the_act_to_be_sent_again() {
     let again = book(&w, &order.order_id, &executions, split(), false)
         .await
         .unwrap_err();
-    assert_eq!(code(&again), Some(RefusalReason::EntryUnbalanced), "{again}");
+    assert_eq!(
+        code(&again),
+        Some(RefusalReason::EntryUnbalanced),
+        "{again}"
+    );
     let found = findings_journalled(&w);
     assert_eq!(found.len(), 1, "{found:?}");
 }
