@@ -322,28 +322,47 @@ struct Folded {
     latest: Option<(String, u64)>,
 }
 
-/// Rule 3, as a pure fold over one read (M8 4.3): per booking, its clearing
-/// lines across every partition -- the parent's in its partition, each
-/// child's in its own -- sum per (instrument, bucket, value date) to what
-/// its children still owe, and to zero once none is owed. So the sum of every
-/// `~clearing/<partition>` balance is the legs of the bookings still pending.
-/// A booking whose clearing balance is not zero and whose latest entry is
-/// older than [`crate::booking::PENDING_BOUND_NS`] at `now_ns` is a finding
-/// (a lost child, a one-sided line): open past the bound, never inside it,
-/// as the vector's partitions are read one database at a time. A clearing
-/// line on an entry naming no booking is a finding at once. Findings come
-/// out in a stable order, each worded the same at every run until the
-/// booking changes, so a finding is kept once.
-pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
-    let mut bookings: BTreeMap<String, Folded> = BTreeMap::new();
-    let mut found = Vec::new();
-    for read in reads {
+/// Rule 3's fold, kept between runs where the check runs (M8 4.3; review
+/// F5): per database and partition the last sequence folded, and per booking its
+/// clearing balance while it is not zero -- a booking netted to zero is
+/// dropped -- so a run after the first folds only the entries past the
+/// heads it last read, and memory holds the open bookings, never the
+/// history. Held in memory only: a restart reads in full again, in pages.
+#[derive(Default)]
+pub struct Running {
+    heads: BTreeMap<String, u64>,
+    bookings: BTreeMap<String, Folded>,
+    /// Entries carrying clearing lines and naming no booking, found as
+    /// read, said until kept ([`Running::kept`]).
+    unnamed: Vec<Finding>,
+    /// How many entries the last run read, and its largest page.
+    pub read: usize,
+    pub largest_page: usize,
+}
+
+impl Running {
+    /// The last sequence folded at `place` (a database's partition): 0
+    /// before any.
+    pub fn head(&self, place: &str) -> u64 {
+        self.heads.get(place).copied().unwrap_or(0)
+    }
+
+    /// `place` (a database's partition) folded through `sequence`.
+    pub fn folded_through(&mut self, place: &str, sequence: u64) {
+        let held = self.heads.entry(place.to_string()).or_default();
+        *held = (*held).max(sequence);
+    }
+
+    /// One entry rule 3 takes, folded: its clearing lines added to its
+    /// booking's balance, each naming the record its instrument became; a
+    /// clearing line on an entry naming no booking is a finding at once.
+    pub fn fold(&mut self, read: &Read) -> Result<()> {
         let entry = &read.entry;
         let place = (entry.partition.clone(), entry.first_sequence);
         let named: Vec<&str> = entry.body.acts.iter().filter_map(booking_of).collect();
         let Some(booking) = named.first() else {
             if !entry.body.clearing.is_empty() {
-                found.push(Finding {
+                self.unnamed.push(Finding {
                     partition: place.0,
                     sequence: place.1,
                     committed_at_ns: read.committed_at_ns,
@@ -354,10 +373,15 @@ pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
                     ),
                 });
             }
-            continue;
+            return Ok(());
         };
-        let folded = bookings.entry(booking.to_string()).or_default();
-        add_up(&mut folded.sums, &as_now(&entry.body.clearing))?;
+        let mut sums = BTreeMap::new();
+        add_up(&mut sums, &as_now(&entry.body.clearing))?;
+        let folded = self.bookings.entry(booking.to_string()).or_default();
+        for (leg, sum) in sums {
+            let held = folded.sums.entry(leg).or_default();
+            *held = crate::numbers::add("conservation", *held, sum)?;
+        }
         let opens = entry
             .body
             .acts
@@ -370,35 +394,72 @@ pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
             folded.latest_ns = read.committed_at_ns;
             folded.latest = Some(place);
         }
+        Ok(())
     }
-    for (booking_id, folded) in bookings {
-        let open: Vec<(Leg, Exact)> = folded
-            .sums
-            .into_iter()
-            .filter(|(_, sum)| !sum.is_zero())
-            .collect();
-        if open.is_empty() || now_ns - folded.latest_ns < crate::booking::PENDING_BOUND_NS {
-            continue;
-        }
-        let (partition, sequence) = folded.latest.or(folded.home).unwrap_or_default();
-        let legs: Vec<String> = open
-            .iter()
-            .map(|((instrument, bucket, date), sum)| {
-                format!("{instrument} bucket {bucket} value date {date:?}: {sum}")
-            })
-            .collect();
-        found.push(Finding {
-            partition,
-            sequence,
-            committed_at_ns: folded.latest_ns,
-            what: format!(
-                "{FOUND}booking {booking_id}'s clearing lines do not net to zero across \
-                 partitions past the pending bound ({}): a child lost or a line one-sided",
-                legs.join("; ")
-            ),
+
+    /// What the fold finds at `now_ns` (see [`check`]); the bookings whose
+    /// balance is zero dropped.
+    pub fn found(&mut self, now_ns: i64) -> Vec<Finding> {
+        let mut found = self.unnamed.clone();
+        self.bookings.retain(|_, folded| {
+            folded.sums.retain(|_, sum| !sum.is_zero());
+            !folded.sums.is_empty()
         });
+        for (booking_id, folded) in &self.bookings {
+            if now_ns - folded.latest_ns < crate::booking::PENDING_BOUND_NS {
+                continue;
+            }
+            let (partition, sequence) = folded
+                .latest
+                .clone()
+                .or(folded.home.clone())
+                .unwrap_or_default();
+            let legs: Vec<String> = folded
+                .sums
+                .iter()
+                .map(|((instrument, bucket, date), sum)| {
+                    format!("{instrument} bucket {bucket} value date {date:?}: {sum}")
+                })
+                .collect();
+            found.push(Finding {
+                partition,
+                sequence,
+                committed_at_ns: folded.latest_ns,
+                what: format!(
+                    "{FOUND}booking {booking_id}'s clearing lines do not net to zero across \
+                     partitions past the pending bound ({}): a child lost or a line one-sided",
+                    legs.join("; ")
+                ),
+            });
+        }
+        found
     }
-    Ok(found)
+
+    /// The findings said kept: an entry naming no booking is not said again.
+    pub fn kept(&mut self) {
+        self.unnamed.clear();
+    }
+}
+
+/// Rule 3, as a pure fold over one read (M8 4.3): per booking, its clearing
+/// lines across every partition -- the parent's in its partition, each
+/// child's in its own -- sum per (instrument, bucket, value date) to what
+/// its children still owe, and to zero once none is owed. So the sum of every
+/// `~clearing/<partition>` balance is the legs of the bookings still pending.
+/// A booking whose clearing balance is not zero and whose latest entry is
+/// older than [`crate::booking::PENDING_BOUND_NS`] at `now_ns` is a finding
+/// (a lost child, a one-sided line): open past the bound, never inside it,
+/// as the vector's partitions are read one database at a time. A clearing
+/// line on an entry naming no booking is a finding at once. Findings come
+/// out in a stable order, each worded the same at every run until the
+/// booking changes, so a finding is kept once. [`Running`] keeps the same
+/// fold between runs.
+pub fn check(reads: &[Read], now_ns: i64) -> Result<Vec<Finding>> {
+    let mut running = Running::default();
+    for read in reads {
+        running.fold(read)?;
+    }
+    Ok(running.found(now_ns))
 }
 
 /// `lines`, each naming the record its instrument became: a booking's legs

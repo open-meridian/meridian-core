@@ -33,6 +33,7 @@
 //!   (`what_a_failed_async_test_made_is_dropped_as_it_unwinds`); these do
 //!   not yet, test by test.
 
+use meridian_bor::conservation::Running;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -13330,10 +13331,76 @@ async fn the_scheduled_check_finds_a_clearing_line_on_any_kind_of_entry() {
     open(&bus, &account, "INS-AAPL").await;
     blocking(|| planted_leg(&store, &account, "execution", Vec::new(), cleared("4")));
     let stores = vec![store.clone()];
-    let found =
-        blocking(|| PostgresStore::conservation_run(&stores, meridian_changes::now_ns())).unwrap();
+    let mut running = Running::default();
+    let found = blocking(|| {
+        PostgresStore::conservation_run(&stores, &mut running, meridian_changes::now_ns(), 500)
+    })
+    .unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].what.contains("names no booking"), "{found:?}");
+    drop(bus);
+}
+
+/// Review F5: rule 3 reads in bounded pages, and after its first full pass
+/// only the entries past the heads it last read, its fold kept between runs
+/// (open bookings only, never the history).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_reads_in_pages_and_then_only_what_is_new() {
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let block = unique("ACC-F5-BLOCK");
+    open(&bus, &block, "INS-AAPL").await;
+    for _ in 0..3 {
+        let booking = unique("BKG-F5");
+        blocking(|| {
+            planted_leg(
+                &store,
+                &block,
+                "booking-booked",
+                vec![booking_opened(&booking)],
+                cleared("4"),
+            );
+            planted_leg(
+                &store,
+                &block,
+                "booking-posted",
+                vec![meridian_bor::orders::Act::BookingPosted {
+                    booking_id: booking.clone(),
+                }],
+                cleared("-4"),
+            );
+        });
+    }
+    let stores = vec![store.clone()];
+    let mut running = Running::default();
+    let now = meridian_changes::now_ns;
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, now(), 2)).unwrap();
+    assert_eq!(found, Vec::new());
+    assert!(
+        running.read >= 6,
+        "the first run reads everything: {}",
+        running.read
+    );
+    assert_eq!(running.largest_page, 2, "in pages of at most two");
+    blocking(|| PostgresStore::conservation_run(&stores, &mut running, now(), 2)).unwrap();
+    assert_eq!(running.read, 0, "nothing new, nothing read");
+    let lost = unique("BKG-F5-LOST");
+    blocking(|| {
+        planted_leg(
+            &store,
+            &block,
+            "booking-booked",
+            vec![booking_opened(&lost)],
+            cleared("6"),
+        )
+    });
+    let past = now() + meridian_bor::booking::PENDING_BOUND_NS + 60_000_000_000;
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, past, 2)).unwrap();
+    assert_eq!(running.read, 1, "only the new entry read");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].what.contains(&lost), "{found:?}");
     drop(bus);
 }
 
@@ -13355,6 +13422,7 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
     open(&bus_zero, &block, "INS-AAPL").await;
     open(&bus_one, &fund, "INS-AAPL").await;
     let stores = vec![zero.clone(), one.clone()];
+    let mut running = Running::default();
     let past =
         || meridian_changes::now_ns() + meridian_bor::booking::PENDING_BOUND_NS + 60_000_000_000;
 
@@ -13377,7 +13445,8 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
             cleared("-4"),
         );
     });
-    let found = blocking(|| PostgresStore::conservation_run(&stores, past())).unwrap();
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, past(), 500)).unwrap();
     assert_eq!(found, Vec::new(), "a clean run finds nothing");
 
     // A child lost: the parent's line alone.
@@ -13393,11 +13462,12 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
     });
     let now = meridian_changes::now_ns();
     assert_eq!(
-        blocking(|| PostgresStore::conservation_run(&stores, now)).unwrap(),
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, now, 500)).unwrap(),
         Vec::new(),
         "inside the pending bound, nothing"
     );
-    let found = blocking(|| PostgresStore::conservation_run(&stores, past())).unwrap();
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, past(), 500)).unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
         found[0].what.starts_with(FOUND) && found[0].what.contains(&lost),
@@ -13405,7 +13475,7 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
     );
     // Kept in database 0 once, however often the check runs, and owed to
     // `~control` as the conservation check's finding.
-    blocking(|| PostgresStore::conservation_run(&stores, past())).unwrap();
+    blocking(|| PostgresStore::conservation_run(&stores, &mut running, past(), 500)).unwrap();
     let owed: Vec<IntegrityFinding> = blocking(|| zero.control_records_owed())
         .unwrap()
         .into_iter()

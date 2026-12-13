@@ -524,10 +524,20 @@ fn run() -> Result<(), String> {
             let (urls, at) = (databases.urls().to_vec(), clock());
             let every =
                 std::time::Duration::from_nanos(meridian_bor::conservation::CHECK_EVERY_NS as u64);
+            // The fold kept between runs, in memory (review F5).
+            let running = Arc::new(std::sync::Mutex::new(
+                meridian_bor::conservation::Running::default(),
+            ));
             tokio::spawn(meridian_member::again_every(
                 "the conservation check",
                 every,
-                move || meridian_bor::postgres::conservation_once(urls.clone(), Arc::clone(&at)),
+                move || {
+                    meridian_bor::postgres::conservation_once(
+                        urls.clone(),
+                        Arc::clone(&at),
+                        Arc::clone(&running),
+                    )
+                },
             ));
         }
         // Every commit, whichever path makes it, told on its partition's
