@@ -240,3 +240,46 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
         );
     });
 }
+
+/// M2 3.2 (review-b1-pr2 A-F2, B-3): a seated writer's raise with no token
+/// is refused by name and mints nothing in the lake; and a token equal to
+/// the heads' is "raised already" only where this writer's own takeover row
+/// is there, else refused as fenced.
+#[test]
+fn a_seated_lake_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() {
+    let (url, migrated) = isolated("lake-seat-mint");
+    drop(migrated);
+    let writer = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("lake-seat-test-mint");
+    meridian_changes::seat::retake_through(
+        "lake-seat-test-mint",
+        std::sync::Arc::new(|_: &meridian_changes::TookOver| Err("not in this test".to_string())),
+    );
+    let refused = writer
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .expect_err("a seated writer's raise with no token");
+    assert!(
+        refused
+            .to_string()
+            .contains(meridian_changes::seat::MINTS_NONE),
+        "{refused}"
+    );
+    let by = |member: &str| meridian_changes::TookOver {
+        member: member.to_string(),
+        ..token(41)
+    };
+    assert_eq!(writer.take_over(&by("writer-a")).unwrap(), 41);
+    assert_eq!(
+        writer.take_over(&by("writer-a")).unwrap(),
+        41,
+        "its own again"
+    );
+    let refused = writer
+        .take_over(&by("writer-b"))
+        .expect_err("another writer's token at the epoch held");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+}

@@ -576,7 +576,8 @@ impl Spec {
                         &[&self.partition],
                     )?
                     .get(0);
-                let Some(to) = to_token(tx, token.epoch, held)? else {
+                let took_over = format!("{}_writer_took_over", self.prefix);
+                let Some(to) = to_token(tx, token.epoch, held, &took_over, &by.member)? else {
                     return Ok(token.epoch);
                 };
                 tx.execute(
@@ -588,11 +589,12 @@ impl Spec {
                 )?;
                 to
             }
-            // A takeover by a writer that took no seat through the record
-            // raises itself, one past the greatest head, as before: B1 PR 2
-            // part 4b-ii passes every takeover a token and deletes this arm.
-            None => tx
-                .query_one(
+            // A sole member's raise (no lease, no seat): one past the
+            // greatest head, as before. A writer holding its seat through
+            // the record mints none: refused by name (M2 3.2).
+            None => {
+                mints_none_where_seated(tx, self.component)?;
+                tx.query_one(
                     &format!(
                         "WITH raised AS (
                             UPDATE {head} SET epoch = (SELECT max(epoch) + 1 FROM {head})
@@ -602,7 +604,8 @@ impl Spec {
                     ),
                     &[&self.partition],
                 )?
-                .get(0),
+                .get(0)
+            }
         };
         let partitions = vec![self.partition.to_string(), CONTROL.to_string()];
         tx.execute(
@@ -638,24 +641,63 @@ impl Spec {
 
 /// A raise to the record's token epoch `to` against `held`, the greatest
 /// epoch the heads it raises hold, in `tx` (M2 2.3, 3.3): the epoch to raise
-/// them to where `to` is above; none where they hold it already (raised);
-/// and below, refused as a fenced commit is, nothing written. The raise of
-/// every store that takes its seat through the record: none mints here.
+/// them to where `to` is above; none where they hold it already and the
+/// store's takeover row at that epoch, in `took_over`, is `member`'s own
+/// (raised); and below -- or equal with no row of its own there, the token
+/// minted twice for another writer (review-b1-pr2 A-F1, B-3) -- refused as
+/// a fenced commit is, nothing written. The raise of every store that takes
+/// its seat through the record: none mints here.
 pub fn to_token(
     tx: &mut postgres::Transaction<'_>,
     to: u64,
     held: i64,
+    took_over: &str,
+    member: &str,
 ) -> Result<Option<i64>, postgres::Error> {
     let to = i64::try_from(to).unwrap_or(i64::MAX);
-    if held > to {
-        let fenced = FENCED.replace('\'', "''");
+    let refused = |tx: &mut postgres::Transaction<'_>, why: &str| {
+        let said = format!("{FENCED} (this writer's {to}, {why})").replace('\'', "''");
         tx.batch_execute(&format!(
             "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
-                MESSAGE = '{fenced} (this writer''s {to}, the partition''s {held})';
+                MESSAGE = '{said}';
              END $refused$"
-        ))?;
+        ))
+    };
+    if held > to {
+        refused(tx, &format!("the partition's {held}"))?;
+    }
+    if held == to {
+        let own = tx
+            .query_opt(
+                &format!("SELECT 1 FROM {took_over} WHERE epoch = $1 AND member = $2 LIMIT 1"),
+                &[&to, &member],
+            )?
+            .is_some();
+        if !own {
+            refused(
+                tx,
+                "the partition's already, raised by another writer's takeover",
+            )?;
+        }
     }
     Ok((held < to).then_some(to))
+}
+
+/// Refuse a raise with no token in `tx`, by name ([`crate::seat::MINTS_NONE`]),
+/// where `component`'s writer holds its seat through the record (M2 3.2;
+/// review-b1-pr2 A-F2, B-3): only a sole member, which holds no seat, mints
+/// its own epoch.
+pub fn mints_none_where_seated(
+    tx: &mut postgres::Transaction<'_>,
+    component: &str,
+) -> Result<(), postgres::Error> {
+    if crate::seat::retake_of(component).is_none() {
+        return Ok(());
+    }
+    let words = crate::seat::MINTS_NONE.replace('\'', "''");
+    tx.batch_execute(&format!(
+        "DO $refused$ BEGIN RAISE EXCEPTION USING MESSAGE = '{words}'; END $refused$"
+    ))
 }
 
 impl Spec {

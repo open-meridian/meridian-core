@@ -659,7 +659,7 @@ impl PostgresStore {
                     "book_partition_head",
                     &anchor,
                     mine,
-                    |tx| raise(tx, &by, groups),
+                    |tx| raise(tx, &by, groups, self.retakes_as),
                 )
                 .map_err(unavailable)?;
                 Ok(Looked::Found(found, identity))
@@ -3535,7 +3535,7 @@ impl Store for PostgresStore {
                 meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
                     .map_err(unavailable)?;
             }
-            let epoch = raise(tx, by, self.groups).map_err(unavailable)?;
+            let epoch = raise(tx, by, self.groups, self.retakes_as).map_err(unavailable)?;
             Ok(epoch)
         })?;
         self.fence.adopt(epoch);
@@ -4661,6 +4661,7 @@ fn raise(
     tx: &mut postgres::Transaction<'_>,
     by: &meridian_changes::TookOver,
     groups: Groups,
+    retakes_as: &str,
 ) -> std::result::Result<u64, postgres::Error> {
     // The lock order (above), whichever group raises. First the
     // control partition's head: every raise in a database waits here for
@@ -4716,8 +4717,13 @@ fn raise(
                     &[&owned, &!groups.several(), &(groups.mine() as i32)],
                 )?
                 .get(0);
-            let Some(to) =
-                meridian_changes::captured::to_token(tx, token.epoch, held.unwrap_or(0))?
+            let Some(to) = meridian_changes::captured::to_token(
+                tx,
+                token.epoch,
+                held.unwrap_or(0),
+                "book_writer_took_over",
+                &by.member,
+            )?
             else {
                 return Ok(token.epoch);
             };
@@ -4730,9 +4736,11 @@ fn raise(
         }
         // A sole member's raise on a new timeline (no lease, no seat): one
         // past the greatest head, as before. No member with a lease comes
-        // here (`Holding::seated`).
-        None => tx
-            .query_one(
+        // here (`Holding::seated`), and a seated writer's look that does is
+        // refused by name (M2 3.2; review-b1-pr2 B-3).
+        None => {
+            meridian_changes::captured::mints_none_where_seated(tx, retakes_as)?;
+            tx.query_one(
                 "WITH next AS (
                 SELECT greatest((SELECT max(epoch) FROM book_partition_head),
                                 (SELECT coalesce(max(epoch), 0) FROM book_writer_group)) + 1
@@ -4746,7 +4754,8 @@ fn raise(
                FROM raised",
                 &[&owned],
             )?
-            .get(0),
+            .get(0)
+        }
     };
     // A group past the first keeps its epoch in its own row (step 3d;
     // `book_writer_group`), raised with its partitions'.

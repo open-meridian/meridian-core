@@ -28,6 +28,12 @@ pub const REFUSED: &str = "seat take refused:";
 /// Every refusal of a seed begins with this.
 pub const SEED_REFUSED: &str = "seat seed refused:";
 
+/// A raise with no token, refused where the store's writer holds its seat
+/// through the record (M2 3.2: "both self-minted raises go"; 2.3: the
+/// record's answer is the only source of a token).
+pub const MINTS_NONE: &str = "a writer holding its seat through the ownership record mints no \
+     epoch: it raises only to the record's token";
+
 /// A member's seat: its store, as its component is named (`bor`, `lake`,
 /// `instrument`, `street`, `conductor`), its writer group (0 for a
 /// single-writer component) and the writer-group count it runs at.

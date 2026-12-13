@@ -726,7 +726,7 @@ impl PostgresStore {
             "lake_change_head",
             meridian_changes::CONTROL,
             mine,
-            |tx| raise(tx, &by, None),
+            |tx| raise(tx, &by, None, self.retakes_as),
         )
         .map_err(unavailable)?;
         // A new timeline: every plugin shard this database holds no row of
@@ -6009,6 +6009,7 @@ fn raise(
     tx: &mut Transaction<'_>,
     by: &meridian_changes::TookOver,
     groups: Option<meridian_changes::groups::Groups>,
+    retakes_as: &str,
 ) -> std::result::Result<u64, postgres::Error> {
     // The control partition first: a dataset a deposed writer is beginning
     // holds it shared until it commits, and is then raised with the rest.
@@ -6061,15 +6062,25 @@ fn raise(
                 .chain(own)
                 .max()
                 .unwrap_or(0);
-            match meridian_changes::captured::to_token(tx, token.epoch, held)? {
+            match meridian_changes::captured::to_token(
+                tx,
+                token.epoch,
+                held,
+                "lake_writer_took_over",
+                &by.member,
+            )? {
                 Some(to) => to,
                 None => return Ok(token.epoch),
             }
         }
         // A sole member's raise on a new timeline (no lease, no seat): past
         // every epoch the lake holds, as before. No member with a lease
-        // comes here (`Holding::seated`).
-        None => control.max(highest) + 1,
+        // comes here (`Holding::seated`), and a seated writer's look that
+        // does is refused by name (M2 3.2; review-b1-pr2 B-3).
+        None => {
+            meridian_changes::captured::mints_none_where_seated(tx, retakes_as)?;
+            control.max(highest) + 1
+        }
     };
     let datasets: Vec<String> = owned.into_iter().map(|(dataset, _)| dataset).collect();
     if holds_control {
@@ -6494,7 +6505,7 @@ impl PostgresStore {
                 &["lake_change_head", "lake_partition"],
             )?;
         }
-        let epoch = raise(&mut tx, by, Some(self.groups))?;
+        let epoch = raise(&mut tx, by, Some(self.groups), self.retakes_as)?;
         // A group past the first leading its database writes that
         // database's control partition under its own epoch: raised with
         // its takeover, so its deposed leader is fenced there at once, not

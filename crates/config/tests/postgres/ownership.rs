@@ -1564,3 +1564,73 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
         .get(0);
     assert_eq!(epoch, 88, "the write committed under the re-take's epoch");
 }
+
+/// M2 3.2, 2.3 (review-b1-pr2 A-F2, B-3): a writer whose seat is held
+/// through the record mints no epoch: a raise with no token -- what a look
+/// reaches where its two decisions disagree -- is refused by name, nothing
+/// raised. Before, it raised the heads one past the greatest.
+#[test]
+fn a_seated_writers_raise_with_no_token_mints_nothing() {
+    let (url, store) = store_at("own_no_mint");
+    let epoch = store.adopt().unwrap();
+    meridian_changes::seat::retake_through(
+        "conductor",
+        std::sync::Arc::new(|_: &meridian_changes::TookOver| Err("not in this test".to_string())),
+    );
+    let refused = store
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .expect_err("a seated writer's raise with no token");
+    assert!(
+        refused
+            .to_string()
+            .contains(meridian_changes::seat::MINTS_NONE),
+        "{refused}"
+    );
+    assert_eq!(
+        head_epochs(&url),
+        vec![epoch as i64, epoch as i64],
+        "nothing raised"
+    );
+}
+
+/// M2 3.3, 6.4 (review-b1-pr2 A-F1's last point, B-3): a token equal to
+/// what the heads hold is "raised already" only where this writer's own
+/// takeover row at that epoch is there; another writer's token at the same
+/// epoch -- the record minted it twice -- is refused as fenced, nothing
+/// written. Before, it returned at once, wrote no takeover row and fenced
+/// nothing: two writers under one token.
+#[test]
+fn an_equal_token_from_another_writer_is_refused_as_fenced() {
+    use meridian_changes::token::Token;
+    let (url, store) = store_at("own_equal");
+    store.adopt().unwrap();
+    let by = |member: &str| meridian_changes::TookOver {
+        member: member.to_string(),
+        token: Some(Token {
+            generation: 1,
+            epoch: 41,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    };
+    assert_eq!(store.take_over(&by("writer-a")).unwrap(), 41);
+    assert_eq!(
+        store.take_over(&by("writer-a")).unwrap(),
+        41,
+        "its own, again: raised already"
+    );
+    let refused = store
+        .take_over(&by("writer-b"))
+        .expect_err("another writer's token at the epoch held");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    let rows: i64 = client(&url)
+        .query_one(
+            "SELECT count(*) FROM config_writer_took_over WHERE epoch = 41",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "one takeover at 41, writer-a's");
+}
