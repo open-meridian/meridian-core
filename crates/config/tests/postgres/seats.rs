@@ -634,3 +634,58 @@ fn a_seed_waits_for_a_take_in_flight_and_a_take_for_a_seed() {
         "the take after the seed mints above: {after}"
     );
 }
+
+/// Review-245-r4 finding 1: the record's feed is in mint order. Two takes
+/// of different seats hold nothing of each other's until the feed's head,
+/// so a take that minted first and reached the head second wrote its lower
+/// epoch after the other's higher one. The take holds the head before it
+/// mints. Here a trigger of this test's own holds the first take in its
+/// seat's update, after its mint, while the second runs.
+#[test]
+fn the_feeds_takes_are_in_the_order_their_epochs_were_minted() {
+    let (url, _store) = store_at("own_mint_order");
+    let mut owner = client(&url);
+    owner
+        .batch_execute(
+            "CREATE FUNCTION test_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF current_setting('test.pause', true) = 'on' THEN
+                     PERFORM pg_sleep(0.5);
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER test_pause BEFORE UPDATE ON ownership_seat
+                 FOR EACH ROW EXECUTE FUNCTION test_pause();",
+        )
+        .unwrap();
+    assert_eq!(seed(&mut owner, "lake", 1, 0, 1), Ok(1));
+    assert_eq!(seed(&mut owner, "street", 1, 0, 1), Ok(1));
+
+    let mut first = client(&url);
+    first.batch_execute("SET test.pause = 'on'").unwrap();
+    let paused = std::thread::spawn(move || {
+        take(&mut first, "lake", 0, 1, (None, 1), "lake-a_1")
+            .unwrap()
+            .1
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let (_, second) = take(&mut owner, "street", 0, 1, (None, 1), "street-a_1").unwrap();
+    let first = paused.join().unwrap();
+    assert_ne!(first, second);
+
+    let fed: Vec<i64> = owner
+        .query(
+            "SELECT substring(became from '@([0-9]+)$')::bigint FROM ownership_change
+              WHERE what LIKE 'seat:%' AND cause <> 'seed' ORDER BY sequence",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        fed,
+        vec![first.min(second), first.max(second)],
+        "the feed's takes in the order they were minted"
+    );
+}

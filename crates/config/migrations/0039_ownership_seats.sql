@@ -26,7 +26,8 @@
 --   expected_holder, expected_epoch, holder, why)`: the seat's
 --   compare-and-set (M2 2.3): against the seat as the taker read it
 --   (holder, epoch), by a taker at the record's count, under the record's
---   generation; `epoch = nextval`; one change row. Answers the token
+--   generation; `epoch = nextval`, minted with the feed's head held, so
+--   the feed is in mint order; one change row. Answers the token
 --   (generation, epoch), or raises a named refusal and writes nothing.
 -- - `ownership_seat_now(store, writer_group)`: the seat's holder and
 --   epoch, the generation and the store's count, in one statement: what a
@@ -239,12 +240,15 @@ BEGIN
             coalesce(expected_holder, 'none'), coalesce(expected_epoch::text, 'none');
     END IF;
 
+    -- The feed's head held before the mint: two takes of different seats
+    -- hold nothing of each other's until here, so the feed's order is the
+    -- order the epochs were minted in (review-245-r4 finding 1).
+    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+     RETURNING h.last_sequence INTO STRICT sequence;
     epoch := nextval('ownership_epoch');
     UPDATE ownership_seat s SET holder = holder, epoch = epoch, taken_at = clock_timestamp(),
                                 why = why
      WHERE s.store = store AND s.writer_group = writer_group;
-    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
-     RETURNING h.last_sequence INTO STRICT sequence;
     INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
     VALUES (sequence, clock_timestamp(), 'seat:' || store || '/' || writer_group,
             coalesce(held_by, 'none') || '@' || held_at, holder || '@' || epoch, session_user, why);
