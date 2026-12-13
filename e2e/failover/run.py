@@ -8146,7 +8146,7 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
     """After a rollback: every workload of the release rolled out
     (upgrade_rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
-    everything rolled out but that store's workload, exactly one pod of it
+    everything rolled out but that store's workload and its readers', exactly one pod of it
     on the rolled-back release and refused -- restarted, exit 1, saying its
     schema is newer than its binary understands -- its other copy still the
     upgraded release's and ready (rollout.refused_as_ruled). The
@@ -8160,9 +8160,9 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
     if state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
-                f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, the copy made on the "
-                f"rolled-back release refused on a schema ahead of it with exit 1 and the upgraded copies its "
-                f"strategy keeps serving, as ruled until v33 item 2{but} "
+                f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, its readers' too, the copy "
+                f"made on the rolled-back release refused on a schema ahead of it with exit 1 and the upgraded "
+                f"copies its strategy keeps serving, as ruled until v33 item 2{but} "
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade{but}"
@@ -8714,10 +8714,17 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         raise SystemExit("the deployment did not settle after the rollback")
     rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else ())
     for workload, (was, at) in sorted(leases.items()):
+        # The rollback rolls the database's set too: the holder raises its
+        # epoch on each new timeline, and that is no takeover
+        # (rollout.lease_kept; PR CI 49038371918, 49038635563).
         now = (holder(workload), epoch_now(workload))
-        s.check(now == (was, at) and bool(was), f"rolled back: the {workload}'s lease held by the same upgraded copy "
-                f"at the same epoch, the copy made on the rolled-back release refused ({was or 'no holder'} at "
-                f"{at} before; {now[0] or 'no holder'} at {now[1]} now)")
+        raised = {epoch: took_over_record(workload, epoch) for epoch in range(at + 1, now[1] + 1)}
+        lost = rollout.lease_kept((was, at), now, raised)
+        s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
+                f"only by it on a new database timeline, the copy made on the rolled-back release refused "
+                f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
+                + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
+                + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
     floor_held(s, "rolled back")
     if dash:
         session_read(s, dash, "rolled back")
