@@ -835,41 +835,48 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
     TOOK = {0: [(3, 100, "bor-a"), (8, 200, "bor-b"), (51, 300, "bor-b")]}
     SEATS = [(0, 1, True), (0, 3, False), (0, 8, False), (0, 51, False)]
 
+    def faults(self, took, seats, **given):
+        """`takeover_faults` of rows written before any generation: each
+        lifted to generation 0, where a token is its epoch."""
+        return run.takeover_faults(
+            {d: [(0, epoch, at_ns, member) for epoch, at_ns, member in rows] for d, rows in took.items()},
+            None if seats is None else [(group, 0, epoch, seeded) for group, epoch, seeded in seats], **given)
+
     def test_takeovers_epochs_apart_each_a_seat_taken_hold(self):
-        self.assertEqual(run.takeover_faults(self.TOOK, self.SEATS), [])
+        self.assertEqual(self.faults(self.TOOK, self.SEATS), [])
 
     def test_a_takeover_with_no_seat_taken_in_the_record_is_named(self):
         took = {0: self.TOOK[0] + [(60, 400, "bor-x")]}
-        self.assertEqual(run.takeover_faults(took, self.SEATS),
+        self.assertEqual(self.faults(took, self.SEATS),
                          ["the takeover at epoch 60 is no seat taken in the ownership record"])
 
     def test_a_seed_is_no_take(self):
         """A seat's epoch its migrate seeded is no member's take of it."""
         seats = self.SEATS + [(0, 60, True)]
         took = {0: self.TOOK[0] + [(60, 400, "bor-x")]}
-        self.assertEqual(run.takeover_faults(took, seats),
+        self.assertEqual(self.faults(took, seats),
                          ["the takeover at epoch 60 is no seat taken in the ownership record"])
 
     def test_two_takeovers_at_one_epoch_are_named(self):
         took = {0: self.TOOK[0] + [(8, 250, "bor-x")]}
-        self.assertIn("database 0 records two takeovers at epoch 8", run.takeover_faults(took, self.SEATS))
+        self.assertIn("database 0 records two takeovers at epoch 8", self.faults(took, self.SEATS))
 
     def test_a_takeover_recorded_below_the_one_before_it_is_named(self):
         took = {0: [(8, 100, "bor-b"), (3, 200, "bor-a")]}
-        self.assertEqual(run.takeover_faults(took, self.SEATS),
-                         ["database 0 records bor-a's takeover at epoch 3 after one at 8"])
+        self.assertEqual(self.faults(took, self.SEATS),
+                         ["database 0 records bor-a's takeover at epoch 3 after one at epoch 8"])
 
     def test_a_seat_that_went_back_in_the_record_is_named(self):
         seats = [(0, 1, True), (0, 8, False), (0, 3, False)]
-        self.assertIn("writer group 0's seat went from epoch 8 to 3 in the record",
-                      run.takeover_faults({0: [(8, 100, "bor-b")]}, seats))
+        self.assertIn("writer group 0's seat went from epoch 8 to epoch 3 in the record",
+                      self.faults({0: [(8, 100, "bor-b")]}, seats))
 
     def test_two_writer_groups_each_rise_on_their_own(self):
         """Two groups record in one table; one that began its takeover first
         may be minted the higher epoch."""
         seats = [(0, 1, True), (1, 1, True), (1, 13, False), (0, 14, False)]
         took = {0: [(14, 100, "lake-a"), (13, 101, "lake-group-1-a")]}
-        self.assertEqual(run.takeover_faults(took, seats), [])
+        self.assertEqual(self.faults(took, seats), [])
 
     def test_takeovers_before_the_record_held_seats_and_a_sole_members_raise_hold(self):
         """Taken on a release before the record (at or below the seed), and
@@ -877,7 +884,7 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         lease and no seat."""
         seats = [(0, 103, True), (0, 110, False)]
         took = {0: [(101, 1, "c-a"), (102, 2, "c-a"), (103, 3, "c-b"), (110, 4, "c-b"), (111, 5, "c-b")]}
-        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: True), [])
+        self.assertEqual(self.faults(took, seats, lone=lambda at_ns: True), [])
 
     def test_a_seatless_takeover_one_past_in_a_leased_store_is_named(self):
         """The allowance above is a lone member's only (the ruled known
@@ -886,9 +893,9 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         Before, any takeover one past the one before passed."""
         seats = [(0, 103, True), (0, 110, False)]
         took = {0: [(103, 3, "c-b"), (110, 4, "c-b"), (111, 5, "c-b")]}
-        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: at_ns < 5),
+        self.assertEqual(self.faults(took, seats, lone=lambda at_ns: at_ns < 5),
                          ["the takeover at epoch 111 is no seat taken in the ownership record"])
-        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: True), [])
+        self.assertEqual(self.faults(took, seats, lone=lambda at_ns: True), [])
 
     def test_whether_a_store_held_no_lease_is_read_from_the_shapes_it_was_in(self):
         """ha's members hold leases, tolerant's do not; while a reconfigure
@@ -911,14 +918,14 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         seats = [(0, 103, True), (0, 110, False)]
         took = {0: [(103, 3 * s, "c-b"), (110, 4 * s, "c-b"), (111, 150 * s, "c-b")]}
         with mock.patch.object(run, "SHAPES", [(0, "published")]):
-            self.assertEqual(run.takeover_faults(took, seats), [], "the published release: either is allowed")
+            self.assertEqual(self.faults(took, seats), [], "the published release: either is allowed")
             run.shape_marked("ha", 100 * s)
-            self.assertEqual(run.takeover_faults(took, seats),
+            self.assertEqual(self.faults(took, seats),
                              ["the takeover at epoch 111 is no seat taken in the ownership record"])
             run.shape_marked("published", 140 * s)
-            self.assertEqual(run.takeover_faults(took, seats), [], "rolled back: the published release's again")
+            self.assertEqual(self.faults(took, seats), [], "rolled back: the published release's again")
             run.shape_marked("ha", 149 * s)
-            self.assertEqual(run.takeover_faults(took, seats), [], "within the slack of the second upgrade's mark")
+            self.assertEqual(self.faults(took, seats), [], "within the slack of the second upgrade's mark")
             self.assertEqual(run.SHAPES, [(0, "published"), (100 * s, "ha"), (140 * s, "published"), (149 * s, "ha")])
         # Where the arm makes each mark: after the pods the upgrade replaced
         # are gone, before the rollback is asked for, and after the pods the
@@ -966,11 +973,48 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         self.assertTrue(any("lists no raise for 73/00000002" in line for line in left), left)
 
     def test_a_database_with_no_record_is_held_to_one_to_an_epoch_rising(self):
-        self.assertEqual(run.takeover_faults({0: [(2, 1, "a"), (3, 2, "b")]}, None), [])
-        self.assertTrue(run.takeover_faults({0: [(3, 1, "a"), (2, 2, "b")]}, None))
+        self.assertEqual(self.faults({0: [(2, 1, "a"), (3, 2, "b")]}, None), [])
+        self.assertTrue(self.faults({0: [(3, 1, "a"), (2, 2, "b")]}, None))
 
     def test_a_seat_taken_and_no_takeover_recorded_is_allowed(self):
-        self.assertEqual(run.takeover_faults({0: self.TOOK[0][:2]}, self.SEATS), [])
+        self.assertEqual(self.faults({0: self.TOOK[0][:2]}, self.SEATS), [])
+
+    def test_one_epoch_at_two_generations_is_two_takeovers(self):
+        """PR CI 49152927795, reconfigure: the instrument store's tolerant
+        member raised itself to epoch 2 on a new timeline (no lease, no
+        seat), the control timeline raised the generation, and the ha member
+        took the seat at (2, 2): two tokens, each recorded once (R4). Asked
+        by epoch alone this read "two takeovers at epoch 2"."""
+        seats = [(0, 1, 1, True), (0, 2, 2, False), (0, 3, 9, False)]
+        took = {0: [(1, 2, 100, "i-tolerant"), (2, 2, 200, "i-ha"), (3, 9, 300, "i-ha")]}
+        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: True), [])
+
+    def test_a_seat_taken_at_another_generation_excuses_no_self_minted_epoch(self):
+        """The same rows where the store's members held leases at the first:
+        its epoch is a seat taken, but at another generation, so it is the
+        self-minted one it is, named by its token. By epoch alone it passed
+        as the seat taken."""
+        seats = [(0, 1, 1, True), (0, 2, 2, False)]
+        took = {0: [(1, 2, 100, "i-a"), (2, 2, 200, "i-b")]}
+        self.assertEqual(run.takeover_faults(took, seats, lone=lambda at_ns: False),
+                         ["the takeover at epoch 2 of generation 1 is no seat taken in the ownership record"])
+
+    def test_two_takeovers_at_one_token_are_named(self):
+        seats = [(0, 1, 1, True), (0, 2, 2, False)]
+        took = {0: [(2, 2, 100, "i-a"), (2, 2, 200, "i-b")]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records two takeovers at epoch 2 of generation 2"])
+
+    def test_tokens_rise_by_generation_then_epoch(self):
+        """A later generation's lower epoch is above (a record restored to
+        before a mint, M2 4.7); a lower generation after a higher is not."""
+        seats = [(0, 1, 5, True), (0, 1, 9, False), (0, 2, 6, False)]
+        self.assertEqual(run.takeover_faults({0: [(1, 9, 100, "b-a"), (2, 6, 200, "b-b")]}, seats), [])
+        self.assertEqual(run.takeover_faults({0: [(2, 6, 100, "b-b"), (1, 9, 200, "b-a")]}, seats),
+                         ["database 0 records b-a's takeover at epoch 9 of generation 1 "
+                          "after one at epoch 6 of generation 2"])
+        self.assertIn("writer group 0's seat went from epoch 6 of generation 2 to epoch 9 of generation 1 in the record",
+                      run.takeover_faults({0: []}, [(0, 2, 6, False), (0, 1, 9, False)]))
 
 
 class RaiseEvidence(unittest.TestCase):

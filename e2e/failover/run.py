@@ -5502,7 +5502,7 @@ def properties(s, after):
     or two writers at one sequence), no epoch going back along the sequence
     (a fenced writer's commit kept after its successor's), every epoch
     above the first raised by a recorded takeover, and each store's
-    takeovers one to an epoch, rising, each a seat taken in the ownership
+    takeovers one to a token, rising, each a seat taken in the ownership
     record (`takeover_faults`)."""
     broken = []
     for store, table, partition, first, last, took in CHANGE_LOGS:
@@ -5534,7 +5534,7 @@ def properties(s, after):
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
-            f"each epoch one recorded takeover, each takeover a seat taken in the ownership record"
+            f"each token one recorded takeover, each takeover a seat taken in the ownership record"
             f"{': ' + '; '.join(broken[:12]) if broken else ''}")
 
 
@@ -5544,29 +5544,40 @@ RECORD_STORE = {"book": "bor", "config": "conductor"}
 
 def seat_changes():
     """Every change of a seat the ownership record holds, in the record's
-    order: each store's `(writer group, epoch, seeded)`, `seeded` where its
-    migrate's seed raised it and no member took it. None where the database
-    holds no record (a release before it)."""
+    order: each store's `(writer group, generation, epoch, seeded)`,
+    `seeded` where its migrate's seed raised it and no member took it. The
+    generation is the record's when the change was made, read from the
+    feed's own `generation` rows before it (a take is answered under it:
+    its token, M2 2.3); with none before it, what the first raise was
+    raised from, else the record's now. None where the database holds no
+    record (a release before it)."""
     if psql("select to_regclass('ownership_change') is not null") != "t":
         return None
-    said = psql("select coalesce(string_agg(substr(what, 6) || '|' || substring(became from '@([0-9]+)$') || '|' || "
-                "case when cause = 'seed' then 'seed' else 'take' end, ';' order by sequence), '') "
-                "from ownership_change where what like 'seat:%'")
+    said = psql("select coalesce(string_agg(substr(c.what, 6) || '|' || substring(c.became from '@([0-9]+)$') || '|' || "
+                "case when c.cause = 'seed' then 'seed' else 'take' end || '|' || coalesce("
+                "(select g.became from ownership_change g where g.what = 'generation' and g.sequence < c.sequence "
+                "order by g.sequence desc limit 1), "
+                "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
+                "(select generation::text from ownership_generation)), ';' order by c.sequence), '') "
+                "from ownership_change c where c.what like 'seat:%'")
     seats = {}
     for row in filter(None, said.split(";")):
-        seat, epoch, how = row.split("|")
+        seat, epoch, how, generation = row.split("|")
         store, _, group = seat.rpartition("/")
-        seats.setdefault(store, []).append((int(group), int(epoch), how == "seed"))
+        seats.setdefault(store, []).append((int(group), int(generation), int(epoch), how == "seed"))
     return seats
 
 
 def takeovers_recorded(store, pod):
-    """One database's record of `store`'s takeovers, `(epoch, at_ns,
-    member)`, in the order they were recorded."""
-    said = psql(f"select coalesce(string_agg(epoch || '|' || at_ns || '|' || member, ';' order by at_ns, epoch), '') "
-                f"from {store}_writer_took_over", pod=pod)
-    return [(int(epoch), int(at_ns), member)
-            for epoch, at_ns, member in (row.split("|", 2) for row in filter(None, said.split(";")))]
+    """One database's record of `store`'s takeovers, `(generation, epoch,
+    at_ns, member)`, in the order they were recorded: a takeover is
+    recorded by its whole token (review-b1-pr2-r2-a R4). Generation 0 where
+    the table holds none yet (a release before the token)."""
+    said = psql(f"select coalesce(string_agg(coalesce((to_jsonb(t)->>'generation')::int, 0) || '|' || epoch || '|' || "
+                f"at_ns || '|' || member, ';' order by at_ns, coalesce((to_jsonb(t)->>'generation')::int, 0), epoch), '') "
+                f"from {store}_writer_took_over t", pod=pod)
+    return [(int(generation), int(epoch), int(at_ns), member)
+            for generation, epoch, at_ns, member in (row.split("|", 3) for row in filter(None, said.split(";")))]
 
 
 def held_no_lease(at_ns, shapes=None):
@@ -5589,79 +5600,98 @@ def shape_marked(shape, at_ns=None):
     SHAPES.append((time.time_ns() if at_ns is None else at_ns, shape))
 
 
+def token_said(generation, epoch):
+    """A token as a fault names it: its epoch, and its generation where it
+    holds one (0 is absent, M2 3.1)."""
+    return f"epoch {epoch}" + (f" of generation {generation}" if generation else "")
+
+
 def takeover_faults(took, seats, lone=held_no_lease):
     """What a store's takeovers break, nothing where they hold. `took` is
-    each of its databases' takeovers, `(epoch, at_ns, member)`; `seats` its
-    seats' changes in the ownership record (`seat_changes`), None where the
-    database holds no record; `lone(at_ns)` whether its members may have
-    held no lease then (`held_no_lease`).
+    each of its databases' takeovers, `(generation, epoch, at_ns, member)`;
+    `seats` its seats' changes in the ownership record (`seat_changes`),
+    None where the database holds no record; `lone(at_ns)` whether its
+    members may have held no lease then (`held_no_lease`).
 
     The record's one sequence mints every epoch, deployment-wide, and gaps
     are allowed (ownership-is-one-record 2.3): a store's epochs are not one
     after another, as `count = max - min + 1` asked until PR CI 49106160552.
-    What holds instead, and is asked here:
-    - one takeover recorded to an epoch in a database, never two;
-    - each takeover a seat of this store taken in the record at that epoch.
+    And a takeover is its whole token, generation then epoch (3.1; R4): the
+    same epoch at two generations is two takeovers, as asking by epoch
+    alone denied until PR CI 49152927795, where every new control timeline
+    raised the generation (6.4) and a seat was taken at the epoch a tolerant
+    member had just minted itself, one generation below. What holds, and is
+    asked here of each takeover by its token:
+    - one takeover recorded to a token in a database, never two;
+    - each takeover a seat of this store taken in the record at that token.
       Two are not: one at or below the epoch its migrate first seeded the
       seat from (taken before the record held seats), and a sole member's
       raise, one past the store's takeover before it, where its members
       held no lease then (it holds no lease and no seat: captured's `None`
       arm; a ruled known gap). One past with no seat where they held
-      leases is a self-minted epoch, named;
-    - each seat's epochs rising in the record, and each writer group's
+      leases is a self-minted epoch, named. A seat taken at the same epoch
+      and another generation excuses neither;
+    - each seat's tokens rising in the record, and each writer group's
       takeovers rising in the order they were recorded.
     A seat taken with no takeover recorded is allowed: the taker ended
     before its store raised, and the next take is above it."""
     broken = []
-    every = sorted({epoch for rows in took.values() for epoch, _, _ in rows})
+    every = sorted({(generation, epoch) for rows in took.values() for generation, epoch, _, _ in rows})
+    epochs = sorted({epoch for _, epoch in every})
     at_of = {}
     for rows in took.values():
-        for epoch, at_ns, _ in rows:
-            at_of[epoch] = min(at_ns, at_of.get(epoch, at_ns))
+        for generation, epoch, at_ns, _ in rows:
+            at_of[(generation, epoch)] = min(at_ns, at_of.get((generation, epoch), at_ns))
     for d, rows in sorted(took.items()):
-        epochs = [epoch for epoch, _, _ in rows]
-        twice = sorted({epoch for epoch in epochs if epochs.count(epoch) > 1})
+        tokens = [(generation, epoch) for generation, epoch, _, _ in rows]
+        twice = sorted({token for token in tokens if tokens.count(token) > 1})
         if twice:
-            broken.append(f"database {d} records two takeovers at epoch {', '.join(map(str, twice))}")
+            broken.append(f"database {d} records two takeovers at {', '.join(token_said(*token) for token in twice)}")
     if seats is None:
         group_of = {}
     else:
-        taken = {epoch: group for group, epoch, seeded in seats if not seeded}
-        first_seed = next((epoch for _, epoch, seeded in seats if seeded), 0)
+        taken = {(generation, epoch): group for group, generation, epoch, seeded in seats if not seeded}
+        first_seed = next((epoch for _, _, epoch, seeded in seats if seeded), 0)
         group_of = taken
-        for epoch in every:
-            before = max((e for e in every if e < epoch), default=1)
-            if epoch not in taken and epoch > first_seed and not (epoch == before + 1 and lone(at_of[epoch])):
-                broken.append(f"the takeover at epoch {epoch} is no seat taken in the ownership record")
+        for token in every:
+            _, epoch = token
+            before = max((e for e in epochs if e < epoch), default=1)
+            if token not in taken and epoch > first_seed and not (epoch == before + 1 and lone(at_of[token])):
+                broken.append(f"the takeover at {token_said(*token)} is no seat taken in the ownership record")
         last = {}
-        for group, epoch, seeded in seats:
-            if epoch < last.get(group, 0) or (not seeded and epoch == last.get(group, 0)):
-                broken.append(f"writer group {group}'s seat went from epoch {last[group]} to {epoch} in the record")
-            last[group] = epoch
+        for group, generation, epoch, seeded in seats:
+            token, held = (generation, epoch), last.get(group, (0, 0))
+            if token < held or (not seeded and token == held):
+                broken.append(f"writer group {group}'s seat went from {token_said(*held)} to "
+                              f"{token_said(*token)} in the record")
+            last[group] = token
     for d, rows in sorted(took.items()):
         last = {}
-        for epoch, _, member in rows:
-            group = group_of.get(epoch, 0)
-            if epoch < last.get(group, 0):
-                broken.append(f"database {d} records {member}'s takeover at epoch {epoch} after one at {last[group]}")
-            last[group] = max(epoch, last.get(group, 0))
+        for generation, epoch, _, member in rows:
+            token = (generation, epoch)
+            group = group_of.get(token, 0)
+            if token < last.get(group, (0, 0)):
+                broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
+                              f"after one at {token_said(*last[group])}")
+            last[group] = max(token, last.get(group, (0, 0)))
     return broken
 
 
 def properties_broken(after):
     """Where the properties did not hold, what they were read from, printed:
-    every takeover each store recorded (epoch, member, why, at_ns), and how
+    every takeover each store recorded (generation/epoch, member, why, at_ns), and how
     many commits each change log holds at each epoch, so the run's own log
     names the epoch (PR CI 48976641672: "7 takeovers recorded over 8 epochs",
     and nothing kept said which). A read that fails is said, never the run's
     end; nothing is read where the properties held."""
     for store in ("book", "lake", "config", "street", "instrument"):
         try:
-            rows = psql(f"select coalesce(string_agg(epoch || ' ' || member || ' ' || why || ' ' || at_ns, "
-                        f"'; ' order by epoch, at_ns), 'none') from {store}_writer_took_over")
+            rows = psql(f"select coalesce(string_agg(coalesce(to_jsonb(t)->>'generation', '0') || '/' || epoch || ' ' || "
+                        f"member || ' ' || why || ' ' || at_ns, '; ' order by epoch, at_ns), 'none') "
+                        f"from {store}_writer_took_over t")
         except (Exception, SystemExit) as failed:
             rows = f"not read: {failed}"
-        print(f"      properties after {after}: {store}'s takeovers (epoch, member, why, at_ns): {rows}", flush=True)
+        print(f"      properties after {after}: {store}'s takeovers (generation/epoch, member, why, at_ns): {rows}", flush=True)
     for store, table, partition, first, last, _ in CHANGE_LOGS:
         if table in CORRUPTED:
             continue
