@@ -96,6 +96,7 @@ v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum w
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/member.rs	a heuristic for a writer-group count no record holds
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/member/tests/postgres/database_rights.rs	F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats; that row keeps the read-back's right too (N1: its FOR SHARE needs UPDATE on ownership_generation)"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	crates/sidecar/src/typed.rs	relayed to the plugin for a write that may already be recorded, its first answer lost: a wrong answer to a plugin being stood down, nothing lost or doubled (M5 5.4), until v32 item 2's sidecar answers its plugin only with the owner's answer (M4 3.2)
@@ -105,6 +106,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
 v32	e2e/failover/run.py	where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
+v32	tools/check_kubernetes_rights.py	the generation floor's cells (the restore orchestrator 5.2), in
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
 v32	tools/code-structure.toml	a plugin reports a miss once, and only a later miss of its own reports it again; until a re-sender a test shows
 v32	tools/code-structure.toml	a plugin reports it when it chooses, and neither core nor the SDK reports it again; joins the sign-ins' change at contract 32
